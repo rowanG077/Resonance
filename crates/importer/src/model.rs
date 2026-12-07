@@ -15,14 +15,16 @@ pub(crate) use appearance::{npc_appearance, party_appearance};
 pub(super) use material::Materials;
 pub(super) use mesh::Mesh;
 pub(super) use skeleton::Node;
-pub(crate) use write::{cook, cook_on_rig, cook_with_textures, face_textures};
+pub(crate) use write::{Writer, face_textures};
 
 #[derive(PartialEq)]
+#[cfg_attr(test, derive(Default))]
 pub struct Rig {
     pub nodes: Vec<Node>,
     pub animation_bindings: BTreeSet<(u32, u32)>,
 }
 
+#[cfg_attr(test, derive(Default))]
 pub struct Model {
     pub rig: Rig,
     pub meshes: Vec<Mesh>,
@@ -30,16 +32,26 @@ pub struct Model {
 }
 
 impl Model {
+    /// Exactly one material is published per nonempty mesh. Every caller
+    /// that edits a draw after conversion must follow this same ordering.
+    pub(crate) fn draws(&self) -> impl Iterator<Item = (&Mesh, &material::Material)> {
+        self.meshes
+            .iter()
+            .filter(|mesh| !mesh.indices.is_empty())
+            .map(|mesh| (mesh, &self.materials.records[usize::from(mesh.material)]))
+    }
+
+    pub(crate) fn uses_alpha(&self, mesh: &Mesh, material: &material::Material) -> bool {
+        material
+            .draw_textures(mesh)
+            .any(|slot| self.materials.textures[slot].alpha[..255].contains(&true))
+    }
+
     /// Sort by group first, then by depth and draw index.
     /// Keep mesh slots stable and preserve descriptor order within each group.
     pub(crate) fn order_by_group(&self, part: &mut resonance_content::ScenePart) {
-        let mut draws: Vec<_> = self
-            .meshes
-            .iter()
-            .filter(|mesh| !mesh.indices.is_empty())
-            .zip(&mut part.materials)
-            .collect();
-        draws.sort_by_key(|(mesh, _)| mesh.draw_group);
+        let mut draws: Vec<_> = self.draws().zip(&mut part.materials).collect();
+        draws.sort_by_key(|((mesh, _), _)| mesh.draw_group);
         for (rank, (_, material)) in draws.into_iter().enumerate() {
             material.draw_order = rank as u32;
         }
@@ -48,25 +60,14 @@ impl Model {
     /// The plain and alpha-tested effect techniques use RGB128 for white.
     /// Character techniques, also used on some equipment, use full-range RGB.
     pub(crate) fn uses_half_range_color(&self) -> bool {
-        self.meshes
-            .iter()
-            .filter(|m| !m.indices.is_empty())
-            .all(|m| {
-                matches!(
-                    self.materials.records[usize::from(m.material)].technique,
-                    Some(0x8000_0004 | 0x8000_0044)
-                )
-            })
+        self.draws()
+            .all(|(_, material)| matches!(material.technique, Some(0x8000_0004 | 0x8000_0044)))
     }
 }
 
 impl Rig {
     pub fn joint_names(&self) -> Vec<String> {
-        let mut names = self
-            .nodes
-            .iter()
-            .map(|n| canonical_joint_name(&n.name))
-            .collect::<Vec<_>>();
+        let mut names = map_rows(&self.nodes, |n| canonical_joint_name(&n.name));
         unique_joint_names(names.iter_mut());
         names
     }
@@ -220,11 +221,10 @@ impl Model {
         write::bind_parameters(archive, name, &mut materials)?;
         for texture in &materials.textures {
             let descriptor = format!("{}.totexb_d", texture.name);
-            ensure!(
+            requirements!("material texture {descriptor} is absent from model dependencies" =>
                 dependencies
                     .iter()
-                    .any(|name| name.eq_ignore_ascii_case(&descriptor)),
-                "material texture {descriptor} is absent from model dependencies"
+                    .any(|name| name.eq_ignore_ascii_case(&descriptor))
             );
         }
         let meshes = mesh::read(
@@ -243,9 +243,8 @@ impl Model {
 }
 
 fn sections(source: &Reader<'_>) -> Result<[usize; 12]> {
-    ensure!(
-        source.0.get(12..16) == Some(b"BLDM") && source.word(16)? == 210,
-        "unsupported Steam model descriptor"
+    requirements!("unsupported Steam model descriptor" =>
+        source.0.get(12..16) == Some(b"BLDM"), source.word(16)? == 210
     );
     read_array(|i| {
         let section = source.relative(20 + i * 4)?;
@@ -279,51 +278,43 @@ impl<'a> Reader<'a> {
             .and_then(|bytes| bytes.get(..length))
             .context("Steam model data exceeds resource")
     }
-    fn table(&self, at: usize, stride: usize) -> Result<Table> {
+    fn table(&self, at: usize, stride: usize) -> Result<std::iter::StepBy<std::ops::Range<usize>>> {
         let start = self.relative(at)?;
         let count = self.word(at + 4)? as usize;
         let size = count
             .checked_mul(stride)
             .context("Steam model table size overflow")?;
-        ensure!(
-            count <= 65536 && (count == 0 || start > at + 4),
-            "invalid Steam model table"
+        requirements!("invalid Steam model table" =>
+            count <= 65536, (count == 0 || start > at + 4)
         );
         self.slice(start, size)?;
-        Ok(Table {
-            start,
-            count,
-            stride,
-        })
+        Ok((start..start + size).step_by(stride))
+    }
+
+    /// The descriptor stores related columns in separate tables. Validate
+    /// every range and length before visiting the first row in lockstep.
+    fn parallel<const N: usize>(
+        &self,
+        section: usize,
+        columns: [(usize, usize); N],
+        mismatch: &'static str,
+    ) -> Result<impl ExactSizeIterator<Item = [usize; N]> + use<N>> {
+        let mut tables = read_rows(columns, |(at, stride)| self.table(section + at, stride))?;
+        let count = tables[0].len();
+        ensure!(tables.iter().all(|t| t.len() == count), "{mismatch}");
+        Ok((0..count).map(move |_| std::array::from_fn(|i| tables[i].next().unwrap())))
     }
     fn words<const N: usize>(&self, at: usize) -> Result<[u32; N]> {
         read_array(|i| self.word(at + i * 4))
     }
     fn floats<const N: usize>(&self, at: usize) -> Result<[f32; N]> {
         let values = self.words(at)?.map(f32::from_bits);
-        ensure!(
-            values.iter().all(|v| v.is_finite()),
-            "non-finite model scalar"
-        );
+        requirements!("non-finite model scalar" => values.iter().all(|v| v.is_finite()));
         Ok(values)
     }
     fn name(&self, pointer: usize) -> Result<String> {
         let name = pe::string(self.0, self.relative(pointer)?)?;
         ensure!(!name.is_empty(), "invalid Steam model label");
         Ok(name.to_owned())
-    }
-}
-
-struct Table {
-    start: usize,
-    count: usize,
-    stride: usize,
-}
-impl Table {
-    fn at(&self, index: usize) -> usize {
-        self.start + index * self.stride
-    }
-    fn read<T>(&self, mut row: impl FnMut(usize) -> Result<T>) -> Result<Vec<T>> {
-        (0..self.count).map(|i| row(self.at(i))).collect()
     }
 }

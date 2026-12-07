@@ -85,7 +85,7 @@ impl Battle {
         };
         let angle_step = 360. / (order.len() - 1).max(1) as f32 + PARTY_ARC_EXTRA_DEGREES;
         for (i, &(_, id)) in order.iter().enumerate() {
-            let actor = &mut self.actors[id.index()];
+            let actor = &mut self.actors[id];
             let [x, z] = match positions {
                 Some(positions) => positions[i],
                 None if i == 0 => [0.; 2],
@@ -157,7 +157,7 @@ impl Camera {
             self.pose.eye = add(self.pose.eye, sub(self.pose.focus, focus));
         } else {
             self.approach_pitch(pitch);
-            if actors[self.definition.leader.index()].control == Control::Auto {
+            if actors[self.definition.leader].control == Control::Auto {
                 self.pose.yaw += AUTO_ORBIT_STEP;
                 self.constrain_yaw();
             }

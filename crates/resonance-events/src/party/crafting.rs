@@ -19,7 +19,7 @@ impl Party {
         }
         let result_count = u16::from(self.item_count(&recipe.result))
             - required.get(&recipe.result).copied().unwrap_or(0);
-        if result_count >= u16::from(self.item_limit(&data.items[&recipe.result])) {
+        if result_count >= u16::from(self.item_limit(&data.rules.items[&recipe.result])) {
             return Err(CraftError::InventoryFull);
         }
         Ok(())

@@ -1,38 +1,59 @@
 //! Translate native constructor and delayed commands into ordinary particle edits.
-use super::{NativeBank, Row};
+use super::{NativeBank, ParticleBlend, Row};
 use crate::prelude::*;
 use resonance_content::battle_effect::{
-    BirthField, BirthSum, ModelAnimation, MotionChange, ParticleBirth, PolarSpread, ValueRange,
+    ModelAnimation, MotionChange, Parameter, ParticleBirth, PolarSpread, ValueRange,
 };
 
-/// Independent draws cannot be collapsed into a single range. Once a field
-/// needs an explicit sum, append subsequent terms in the native order.
-fn accumulate(
-    sums: &mut Vec<BirthSum>,
-    field: BirthField,
-    before: ValueRange,
-    mut value: ValueRange,
-    subtract: bool,
-) -> bool {
-    let existing = sums.iter_mut().find(|sum| sum.field == field);
-    if existing.is_none()
-        && (before.min == before.max || value.min == value.max || before.draw == value.draw)
-    {
-        return false;
+/// Native arithmetic can address a single controller setting or a channel
+/// that supports independent terms. The latter owns its ordered sum directly.
+enum Slot<'a> {
+    Scalar(&'a mut Option<ValueRange>),
+    Channel(&'a mut Option<Parameter>),
+}
+use Slot::*;
+
+impl Slot<'_> {
+    fn range(&self) -> Option<ValueRange> {
+        match self {
+            Scalar(slot) => **slot,
+            Channel(slot) => slot.as_ref()?.as_range(),
+        }
     }
-    if subtract {
-        (value.min, value.max) = (-value.max, -value.min);
-        value.reverse = !value.reverse;
+
+    fn set(self, value: ValueRange) -> Result<()> {
+        match self {
+            Scalar(slot) => *slot = Some(value),
+            Channel(slot) => {
+                ensure!(
+                    !matches!(slot, Some(Parameter::Sum(_))),
+                    "invalid or overlapping particle sum"
+                );
+                *slot = Some(value.into());
+            }
+        }
+        Ok(())
     }
-    if let Some(sum) = existing {
-        sum.terms.push(value);
-    } else {
-        sums.push(BirthSum {
-            field,
-            terms: vec![before, value],
-        });
+
+    fn accumulate(&mut self, mut value: ValueRange, subtract: bool) -> bool {
+        let Channel(Some(before)) = self else {
+            return false;
+        };
+        if subtract {
+            (value.min, value.max) = (-value.max, -value.min);
+            value.reverse = !value.reverse;
+        }
+        match before {
+            Parameter::Sum(terms) => terms.push(value),
+            Parameter::Value(term)
+                if term.min != term.max && value.min != value.max && term.draw != value.draw =>
+            {
+                *before = Parameter::Sum(vec![*term, value])
+            }
+            _ => return false,
+        }
+        true
     }
-    true
 }
 
 fn scaled(mut range: ValueRange, factor: f32) -> ValueRange {
@@ -84,25 +105,20 @@ impl EditState {
 
     /// Opcodes 26 and 27 form a single held-frame command.
     fn held_frame(&self, data: &[u8], actor: &Row<'_>) -> Result<ModelAnimation> {
-        let pair = Row(data.get(..24).context("truncated executable halfword")?);
+        let pair = Row::Disc(data.get(..24).context("truncated executable halfword")?);
         let source = pair.short(8) as u16;
-        ensure!(
-            pair.shorts(0) == [26, 0x40, 0, 0]
-                && (0x7ff8..=0x7ffb).contains(&source)
-                && pair.short(10) == 0
-                && pair.shorts(12) == [27, 0x40, 0, 0]
-                && pair.word(20) == 0
-                && actor.0[0] == 3
-                && actor.word(20) & 0x4000_0004 == 0x4000_0004
-                && actor.0[145] & 2 != 0,
-            "unsupported held model frame"
+        requirements!("unsupported held model frame" =>
+            pair.shorts(0) == [26, 0x40, 0, 0],
+            (0x7ff8..=0x7ffb).contains(&source),
+            pair.short(10) == 0, pair.shorts(12) == [27, 0x40, 0, 0], pair.word(20) == 0,
+            actor[0] == 3, actor.word(20) & 0x4000_0004 == 0x4000_0004, actor[145] & 2 != 0
         );
         let frame = self.scratch[usize::from(source - 0x7ff8)]
             .context("held model frame scratch is empty")?;
         ensure!(frame.min == frame.max, "held model frame is variable");
         Ok(ModelAnimation {
-            model: actor.0[212],
-            clip: u16::from(actor.0[213]),
+            model: actor[212],
+            clip: u16::from(actor[213]),
             frame: frame.min,
             blend_ticks: 0,
             rate: 0.,
@@ -111,12 +127,11 @@ impl EditState {
     }
 
     fn polar(&self, data: &[u8], birth: &mut ParticleBirth) -> Result<PolarSpread> {
-        let polar = Row(data.get(..24).context("truncated effect polar modifier")?);
+        let polar = Row::Disc(data.get(..24).context("truncated effect polar modifier")?);
         let angles = polar.vector(4);
         let radius = polar.float(16);
-        ensure!(
-            angles.into_iter().all(f32::is_finite) && radius.is_finite(),
-            "invalid effect polar modifier"
+        requirements!("invalid effect polar modifier" =>
+            angles.into_iter().all(f32::is_finite), radius.is_finite()
         );
         let radius_jitter = polar.short(20);
         let angle_jitter = polar.short(22);
@@ -171,53 +186,47 @@ impl EditState {
         target: u16,
         value: ValueRange,
     ) -> Result<()> {
-        let actor = row.0;
-        let (slot, field) = match target {
+        let actor = row;
+        let mut slot = match target {
             0x7ff8..=0x7ffb if opcode != 1 => {
-                (&mut self.scratch[usize::from(target - 0x7ff8)], None)
+                Scalar(&mut self.scratch[usize::from(target - 0x7ff8)])
             }
-            0x84 => (&mut birth.segment_angle_step, None),
+            0x84 => Scalar(&mut birth.segment_angle_step),
             _ => {
                 let invalid =
                     || anyhow::anyhow!("unsupported effect scalar destination {target:#x}");
                 let (base, index) = vector_field(target).ok_or_else(invalid)?;
-                let axis = index as u8;
-                let (vector, field) = match base {
-                    0x34 => (&mut birth.offset, Some(BirthField::Offset(axis))),
-                    0x40 => (&mut birth.velocity, Some(BirthField::Velocity(axis))),
-                    0x4c => (&mut birth.acceleration, None),
-                    0x58 => (&mut birth.angles, None),
-                    0x64 => (&mut birth.angular_velocity, None),
-                    0x70 => (&mut birth.segment_offset, None),
-                    0x98 => (&mut birth.orbit, None),
-                    0xa4 => (&mut birth.orbit_velocity, None),
+                match base {
+                    0x34 => Channel(&mut birth.offset[index]),
+                    0x40 => Channel(&mut birth.velocity[index]),
+                    0x4c => Scalar(&mut birth.acceleration[index]),
+                    0x58 => Scalar(&mut birth.angles[index]),
+                    0x64 => Scalar(&mut birth.angular_velocity[index]),
+                    0x70 => Scalar(&mut birth.segment_offset[index]),
+                    0x98 => Scalar(&mut birth.orbit[index]),
+                    0xa4 => Scalar(&mut birth.orbit_velocity[index]),
                     0xb0.. if actor[0] == 15 => {
-                        let corner = (((base - 0xb0) / 12) % 4) as u8;
-                        let (vectors, field) = if base < 0xe0 {
-                            (&mut birth.vertices, BirthField::QuadVertex { corner, axis })
+                        let corner = usize::from((base - 0xb0) / 12) % 4;
+                        let channels = if base < 0xe0 {
+                            &mut birth.vertices
                         } else {
-                            (
-                                &mut birth.vertex_velocity,
-                                BirthField::QuadVertexVelocity { corner, axis },
-                            )
+                            &mut birth.vertex_velocity
                         };
-                        (&mut vectors[usize::from(corner)], Some(field))
+                        Channel(&mut channels[corner][index])
                     }
-                    0xb0 => (&mut birth.size, Some(BirthField::Size(axis))),
-                    0xbc => (&mut birth.size_velocity, None),
-                    0xc8 => (&mut birth.size_acceleration, None),
+                    0xb0 => Channel(&mut birth.size[index]),
+                    0xbc => Scalar(&mut birth.size_velocity[index]),
+                    0xc8 => Scalar(&mut birth.size_acceleration[index]),
                     _ => return Err(invalid()),
-                };
-                (&mut vector[index], field)
+                }
             }
         };
         // A whole-vector write does not adjust the model's yaw multiplier.
         if opcode == 1 {
-            *slot = Some(value);
-            return Ok(());
+            return slot.set(value);
         }
         let initial = || {
-            slot.or_else(|| {
+            slot.range().or_else(|| {
                 (target < 0x7ff8).then(|| ValueRange::fixed(row.float(usize::from(target))))
             })
         };
@@ -225,16 +234,7 @@ impl EditState {
             7 | 11 => value,
             8 | 13 => {
                 let initial = initial();
-                if let Some(field) = field
-                    && accumulate(
-                        &mut birth.sums,
-                        field,
-                        initial.context("effect has no initial scalar")?,
-                        value,
-                        opcode == 13,
-                    )
-                {
-                    *slot = None;
+                if slot.accumulate(value, opcode == 13) {
                     return Ok(());
                 }
                 let initial = initial.context("effect scratch arithmetic before initialization")?;
@@ -242,9 +242,8 @@ impl EditState {
             }
             _ => {
                 let initial = initial().context("effect scratch multiply before initialization")?;
-                ensure!(
-                    value.min == value.max && (opcode != 15 || value.min != 0.),
-                    "nonlinear effect variation needs decoding"
+                requirements!("nonlinear effect variation needs decoding" =>
+                    value.min == value.max, (opcode != 15 || value.min != 0.)
                 );
                 let factor = if opcode == 15 {
                     1. / value.min
@@ -261,7 +260,7 @@ impl EditState {
         }
         result.validate()?;
         if actor[0] == 3 && target == 0x5c {
-            let heading = if slot.is_some() {
+            let heading = if slot.range().is_some() {
                 birth.yaw_heading
             } else {
                 1.
@@ -277,8 +276,7 @@ impl EditState {
                 "non-finite effect model yaw heading"
             );
         }
-        *slot = Some(result);
-        Ok(())
+        slot.set(result)
     }
 
     fn integer(
@@ -290,7 +288,7 @@ impl EditState {
         operand: u16,
         inherited: bool,
     ) -> Result<()> {
-        let actor = row.0;
+        let actor = row;
         let value = if opcode == 2 {
             ensure!(
                 (1..0x7ff8).contains(&operand),
@@ -321,9 +319,8 @@ impl EditState {
         }
         if target == 0x60 && opcode == 3 {
             let before = birth.angles[2].unwrap_or(ValueRange::fixed(row.float(0x60)));
-            ensure!(
-                before.min == before.max && value.min == value.max && value.draw.is_none(),
-                "variable effect roll halfword"
+            requirements!("variable effect roll halfword" =>
+                before.min == before.max, value.min == value.max, value.draw.is_none()
             );
             let bits = before.min.to_bits();
             let high = i32::try_from(bits >> 16)? + value.min as i32;
@@ -333,52 +330,69 @@ impl EditState {
             return Ok(());
         }
         if target == 0x8c && opcode == 10 {
-            ensure!(
-                value.min == value.max && (0. ..=255.).contains(&value.min),
-                "variable effect attachment index"
+            requirements!("variable effect attachment index" =>
+                value.min == value.max, (0. ..=255.).contains(&value.min)
             );
             if row.word(20) & (0x4000_0000 | 0x2000_0000) != 0 {
                 birth.attachment_bone = Some(value.min as u8);
             } else {
-                ensure!(
-                    row.word(20) & 0x200 != 0 && value.min < 16.,
-                    "effect group is absent"
+                requirements!("effect group is absent" =>
+                    row.word(20) & 0x200 != 0, value.min < 16.
                 );
                 birth.effect_group = Some(value.min as u8);
             }
             return Ok(());
         }
         let index = usize::from(target);
-        let (slot, default) = match target {
-            0x7ffc..=0x7fff => (&mut self.integers[index - 0x7ffc], 0),
-            8..=14 if index.is_multiple_of(2) => (&mut birth.uv[(index - 8) / 2], row.short(index)),
-            0x18..=0x1e if index.is_multiple_of(2) => {
-                (&mut birth.color[(index - 0x18) / 2], row.short(index))
+        let (mut slot, default) = match target {
+            0x7ffc..=0x7fff => (Scalar(&mut self.integers[index - 0x7ffc]), 0),
+            8..=14 if index.is_multiple_of(2) => {
+                (Channel(&mut birth.uv[(index - 8) / 2]), row.short(index))
             }
-            0x20..=0x26 if index.is_multiple_of(2) => {
-                (&mut birth.end_color[(index - 0x20) / 2], row.short(index))
+            0x18..=0x1e if index.is_multiple_of(2) => (
+                Scalar(&mut birth.color[(index - 0x18) / 2]),
+                row.short(index),
+            ),
+            0x20..=0x26 if index.is_multiple_of(2) => (
+                Scalar(&mut birth.end_color[(index - 0x20) / 2]),
+                row.short(index),
+            ),
+            3 if opcode == 3 => (Scalar(&mut birth.alpha_palette), i16::from(actor[4])),
+            3 => (Scalar(&mut birth.palette), i16::from(actor[3])),
+            0x10 => (Scalar(&mut birth.lifetime), row.short(index)),
+            0x12 => (Scalar(&mut birth.geometry_count), i16::from(actor[index])),
+            0x13 => (Scalar(&mut birth.phase), i16::from(actor[index])),
+            0x28..=0x2b => (
+                Scalar(&mut birth.brighten[index - 0x28]),
+                i16::from(actor[index]),
+            ),
+            0x2c..=0x2f => (
+                Scalar(&mut birth.fade[index - 0x2c]),
+                i16::from(actor[index]),
+            ),
+            0x30 => (Scalar(&mut birth.brighten_until), 0),
+            0x31 => (Scalar(&mut birth.fade_from), i16::from(actor[index])),
+            0x8d => (Channel(&mut birth.uv[1]), 0),
+            0xd4 => {
+                let slot = if matches!(actor, Row::Actor(..)) && !matches!(actor[0], 3 | 25) {
+                    actor[index + 3]
+                } else {
+                    actor[index]
+                };
+                (Scalar(&mut birth.model), i16::from(slot))
             }
-            3 if opcode == 3 => (&mut birth.alpha_palette, i16::from(actor[4])),
-            3 => (&mut birth.palette, i16::from(actor[3])),
-            0x10 => (&mut birth.lifetime, row.short(index)),
-            0x12 => (&mut birth.geometry_count, i16::from(actor[index])),
-            0x13 => (&mut birth.phase, i16::from(actor[index])),
-            0x28..=0x2b => (&mut birth.brighten[index - 0x28], i16::from(actor[index])),
-            0x2c..=0x2f => (&mut birth.fade[index - 0x2c], i16::from(actor[index])),
-            0x30 => (&mut birth.brighten_until, 0),
-            0x31 => (&mut birth.fade_from, i16::from(actor[index])),
-            0x8d => (&mut birth.uv[1], 0),
-            0xd4 => (&mut birth.model, i16::from(actor[index])),
             _ => bail!("unsupported effect integer destination {target:#x}"),
         };
-        let initial = slot.unwrap_or_else(|| ValueRange::fixed(f32::from(default)));
-        if inherited && matches!(opcode, 3 | 4) && (8..=14).contains(&target) {
-            let field = BirthField::Uv(((target - 8) / 2) as u8);
-            if accumulate(&mut birth.sums, field, initial, value, opcode == 4) {
-                *slot = None;
-                return Ok(());
-            }
+        if inherited
+            && matches!(opcode, 3 | 4)
+            && (8..=14).contains(&target)
+            && slot.accumulate(value, opcode == 4)
+        {
+            return Ok(());
         }
+        let initial = slot
+            .range()
+            .unwrap_or_else(|| ValueRange::fixed(f32::from(default)));
         let result = match opcode {
             3 | 12 | 4 | 23 => {
                 let sign = if matches!(opcode, 4 | 23) { -1. } else { 1. };
@@ -414,9 +428,8 @@ impl EditState {
                 }
             }
             25 => {
-                ensure!(
-                    initial.min == initial.max && value.min == value.max && value.min != 0.,
-                    "varying effect integer division is unsupported"
+                requirements!("varying effect integer division is unsupported" =>
+                    initial.min == initial.max, value.min == value.max, value.min != 0.
                 );
                 ValueRange::fixed((initial.min / value.min).trunc())
             }
@@ -427,8 +440,7 @@ impl EditState {
             opcode != 3 || target != 3 || (result.min >= 0. && result.max <= 255.),
             "effect alpha palette edit crosses native byte range"
         );
-        *slot = Some(result);
-        Ok(())
+        slot.set(result)
     }
 }
 
@@ -500,9 +512,8 @@ impl NativeBank<'_> {
         let blend_ticks = u8::try_from(half(8)?)?;
         let speed = half(10)?;
         let repeat = half(12)?;
-        ensure!(
-            matches!(repeat, 0 | 8) && half(14)? == 0,
-            "unsupported effect animation control"
+        requirements!("unsupported effect animation control" =>
+            matches!(repeat, 0 | 8), half(14)? == 0
         );
         let animation = ModelAnimation {
             model,
@@ -522,17 +533,17 @@ impl NativeBank<'_> {
 
     pub(super) fn birth_edits(
         &self,
-        actor: &[u8],
+        actor: &Row<'_>,
         pointer: u16,
         birth: &mut ParticleBirth,
         state: &mut EditState,
         inherited: bool,
-    ) -> Result<(Option<u8>, Option<u8>)> {
+    ) -> Result<(Option<ParticleBlend>, Option<u8>)> {
         let (mut blend, mut palette) = (None, None);
         if pointer == 0 {
             return Ok((blend, palette));
         }
-        let row = Row(actor);
+        let row = actor;
         let mut at = usize::from(pointer);
         // Only a leading byte assignment selects the draw's blend or palette.
         while dol::u16(&self.modifiers, at)? == 10
@@ -540,8 +551,11 @@ impl NativeBank<'_> {
         {
             let value = u8::try_from(dol::u16(&self.modifiers, at + 4)?)?;
             if target == 1 {
-                ensure!(value <= 1, "unsupported effect blend");
-                blend = Some(value);
+                blend = Some(match value {
+                    0 => ParticleBlend::Alpha,
+                    1 => ParticleBlend::Additive,
+                    _ => bail!("unsupported effect blend"),
+                });
             } else {
                 palette = Some(value);
             }
@@ -558,7 +572,7 @@ impl NativeBank<'_> {
                         opcode != 25 || (0x2c..=0x2f).contains(&target),
                         "unsupported effect integer division destination"
                     );
-                    state.integer(&row, birth, opcode, target, half(4)?, inherited)?;
+                    state.integer(row, birth, opcode, target, half(4)?, inherited)?;
                 }
                 1 => {
                     let target = half(2)?;
@@ -566,22 +580,21 @@ impl NativeBank<'_> {
                         let offset = target + axis * 4;
                         let value = f32::from_bits(word(4 + usize::from(axis) * 4)?);
                         ensure!(value.is_finite(), "non-finite effect vector modifier");
-                        state.scalar(&row, birth, at, opcode, offset, ValueRange::fixed(value))?;
+                        state.scalar(row, birth, at, opcode, offset, ValueRange::fixed(value))?;
                     }
                 }
                 7 | 8 | 11 | 13..=15 => {
                     let target = half(2)?;
                     if opcode == 7 && target == 0x80 {
-                        ensure!(
-                            actor[0] == 4
-                                && row.word(20) & 0x4000_0000 != 0
-                                && word(8)? == 0
-                                && f32::from_bits(word(4)?).is_finite(),
-                            "unsupported owner-bone auxiliary scalar"
+                        requirements!("unsupported owner-bone auxiliary scalar" =>
+                            actor[0] == 4,
+                            row.word(20) & 0x4000_0000 != 0,
+                            word(8)? == 0,
+                            f32::from_bits(word(4)?).is_finite()
                         );
                     } else {
                         let value = state.operand(data, opcode, birth)?;
-                        state.scalar(&row, birth, at, opcode, target, value)?;
+                        state.scalar(row, birth, at, opcode, target, value)?;
                     }
                 }
                 9 => {
@@ -593,7 +606,10 @@ impl NativeBank<'_> {
                         _ => bail!("unsupported effect polar destination {target:#x}"),
                     };
                     *slot = Some(spread);
-                    *vector = [None; 3];
+                    // Polar edits reset direct assignments but keep accumulated terms.
+                    for axis in vector {
+                        axis.take_if(|parameter| matches!(parameter, Parameter::Value(_)));
+                    }
                 }
                 18 => {
                     let channels = match half(2)? {
@@ -608,11 +624,8 @@ impl NativeBank<'_> {
                     }
                 }
                 21 => {
-                    let flags = word(4)?;
-                    ensure!(
-                        flags & !0x10400020 == 0,
-                        "unsupported effect modifier flags"
-                    );
+                    native!(flags = word(4)? =>
+                        flags & !0x10400020 == 0, "unsupported effect modifier flags");
                     if flags & 0x20 != 0 {
                         ensure!(actor[0] == 18, "effect depth modifier requires a ribbon");
                         birth.ribbon_depth = true;
@@ -621,20 +634,18 @@ impl NativeBank<'_> {
                     birth.element_tint |= flags & 0x400000 != 0;
                 }
                 22 => {
-                    ensure!(
-                        actor[0] == 3 && row.word(20) & 0x20 != 0,
-                        "effect animation requires program-owned model playback"
-                    );
-                    ensure!(
-                        birth
-                            .animation
-                            .replace(Self::model_animation(data)?)
-                            .is_none(),
-                        "duplicate effect animation start"
-                    );
+                    requirements! {
+                        "effect animation requires program-owned model playback" =>
+                            actor[0] == 3, row.word(20) & 0x20 != 0;
+                        "duplicate effect animation start" =>
+                            birth
+                                .animation
+                                .replace(Self::model_animation(data)?)
+                                .is_none();
+                    }
                 }
                 26 => {
-                    birth.animation = Some(state.held_frame(data, &row)?);
+                    birth.animation = Some(state.held_frame(data, row)?);
                 }
                 _ => bail!("unsupported effect modifier opcode {opcode}"),
             }
@@ -644,9 +655,8 @@ impl NativeBank<'_> {
             let model = birth
                 .model
                 .get_or_insert(ValueRange::fixed(f32::from(actor[212])));
-            ensure!(
-                model.min == f32::from(animation.model) && model.max == model.min,
-                "effect animation selects a different model"
+            requirements!("effect animation selects a different model" =>
+                model.min == f32::from(animation.model), model.max == model.min
             );
         }
         state.draws += i64::from(birth.random_draws);
@@ -670,9 +680,8 @@ impl NativeBank<'_> {
                 );
                 return Ok(());
             }
-            ensure!(
-                matches!(opcode, 7 | 8 | 14 | 30) && dol::u32(data, 8)? == 0,
-                "unsupported delayed effect motion edit"
+            requirements!("unsupported delayed effect motion edit" =>
+                matches!(opcode, 7 | 8 | 14 | 30), dol::u32(data, 8)? == 0
             );
             let target = dol::u16(data, 2)?;
             let value = f32::from_bits(dol::u32(data, 4)?);

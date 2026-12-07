@@ -111,7 +111,7 @@ pub(crate) fn media(
     roles: &std::collections::BTreeSet<super::links::Role>,
 ) -> Result<StreamReader> {
     if let Some(clock) = entry.silence() {
-        clock.validate()?;
+        clock.validate_speech()?;
         let mut output = Cursor::new(Vec::new());
         let mut writer = flac::Writer::new(&mut output, clock.channels, clock.sample_rate)?;
         let mut frames = clock.frames as usize;

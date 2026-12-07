@@ -24,14 +24,12 @@ impl Party {
         self.game_clears = self.game_clears.min(MAX_GAME_CLEARS);
         self.battles.recover();
 
-        let mut items = std::mem::take(&mut self.items);
-        items.retain(|id, count| {
-            if let Some(item) = data.items.get(id) {
-                *count = (*count).min(self.item_limit(item));
+        self.items.retain(|id, count| {
+            if let Some(item) = data.rules.items.get(id) {
+                *count = (*count).min(self.new_game_plus.item_limit(item));
             }
             *count != 0
         });
-        self.items = items;
         self.recent_items.truncate(32);
         if let Some(modifier) = &mut self.encounter_modifier {
             modifier.remaining = modifier.remaining.min(EncounterModifier::DURATION);
@@ -52,9 +50,6 @@ impl Party {
             member.technique_balance = member
                 .technique_balance
                 .clamp(-MAX_TECHNIQUE_BALANCE, MAX_TECHNIQUE_BALANCE);
-            for (stat, limit) in member.base_stats.iter_mut().zip(BASE_STAT_LIMITS) {
-                *stat = (*stat).min(limit);
-            }
             for mastery in member.cooking.values_mut() {
                 *mastery = (*mastery).min(MAX_COOKING_MASTERY);
             }

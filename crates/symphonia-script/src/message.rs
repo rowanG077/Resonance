@@ -139,7 +139,7 @@ pub fn parse_with_encoding(
     Ok(messages)
 }
 
-/// A complete validated table of big-endian byte offsets relative to its region.
+/// Validated byte offsets relative to their message region.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OffsetTable {
     pub entry_bytes: usize,
@@ -147,6 +147,11 @@ pub struct OffsetTable {
 }
 
 impl OffsetTable {
+    /// Source archives can store the same table with little-endian entries.
+    pub fn little_endian(region: &[u8], width: usize) -> Option<Self> {
+        offsets(region, width, true)
+    }
+
     /// Aliased slots share a single body and its source locations.
     pub fn bodies(
         &self,
@@ -174,12 +179,7 @@ pub fn offset_table(region: &[u8]) -> Result<Option<OffsetTable>, MessageError> 
     }
     [4, 2]
         .into_iter()
-        .find_map(|entry_bytes| {
-            offsets(region, entry_bytes).map(|offsets| OffsetTable {
-                entry_bytes,
-                offsets,
-            })
-        })
+        .find_map(|width| offsets(region, width, false))
         .map(Some)
         .ok_or(MessageError::Table)
 }
@@ -195,11 +195,6 @@ pub struct ControlRange {
 pub struct SourceRanges {
     pub text: Vec<std::ops::Range<usize>>,
     pub controls: Vec<ControlRange>,
-}
-
-/// Contiguous text byte ranges in valid bodies; aliased entries share ranges.
-pub fn text_ranges(region: &[u8], table: &OffsetTable) -> Vec<std::ops::Range<usize>> {
-    source_ranges(region, table).text
 }
 
 /// Source locations validated by the same parser as the runtime message tokens.
@@ -226,13 +221,15 @@ pub fn source_ranges_with_encoding(
     ranges
 }
 
-fn offsets(region: &[u8], width: usize) -> Option<Vec<usize>> {
+fn offsets(region: &[u8], width: usize, little: bool) -> Option<OffsetTable> {
     let read = |at: usize| -> Option<usize> {
-        let bytes = region.get(at..at + width)?;
-        Some(if width == 4 {
-            u32::from_be_bytes(bytes.try_into().ok()?) as usize
-        } else {
-            u16::from_be_bytes(bytes.try_into().ok()?) as usize
+        let bytes = region.get(at..)?.get(..width)?;
+        Some(match (width, little) {
+            (4, true) => u32::from_le_bytes(bytes.try_into().ok()?) as usize,
+            (4, false) => u32::from_be_bytes(bytes.try_into().ok()?) as usize,
+            (2, true) => u16::from_le_bytes(bytes.try_into().ok()?) as usize,
+            (2, false) => u16::from_be_bytes(bytes.try_into().ok()?) as usize,
+            _ => return None,
         })
     };
     let size = read(0)?;
@@ -248,7 +245,10 @@ fn offsets(region: &[u8], width: usize) -> Option<Vec<usize>> {
         }
         result.push(value);
     }
-    Some(result)
+    Some(OffsetTable {
+        entry_bytes: width,
+        offsets: result,
+    })
 }
 
 fn flush(bytes: &mut Vec<u8>, tokens: &mut Vec<Token>, encoding: TextEncoding) {

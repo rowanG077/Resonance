@@ -5,60 +5,49 @@ use symphonia_constants::ActorBehavior;
 
 mod enemy;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Behavior {
-    Stationary,
-    /// Field enemies have their own decisions, independent of NPC roaming.
-    Enemy(u8),
-    Wander,
-    WanderNearHome,
-    FollowPath,
-    RandomPath,
-    WatchPlayer,
-    ApproachPlayer,
-    Player,
-    ChasePlayer,
-    AnchoredToPlayer,
-    /// An unassigned movement selector leaves movement entirely to scripts.
-    ScriptOnly(u8),
+// Only these native selectors have NPC decisions. Preserve all remaining
+// selectors for scripts, including known IDs with no automatic behavior.
+macro_rules! behaviors {
+    ($($npc:ident),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum Behavior {
+            Stationary,
+            /// Field enemies have their own decisions, independent of NPC roaming.
+            Enemy(u8),
+            $($npc,)*
+            /// An unassigned movement selector leaves movement entirely to scripts.
+            ScriptOnly(u8),
+        }
+        impl From<u8> for Behavior {
+            fn from(code: u8) -> Self {
+                match ActorBehavior::try_from(code) {
+                    Ok(ActorBehavior::Stationary) => Self::Stationary,
+                    $(Ok(ActorBehavior::$npc) => Self::$npc,)*
+                    _ => Self::ScriptOnly(code),
+                }
+            }
+        }
+        impl Behavior {
+            pub fn code(self) -> u8 {
+                match self {
+                    Self::Stationary | Self::Enemy(_) => ActorBehavior::Stationary.raw(),
+                    $(Self::$npc => ActorBehavior::$npc.raw(),)*
+                    Self::ScriptOnly(code) => code,
+                }
+            }
+        }
+    };
 }
+
+behaviors! {
+    Wander, WanderNearHome, FollowPath, RandomPath, WatchPlayer, ApproachPlayer,
+    Player, ChasePlayer, AnchoredToPlayer,
+}
+
 impl Behavior {
     pub(crate) fn enemy(mode: u8) -> Self {
         Self::Enemy(if mode <= 6 { mode } else { 2 })
-    }
-
-    pub fn code(self) -> u8 {
-        match self {
-            Self::Stationary | Self::Enemy(_) => ActorBehavior::Stationary.raw(),
-            Self::Wander => ActorBehavior::Wander.raw(),
-            Self::WanderNearHome => ActorBehavior::WanderNearHome.raw(),
-            Self::FollowPath => ActorBehavior::FollowPath.raw(),
-            Self::WatchPlayer => ActorBehavior::WatchPlayer.raw(),
-            Self::ApproachPlayer => ActorBehavior::ApproachPlayer.raw(),
-            Self::Player => ActorBehavior::Player.raw(),
-            Self::RandomPath => ActorBehavior::RandomPath.raw(),
-            Self::ChasePlayer => ActorBehavior::ChasePlayer.raw(),
-            Self::AnchoredToPlayer => resonance_content::field::ANCHORED_PLAYER_BEHAVIOR,
-            Self::ScriptOnly(code) => code,
-        }
-    }
-}
-impl From<u8> for Behavior {
-    fn from(value: u8) -> Self {
-        match ActorBehavior::try_from(value) {
-            Ok(ActorBehavior::Stationary) => Self::Stationary,
-            Ok(ActorBehavior::Wander) => Self::Wander,
-            Ok(ActorBehavior::WanderNearHome) => Self::WanderNearHome,
-            Ok(ActorBehavior::FollowPath) => Self::FollowPath,
-            Ok(ActorBehavior::RandomPath) => Self::RandomPath,
-            Ok(ActorBehavior::WatchPlayer) => Self::WatchPlayer,
-            Ok(ActorBehavior::ApproachPlayer) => Self::ApproachPlayer,
-            Ok(ActorBehavior::Player) => Self::Player,
-            Ok(ActorBehavior::ChasePlayer) => Self::ChasePlayer,
-            Ok(ActorBehavior::AnchoredToPlayer) => Self::AnchoredToPlayer,
-            _ => Self::ScriptOnly(value),
-        }
     }
 }
 
@@ -70,34 +59,24 @@ pub enum Activity {
     Walk,
 }
 
+scene_state! {
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Autonomy {
-    pub behavior: Behavior,
-    pub speed: f32,
-    pub home: [f32; 3],
-    pub radius: f32,
-    pub activity: Activity,
+    pub behavior: Behavior = behavior,
+    pub speed: f32 = speed,
+    pub home: [f32; 3] = home,
+    pub radius: f32 = 600.,
+    pub activity: Activity = Activity::Select,
     pub remaining: i32,
     pub initialized: bool,
-    pub floor_available: bool,
+    pub floor_available: bool = true,
     #[serde(default)]
     pub conversing: bool,
 }
+pub fn new(behavior: Behavior, speed: f32, home: [f32; 3]) -> Self;
+}
 impl Autonomy {
-    pub fn new(behavior: Behavior, speed: f32, home: [f32; 3]) -> Self {
-        Self {
-            behavior,
-            speed,
-            home,
-            radius: 600.,
-            activity: Activity::Select,
-            remaining: 0,
-            initialized: false,
-            floor_available: true,
-            conversing: false,
-        }
-    }
     fn select(&mut self, activity: Activity) {
         self.activity = activity;
         self.initialized = false;
@@ -479,7 +458,6 @@ mod path_tests {
         for _ in 0..8 {
             actor.step_autonomy(true, false, None, &mut random, &mut |_| true, 1.);
         }
-        assert!(actor.path.reverse);
-        assert_eq!(actor.position[0], 4.);
+        resonance_content::observe!(actor.path.reverse, actor.position[0] => 4.);
     }
 }

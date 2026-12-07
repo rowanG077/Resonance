@@ -15,7 +15,7 @@ scenarios! {
     martel_golem_scene_precedes_the_ring_pickup(s = MARTEL_START.playable(308)?) {
         {
             let altar = s.world().actors.get(&106).context("ring on the altar")?;
-            let item = native::<resonance_content::items::Entry>(ring::ITEM.into())?;
+            let item = s.namespace()?.native_key::<resonance_content::items::Entry>(ring::ITEM.into())?;
         } => [
             s.story_progress()? => 104_000,
             !s.party().items.contains_key(&item),
@@ -33,13 +33,13 @@ scenarios! {
             // Start by the exit. The door opens through ordinary movement.
             s.place_player([2252., 1000., 0.], 180.);
             s.until(directional([0., 1.]), |s| Ok(s.target_field().is_some()))?;
-            s.follow_transition(&assets_root()?)?;
-        } => [s.field.field => native_field(268)?];
+            s.follow_transition()?;
+        } => [s.field.field => s.namespace()?.native_key(268)?];
         {
             s.advance_until(|field| {
                 let w = &field.events.world;
                 w.actors.get(&3004).and_then(|a| a.enemy.as_ref()).is_some_and(|e| e.pause_ticks == -1)
-                    && w.billboards.values().any(|e| e.recipe == 42)
+                    && w.effects.billboards.values().any(|e| e.recipe == 42)
             })?;
         } => [s.enemy(3004).stun_effect() => Some(StunEffect::Electric)];
         {
@@ -66,12 +66,12 @@ scenarios! {
     asgard_kvar_preparation_can_restore_a_party_with_empty_slots(s = ASGARD_RANCH.playable(213)?) {
         {
             s.exit(6001, false)?;
-            s.follow_transition(&assets_root()?)?;
-        } => [s.field.field => native_field(214)?];
+            s.follow_transition()?;
+        } => [s.field.field => s.namespace()?.native_key(214)?];
         {
             s.regain_control()?;
             s.exit(6001, true)?;
-        } => [mission(s, 0xe0) => 3100, s.target_field() => Some(&native_field(211)?),
+        } => [mission(s, 0xe0) => 3100, s.target_field() => Some(&s.namespace()?.native_key(211)?),
               !s.party().formation.is_empty()];
     }
 
@@ -102,7 +102,7 @@ scenarios! {
         s = BASE_GENERATOR.story(2_405_000).enter(416)?
     ) {
         {
-            s.advance_until(|f| f.events.world.billboards.values().any(|e| e.recipe == 52))?;
+            s.advance_until(|f| f.events.world.effects.billboards.values().any(|e| e.recipe == 52))?;
             s.advance_until(|f| f.player_has_control() && mission(f, 0x40) == 10_001_000)?;
         } => [s.events.exploration_error.is_none()];
     }
@@ -132,7 +132,7 @@ scenarios! {
             let choice = &s.world().choices[&0];
         } => [choice.selection.lines().unwrap().selected_line => 1, !choice.operation.is_pending()];
         {
-            let reward = native::<resonance_content::items::Entry>(390)?;
+            let reward = s.namespace()?.native_key::<resonance_content::items::Entry>(390)?;
             let count = s.party().items.get(&reward).copied().unwrap_or(0);
             approach(s, [364., -852., 0.], 180.);
             s.press(Button::Accept)?;
@@ -158,10 +158,10 @@ scenarios! {
             s.story_progress()? => 20_308_000,
             party.formation.len() => 8,
             party.formation.iter().all(|key| party.member(key).is_some()),
-            party.field_leader => Some(native(1)?),
+            party.field_leader => Some(s.namespace()?.native_key(1)?),
         ];
         {
-            s.follow_transition(&assets_root()?)?;
+            s.follow_transition()?;
             let mut saw_movie = false;
             s.replay(|f| {
                 saw_movie |= f.world().movie.is_some();
@@ -226,7 +226,7 @@ scenarios! {
             let (mut saw_column, mut saw_remiel) = (false, false);
             s.replay(|f| {
                 let w = f.world();
-                let column = w.model_particles.values().any(|p| p.resource == light);
+                let column = w.effects.model_particles.values().any(|p| p.resource == light);
                 saw_column |= column;
                 saw_remiel |= w.actors.get(&1000).is_some_and(|a| a.visible && a.position[2] < 1300.);
                 assert!(!(saw_remiel && column), "Balacruf light column outlived its event");
@@ -241,16 +241,15 @@ scenarios! {
         {
             // The defeated Magnius scene writes 6100 without changing the story stage.
             let mut visited = vec![s.field.field.clone()];
-            let root = assets_root()?;
             s.replay(|f| {
                 if f.target_field().is_some() {
-                    f.follow_transition(&root)?;
+                    f.follow_transition()?;
                     visited.push(f.field.field.clone());
                 }
                 Ok(f.world().world_transition.is_some())
             })?;
         } => [
-            visited => [native_field(198)?, native_field(207)?, native_field(198)?],
+            visited => [s.namespace()?.native_key(198)?, s.namespace()?.native_key(207)?, s.namespace()?.native_key(198)?],
             mission(s, 0xb8) => 8000, s.events.exploration_error.is_none(),
         ];
     }

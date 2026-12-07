@@ -1,9 +1,23 @@
 //! Byte-only texture encoding. No filesystem, process, clock, or thread services.
 
-use crate::gpu::{BLOCK_BYTES, is_bc7};
 pub use ktx2::Format;
 use ktx2::{Header, Index, LevelIndex, SupercompressionScheme, dfd};
 use structured_zstd::encoding::{CompressionLevel, compress_slice_to_vec};
+
+// Every accepted storage format has a linear and an sRGB counterpart.
+pub(crate) const RGBA: [Format; 2] = [Format::R8G8B8A8_UNORM, Format::R8G8B8A8_SRGB];
+pub(crate) const BC7: [Format; 2] = [Format::BC7_UNORM_BLOCK, Format::BC7_SRGB_BLOCK];
+pub(crate) const BLOCK_BYTES: usize = 16;
+pub(crate) const ZSTD: Option<SupercompressionScheme> = Some(SupercompressionScheme::Zstandard);
+
+/// Return the storage family and its transfer-function index.
+pub(crate) fn profile(format: Option<Format>) -> Option<([Format; 2], usize)> {
+    let format = format?;
+    let family = [RGBA, BC7]
+        .into_iter()
+        .find(|pair| pair.contains(&format))?;
+    Some((family, usize::from(format == family[1])))
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum EncodeError {
@@ -31,18 +45,11 @@ pub fn encode_rgba8(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, E
 /// Declare sampling transfer for an encoded RGBA8/BC7 image. Stored pixel and
 /// mip payloads are unchanged; both the Vulkan format and DFD describe the choice.
 pub fn with_transfer(mut bytes: Vec<u8>, srgb: bool) -> Result<Vec<u8>, EncodeError> {
-    let invalid = EncodeError::BlockFormat;
-    let chunk = bytes
-        .first_chunk::<{ Header::LENGTH }>()
-        .ok_or(EncodeError::BlockFormat)?;
-    let mut header = Header::from_bytes(chunk).map_err(|_| invalid)?;
-    let format = match header.format {
-        Some(Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB) => {
-            [Format::R8G8B8A8_UNORM, Format::R8G8B8A8_SRGB]
-        }
-        Some(format) if is_bc7(format) => [Format::BC7_UNORM_BLOCK, Format::BC7_SRGB_BLOCK],
-        _ => return Err(EncodeError::BlockFormat),
-    }[srgb as usize];
+    use EncodeError::BlockFormat;
+    let chunk = bytes.first_chunk().ok_or(BlockFormat)?;
+    let mut header = Header::from_bytes(chunk).map_err(|_| BlockFormat)?;
+    let (family, _) = profile(header.format).ok_or(BlockFormat)?;
+    let format = family[srgb as usize];
     let descriptor = descriptor(format)?;
     if header.index.dfd_byte_length as usize != descriptor.len() + 4 {
         return Err(EncodeError::BlockFormat);
@@ -59,13 +66,7 @@ pub fn with_transfer(mut bytes: Vec<u8>, srgb: bool) -> Result<Vec<u8>, EncodeEr
 
 /// Preserve supplied mip pixels exactly, without filtering or generating levels.
 pub fn encode_levels(width: u32, height: u32, pixels: &[&[u8]]) -> Result<Vec<u8>, EncodeError> {
-    encode(
-        width,
-        height,
-        pixels,
-        Format::R8G8B8A8_UNORM,
-        Some(SupercompressionScheme::Zstandard),
-    )
+    encode(width, height, pixels, RGBA[0], ZSTD)
 }
 
 /// Uncompressed RGBA for an adapter without BC7, including the original mip chain.
@@ -74,12 +75,12 @@ pub fn encode_raw_levels(
     height: u32,
     levels: &[&[u8]],
 ) -> Result<Vec<u8>, EncodeError> {
-    encode(width, height, levels, Format::R8G8B8A8_UNORM, None)
+    encode(width, height, levels, RGBA[0], None)
 }
 
 /// Store GPU-ready BC7 blocks directly, without CPU supercompression.
 pub fn encode_bc7(width: u32, height: u32, levels: &[&[u8]]) -> Result<Vec<u8>, EncodeError> {
-    encode(width, height, levels, Format::BC7_UNORM_BLOCK, None)
+    encode(width, height, levels, BC7[0], None)
 }
 
 fn descriptor(format: Format) -> Result<Vec<u8>, EncodeError> {
@@ -89,7 +90,7 @@ fn descriptor(format: Format) -> Result<Vec<u8>, EncodeError> {
 
 // Validate the chain before encoding any level. Emit each mip directly into
 // its final location, retaining at most one compressed payload at a time.
-fn encode(
+pub(crate) fn encode(
     width: u32,
     height: u32,
     levels: &[&[u8]],
@@ -105,7 +106,7 @@ fn encode(
     }
     for (index, pixels) in levels.iter().enumerate() {
         let [w, h] = crate::texture::mip(width, height, index);
-        if is_bc7(format) {
+        if BC7.contains(&format) {
             let blocks = u64::from(w.div_ceil(4)) * u64::from(h.div_ceil(4));
             if blocks.checked_mul(BLOCK_BYTES as u64) != Some(pixels.len() as u64) {
                 return Err(BlockFormat);
@@ -150,7 +151,7 @@ fn encode(
     bytes[..Header::LENGTH].copy_from_slice(&header.as_bytes());
     let alignment = match scheme {
         Some(_) => 1,
-        None if is_bc7(format) => BLOCK_BYTES,
+        None if BC7.contains(&format) => BLOCK_BYTES,
         None => 4,
     };
     for index in (0..levels.len()).rev() {

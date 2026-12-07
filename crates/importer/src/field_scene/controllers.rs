@@ -41,11 +41,9 @@ impl Callback<'_> {
             [0x66, 0x8b, ..] | [0x0f, 0xb7, ..] => 3,
             _ => bail!("expected a UV setting at {:#x}", self.address + offset),
         };
-        let addr = word(row, at)?;
-        ensure!(
+        native!(le row; addr: u32 @ at =>
             (0xad4a9c..0xad4abc).contains(&addr) && addr % 4 == 0,
-            "unknown UV setting {addr:#x}"
-        );
+                "unknown UV setting {addr:#x}");
         Ok(((addr - 0xad4a9c) / 4) as u8)
     }
 
@@ -110,19 +108,19 @@ fn scroll(u: f32, v: f32) -> Result<TextureMotion> {
         value > 1.
     });
     ensure!(ticks.is_some(), "field texture scroll never wraps");
-    Ok(Scroll {
-        velocity: [u, v],
+    Ok(linear([u, v], ticks))
+}
+
+fn linear(velocity: [f32; 2], restart_ticks: Option<u32>) -> TextureMotion {
+    Scroll {
+        velocity,
         wave: None,
-        restart_ticks: ticks,
-    })
+        restart_ticks,
+    }
 }
 
 fn flow(divisor: f32) -> TextureMotion {
-    Scroll {
-        velocity: [0., -divisor.recip()],
-        wave: None,
-        restart_ticks: None,
-    }
+    linear([0., -divisor.recip()], None)
 }
 
 fn drift(speed: f32) -> Result<TextureMotion> {
@@ -171,53 +169,12 @@ impl Callback<'_> {
         })
     }
 
-    fn layer_scrolls(&self, tracks: &mut Vec<Track>) -> Result<()> {
-        let address = self.address;
-        let callback = self;
-        let n = |at| callback.number(at);
-        let s = |at| callback.setting(at);
-        let third = || Fixed(scenery_actor(2));
-        let mut add =
-            |actor, texture, clock, motion| tracks.push(track(actor, texture, clock, motion));
-        match address {
-            // The helper applies three scrolls to the layer, or to each live actor.
-            0x4eba60 | 0x4ebbb0 | 0x4ebc40 => {
-                if address != 0x4ebbb0 {
-                    add(third(), s(0x8d)?, Field, scroll(0., -n(0x7d)?)?);
-                }
-                if address != 0x4ebc40 {
-                    let helper = callback.helper(if address == 0x4eba60 { 0x131 } else { 0x7e })?;
-                    for (slot, speed) in [(0xf, 0x16), (0xcf, 0x16), (0x156, 0x15d)] {
-                        add(
-                            third(),
-                            helper.setting(slot)?,
-                            Field,
-                            scroll(0., -helper.number(speed)?)?,
-                        );
-                    }
-                }
-            }
-            0x4ebd80 => {
-                let actors = vec![s(0x6e)?, s(0x9c)?];
-                let helper = callback.helper(0x97)?;
-                for actor in &actors {
-                    for (slot, speed) in [(0x2a, 0xc), (0xcc, 0xc), (0x170, 0x154)] {
-                        let clock = SharedActors {
-                            actors: actors.clone(),
-                        };
-                        add(
-                            actor.clone(),
-                            helper.setting(slot)?,
-                            clock,
-                            scroll(0., -helper.number(speed)?)?,
-                        );
-                    }
-                }
-            }
-            _ => {}
-        }
-
-        Ok(())
+    /// Each helper applies a bank of vertical UV scrolls to a whole layer
+    /// or to each live actor. Read the parameters once per helper.
+    fn scrolls(&self, rows: &[(u32, u32)], sign: f32) -> Result<Vec<(RenderValue, TextureMotion)>> {
+        read_rows(rows, |&(slot, speed)| {
+            Ok((self.setting(slot)?, scroll(0., sign * self.number(speed)?)?))
+        })
     }
 }
 
@@ -354,13 +311,8 @@ pub(super) fn read(image: &PeImage, id: u32, address: u32) -> Result<Vec<Track>>
                 _ => 0x86,
             };
             let helper = callback.helper(site)?;
-            for (slot, speed) in [(0xf, 0x16), (0xcb, 0xb2)] {
-                add(
-                    main(),
-                    helper.setting(slot)?,
-                    Field,
-                    scroll(0., helper.number(speed)?)?,
-                );
+            for (texture, motion) in helper.scrolls(&[(0xf, 0x16), (0xcb, 0xb2)], 1.)? {
+                add(main(), texture, Field, motion);
             }
             if address == 0x4e10a0 {
                 add(third(), s(0xee)?, Field, horizontal(0xa3, 0xd0, 0x119)?);
@@ -416,30 +368,18 @@ pub(super) fn read(image: &PeImage, id: u32, address: u32) -> Result<Vec<Track>>
                 [(Fixed(0), 0x28, 1, 0x31), (literal(0x65)?, 0x3e, 0, 0x47)]
             {
                 let interval = u32::from(image.byte(address + mask)?) + 1;
-                add(
-                    third(),
-                    texture,
-                    EffectPulse {
-                        interval,
-                        phase,
-                        unconditional: true,
-                    },
-                    scroll(-n(speed)?, 0.)?,
-                );
+                let clock = EffectPulse {
+                    interval,
+                    phase,
+                    unconditional: true,
+                };
+                add(third(), texture, clock, scroll(-n(speed)?, 0.)?);
             }
         }
         0x4e2730 => {
             for actor in callback.actors(0x11d, 0x1ae)? {
-                add(
-                    actor.clone(),
-                    s(0x13f)?,
-                    Effect,
-                    Scroll {
-                        velocity: [-n(0x107)?.recip(), 0.],
-                        wave: None,
-                        restart_ticks: None,
-                    },
-                );
+                let motion = linear([-n(0x107)?.recip(), 0.], None);
+                add(actor.clone(), s(0x13f)?, Effect, motion);
                 add(actor, s(0x13f)?, Field, atlas(0xaa, 0xaa, 0x115)?);
             }
             add(s(0x1b7)?, literal(0xc)?, Field, scroll(0., -n(0x1c7)?)?);
@@ -597,12 +537,8 @@ pub(super) fn read(image: &PeImage, id: u32, address: u32) -> Result<Vec<Track>>
             // The first field of the three negates its V offset a second time.
             let reverse = image.word(address + 0x78)?;
             let speed = n(0x82)?;
-            add(
-                second(),
-                s(0x92)?,
-                Field,
-                scroll(0., if id == reverse { speed } else { -speed })?,
-            );
+            let vertical = if id == reverse { speed } else { -speed };
+            add(second(), s(0x92)?, Field, scroll(0., vertical)?);
             add(third(), s(0x146)?, Field, scroll(0., -n(0x14d)?)?);
             for slot in [0x24b, 0x327] {
                 add(third(), s(slot)?, Field, atlas(0x1ff, 0x20d, 0x252)?);
@@ -660,7 +596,37 @@ pub(super) fn read(image: &PeImage, id: u32, address: u32) -> Result<Vec<Track>>
             add(second(), s(0x91)?, Field, scroll(0., -n(0x7d)?)?);
             add(second(), s(0x134)?, Field, scroll(n(0x7d)?, 0.)?);
         }
-        _ => callback.layer_scrolls(&mut tracks)?,
+        0x4eba60 | 0x4ebbb0 | 0x4ebc40 => {
+            if address != 0x4ebbb0 {
+                add(third(), s(0x8d)?, Field, scroll(0., -n(0x7d)?)?);
+            }
+            if address != 0x4ebc40 {
+                let helper = callback.helper(if address == 0x4eba60 { 0x131 } else { 0x7e })?;
+                let rows = [(0xf, 0x16), (0xcf, 0x16), (0x156, 0x15d)];
+                for (texture, motion) in helper.scrolls(&rows, -1.)? {
+                    add(third(), texture, Field, motion);
+                }
+            }
+        }
+        0x4ebd80 => {
+            let actors = vec![s(0x6e)?, s(0x9c)?];
+            let helper = callback.helper(0x97)?;
+            let scrolls = helper.scrolls(&[(0x2a, 0xc), (0xcc, 0xc), (0x170, 0x154)], -1.)?;
+            for actor in &actors {
+                let clock = SharedActors {
+                    actors: actors.clone(),
+                };
+                for (texture, motion) in &scrolls {
+                    add(
+                        actor.clone(),
+                        texture.clone(),
+                        clock.clone(),
+                        motion.clone(),
+                    );
+                }
+            }
+        }
+        _ => {}
     }
     // Tower machinery can be combined with either background controller.
     let machinery = match address {

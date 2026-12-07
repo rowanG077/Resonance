@@ -2,8 +2,8 @@
 use super::{ActionResources, EffectResource};
 use anyhow::{Context, Result};
 use resonance_battle::{
-    PreparedSpell, RecoveryBenefit, SpellBenefit, SpellEffect, SpellEffectPlacement, SpellOrigin,
-    SpellPolicy, SpellRecovery,
+    PreparedSpell, RecoveryBenefit, SpellEffect, SpellEffectPlacement, SpellOrigin, SpellPolicy,
+    SpellRecovery,
 };
 use resonance_content::{
     battle_effect::Tints,
@@ -32,13 +32,13 @@ pub fn prepare(
         SupportBenefit::Inspect { scan_effect } => {
             // The lens helper and the scan each attach an effect.
             prepared.effects.push(SpellEffect {
-                at: rule.at,
-                appearance: resources.effect_member(bank, scan_effect)?,
+                tick: rule.at,
+                member: resources.effect_member(bank, scan_effect)?,
                 placement: SpellEffectPlacement::TargetCenter,
                 deferred: true,
-                captured_heading_offset: None,
+                heading_offset: None,
             });
-            SpellBenefit::Scan { location: true }
+            RecoveryBenefit::Scan { location: true }
         }
         SupportBenefit::Charge {
             amount,
@@ -49,7 +49,7 @@ pub fn prepare(
                 appearance: effect,
                 apex,
                 speed,
-                benefit: RecoveryBenefit::Tp { amount }.into(),
+                benefit: RecoveryBenefit::Tp { amount },
             };
             return Ok(prepared);
         }
@@ -58,9 +58,9 @@ pub fn prepare(
             tint = tints
                 .and_then(|tints| tints.effect(element as usize + 1))
                 .context("missing enchantment colors")?;
-            SpellBenefit::Enchant { element, duration }
+            resonance_content::battle_conditions::Buff::Enchant { element, duration }.into()
         }
-        SupportBenefit::Recovery(benefit) => benefit.into(),
+        SupportBenefit::Recovery(benefit) => benefit,
     };
     prepared.aid_response = rule.aid_response;
     prepared.recovery.push(SpellRecovery {
@@ -103,15 +103,8 @@ fn changing_a_benefit_keeps_its_effect_and_aim() -> Result<()> {
             (benefit["kind"].as_str(), pulse.benefits.as_slice()),
             (
                 Some("resurrect"),
-                [SpellBenefit::Recovery(RecoveryBenefit::Resurrect {
-                    percent: 30
-                })]
-            ) | (
-                Some("revive"),
-                [SpellBenefit::Recovery(RecoveryBenefit::Revive {
-                    fallen_hp: 5
-                })]
-            )
+                [RecoveryBenefit::Resurrect { percent: 30 }]
+            ) | (Some("revive"), [RecoveryBenefit::Revive { fallen_hp: 5 }])
         ));
         assert_eq!(pulse.targets, RecoveryTargets::OpponentTarget);
         assert_eq!(pulse.effect.unwrap().0.resource, ResourceId(2));

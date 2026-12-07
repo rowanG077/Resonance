@@ -488,14 +488,19 @@ A local spell's timed `benefits`, a scene's `recovery[0].benefits`, and an
 ordinary support spell's `benefit` use the same operations. For example,
 append `{"kind":"haste","percent":20,"updates":180}` to Fairy Circle's
 benefits or give a local spell `{"kind":"tp","amount":10}` at its
-release tick. An `hp` benefit defaults to `lucky: true`. Use `cleanse`
-for ailments and temporary item boosts, or `cure_all` to remove blessings
-as well. A `stat` benefit with `condition: "magic_attack_up"` uses
+release tick. An `hp` benefit defaults to `lucky: true`. A `stat` benefit
+with `condition: "magic_attack_up"` uses
 `percent` as a bonus to magic damage. Imported spells use 20 to match
 Steam's multiplier. The support spell format also handles inspection, enchantments
 and transferring TP to another character. An enchantment needs a
 `rules.element` on each arte that uses the action. A `restore` benefit
 takes a percentage from 1 through 100.
+
+Items and spells accept the same `cure` and `grant` operations. To remove
+ailments and temporary item boosts, use
+`{"kind":"cure","scope":"ailments"}`. Use the `all` scope to remove
+blessings as well. Choose `physical` for Panacea Bottle or `anti_magic`
+for Remedy Bottle.
 
 A local spell needs at least one projectile, effect, benefit or sound.
 Keep each list in tick order, starting at zero or later and ending before
@@ -644,7 +649,7 @@ schedule tick 283 for 300 updates.
     {
       "ticks": [30], "duration": 1, "origin": "center",
       "targets": { "kind": "living_allies" },
-      "benefits": [{ "kind": "hp", "percent": 75 }, { "kind": "cleanse" }]
+      "benefits": [{ "kind": "hp", "percent": 75 }, { "kind": "cure", "scope": "ailments" }]
     },
     {
       "ticks": [45], "duration": 1, "origin": "center",
@@ -655,16 +660,20 @@ schedule tick 283 for 300 updates.
 }
 ```
 
-Weak caps the heal. Move `cleanse` first to lift the cap before healing.
-Add or remove individual `stat` entries to choose the boosts. Holy Song's
-`physical_boost` applies its `percent` to attack and defense after ordinary
-stat changes for `duration` updates. `cure` and `barrier` can be used
-independently. Sacrifice sets `defeat_caster` on its schedule. The caster
-loses all HP once, before the earliest pulse of any schedule with that
-flag. You can use `revive_by_distance` without this cost.
+Weak caps the heal. Move `cure` first to lift the cap before healing.
+Add or remove individual `stat` entries to choose the boosts.
+Holy Song grants a `physical_boost` that applies to attack and defense
+after ordinary stat changes. For a 10% boost lasting 600 updates, use
+`{"kind":"grant","buff":{"physical_boost":{"percent":10,"duration":600}}}`.
+You can also grant `physical_barrier` or `magical_barrier` independently
+of a cure. To prevent enemy hit contacts for 120 updates, use
+`{"kind":"grant","buff":{"invulnerable":{"duration":120}}}`.
+Recipients can still act, and periodic damage continues.
 
-`invulnerable` prevents enemy hit contacts for its `duration` in battle
-updates. Recipients can still act, and periodic damage continues.
+Sacrifice sets `defeat_caster` on its schedule. The caster loses all HP
+once, before the earliest pulse of any schedule with that flag. You can
+use `revive_by_distance` without this cost.
+
 Use `stat` with `condition` set to `short_chant` or `long_chant` to change
 the duration of new chants by `percent`. These conditions cancel each
 other. They leave movement, attacks, chants already in progress, and

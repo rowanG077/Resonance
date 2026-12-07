@@ -198,7 +198,7 @@ impl State {
         // Hidden wings retain the encounter's animation phase.
         if let Some(previous) = self.update.replace(frame.update)
             && !frame.clock.feedback_paused()
-            && !frame.paused_actors.contains(&owner)
+            && !frame.paused_actors.contains(owner)
         {
             self.age = self
                 .age
@@ -246,22 +246,12 @@ impl State {
                         phase
                     };
                 }
-                let local = if let Some(motion) = &self.source.motion {
-                    pose::sample(&self.source.skeleton, motion, sample)?
+                let skeleton = &self.source.skeleton;
+                let bones = if let Some(motion) = &self.source.motion {
+                    pose::Palette::sample(skeleton, motion, sample)?
                 } else {
-                    self.source
-                        .skeleton
-                        .bones
-                        .iter()
-                        .map(|bone| pose::sample_bone(bone.bind, None, 0.))
-                        .collect::<Result<Vec<_>>>()?
+                    pose::Palette::bind(skeleton)?
                 };
-                let hidden = pose::hidden_joints(&local);
-                let bones = pose::Palette::new(
-                    &self.source.skeleton,
-                    local.into_iter().map(|bone| bone.value()).collect(),
-                )?
-                .with_hidden(hidden);
                 let mut tint = if self.source.inherit_tint {
                     body.tint
                 } else {
@@ -317,24 +307,22 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{
-        Actor, ActorId, BattleClock, Control, EquipmentAttributes, ModelFrame, PreparedBattle,
-        ResourceId, Side,
-    };
+    use crate::battle::fixtures::actor_id;
+    use resonance_battle::{BattleClock, Control, ModelFrame, ResourceId, Side};
     use resonance_content::animation::{
-        Bone, Channel, Interpolation, Motion, Skeleton, Track, Transform,
+        Interpolation::Linear,
+        Motion, NodeTrack, Skeleton, Transform,
+        fixture::{clip, keys},
     };
+    use resonance_content::observe;
 
     fn fixture() -> Result<(BattleFrame, ModelAccessory)> {
-        let owner = ActorId::from_index(0)?;
-        let actor = Actor::new(
-            Side::Party,
-            Control::Manual,
-            EquipmentAttributes::new(100, 50, Default::default()),
-        );
-        let core = PreparedBattle::new(vec![(actor, Default::default())], Default::default(), 1)?
-            .finish()?;
-        let mut frame = core.snapshot();
+        let owner = actor_id(0);
+        let mut actor = crate::test_support::actor(Side::Party, 100, 50);
+        actor.control = Control::Manual;
+        let mut frame = crate::test_support::prepare_battle([actor])?
+            .finish()?
+            .snapshot();
         frame.models.push(ModelFrame {
             tint: [32, 48, 64, 100],
             world: Mat4::from_scale_rotation_translation(
@@ -355,15 +343,7 @@ mod tests {
                 scale: [2.; 3],
                 ..Default::default()
             },
-            skeleton: Skeleton {
-                bones: vec![Bone {
-                    name: "root".into(),
-                    parent: None,
-                    parent_transform: None,
-                    shadow_bounds: true,
-                    bind: Transform::default(),
-                }],
-            },
+            skeleton: Skeleton::single("root"),
             motion: None,
             style: AccessoryStyle::Ordinary,
             visible: true,
@@ -374,25 +354,14 @@ mod tests {
     }
 
     fn motion() -> Motion {
-        Motion {
-            duration_frames: 30.,
-            tracks: vec![Track {
-                bone: 0,
-                nodes: vec![std::sync::Arc::new(
-                    resonance_content::animation::NodeTrack {
-                        visibility: None,
-                        bind: resonance_content::animation::Transform::default(),
-                        translation: Some(Channel {
-                            times: vec![0., 1.],
-                            interpolation: Interpolation::Linear,
-                            values: vec![[0.; 3], [30., 0., 0.]],
-                        }),
-                        rotation: None,
-                        scale: None,
-                    },
-                )],
+        let translation = keys(Linear, [0., 1.], [[0.; 3], [30., 0., 0.]]);
+        clip(
+            30.,
+            [NodeTrack {
+                translation: Some(translation),
+                ..Default::default()
             }],
-        }
+        )
     }
 
     #[test]
@@ -408,8 +377,10 @@ mod tests {
                 next.models[0].resource = ResourceId(99);
             }
             let (_, predicted) = state.predict(&from, &next)?;
-            assert_eq!(predicted[0].world, current[0].world);
-            assert_eq!(predicted[0].bones, current[0].bones);
+            observe!(format_args!("owner cut replacement={replace}");
+                predicted[0].world => current[0].world;
+                predicted[0].bones => current[0].bones;
+            );
         }
         let mut next = from.clone();
         next.update += 1;
@@ -467,15 +438,14 @@ mod tests {
         frame.update += 2;
         let moved = state.sample(&frame)?.remove(0);
         assert_ne!(moved.bones, initial.bones);
-        assert_eq!(moved.world, initial.world);
-        assert_eq!(moved.world[3][0], 1.);
+        observe!(moved.world => initial.world, moved.world[3][0] => 1.);
         frame.update += 10;
         frame.clock = BattleClock::Held;
         frame.models[0].world = Mat4::from_translation(Vec3::Y * 700.).to_cols_array_2d();
         assert_eq!(state.sample(&frame)?[0].bones, moved.bones);
         frame.update += 1;
         frame.clock = BattleClock::Running;
-        frame.paused_actors.push(state.source.owner);
+        frame.paused_actors.insert(state.source.owner);
         assert_eq!(state.sample(&frame)?[0].bones, moved.bones);
         frame.update += 1;
         frame.paused_actors.clear();
@@ -513,66 +483,62 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn wing_layers_keep_separate_poses_alpha_and_color_scroll() -> Result<()> {
-        let (mut frame, mut source) = fixture()?;
-        source.motion = Some(motion());
-        source.style = AccessoryStyle::EnemyWings;
-        source.inherit_tint = false;
-        source.depth_write = false;
-        let mut state = State::new(source);
-        assert_eq!(state.sample(&frame)?[0].tint[3], 255);
-        frame.models[0].material = resonance_battle::ModelMaterial::RedChannel;
-        frame.update += 24;
-        let poses = state.sample(&frame)?;
-        assert_eq!(poses.len(), 3);
-        assert_eq!(
-            poses.iter().map(|pose| pose.tint[3]).collect::<Vec<_>>(),
-            [111, 191, 111]
-        );
-        assert!(poses.windows(2).all(|pair| pair[0].bones != pair[1].bones));
-        assert!(poses.iter().all(|pose| {
-            pose.material == resonance_battle::ModelMaterial::RedChannel
-                && pose.tint[..3] == [64, 64, 64]
-        }));
-        assert!(
-            poses
-                .iter()
-                .all(|pose| !pose.depth_write && pose.uv == Some((1, [24. * 0.02, 0.])))
-        );
-        Ok(())
-    }
+    resonance_content::scenarios! {
+        setup { let (mut frame, mut source) = fixture()?; }
+        wing_layers_keep_separate_poses_alpha_and_color_scroll {
+            source.motion = Some(motion());
+            source.style = AccessoryStyle::EnemyWings;
+            source.inherit_tint = false;
+            source.depth_write = false;
+            let mut state = State::new(source);
+            assert_eq!(state.sample(&frame)?[0].tint[3], 255);
+            frame.models[0].material = resonance_battle::ModelMaterial::RedChannel;
+            frame.update += 24;
+            let poses = state.sample(&frame)?;
+            observe!(
+                poses.len() => 3,
+                poses.iter().map(|pose| pose.tint[3]).collect::<Vec<_>>() => [111, 191, 111],
+                poses.windows(2).all(|pair| pair[0].bones != pair[1].bones),
+            );
+            assert!(poses.iter().all(|pose| {
+                pose.material == resonance_battle::ModelMaterial::RedChannel
+                    && pose.tint[..3] == [64, 64, 64]
+            }));
+            assert!(
+                poses
+                    .iter()
+                    .all(|pose| !pose.depth_write && pose.uv == Some((1, [24. * 0.02, 0.])))
+            );
+        }
 
-    #[test]
-    fn menu_wings_follow_idle_and_arte_clocks() -> Result<()> {
-        let (mut frame, mut source) = fixture()?;
-        source.motion = Some(motion());
-        source.style = AccessoryStyle::Colette {
-            sparkle_texture: resonance_content::battle_effect::EffectTexture {
-                sampler: Default::default(),
-                images: vec![],
-                palette_sets: vec![],
-            },
-        };
-        let mut state = State::new(source);
-        let mut idle = state.clone();
-        frame.update = 12;
-        let poses = state.sample_menu(&frame)?;
-        assert_eq!(poses.len(), 3);
-        let position = state.sparkles()[0].position;
-        let body = &frame.models[0];
-        assert_eq!(idle.sample_idle(body, 12)?[0].bones, poses[0].bones);
-        assert_eq!(idle.sparkles()[0].position, position);
-        assert_ne!(idle.sample_idle(body, 24)?[0].bones, poses[0].bones);
-        assert_eq!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
-        assert_eq!(state.sparkles()[0].position, position);
-        frame.update = 1;
-        assert_ne!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
-        assert!(state.sparkles().is_empty());
-        frame.update = 12;
-        assert_eq!(state.sample_menu(&frame)?[0].uv, poses[0].uv);
-        assert_eq!(state.sparkles()[0].position, position);
-        Ok(())
+        menu_wings_follow_idle_and_arte_clocks {
+            source.motion = Some(motion());
+            source.style = AccessoryStyle::Colette {
+                sparkle_texture: resonance_content::battle_effect::EffectTexture {
+                    sampler: Default::default(),
+                    images: vec![],
+                    palette_sets: vec![],
+                },
+            };
+            let mut state = State::new(source);
+            let mut idle = state.clone();
+            frame.update = 12;
+            let poses = state.sample_menu(&frame)?;
+            assert_eq!(poses.len(), 3);
+            let position = state.sparkles()[0].position;
+            let body = &frame.models[0];
+            assert_eq!(idle.sample_idle(body, 12)?[0].bones, poses[0].bones);
+            assert_eq!(idle.sparkles()[0].position, position);
+            assert_ne!(idle.sample_idle(body, 24)?[0].bones, poses[0].bones);
+            assert_eq!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
+            assert_eq!(state.sparkles()[0].position, position);
+            frame.update = 1;
+            assert_ne!(state.sample_menu(&frame)?[0].bones, poses[0].bones);
+            assert!(state.sparkles().is_empty());
+            frame.update = 12;
+            assert_eq!(state.sample_menu(&frame)?[0].uv, poses[0].uv);
+            assert_eq!(state.sparkles()[0].position, position);
+        }
     }
 
     #[test]

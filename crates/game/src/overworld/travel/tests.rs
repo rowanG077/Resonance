@@ -3,7 +3,7 @@ use crate::field::tests::timeline;
 use crate::overworld::World;
 use crate::overworld::{
     TileCoordinate,
-    collision::tests::{rectangle, tables},
+    collision::tests::{SETTINGS, rectangle},
 };
 use resonance_content::field::CollisionGroup;
 use resonance_content::overworld::TerrainSurface;
@@ -18,14 +18,12 @@ pub(crate) fn parameters() -> Arc<MovementParameters> {
 }
 pub(crate) fn state(mount: Mount) -> State {
     State {
-        world: World::Sylvarant,
-        position: Position::from_map([3200., 3200., 0.]).unwrap(),
-        heading: 0.,
-        camera_yaw: 0.,
-        alternate_perspective: false,
-        map_display: Default::default(),
         mount,
         altitude: if is_airborne(mount) { 300. } else { 0. },
+        ..State::standing(
+            World::Sylvarant,
+            Position::from_map([3200., 3200., 0.]).unwrap(),
+        )
     }
 }
 pub(crate) fn terrain(surface: TerrainSurface) -> collision::Terrain {
@@ -65,7 +63,7 @@ pub(in crate::overworld) fn terrain_grid(
                     collision::Mesh::new(groups).unwrap(),
                 )
             }),
-        tables(),
+        SETTINGS,
     )
     .unwrap()
 }
@@ -73,7 +71,7 @@ pub(in crate::overworld) fn terrain_grid(
 /// replaced without rebuilding the terrain or copying the event flags.
 struct Route {
     terrain: collision::Terrain,
-    rules: Rules,
+    rules: EncounterTables,
     flags: BTreeSet<u16>,
     rheairds_owned: bool,
     landing_clear: bool,
@@ -83,7 +81,7 @@ impl Route {
     fn new(surface: TerrainSurface, flags: impl Into<BTreeSet<u16>>, rheairds_owned: bool) -> Self {
         Self {
             terrain: terrain(surface),
-            rules: Rules::new(crate::overworld::tests::tables()).unwrap(),
+            rules: EncounterTables::try_from(crate::overworld::tests::tables()).unwrap(),
             flags: flags.into(),
             rheairds_owned,
             landing_clear: true,
@@ -169,74 +167,71 @@ fn enemy_visibility_uses_ground_distance_in_both_views() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn enemy_fade_horizon_tracks_mount_changes_during_perspective_zooms() -> Result<()> {
-    let route = Route::new(TerrainSurface::Grassland, [903], false);
-    let mut parameters = (*parameters()).clone();
-    parameters.zoom_transition_ticks = 4.;
-    let parameters = Arc::new(parameters);
-    for perspective in [false, true] {
-        for (mount, expected) in [
-            (Mount::Foot, [25, 100, 175, 250]),
-            (Mount::Noishe, [175, 100, 25, 0]),
-        ] {
-            // Change perspective with the mount action or one update before it.
-            for perspective_change in [None, Some(0), Some(1)] {
+resonance_content::scenarios! {
+    setup { let route = Route::new(TerrainSurface::Grassland, [903], false); }
+    enemy_fade_horizon_tracks_mount_changes_during_perspective_zooms {
+        let mut parameters = (*parameters()).clone();
+        parameters.zoom_transition_ticks = 4.;
+        let parameters = Arc::new(parameters);
+        for perspective in [false, true] {
+            for (mount, expected) in [
+                (Mount::Foot, [25, 100, 175, 250]),
+                (Mount::Noishe, [175, 100, 25, 0]),
+            ] {
+                // Change perspective with the mount action or one update before it.
+                for perspective_change in [None, Some(0), Some(1)] {
+                    let mut state = state(mount);
+                    state.alternate_perspective = perspective;
+                    let mut travel = Travel::new(state, parameters.clone())?;
+                    let position = travel.state.position.translated([750.5, 0., 0.])?;
+                    if perspective_change == Some(1) {
+                        route.step(&mut travel, controls!(toggle_perspective: true))?;
+                    }
+                    for (tick, expected) in expected.into_iter().enumerate() {
+                        let input = controls!(
+                            toggle_noishe: tick == 0,
+                            toggle_perspective: tick == 0 && perspective_change == Some(0),
+                        );
+                        let cues = route.step(&mut travel, input)?;
+                        if tick == 0 {
+                            let token = animation_token(&cues);
+                            assert!(travel.finish_animation(token));
+                        }
+                        assert_eq!(travel.enemy_opacity(position), expected);
+                    }
+                }
+            }
+        }
+        for mount in [Mount::Rheairds, Mount::Ship] {
+            let travel = Travel::new(state(mount), parameters.clone())?;
+            assert_eq!(travel.enemy_opacity(travel.state.position), 0);
+        }
+    }
+
+    perspective_zoom_keeps_the_enemy_horizon_on_foot_and_noishe {
+        for perspective in [false, true] {
+            for mount in [Mount::Foot, Mount::Noishe] {
                 let mut state = state(mount);
                 state.alternate_perspective = perspective;
-                let mut travel = Travel::new(state, parameters.clone())?;
-                let position = travel.state.position.translated([750.5, 0., 0.])?;
-                if perspective_change == Some(1) {
-                    route.step(&mut travel, controls!(toggle_perspective: true))?;
+                let mut travel = Travel::new(state, parameters())?;
+                let radius = if mount == Mount::Foot { 700. } else { 1000. };
+                let fading = travel.state.position.translated([radius - 49.5, 0., 0.])?;
+                let hidden = travel.state.position.translated([radius + 50.5, 0., 0.])?;
+                for tick in 0..30 {
+                    route.step(&mut travel, controls!(toggle_perspective: tick == 0))?;
+                    assert_eq!(travel.enemy_opacity(fading), 50);
+                    assert_eq!(travel.enemy_opacity(hidden), 0);
+                    assert!(travel.player_has_control());
                 }
-                for (tick, expected) in expected.into_iter().enumerate() {
-                    let input = controls!(
-                        toggle_noishe: tick == 0,
-                        toggle_perspective: tick == 0 && perspective_change == Some(0),
-                    );
-                    let cues = route.step(&mut travel, input)?;
-                    if tick == 0 {
-                        let token = animation_token(&cues);
-                        assert!(travel.finish_animation(token));
-                    }
-                    assert_eq!(travel.enemy_opacity(position), expected);
-                }
+                assert_eq!(travel.state.alternate_perspective, !perspective);
+                assert_eq!(
+                    travel.camera_distance(),
+                    travel.parameters.camera_distances.for_view(!perspective)
+                        [usize::from(uses_long_range(mount))]
+                );
             }
         }
     }
-    for mount in [Mount::Rheairds, Mount::Ship] {
-        let travel = Travel::new(state(mount), parameters.clone())?;
-        assert_eq!(travel.enemy_opacity(travel.state.position), 0);
-    }
-    Ok(())
-}
-
-#[test]
-fn perspective_zoom_keeps_the_enemy_horizon_on_foot_and_noishe() -> Result<()> {
-    let route = Route::new(TerrainSurface::Grassland, [903], false);
-    for perspective in [false, true] {
-        for mount in [Mount::Foot, Mount::Noishe] {
-            let mut state = state(mount);
-            state.alternate_perspective = perspective;
-            let mut travel = Travel::new(state, parameters())?;
-            let radius = if mount == Mount::Foot { 700. } else { 1000. };
-            let fading = travel.state.position.translated([radius - 49.5, 0., 0.])?;
-            let hidden = travel.state.position.translated([radius + 50.5, 0., 0.])?;
-            for tick in 0..30 {
-                route.step(&mut travel, controls!(toggle_perspective: tick == 0))?;
-                assert_eq!(travel.enemy_opacity(fading), 50);
-                assert_eq!(travel.enemy_opacity(hidden), 0);
-                assert!(travel.player_has_control());
-            }
-            assert_eq!(travel.state.alternate_perspective, !perspective);
-            assert_eq!(
-                travel.camera_distance(),
-                travel.parameters.camera_distances.for_view(!perspective)
-                    [usize::from(uses_long_range(mount))]
-            );
-        }
-    }
-    Ok(())
 }
 
 #[test]
@@ -380,11 +375,10 @@ fn noishe_waits_for_both_zoom_and_its_own_animation() -> Result<()> {
             travel.state.position => start, !travel.player_has_control(), travel.camera_distance() => 2800.
         ];
     }
-    assert!(travel.finish_animation(token));
-    assert!(!travel.finish_animation(token));
-    assert_eq!(
-        route.step(&mut travel, Input::default())?,
-        [Cue::Finished(Mount::Noishe)]
+    observe!(
+        travel.finish_animation(token),
+        !travel.finish_animation(token),
+        route.step(&mut travel, Input::default())? => [Cue::Finished(Mount::Noishe)],
     );
     route.step(&mut travel, moving)?;
     assert!((travel.speed() - 80. / 6.8).abs() < 0.001);
@@ -394,8 +388,7 @@ fn noishe_waits_for_both_zoom_and_its_own_animation() -> Result<()> {
     assert_ne!(token, token2);
     assert_eq!(travel.displayed_mount(), Mount::Noishe);
     travel.finish_animation(token2);
-    assert_eq!(travel.displayed_mount(), Mount::Foot);
-    assert!(!travel.player_has_control());
+    observe!(travel.displayed_mount() => Mount::Foot, !travel.player_has_control());
     route.finish(&mut travel);
     assert_eq!(travel.displayed_mount(), Mount::Foot);
     assert_eq!(travel.camera_distance(), 1200.);
@@ -413,7 +406,7 @@ fn noishe_dismounts_after_crossing_only_when_the_destination_region_is_locked() 
             World::TetheAlla => &mut tables.tethe_alla,
         }
         .grid[1][1] = 3;
-        route.rules = Rules::new(tables)?;
+        route.rules = EncounterTables::try_from(tables)?;
         let mut state = state(Mount::Noishe);
         state.world = world;
         state.position = Position::from_map([6395., 3200., 0.])?;
@@ -434,8 +427,7 @@ fn noishe_dismounts_after_crossing_only_when_the_destination_region_is_locked() 
             let expected_mount = if unlocked { Mount::Noishe } else { Mount::Foot };
             let mut released = travel.clone();
             route.step(&mut released, Input::default())?;
-            assert_eq!(released.state.mount, expected_mount);
-            assert_eq!(released.state.position, crossed);
+            observe!(released.state.mount => expected_mount, released.state.position => crossed);
 
             let cues = route.step(&mut travel, running)?;
             assert_eq!(travel.state.mount, expected_mount);
@@ -523,11 +515,10 @@ fn rheairds_require_ownership_and_permission_and_land_only_on_clear_ground() -> 
     let center = route
         .terrain
         .query(travel.state.position, travel.parameters.collision.radius)?;
-    assert_eq!(
-        center.surface(collision::Mode::Ground).map(|s| s.kind),
-        Some(TerrainSurface::Grassland)
+    observe!(
+        center.surface(collision::Mode::Ground).map(|s| s.kind) => Some(TerrainSurface::Grassland),
+        route.step(&mut travel, board)? => [Cue::Denied],
     );
-    assert_eq!(route.step(&mut travel, board)?, [Cue::Denied]);
     route.terrain = ground;
     assert_eq!(travel.state.mount, Mount::Rheairds);
     route.step(&mut travel, board)?;
@@ -535,8 +526,7 @@ fn rheairds_require_ownership_and_permission_and_land_only_on_clear_ground() -> 
     assert_eq!(travel.displayed_mount(), Mount::Rheairds);
     assert_eq!(travel.state.altitude, 280.);
     route.finish(&mut travel);
-    assert_eq!(travel.state.altitude, 0.);
-    assert_eq!(travel.displayed_mount(), Mount::Foot);
+    observe!(travel.state.altitude => 0., travel.displayed_mount() => Mount::Foot);
     // A raised flight floor changes the takeoff destination without snapping
     // the vehicle upward. Landing must still finish on the underlying terrain.
     route.step(&mut travel, board)?;
@@ -612,7 +602,7 @@ fn ship_transfers_at_boarding_completion_and_disembarks_only_at_paired_docks() -
     }
     let mut travel = Travel::new(state(Mount::Foot), parameters())?;
     let mut route = Route {
-        rules: Rules::new(data)?,
+        rules: EncounterTables::try_from(data)?,
         terrain: terrain_at_height(TerrainSurface::Pier, 120.),
         flags: [23].into(),
         rheairds_owned: false,
@@ -652,13 +642,11 @@ fn ship_transfers_at_boarding_completion_and_disembarks_only_at_paired_docks() -
     assert_eq!(travel.displayed_mount(), Mount::Ship);
     assert_eq!(travel.ship_pose().unwrap().0.map()[0], 3800.);
     for _ in 1..30 {
-        assert_eq!(travel.state.position.map()[2], 120.);
-        assert_eq!(travel.state.altitude, 120.);
+        observe!(travel.state.position.map()[2] => 120., travel.state.altitude => 120.);
         route.step(&mut travel, Input::default())?;
     }
     route.finish(&mut travel);
-    assert_eq!(travel.displayed_mount(), Mount::Foot);
-    assert_eq!(travel.state.altitude, 120.);
+    observe!(travel.displayed_mount() => Mount::Foot, travel.state.altitude => 120.);
     let mut away = state(Mount::Ship);
     away.position = Position::from_map([4000., 3200., 0.])?;
     let mut travel = Travel::new(away, parameters())?;
@@ -674,18 +662,15 @@ fn invalid_input_or_missing_tiles_cannot_partly_commit_an_update() -> Result<()>
     let mut route = Route::new(TerrainSurface::Grassland, [903], false);
     let before = travel.checkpoint()?;
     let invalid = controls!(stick: [f32::NAN, 0.], toggle_noishe: true);
-    assert!(route.step(&mut travel, invalid).is_err());
-    assert_eq!(travel.checkpoint()?, before);
+    observe!(route.step(&mut travel, invalid).is_err(), travel.checkpoint()? => before);
     let incomplete = collision::Terrain::new(
         [(TileCoordinate::new(5, 5)?, collision::Mesh::new(&[])?)],
-        tables(),
+        SETTINGS,
     )?;
     route.terrain = incomplete;
-    assert!(
-        route
-            .step(&mut travel, controls!(toggle_noishe: true))
-            .is_err()
+    observe!("rejected Noishe toggle";
+        route.step(&mut travel, controls!(toggle_noishe: true)).is_err();
+        travel.checkpoint()? => before;
     );
-    assert_eq!(travel.checkpoint()?, before);
     Ok(())
 }

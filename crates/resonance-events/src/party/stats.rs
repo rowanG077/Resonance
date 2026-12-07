@@ -1,7 +1,5 @@
 use super::{BASE_STAT_LIMITS, ItemKey, Member};
-use resonance_content::menu_data::{
-    Element, ExSkillData, ExStat, ExStatBonus, MenuData, MenuItems, TpDiscount,
-};
+use resonance_content::menu_data::{Element, ExStat, ExStatBonus, Item, MenuData, TpDiscount};
 
 pub(super) fn recover(current: &mut u16, maximum: u16, percent: u16) -> bool {
     let previous = *current;
@@ -10,6 +8,7 @@ pub(super) fn recover(current: &mut u16, maximum: u16, percent: u16) -> bool {
     *current != previous
 }
 
+#[derive(Default)]
 pub struct EquipmentTraits {
     pub attack_element: Option<Element>,
     pub neutral_resistance: i16,
@@ -89,33 +88,31 @@ impl Member {
         self.tp = self.tp.min(tp);
     }
 
+    fn gear<'a>(&'a self, data: &'a MenuData) -> impl Iterator<Item = &'a Item> {
+        self.equipment.iter().flatten().map(|id| &data.items[id])
+    }
+
     pub fn equipment_traits(&self, data: &MenuData) -> EquipmentTraits {
-        let properties = |slot: usize| {
-            self.equipment[slot]
-                .as_ref()
-                .map(|key| &data.items[key].properties)
-        };
+        let attack_element = [3, 4, 0].into_iter().find_map(|slot| {
+            let item = self.equipment[slot].as_ref()?;
+            data.items[item].properties.attack_element
+        });
         let mut traits = EquipmentTraits {
-            attack_element: [0, 4, 3]
-                .into_iter()
-                .filter_map(|slot| properties(slot)?.attack_element)
-                .next_back(),
-            resistance: [0; 8],
-            neutral_resistance: 0,
-            critical_chance_bonus: 0,
+            attack_element,
+            ..Default::default()
         };
-        for slot in 0..6 {
-            if let Some(properties) = properties(slot) {
-                traits.neutral_resistance += i16::from(properties.neutral_resistance);
-                traits.critical_chance_bonus += u16::from(properties.critical_chance_bonus);
-                for (&element, &value) in &properties.resistance {
-                    traits.resistance[element as usize] += i16::from(value);
-                }
+        for item in self.gear(data) {
+            let p = &item.properties;
+            traits.neutral_resistance += i16::from(p.neutral_resistance);
+            traits.critical_chance_bonus += u16::from(p.critical_chance_bonus);
+            for (&element, &value) in &p.resistance {
+                traits.resistance[element as usize] += i16::from(value);
             }
         }
         traits.critical_chance_bonus = traits.critical_chance_bonus.min(100);
         traits
     }
+
     pub fn equipment_captions<'a>(
         &self,
         data: &'a MenuData,
@@ -142,10 +139,8 @@ impl Member {
     }
 
     pub fn tp_discount(&self, data: &MenuData) -> TpDiscount {
-        self.equipment
-            .iter()
-            .flatten()
-            .map(|key| data.items[key].properties.tp_discount)
+        self.gear(data)
+            .map(|item| item.properties.tp_discount)
             .max()
             .unwrap_or_default()
     }
@@ -164,53 +159,42 @@ impl Member {
         self.vitals_with_rules(self.rules.as_deref())
     }
     pub(super) fn vitals_with_rules(&self, data: Option<&MenuData>) -> [u16; 2] {
-        let s = self.derive_stats::<false>(data.map(|d| (&d.items, &d.ex_skills)));
+        let s = self.derive_stats::<false>(data);
         [s.hp, s.tp]
-    }
-    pub fn maximum_vitals_for(
-        &self,
-        items: &MenuItems,
-        ex: &ExSkillData,
-    ) -> anyhow::Result<[u16; 2]> {
-        anyhow::ensure!(
-            self.equipment
-                .iter()
-                .flatten()
-                .all(|key| items.contains_key(key)),
-            "invalid saved equipment for {}",
-            self.character
-        );
-        self.validate_ex(Some(ex))?;
-        let s = self.derive_stats::<false>(Some((items, ex)));
-        Ok([s.hp, s.tp])
     }
 
     pub fn stats(&self, data: &MenuData) -> Stats {
-        self.derive_stats::<true>(Some((&data.items, &data.ex_skills)))
+        self.derive_stats::<true>(Some(data))
     }
 
     /// Apply each item's flat stats, then its bonuses, then equipped EX bonuses.
     /// The vitals-only path skips combat stats without a second gear traversal.
-    fn derive_stats<const COMBAT: bool>(&self, rules: Option<(&MenuItems, &ExSkillData)>) -> Stats {
+    fn derive_stats<const COMBAT: bool>(&self, data: Option<&MenuData>) -> Stats {
         let mut stats = Stats::base(self);
+        let Some(data) = data else {
+            assert!(
+                self.ex_skills.iter().all(Option::is_none),
+                "EX skill rules were not prepared"
+            );
+            return stats;
+        };
         let bonus = |stats: &mut Stats, b: &ExStatBonus| {
             if COMBAT || matches!(b.stat, ExStat::MaxHp | ExStat::MaxTp) {
                 stats.bonus(self, b);
             }
         };
-        if let Some((items, _)) = rules {
-            for id in self.equipment.iter().flatten() {
-                let item = &items[id];
-                if COMBAT {
-                    stats.equip(item.equipment_stats);
-                }
-                for b in &item.properties.stat_bonuses {
-                    bonus(&mut stats, b);
-                }
+        for item in self.gear(data) {
+            if COMBAT {
+                stats.equip(item.equipment_stats);
+            }
+            for b in &item.properties.stat_bonuses {
+                bonus(&mut stats, b);
             }
         }
-        for b in self.ex_bonuses(rules.map(|(_, ex)| ex)) {
-            bonus(&mut stats, b);
+        for (_, skill) in self.equipped_skills(&data.ex_skills) {
+            for b in &skill.stat_bonuses {
+                bonus(&mut stats, b);
+            }
         }
         stats
     }

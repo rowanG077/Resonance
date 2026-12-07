@@ -1,9 +1,10 @@
 //! Observable support benefits. Timed magnitudes and damage mitigation need separate evidence.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use resonance_battle::{
     Actor, Element, GuardKind,
     conditions::{Condition, ConditionSet, MAGICAL_AILMENTS, PHYSICAL_AILMENTS},
 };
+use resonance_content::requirements;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Value, json};
 
@@ -54,14 +55,11 @@ impl State {
     }
 
     pub fn validate_initial(self, actor: &Actor) -> Result<()> {
-        ensure!(
-            self == Self::observe(actor),
-            "support initial state differs from the prepared actor"
-        );
-        ensure!(
-            self.enchantment.is_none() && !self.special_guard,
-            "initial enchantment or special guard needs its observed lifetime/input state"
-        );
+        requirements! {
+            "support initial state differs from the prepared actor" => self == Self::observe(actor);
+            "initial enchantment or special guard needs its observed lifetime/input state" =>
+                self.enchantment.is_none(), !self.special_guard;
+        }
         Ok(())
     }
 

@@ -5,6 +5,7 @@ use crate::menu::{
     script::{External, ServiceView, UiState},
 };
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{field_audio::ServiceCue, items, menu_data::ShopTrade};
 use resonance_events::{Operation, party::Party};
 use std::{collections::BTreeSet, sync::Arc};
@@ -56,13 +57,14 @@ impl Shop {
         scaling_unlocked: bool,
     ) -> Result<Self> {
         let shop = resources
-            .data
+            .session
+            .rules
             .world_map
             .shops
             .get(&id)
             .context("shop is not prepared")?;
-        shop.validate(&resources.data.items)?;
-        resources.data.world_map.validate_shop_visits()?;
+        shop.validate(&resources.session.rules.items)?;
+        resources.session.rules.world_map.validate_shop_visits()?;
         ensure!(!party.formation.is_empty(), "shop requires a party");
         let stock = shop.items();
         let mut service = Self {
@@ -93,7 +95,7 @@ impl Shop {
 
     pub fn unit_price(&self, key: &items::Key, party: &Party) -> u32 {
         let personal = party.has_ex_effect(resonance_content::menu_data::ex_effect::SHOP_DISCOUNT);
-        self.resources.data.items[key].shop_price(self.trade, personal)
+        self.resources.session.rules.items[key].shop_price(self.trade, personal)
     }
     pub fn total(&self, party: &Party) -> u32 {
         self.rows
@@ -131,7 +133,7 @@ impl Shop {
             category < InventoryTab::Food.index(),
             "invalid shop category"
         );
-        let data = &self.resources.data;
+        let data = &self.resources.session.rules;
         let exhausted = self
             .rows
             .iter()
@@ -177,7 +179,7 @@ impl Shop {
             return 0;
         }
         party
-            .item_limit(&self.resources.session.items[id])
+            .item_limit(&self.resources.session.rules.items[id])
             .saturating_sub(owned)
     }
 
@@ -203,15 +205,13 @@ impl Shop {
     fn checkout(&mut self, party: &mut Party) -> Result<()> {
         ensure!(!self.basket_empty(), "shop checkout has an empty basket");
         let total = self.total(party);
-        ensure!(
-            self.trade != ShopTrade::Buy || total <= party.gald,
-            "shop basket exceeds available gald"
+        requirements!("shop basket exceeds available gald" =>
+            self.trade != ShopTrade::Buy || total <= party.gald
         );
         // Validate every line first so a rejected basket cannot partly modify a save.
         for row in &self.rows {
-            ensure!(
-                row.quantity <= self.capacity(party, &row.id),
-                "shop basket exceeds item capacity or ownership"
+            requirements!("shop basket exceeds item capacity or ownership" =>
+                row.quantity <= self.capacity(party, &row.id)
             );
         }
         for row in &mut self.rows {
@@ -244,9 +244,8 @@ impl Shop {
             }
             Order::Quantity(index, amount) => {
                 let row = self.rows.get(index).context("missing shop item")?;
-                ensure!(
-                    amount <= self.quantity_limit(party, row),
-                    "quantity exceeds shop limit"
+                requirements!("quantity exceeds shop limit" =>
+                    amount <= self.quantity_limit(party, row)
                 );
                 self.rows[index].quantity = amount;
             }

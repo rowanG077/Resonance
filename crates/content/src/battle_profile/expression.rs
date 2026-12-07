@@ -150,9 +150,8 @@ impl ProfileBody {
             .enumerate()
             .filter_map(|(channel, expression)| {
                 expression.blink.map(|frames| {
-                    ensure!(
-                        frames.iter().all(|frame| *frame < expression.frames),
-                        "blink frame is outside its expression atlas"
+                    requirements!("blink frame is outside its expression atlas" =>
+                        frames.iter().all(|frame| *frame < expression.frames)
                     );
                     Ok(Blink {
                         channel: channel as u8,

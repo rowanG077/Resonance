@@ -10,109 +10,71 @@ fn description(name: &str) -> DescriptionKey {
 }
 fn document() -> Fixture {
     let f = Fixture::new();
-    for name in ["lloyd", "kratos"] {
-        f.publish(
-            "base",
-            &format!("characters/{name}/character.jsonc"),
-            json!({"name":name}),
-        );
-    }
-    for (name, row) in [
-        ("no-item", json!({"category":"unclassified"})),
-        (
-            "apple-gel",
-            json!({"category":"gel", "field_usable":true,
-            "field_use":{"kind":"recover","hp":30}, "transforms_to":key("key"),
-            "text":{"name":"Apple Gel","details":"Restores 30% HP."}}),
-        ),
-        (
-            "blade",
-            json!({"category":"dual_blades","characters":["characters/lloyd","characters/kratos"],
-            "stats":{"slash":12,"accuracy":-3},"properties":{"attack_element":"fire"}}),
-        ),
-        (
-            "key",
-            json!({"category":"key_item","battle_usable":true,"characters":"all"}),
-        ),
-    ] {
-        f.publish("base", &key(name).entry_path(), row);
+    crate::check::install! { f, "base";
+        "characters/lloyd/character.jsonc" => json {"name":"lloyd"};
+        "characters/kratos/character.jsonc" => json {"name":"kratos"};
+        key("no-item").entry_path() => json {"category":"unclassified"};
+        key("apple-gel").entry_path() => json {
+            "category":"gel","field_usable":true,
+            "field_use":{"kind":"recover","hp":30},"transforms_to":key("key"),
+            "text":{"name":"Apple Gel","details":"Restores 30% HP."}
+        };
+        key("blade").entry_path() => json {
+            "category":"dual_blades","characters":["characters/lloyd","characters/kratos"],
+            "equipment_stats":[12,0,0,0,-3,0,0],"properties":{"attack_element":"fire"}
+        };
+        key("key").entry_path() => json {"category":"key_item","battle_usable":true,"characters":"all"};
     }
     f
 }
 fn prepared(f: &Fixture) -> Result<Prepared> {
     load(&f.files(Diagnostics::new(false))?)
 }
-fn row(f: &Fixture, name: &str) -> Result<Entry> {
-    Ok(f.open(&[])?.catalogue::<Entry>()?.get(&key(name))?.clone())
-}
-fn publish(f: &Fixture, name: &str, entry: &Entry) -> Result<()> {
-    f.publish(
-        "base",
-        &key(name).entry_path(),
-        serde_json::to_value(entry)?,
-    );
-    Ok(())
-}
-
-#[test]
-fn named_items_bind_independent_rules_and_shared_captions() -> Result<()> {
-    let f = document();
-    let prepared = prepared(&f)?;
-    assert_eq!(prepared.inventory[&key("apple-gel")].stack_limit, 20);
-    assert_eq!(prepared.inventory[&key("key")].stack_limit, 1);
-    assert_eq!(
-        prepared.inventory[&key("blade")].equipment_kind,
-        Some(symphonia_constants::EquipmentClass::Weapon)
-    );
-    let allowed = &prepared.inventory[&key("blade")].allowed_characters;
-    assert!(allowed.contains(&crate::characters::Key::new("characters/lloyd")?));
-    assert!(allowed.contains(&crate::characters::Key::new("characters/kratos")?));
-    assert!(matches!(
-        prepared.inventory[&key("key")].allowed_characters,
-        Characters::Group(CharacterGroup::All)
-    ));
-    assert_eq!(
-        prepared.menu[&key("blade")].equipment_stats,
-        [12, 0, 0, 0, -3, 0, 0]
-    );
-    assert!(
-        prepared.menu[&key("apple-gel")].field_usable
-            && !prepared.menu[&key("apple-gel")].battle_usable
-    );
-    assert!(prepared.menu[&key("key")].battle_usable && !prepared.menu[&key("key")].field_usable);
-    assert_eq!(
-        prepared.menu[&key("apple-gel")].transforms_to.as_ref(),
-        Some(&key("key"))
-    );
-    let strict = Diagnostics::new(true);
-    assert_eq!(
-        prepared.entries.names(&strict)?[&key("apple-gel")],
-        "Apple Gel"
-    );
-    assert_eq!(
-        prepared.entries.captions(&strict)?[&key("apple-gel")]
-            .as_ref()
-            .unwrap()
-            .description,
-        menu_data::MenuText::default()
-    );
-    let mut blade = row(&f, "blade")?;
-    blade.category = Category::try_from("unclassified".to_owned())?;
-    blade.stack_limit = Some(7);
-    publish(&f, "blade", &blade)?;
-    let mut apple = row(&f, "apple-gel")?;
-    apple.field_usable = false;
-    publish(&f, "apple-gel", &apple)?;
-    let modified = self::prepared(&f)?;
-    assert!(modified.menu[&key("apple-gel")].field_use.is_none());
-    assert_eq!(modified.inventory[&key("blade")].equipment_kind, None);
-    assert!(
-        modified.inventory[&key("blade")]
-            .allowed_characters
-            .contains(&crate::characters::Key::new("characters/lloyd")?)
-    );
-    assert_eq!(modified.inventory[&key("blade")].stack_limit, 7);
-    Ok(())
+crate::scenarios! {
+    named_items_bind_independent_rules_and_shared_captions(f = document()) {
+        {
+            let item = key("key");
+            let gel = key("apple-gel");
+            let sword = key("blade");
+            let strict = Diagnostics::new(true);
+            let stock = prepared(f)?;
+            let weapon = &stock.menu[&sword];
+            let lloyd = crate::characters::Key::new("characters/lloyd")?;
+            let kratos = crate::characters::Key::new("characters/kratos")?;
+            let captions = stock.entries.captions(&strict)?;
+        } => [
+            stock.menu[&gel].stack_limit() => 20,
+            stock.menu[&item].stack_limit() => 1,
+            weapon.equipment_kind() => Some(symphonia_constants::EquipmentClass::Weapon),
+            weapon.characters.contains(&lloyd),
+            weapon.characters.contains(&kratos),
+            matches!(stock.menu[&item].characters, Characters::Group(CharacterGroup::All)),
+            stock.menu[&sword].equipment_stats => [12, 0, 0, 0, -3, 0, 0],
+            stock.menu[&gel].field_usable,
+            !stock.menu[&gel].battle_usable,
+            stock.menu[&item].battle_usable,
+            !stock.menu[&item].field_usable,
+            stock.menu[&gel].transforms_to.as_ref() => Some(&item),
+            stock.entries.names(&strict)?[&gel] => "Apple Gel",
+            captions[&gel].as_ref().unwrap().description => menu_data::MenuText::default()
+        ];
+        {
+            let mut blade = f.row(&sword)?;
+            blade.category = Category::try_from("unclassified".to_owned())?;
+            blade.stack_limit = Some(7);
+            f.replace(&sword, &blade);
+            let mut apple = f.row(&gel)?;
+            apple.field_usable = false;
+            f.replace(&gel, &apple);
+            let modified = prepared(f)?;
+            let weapon = &modified.menu[&sword];
+        } => [
+            modified.menu[&gel].field_use.is_none(),
+            weapon.equipment_kind() => None,
+            weapon.characters.contains(&lloyd),
+            weapon.stack_limit() => 7
+        ];
+    }
 }
 
 #[test]
@@ -120,129 +82,105 @@ fn named_item_actions_use_stat_points_and_named_encounter_auras() -> Result<()> 
     for (authored, expected) in [
         (
             json!({"kind":"herb","stat":"strength","amount":1.5}),
-            ItemUse::Herb {
-                stat: 2,
-                amount: 15,
-                percent: false,
-            },
+            (2, 15, false),
         ),
         (
-            json!({"kind":"herb","stat":"max_hp","amount":5}),
-            ItemUse::Herb {
-                stat: 0,
-                amount: 5,
-                percent: false,
-            },
+            json!({"kind":"herb","stat":"max_hp","amount":5.0}),
+            (0, 5, false),
         ),
         (
-            json!({"kind":"herb","stat":"max_tp","amount":5,"percent":true}),
-            ItemUse::Herb {
-                stat: 1,
-                amount: 5,
-                percent: true,
-            },
-        ),
-        (
-            json!({"kind":"encounter_rate","aura":"holy"}),
-            ItemUse::EncounterRate { rate: 1 },
-        ),
-        (
-            json!({"kind":"encounter_rate","aura":"dark"}),
-            ItemUse::EncounterRate { rate: 2 },
+            json!({"kind":"herb","stat":"max_tp","amount":5.0,"percent":true}),
+            (1, 5, true),
         ),
     ] {
-        let action: Action = serde_json::from_value(authored)?;
-        assert_eq!(
-            serde_json::to_value(Action::try_from(expected)?)?,
-            serde_json::to_value(action)?
+        let action: Action = serde_json::from_value(authored.clone())?;
+        let Action::Herb {
+            stat,
+            amount,
+            percent,
+        } = action
+        else {
+            unreachable!()
+        };
+        crate::observe!(
+            (stat as usize, stat.units(amount,percent), percent) => expected,
+            serde_json::to_value(action)? => authored,
         );
-        assert_eq!(
-            serde_json::to_value(ItemUse::from(action))?,
-            serde_json::to_value(expected)?
-        );
+    }
+    for (name, rate) in [("holy", 1), ("dark", 2)] {
+        let authored = json!({"kind":"encounter_rate","aura":name});
+        let action: Action = serde_json::from_value(authored.clone())?;
+        let Action::EncounterRate { aura } = action else {
+            unreachable!()
+        };
+        crate::observe!(aura as u8 => rate, serde_json::to_value(action)? => authored);
     }
     Ok(())
 }
 
-#[test]
-fn invalid_item_rules_fail_without_discarding_other_optional_captions() -> Result<()> {
-    let f = document();
-    let mut apple = row(&f, "apple-gel")?;
-    apple.text["description"] = false.into();
-    publish(&f, "apple-gel", &apple)?;
-    let prepared = prepared(&f)?;
-    assert!(prepared.entries.captions(&Diagnostics::new(true)).is_err());
-    let diagnostics = Diagnostics::new(false);
-    assert!(prepared.entries.captions(&diagnostics)?[&key("apple-gel")].is_none());
-    assert_eq!(
-        prepared.entries.names(&diagnostics)?[&key("apple-gel")],
-        "Apple Gel"
-    );
-    assert!(prepared.menu[&key("apple-gel")].field_usable);
-    apple.transforms_to = Some(key("missing"));
-    publish(&f, "apple-gel", &apple)?;
-    assert!(f.open(&[]).is_err());
-    assert!(serde_json::from_value::<Entry>(json!({"category":"not-a-category"})).is_err());
-    assert!(
-        serde_json::from_value::<Entry>(json!({"category":"gel","stats":{"not-a-stat":4}}))
-            .is_err()
-    );
-    // Missing native targets are still rejected at the explicit adapter boundary.
-    let f = document();
-    f.publish("base", "bindings/items.jsonc", json!({"2":key("missing")}));
-    assert!(f.open(&[]).is_err());
-    Ok(())
-}
+crate::scenarios! {
+    setup { let f = document(); }
 
-#[test]
-fn equipment_descriptions_have_named_rules_and_independent_optional_text() -> Result<()> {
-    let f = document();
-    f.publish(
-        "base",
-        &description("small-recovery").entry_path(),
-        json!("Small recovery"),
-    );
-    f.publish(
-        "base",
-        &description("large-recovery").entry_path(),
-        json!({"text":"Large recovery","suppresses":[description("small-recovery")]}),
-    );
-    let mut blade = row(&f, "blade")?;
-    blade.properties.descriptions = vec![description("large-recovery")];
-    publish(&f, "blade", &blade)?;
-    let prepared = prepared(&f)?;
-    prepared.status.validate(&prepared.menu)?;
-    assert_eq!(
-        prepared.status.equipment_effects[&description("large-recovery")].suppresses,
-        [description("small-recovery")]
-    );
-    assert_eq!(
-        prepared.description_text(&Diagnostics::new(true))?[&description("small-recovery")],
-        "Small recovery"
-    );
-    f.publish(
-        "base",
-        &description("large-recovery").entry_path(),
-        json!({"text":false,"suppresses":[description("small-recovery")]}),
-    );
-    let prepared = self::prepared(&f)?;
-    prepared.status.validate(&prepared.menu)?;
-    let labels = prepared.description_text(&Diagnostics::new(false))?;
-    assert!(
-        labels.contains_key(&description("small-recovery"))
-            && !labels.contains_key(&description("large-recovery"))
-    );
-    assert!(prepared.description_text(&Diagnostics::new(true)).is_err());
-    blade.properties.descriptions.push(description("missing"));
-    publish(&f, "blade", &blade)?;
-    assert!(f.open(&[]).is_err());
-    for value in [
-        json!({"text":"label","supresses":[]}),
-        json!({"text":"label","suppresses":12}),
-    ] {
+    invalid_item_rules_fail_without_discarding_other_optional_captions {
+        let mut apple = f.row(&key("apple-gel"))?;
+        apple.text["description"] = false.into();
+        f.replace(&key("apple-gel"), &apple);
+        let prepared = prepared(&f)?;
+        assert!(prepared.entries.captions(&Diagnostics::new(true)).is_err());
+        let diagnostics = Diagnostics::new(false);
+        crate::observe!("apple gel menu entry";
+            prepared.entries.captions(&diagnostics)?[&key("apple-gel")].is_none();
+            prepared.entries.names(&diagnostics)?[&key("apple-gel")] => "Apple Gel";
+            prepared.menu[&key("apple-gel")].field_usable;
+        );
+        apple.transforms_to = Some(key("missing"));
+        f.replace(&key("apple-gel"), &apple);
+        crate::observe!("invalid item definitions";
+            f.open(&[]).is_err();
+            serde_json::from_value::<Entry>(json!({"category":"not-a-category"})).is_err();
+            serde_json::from_value::<Entry>(json!({"category":"gel","stats":{"not-a-stat":4}})).is_err();
+        );
+        // Missing native targets are still rejected at the explicit adapter boundary.
         let f = document();
-        f.publish("base", &description("invalid").entry_path(), value);
-        assert!(self::prepared(&f).is_err());
+        f.base("bindings/items.jsonc", json!({"2":key("missing")}));
+    } => [f.open(&[]).is_err()];
+
+    equipment_descriptions_have_named_rules_and_independent_optional_text {
+        let small = description("small-recovery");
+        let large = description("large-recovery");
+        let label = |text| {
+            f.base(
+                &large.entry_path(),
+                json!({"text":text,"suppresses":[small]}),
+            )
+        };
+        f.base(&small.entry_path(), "Small recovery");
+        label(json!("Large recovery"));
+        let mut blade = f.row(&key("blade"))?;
+        blade.properties.descriptions = vec![large.clone()];
+        f.replace(&key("blade"), &blade);
+        let prepared = prepared(&f)?;
+        prepared.status.validate(&prepared.menu)?;
+        crate::observe!("equipment metadata and descriptions";
+            prepared.status.equipment_effects[&large].suppresses => [small.clone()];
+            prepared.description_text(&Diagnostics::new(true))?[&small] => "Small recovery";
+        );
+        label(json!(false));
+        let prepared = self::prepared(&f)?;
+        prepared.status.validate(&prepared.menu)?;
+        let labels = prepared.description_text(&Diagnostics::new(false))?;
+        assert!(labels.contains_key(&small) && !labels.contains_key(&large));
+        assert!(prepared.description_text(&Diagnostics::new(true)).is_err());
+        blade.properties.descriptions.push(description("missing"));
+        f.replace(&key("blade"), &blade);
+        assert!(f.open(&[]).is_err());
+        for value in [
+            json!({"text":"label","supresses":[]}),
+            json!({"text":"label","suppresses":12}),
+        ] {
+            let f = document();
+            f.base(&description("invalid").entry_path(), value);
+            assert!(self::prepared(&f).is_err());
+        }
     }
-    Ok(())
 }

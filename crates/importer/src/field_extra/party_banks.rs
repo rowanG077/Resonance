@@ -1,85 +1,75 @@
 //! Native per-character event directories also own script-computed party banks.
 use super::*;
-use crate::{animation::Animation, field_actors};
-use resonance_content::field::document::{AnimationMappings, AnimationTarget, SharedBankBindings};
+use crate::field_actors;
+use resonance_content::field::document::{AnimationBank, AnimationMappings, AnimationTarget};
 use symphonia_constants::PartyCharacterId;
 
-pub(super) fn cook(
-    source: &Source,
-    library: &Path,
-    models: &ModelMappings,
-    resources: &Resources,
-    mappings: &mut AnimationMappings,
-    bindings: &mut SharedBankBindings,
-) -> Result<()> {
-    let mut rigs = field_actors::EventRigs::new(source, library);
+pub(super) fn cook(models: &Models, mappings: &mut AnimationMappings) -> Result<()> {
+    let (source, resources) = (models.source, &models.resources);
+    let banks = &mut mappings.banks;
+    let mut clips = field_actors::EventClips::default();
     let mut added = 0;
     let mut aliases = 0;
     for owner in PartyCharacterId::ALL {
         let character = u32::from(owner.raw());
         let bank = character + 2;
-        let targets = field_actors::costumes(source, models, character)?;
-        let Some((primary, _)) = targets.values().next() else {
+        let targets = (0..7)
+            .map(|slot| resonance_content::appearance::costume_resource(character, slot))
+            .filter_map(|id| Some((id, models.party.get(&id)?.clone())))
+            .collect::<BTreeMap<_, _>>();
+        let Some(primary) = targets.values().next() else {
             continue;
         };
         for (&resource, entry) in resources.entries.range(bank << 16..(bank + 1) << 16) {
-            if let Some(AnimationTarget::Shared { motion, .. }) = mappings.0.get_mut(&resource) {
+            if let Some(bank) = banks.get_mut(&resource) {
                 // Field bindings include other compatible rigs, often Lloyd first.
                 // Advertise the same owner's body as a bank baked here.
-                let body = bindings.banks[&resource]
+                let body = bank
+                    .bindings
                     .iter()
                     .find(|row| row.actors.contains(primary) && row.parts.contains(&0))
                     .with_context(|| format!("missing {owner:?} body for event bank {resource}"))?;
-                motion.clone_from(&body.motion);
+                bank.source = AnimationTarget::Shared {
+                    motion: body.motion.clone(),
+                    tracks: Vec::new(),
+                };
                 continue;
             }
             let Some(name) = entry else { continue };
-            if !name.to_ascii_lowercase().ends_with(".toanmb") || !source.contains(name)? {
+            if !extension(name, "toanmb") || !source.contains(name)? {
                 continue;
             }
-            let animation = Animation::read(&source.require(name)?)?;
-            let rows = rigs.bind(&targets, &animation, resource, None, &mut BTreeMap::new())?;
+            let mut motion = field_actors::EventMotion::read(&source.require(name)?)?;
+            let rows = clips.bind(models, &targets, &mut motion, resource, None)?;
             let Some(first) = rows.first() else { continue };
-            mappings.0.insert(
-                resource,
-                AnimationTarget::Shared {
-                    name: crate::field_actors::animation_name(resource),
-                    motion: first.motion.clone(),
-                },
-            );
-            bindings.banks.insert(
-                resource,
-                rows.into_iter().map(super::catalogue::shared).collect(),
-            );
+            let mut selected = super::catalogue::bank(resource, &first.motion);
+            selected.bindings = rows;
+            banks.insert(resource, selected);
             added += 1;
         }
-        rigs.write_clips()?;
+        clips.write(models.library)?;
         // Native null slots select member zero while retaining the requested
         // gameplay identity. Reuse those exact cooked curves without a bake.
         let fallback = bank << 16;
-        let owners = targets
-            .values()
-            .map(|(name, _)| name)
-            .collect::<BTreeSet<_>>();
-        let fallback_rows = bindings
-            .banks
+        let owners = targets.values().collect::<BTreeSet<_>>();
+        let fallback_rows = banks
             .get(&fallback)
             .into_iter()
-            .flatten()
+            .flat_map(|bank| &bank.bindings)
             .filter(|row| row.actors.iter().all(|actor| owners.contains(actor)))
             .cloned()
             .collect::<Vec<_>>();
         if !fallback_rows.is_empty() {
             for (&resource, entry) in resources.entries.range(bank << 16..(bank + 1) << 16) {
-                if entry.is_none() && !mappings.0.contains_key(&resource) {
-                    mappings.0.insert(
+                if entry.is_none() && !banks.contains_key(&resource) {
+                    banks.insert(
                         resource,
-                        AnimationTarget::Alias {
-                            name: crate::field_actors::animation_name(resource),
-                            resource: fallback,
+                        AnimationBank {
+                            name: field_actors::animation_name(resource),
+                            source: AnimationTarget::Alias { resource: fallback },
+                            bindings: fallback_rows.clone(),
                         },
                     );
-                    bindings.banks.insert(resource, fallback_rows.clone());
                     aliases += 1;
                 }
             }

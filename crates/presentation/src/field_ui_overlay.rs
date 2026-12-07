@@ -4,6 +4,7 @@ use crate::field_view::prediction::Endpoint;
 use anyhow::ensure;
 use bevy::image::ImageFilterMode;
 use resonance_content::input_prompts::{FIELD_BANK_PATH, FIELD_GLYPHS, PANEL_GLYPHS};
+use resonance_content::requirements;
 use resonance_content::{
     TextureWrap,
     effect::OverlayArt,
@@ -12,20 +13,17 @@ use resonance_content::{
 };
 use resonance_events::{GameWorld, OverlayKind};
 
-#[derive(Default)]
-struct Slot {
-    size: [u32; 2],
-    surface: Option<Handle<Surface>>,
-}
 struct Bank {
-    slots: Vec<Slot>,
+    // Missing slots still count when captions enumerate their authored sizes.
+    slots: Vec<Option<usize>>,
     controls: bool,
     ending: bool,
 }
 
+#[derive(Default)]
 pub(super) struct Artwork {
     banks: BTreeMap<u32, Bank>,
-    images: Vec<Handle<Image>>,
+    textures: Vec<AtlasBinding>,
     pub layers: Vec<Layer>,
     prepared: bool,
     pub(super) input_atlas: Option<Arc<Atlas>>,
@@ -51,17 +49,15 @@ impl Change {
         for (&resource, path) in overlays {
             let old = OverlayArt::load(path, |path| previous.read(path))?;
             let new = OverlayArt::load(path, |path| snapshot.read(path, ASSET_LIMIT))?;
-            ensure!(
-                old.textures.len() == new.textures.len(),
-                "active overlay slots changed: {path}"
+            requirements!("active overlay slots changed: {path}" =>
+                old.textures.len() == new.textures.len()
             );
             for (index, (old, new)) in old.textures.into_iter().zip(new.textures).enumerate() {
                 if path == FIELD_BANK_PATH && !PANEL_GLYPHS.contains(&index) {
                     continue;
                 }
-                ensure!(
-                    old.is_some() == new.is_some(),
-                    "active overlay slot changed: {path} [{index}]"
+                requirements!("active overlay slot changed: {path} [{index}]" =>
+                    old.is_some() == new.is_some()
                 );
                 let (Some(old), Some(new)) = (old, new) else {
                     continue;
@@ -109,42 +105,25 @@ impl Artwork {
         images: &mut Assets<Image>,
     ) {
         for change in changes {
-            let Some(bank) = self.banks.get_mut(&change.resource) else {
-                continue;
-            };
-            let slot = &mut bank.slots[change.index];
-            slot.size = change.size;
-            if change.path.is_none() && change.sampling.is_none() {
-                continue;
-            }
-            let Some(mut surface) = slot.surface.as_ref().and_then(|id| surfaces.get_mut(id))
+            let Some(texture) = self
+                .banks
+                .get(&change.resource)
+                .and_then(|b| b.slots[change.index])
             else {
                 continue;
             };
-            if let Some(path) = &change.path {
-                let image = server.load(path.clone());
-                let sampling = surface.sampling.clone();
-                surface.rebind(&image, &sampling);
-            }
-            if let Some(descriptor) = &change.sampling {
-                surface.sampling = sampling_image(images, descriptor);
+            let binding = &mut self.textures[texture];
+            binding.size = change.size;
+            if change.path.is_some() || change.sampling.is_some() {
+                binding.redirect(
+                    surfaces,
+                    change.path.as_ref().map(|path| server.load(path.clone())),
+                    change.sampling.as_ref().map(|s| sampling_image(images, s)),
+                );
             }
         }
-        self.retain_images(surfaces);
     }
 
-    fn retain_images(&mut self, surfaces: &Assets<Surface>) {
-        let mut seen = BTreeSet::new();
-        self.images = self
-            .banks
-            .values()
-            .flat_map(|b| &b.slots)
-            .filter_map(|s| surfaces.get(s.surface.as_ref()?))
-            .flat_map(|s| [&s.source, &s.sampling])
-            .filter(|image| seen.insert(image.id()))
-            .cloned()
-            .collect();
-    }
     pub fn load(
         overlays: &BTreeMap<i32, String>,
         read: impl Fn(&str) -> Result<Vec<u8>>,
@@ -154,29 +133,31 @@ impl Artwork {
         inputs: &input_icons::Prepared,
     ) -> Result<Self> {
         let mut banks = BTreeMap::new();
+        let mut textures = Vec::new();
+        let mut bind = |surface, size| {
+            let index = textures.len();
+            textures.push(AtlasBinding::install(materials, surface, size, None));
+            index
+        };
         let mut samplers: Vec<(ImageSamplerDescriptor, Handle<Image>)> = Vec::new();
         let mut prompts = None;
         for (&id, path) in overlays {
             let controls = path == FIELD_BANK_PATH;
             let art = OverlayArt::load(path, &read)?;
             art.validate()?;
-            ensure!(
-                !controls || art.textures.len() == FIELD_GLYPHS,
-                "invalid scripted input bank"
+            requirements!("invalid scripted input bank" =>
+                !controls || art.textures.len() == FIELD_GLYPHS
             );
             let mut slots = Vec::with_capacity(art.textures.len());
             for (index, texture) in art.textures.iter().enumerate() {
                 if controls && !PANEL_GLYPHS.contains(&index) {
                     let prompt = prompts
-                        .get_or_insert_with(|| materials.add(Surface::plain(inputs.image.clone())));
-                    slots.push(Slot {
-                        size: [24; 2],
-                        surface: Some(prompt.clone()),
-                    });
+                        .get_or_insert_with(|| bind(Surface::plain(inputs.image.clone()), [24; 2]));
+                    slots.push(Some(*prompt));
                     continue;
                 }
                 let Some(texture) = texture else {
-                    slots.push(Slot::default());
+                    slots.push(None);
                     continue;
                 };
                 let size = texture
@@ -194,14 +175,13 @@ impl Artwork {
                     }
                 };
                 let source = server.load(texture.images[0].clone());
-                let material = materials.add(Surface {
-                    sampling,
-                    ..Surface::plain(source)
-                });
-                slots.push(Slot {
+                slots.push(Some(bind(
+                    Surface {
+                        sampling,
+                        ..Surface::plain(source)
+                    },
                     size,
-                    surface: Some(material),
-                });
+                )));
             }
             banks.insert(
                 id as u32,
@@ -212,23 +192,20 @@ impl Artwork {
                 },
             );
         }
-        let mut art = Self {
+        Ok(Self {
             banks,
-            images: Vec::new(),
-            layers: Vec::new(),
-            prepared: false,
+            textures,
             input_atlas: prompts.map(|_| inputs.atlas.clone()),
-        };
-        art.retain_images(materials);
-        Ok(art)
+            ..default()
+        })
     }
 
     pub fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
-        self.images.iter()
+        self.textures.iter().flat_map(AtlasBinding::images)
     }
 
     pub fn ready(&self, images: &Assets<Image>) -> bool {
-        self.images.iter().all(|image| images.contains(image.id()))
+        self.images().all(|image| images.contains(image.id()))
     }
 
     pub fn prepare(&mut self, commands: &mut Commands) {
@@ -237,14 +214,11 @@ impl Artwork {
         }
         // Warm one canvas per material and reuse those same entities for
         // live overlays. Every input glyph shares one prompt atlas.
-        let mut seen = BTreeSet::new();
-        for slot in self.banks.values().flat_map(|bank| &bank.slots) {
-            if let Some(surface) = &slot.surface
-                && seen.insert(surface.id())
-            {
-                self.layers.push(Layer::new(surface.clone(), 2., commands));
-            }
-        }
+        self.layers.extend(
+            self.textures
+                .iter()
+                .map(|slot| Layer::new(slot.material.clone(), 2., commands)),
+        );
         self.prepared = true;
     }
 
@@ -267,9 +241,10 @@ impl Artwork {
                 .banks
                 .get(&resource)
                 .with_context(|| format!("uncooked overlay resource {resource:#x}"))?;
+            let size = |slot: &Option<usize>| slot.map_or([0; 2], |id| self.textures[id].size);
             let alpha = overlay.alpha(world.tick);
             let mut emit = |piece, texture: usize, rect, uv, color, scale, depth: f32| {
-                if bank.slots.get(texture).is_some_and(|s| s.surface.is_some())
+                if bank.slots.get(texture).is_some_and(Option::is_some)
                     && actor.visible
                     && !actor.appearance.model_hidden
                     && (0. ..=200.).contains(&depth)
@@ -293,7 +268,7 @@ impl Artwork {
                         .context("overlay texture index is outside its bank")?;
                     let mut color = overlay.rgba.map(|v| f32::from(v) / 255.);
                     color[3] = f32::from(alpha) / 255.;
-                    let rect = centered_rect(overlay.size, slot.size);
+                    let rect = centered_rect(overlay.size, size(slot));
                     let depth = actor.position[2] + sprite.depth as i16 as f32 * sprite.scale[2];
                     let mut sprite = |slot, rect, uv| {
                         emit(
@@ -324,12 +299,11 @@ impl Artwork {
                     }
                 }
                 OverlayKind::LocationCaption { .. } => {
-                    ensure!(
-                        overlay.size == [-1, -1] && actor.heading == 0. && overlay.duration <= 1,
-                        "unsupported location caption presentation: {overlay:?}"
+                    requirements!("unsupported location caption presentation: {overlay:?}" =>
+                        overlay.size == [-1, -1], actor.heading == 0., overlay.duration <= 1
                     );
                     resonance_events::caption::frame(
-                        bank.slots.iter().map(|slot| slot.size),
+                        bank.slots.iter().map(size),
                         world.tick.saturating_sub(overlay.born) as usize,
                         |sprite| {
                             // The controller replaces reveal opacity while fading out.
@@ -383,11 +357,11 @@ impl Artwork {
                 && matches!(draw.piece, Piece::Sprite(_))
                 && !bank.controls
             {
-                for [x, y, _] in &mut draw.batch.positions {
+                for [x, y, _] in positions_mut(&mut draw.batch) {
                     [*x, *y] = widescreen_mesh_position([320. + *x, 240. - *y]);
                 }
             }
-            let surface = bank.slots[draw.texture].surface.as_ref().unwrap();
+            let surface = &self.textures[bank.slots[draw.texture].unwrap()].material;
             if index == self.layers.len() {
                 // All material/vertex-layout combinations were warmed before play.
                 self.layers.push(Layer::new(surface.clone(), 2., commands));
@@ -407,9 +381,8 @@ impl Artwork {
 
 fn sampler(source: &Sampler) -> Result<ImageSamplerDescriptor> {
     source.validate()?;
-    ensure!(
-        source.lod.bias == 0. && !source.lod.edge,
-        "overlay LOD bias and edge LOD need shader support"
+    requirements!("overlay LOD bias and edge LOD need shader support" =>
+        source.lod.bias == 0., !source.lod.edge
     );
     use ImageFilterMode::{Linear, Nearest};
     let (min_filter, mipmap_filter, mipmapped) = match source.min_filter {
@@ -505,7 +478,7 @@ fn quad(
 ) -> Batch {
     let mut batch = Batch::single(rect, uv, color);
     let (sin, cos) = angle.to_radians().sin_cos();
-    for vertex in &mut batch.positions {
+    for vertex in &mut batch[0].positions {
         let [x, y] = [vertex[0] + 320., 240. - vertex[1]];
         vertex[0] = position[0] + scale[0] * (cos * x - sin * y) - 320.;
         vertex[1] = 240. - position[1] - scale[1] * (sin * x + cos * y);
@@ -526,6 +499,7 @@ fn sampling_image(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
 
     #[test]
     fn controller_bank_never_loads_legacy_button_pixels_and_uses_cooked_prompts() -> Result<()> {
@@ -534,7 +508,7 @@ mod tests {
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
             .init_asset::<Image>();
         crate::input_icons::install(&mut app);
-        let server = app.world().resource::<AssetServer>().clone();
+        let server = app.read_resource::<AssetServer>().clone();
         let mut materials = Assets::<Surface>::default();
         let mut images = Assets::<Image>::default();
         let paths: Vec<_> = (0..32)
@@ -568,33 +542,28 @@ mod tests {
             &mut images,
             &inputs,
         )?;
-        assert!(art.input_atlas.is_some());
         assert!(std::sync::Arc::ptr_eq(
             art.input_atlas.as_ref().unwrap(),
             &inputs.atlas
         ));
+        let reads = reads.borrow();
         for (path, expected) in [(prompts::IMAGE_PATH, 0), (prompts::MANIFEST_PATH, 1)] {
             assert_eq!(
-                reads
-                    .borrow()
-                    .iter()
-                    .filter(|read| read.as_str() == path)
-                    .count(),
-                expected
+                reads.iter().filter(|read| read.as_str() == path).count(),
+                expected,
+                "{path}"
             );
         }
         let bank = &art.banks[&123];
         assert!(bank.controls);
-        for id in 0..32 {
-            if prompts::PANEL_GLYPHS.contains(&id) {
-                continue;
-            }
-            assert_eq!(bank.slots[id].size, [24, 24]);
-            assert_eq!(bank.slots[id].surface, bank.slots[0].surface);
-            assert!(!reads.borrow().contains(&format!("legacy/{id}.ktx2")));
+        let controls = (0..32).filter(|id| !prompts::PANEL_GLYPHS.contains(id));
+        for id in controls.clone() {
+            assert_eq!(art.textures[bank.slots[id].unwrap()].size, [24, 24]);
+            assert_eq!(bank.slots[id], bank.slots[0]);
+            assert!(!reads.contains(&format!("legacy/{id}.ktx2")));
         }
         let surface = materials
-            .get(bank.slots[0].surface.as_ref().unwrap())
+            .get(&art.textures[bank.slots[0].unwrap()].material)
             .unwrap();
         assert_eq!(
             server.get_path(surface.source.id()).unwrap().to_string(),
@@ -602,23 +571,11 @@ mod tests {
         );
         // Exercise the real sprite path through a tiny authored overlay call.
         // This preserves native alpha, transform, size and image-index behavior.
-        let mut words = vec![4u16, 0, 0, 0];
-        for arg in [7i32, 123, 320, 240, -1, -1, 0, 255, 255, 255, 255, 0, 0] {
-            words.extend([
-                0x0200,
-                arg as u16,
-                (arg as u32 >> 16) as u16,
-                0x3000,
-                0x4000,
-            ]);
-        }
-        words.extend([0x204b, 0x20ff]);
-        let program = symphonia_script::Program::decode(
-            &words
-                .into_iter()
-                .flat_map(u16::to_be_bytes)
-                .collect::<Vec<_>>(),
-        )?;
+        let bytes = fixture::call(
+            symphonia_script::NativeCall::CreateOverlay,
+            &[7, 123, 320, 240, -1, -1, 0, 255, 255, 255, 255, 0, 0],
+        );
+        let program = symphonia_script::Program::decode(&bytes)?;
         let mut resources = resonance_events::ResourceLibrary::default();
         resources
             .bindings
@@ -627,27 +584,18 @@ mod tests {
             std::sync::Arc::new(program),
             std::sync::Arc::new(resources),
         )?;
-        let render_world = World::new();
-        let mut queue = bevy::ecs::world::CommandQueue::default();
-        let mut commands = Commands::new(&mut queue, &render_world);
+        let mut render_world = World::new();
+        let mut commands = render_world.commands();
         art.prepare(&mut commands);
-        for id in 0..32 {
-            if prompts::PANEL_GLYPHS.contains(&id) {
-                continue;
-            }
+        let device = crate::input_icons::PromptDevice::Controller;
+        for id in controls {
             let OverlayKind::Sprite(sprite) = &mut events.world.overlays.get_mut(&7).unwrap().kind
             else {
                 unreachable!()
             };
             sprite.image = id as u8;
             assert_eq!(
-                art.render(
-                    &events.world,
-                    None,
-                    &mut commands,
-                    crate::input_icons::PromptDevice::Controller,
-                    true,
-                )?,
+                art.render(&events.world, None, &mut commands, device, true)?,
                 [7]
             );
             let atlas = art.input_atlas.as_ref().unwrap();
@@ -657,26 +605,18 @@ mod tests {
                 id,
                 [-12., -12., 12., 12.],
                 true,
-                crate::input_icons::PromptDevice::Controller,
+                device,
             )?;
             let visible: Vec<_> = art.layers.iter().filter(|l| l.visible).collect();
             assert_eq!(visible.len(), expected.len(), "glyph {id}");
             for (layer, expected) in visible.into_iter().zip(expected) {
-                let (batch, _) = layer.uploaded.as_ref().unwrap();
-                assert_eq!(
-                    batch.uv[0],
-                    [
-                        expected.uv[0] as f32 / atlas.size[0] as f32,
-                        expected.uv[1] as f32 / atlas.size[1] as f32
-                    ],
-                    "glyph {id}"
-                );
-                assert_eq!(batch.colors[0][3], 1.);
-                assert!(
-                    batch
-                        .positions
-                        .iter()
-                        .all(|p| p[0].abs() <= 12. && p[1].abs() <= 12.)
+                let batch = layer.batch().only();
+                let uv: [f32; 2] =
+                    std::array::from_fn(|i| expected.uv[i] as f32 / atlas.size[i] as f32);
+                resonance_content::observe!(format_args!("glyph {id}");
+                    batch.uv[0] => uv;
+                    batch.colors[0][3] => 1.;
+                    batch.positions.iter().all(|p| p[0].abs() <= 12. && p[1].abs() <= 12.);
                 );
             }
         }
@@ -694,6 +634,7 @@ mod tests {
             [2., 3., 1.],
             90.,
         );
+        let batch = batch.only();
         for (actual, expected) in batch.positions.iter().zip([
             [64., 387., 0.],
             [64., -387., 0.],
@@ -741,7 +682,7 @@ mod tests {
         interpolate(&mut draws, &mut next, 0.5);
         sort(&mut draws);
         assert_eq!(
-            draws.map(|d| (d.resource, d.texture, d.batch.colors[0][3])),
+            draws.map(|d| (d.resource, d.texture, d.batch[0].colors[0][3])),
             [(1, 0, 1.), (17, 0, 1.), (9, 3, 0.5), (9, 4, 0.125)]
         );
     }

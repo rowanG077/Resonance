@@ -31,30 +31,13 @@ impl TrailDefinition {
         let bones = self
             .joints
             .iter()
-            .map(|name| {
-                let mut matching = skeleton
-                    .bones
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, bone)| &bone.name == name);
-                let (index, _) = matching
-                    .next()
-                    .with_context(|| format!("trail refers to absent joint {name}"))?;
-                ensure!(
-                    matching.next().is_none(),
-                    "trail refers to ambiguous joint {name}"
-                );
-                Ok(u16::try_from(index)?)
-            })
+            .map(|name| skeleton.unique_joint(name, "trail"))
             .collect::<Result<_>>()?;
         let material = match self.material {
             TrailStyle::Inline(material) => material,
             TrailStyle::Named(name) => {
                 let bytes = read(MATERIALS)?;
-                ensure!(
-                    bytes.len() <= JSON_LIMIT,
-                    "trail materials exceed size limit"
-                );
+                requirements!("trail materials exceed size limit" => bytes.len() <= JSON_LIMIT);
                 let materials: BTreeMap<String, TrailMaterial> = serde_json::from_slice(&bytes)
                     .with_context(|| format!("decode {MATERIALS}"))?;
                 *materials
@@ -62,9 +45,8 @@ impl TrailDefinition {
                     .with_context(|| format!("unknown trail material {name}"))?
             }
         };
-        ensure!(
-            material.color.iter().all(|v| v.is_finite() && *v >= 0.),
-            "invalid weapon trail color"
+        requirements!("invalid weapon trail color" =>
+            material.color.iter().all(|v| v.is_finite() && *v >= 0.)
         );
         Ok(Trail { bones, material })
     }

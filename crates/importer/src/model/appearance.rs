@@ -41,18 +41,16 @@ pub(crate) fn npc_appearance(
         _ => return untagged_appearance(package, materials),
     };
     let mut tagged = write::read_materials(source, peer)?;
-    ensure!(
-        materials.textures.len() == tagged.textures.len(),
-        "{package} and {peer} have different texture counts"
+    requirements!("{package} and {peer} have different texture counts" =>
+        materials.textures.len() == tagged.textures.len()
     );
     let payload = |name: &str| {
         let descriptor = source.require(&format!("{name}.totexb_d"))?;
         source.require(&texture::Descriptor::read(&descriptor)?.payload)
     };
     for (local, other) in materials.textures.iter().zip(&mut tagged.textures) {
-        ensure!(
-            payload(&local.name)? == payload(&other.name)?,
-            "{package} and {peer} have different textures"
+        requirements!("{package} and {peer} have different textures" =>
+            payload(&local.name)? == payload(&other.name)?
         );
         other.size = local.size;
     }
@@ -72,17 +70,16 @@ fn tagged_appearance(materials: &Materials) -> Result<Option<AppearanceTextures>
 // Only restore those known slots, including the body palettes where present.
 fn untagged_appearance(package: &str, materials: &Materials) -> Result<Option<AppearanceTextures>> {
     let atlas = |index: usize, size: [u32; 2]| -> Result<Option<usize>> {
-        ensure!(
+        requirements!("{package} missing expected atlas at texture {index}" =>
             materials
                 .textures
                 .get(index)
-                .is_some_and(|t| t.size == size)
-                && materials
-                    .records
-                    .iter()
-                    .flat_map(|m| &m.textures)
-                    .any(|slot| usize::from(slot.texture) == index),
-            "{package} missing expected atlas at texture {index}"
+                .is_some_and(|t| t.size == size),
+            materials
+                .records
+                .iter()
+                .flat_map(|m| &m.textures)
+                .any(|slot| usize::from(slot.texture) == index)
         );
         Ok(Some(index))
     };
@@ -132,11 +129,8 @@ pub(super) fn atlas_roles(materials: &Materials) -> Result<[Option<usize>; 4]> {
                 .context("atlas material has no color texture")?
                 .texture,
         );
-        let target = &mut roles[usize::from(role - 1)];
-        ensure!(
-            target.is_none_or(|previous| previous == texture),
-            "conflicting atlas role"
-        );
+        native!(target = &mut roles[usize::from(role - 1)] =>
+            target.is_none_or(|previous| previous == texture), "conflicting atlas role");
         *target = Some(texture);
     }
     Ok(roles)

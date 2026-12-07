@@ -1,12 +1,9 @@
 //! Decode the seven directional attacks for each party member from Steam tables.
-use crate::{
-    battle_martial::{CommandSet, track_sounds},
-    battle_party_native as native,
-    prelude::*,
-};
+use crate::{battle_martial::CommandSet, battle_party_native as native, prelude::*};
+use resonance_content::battle_action::Command as Op;
 use resonance_content::{
     action,
-    battle_action::{ActionPose, WeaponSlot},
+    battle_action::WeaponSlot,
     battle_martial::pose_tick,
     battle_normal::{
         Attack, Event, WeaponFlight,
@@ -57,11 +54,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Normals> {
 
 fn continuation(bytes: &[u8], index: usize) -> Result<Choices> {
     let row = le::row::<4>(bytes, index).context("truncated normal selector")?;
-    ensure!(
-        row[0] as usize == index && row[1] & 0x80 == 0 && row[3] == 0,
-        "unsupported normal selector"
-    );
-    ensure!(row[2] < 7 || row[2] == 255, "invalid normal fallback");
+    requirements! {
+        "unsupported normal selector" => row[0] as usize == index, row[1] & 0x80 == 0, row[3] == 0;
+        "invalid normal fallback" => row[2] < 7 || row[2] == 255;
+    }
     Ok(Choices {
         directions: Role::ALL
             .into_iter()
@@ -73,11 +69,8 @@ fn continuation(bytes: &[u8], index: usize) -> Result<Choices> {
 
 fn weapon_flights(bytes: &[u8]) -> Result<[WeaponFlight; 3]> {
     let read = |index: usize| -> Result<_> {
-        let row = le::row::<16>(bytes, index).context("truncated weapon flight profile")?;
-        ensure!(
-            half(row, 2)? == 0,
-            "unsupported weapon flight profile flags"
-        );
+        native!(row = le::row::<16>(bytes, index).context("truncated weapon flight profile")? =>
+            half(row, 2)? == 0, "unsupported weapon flight profile flags");
         let profile = WeaponFlight {
             outbound_ticks: u16::try_from(signed(row, 0)?)
                 .context("negative weapon flight duration")?,
@@ -85,9 +78,8 @@ fn weapon_flights(bytes: &[u8]) -> Result<[WeaponFlight; 3]> {
             return_speed: float(row, 8)?,
             direction_y: float(row, 12)?,
         };
-        ensure!(
-            profile.outbound_ticks > 0 && profile.speed > 0. && profile.return_speed > 0.,
-            "invalid weapon flight profile"
+        requirements!("invalid weapon flight profile" =>
+            profile.outbound_ticks > 0, profile.speed > 0., profile.return_speed > 0.
         );
         Ok(profile)
     };
@@ -107,31 +99,26 @@ fn decode(
         .context("truncated normal attack configuration")?;
     let mut events = Vec::new();
     let mut holds = Vec::new();
-    stream(poses, 12, -2, |at, row| {
-        ensure!(
-            row[7] == 255 && row[6] & !0x40 == 8,
-            "unsupported normal attack pose"
-        );
+    let mut poses = native::Timeline::<12>(poses, 0);
+    while let Some((at, row)) = poses.next(native::TrackClock::Normal)? {
+        let at = at as u16;
+        requirements!("unsupported normal attack pose" => row[7] == 255, row[6] & !0x40 == 8);
         let pose = native::action_pose(row)?;
         holds.push((at, pose.blend.saturating_sub(u8::from(at != 0))));
         events.push((at, Event::Pose(pose)));
-        Ok(())
-    })?;
+    }
     let lloyd_finisher = owner == (PartyCharacterId::Lloyd, Role::Finisher);
     if lloyd_finisher {
-        ensure!(
-            half(contacts, 0)? == 10
-                && half(contacts, 32)? == 16
-                && signed(contacts, 64)? == -1
-                && contacts[2] == 6
-                && contacts[34] == 6
-                && contacts[4] == 0
-                && contacts[36] == 1,
-            "Lloyd finisher source contact sequence changed"
+        requirements!("Lloyd finisher source contact sequence changed" =>
+            half(contacts, 0)? == 10, half(contacts, 32)? == 16,
+            signed(contacts, 64)? == -1,
+            contacts[2] == 6, contacts[34] == 6, contacts[4] == 0, contacts[36] == 1
         );
     }
     let mut preceding_contacts = 0;
-    stream(contacts, 32, -1, |at, row| {
+    let mut contacts = native::Timeline::<32>(contacts, 0);
+    while let Some((at, row)) = contacts.next(native::TrackClock::Normal)? {
+        let at = at as u16;
         // Lloyd's second strike waits for the inclusive 10..16 window to retire.
         let at = if lloyd_finisher && at == 16 { 17 } else { at };
         let at = at
@@ -142,16 +129,14 @@ fn decode(
             preceding_contacts = preceding_contacts
                 .checked_add(1)
                 .context("too many normal contacts")?;
-            Event::Contact(rules.contact(row)?)
+            Event::Contact(rules.contact(row, native::ContactKind::Action)?)
         } else {
-            ensure!(
-                row[3] == 1 && row[19] == 1 && half(row, 22)? == 0,
-                "unsupported thrown weapon contact"
+            requirements!("unsupported thrown weapon contact" =>
+                row[3] == 1, row[19] == 1, half(row, 22)? == 0
             );
             let radius = float(row, 8)?;
-            ensure!(
-                row[16] == 0 && float(row, 12)? == radius,
-                "unsupported thrown weapon contact shape"
+            requirements!("unsupported thrown weapon contact shape" =>
+                row[16] == 0, float(row, 12)? == radius
             );
             Event::Throw {
                 slot: WeaponSlot(row[4]),
@@ -166,8 +151,7 @@ fn decode(
             }
         };
         events.push((at, event));
-        Ok(())
-    })?;
+    }
     CommandSet::Normal.read(commands, 0, &mut events, Ok)?;
     let elapsed = |at| pose_tick(at, &holds).context("normal attack timeline overflow");
     let opening_hold = holds
@@ -178,7 +162,7 @@ fn decode(
         *at = if *at == 0
             && matches!(
                 event,
-                Event::Forward(_) | Event::Vertical(_) | Event::WeaponVisibility { .. }
+                Event::Command(Op::Move { .. }) | Event::Command(Op::WeaponVisibility(_))
             ) {
             opening_hold
         } else {
@@ -209,21 +193,13 @@ fn decode(
         .resource_name()
         .context("unnamed normal attack owner")?;
     let action = action::Key::new(format!("battle/artes/normals/{name}/{}", role.name()))?;
-    track_sounds(&mut events)?;
     let track = Attack {
         duration,
         chain_at,
         combo_input_until: (chain_at.is_some() && input_until < duration).then_some(input_until),
         recovery: half(config, 2)?,
         recovery_pose: if config[9] != 0 {
-            Some(ActionPose {
-                clip: u16::from(config[9]),
-                start: 0.,
-                end: None,
-                rate: float(config, 12)?,
-                blend: 0,
-                repeat: false,
-            })
+            Some(native::whole_clip(config[9], float(config, 12)?, 0, false))
         } else {
             None
         },
@@ -245,27 +221,6 @@ fn decode(
     })
 }
 
-fn stream(
-    bytes: &[u8],
-    width: usize,
-    end: i16,
-    mut row: impl FnMut(u16, &[u8]) -> Result<()>,
-) -> Result<()> {
-    for offset in (0..bytes.len()).step_by(width) {
-        let at = signed(bytes, offset)?;
-        if at == end {
-            return Ok(());
-        }
-        row(
-            u16::try_from(at).context("unsupported normal stream loop")?,
-            bytes
-                .get(offset..offset + width)
-                .context("truncated normal stream")?,
-        )?;
-    }
-    bail!("unterminated normal stream")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,15 +228,14 @@ mod tests {
     #[test]
     fn directional_choices_preserve_valid_masks_and_reject_out_of_range_roles() -> Result<()> {
         let choices = continuation(&[0, 14, 4, 0], 0)?;
-        assert_eq!(choices.mask(), 14);
-        assert_eq!(
-            choices.directions,
-            [Role::Rising, Role::Thrust, Role::Low].into()
+        observe!(
+            choices.mask() => 14,
+            choices.directions => [Role::Rising, Role::Thrust, Role::Low].into(),
+            choices.fallback => Some(Role::Finisher),
+            continuation(&[0, 0, 255, 0], 0)? => Choices::default(),
+            continuation(&[0, 128, 255, 0], 0).is_err(),
+            continuation(&[0, 0, 7, 0], 0).is_err(),
         );
-        assert_eq!(choices.fallback, Some(Role::Finisher));
-        assert_eq!(continuation(&[0, 0, 255, 0], 0)?, Choices::default());
-        assert!(continuation(&[0, 128, 255, 0], 0).is_err());
-        assert!(continuation(&[0, 0, 7, 0], 0).is_err());
         Ok(())
     }
 
@@ -291,12 +245,12 @@ mod tests {
         let source = crate::tests::english_source()?;
         let output = tempfile::tempdir()?;
         let normals = cook(source, output.path())?;
+        use Role::{Finisher, Low, Neutral, Thrust};
         let sheena_effects = [23, 0, 24, 25, 0, 27, 28];
         for owner in PartyCharacterId::ALL {
             let mut recoveries = Vec::new();
             for role in Role::ALL {
-                let path = normals[&owner][&role].action.entry_path();
-                let action: action::Definition = crate::authoring::read_json(output.path(), &path)?;
+                let action = output.path().entry(&normals[&owner][&role].action)?;
                 let action::Execution::Normal { track } = action.execution else {
                     anyhow::bail!("expected a normal action");
                 };
@@ -312,19 +266,17 @@ mod tests {
                     recoveries.push((role, pose.clip, pose.rate));
                 }
             }
-            if owner == PartyCharacterId::Colette {
-                assert_eq!(
-                    recoveries,
-                    [
-                        (Role::Neutral, 34, 0.4),
-                        (Role::Thrust, 91, 0.4),
-                        (Role::Low, 91, 0.4),
-                        (Role::Finisher, 35, 0.4)
-                    ]
-                );
+            let expected: &[_] = if owner == PartyCharacterId::Colette {
+                &[
+                    (Neutral, 34, 0.4),
+                    (Thrust, 91, 0.4),
+                    (Low, 91, 0.4),
+                    (Finisher, 35, 0.4),
+                ]
             } else {
-                assert!(recoveries.is_empty());
-            }
+                &[]
+            };
+            assert_eq!(recoveries, expected, "{owner}");
         }
         Ok(())
     }

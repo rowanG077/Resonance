@@ -212,25 +212,8 @@ mod tests {
             ..Default::default()
         };
         let sounds: std::collections::BTreeSet<_> = voices.sounds().collect();
-        assert_eq!(
-            sounds,
-            [
-                Sound::Cue(1),
-                Sound::Cue(2),
-                Sound::Cue(4),
-                Sound::Cue(5),
-                Sound::Cue(7),
-                Sound::Cue(9),
-                Sound::Stream(1),
-                Sound::Stream(3),
-                Sound::Stream(6),
-                Sound::Stream(8),
-                Sound::Stream(10),
-                Sound::Stream(11),
-                Sound::Stream(12)
-            ]
-            .into_iter()
-            .collect()
-        );
+        let cues = [1, 2, 4, 5, 7, 9].map(Sound::Cue);
+        let streams = [1, 3, 6, 8, 10, 11, 12].map(Sound::Stream);
+        assert_eq!(sounds, cues.into_iter().chain(streams).collect());
     }
 }

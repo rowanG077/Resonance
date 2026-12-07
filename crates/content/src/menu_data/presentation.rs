@@ -34,16 +34,6 @@ pub struct StrategyText {
     pub keys: Option<[String; 9]>,
     pub labels: Option<[String; 3]>,
 }
-fn decode_caption<T: serde::de::DeserializeOwned>(
-    value: serde_json::Value,
-    scope: &str,
-    diagnostics: &crate::diagnostics::Diagnostics,
-) -> Result<Option<T>> {
-    diagnostics.attempt(
-        scope,
-        serde_json::from_value(value).map_err(anyhow::Error::from),
-    )
-}
 fn take(value: &mut serde_json::Value, key: &str) -> serde_json::Value {
     value
         .as_object_mut()
@@ -55,36 +45,22 @@ impl ItemCaptions {
         mut value: serde_json::Value,
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> Result<Option<Self>> {
-        let rows = take(&mut value, "items");
-        let rows = if rows.is_null() {
-            BTreeMap::new()
-        } else {
-            decode_caption::<BTreeMap<crate::items::Key, serde_json::Value>>(
-                rows,
-                "item captions",
-                diagnostics,
-            )?
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(key, row)| {
-                let caption = if row.is_null() {
-                    None
-                } else {
-                    decode_caption(row, &format!("item caption {key}"), diagnostics)?
-                };
-                Ok((key, caption))
-            })
-            .collect::<Result<_>>()?
-        };
+        let entries: BTreeMap<crate::items::Key, serde_json::Value> =
+            diagnostics.section("item captions", take(&mut value, "items"))?;
+        let mut items = BTreeMap::new();
+        for (key, row) in entries {
+            let caption =
+                diagnostics.section::<Option<ItemText>>(&format!("item caption {key}"), row)?;
+            items.insert(key, caption);
+        }
         let [prompt, count] =
             ["item_group_prompt", "item_bottle_count"].map(|key| take(&mut value, key));
-        let Some(mut text) = decode_caption::<Self>(value, "menu items captions", diagnostics)?
-        else {
+        let Some(mut text) = diagnostics.decode::<Self>("menu items captions", value)? else {
             return Ok(None);
         };
-        text.items = rows;
-        text.item_group_prompt = decode_caption(prompt, "item group prompt", diagnostics)?;
-        text.item_bottle_count = decode_caption(count, "item bottle count", diagnostics)?;
+        text.items = items;
+        text.item_group_prompt = diagnostics.decode("item group prompt", prompt)?;
+        text.item_bottle_count = diagnostics.decode("item bottle count", count)?;
         Ok(Some(text))
     }
 }
@@ -139,10 +115,10 @@ impl StatusText {
         diagnostics: &crate::diagnostics::Diagnostics,
     ) -> Result<Option<Self>> {
         let conditions = take(&mut value, "conditions");
-        let Some(mut text) = decode_caption::<Self>(value, "Status captions", diagnostics)? else {
+        let Some(mut text) = diagnostics.decode::<Self>("Status captions", value)? else {
             return Ok(None);
         };
-        text.conditions = decode_caption(conditions, "Status condition captions", diagnostics)?;
+        text.conditions = diagnostics.decode("Status condition captions", conditions)?;
         Ok(Some(text))
     }
 }
@@ -240,7 +216,6 @@ condition_text! {
 }
 #[symphonia_script::asset(strict)]
 pub struct WorldMapText {
-    #[serde(with = "crate::ui_art::worlds")]
     pub names: [String; 2],
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,12 +292,9 @@ impl MenuPresentation {
             )?,
             items: ItemCaptions::decode(source.items.clone(), diagnostics)?,
             status: StatusText::decode(source.status.clone(), diagnostics)?,
-            world_map: diagnostics.attempt(
-                "world map captions",
-                crate::ui_art::worlds::deserialize(world_names)
-                    .map(|names| WorldMapText { names })
-                    .map_err(Into::into),
-            )?,
+            world_map: diagnostics
+                .decode("world map captions", world_names.clone())?
+                .map(|names| WorldMapText { names }),
             shops,
             monsters: diagnostics.attempt("monster directory", monsters)?,
             ..Self::default()
@@ -342,11 +314,8 @@ pub(super) fn required_label<'a>(
     let text = labels
         .get(key)
         .with_context(|| format!("missing menu label {key}"))?;
-    ensure!(
-        !text.is_empty()
-            && text.len() <= 4096
-            && text.chars().all(|c| !c.is_control() || c == '\n'),
-        "invalid menu label {key}"
+    requirements!("invalid menu label {key}" =>
+        !text.is_empty(), text.len() <= 4096, text.chars().all(|c| !c.is_control() || c == '\n')
     );
     Ok(text)
 }
@@ -356,54 +325,46 @@ impl MenuData {
     /// of how many screens use it. Gameplay rules have already been validated.
     pub(super) fn validate_presentation(&self) -> Result<()> {
         let text = self.items_text()?;
-        ensure!(
-            text.items.len() == self.items.len()
-                && text.items.values().all(Option::is_some)
-                && text.item_categories.len() == 48
-                && text.inventory_categories.len() == 9,
-            "invalid item caption bindings"
+        requirements!("invalid item caption bindings" =>
+            text.items.len() == self.items.len(), text.items.values().all(Option::is_some),
+            text.item_categories.len() == 48, text.inventory_categories.len() == 9
         );
         self.item_group_prompt()?;
         self.item_bottle_count()?;
 
         let text = self.technique_texts()?;
-        ensure!(
-            text.len() == self.techniques.len() && text.values().all(Option::is_some),
-            "invalid technique caption bindings"
+        requirements!("invalid technique caption bindings" =>
+            text.len() == self.techniques.len(), text.values().all(Option::is_some)
         );
 
         let text = self.title_texts()?;
-        ensure!(
-            text.len() == self.titles.len()
-                && self
-                    .titles
-                    .keys()
-                    .all(|key| text.get(key).is_some_and(Option::is_some)),
-            "invalid title caption bindings"
+        requirements!("invalid title caption bindings" =>
+            text.len() == self.titles.len(),
+            self
+                .titles
+                .keys()
+                .all(|key| text.get(key).is_some_and(Option::is_some))
         );
         let text = self.full_names()?;
-        ensure!(
-            text.len() == self.initial_names.len(),
-            "invalid character name caption bindings"
+        requirements!("invalid character name caption bindings" =>
+            text.len() == self.initial_names.len()
         );
         self.status.validate(&self.items)?;
         let text = self.status_text()?;
-        ensure!(text.conditions.is_some(), "missing Status conditions");
-        ensure!(
-            self.status
-                .equipment_effects
-                .keys()
-                .all(|key| text.equipment_effects.contains_key(key)),
-            "invalid Status caption bindings"
-        );
+        requirements! {
+            "missing Status conditions" => text.conditions.is_some();
+            "invalid Status caption bindings" =>
+                self.status
+                    .equipment_effects
+                    .keys()
+                    .all(|key| text.equipment_effects.contains_key(key));
+        }
 
         let text = self.cooking_text()?;
-        ensure!(
-            text.recipes.len() == self.cooking.recipes.len()
-                && text.recipes.values().all(Option::is_some)
-                && text.effects.is_some()
-                && text.groups.len() == self.cooking.groups.len(),
-            "invalid Cooking caption bindings"
+        requirements!("invalid Cooking caption bindings" =>
+            text.recipes.len() == self.cooking.recipes.len(),
+            text.recipes.values().all(Option::is_some), text.effects.is_some(),
+            text.groups.len() == self.cooking.groups.len()
         );
         for key in [
             "cook",
@@ -422,12 +383,11 @@ impl MenuData {
         }
 
         let text = self.ex_skill_text()?;
-        ensure!(
+        requirements!("invalid EX caption bindings" =>
             self.ex_skills
                 .skills
                 .keys()
-                .all(|key| text.skills.contains_key(key)),
-            "invalid EX caption bindings"
+                .all(|key| text.skills.contains_key(key))
         );
         for key in [
             "title",
@@ -465,19 +425,16 @@ impl MenuData {
         }
 
         let text = self.strategy_text()?;
-        ensure!(
-            text.groups.iter().flatten().all(Option::is_some),
-            "missing Strategy option captions"
+        requirements!("missing Strategy option captions" =>
+            text.groups.iter().flatten().all(Option::is_some)
         );
         let keyboard = text.keyboard()?;
-        ensure!(
+        requirements!("invalid Strategy captions" =>
             text.groups
                 .iter()
                 .zip(STRATEGY_COUNTS)
-                .all(|(group, count)| group.len() == count)
-                && keyboard.chars().count() == 90
-                && !keyboard.chars().any(char::is_control),
-            "invalid Strategy captions"
+                .all(|(group, count)| group.len() == count),
+            keyboard.chars().count() == 90, !keyboard.chars().any(char::is_control)
         );
         text.keys()?;
         text.labels
@@ -487,14 +444,11 @@ impl MenuData {
 
         self.world_map.validate(&self.items)?;
         let text = self.world_map_text()?;
-        ensure!(
-            text.names.iter().all(|name| !name.is_empty()),
-            "invalid world map names"
-        );
-        ensure!(
-            self.shop_texts()?.len() == self.world_map.shops.len(),
-            "invalid shop caption bindings"
-        );
+        requirements! {
+            "invalid world map names" => text.names.iter().all(|name| !name.is_empty());
+            "invalid shop caption bindings" =>
+                self.shop_texts()?.len() == self.world_map.shops.len();
+        }
 
         self.monsters()?.validate(self.items.len())?;
 
@@ -533,12 +487,14 @@ impl MenuData {
     pub fn shop_text(&self, id: &crate::menu_data::world_map::ShopKey) -> Result<&str> {
         Ok(&self.world_map.shops.get(id).context("unknown shop")?.name)
     }
-    pub fn item_group_prompt(&self) -> Result<&[MenuSpan]> {
-        self.items_text()?
+    pub fn item_group_prompt(&self) -> Result<&MenuText> {
+        let text = self
+            .items_text()?
             .item_group_prompt
             .as_ref()
-            .context("item group prompt was not prepared")?
-            .single_line()
+            .context("item group prompt was not prepared")?;
+        text.single_line()?;
+        Ok(text)
     }
     pub fn item_bottle_count(&self) -> Result<&[MenuSpan]> {
         let spans = self
@@ -547,11 +503,10 @@ impl MenuData {
             .as_ref()
             .context("item bottle count was not prepared")?
             .single_line()?;
-        ensure!(
+        requirements!("button in bottle count" =>
             spans
                 .iter()
-                .all(|span| matches!(span, MenuSpan::Text { .. })),
-            "button in bottle count"
+                .all(|span| matches!(span, MenuSpan::Text { .. }))
         );
         Ok(spans)
     }
@@ -601,7 +556,7 @@ mod tests {
                 "attack_up":"condition", "attack_down":"condition", "defense_up":"condition", "defense_down":"condition", "accuracy_up":"condition", "accuracy_down":"condition",
                 "magic_attack_up":"condition", "magic_attack_down":"condition", "magic_defense_up":"condition", "knockout":"condition"
             }, "equipment_effects":{}, "technical_type":"T", "strike_type":"S"},
-            "world_map": {"names":{"sylvarant":"one","tethe_alla":"two"}}, "shops":{"shops/test":"shop"},
+            "world_map": {"names":["one","two"]}, "shops":{"shops/test":"shop"},
             "monsters": {"labels":{}}
         });
         // A failed entry retains its key without discarding the healthy neighboring record.

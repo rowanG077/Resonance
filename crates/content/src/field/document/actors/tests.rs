@@ -1,105 +1,80 @@
 use super::*;
-use crate::library::{Library, Mod};
-use serde_json::{Value, json};
-use std::{fs, path::Path};
-
-fn write(root: &Path, path: &str, value: Value) -> Result<()> {
-    let path = root.join(path);
-    fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(path, serde_json::to_vec(&value)?)?;
-    Ok(())
-}
+use crate::library::tests::Fixture;
+use crate::observe;
+use serde_json::json;
 
 #[test]
 fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> Result<()> {
-    let base = tempfile::tempdir()?;
-    let edits = tempfile::tempdir()?;
-    write(
-        base.path(),
-        crate::library::DESCRIPTOR,
-        json!({"version":crate::library::VERSION,"game":crate::library::GAME}),
-    )?;
-    write(
-        base.path(),
-        MODELS,
-        json!({"1":"models/field/hero","2":"models/field/story"}),
-    )?;
-    write(
-        base.path(),
-        MODEL_GROUPS,
-        json!({"party":{
-            "models":[{"model":"models/field/hero"},{"model":"models/field/story"}],
-            "native_models":{"1":"models/field/hero","2":"models/field/story"}
-        }}),
-    )?;
-    fs::create_dir_all(base.path().join("media/hero"))?;
-    fs::write(base.path().join("media/hero/body.ktx2"), b"body")?;
+    let f = Fixture::new();
+    let bindings = json!({
+        "1":"models/field/hero", "2":"models/field/story",
+        "603979777":"models/field/local"
+    });
+    crate::check::install! { f, "base";
+        MODELS => value(&bindings);
+        MODEL_GROUPS => json {"party":[
+                {"model":"models/field/hero","selector":1},
+                {"model":"models/field/story","selector":2}
+            ]};
+        "media/hero/body.ktx2" => bytes(b"body");
+    }
     for name in ["hero", "story", "zz-absent", "local"] {
-        write(
-            base.path(),
+        f.base(
             &format!("models/field/{name}/model.jsonc"),
             json!({"parts":[{"mesh":"body.glb","textures":["hero#body"],
-                "clips":[{"motion":"base.glb","slots":[12],"banks":[77]}]}]}),
-        )?;
+                "clips":[{"motion":"base.glb","resource_slot":12,"animation_resource":77}]}]}),
+        );
     }
-    fs::write(
-        base.path().join("body.glb"),
-        resonance_formats::gltf::pack_glb(
-            &json!({"asset":{"version":"2.0"},"nodes":[{"name":"root","extras":{"resonance_bone":0}}]}),
-            &[],
-        )?,
-    )?;
-    fs::write(base.path().join("media/hero/wave.glb"), b"unopened")?;
-    write(
-        base.path(),
-        ANIMATIONS,
-        json!({
-            "77":{"name":"greeting","resource":78},
-            "78":{"name":"Welcome: alternate","resource":79},
-            "79":{"name":"wave","motion":"hero#wave"}
-        }),
-    )?;
-    write(
-        base.path(),
-        ANIMATION_BINDINGS,
-        json!({"rigs":{"body.glb":[{"id":0,"name":"root"}]},
-            "tracks":{"79":[{"id":0,"name":"root"}]},
-            "joint_maps":{"hero/to/hero":{"root":"root"}},"banks":{"77":[
-            {"actors":["models/field/hero","models/field/zz-absent"],"parts":[0],"motion":"hello.glb","joint_map":"hero/to/hero"},
-            {"actors":["models/field/story"],"parts":[0],"motion":"story.glb","resource_slot":8},
-            {"actors":["models/field/story"],"parts":[0],"motion":"story-later.glb","resource_slot":4}
-        ]}}),
-    )?;
-    let selection = json!({"models":[{"group":"party"},{"model":"models/field/local"}],
-        "native_models":{"9":"models/field/local"},"animations":["greeting"],
+    f.write("base/body.glb", crate::check::mesh(&["root"])?);
+    f.write("base/media/hero/wave.glb", b"unopened");
+    f.base(ANIMATIONS, json!({
+        "rigs":{"body.glb":[{"id":0,"name":"root"}]},
+        "joint_maps":{"hero/to/hero":{"root":"root"}},
+        "banks": {
+            "77":{"name":"greeting","source":{"resource":78},"bindings":[
+                {"actors":["models/field/hero","models/field/zz-absent"],
+                    "parts":[0],"motion":"hello.glb","joints":"hero/to/hero"},
+                {"actors":["models/field/story"],"parts":[0],"motion":"story.glb","resource_slot":8},
+                {"actors":["models/field/story"],"parts":[0],"motion":"story-later.glb",
+                    "resource_slot":4}
+            ]},
+            "78":{"name":"Welcome: alternate","source":{"resource":79}},
+            "79":{"name":"wave","source":{"motion":"hero#wave","tracks":[{"id":0,"name":"root"}]}}
+        }
+    }));
+    let selection = json!({"models":[{"group":"party"},{"model":"models/field/local","selector":9}],
+        "animations":["greeting"],
         "local_animations":{"88":[{"actors":["models/field/story"],"parts":[0],"motion":"local.glb"}]}});
-    write(
-        base.path(),
-        "fields/fixture/actors.jsonc",
-        selection.clone(),
-    )?;
+    f.base("fields/fixture/actors.jsonc", selection);
     let assemble = |snapshot: &mut crate::library::Snapshot| -> Result<_> {
         let actors: Actors = snapshot.json("fields/fixture/actors.jsonc", 65536)?;
         let namespace = snapshot.library().clone();
         actors.assemble(&namespace, snapshot, None)
     };
-    let library = Library::open(base.path(), &[])?;
+    let library = f.open(&[])?;
     let mappings = library.document::<AnimationMappings>(ANIMATIONS)?;
     assert_eq!(mappings.target(77)?, "greeting");
     assert_eq!(mappings.resource(77)?, 79);
     assert_eq!(mappings.motion(77)?, "hero#wave");
     let handles = library.catalogue::<Model>()?;
-    let hero = u32::try_from(handles.resolve(&ModelKey::new("models/field/hero")?)?)?;
+    let handle = |name| -> Result<u32> {
+        Ok(u32::try_from(handles.resolve(&ModelKey::new(
+            format!("models/field/{name}"),
+        )?)?)?)
+    };
+    let (hero, story, local) = (handle("hero")?, handle("story")?, handle("local")?);
     assert_eq!(hero, 0, "catalogue handle zero is a real model");
-    let story = u32::try_from(handles.resolve(&ModelKey::new("models/field/story")?)?)?;
-    let local = u32::try_from(handles.resolve(&ModelKey::new("models/field/local")?)?)?;
     let mut captured = library.snapshot();
     let (actors, routes) = assemble(&mut captured)?;
-    assert_eq!(
-        actors.iter().map(|a| a.resource).collect::<Vec<_>>(),
-        [hero, story, local]
+    let standalone = library.native_key::<Model>(model_selector(1))?;
+    crate::observe!("local model routing";
+        standalone.as_str() => "models/field/local";
+        library.document::<ModelMappings>(MODELS)?.original(&standalone)? => model_selector(1);
+        routes[&1] => hero;
+        routes[&model_selector(1)] => local;
+        actors.iter().map(|a| a.resource).collect::<Vec<_>>() => [hero, story, local];
+        routes[&9] => local;
     );
-    assert_eq!(routes[&9], local);
     let texture = &actors[0].parts[0].textures[0];
     assert_eq!(texture, "hero#body");
     assert_eq!(&*captured.read(texture, 65536)?, b"body");
@@ -125,39 +100,23 @@ fn named_rosters_aliases_and_banks_preserve_order_targets_and_mod_capture() -> R
             (Some(88), 12, "local.glb")
         ]
     );
-    write(
-        edits.path(),
-        "models/field/story/model.jsonc",
-        json!({"parts":[{"mesh":"body.glb","translation":[25,0,0]}]}),
-    )?;
-    write(
-        edits.path(),
-        MODEL_GROUPS,
-        json!({"party":{
-            "models":[{"model":"models/field/story"},{"model":"models/field/hero"}]
-        }}),
-    )?;
-    let modified = Library::open(
-        base.path(),
-        &[Mod {
-            name: "actor edits".into(),
-            root: edits.path().into(),
-        }],
-    )?;
+    crate::check::install! { f, "actor edits";
+        "models/field/story/model.jsonc" => json {"parts":[{"mesh":"body.glb","translation":[25,0,0]}]};
+        MODEL_GROUPS => json {"party":[{"model":"models/field/story"},{"model":"models/field/hero"}]};
+    }
+    let modified = f.open(&["actor edits"])?;
     let after = assemble(&mut modified.snapshot())?.0;
-    assert_eq!(
-        after.iter().map(|a| a.resource).collect::<Vec<_>>(),
-        [story, hero, local]
+    crate::observe!("actor selection after rebinding";
+        after.iter().map(|a| a.resource).collect::<Vec<_>>() => [story, hero, local];
+        after[0].parts[0].translation => [25., 0., 0.];
+        after[1].parts[0].translation => [0.; 3];
+        assemble(&mut captured)?.0[0].resource => hero;
     );
-    assert_eq!(after[0].parts[0].translation, [25., 0., 0.]);
-    assert_eq!(after[1].parts[0].translation, [0.; 3]);
-    assert_eq!(assemble(&mut captured)?.0[0].resource, hero);
     // Visibility belongs to the selected model, while native routes remain explicit.
     let selected: Actors = serde_json::from_value(json!({"models":["models/field/hero",
-        {"model":"models/field/hero","hidden_geometry":[]}],"native_models":{"0":"models/field/hero"}}))?;
+        {"model":"models/field/hero","selector":0,"hidden_geometry":[]}]}))?;
     let (actors, routes) = selected.assemble(&modified, &mut captured, None)?;
-    assert_eq!(actors.len(), 1);
-    assert_eq!(routes[&0], hero);
+    observe!(actors.len() => 1, routes[&0] => hero);
     Ok(())
 }
 
@@ -166,8 +125,7 @@ fn actor_documents_reject_ambiguous_names_recursion_and_old_numeric_selections()
     let aliases: ModelMappings =
         serde_json::from_str(r#"{"1":"models/field/hero","2":"models/field/hero"}"#)?;
     let hero = aliases.target(1)?;
-    assert_eq!(aliases.target(2)?, hero);
-    assert!(aliases.original(hero).is_err());
+    observe!(aliases.target(2)? => hero, aliases.original(hero).is_err());
     for invalid in [
         r#"{"1":"models/field/a","1":"models/field/b"}"#,
         r#"{"01":"models/field/hero"}"#,
@@ -179,55 +137,46 @@ fn actor_documents_reject_ambiguous_names_recursion_and_old_numeric_selections()
             "{invalid}"
         );
     }
-    assert!(serde_json::from_value::<Actors>(json!({"models":[1]})).is_err());
-    assert!(serde_json::from_value::<Actors>(json!({"animations":[77]})).is_err());
+    crate::check::unreadable::<Actors>(&json!({"models":[1]}));
+    crate::check::unreadable::<Actors>(&json!({"animations":[77]}));
+    let bank = |source| json!({"name":"greeting","source":source});
+    let alias = bank(json!({"resource":78}));
+    let wave = |source| json!({"name":"wave","source":source});
     for invalid in [
         json!({"77":"greeting"}),
-        json!({"77":{"name":"greeting","resource":78}}),
-        json!({"77":{"name":"greeting","resource":78},"78":{"name":"wave","resource":77}}),
-        json!({"77":{"name":"greeting","resource":78,"motion":"wave.glb"},
-               "78":{"name":"wave","motion":"wave.glb"}}),
+        json!({"77":alias}),
+        json!({"77":alias,"78":wave(json!({"resource":77}))}),
+        json!({"77":bank(json!({"resource":78,"motion":"wave.glb"})),
+               "78":wave(json!({"motion":"wave.glb"}))}),
     ] {
-        assert!(
-            serde_json::from_value::<AnimationMappings>(invalid.clone()).is_err(),
-            "{invalid}"
-        );
+        let doc = json!({"banks":invalid});
+        crate::check::unreadable::<AnimationMappings>(&doc);
     }
-    assert!(
-        serde_json::from_value::<AnimationBinding>(
-            json!({"actors":[1],"parts":[0],"motion":"a.glb"})
-        )
-        .is_err()
+    crate::observe!("actor mapping formats";
+        serde_json::from_value::<AnimationBinding>(json!({"actors":[1],"parts":[0],"motion":"a.glb"})).is_err();
+        serde_json::from_value::<ModelGroup>(json!([{"group":"party"}])).is_err();
     );
-    assert!(serde_json::from_value::<ModelGroup>(json!({"models":[{"group":"party"}]})).is_err());
     let default: AnimationBinding = serde_json::from_value(
         json!({"actors":["models/field/hero"],"parts":[0],"motion":"a.glb"}),
     )?;
-    assert_eq!(default.resource_slot, 12);
-    assert!(
-        serde_json::to_value(&default)?
-            .get("resource_slot")
-            .is_none()
+    crate::observe!("default animation resource slot";
+        default.resource_slot => 12;
+        serde_json::to_value(&default)?.get("resource_slot").is_none();
     );
     let explicit: AnimationBinding = serde_json::from_value(
         json!({"actors":["models/field/hero"],"parts":[0],"motion":"a.glb","resource_slot":8}),
     )?;
     assert_eq!(serde_json::to_value(explicit)?["resource_slot"], 8);
-    let root = tempfile::tempdir()?;
-    write(
-        root.path(),
-        crate::library::DESCRIPTOR,
-        json!({"version":crate::library::VERSION,"game":crate::library::GAME}),
-    )?;
-    write(root.path(), MODEL_GROUPS, json!({}))?;
-    let library = Library::open(root.path(), &[])?;
-    let error = Actors::expand_models(
-        vec![ModelBinding::Group {
+    let f = Fixture::new();
+    f.base(MODEL_GROUPS, json!({}));
+    let library = f.open(&[])?;
+    let error = Actors {
+        models: vec![ModelBinding::Group {
             group: "party".into(),
         }],
-        ModelMappings::default(),
-        &library,
-    )
+        ..Default::default()
+    }
+    .expand_models(&library)
     .unwrap_err();
     assert!(error.to_string().contains("unknown model group party"));
     Ok(())

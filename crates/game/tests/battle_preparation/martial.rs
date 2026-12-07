@@ -41,13 +41,104 @@ fn prepare_martial(
     Ok((battle, owner))
 }
 
-fn start(
-    battle: &mut Battle,
-    owner: ActorId,
-    action: ActionKey,
-) -> Result<resonance_battle::ActionId> {
+#[derive(Clone, Copy)]
+enum Opening {
+    Acquire,
+    Jump,
+    Throw,
+}
+
+#[derive(Default)]
+struct Outcome {
+    projectiles: usize,
+    moved: bool,
+    landed: bool,
+}
+
+/// Run a direct command through recovery. Only a throw must also outlive
+/// all of its owner's projectiles; input frames themselves are not counted.
+fn play(
+    character: u8,
+    catalogue: u16,
+    opening: Opening,
+    cost: u16,
+    budget: usize,
+) -> Result<Outcome> {
+    use resonance_battle::{Activity, ControlInput};
+    let known = (!matches!(opening, Opening::Acquire)).then_some(catalogue);
+    let (mut battle, owner, files) = encounter(character, known.as_slice(), false)?;
+    let id = technique_id(&files, catalogue)?;
+    if matches!(opening, Opening::Jump) {
+        let mut input = ControlInput::neutral(owner);
+        input.stick = [0, 127];
+        for _ in 0..60 {
+            if battle.actors()[owner].position[1] > 30. {
+                break;
+            }
+            battle.step(input.into())?;
+        }
+        assert!(battle.actors()[owner].position[1] > 0.);
+    }
+    let action = match opening {
+        Opening::Acquire => battle.record_technique_acquisition(owner, id)?,
+        _ => {
+            battle
+                .prepared_technique(owner, id)
+                .context("missing arte")?
+                .action
+        }
+    };
+    let before = battle.actors()[owner].clone();
     let target = battle.target(owner).context("missing target")?;
-    Ok(common::begin_action(battle, owner, action, target)?.0)
+    let (action, _) = common::battle::begin_action(&mut battle, owner, action, target)?;
+    let mut result = Outcome::default();
+    let mut completed = false;
+    for _ in 0..budget {
+        let frame = battle.step(Default::default())?;
+        if matches!(opening, Opening::Jump) && battle.activity(owner) == Activity::Recovering {
+            assert!(battle.actors()[owner].position[1] <= 0.1);
+            result.landed = true;
+        }
+        for cue in frame.cues {
+            match cue {
+                Cue::ProjectileStarted { action: id, .. } if id == action => {
+                    result.projectiles += 1
+                }
+                Cue::Completed { action: id } if id == action => completed = true,
+                _ => {}
+            }
+        }
+        if completed
+            && (!matches!(opening, Opening::Throw)
+                || frame.projectiles.iter().all(|p| p.owner != owner))
+        {
+            break;
+        }
+    }
+    observe!(format_args!("arte {catalogue}");
+        completed;
+        !matches!(opening, Opening::Throw) || battle.snapshot().projectiles.iter().all(|p| p.owner != owner);
+        battle.actors()[owner].tp => before.tp - cost;
+        battle.technique_uses(owner, id) => Some(1);
+        !battle.is_diagnostic();
+    );
+    result.moved = battle.actors()[owner].position != before.position;
+    Ok(result)
+}
+
+resonance_content::scenarios! {
+    #[ignore = "requires current Presea, projectile and encounter publications; CPU only"]
+    destruction_releases_four_rocks_and_finishes(result = play(7, 154, Opening::Throw, 6, 300)?) {
+        {} => [result.projectiles => 4];
+    }
+    #[ignore = "requires current Regal and encounter publications; CPU only"]
+    eagle_dive_waits_for_landing_then_recovers(result = play(8, 185, Opening::Jump, 8, 180)?) {
+        {} => [result.landed];
+    }
+    #[ignore = "requires current Regal and encounter publications; CPU only"]
+    learned_mirage_moves_and_completes(result = play(8, 201, Opening::Acquire, 12, 120)?) {
+        {} => [result.moved];
+    }
 }
 
 #[test]
@@ -152,7 +243,4 @@ fn steam_party_artes_prepare_from_action_documents() -> Result<()> {
 }
 
 mod attached;
-mod destruction;
-mod eagle_dive;
-mod mirage_201;
 mod presea_equipped;

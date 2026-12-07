@@ -3,6 +3,7 @@ use super::*;
 use crate::{model_asset::Skin, native::MeshMaterial3d};
 use resonance_battle::ParticleFrame;
 use resonance_battle::ResourceId;
+use resonance_content::requirements;
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub(crate) struct Stats {
@@ -12,8 +13,6 @@ pub(crate) struct Stats {
     pub active_joints: usize,
     pub retained_draws: usize,
     pub retained_joints: usize,
-    pub created_draws: usize,
-    pub created_joints: usize,
 }
 
 struct DrawRecipe {
@@ -21,7 +20,6 @@ struct DrawRecipe {
     pose: Joint,
     skin: Option<Skin>,
     base: TitleSurface,
-    styles: BTreeMap<ModelStyle, TitleSurface>,
     order: u32,
 }
 
@@ -53,12 +51,24 @@ struct Instance {
     style: Option<ModelStyle>,
 }
 
+impl Instance {
+    fn hide(&self, commands: &mut Commands) {
+        for draw in &self.draws {
+            commands.entity(draw.entity).insert(Visibility::Hidden);
+        }
+    }
+}
+
 /// A live particle owns its draws and joints directly. Retirement moves them
 /// back to the same pool, so a rigid model can immediately reuse a skin draw.
 #[derive(Default)]
 pub(super) struct Pool {
     pub(super) placement: Option<effects::Placement>,
     templates: BTreeMap<ResourceId, Template>,
+    // All templates use the same style vocabulary. Store each base surface
+    // once and apply the style only when a draw changes assignment.
+    styles: BTreeSet<ModelStyle>,
+    toon: Handle<Image>,
     active: BTreeMap<(ParticleId, ResourceId), Instance>,
     idle: Instance,
     retired: Vec<Instance>,
@@ -66,33 +76,40 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    pub fn contains(&self, resource: ResourceId) -> bool {
+        self.templates.contains_key(&resource)
+    }
+
     pub fn load(
         &mut self,
-        resource: ResourceId,
-        parts: Vec<PartSource>,
-        bone_offsets: Vec<usize>,
-        suppressed: BTreeSet<usize>,
+        model: RenderModel,
+        mut load: impl FnMut(PreviewPart) -> Result<Option<PartSource>>,
     ) -> Result<()> {
+        let RenderInstances::Particles(offsets) = model.instances else {
+            anyhow::bail!("effect preview requires particle models");
+        };
+        let resource = model.resource;
         ensure!(
-            !self.templates.contains_key(&resource),
+            !self.contains(resource),
             "duplicate model particle template"
         );
-        ensure!(
-            parts.len() == bone_offsets.len(),
-            "particle layer bone mappings differ"
-        );
-        let required_bones = parts
-            .iter()
-            .zip(&bone_offsets)
-            .map(|(part, offset)| offset + part.spec.scene.bone_names.len())
-            .max()
-            .unwrap_or(0);
+        let mut required_bones = 0;
+        let mut sources = Vec::new();
+        for (index, part) in model.parts.into_iter().enumerate() {
+            if let Some(source) = load(part)? {
+                let offset = *offsets
+                    .get(index)
+                    .context("missing particle layer bone offset")?;
+                required_bones = required_bones.max(offset + source.spec.scene.bone_names.len());
+                sources.push((source, offset));
+            }
+        }
         self.templates.insert(
             resource,
             Template {
-                sources: parts.into_iter().zip(bone_offsets).collect(),
+                sources,
                 required_bones,
-                suppressed,
+                suppressed: model.suppressed_nodes,
                 joints: Vec::new(),
                 draws: Vec::new(),
                 state: TemplateState::Pending,
@@ -105,14 +122,14 @@ impl Pool {
         self.templates
             .values()
             .flat_map(|t| &t.sources)
-            .flat_map(|(source, _)| &source.textures)
+            .flat_map(|(source, _)| source.files.images())
     }
 
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Handle<Image>> {
         self.templates
             .values_mut()
             .flat_map(|t| &mut t.sources)
-            .flat_map(|(source, _)| &mut source.textures)
+            .flat_map(|(source, _)| source.files.textures.iter_mut().flatten())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -123,7 +140,7 @@ impl Pool {
         assets: &mut AssetsForView,
         sampled: &mut crate::scene::SampledImages,
         toon: &Handle<Image>,
-        styles: &BTreeSet<ModelStyle>,
+        styles: BTreeSet<ModelStyle>,
         diagnostics: &Diagnostics,
     ) -> Result<bool> {
         let mut ready = true;
@@ -131,7 +148,7 @@ impl Pool {
             if template.state != TemplateState::Pending {
                 continue;
             }
-            let result = template.compile(server, assets, sampled, toon, styles);
+            let result = template.compile(server, assets, sampled, toon);
             template.state = match diagnostics.attempt(
                 &format!("battle model particle template {resource}"),
                 result,
@@ -144,20 +161,20 @@ impl Pool {
                 Some(true) => {
                     if let Some(report) = report.as_deref_mut() {
                         for draw in &template.draws {
-                            for surface in std::iter::once(&draw.base).chain(draw.styles.values()) {
-                                report.prepare(
-                                    gpu::View::Battle,
-                                    draw.mesh.id(),
-                                    surface,
-                                    false,
-                                    None,
-                                );
+                            report.battle(draw.mesh.id(), &draw.base, false);
+                            for style in &styles {
+                                let recipe = style.surface(&draw.base, toon);
+                                report.battle(draw.mesh.id(), &recipe, false);
                             }
                         }
                     }
                     TemplateState::Ready
                 }
             };
+        }
+        if ready {
+            self.styles = styles;
+            self.toon.clone_from(toon);
         }
         Ok(ready)
     }
@@ -197,15 +214,13 @@ impl Pool {
 
     pub fn hide(&self, key: (ParticleId, ResourceId), commands: &mut Commands) {
         if let Some(instance) = self.active.get(&key) {
-            for draw in &instance.draws {
-                commands.entity(draw.entity).insert(Visibility::Hidden);
-            }
+            instance.hide(commands);
         }
     }
 
     pub(super) fn hide_all(&self, commands: &mut Commands) {
-        for draw in self.active.values().flat_map(|i| &i.draws) {
-            commands.entity(draw.entity).insert(Visibility::Hidden);
+        for instance in self.active.values() {
+            instance.hide(commands);
         }
     }
 
@@ -237,10 +252,12 @@ impl Pool {
             TemplateState::Disabled => return Ok(()),
             TemplateState::Ready => {}
         }
-        ensure!(
-            model.bones.len() >= template.required_bones,
-            "model particle pose differs from template skeleton"
-        );
+        requirements! {
+            "model particle pose differs from template skeleton" =>
+                model.bones.len() >= template.required_bones;
+            "unprepared model particle style" =>
+                template.draws.is_empty() || self.styles.contains(&style);
+        }
         let key = (particle.id, model.resource);
         let render_layer = self.placement.map_or(LAYER, |p| p.layer);
         let instance = self.active.entry(key).or_insert_with(|| {
@@ -276,15 +293,15 @@ impl Pool {
             commands.entity(entity).insert(pose);
             self.held_pose.push((entity, pose));
         }
+        let color = particle.state.colors[0].map(|value| value as u8);
+        let [u, v] = model_uv(particle.state.uv, particle.uv_offset);
         for (recipe, draw) in template.draws.iter().zip(&instance.draws) {
-            let surface = recipe
-                .styles
-                .get(&style)
-                .context("unprepared model particle style")?;
+            let base = &recipe.base;
+            let mut surface = surfaces
+                .get_mut(&draw.material)
+                .context("missing particle material slot")?;
             if instance.style != Some(style) {
-                *surfaces
-                    .get_mut(&draw.material)
-                    .context("missing particle material slot")? = surface.clone();
+                *surface = style.surface(base, &self.toon);
                 let mut entity = commands.entity(draw.entity);
                 entity
                     .insert((
@@ -299,7 +316,12 @@ impl Pool {
                     entity.remove::<SkinnedMesh>();
                 }
             }
-            appearance(&draw.material, surface, particle, style, light, surfaces)?;
+            let lit = surface.toon_ramp.is_some().then_some(light);
+            let (ambient, tint, field_light) = model_colors(base.tint, color, lit);
+            let uv_offsets = base.uv_offsets + Vec4::new(u, v, u, v);
+            crate::materials::update_surface!(
+                surface, ambient_scale:ambient, tint:tint, field_light:field_light, uv_offsets:uv_offsets,
+            );
             let pose = recipe.pose.sample(world, &model.bones)?;
             commands.entity(draw.entity).insert((
                 pose,
@@ -315,17 +337,13 @@ impl Pool {
     pub fn stats(&self) -> Stats {
         let active_draws = self.active.values().map(|i| i.draws.len()).sum::<usize>();
         let active_joints = self.active.values().map(|i| i.joints.len()).sum::<usize>();
-        let retained_draws = active_draws + self.idle.draws.len();
-        let retained_joints = active_joints + self.idle.joints.len();
         Stats {
             templates: self.templates.len(),
             active_particles: self.active.len(),
             active_draws,
             active_joints,
-            retained_draws,
-            retained_joints,
-            created_draws: retained_draws,
-            created_joints: retained_joints,
+            retained_draws: active_draws + self.idle.draws.len(),
+            retained_joints: active_joints + self.idle.joints.len(),
         }
     }
 
@@ -350,7 +368,6 @@ impl Template {
         assets: &mut AssetsForView,
         sampled: &mut crate::scene::SampledImages,
         toon: &Handle<Image>,
-        styles: &BTreeSet<ModelStyle>,
     ) -> Result<bool> {
         for (source, _) in &self.sources {
             if !source.loaded(server)? {
@@ -365,8 +382,8 @@ impl Template {
                 .context("missing loaded particle model")?;
             let pose = |node| Joint::animated(node, *bone_offset);
             let mut joint_indices = BTreeMap::new();
-            for node in &layout.nodes {
-                let Some(draw) = &node.draw else { continue };
+            for draw in &layout.draws {
+                let node = &layout.nodes[draw.node];
                 let index = draw.slot.index(materials.len())?;
                 let base = materials[index].clone();
                 let draw_pose = pose(node);
@@ -381,9 +398,8 @@ impl Template {
                         .inverse_bindposes
                         .get(&skin.inverse_bindposes)
                         .context("missing particle inverse bind poses")?;
-                    ensure!(
-                        poses.len() == skin.joints.len(),
-                        "particle skin binding count differs"
+                    requirements!("particle skin binding count differs" =>
+                        poses.len() == skin.joints.len()
                     );
                     let mut mapped = Vec::with_capacity(skin.joints.len());
                     for &index in &skin.joints {
@@ -403,11 +419,7 @@ impl Template {
                     mesh: draw.mesh.clone(),
                     pose: draw_pose,
                     skin,
-                    base: base.clone(),
-                    styles: styles
-                        .iter()
-                        .map(|&style| (style, style.surface(base.clone(), toon)))
-                        .collect(),
+                    base,
                     order: source.spec.scene.materials[index].draw_order,
                 });
             }
@@ -420,34 +432,11 @@ impl Template {
     }
 }
 
-fn appearance(
-    handle: &Handle<TitleSurface>,
-    base: &TitleSurface,
-    particle: &ParticleFrame,
-    style: ModelStyle,
-    light: [f32; 3],
-    surfaces: &mut Assets<TitleSurface>,
-) -> Result<()> {
-    let color = particle.state.colors[0].map(|value| value as u8);
-    let (ambient, tint, field_light) = model_colors(
-        base.tint,
-        color,
-        (style.lit && base.toon_ramp.is_some()).then_some(light),
-    );
-    let uv = model_uv(particle.state.uv, particle.uv_offset);
-    let uv_offsets = base.uv_offsets + Vec4::new(uv[0], uv[1], uv[0], uv[1]);
-    let mut surface = surfaces
-        .get_mut(handle)
-        .context("missing model particle material")?;
-    crate::materials::update_surface!(
-        surface, ambient_scale:ambient, tint:tint, field_light:field_light, uv_offsets:uv_offsets,
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
+    use resonance_content::observe;
 
     use super::super::fixtures::{particle_model, particles};
     fn template(style: ModelStyle, skinned: bool) -> Template {
@@ -473,8 +462,7 @@ mod tests {
                     inverse_bindposes: Handle::default(),
                     joints: vec![0],
                 }),
-                base: surface.clone(),
-                styles: [(style, surface)].into(),
+                base: surface,
                 order: 7,
             }],
             state: TemplateState::Ready,
@@ -491,6 +479,7 @@ mod tests {
             cull_back: false,
         };
         let mut pool = Pool::default();
+        pool.styles.insert(style);
         pool.templates.insert(ResourceId(10), template(style, true));
         pool.templates
             .insert(ResourceId(11), template(style, false));
@@ -530,31 +519,24 @@ mod tests {
         // are already retained for publication and paused-frame restoration.
         assert!(world.get::<GlobalTransform>(draws[0]).is_none());
         world.flush();
-        assert_eq!(pool.stats().active_particles, 2);
-        assert_eq!(pool.stats().retained_draws, 2);
-        assert_eq!(pool.stats().retained_joints, 2);
-        assert_eq!(
-            world
-                .get::<GlobalTransform>(draws[1])
-                .unwrap()
-                .translation()
-                .x,
-            20.
-        );
+        let stats = pool.stats();
         let first = surfaces.get(&bindings[0].material).unwrap();
         let second = surfaces.get(&bindings[1].material).unwrap();
-        assert_ne!(first.tint, second.tint);
-        assert_ne!(first.uv_offsets, second.uv_offsets);
-        assert_eq!(
-            pool.templates[&ResourceId(10)].draws[0].styles[&style].tint,
-            Vec4::ONE
+        let a = world.component::<SkinnedMesh>(draws[0]);
+        let b = world.component::<SkinnedMesh>(draws[1]);
+        observe!("overlapping skinned particles";
+            stats.active_particles => 2;
+            stats.retained_draws => 2;
+            stats.retained_joints => 2;
+            world.global_pose(draws[1]).translation().x => 20.;
+            first.tint != second.tint;
+            first.uv_offsets != second.uv_offsets;
+            pool.templates[&ResourceId(10)].draws[0].base.tint => Vec4::ONE;
+            a.joints != b.joints;
+            world.component::<DrawOrder>(draws[1]).1 => 1;
         );
-        let a = world.get::<SkinnedMesh>(draws[0]).unwrap();
-        let b = world.get::<SkinnedMesh>(draws[1]).unwrap();
-        assert_ne!(a.joints, b.joints);
-        assert_eq!(world.get::<DrawOrder>(draws[1]).unwrap().1, 1);
         for &(entity, pose) in pool.held_pose() {
-            assert_eq!(*world.get::<GlobalTransform>(entity).unwrap(), pose);
+            assert_eq!(world.global_pose(entity), pose);
         }
 
         let placement = effects::Placement {
@@ -563,6 +545,7 @@ mod tests {
         };
         let mut menu = Pool {
             placement: Some(placement),
+            styles: [style].into(),
             ..default()
         };
         menu.templates.insert(ResourceId(10), template(style, true));
@@ -576,28 +559,28 @@ mod tests {
         );
         for entity in [sprite, preview.joints[0]] {
             assert_eq!(
-                world.get::<GlobalTransform>(entity).unwrap().translation(),
+                world.global_pose(entity).translation(),
                 Vec3::new(40., 7., 0.)
             );
         }
         menu.hide_all(&mut world.commands());
         world.flush();
-        assert_eq!(world.get::<Visibility>(sprite), Some(&Visibility::Hidden));
-        assert_eq!(
-            world.get::<Visibility>(draws[1]),
-            Some(&Visibility::Inherited)
+        observe!("hide preview only";
+            world.component::<Visibility>(sprite) => &Visibility::Hidden;
+            world.component::<Visibility>(draws[1]) => &Visibility::Inherited;
         );
         menu.despawn(&mut world.commands());
 
         pool.retain(&[], &mut world.commands(), &mut surfaces);
         world.flush();
-        assert_eq!(pool.stats().active_draws, 0);
-        assert!(
-            pool.idle.draws.iter().all(|draw| surfaces
-                .get(&draw.material)
-                .unwrap()
-                .color
-                .is_none())
+        let mut detached = pool
+            .idle
+            .draws
+            .iter()
+            .map(|d| surfaces.get(&d.material).unwrap());
+        observe!("retired particles";
+            pool.stats().active_draws => 0;
+            detached.all(|s| s.color.is_none());
         );
         // Rebind a previous skin draw to an unrelated rigid model in the same
         // update as retirement. Neither the draw pool nor materials grow.
@@ -608,20 +591,20 @@ mod tests {
         world.flush();
         let key = (particles[0].id, ResourceId(11));
         let draw = &pool.active[&key].draws[0];
-        assert!(world.get::<SkinnedMesh>(draw.entity).is_none());
-        assert_eq!(
-            world.get::<Visibility>(draw.entity),
-            Some(&Visibility::Inherited)
+        let surface = surfaces.get(&draw.material).unwrap();
+        observe!("rigid model reuses a skin draw";
+            world.get::<SkinnedMesh>(draw.entity).is_none();
+            world.component::<Visibility>(draw.entity) => &Visibility::Inherited;
+            surface.uv_offsets => Vec4::ZERO;
+            surface.color.is_none();
+            pool.stats().retained_draws => 2;
+            surfaces.len() => 2;
         );
-        assert_eq!(surfaces.get(&draw.material).unwrap().uv_offsets, Vec4::ZERO);
-        assert!(surfaces.get(&draw.material).unwrap().color.is_none());
-        assert_eq!(pool.stats().retained_draws, 2);
-        assert_eq!(surfaces.len(), 2);
         pool.hide(key, &mut world.commands());
         world.flush();
         assert_eq!(
-            world.get::<Visibility>(draw.entity),
-            Some(&Visibility::Hidden)
+            world.component::<Visibility>(draw.entity),
+            &Visibility::Hidden
         );
         let mut hidden = template(style, false);
         hidden.draws.clear();
@@ -642,14 +625,17 @@ mod tests {
                 ..particles[0].clone()
             })
             .collect();
-        for _ in 0..2 {
+        for pass in 0..2 {
             pool.retain(&[], &mut world.commands(), &mut surfaces);
             draw_particles(&mut pool, &mut world, &mut surfaces, &overlapping, 0)?;
             world.flush();
-            assert_eq!(pool.stats().active_particles, overlapping.len());
-            assert_eq!(pool.stats().active_draws, overlapping.len());
-            assert_eq!(pool.stats().created_draws, overlapping.len());
-            assert_eq!(surfaces.len(), overlapping.len());
+            let stats = pool.stats();
+            observe!(format_args!("dense particle pass {pass}");
+                stats.active_particles => overlapping.len();
+                stats.active_draws => overlapping.len();
+                stats.retained_draws => overlapping.len();
+                surfaces.len() => overlapping.len();
+            );
         }
         let owned: Vec<_> = pool
             .active
@@ -665,11 +651,9 @@ mod tests {
         pool.despawn(&mut world.commands());
         world.flush();
         let remaining: BTreeSet<_> = world.query::<Entity>().iter(&world).collect();
-        assert_eq!(remaining, initial_entities);
-        assert!(
-            owned
-                .iter()
-                .all(|&entity| !world.entities().contains_spawned(entity))
+        observe!(
+            remaining => initial_entities,
+            owned.iter().all(|&entity| !world.entities().contains_spawned(entity)),
         );
         Ok(())
     }

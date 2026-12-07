@@ -48,7 +48,7 @@ impl Artwork {
             crate::overworld::travel_center(state.position, next.travel.state().position, alpha)
         });
 
-        let overlay_start = overlay.positions.len();
+        let overlay_start = overlay.len();
         let mut map = Batch::default();
         let mut decoration = Batch::default();
         // Skits, menus and location prompts draw over the existing world HUD.
@@ -100,11 +100,9 @@ impl Artwork {
             }
         }
         // World HUD artwork spans the full 448-line scene viewport.
-        for p in map
-            .positions
-            .iter_mut()
-            .chain(&mut decoration.positions)
-            .chain(&mut overlay.positions[overlay_start..])
+        for p in positions_mut(&mut map)
+            .chain(positions_mut(&mut decoration))
+            .chain(positions_mut(&mut overlay[overlay_start..]))
         {
             p[1] = 240. - (240. - p[1]) * 480. / 448.;
         }
@@ -132,15 +130,14 @@ impl Compass {
         let center = [80., 64.];
         // The centre tilts with steering; the directional layer follows yaw.
         for (index, angle) in [(1, self.tilt), (2, self.yaw)] {
-            let start = batch.positions.len();
-            sprite(
+            let sprite = sprite(
                 batch,
                 sprites[index],
                 [center[0] - 28., center[1] - 28.],
                 1.,
             );
             let (s, c) = angle.sin_cos();
-            for p in &mut batch.positions[start..] {
+            for p in &mut sprite.positions {
                 let [x, y] = [p[0] + 320. - center[0], 240. - p[1] - center[1]];
                 *p = [
                     center[0] + c * x - s * y - 320.,
@@ -176,12 +173,12 @@ impl Compass {
     }
 }
 
-fn sprite(batch: &mut Batch, rect: [u32; 4], [x, y]: [f32; 2], alpha: f32) {
+fn sprite(batch: &mut Batch, rect: [u32; 4], [x, y]: [f32; 2], alpha: f32) -> &mut UiQuad {
     batch.quad(
         [x, y, x + rect[2] as f32, y + rect[3] as f32],
         glyph_uv(rect),
         white(alpha),
-    );
+    )
 }
 
 struct Layout {
@@ -249,19 +246,18 @@ impl Layout {
 // The viewing cone fades away from the player.
 fn draw_direction(batch: &mut Batch, center: [f32; 2], yaw: f32, opacity: f32) {
     let (s, c) = yaw.sin_cos();
-    for ([x, y], [r, g, b, a]) in [
-        ([0., 16.], [240., 32., 32., 160.]),
-        ([24., -32.], [32., 0., 0., 32.]),
-        ([0., -32.], [8., 0., 0., 8.]),
-        ([-24., -32.], [32., 0., 0., 32.]),
-    ] {
+    let colors = [
+        [240., 32., 32., 160.],
+        [32., 0., 0., 32.],
+        [8., 0., 0., 8.],
+        [32., 0., 0., 32.],
+    ]
+    .map(|[r, g, b, a]| [r / 255., g / 255., b / 255., opacity * a / 256.]);
+    let cone = batch.gradient([0.; 4], [0.5; 4], colors, 0.);
+    cone.positions = [[0., 16.], [24., -32.], [0., -32.], [-24., -32.]].map(|[x, y]| {
         let [x, y] = [center[0] + c * x - s * y, center[1] + s * x + c * y];
-        batch.positions.push([x - 320., 240. - y, 0.]);
-        batch.uv.push([0.5; 2]);
-        batch
-            .colors
-            .push([r / 255., g / 255., b / 255., opacity * a / 256.]);
-    }
+        [x - 320., 240. - y, 0.]
+    });
     batch.quad(centered(center, [3.; 2]), [0.5; 4], [1., 1., 0.5, opacity]);
 }
 
@@ -284,10 +280,10 @@ mod tests {
         assert_eq!(layout.point([30., 50.]), [540., 358.]);
         let mut map = Batch::default();
         layout.map(&mut map, [384, 288], 1.);
-        assert_eq!(map.positions.len(), 16);
+        assert_eq!(map.len(), 4);
         assert!(
-            map.uv
-                .iter()
+            map.iter()
+                .flat_map(|q| &q.uv)
                 .all(|p| (0. ..=384.).contains(&p[0]) && (0. ..=288.).contains(&p[1]))
         );
         assert!(layout.contains(layout.point([WORLD_WIDTH - 20., WORLD_DEPTH - 20.])));
@@ -306,11 +302,12 @@ mod tests {
         ] {
             let mut batch = Batch::default();
             draw_direction(&mut batch, [320., 240.], yaw, 1.);
-            let tip = batch.positions[2];
+            let cone = &batch[0];
+            let tip = cone.positions[2];
             assert!((tip[0] - direction[0] * 32.).abs() < 0.001);
             assert!((tip[1] - direction[1] * 32.).abs() < 0.001);
-            assert!(batch.colors[0][3] > batch.colors[2][3]);
-            assert!(batch.colors[0][3] < 1.);
+            assert!(cone.colors[0][3] > cone.colors[2][3]);
+            assert!(cone.colors[0][3] < 1.);
         }
     }
 }

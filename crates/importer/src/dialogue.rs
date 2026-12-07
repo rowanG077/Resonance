@@ -16,9 +16,8 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
         "ui/dialogue/lined-fill",
         "ui/windows/white-fill",
     ];
-    let mut textures = Vec::new();
-    for (index, name) in names.iter().enumerate() {
-        textures.push(ui_images::cook(
+    let textures = read_rows(names.iter().enumerate(), |(index, name)| {
+        ui_images::cook(
             source,
             output,
             package
@@ -26,8 +25,8 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
                 .context("missing dialogue image")?,
             &format!("{name}.ktx2"),
             false,
-        )?);
-    }
+        )
+    })?;
     let art = DialogueArt {
         layout: resonance_content::font::DialogueLayout {
             widescreen: true,

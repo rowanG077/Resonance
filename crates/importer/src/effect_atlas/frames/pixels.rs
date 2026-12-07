@@ -36,11 +36,9 @@ impl Plan {
         table: Option<&Table>,
         palette: u16,
     ) -> Result<Pixels> {
-        ensure!(
-            source.width > 0
-                && source.height > 0
-                && source.rgba.len() == source.width as usize * source.height as usize * 4,
-            "invalid source sprite pixels"
+        requirements!("invalid source sprite pixels" =>
+            source.width > 0, source.height > 0,
+            source.rgba.len() == source.width as usize * source.height as usize * 4
         );
         let mut patches = Vec::new();
         let mut density = [1_i32; 2];
@@ -78,13 +76,11 @@ impl Plan {
                         }
                     }
                 }
-                let mapped = quad[0];
-                ensure!(
+                native!(mapped = quad[0] =>
                     mapped.iter().flatten().all(|v| v.is_finite())
                         && (w != 0 || mapped[3][0] == mapped[0][0])
                         && (h != 0 || mapped[3][1] == mapped[0][1]),
-                    "sprite mapping expands a zero-size UV axis"
-                );
+                    "sprite mapping expands a zero-size UV axis");
                 let scale = [
                     if w == 0 {
                         1.
@@ -112,11 +108,10 @@ impl Plan {
         let height = self.size[1]
             .checked_mul(dy as u32)
             .context("sprite atlas height overflow")?;
-        ensure!(
-            width <= MAX_DIMENSION
-                && height <= MAX_DIMENSION
-                && u64::from(width) * u64::from(height) * 4 <= MAX_BYTES as u64,
-            "native sprite atlas exceeds texture limits"
+        requirements!("native sprite atlas exceeds texture limits" =>
+            width <= MAX_DIMENSION,
+            height <= MAX_DIMENSION,
+            u64::from(width) * u64::from(height) * 4 <= MAX_BYTES as u64
         );
         let mut rgba = vec![0; width as usize * height as usize * 4];
         // Neighbouring remapped panels can have incompatible outer margins.
@@ -138,9 +133,8 @@ impl Plan {
                     {
                         continue;
                     }
-                    ensure!(
-                        (0..width as i32).contains(&tx) && (0..height as i32).contains(&ty),
-                        "sprite patch exceeds its frame cell"
+                    requirements!("sprite patch exceeds its frame cell" =>
+                        (0..width as i32).contains(&tx), (0..height as i32).contains(&ty)
                     );
                     let sx = origin[0] + ((px - x0) as f32 + 0.5) * scale[0] / dx as f32;
                     let sy = origin[1] + ((py - y0) as f32 + 0.5) * scale[1] / dy as f32;

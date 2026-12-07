@@ -41,10 +41,9 @@ pub fn from_gltf(gltf: &Value, translation: [f32; 3]) -> Result<Vec<Door>> {
         }
         let settings: Properties = serde_json::from_value(extras.clone())
             .with_context(|| format!("door properties on node {index}"))?;
-        ensure!(
-            settings.door_approach.into_iter().all(f32::is_finite)
-                && (1. ..=180.).contains(&settings.door_angle_degrees.abs()),
-            "invalid door approach or opening angle"
+        requirements!("invalid door approach or opening angle" =>
+            settings.door_approach.into_iter().all(f32::is_finite),
+            (1. ..=180.).contains(&settings.door_angle_degrees.abs())
         );
         let bone: u16 = extras["resonance_bone"]
             .as_u64()
@@ -73,9 +72,8 @@ pub fn from_gltf(gltf: &Value, translation: [f32; 3]) -> Result<Vec<Door>> {
         let offset = Vec3::from_array(translation);
         let position = matrix.transform_point3(Vec3::ZERO) + offset;
         let approach = matrix.transform_point3(Vec3::from_array(settings.door_approach)) + offset;
-        ensure!(
-            matrix.is_finite() && position.is_finite() && approach.is_finite(),
-            "invalid door transform"
+        requirements!("invalid door transform" =>
+            matrix.is_finite(), position.is_finite(), approach.is_finite()
         );
         let heading = (matrix
             .x_axis
@@ -85,7 +83,7 @@ pub fn from_gltf(gltf: &Value, translation: [f32; 3]) -> Result<Vec<Door>> {
             .trunc()
             - 90.)
             .rem_euclid(360.);
-        ensure!(
+        requirements!("duplicate door hinge index" =>
             doors
                 .insert(
                     bone,
@@ -98,8 +96,7 @@ pub fn from_gltf(gltf: &Value, translation: [f32; 3]) -> Result<Vec<Door>> {
                         angle: settings.door_angle_degrees,
                     }
                 )
-                .is_none(),
-            "duplicate door hinge index"
+                .is_none()
         );
     }
     // Editor node sorting must not change equal-distance interaction priority.

@@ -60,9 +60,8 @@ impl Effects {
     pub fn read(
         analysis: &scenario::Analysis,
         messages: &[Message],
-        blocks: &[scenario::BasicBlock],
+        blocks: &scenario::Blocks,
     ) -> Result<Self, Error> {
-        let blocks: BTreeMap<_, _> = blocks.iter().map(|block| (block.start_pc, block)).collect();
         // No inferred memory value can establish a child target or message index.
         // Only the existing value/argument evaluator and literal expression copies do.
         let mut calls = BTreeMap::new();
@@ -74,7 +73,7 @@ impl Effects {
         for (&pc, instruction) in analysis.instructions.iter() {
             if let Some(block) = blocks.get(&pc) {
                 state = Expressions::default();
-                end = block.end_pc;
+                end = block.instructions.last().unwrap().end_pc();
             }
             // Retained instructions outside the executable blocks still count
             // as potential effects, with no established argument stack.
@@ -130,10 +129,11 @@ impl Effects {
                 let block = blocks.get(&entry)?;
                 pending.extend(&block.successors);
                 let mut state = Expressions::default();
-                for &pc in &block.instruction_pcs {
+                for i in &block.instructions {
+                    let pc = i.pc;
                     // Address proofs cannot depend on values another task may change.
                     state.forget(None);
-                    let op = analysis.instructions[&pc].operation().ok()?;
+                    let op = i.operation().ok()?;
                     let empty = Writes::new();
                     let effect = match op {
                         Op::Jump(_) | Op::Call(_) | Op::BranchFalse(_) | Op::Return | Op::End => {
@@ -189,10 +189,11 @@ impl Effects {
             entries: BTreeMap::new(),
         };
         result.entries =
-            scenario::BasicBlock::memory_entries(&blocks, &analysis.roots, |block, memory| {
+            scenario::BasicBlock::memory_entries(blocks, &analysis.roots, |block, memory| {
                 let mut state = Expressions::with_memory(memory);
-                for &pc in &block.instruction_pcs {
-                    result.step(&mut state, analysis.instructions[&pc].executable(), pc);
+                for i in &block.instructions {
+                    let pc = i.pc;
+                    result.step(&mut state, i.executable(), pc);
                 }
                 state.into_memory()
             });

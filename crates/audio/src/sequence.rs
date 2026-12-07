@@ -12,12 +12,19 @@ pub mod stream;
 /// Dry, auxiliary A and auxiliary B, each in unclipped stereo PCM units.
 pub type BusFrame = [[i32; 2]; 3];
 
+// A stream owns exactly two transport buffers. Publish by exchanging pointers,
+// leaving the previous block available as scratch for the next render pass.
+type Block = Box<[BusFrame; BLOCK_FRAMES]>;
+fn silent_block() -> Block {
+    Box::new([[[0; 2]; 3]; BLOCK_FRAMES])
+}
+
 pub(crate) fn pcm16(frame: [i32; 2]) -> [i16; 2] {
     frame.map(|s| s.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
 }
 
 /// Accumulate without quantizing until all dry and effects buses have been mixed.
-pub(crate) fn add_frame(output: &mut BusFrame, input: BusFrame) {
+pub fn add_frame(output: &mut BusFrame, input: BusFrame) {
     for (out, sample) in output.iter_mut().flatten().zip(input.into_iter().flatten()) {
         *out += sample;
     }
@@ -28,6 +35,15 @@ pub const VOICE_BUDGET: usize = 64;
 /// Keep dense combat effects from stealing music, and vice versa.
 pub const MUSIC_VOICE_BUDGET: usize = 42;
 pub const SOUND_EFFECT_VOICE_BUDGET: usize = VOICE_BUDGET - MUSIC_VOICE_BUDGET;
+
+impl crate::data::ScoreOrigin {
+    fn voice_budget(self) -> usize {
+        match self {
+            Self::Sequence => MUSIC_VOICE_BUDGET,
+            Self::SoundEffect => SOUND_EFFECT_VOICE_BUDGET,
+        }
+    }
+}
 
 /// Maximum retained values per voice and requests per entry per quantum. Each
 /// voice retains at most 4 KiB; the voice limit also bounds the delivery queue.
@@ -86,9 +102,18 @@ struct Active<'a> {
     sound_controls: Option<crate::music_voice::Controls>,
     channel: usize,
     end_tick: Option<u128>,
-    lease: shared::Lease,
-    retired: bool,
+    // The slot retires before the last mixed release tail.
+    slot: Option<shared::Reservation>,
     lifetime: usize,
+}
+
+impl Active<'_> {
+    fn live(&self) -> bool {
+        self.slot.is_some()
+    }
+    fn audible(&self) -> bool {
+        self.live() || self.voice.output_pending()
+    }
 }
 
 const TICKS_PER_BEAT: u128 = 384;

@@ -7,6 +7,7 @@ use resonance_content::{
     library::Library,
     menu_screen::{Access as Service, Key},
 };
+use resonance_events::ScriptResult;
 use std::sync::Arc;
 use symphonia_script::vm::{
     AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, NativeValue,
@@ -51,6 +52,9 @@ macro_rules! menu_api {
 
 // The VM validates each argument against its declared type. Bind it here in
 // declaration order, so handlers never count preceding fields or enum padding.
+// An optional host binding such as |menu = page(Page::Items)| runs the named
+// admission method first. A chained projection (service_view().shop()) checks
+// each boundary in order. Only the final borrow is visible to the handler.
 // usize denotes a script i32 used for indexing (negative indices miss). Brackets
 // borrow all the slots of one compound operand, including any resource keys.
 macro_rules! menu_calls {
@@ -85,42 +89,44 @@ macro_rules! menu_calls {
     }};
     // A render command whose destination is itself a flat buffer can take
     // the validated packet directly, without unpacking and rebuilding it.
-    (@invoke [packed] update $reader:ident $args:ident |$host:tt, $packet:tt| { $($body:tt)* }; $($decl:tt)*) => {{
+    (@invoke [packed] update $reader:ident $args:ident
+        |$host:tt, $packet:tt| { $($body:tt)* }; $($decl:tt)*) => {{
         let ($host, $packet) = ($reader, $args);
         $($body)*
     }};
-    (@invoke $kind:tt $mode:ident $reader:ident $args:ident |$host:tt $(, $texts:tt)?|
+    (@invoke $kind:tt $mode:ident $reader:ident $args:ident
+        |$host:tt $(= $($query:ident $params:tt).+)? $(, $texts:tt)?|
         { $($body:tt)* } $(-> $module:ident::$reply:ident $fields:tt)?;
         $($param:ident $(: $ty:tt $(::$part:ident)?)?),*) => {{
         let rest = &mut &$args[..];
         $(let $param = menu_calls!(@take rest $kind $($ty $(::$part)?)?);)*
         debug_assert!(rest.is_empty());
-        menu_calls!(@call $mode $reader, $host $(, $texts)?, {
-            // The same layout checks early replies (empty or missing rows).
-            $(type $reply = [i32; menu_record!(@type $module::$reply $fields).slots()];)?
-            $($body)*
-            $(menu_record!(@write $reply $fields))?
+        menu_calls!(@charge $mode $reader);
+        menu_calls!(@borrow $reader |sample $(, $texts)?| {
+            let $host = sample $( $(.$query $params?)+ )?;
+            let output = {
+                // Check early replies (empty or missing rows) against the same layout.
+                $(type $reply = [i32; menu_record!(@type $module::$reply $fields).slots()];)?
+                $($body)*
+                $(menu_record!(@write $reply $fields))?
+            };
+            $crate::menu::script::IntoReply::reply(output)
         })
     }};
     (@charge update $reader:ident) => {};
     (@charge read $reader:ident) => { $reader.charge_read()? };
-    (@call $mode:ident $reader:ident, $host:tt, $body:block) => {{
-        menu_calls!(@charge $mode $reader);
-        let $host = $reader;
-        let output = $body;
-        $crate::menu::script::IntoReply::reply(output)
+    (@borrow $reader:ident |$sample:ident| $body:block) => {{
+        let $sample = $reader;
+        $body
     }};
-    (@call read $reader:ident, $host:tt, $texts:tt, $body:block) => {{
-        $reader.charge_read()?;
-        read::with_text($reader, |$host, $texts| {
-            let output = $body;
-            $crate::menu::script::IntoReply::reply(output)
-        })
-    }};
+    (@borrow $reader:ident |$sample:ident, $texts:tt| $body:block) => {
+        read::with_text($reader, |$sample, $texts| $body)
+    };
     ($mode:ident $api:ident;
         $($(#[$suspends:ident])?
           $module:ident :: $name:ident ($($param:ident $(: $ty:tt $(::$part:ident)?)?),*)
-          $(-> $result:expr)? => $($values:ident)? |$host:tt $(, $texts:tt)?| $body:tt
+          $(-> $result:expr)? => $($values:ident)?
+          |$host:tt $(= $($query:ident $params:tt).+)? $(, $texts:tt)?| $body:tt
           $(-> $reply:ident $fields:tt)?;)*
     ) => {{
         $(
@@ -131,7 +137,8 @@ macro_rules! menu_calls {
                 menu_calls!(@result $($result)? $(menu_record!(@type $module::$reply $fields))?),
                 menu_calls!(@suspends $($suspends)?),
                 |reader, args, _| menu_calls!(@invoke [$($values)?] $mode reader args
-                    |$host $(, $texts)?| $body $(-> $module::$reply $fields)?;
+                    |$host $(= $($query $params).+)? $(, $texts)?| $body
+                    $(-> $module::$reply $fields)?;
                     $($param $(: $ty $(::$part)?)?),*)
             );
         )*
@@ -309,12 +316,15 @@ macro_rules! variants {
 // For menu-only enums, define the Rust discriminants and script tags together.
 macro_rules! menu_enum {
     ($vis:vis $id:ident = $module:ident::$name:ident as $ty:ident { $($case:ident),+ $(,)? }) => {
-        #[derive(Clone, Copy, PartialEq, Eq)]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         $vis enum $ty { $($case),+ }
+        impl $ty {
+            $vis const ALL: [Self; [$(Self::$case),+].len()] = [$(Self::$case),+];
+        }
         impl TryFrom<i32> for $ty {
             type Error = ();
             fn try_from(tag: i32) -> Result<Self, ()> {
-                [$(Self::$case),+].get(tag as usize).copied().ok_or(())
+                Self::ALL.get(tag as usize).copied().ok_or(())
             }
         }
         $vis const $id: Type = variants!(
@@ -351,18 +361,6 @@ fn scalar(value: impl Into<i32>) -> Reply {
     Ok(NativeResult::Continue(Some(value.into())))
 }
 
-// Errors cross the VM boundary as strings. Convert only on failure, leaving
-// the VM to attach the native name and script location.
-trait ScriptResult<T> {
-    fn script(self) -> Reply<T>;
-}
-
-impl<T, E: std::fmt::Display> ScriptResult<T> for Result<T, E> {
-    fn script(self) -> Reply<T> {
-        self.map_err(|error| error.to_string())
-    }
-}
-
 // Both embedded VMs use the same library resolution and expose their
 // declarations directly from the handlers used at runtime.
 macro_rules! menu_vm {
@@ -397,8 +395,40 @@ macro_rules! menu_vm {
     };
 }
 
-#[macro_use]
-mod read;
+// Each row names the expected diagnostic and supplies a typed script fixture.
+// Keep setup errors separate from the failure the test is exercising.
+#[cfg(test)]
+macro_rules! script_faults {
+    (|$case:pat_param, $why:ident| $verify:block $($message:expr => $input:expr;)+) => {{
+        for ($case, $why) in [$(($input, $message)),+] {
+            let check = (|| -> anyhow::Result<()> { $verify Ok(()) })();
+            anyhow::Context::with_context(check, || format!("preparing case for {:?}", $why))?;
+        }
+    }};
+}
+
+// The fixture describes a screen and its modules by resource key. Exercise
+// discovery through real paths in the same namespace as non-menu resources.
+#[cfg(test)]
+macro_rules! menu_pack {
+    (@row screen $key:expr, $controller:expr $(,$paint:expr)?) => {
+        (concat!("menus/", $key, "/screen.jsonc"), concat!(
+            r#"{"module":""#, $controller, '"', $(r#","paint":""#, $paint, '"',)? '}'
+        ))
+    };
+    (@row manifest $key:expr, $doc:expr) => {
+        (concat!("menus/", $key, "/screen.jsonc"), $doc)
+    };
+    (@row script $module:expr, $source:expr) => {
+        (concat!("scripts/", $module, ".sym"), $source)
+    };
+    (@row file $path:expr, $source:expr) => { ($path, $source) };
+    ($($kind:ident $key:expr => $body:expr $(, $paint:expr)?;)+) => {
+        [$(menu_pack!(@row $kind $key, $body $(, $paint)?)),+]
+    };
+}
+
+use paint::read;
 // Each shared service declares its pass cache next to the read binding.
 // Both VMs install these queries first, in exactly the same order. Only
 // a controller installs the additional operations that can change the game.
@@ -438,7 +468,7 @@ menu_hosts! {
     }
 }
 
-mod battle;
+pub(crate) mod battle;
 #[cfg(test)]
 mod battle_links_tests;
 mod catalog;
@@ -456,51 +486,49 @@ mod stack_tests;
 mod title;
 #[cfg(test)]
 pub(crate) use catalog::tests::controller as test_controller;
-pub use catalog::{Catalog, check};
+pub use catalog::{Catalog, InstalledScreen, check};
 pub use draw::*;
-pub use external::{External, ExternalStep};
-use gameplay::PartyRead;
-pub(crate) use runtime::EditorVisit;
+pub use external::External;
+use gameplay::game_key;
 pub(super) use runtime::Runtime;
+use runtime::Tick;
+pub use runtime::Visit;
 pub use service::ServiceView;
-pub use title::TitleController;
 pub use ui::UiState;
 
 #[cfg(test)]
-fn field_menu(
-    page: Page,
-    (session, data, party): (
-        Arc<resonance_content::session::SessionData>,
-        impl Into<Arc<resonance_content::menu_data::MenuData>>,
-        resonance_events::party::Party,
-    ),
-    scripts: Option<Arc<Catalog>>,
-) -> Menu {
-    let mut checkpoint = crate::field::FieldCheckpoint::fixture();
-    checkpoint.progress.party = party;
-    let mut menu = Menu::new(page, Some(crate::Checkpoint::Field(checkpoint)), false);
-    menu.resources = Some(Arc::new(super::Resources {
-        session,
-        data: data.into(),
-        files: Default::default(),
-        scripts,
-    }));
-    menu
-}
-
-#[cfg(test)]
-pub(super) fn press(button: resonance_events::input::Button) -> FieldInput {
-    FieldInput {
-        pressed_buttons: [button].into(),
-        ..Default::default()
-    }
-}
+pub(super) use crate::menu_fixture::{tap as press, with_scripts as field_menu};
 
 #[cfg(test)]
 #[track_caller]
-fn tap(menu: &mut Menu, button: resonance_events::input::Button, cue: Option<i16>) {
-    assert_eq!(menu.step(press(button)), cue, "{button:?}");
-    assert!(!menu.closed, "{:?}", menu.notice);
+fn tap(menu: &mut Menu, button: resonance_events::input::Button) -> Option<i16> {
+    let cue = menu.step(press(button));
+    assert!(
+        !menu.closed,
+        "{button:?} returned {cue:?}: {:?}",
+        menu.notice
+    );
+    cue
+}
+
+#[cfg(test)]
+impl Menu {
+    #[track_caller]
+    fn expect_fault(&mut self, reason: &str) {
+        let error = self
+            .take_failure()
+            .unwrap_or_else(|| panic!("expected menu failure containing {reason:?}"));
+        assert!(
+            format!("{error:#}").contains(reason),
+            "expected {reason:?} in {error:#}"
+        );
+    }
+
+    fn settle_for(&mut self, ticks: usize) {
+        for _ in 0..ticks {
+            assert_eq!(self.step(Default::default()), None);
+        }
+    }
 }
 
 // A root replaces the scene. Activated entries resume without a reply, and
@@ -512,6 +540,11 @@ enum Entry {
     Activate,
     /// A successful Main request replaces the character picker.
     Picker,
+    /// The caller already validated a scene subview, a destination before a
+    /// slide, or an editor on the battle command strip.
+    Subview(Option<Page>),
+    Pending(Page),
+    Battle(Page),
 }
 
 /// The active task requests one stack transition per yield.
@@ -521,8 +554,6 @@ enum Transition {
     Stay,
     Visit(Key, Entry, Option<ScreenRequest>),
     Leave,
-    /// Enter a validated subview, preserving the caller's VM.
-    Show(Key, Option<Page>),
     /// Restore the caller. A standalone scene can provide its own parent.
     Back {
         fallback: Page,
@@ -563,17 +594,19 @@ impl PartySnapshot {
 }
 
 struct Host<'a> {
+    effects: &'a mut Visit,
+    before: &'a mut Option<Box<PartySnapshot>>,
     access: Option<Page>,
     cache: QueryCache,
     pass: Pass,
     root: bool,
     entering: bool,
-    combat: Option<super::techniques::Context<'a>>,
+    combat: Option<super::techniques::Combat<'a>>,
     slot_confirmation: Option<usize>,
     service: Option<ServiceView<'a>>,
-    program: &'a Program,
+    screen: &'a InstalledScreen,
     menu: &'a mut Menu,
-    catalog: &'a Arc<Catalog>,
+    catalog: &'a Catalog,
     key: &'a Key,
     frame: Frame,
     panel: bool,
@@ -631,7 +664,7 @@ fn literal(program: &Program, index: i32) -> Reply<&str> {
 impl<'a> Host<'a> {
     fn string(&self, value: &NativeValue) -> Reply<&'a str> {
         literal(
-            self.program,
+            &self.screen.program,
             value.as_scalar().map_err(|_| "invalid string operand")?,
         )
     }
@@ -643,12 +676,12 @@ impl<'a> Host<'a> {
                 .menu
                 .resources
                 .as_ref()
-                .and_then(|r| r.files.library().or(r.session.namespace.as_ref())),
+                .map(|r| r.files.library().unwrap_or(&r.session.namespace)),
         }
     }
 
     fn navigate(&mut self, transition: Transition) -> Reply<()> {
-        self.require_writable()?;
+        self.writable()?;
         reject!(
             !matches!(self.transition, Transition::Stay),
             "multiple menu transitions in one pass"
@@ -659,13 +692,13 @@ impl<'a> Host<'a> {
 
     fn require_plain_screen(&self) -> Reply<()> {
         reject!(
-            catalog::interface(self.program).is_some(),
+            catalog::interface(&self.screen.program).is_some(),
             "typed screens return their result from run()"
         );
         Ok(())
     }
 
-    fn require_writable(&mut self) -> Reply<()> {
+    fn writable(&mut self) -> Reply<&mut Self> {
         reject!(
             self.menu.busy || self.pass == Pass::Layout,
             "menu changes outside an input update"
@@ -675,7 +708,7 @@ impl<'a> Host<'a> {
         if self.pass == Pass::Start {
             self.pass = Pass::Inline;
         }
-        Ok(())
+        Ok(self)
     }
 
     fn service_available(&self, service: Service) -> bool {
@@ -692,31 +725,37 @@ impl<'a> Host<'a> {
 
     // Field scripts can edit in one pass. Battle must finish layout before
     // accepting a draft or committing its effects to the encounter.
-    fn require_edit(&mut self) -> Reply<()> {
+    fn editing(&mut self) -> Reply<&mut Self> {
         if self.menu.in_battle() {
-            self.require_update()?;
+            self.updating()?;
         }
-        self.require_writable()
+        self.writable()
     }
 
     fn stage_service(&mut self, service: Service) -> Reply<&mut Menu> {
         self.require_service(service)?;
         if self.menu.in_battle() {
-            self.require_update()?;
+            self.updating()?;
             reject!(
-                self.menu.scripts.edited_service.is_some(),
+                self.effects.service.is_some(),
                 "only one battle transaction per update"
             );
-            self.menu.scripts.edited_service = Some(service);
+            self.effects.service = Some(service);
         }
         self.stage_party()
     }
 
     fn stage_party(&mut self) -> Reply<&mut Menu> {
-        self.require_writable()?;
+        self.writable()?;
         self.cache = Default::default();
         reject!(!self.menu.has_party(), "no menu party");
-        self.menu.stage_party();
+        self.before.get_or_insert_with(|| {
+            Box::new(PartySnapshot {
+                party: self.menu.party().clone(),
+                random: self.menu.progress().map(|p| p.gameplay_random),
+                changed: self.menu.party_changed,
+            })
+        });
         Ok(self.menu)
     }
 }
@@ -727,13 +766,13 @@ impl Menu {
     pub fn supports_service(
         &self,
         service: Service,
-        combat: Option<super::techniques::Context<'_>>,
+        combat: Option<super::techniques::Combat<'_>>,
     ) -> bool {
         if self.resources.is_none() {
             return false;
         }
         if let Some(commands) = &self.scripts.battle {
-            let Some(super::techniques::Context::Battle { battle, actors, .. }) = combat else {
+            let Some(super::techniques::Combat { battle, actors, .. }) = combat else {
                 return false;
             };
             return !actors.is_empty()
@@ -758,16 +797,6 @@ impl Menu {
             Service::Unison => self.has_unison(),
             Service::Synopsis => self.has_synopsis(),
             _ => self.resources.is_some() && self.checkpoint.is_some(),
-        }
-    }
-
-    pub(super) fn stage_party(&mut self) {
-        if self.scripts.pending_edit.is_none() {
-            self.scripts.pending_edit = Some(Box::new(PartySnapshot {
-                party: self.party().clone(),
-                random: self.progress().map(|p| p.gameplay_random),
-                changed: self.party_changed,
-            }));
         }
     }
 }

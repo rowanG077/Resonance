@@ -1,6 +1,6 @@
 //! Credits text, pictures and an ordinary recording. Runtime timing is derived
 //! from the captured FLAC, preserving an explicit playback-rate override only.
-use super::{Credits, Manifest, Operation, Scroll, Style};
+use super::{Manifest, Scroll, Style};
 use crate::{field_audio::Voice, font::UiTexture, library::Snapshot, preparation};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
@@ -55,7 +55,20 @@ pub enum Alignment {
 }
 
 impl Definition {
-    pub fn prepare(&self, mut read: impl FnMut(&str) -> Result<Arc<[u8]>>) -> Result<Manifest> {
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.blocks
+            .iter()
+            .flat_map(|block| match block {
+                Block::Text { lines, .. } => lines.as_slice(),
+                _ => &[],
+            })
+            .map(String::as_str)
+    }
+
+    pub(super) fn prepare(
+        self: Arc<Self>,
+        mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
+    ) -> Result<Manifest> {
         if let Some(path) = &self.background {
             crate::library::validate_path(path)?;
         }
@@ -64,11 +77,15 @@ impl Definition {
             read(&self.music.path).with_context(|| format!("{PATH} music {}", self.music.path))?;
         let music = Voice::from_wave(&self.music.path, self.music.sample_rate, &bytes)
             .with_context(|| format!("{PATH} music {}", self.music.path))?;
-        let mut pictures: Vec<UiTexture> = Vec::new();
-        let mut operations = Vec::new();
-        for block in &self.blocks {
+        let mut manifest = Manifest {
+            roll: self,
+            music,
+            pictures: Vec::new(),
+        };
+        let roll = &manifest.roll;
+        for block in &roll.blocks {
             match block {
-                Block::Gap { gap } => operations.push(Operation::VerticalSpace { pixels: *gap }),
+                Block::Gap { .. } => {}
                 Block::Image {
                     image,
                     size,
@@ -76,77 +93,49 @@ impl Definition {
                 } => {
                     ensure!(offset_x.is_finite(), "invalid credits image offset");
                     crate::library::validate_path(image)?;
-                    let index = match pictures
-                        .iter()
-                        .position(|p| p.path == *image && [p.width, p.height] == *size)
-                    {
-                        Some(index) => index,
-                        None => {
-                            let bytes =
-                                read(image).with_context(|| format!("{PATH} image {image}"))?;
-                            resonance_formats::texture::dimensions(&bytes)
-                                .with_context(|| format!("{PATH} image {image}"))?;
-                            let [width, height] = *size;
-                            pictures.push(UiTexture {
-                                path: image.clone(),
-                                width,
-                                height,
-                            });
-                            pictures.len() - 1
-                        }
-                    };
-                    operations.push(Operation::PositionX { pixels: *offset_x });
-                    operations.push(Operation::Picture {
-                        index: index.try_into().context("too many credits images")?,
-                    });
+                    if manifest.picture(image, *size).is_none() {
+                        let bytes = read(image).with_context(|| format!("{PATH} image {image}"))?;
+                        resonance_formats::texture::dimensions(&bytes)
+                            .with_context(|| format!("{PATH} image {image}"))?;
+                        requirements!("too many credits images" =>
+                            manifest.pictures.len() <= u8::MAX as usize
+                        );
+                        let [width, height] = *size;
+                        manifest.pictures.push(UiTexture {
+                            path: image.clone(),
+                            width,
+                            height,
+                        });
+                    }
                 }
                 Block::Text {
                     lines,
-                    align,
                     line_spacing,
+                    ..
                 } => {
-                    ensure!(!lines.is_empty(), "empty credits text block");
-                    let spacing = line_spacing.unwrap_or(self.style.line_height);
-                    ensure!(spacing > 0, "invalid credits line spacing");
-                    for (index, line) in lines.iter().enumerate() {
-                        ensure!(
-                            !line.contains(['\r', '\n']),
-                            "credits lines must be separate array entries"
-                        );
-                        if *align == Alignment::Center {
-                            operations.push(Operation::CenterLine);
-                        }
-                        for (i, text) in line.split('\t').enumerate() {
-                            if i > 0 {
-                                operations.push(Operation::Tab);
-                            }
-                            if !text.is_empty() {
-                                operations.push(Operation::Text { text: text.into() });
-                            }
-                        }
-                        operations.push(if index + 1 == lines.len() {
-                            Operation::Newline
-                        } else {
-                            Operation::VerticalSpace {
-                                pixels: i32::from(spacing),
-                            }
-                        });
+                    requirements! {
+                        "empty credits text block" => !lines.is_empty();
+                        "invalid credits line spacing" =>
+                            line_spacing.unwrap_or(roll.style.line_height) > 0;
+                        "credits lines must be separate array entries" =>
+                            lines.iter().all(|s| !s.contains(['\r', '\n']));
                     }
                 }
             }
         }
-        let manifest = Manifest {
-            program: Credits {
-                style: self.style.clone(),
-                scroll: self.scroll.clone(),
-                operations,
-            },
-            pictures,
-            music,
-            background: self.background.clone(),
-            final_hold_ticks: self.final_hold_ticks,
-        };
-        manifest.validate().with_context(|| PATH.to_owned())?;
+        let style = &roll.style;
+        let scroll = &roll.scroll;
+        requirements! {
+            "{PATH}: invalid credits text size" =>
+                !style.glyph_size.contains(&0), style.line_height > 0;
+            "{PATH}: invalid credits scroll" =>
+                scroll.height_pixels >= i32::from(scroll.stop_margin_pixels),
+                scroll.speed_divisor_ticks > 0;
+        }
+        manifest.music.validate().context(PATH)?;
+        for picture in &manifest.pictures {
+            picture.validate().context(PATH)?;
+        }
         Ok(manifest)
     }
 }
@@ -158,7 +147,7 @@ pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result
         ensure!(!cancelled(), "credits preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)
     })?;
-    if let Some(path) = &manifest.background {
+    if let Some(path) = &manifest.roll.background {
         snapshot
             .pin_stream(path)
             .with_context(|| format!("{PATH} background {path}"))?;
@@ -166,16 +155,17 @@ pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result
     let dialogue =
         snapshot.document_arc::<crate::font::DialogueArt>(crate::font::DialogueArt::PATH)?;
     let font = preparation::font(snapshot, &dialogue.font)?;
-    for operation in &manifest.program.operations {
-        if let Operation::Text { text } = operation {
-            for c in text.chars() {
-                ensure!(
-                    font.glyphs.contains_key(&c),
-                    "credits text needs missing glyph {c:?} in {}",
-                    dialogue.font
-                );
-            }
-        }
+    for c in manifest
+        .roll
+        .lines()
+        .flat_map(str::chars)
+        .filter(|&c| c != '\t')
+    {
+        ensure!(
+            font.glyphs.contains_key(&c),
+            "credits text needs missing glyph {c:?} in {}",
+            dialogue.font
+        );
     }
     ensure!(!cancelled(), "credits preparation cancelled");
     Ok(())

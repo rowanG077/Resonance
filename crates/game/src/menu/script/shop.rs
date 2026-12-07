@@ -17,13 +17,13 @@ impl<'a> ServiceView<'a> {
 
 impl Host<'_> {
     fn shop_order(&mut self, order: Order) -> Reply {
-        self.require_writable()?;
+        self.writable()?;
         self.service_view()?.shop()?;
         reject!(
-            matches!(self.menu.scripts.field_request, Request::Shop(_)),
+            matches!(self.effects.order, Request::Shop(_)),
             "only one shop order per update"
         );
-        self.menu.scripts.field_request = Request::Shop(order);
+        self.effects.order = Request::Shop(order);
         Ok(DONE)
     }
 
@@ -33,7 +33,7 @@ impl Host<'_> {
         let ids = shop
             .offering(party, trade, category as usize, browse.is_none())
             .script()?;
-        let first = items::optional_id(&shop.resources.data, ids.first())?;
+        let first = items::optional_id(&shop.resources.session.rules, ids.first())?;
         self.shop_order(match browse {
             Some(trade) => Order::Browse(trade, ids),
             None => Order::Checkout(ids),
@@ -45,18 +45,16 @@ impl Host<'_> {
 // Keep the full u32 bit pattern of modded prices and totals for
 // std::format::unsigned_decimal. Affordability is already reflected in limit.
 menu_reads! {
-    shop::line(row: usize) => |h| {
-        let (shop, party) = h.service_view()?.shop()?;
+    shop::line(row: usize) => |(shop, party) = service_view().shop()| {
         let row = shop.rows.get(row).ok_or("invalid shop row")?;
-        let id = shop.resources.data.item_ui_handle(&row.id).script()?;
+        let id = shop.resources.session.rules.item_ui_handle(&row.id).script()?;
     } -> Line {
         item = id,
         limit = shop.quantity_limit(party, row),
         quantity = row.quantity,
         price = shop.unit_price(&row.id, party) as i32,
     };
-    shop::basket() => |h| {
-        let (shop, party) = h.service_view()?.shop()?;
+    shop::basket() => |(shop, party) = service_view().shop()| {
     } -> Basket {
         selling: Bool = shop.trade() == ShopTrade::Sell,
         empty: Bool = shop.basket_empty(),

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{ScenePart, model_preview::PreviewPart};
+use crate::{library::tests::expect_failure, model_preview::fixture};
 
 fn binding() -> ModelBehaviorBinding {
     ModelBehaviorBinding {
@@ -8,39 +8,15 @@ fn binding() -> ModelBehaviorBinding {
     }
 }
 fn preview(elevation: f32) -> ModelPreview {
-    let part = PreviewPart {
-        scene: ScenePart {
-            resource: 0,
-            mesh: "shared/model.glb".into(),
-            textures: vec![],
-            materials: vec![],
-            appearance: None,
-            translation: [0.; 3],
-            clips: vec![],
-            autoplay: false,
-            reset_pose: false,
-            texture_animations: vec![],
-            prepared_motions: None,
-            prepared_geometry: None,
-            bone_names: vec!["root".into(), "tail".into()],
-            material_nodes: vec![],
-            outline_color: None,
-            secondary_motion: Default::default(),
-        },
-        animation: None,
-        attached_to: None,
-        additive: false,
-        uv_offsets: vec![],
-    };
-    let mut attachment = part.clone();
-    attachment.attached_to = Some("root".into());
-    ModelPreview {
-        scale: 1.,
-        elevation,
-        parts: vec![part.clone(), part, attachment],
-        hidden_geometry: vec![],
-        behavior: None,
-    }
+    let mut preview = fixture(
+        &["root", "tail"],
+        serde_json::json!([
+            {"mesh":"shared/model.glb"}, {"mesh":"shared/model.glb"},
+            {"mesh":"shared/model.glb","attached_to":"root"}
+        ]),
+    );
+    preview.elevation = elevation;
+    preview
 }
 fn sources(source: &str, model: &ModelPreview) -> BTreeMap<String, String> {
     let names = node_names(&model.parts[0].scene.bone_names);
@@ -71,13 +47,22 @@ fn names_resolve_body_and_outline_and_each_evaluation_starts_without_overrides()
     let second = prepare(source, &preview(3.))?;
     let hidden = first.evaluate(|_| false)?;
     assert_eq!(hidden.translation, Some([0., 0., -80.]));
-    assert_eq!(
-        hidden.scales,
+    let scales = |second, value| {
         BTreeMap::from([
-            (Node { part: 0, bone: 1 }, [0.; 3]),
-            (Node { part: 1, bone: 1 }, [0.; 3]),
+            (Node { part: 0, bone: 1 }, value),
+            (
+                Node {
+                    part: 1,
+                    bone: second,
+                },
+                value,
+            ),
         ])
-    );
+    };
+    assert_eq!(hidden.scales, scales(1, [0.; 3]));
+    let evaluate = |model: &ModelPreview| -> Result<_> {
+        Ok(prepare(source, model)?.evaluate(|_| false)?.scales)
+    };
     assert!(first.evaluate(|flag| flag == 147)?.scales.is_empty());
     assert_eq!(first.evaluate(|_| false)?, hidden);
     let mut duplicate = preview(0.);
@@ -85,27 +70,12 @@ fn names_resolve_body_and_outline_and_each_evaluation_starts_without_overrides()
     for part in &mut duplicate.parts {
         part.scene.bone_names[0] = "tail".into();
     }
-    assert_eq!(
-        prepare(source, &duplicate)?.evaluate(|_| false)?.scales,
-        hidden.scales
-    );
+    assert_eq!(evaluate(&duplicate)?, hidden.scales);
     let mut extra_outline_node = preview(0.);
     extra_outline_node.parts[1].scene.bone_names[0] = "tail".into();
-    assert_eq!(
-        prepare(source, &extra_outline_node)?
-            .evaluate(|_| false)?
-            .scales,
-        BTreeMap::from([
-            (Node { part: 0, bone: 1 }, [0.; 3]),
-            (Node { part: 1, bone: 0 }, [0.; 3]),
-        ])
-    );
-    assert_eq!(
-        second.evaluate(|_| true)?,
-        PoseOverrides {
-            translation: Some([0., 0., 3.]),
-            scales: BTreeMap::new()
-        }
+    crate::observe!("outline evaluation";
+        evaluate(&extra_outline_node)? => scales(0, [0.; 3]);
+        second.evaluate(|_| true)? => PoseOverrides { translation: Some([0., 0., 3.]), scales: BTreeMap::new() };
     );
     let signed = prepare(
         &source.replace("0.0, 0.0, 0.0", "-1.0, -2.0, 1.0"),
@@ -113,11 +83,7 @@ fn names_resolve_body_and_outline_and_each_evaluation_starts_without_overrides()
     )?;
     assert_eq!(
         signed.evaluate(|_| false)?.scales,
-        hidden
-            .scales
-            .into_keys()
-            .map(|node| (node, [-1., -2., 1.]))
-            .collect()
+        scales(1, [-1., -2., 1.])
     );
     Ok(())
 }
@@ -135,11 +101,9 @@ fn fresh_preparations_resolve_nodes_again_and_preserve_running_programs() -> Res
     different.parts[0].scene.bone_names[1] = "wings".into();
     let changed = PreparedBehavior::prepare(&sources, &binding(), &different)?;
     assert_eq!(changed.evaluate(|_| false)?, PoseOverrides::default());
-    let error = changed.evaluate(|_| true).unwrap_err().to_string();
-    assert!(error.contains("unknown or ambiguous model node"), "{error}");
-    assert!(
-        error.contains("tail") && error.contains("appearance"),
-        "{error}"
+    expect_failure(
+        changed.evaluate(|_| true),
+        &["unknown or ambiguous model node", "tail", "appearance"],
     );
     sources.remove("std::nodes");
     assert!(PreparedBehavior::prepare(&sources, &binding(), &model).is_err());
@@ -172,12 +136,10 @@ fn invalid_entries_and_bad_operations_fail_explicitly() -> Result<()> {
             "invalid story flag",
         ),
     ] {
-        let error = prepare(source, &model)?
-            .evaluate(|_| false)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(diagnostic), "{error}");
-        assert!(error.contains("appearance"), "{error}");
+        expect_failure(
+            prepare(source, &model)?.evaluate(|_| false),
+            &[diagnostic, "appearance"],
+        );
     }
     prepare(
         "script model; use game::story; pub fn apply() { story::flag(65535); }",
@@ -203,11 +165,6 @@ fn duplicate_selectors_are_unambiguous_and_escape_literal_hashes() -> Result<()>
         "script model; use model; pub fn apply() { model::node(\"tail\"); }",
         &model,
     )?;
-    assert!(
-        bare.evaluate(|_| false)
-            .unwrap_err()
-            .to_string()
-            .contains("ambiguous")
-    );
+    expect_failure(bare.evaluate(|_| false), &["ambiguous"]);
     Ok(())
 }

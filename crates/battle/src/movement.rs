@@ -1,9 +1,10 @@
 //! Actor movement, gravity, and braking.
 use crate::{
-    Activity, Actor, ActorId, Battle, Cue, PreparedBattle,
+    Activity, Actor, ActorId, Battle, Cue,
     conditions::{Condition, ConditionSet},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
+use resonance_content::requirements;
 
 pub(crate) const RUN_ACCELERATION: f32 = 0.5;
 pub(crate) const GROUND_TOLERANCE: f32 = 0.1;
@@ -16,7 +17,7 @@ const STOP_SPEED: f32 = 0.55;
 pub struct Hover {
     settled: bool,
     phase: u16,
-    bobbing: bool,
+    pub bobbing: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -59,11 +60,11 @@ pub struct Movement {
 #[cfg(feature = "test-support")]
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct FixtureMotion {
-    position: [f32; 3],
-    heading: f32,
-    facing_direction: [f32; 3],
-    movement_direction: [f32; 3],
-    target_direction: [f32; 3],
+    pub position: [f32; 3],
+    pub heading: f32,
+    pub facing_direction: [f32; 3],
+    pub movement_direction: [f32; 3],
+    pub target_direction: [f32; 3],
     forward: f32,
     forward_step: f32,
     vertical: f32,
@@ -104,13 +105,12 @@ impl Battle {
     pub fn restore_fixture_target(&mut self, actor: ActorId, target: ActorId) -> Result<()> {
         self.actor(actor)?;
         self.actor(target)?;
-        ensure!(
-            self.phase() == crate::BattlePhase::Combat
-                && matches!(self.activity(actor), Activity::Idle | Activity::Approaching)
-                && self.target_available(actor, target),
-            "invalid fixture controller target"
+        requirements!("invalid fixture controller target" =>
+            self.phase() == crate::BattlePhase::Combat,
+            matches!(self.activity(actor), Activity::Idle | Activity::Approaching),
+            self.target_available(actor, target)
         );
-        self.runtime[actor.index()].target = target;
+        self.runtime[actor].target = target;
         Ok(())
     }
 
@@ -134,22 +134,20 @@ impl Battle {
         observed: FixtureMotion,
     ) -> Result<()> {
         self.actor(actor)?;
-        ensure!(
-            self.phase() == crate::BattlePhase::Combat
-                && (self.activity(actor) == Activity::Idle
-                    || self.activity(actor) == Activity::Defeated
-                        && self.actors[actor.index()].availability
-                            == crate::ActorAvailability::Dead)
-                && observed.hover_phase < 360
-                && observed
-                    .position
-                    .iter()
-                    .chain(&observed.facing_direction)
-                    .chain([&observed.heading, &observed.forward_step])
-                    .all(|value| value.is_finite()),
-            "invalid fixture motion boundary"
+        requirements!("invalid fixture motion boundary" =>
+            self.phase() == crate::BattlePhase::Combat,
+            (self.activity(actor) == Activity::Idle
+                || self.activity(actor) == Activity::Defeated
+                    && self.actors[actor].availability == crate::ActorAvailability::Dead),
+            observed.hover_phase < 360,
+            observed
+                .position
+                .iter()
+                .chain(&observed.facing_direction)
+                .chain([&observed.heading, &observed.forward_step])
+                .all(|value| value.is_finite())
         );
-        let current = &mut self.actors[actor.index()];
+        let current = &mut self.actors[actor];
         let mut motion = current.movement;
         motion.direction = observed.movement_direction;
         motion.target_direction = observed.target_direction;
@@ -295,7 +293,7 @@ impl Movement {
     }
 
     pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(
+        requirements!("invalid battle movement" =>
             self.direction
                 .iter()
                 .chain(&self.target_direction)
@@ -308,9 +306,8 @@ impl Movement {
                     &self.hover_height,
                     &self.braking
                 ])
-                .all(|v| v.is_finite())
-                && self.braking >= 0.,
-            "invalid battle movement"
+                .all(|v| v.is_finite()),
+            self.braking >= 0.
         );
         Ok(())
     }
@@ -363,20 +360,6 @@ pub(crate) fn floor(actor: &mut Actor) {
     }
 }
 
-impl PreparedBattle {
-    /// Enable a small idle bob for floating actors.
-    pub fn with_hover_bobbing(mut self, actors: Vec<ActorId>) -> Result<Self> {
-        for actor in actors {
-            let actor = self
-                .actors
-                .get_mut(actor.index())
-                .context("invalid bobbing actor")?;
-            actor.movement.hover.bobbing = true;
-        }
-        Ok(self)
-    }
-}
-
 impl Battle {
     pub(crate) fn request_common(&mut self, actor: ActorId, pose: crate::CommonPose) {
         self.model_requests
@@ -410,7 +393,7 @@ impl Battle {
     pub(crate) fn direction_to(&self, from: usize, to: ActorId) -> [f32; 3] {
         let owner = &self.actors[from];
         crate::distance::planar_direction(
-            self.actors[to.index()].position,
+            self.actors[to].position,
             owner.position,
             owner.movement.direction,
         )
@@ -427,7 +410,7 @@ impl Battle {
         let Some(motion) = motion else {
             return;
         };
-        let owner = &self.actors[actor.index()];
+        let owner = &self.actors[actor];
         let rate = owner.motion_rate(rate, owner.conditions.effective());
         let pose = crate::Pose {
             rate,
@@ -440,14 +423,13 @@ impl Battle {
     }
 
     pub(crate) fn emit_movement_effect(&self, owner: ActorId, elapsed: u16, cues: &mut Vec<Cue>) {
-        let Some((appearance, interval)) = self.prepared.actor_setup[owner.index()].movement_effect
-        else {
+        let Some((appearance, interval)) = self.prepared.actor_setup[owner].movement_effect else {
             return;
         };
         if elapsed == 0 || !elapsed.is_multiple_of(interval) {
             return;
         }
-        cues.push(self.actors[owner.index()].effect_at_root(owner, appearance));
+        cues.push(self.actors[owner].effect_at_root(owner, appearance));
     }
 
     pub(crate) fn advance_hover(&mut self, index: usize, bob: bool) {

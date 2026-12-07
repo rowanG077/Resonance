@@ -50,10 +50,7 @@ fn restore_bridge_alpha(source: &mut super::Disc, assets: &Path, output: &Path) 
             pixel[3] = mask.rgba[(y * mask.width as usize + x) * 4 + 3];
         }
     }
-    let pixels = levels
-        .iter()
-        .map(|level| level.rgba.as_slice())
-        .collect::<Vec<_>>();
+    let pixels = map_rows(&levels, |level| level.rgba.as_slice());
     let bytes = ktx2::encode_levels(levels[0].width, levels[0].height, &pixels)?;
     output.save_bytes(path, &bytes)
 }

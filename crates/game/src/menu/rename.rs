@@ -51,7 +51,8 @@ impl Menu {
             .resources
             .as_ref()
             .context("menu resources are unavailable")?
-            .data;
+            .session
+            .rules;
         let member = &self.party().members[member];
         Ok(data
             .full_names()?

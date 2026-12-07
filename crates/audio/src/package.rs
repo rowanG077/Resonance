@@ -1,6 +1,6 @@
 //! Validated playback data, current editable programs and decoded sample sharing.
 use crate::{
-    data::{Command, Resources, Score},
+    data::{Command, Op, Resources, Score},
     music_voice::Tables,
     sample::Sample,
 };
@@ -83,15 +83,7 @@ pub(crate) fn validate_playback(
     tables.validate()?;
     resources.validate()?;
     score.validate(resources)?;
-    let needs_delay = |command: &Command| {
-        matches!(
-            command,
-            Command::VolumeCurve {
-                interaural_delay: true,
-                ..
-            }
-        )
-    };
+    let needs_delay = |command: &Command| matches!(command.operation(), Op::VolumeCurve(_, true));
     ensure!(
         tables.mix.spatial.is_some() || !resources.programs.values().flatten().any(needs_delay),
         "instrument requires uncooked spatial audio tables"
@@ -171,14 +163,7 @@ pub(crate) mod array {
 }
 
 pub(crate) mod coefficients {
-    use super::{Graph, TypeId};
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
-    pub struct Wire;
-    impl symphonia_script::schema::Wire<[[[i16; 4]; 128]; 4]> for Wire {
-        fn register(graph: &mut Graph) -> TypeId {
-            graph.register::<[i16; 2048]>()
-        }
-    }
     pub fn serialize<S: Serializer>(
         value: &[[[i16; 4]; 128]; 4],
         serializer: S,
@@ -188,16 +173,8 @@ pub(crate) mod coefficients {
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<[[[i16; 4]; 128]; 4], D::Error> {
-        let values = Vec::<i16>::deserialize(deserializer)?;
-        if values.len() != 2048 {
-            return Err(D::Error::custom("expected 2048 interpolation coefficients"));
-        }
-        Ok(values
-            .as_chunks::<4>()
-            .0
-            .as_chunks::<128>()
-            .0
-            .try_into()
-            .expect("checked coefficient count"))
+        crate::resample::Coefficients::table(Vec::<i16>::deserialize(deserializer)?.into_iter())
+            .map(|table| table.0)
+            .map_err(D::Error::custom)
     }
 }

@@ -1,8 +1,8 @@
 //! Both VMs check the same drawing commands. Controllers record a display list
 //! while paint tasks submit each command to the active canvas.
 use super::{
-    Actor, DONE, Draw, Host, MAX_COMMANDS, NativeBindings, PartyRead, Performance, Pose, Reply,
-    Scene, ScriptResult, paint::art, read,
+    Actor, DONE, Draw, Host, MAX_COMMANDS, NativeBindings, Performance, Pose, Reply, Scene,
+    ScriptResult, game_key, paint::art, read,
 };
 use resonance_content::{characters, items, menu_screen::IMAGE_NAME_LIMIT};
 use symphonia_script::vm::NativeValue;
@@ -135,7 +135,7 @@ pub(super) const fn shared<H: Surface>(api: NativeBindings<H>) -> NativeBindings
         paint::status_portrait(
             character: CHARACTER, x, y, width, height, fade_start, fade_end, alpha
         ) => values |h| {
-            let who = h.game_key::<characters::Entry>(character)?;
+            let who = game_key::<characters::Entry>(character)?;
             reject!(
                 fade_start < 0 || fade_start >= fade_end || fade_end > height,
                 "invalid status portrait fade range"
@@ -159,7 +159,7 @@ pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'
             let name = h.string(name)?;
             reject!(name.len() > IMAGE_NAME_LIMIT, "menu image name too long");
             reject!(
-                !h.catalog.screens.get(h.key).is_some_and(|s| s.images.contains_key(name)),
+                !h.screen.images.contains(name),
                 format!("undeclared menu image {name:?} on {}", h.key)
             );
             h.draw(Draw::Image {
@@ -208,7 +208,7 @@ pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'
             });
         };
         paint::member(character: CHARACTER, x, y, z, pose: [POSE], facing: [FACING]) => values |h| {
-            let who = h.game_character(character)?.character.clone();
+            let who = h.game_character(character)?;
             let [tag, id, tick] = scalars(pose)?;
             let [facing, angle] = scalars(facing)?;
             let pose = match tag {
@@ -248,7 +248,7 @@ pub(super) const fn bind(api: NativeBindings<Host<'_>>) -> NativeBindings<Host<'
             h.draw(Draw::Scene(scene))
         };
         paint::preload_member(character: CHARACTER) => values |h| {
-            let who = h.game_character(character)?.character.clone();
+            let who = h.game_character(character)?;
             let scene = h.scene.as_mut().ok_or("preload_member requires a menu scene")?;
             if !scene.preload.contains(&who) {
                 scene.preload.push(who);
@@ -284,8 +284,8 @@ pub(super) trait Surface: read::Read {
     }
     fn caption(&self, path: &str) -> anyhow::Result<&str> {
         use super::paint::menu_label;
-        let menu = || self.menu().map_err(anyhow::Error::msg);
-        let data = || self.text_data().map_err(anyhow::Error::msg);
+        let menu = || self.menu().runtime();
+        let data = || self.text_data().runtime();
         let (source, key) = path.split_once('.').unwrap_or(("", path));
         Ok(match source {
             "options" => {
@@ -334,7 +334,7 @@ pub(super) trait Surface: read::Read {
             let data = self.text_data()?;
             match kind {
                 TextReferenceKind::Character => {
-                    let key = self.game_key::<characters::Entry>(value)?;
+                    let key = game_key::<characters::Entry>(value)?;
                     if let Some(member) = self.party().ok().and_then(|party| party.member(&key)) {
                         return member
                             .rendered_name(data, self.font())
@@ -347,7 +347,7 @@ pub(super) trait Surface: read::Read {
                         .ok_or_else(|| format!("unknown character {key}"))
                 }
                 TextReferenceKind::Item => {
-                    let key = self.game_key::<items::Entry>(value)?;
+                    let key = game_key::<items::Entry>(value)?;
                     data.item_text(&key).map(|t| t.name.clone()).script()
                 }
             }
@@ -358,7 +358,7 @@ pub(super) trait Surface: read::Read {
 
 impl Surface for Host<'_> {
     fn program(&self) -> &Program {
-        self.program
+        &self.screen.program
     }
     fn glyphs(&mut self) -> &mut usize {
         &mut self.glyphs
@@ -407,24 +407,13 @@ mod tests {
 
     #[test]
     fn both_passes_draw_the_same_shared_script() -> anyhow::Result<()> {
-        let mut menu = main_screen(&[
-            (
-                "menus/main/screen.jsonc",
-                r#"{"module":"screen","paint":"background"}"#,
-            ),
-            (
-                "scripts/screen.sym",
-                "script menu; use shared; pub task run() {
+        let mut menu = main_screen(&menu_pack! {
+            screen "main" => "screen", "background";
+            script "screen" => "script menu; use shared; pub task run() {
                     shared::card(); game::page::paint(); await game::ui::next_tick();
-                }",
-            ),
-            (
-                "scripts/background.sym",
-                "script menu; use shared; pub task run() { shared::card(); }",
-            ),
-            (
-                "scripts/shared.sym",
-                r#"script library;
+                }";
+            script "background" => "script menu; use shared; pub task run() { shared::card(); }";
+            script "shared" => r#"script library;
                     use game::paint;
                     use game::paint::Caption;
                     const Health = Caption::Artwork("hp", "HP");
@@ -436,9 +425,8 @@ mod tests {
                         paint::text(game::view::label(Health),4.0,24.0,18.0,18.0,9);
                         paint::cursor(4.0,5.5,paint::Cursor::Animated);
                         paint::end_clip();
-                    }"#,
-            ),
-        ])?;
+                    }"#;
+        })?;
         menu.prime_page()?;
         let frame = menu.script_frame().unwrap();
         let mut capture = Probe::default();
@@ -451,68 +439,41 @@ mod tests {
 
     #[test]
     fn reject_invalid_commands_before_publishing_a_frame() -> anyhow::Result<()> {
-        for (body, error) in [
-            (
-                "paint::quad(paint::Area::Screen,paint::Brush::Solid(0.0,0.0,0.0,1.1),0.0);",
-                "menu color",
-            ),
-            (
-                "paint::frame(1.0,2.0,-1.0,32.0,false,false,paint::WindowStyle::Normal);",
-                "menu dimensions",
-            ),
-            (
-                "let name = game::tech::arte_text(65537).name;",
-                "invalid arte UI handle",
-            ),
-            (
-                "let name = game::strategy::option(0,1).label;",
-                "missing menu data",
-            ),
-            (
-                r#"let name = game::view::label(game::paint::Caption::Key("unknown.hp"));"#,
-                "unknown caption",
-            ),
-            (
-                "let ok = game::items::check_notice(game::paint::Caption::InventoryTab(0), 0);",
-                "item notices require a caption key",
-            ),
-            (
-                "paint::quad(paint::Area::Screen,paint::Brush::Selection(9,255),0.0);",
-                "invalid brush",
-            ),
-            (
-                "paint::quad(paint::Area::Screen,paint::Brush::Texture(16,3,4),0.0);",
-                "invalid brush",
-            ),
-            ("paint::end_clip();", "no active menu clip"),
-            ("paint::clip(1.0,2.0,3.0,4.0);", "unfinished draw scope"),
-            (
-                r#"paint::image("other",0,0,1,1,paint::Tint::Original);"#,
-                "undeclared menu image",
-            ),
-            (
-                r#"paint::begin_scene("v",0,0,1,1); paint::cursor(2.0,2.0,paint::Cursor::Animated);"#,
-                "finish the menu scene",
-            ),
-            (
-                r#"for i in 0..1025 { paint::text(std::text::literal("XXXXXXXXXXXXXXXX"), 0.0, f32(i), 24.0, 24.0, 9); }"#,
-                "text budget",
-            ),
-        ] {
+        script_faults! { |body, error| {
             let source = format!(
                 "script menu; use game::paint; pub task run() {{ {body} await game::ui::next_tick(); }}"
             );
-            let mut menu = main_screen(&[
-                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-                ("scripts/screen.sym", &source),
-            ])?;
+            let mut menu = main_screen(&menu_pack! {
+                screen "main" => "screen";
+                script "screen" => &source;
+            })?;
             menu.step(Default::default());
             assert!(menu.script_frame().is_none(), "{body}");
-            assert!(
-                menu.notice.as_deref().is_some_and(|s| s.contains(error)),
-                "{body} {:?}",
-                menu.notice
-            );
+            let notice = menu.notice.as_deref().expect("expected a drawing diagnostic");
+            assert!(notice.contains(error), "{body}: {notice}");
+        }
+            "menu color" =>
+                "paint::quad(paint::Area::Screen,paint::Brush::Solid(0.0,0.0,0.0,1.1),0.0);";
+            "menu dimensions" =>
+                "paint::frame(1.0,2.0,-1.0,32.0,false,false,paint::WindowStyle::Normal);";
+            "invalid arte UI handle" => "let name = game::tech::arte_text(65537).name;";
+            "missing menu data" => "let name = game::strategy::option(0,1).label;";
+            "unknown caption" =>
+                r#"let name = game::view::label(game::paint::Caption::Key("unknown.hp"));"#;
+            "item notices require a caption key" =>
+                "let ok = game::items::check_notice(game::paint::Caption::InventoryTab(0), 0);";
+            "invalid brush" =>
+                "paint::quad(paint::Area::Screen,paint::Brush::Selection(9,255),0.0);";
+            "invalid brush" =>
+                "paint::quad(paint::Area::Screen,paint::Brush::Texture(16,3,4),0.0);";
+            "no active menu clip" => "paint::end_clip();";
+            "unfinished draw scope" => "paint::clip(1.0,2.0,3.0,4.0);";
+            "undeclared menu image" => r#"paint::image("other",0,0,1,1,paint::Tint::Original);"#;
+            "finish the menu scene" => r#"paint::begin_scene("v",0,0,1,1);
+                paint::cursor(2.0,2.0,paint::Cursor::Animated);"#;
+            "text budget" => r#"for i in 0..1025 {
+                paint::text(std::text::literal("XXXXXXXXXXXXXXXX"), 0.0, f32(i), 24.0, 24.0, 9);
+            }"#;
         }
         Ok(())
     }

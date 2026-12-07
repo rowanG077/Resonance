@@ -146,11 +146,10 @@ impl Skeleton {
                     let accessor = &json["accessors"][index];
                     let low: [f32; 3] = serde_json::from_value(accessor["min"].clone())?;
                     let high: [f32; 3] = serde_json::from_value(accessor["max"].clone())?;
-                    ensure!(
+                    requirements!("invalid rigid mesh bounds" =>
                         (0..3).all(|axis| low[axis].is_finite()
                             && high[axis].is_finite()
-                            && low[axis] <= high[axis]),
-                        "invalid rigid mesh bounds"
+                            && low[axis] <= high[axis])
                     );
                     for corner in 0usize..8 {
                         let corner =
@@ -214,11 +213,10 @@ pub(crate) fn rest_transform(node: &Value) -> Result<Transform> {
         transform.validate()?;
         return Ok(transform);
     };
-    ensure!(
+    requirements!("GLB node combines matrix and TRS transforms" =>
         ["translation", "rotation", "scale"]
             .iter()
-            .all(|key| node.get(key).is_none()),
-        "GLB node combines matrix and TRS transforms"
+            .all(|key| node.get(key).is_none())
     );
     let columns: [f32; 16] = serde_json::from_value(matrix.clone())?;
     let matrix = glam::Mat4::from_cols_array(&columns);

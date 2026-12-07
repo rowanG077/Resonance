@@ -23,10 +23,8 @@ pub struct Voice {
     pub source_sample_rate: u32,
     pub channels: u16,
 }
-/// Supported voice source and playback rates, including skit speed adjustments.
-pub const VOICE_RATES: std::ops::RangeInclusive<u32> = 8_000..=96_000;
-
-const MAX_VOICE_FRAMES: u32 = 32_000_000;
+use resonance_audio::flac::MAX_VOICE_FRAMES;
+pub use resonance_audio::flac::VOICE_RATES;
 
 impl Voice {
     pub fn validate(&self) -> Result<()> {
@@ -52,15 +50,12 @@ impl Voice {
     }
 }
 fn validate_gains(gains: &[f32]) -> Result<[f32; 128]> {
-    ensure!(
-        gains.len() == 128
-            && gains[0] == 0.
-            && gains[127] == 1.
-            && gains
-                .iter()
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-            && gains.windows(2).all(|v| v[0] <= v[1]),
-        "invalid volume curve"
+    requirements!("invalid volume curve" =>
+        gains.len() == 128, gains[0] == 0., gains[127] == 1.,
+        gains
+            .iter()
+            .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+        gains.windows(2).all(|v| v[0] <= v[1])
     );
     Ok(gains.try_into().unwrap())
 }

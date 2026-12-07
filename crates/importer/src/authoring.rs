@@ -69,29 +69,6 @@ pub fn read_json<T: serde::de::DeserializeOwned>(library: &Path, path: &str) -> 
     optional_json(library, path)?.with_context(|| format!("missing cooked {path}"))
 }
 
-/// Merge later discoveries without hiding a repeated native selector.
-pub(crate) fn extend<T: Resource>(
-    bindings: &mut NativeBindings<T>,
-    extra: impl IntoIterator<Item = (u32, Key<T>)>,
-) -> Result<()> {
-    let existing = bindings.iter().map(|(id, key)| (id, key.clone()));
-    *bindings = NativeBindings::new(existing.chain(extra))?;
-    Ok(())
-}
-
-pub fn native_keys<T: Resource>(
-    library: &Path,
-    path: &str,
-    ids: impl IntoIterator<Item = u32>,
-) -> Result<BTreeSet<Key<T>>> {
-    let mut ids = ids.into_iter().peekable();
-    if ids.peek().is_none() {
-        return Ok(Default::default());
-    }
-    let bindings: NativeBindings<T> = read_json(library, path)?;
-    ids.map(|id| bindings.target(id).cloned()).collect()
-}
-
 pub fn native_key<T: Resource>(library: &Path, path: &str, id: u32) -> Result<Key<T>> {
     let bindings: NativeBindings<T> = read_json(library, path)?;
     bindings.target(id).cloned()

@@ -16,128 +16,88 @@
       ],
       "materials": [
         {
-          "meshes": [
-            0
-          ],
           "cull": "none",
           "color": {
             "texture": 0
-          }
+          },
+          "draw_order": 0
         },
         {
-          "meshes": [
-            1
-          ],
           "cull": "none",
           "color": {
             "texture": 1
-          }
+          },
+          "draw_order": 1
         },
         {
-          "meshes": [
-            2
-          ],
           "cull": "none",
           "color": {
             "texture": 2
-          }
+          },
+          "draw_order": 2
         },
         {
-          "meshes": [
-            3
-          ],
-          "cull": "none"
+          "cull": "none",
+          "draw_order": 3
         },
         {
-          "meshes": [
-            4
-          ],
           "cull": "none",
           "blend": true,
           "depth_write": false,
-          "draw_order": [
-            7
-          ]
+          "draw_order": 7
         },
         {
-          "meshes": [
-            5
-          ],
           "cull": "none",
           "color": {
             "texture": 3
-          }
+          },
+          "draw_order": 5
         },
         {
-          "meshes": [
-            6
-          ],
           "cull": "none",
           "blend": true,
           "depth_write": false,
-          "draw_order": [
-            8
-          ],
           "color": {
             "texture": 4
-          }
+          },
+          "draw_order": 8
         },
         {
-          "meshes": [
-            7
-          ],
           "cull": "none",
           "blend": true,
           "depth_write": false,
-          "draw_order": [
-            9
-          ],
           "color": {
             "texture": 5
-          }
+          },
+          "draw_order": 9
         },
         {
-          "meshes": [
-            8
-          ],
           "cull": "none",
           "blend": true,
           "depth_write": false,
-          "draw_order": [
-            10
-          ],
           "color": {
             "texture": 6
-          }
+          },
+          "draw_order": 10
         },
         {
-          "meshes": [
-            9
-          ],
           "cull": "none",
           "blend": true,
           "depth_write": false,
-          "draw_order": [
-            6
-          ],
           "color": {
             "texture": 7
           },
           "multiply": {
             "texture": 7
-          }
+          },
+          "draw_order": 6
         },
         {
-          "meshes": [
-            10
-          ],
           "cull": "none",
           "color": {
             "texture": 8
           },
-          "draw_order": [
-            4
-          ]
+          "draw_order": 4
         }
       ]
     },
@@ -146,9 +106,7 @@
       "clips": [
         {
           "motion": "fields/martel-temple-0307/animations/part-1-motion-0.glb",
-          "slots": [
-            0
-          ]
+          "resource_slot": 0
         }
       ],
       "materials": [
@@ -157,25 +115,15 @@
           "color": {
             "texture": 0
           },
-          "draw_order": [
-            65536
-          ],
-          "meshes": [
-            0
-          ],
-          "vertex_color": false
+          "vertex_color": false,
+          "draw_order": 65536
         },
         {
           "blend": true,
           "color": {
             "texture": 0
           },
-          "draw_order": [
-            65537
-          ],
-          "meshes": [
-            1
-          ]
+          "draw_order": 65537
         }
       ],
       "mesh": "fields/martel-temple-0307/meshes/part-1.glb",
@@ -189,9 +137,7 @@
       "clips": [
         {
           "motion": "fields/martel-temple-0307/animations/part-1-motion-0.glb",
-          "slots": [
-            0
-          ]
+          "resource_slot": 0
         }
       ],
       "materials": [
@@ -200,25 +146,15 @@
           "color": {
             "texture": 0
           },
-          "draw_order": [
-            458752
-          ],
-          "meshes": [
-            0
-          ],
-          "vertex_color": false
+          "vertex_color": false,
+          "draw_order": 458752
         },
         {
           "blend": true,
           "color": {
             "texture": 0
           },
-          "draw_order": [
-            458753
-          ],
-          "meshes": [
-            1
-          ]
+          "draw_order": 458753
         }
       ],
       "mesh": "fields/martel-temple-0307/meshes/part-1.glb",

@@ -1,6 +1,7 @@
 //! Closed sets of drawing operations, sprite groups and control hints.
 //! The atlas indices and the text or assets selected by the script stay dynamic.
 use anyhow::{Context, Result, bail, ensure};
+use resonance_content::requirements;
 use resonance_content::{input::StandardAction as Button, menu::Sprite};
 use symphonia_script::authored::{
     Type,
@@ -17,10 +18,7 @@ fn decode(value: i32) -> f32 {
 
 pub fn at(x: i32, y: i32) -> Result<[f32; 2]> {
     let [x, y] = [x, y].map(decode);
-    ensure!(
-        x.abs() <= LIMIT && y.abs() <= LIMIT,
-        "invalid menu position ({x}, {y})"
-    );
+    requirements!("invalid menu position ({x}, {y})" => x.abs() <= LIMIT, y.abs() <= LIMIT);
     Ok([x, y])
 }
 
@@ -51,10 +49,7 @@ pub fn corners(left: i32, top: i32, right: i32, bottom: i32) -> Result<[f32; 4]>
 
 pub fn color(r: i32, g: i32, b: i32, a: i32) -> Result<[f32; 4]> {
     let rgba = [r, g, b, a].map(decode);
-    ensure!(
-        rgba.iter().all(|v| (0.0..=1.0).contains(v)),
-        "invalid menu color"
-    );
+    requirements!("invalid menu color" => rgba.iter().all(|v| (0.0..=1.0).contains(v)));
     Ok(rgba)
 }
 
@@ -68,16 +63,6 @@ pub fn half_cells(text: &str) -> i32 {
 const ATLAS_REGION: Type = super::super::array(&I32, 4);
 pub(in crate::menu::script) const F32X4: Type = super::super::array(&F32, 4);
 
-pub(super) const TEXTURE: Type = variants! {
-    "game::paint::Texture",
-    Atlas(ATLAS_REGION, I32) = 0,
-    Layer(I32, I32, F32, F32) = 1,
-    Map(I32) = 2,
-    Illustration(I32) = 3,
-    RotatedAtlas(ATLAS_REGION, I32, F32, F32, F32, F32) = 4,
-    Screenshot(I32) = 5,
-};
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rotation {
     pub degrees: f32,
@@ -86,94 +71,78 @@ pub struct Rotation {
     pub offset: [f32; 2],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Texture {
-    Atlas {
-        region: [i32; 4],
-        color: [u8; 4],
-        rotation: Option<Rotation>,
-    },
-    Layer {
-        slot: i32,
-        image: i32,
-        opacity: f32,
-        glow: f32,
-    },
-    Map(i32),
-    Illustration(i32),
-    Screenshot(i32),
-}
-
-impl Texture {
-    pub(super) fn decode(args: &[i32]) -> Result<(Self, [f32; 4])> {
-        let &[tag, i, j, a, b, color, degrees, tilt, dx, dy, x, y, w, h] = args else {
-            bail!("invalid texture arguments")
-        };
-        let source = match tag {
-            0 | 4 => Self::Atlas {
-                region: [i, j, a, b],
-                color: color.to_be_bytes(),
-                rotation: if tag == 4 {
-                    let [degrees, tilt] = [degrees, tilt].map(decode);
-                    ensure!(
-                        degrees.abs() <= LIMIT && tilt.abs() <= LIMIT,
-                        "invalid atlas rotation"
-                    );
-                    Some(Rotation {
-                        degrees,
-                        tilt,
-                        offset: at(dx, dy)?,
-                    })
-                } else {
-                    None
-                },
-            },
-            1 => {
-                let [opacity, glow] = [a, b].map(decode);
-                ensure!(
-                    (0.0..=1.0).contains(&opacity) && (0.0..=1.0).contains(&glow),
-                    "invalid layer tint"
-                );
-                Self::Layer {
-                    slot: i,
-                    image: j,
-                    opacity,
-                    glow,
-                }
-            }
-            2 => Self::Map(i),
-            3 => Self::Illustration(i),
-            5 => Self::Screenshot(i),
-            _ => bail!("invalid texture source"),
-        };
-        Ok((source, rect(x, y, w, h)?))
-    }
-}
-
 // A drawing variant has a script payload, a validated Rust representation
 // and one conversion between them. The VM has checked the packet width.
+// A second wire tag (+) may construct the same backend image, as with
+// the optional transform on an atlas region.
 macro_rules! drawing {
+    (@arg) => { i32 };
+    (@arg $ty:ty) => { $ty };
     ($(#[$meta:meta])* $kind:ident = $name:ident;
-     $vis:vis fn $decode:ident($tag:ident $(, $arg:ident)*) $invalid:literal; $(let $local:ident = $check:expr;)?
+     $vis:vis fn $decode:ident($tag:ident $(, $arg:ident $(: $input:ty)?)*) $invalid:literal;
+     $(let $local:pat = $check:expr;)*
      $($n:literal $([$($param:expr),+])? => $case:ident
         $(($($ty:ty),+))? $({$($field:ident: $value:ty),+})?
-        $(if $guard:expr)? => $body:expr;)+) => {
+        $(if $guard:expr)? => $body:expr;
+        $(alias $alt:literal [$($extra:expr),+] => $alias:ident => $decode_alt:expr;)?
+     )+) => {
         pub(in crate::menu::script) const $kind: Type = variants!(
-            concat!("game::paint::", stringify!($name)), $($case $(($($param),+))? = $n),+
+            concat!("game::paint::", stringify!($name)),
+            $($case $(($($param),+))? = $n, $($alias($($extra),+) = $alt,)?)+
         );
         $(#[$meta])*
         pub enum $name {
             $($case $(($($ty),+))? $({ $($field: $value),+ })?),+
         }
-        $vis fn $decode($tag: i32, $($arg: i32),*) -> Result<$name> {
+        $vis fn $decode($tag: i32, $($arg: drawing!(@arg $($input)?)),*) -> Result<$name> {
             use $name::*;
-            $(let $local = $check;)?
+            $(let $local = $check;)*
             Ok(match $tag {
-                $($n $(if $guard)? => $body,)+
+                $($n $(if $guard)? => $body, $($alt => $decode_alt,)?)+
                 _ => bail!($invalid),
             })
         }
     };
+}
+
+drawing! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    TEXTURE = Texture;
+    fn texture(tag, data: [i32; 9]) "invalid texture source";
+    let [i, j, a, b, color, degrees, tilt, dx, dy] = data;
+    let atlas = |rotation| Atlas { region: [i, j, a, b], color: color.to_be_bytes(), rotation };
+    0 [ATLAS_REGION, I32] => Atlas {
+        region: [i32; 4], color: [u8; 4], rotation: Option<Rotation>
+    } => atlas(None);
+    1 [I32, I32, F32, F32] => Layer { slot: i32, image: i32, opacity: f32, glow: f32 } => {
+        let [opacity, glow] = [a, b].map(decode);
+        ensure!(
+            (0.0..=1.0).contains(&opacity) && (0.0..=1.0).contains(&glow),
+            "invalid layer tint"
+        );
+        Layer { slot: i, image: j, opacity, glow }
+    };
+    2 [I32] => Map(i32) => Map(i);
+    3 [I32] => Illustration(i32) => Illustration(i);
+    alias 4 [ATLAS_REGION, I32, F32, F32, F32, F32] => RotatedAtlas => {
+        let [degrees, tilt] = [degrees, tilt].map(decode);
+        ensure!(degrees.abs() <= LIMIT && tilt.abs() <= LIMIT, "invalid atlas rotation");
+        atlas(Some(Rotation { degrees, tilt, offset: at(dx, dy)? }))
+    };
+    5 [I32] => Screenshot(i32) => Screenshot(i);
+}
+
+impl Texture {
+    pub(super) fn decode(args: &[i32]) -> Result<(Self, [f32; 4])> {
+        let (&tag, args) = args.split_first().context("invalid texture arguments")?;
+        let (source, bounds) = args
+            .split_first_chunk()
+            .context("invalid texture arguments")?;
+        let &[x, y, w, h] = bounds else {
+            bail!("invalid texture arguments")
+        };
+        Ok((texture(tag, *source)?, rect(x, y, w, h)?))
+    }
 }
 
 drawing! {
@@ -269,20 +238,20 @@ macro_rules! atlas_enum {
 atlas_enum!(SPRITE, Sprite, sprite);
 atlas_enum!(BUTTON, Button, button);
 
-pub(in crate::menu::script) const SPRITE_STYLE: Type = variants! {
-    "game::paint::SpriteStyle",
-    Whole(F32X4) = 0, Region(F32X4, F32X4, F32X4) = 1, Ellipse(F32X4) = 2,
-};
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum SpriteStyle {
-    Whole([f32; 4]),
-    Region {
-        crop: [f32; 4],
-        upper: [f32; 4],
-        lower: [f32; 4],
-    },
-    Ellipse([f32; 4]),
+drawing! {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    SPRITE_STYLE = SpriteStyle;
+    fn sprite_style(tag, data: &[i32]) "invalid sprite style";
+    let &[u, v, s, t] = data.first_chunk().context("invalid sprite style")?;
+    0 [F32X4] => Whole([f32; 4]) => Whole(color(u, v, s, t)?);
+    1 [F32X4, F32X4, F32X4] => Region {
+        crop: [f32; 4], upper: [f32; 4], lower: [f32; 4]
+    } if data.len() == 12 => Region {
+        crop: corners(u, v, s, t)?,
+        upper: color(data[4], data[5], data[6], data[7])?,
+        lower: color(data[8], data[9], data[10], data[11])?,
+    };
+    2 [F32X4] => Ellipse([f32; 4]) => Ellipse(corners(u, v, s, t)?);
 }
 
 /// Destination and cell-relative crop use left, top, right, bottom edges.
@@ -299,16 +268,7 @@ impl Blit {
         let &[group, id, l, t, r, b, tag, ref data @ ..] = args else {
             bail!("invalid sprite bounds");
         };
-        let style = match (tag, data) {
-            (0, &[r, g, b, a, ..]) => SpriteStyle::Whole(color(r, g, b, a)?),
-            (1, &[u, v, s, t, r, g, b, a, r1, g1, b1, a1]) => SpriteStyle::Region {
-                crop: corners(u, v, s, t)?,
-                upper: color(r, g, b, a)?,
-                lower: color(r1, g1, b1, a1)?,
-            },
-            (2, &[u, v, s, t, ..]) => SpriteStyle::Ellipse(corners(u, v, s, t)?),
-            _ => bail!("invalid sprite style"),
-        };
+        let style = sprite_style(tag, data)?;
         Ok(Self {
             group: sprite(group)?,
             id: id.try_into()?,

@@ -41,9 +41,8 @@ fn trail(image: &Image) -> Result<Color> {
     let [[_, _, _, red]] = stack(image, 0x449d9a)?;
     let gb = image.slice(0x449da1, 6)?;
     let alpha = image.slice(0x449da7, 4)?;
-    ensure!(
-        gb.starts_with(&[0x66, 0xc7, 0x45]) && alpha.starts_with(&[0xc6, 0x45]),
-        "unexpected HUD meter trail initializer"
+    requirements!("unexpected HUD meter trail initializer" =>
+        gb.starts_with(&[0x66, 0xc7, 0x45]), alpha.starts_with(&[0xc6, 0x45])
     );
     Ok([red, gb[4], gb[5], alpha[3]])
 }
@@ -52,20 +51,15 @@ fn unison_text(image: &Image) -> Result<[Color; 2]> {
     // Red and green share a 16-bit word in each gradient. The second blue
     // value appears earlier. The renderer replaces both alphas each frame.
     let rg = |at| -> Result<_> {
-        let op = image.slice(at, 9)?;
-        ensure!(
-            op.starts_with(&[0x66, 0xc7, 0x85]),
-            "unexpected Unison color at {at:#x}"
-        );
+        native!(op = image.slice(at, 9)? =>
+            op.starts_with(&[0x66, 0xc7, 0x85]), "unexpected Unison color at {at:#x}");
         Ok([op[7], op[8]])
     };
     let [r, g] = rg(0x449649)?;
     let [r2, g2] = rg(0x449659)?;
-    ensure!(
-        image.slice(0x449652, 2)? == [0xc6, 0x85]
-            && image.byte(0x4495b2)? == 0xbb
-            && image.slice(0x449662, 2)? == [0x88, 0x9d],
-        "unexpected Unison blue channel"
+    requirements!("unexpected Unison blue channel" =>
+        image.matches(0x449652, &[0xc6, 0x85])?, image.byte(0x4495b2)? == 0xbb,
+        image.matches(0x449662, &[0x88, 0x9d])?
     );
     Ok([
         [r, g, image.byte(0x449658)?, 176],
@@ -77,11 +71,8 @@ fn motion(image: &Image) -> Result<CommandMotion> {
     // Read each motion coefficient where it is used. Only sprite displacements
     // use 1.5 screen pixels per layout unit. Angles and label amplitudes do not.
     let coefficient = |at| -> Result<f32> {
-        let op = image.slice(at, 6)?;
-        ensure!(
-            matches!(op[..2], [0xdc, 0x05 | 0x0d]),
-            "unexpected HUD motion at {at:#x}"
-        );
+        native!(op = image.slice(at, 6)? =>
+            matches!(op[..2], [0xdc, 0x05 | 0x0d]), "unexpected HUD motion at {at:#x}");
         image.double_as_float(word(op, 2)?)
     };
     let offset = |at| -> Result<f32> { Ok((coefficient(at)? / 1.5).round()) };

@@ -21,23 +21,19 @@ pub struct ManualTopic {
 }
 impl TrainingManual {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.chapters.len() == MANUAL_CHAPTERS && !self.title.is_empty(),
-            "incomplete training manual"
+        requirements!("incomplete training manual" =>
+            self.chapters.len() == MANUAL_CHAPTERS, !self.title.is_empty()
         );
         let mut flags = std::collections::BTreeSet::new();
         for chapter in &self.chapters {
-            ensure!(
-                !chapter.name.is_empty() && (1..=MANUAL_TOPICS).contains(&chapter.topics.len()),
-                "invalid manual chapter"
+            requirements!("invalid manual chapter" =>
+                !chapter.name.is_empty(), (1..=MANUAL_TOPICS).contains(&chapter.topics.len())
             );
             for topic in &chapter.topics {
-                ensure!(
-                    !topic.name.is_empty()
-                        && topic.learned_flag > 0
-                        && flags.insert(topic.learned_flag)
-                        && (1..=32).contains(&topic.paragraphs.len()),
-                    "invalid manual topic"
+                requirements!("invalid manual topic" =>
+                    !topic.name.is_empty(), topic.learned_flag > 0,
+                    flags.insert(topic.learned_flag),
+                    (1..=32).contains(&topic.paragraphs.len())
                 );
                 for paragraph in &topic.paragraphs {
                     ensure!(

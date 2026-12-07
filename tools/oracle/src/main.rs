@@ -8,6 +8,7 @@ mod video;
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use image::{Rgb, RgbImage};
+use resonance_content::requirements;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -162,7 +163,10 @@ commands! {
         #[arg(long, default_value_t = 0.)] max_changed_fraction: f64,
     } => {
         let region = (!region.is_empty()).then(|| region.try_into().expect("Clap requires four region values"));
-        let passed = compare(&files.reference, &files.actual, &files.output, tolerance, max_changed_fraction, region)?;
+        let images = Images::open(
+            &files.reference, &files.actual, tolerance, max_changed_fraction,
+        )?;
+        let passed = images.compare(&files.output, region, &[])?;
         ensure!(passed, "oracle comparison failed; see {}", files.output.join("comparison.json").display());
         Ok(())
     };
@@ -253,36 +257,25 @@ fn encode_dtm(case: &ReplayCase) -> Result<Vec<u8>> {
 }
 
 fn append_dtm(case: &ReplayCase, prefix: &[u8], start_poll: u32) -> Result<Vec<u8>> {
-    ensure!(
-        prefix.len() >= 256
-            && &prefix[..10] == b"DTM\x1aGQSEAF"
-            && prefix[10] == 0
-            && prefix[11] == 1,
-        "checkpoint replay must be a GQSEAF GameCube DTM with only controller 1"
+    requirements!("checkpoint replay must be a GQSEAF GameCube DTM with only controller 1" =>
+        prefix.len() >= 256, &prefix[..10] == b"DTM\x1aGQSEAF", prefix[10] == 0, prefix[11] == 1
     );
     let count = start_poll
         .checked_add(case.polls)
         .context("poll count overflow")?;
     ensure!(count <= 1_000_000, "combined replay exceeds 1000000 polls");
     let end = 256 + start_poll as usize * 8;
-    ensure!(
-        end <= prefix.len(),
-        "checkpoint exceeds recorded input history"
-    );
+    requirements!("checkpoint exceeds recorded input history" => end <= prefix.len());
     let mut bytes = prefix[..end].to_vec();
     bytes[12] = 1;
     write_polls(case, bytes, count)
 }
 
 fn write_polls(case: &ReplayCase, mut bytes: Vec<u8>, count: u32) -> Result<Vec<u8>> {
-    ensure!(
-        case.game_id == "GQSEAF",
-        "only GQSEAF is supported by this oracle profile"
-    );
-    ensure!(
-        (1..=1_000_000).contains(&case.polls),
-        "poll count must be 1..=1000000"
-    );
+    requirements! {
+        "only GQSEAF is supported by this oracle profile" => case.game_id == "GQSEAF";
+        "poll count must be 1..=1000000" => (1..=1_000_000).contains(&case.polls);
+    }
     for offset in [13, 21] {
         bytes[offset..offset + 8].copy_from_slice(&u64::from(count).to_le_bytes());
     }
@@ -298,10 +291,7 @@ fn write_polls(case: &ReplayCase, mut bytes: Vec<u8>, count: u32) -> Result<Vec<
             .poll
             .checked_add(input.duration)
             .context("input range overflow")?;
-        ensure!(
-            input.duration > 0 && end <= case.polls,
-            "input exceeds replay"
-        );
+        requirements!("input exceeds replay" => input.duration > 0, end <= case.polls);
         let bits = input
             .buttons
             .iter()
@@ -329,29 +319,6 @@ struct Images {
     errors: RgbImage,
     tolerance: u8,
     limit: f64,
-}
-
-fn compare(
-    reference: &Path,
-    actual: &Path,
-    output: &Path,
-    tolerance: u8,
-    limit: f64,
-    region: Option<[u32; 4]>,
-) -> Result<bool> {
-    compare_excluding(reference, actual, output, tolerance, limit, region, &[])
-}
-
-fn compare_excluding(
-    reference: &Path,
-    actual: &Path,
-    output: &Path,
-    tolerance: u8,
-    limit: f64,
-    region: Option<[u32; 4]>,
-    excluded_regions: &[[u32; 4]],
-) -> Result<bool> {
-    Images::open(reference, actual, tolerance, limit)?.compare(output, region, excluded_regions)
 }
 
 impl Images {
@@ -398,14 +365,12 @@ impl Images {
                 && x.checked_add(w).is_some_and(|right| right <= width)
                 && y.checked_add(h).is_some_and(|bottom| bottom <= height)
         };
-        ensure!(
-            excluded_regions.iter().copied().all(inside_image),
-            "excluded regions must be nonempty and inside both images"
-        );
-        ensure!(
-            region.is_none_or(inside_image),
-            "comparison region must be nonempty and inside both images"
-        );
+        requirements! {
+            "excluded regions must be nonempty and inside both images" =>
+                excluded_regions.iter().copied().all(inside_image);
+            "comparison region must be nonempty and inside both images" =>
+                region.is_none_or(inside_image);
+        }
         let [origin_x, origin_y, w, h] = region.unwrap_or([0, 0, width, height]);
         let mut difference = RgbImage::new(w, h);
         let (mut changed, mut pixels, mut total, mut squared, mut maximum) =
@@ -456,31 +421,31 @@ impl Images {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn checkpoint_replay_preserves_history_and_replaces_only_future_input() {
-        let mut case = ReplayCase {
+
+    fn replay(polls: u32, poll: u32, duration: u32, buttons: Vec<Button>) -> ReplayCase {
+        ReplayCase {
             game_id: "GQSEAF".into(),
-            polls: 6,
-            rtc: 123,
+            polls,
+            rtc: default_rtc(),
             from_save_state: false,
             inputs: vec![PollInput {
-                poll: 0,
-                duration: 6,
-                buttons: vec![Button::A],
-                stick: Some([12, 234]),
+                poll,
+                duration,
+                buttons,
+                stick: None,
                 c_stick: None,
             }],
-        };
+        }
+    }
+
+    #[test]
+    fn checkpoint_replay_preserves_history_and_replaces_only_future_input() {
+        let mut case = replay(6, 0, 6, vec![Button::A]);
+        case.rtc = 123;
+        case.inputs[0].stick = Some([12, 234]);
         let prefix = encode_dtm(&case).unwrap();
-        case.polls = 3;
+        let mut case = replay(3, 1, 1, vec![Button::Y]);
         case.rtc = 456;
-        case.inputs = vec![PollInput {
-            poll: 1,
-            duration: 1,
-            buttons: vec![Button::Y],
-            stick: None,
-            c_stick: None,
-        }];
         let resumed = append_dtm(&case, &prefix, 4).unwrap();
         assert_eq!(&resumed[256..288], &prefix[256..288]);
         assert_eq!(&resumed[288..], &encode_dtm(&case).unwrap()[256..]);
@@ -505,11 +470,13 @@ mod tests {
         image.save(&reference).unwrap();
         image.put_pixel(10, 10, Rgb([20, 0, 0]));
         image.save(&actual).unwrap();
+        let metrics = || read_json::<serde_json::Value>(output.join("comparison.json")).unwrap();
+        let images = Images::open(&reference, &actual, 8, 0.01).unwrap();
         // One wrong UI pixel is hidden by a whole-frame 1% gate.
-        assert!(compare(&reference, &actual, &output, 8, 0.01, None).unwrap());
-        assert!(!compare(&reference, &actual, &output, 8, 0.01, Some([10, 10, 1, 1])).unwrap());
-        let report: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("comparison.json")).unwrap()).unwrap();
+        let pixel = [10, 10, 1, 1];
+        assert!(images.compare(&output, None, &[]).unwrap());
+        assert!(!images.compare(&output, Some(pixel), &[]).unwrap());
+        let report = metrics();
         assert_eq!(report["region"], serde_json::json!([10, 10, 1, 1]));
         assert_eq!(report["changed_fraction"], 1.0);
         assert_eq!(
@@ -520,17 +487,12 @@ mod tests {
                 .collect::<String>()
         );
         for region in [[20, 0, 1, 1], [0, 0, 0, 1], [u32::MAX, 0, 2, 1]] {
-            assert!(compare(&reference, &actual, &output, 8, 0.01, Some(region)).is_err());
-            assert!(
-                compare_excluding(&reference, &actual, &output, 8, 0.01, None, &[region]).is_err()
-            );
+            assert!(images.compare(&output, Some(region), &[]).is_err());
+            assert!(images.compare(&output, None, &[region]).is_err());
         }
-        assert!(
-            compare_excluding(&reference, &actual, &output, 8, 0., None, &[[10, 10, 1, 1]])
-                .unwrap()
-        );
-        let report: serde_json::Value =
-            serde_json::from_slice(&fs::read(output.join("comparison.json")).unwrap()).unwrap();
+        let exact = Images::open(&reference, &actual, 8, 0.).unwrap();
+        assert!(exact.compare(&output, None, &[pixel]).unwrap());
+        let report = metrics();
         assert_eq!(report["compared_pixels"], 399);
         assert_eq!(report["changed_pixels"], 0);
         let difference = image::open(output.join("difference.png"))
@@ -538,79 +500,36 @@ mod tests {
             .to_rgb8();
         assert_eq!(difference.get_pixel(10, 10), &Rgb([80, 0, 0]));
         // A discrepancy outside the exception still fails, even inside a crop.
-        assert!(
-            !compare_excluding(
-                &reference,
-                &actual,
-                &output,
-                8,
-                0.,
-                Some([9, 9, 3, 3]),
-                &[[9, 9, 1, 1]]
-            )
-            .unwrap()
-        );
-        assert!(
-            compare_excluding(
-                &reference,
-                &actual,
-                &output,
-                8,
-                0.01,
-                None,
-                &[[0, 0, 20, 20]]
-            )
-            .is_err()
-        );
+        let crop = [9, 9, 3, 3];
+        assert!(!exact.compare(&output, Some(crop), &[[9, 9, 1, 1]]).unwrap());
+        assert!(images.compare(&output, None, &[[0, 0, 20, 20]]).is_err());
         fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn dtm_has_correct_header_and_poll_boundaries() {
-        let case = ReplayCase {
-            game_id: "GQSEAF".into(),
-            polls: 4,
-            rtc: default_rtc(),
-            from_save_state: true,
-            inputs: vec![PollInput {
-                poll: 1,
-                duration: 2,
-                buttons: vec![Button::Start, Button::Down],
-                stick: Some([0, 255]),
-                c_stick: Some([128, 0]),
-            }],
-        };
+        let mut case = replay(4, 1, 2, vec![Button::Start, Button::Down]);
+        case.from_save_state = true;
+        case.inputs[0].stick = Some([0, 255]);
+        case.inputs[0].c_stick = Some([128, 0]);
         let bytes = encode_dtm(&case).unwrap();
         assert_eq!(bytes[12], 1);
         assert_eq!(bytes.len(), 288);
         assert_eq!(&bytes[113..129], &[0; 16]); // MD5 not confused with RTC.
-        assert_eq!(
-            u64::from_le_bytes(bytes[129..137].try_into().unwrap()),
-            case.rtc
+        resonance_content::observe!(
+            u64::from_le_bytes(bytes[129..137].try_into().unwrap()) => case.rtc,
+            &bytes[256..258] => &0x4000u16.to_le_bytes(),
+            &bytes[264..266] => &0x4081u16.to_le_bytes(),
+            &bytes[280..282] => &0x4000u16.to_le_bytes(),
+            &bytes[260..264] => &[128, 128, 128, 128],
+            &bytes[268..272] => &[0, 255, 128, 0],
+            &bytes[276..280] => &[0, 255, 128, 0],
+            &bytes[284..288] => &[128, 128, 128, 128],
         );
-        assert_eq!(&bytes[256..258], &0x4000u16.to_le_bytes());
-        assert_eq!(&bytes[264..266], &0x4081u16.to_le_bytes());
-        assert_eq!(&bytes[280..282], &0x4000u16.to_le_bytes());
-        assert_eq!(&bytes[260..264], &[128, 128, 128, 128]);
-        assert_eq!(&bytes[268..272], &[0, 255, 128, 0]);
-        assert_eq!(&bytes[276..280], &[0, 255, 128, 0]);
-        assert_eq!(&bytes[284..288], &[128, 128, 128, 128]);
     }
     #[test]
     fn rejects_unknown_buttons_and_out_of_range_inputs() {
         assert!(serde_json::from_str::<Button>(r#""strat""#).is_err());
-        let case = ReplayCase {
-            game_id: "GQSEAF".into(),
-            polls: 4,
-            rtc: default_rtc(),
-            from_save_state: false,
-            inputs: vec![PollInput {
-                poll: 4,
-                duration: 1,
-                buttons: vec![Button::A],
-                stick: None,
-                c_stick: None,
-            }],
-        };
+        let case = replay(4, 4, 1, vec![Button::A]);
         assert!(encode_dtm(&case).is_err());
     }
 }

@@ -100,11 +100,8 @@ fn conversation(
     use PartyCharacterId::{Colette, Lloyd};
     // Skip the conversation when 100 * HP / maximum HP exceeds the threshold.
     let threshold = |address| -> Result<u8> {
-        let cmp = image.slice(address, 4)?;
-        ensure!(
-            cmp[..2] == [0x83, 0xf8] && cmp[3] == 0x7f,
-            "changed conversation HP check"
-        );
+        native!(cmp = image.slice(address, 4)? =>
+            cmp[..2] == [0x83, 0xf8] && cmp[3] == 0x7f, "changed conversation HP check");
         Ok(cmp[2])
     };
     let line = |speaker: Option<PartyCharacterId>,

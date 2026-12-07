@@ -127,18 +127,13 @@ impl Batch {
                     .load(model_path(&path))
             })
             .collect();
-        let uploads = Arc::new(Mutex::new(gpu::Report::default()));
-        world.resource::<crate::gpu_prepare::Registry>().watch(
-            &uploads,
-            |report| report,
-            |report, _, observer| observer.uploaded(report),
-        );
+
         Self {
             parts,
             images,
             loads,
             since: Instant::now(),
-            uploads,
+            uploads: gpu::track(world, |report, observer| observer.uploaded(report)),
             diagnostics: None,
         }
     }
@@ -176,22 +171,13 @@ impl Batch {
     }
 
     pub(super) fn update(&mut self, world: &mut World) -> Result<bool> {
-        // A finished batch keeps being polled while other startup stages run.
-        if self
+        if let Some(ready) = self
             .uploads
             .lock()
             .unwrap()
-            .completed
-            .load(Ordering::Acquire)
+            .waiting(self.since, "GPU upload batch")?
         {
-            return Ok(true);
-        }
-        anyhow::ensure!(
-            self.since.elapsed().as_secs() < 120,
-            "GPU upload batch timed out"
-        );
-        if self.uploads.lock().unwrap().armed {
-            return Ok(false);
+            return Ok(ready);
         }
         let mut state =
             bevy::ecs::system::SystemState::<crate::model_asset::ModelAssets>::new(world);
@@ -242,9 +228,8 @@ impl Batch {
         let mut uploads = self.uploads.lock().unwrap();
         for part in self.parts.iter().filter_map(|model| model.part.as_ref()) {
             uploads.meshes.extend(
-                part.layout
-                    .as_ref()
-                    .unwrap()
+                part.resolved()
+                    .layout
                     .meshes
                     .iter()
                     .flatten()
@@ -309,6 +294,7 @@ pub(crate) fn check(world: &World) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
     use resonance_content::diagnostics::Diagnostics;
 
     #[test]
@@ -353,21 +339,21 @@ mod tests {
             crate::texture::model_path,
         )?;
         assert!(
-            app.world()
-                .resource::<AssetServer>()
+            app.read_resource::<AssetServer>()
                 .get_handle::<Image>("missing.ktx2")
                 .is_none()
         );
         let since = Instant::now();
-        while !optional.uploads.lock().unwrap().armed {
-            app.update();
-            optional.update(app.world_mut())?;
-            anyhow::ensure!(
-                since.elapsed().as_secs() < 5,
-                "image failure was not retired"
-            );
-            std::thread::yield_now();
-        }
+        let wait = |app: &mut App, batch: &mut Batch, stalled: &str| -> Result<()> {
+            while !batch.uploads.lock().unwrap().armed {
+                app.update();
+                batch.update(app.world_mut())?;
+                assert!(since.elapsed().as_secs() < 5, "{stalled}");
+                std::thread::yield_now();
+            }
+            Ok(())
+        };
+        wait(&mut app, &mut optional, "image failure was not retired")?;
         assert!(optional.images.is_empty());
         assert!(diagnostics.has_errors());
         let mut sprite = Batch::new(
@@ -376,28 +362,13 @@ mod tests {
             ["sparks#flash".into()],
             files.clone(),
         );
-        while !sprite.uploads.lock().unwrap().armed {
-            app.update();
-            sprite.update(app.world_mut())?;
-            anyhow::ensure!(since.elapsed().as_secs() < 5, "named sprite failed to load");
-            std::thread::yield_now();
-        }
+        wait(&mut app, &mut sprite, "named sprite failed to load")?;
         assert_eq!(
             sprite.images[0].path(),
             Some(&crate::texture::model_path("sparks#flash"))
         );
         let mut required = Batch::new(app.world(), Vec::new(), ["broken.ktx2".into()], files);
-        loop {
-            app.update();
-            if required.update(app.world_mut()).is_err() {
-                break;
-            }
-            anyhow::ensure!(
-                since.elapsed().as_secs() < 5,
-                "required image error was lost"
-            );
-            std::thread::yield_now();
-        }
+        assert!(wait(&mut app, &mut required, "required image error was lost").is_err());
         Ok(())
     }
 }

@@ -87,10 +87,10 @@ mod native {
         // fixed limits. Do not place it under an arbitrarily long game path.
         let socket_directory = tempfile::Builder::new().prefix("rs-crash-").tempdir()?;
         let socket = socket_directory.path().join("socket");
-        let prefix = std::path::absolute(reports.prefix())?;
+        let prefix = std::path::absolute(&reports.prefix)?;
         fs::create_dir_all(prefix.parent().context("crash report directory missing")?)?;
         let header = socket_directory.path().join("header");
-        fs::write(&header, reports.header())?;
+        fs::write(&header, &reports.header)?;
         let mut command = Command::new(std::env::current_exe()?);
         #[cfg(not(test))]
         command
@@ -313,14 +313,19 @@ mod native {
         }
     }
 
+    #[derive(Default)]
+    struct Progress {
+        connected: AtomicBool,
+        writing: AtomicBool,
+        shutdown: AtomicBool,
+    }
+
     pub(super) struct Monitor {
         prefix: PathBuf,
         header: String,
         context: PathBuf,
         fault: Mutex<Fault>,
-        connected: Arc<AtomicBool>,
-        writing: Arc<AtomicBool>,
-        shutdown: Arc<AtomicBool>,
+        progress: Arc<Progress>,
     }
     impl Monitor {
         fn fault(&self) -> std::sync::MutexGuard<'_, Fault> {
@@ -385,7 +390,7 @@ mod native {
 
     impl ServerHandler for Monitor {
         fn create_minidump_file(&self) -> std::io::Result<(File, PathBuf)> {
-            self.writing.store(true, Ordering::Release);
+            self.progress.writing.store(true, Ordering::Release);
             #[cfg(test)]
             if std::env::var("RESONANCE_TEST_CRASH_MODE").as_deref() == Ok("slow-native") {
                 std::thread::sleep(Duration::from_secs(7));
@@ -434,7 +439,7 @@ mod native {
                 // minidumper can return to its event loop without notifying us
                 // of disconnection when file creation fails on macOS. This
                 // monitor handles one crash; stop it and clean up its IPC files.
-                self.shutdown.store(true, Ordering::Release);
+                self.progress.shutdown.store(true, Ordering::Release);
                 self.status(&format!("Could not create crash dump/report: {error}"));
             }
             result
@@ -463,10 +468,10 @@ mod native {
                 sp: value(6),
                 frame: value(7),
             };
-            self.writing.store(true, Ordering::Release);
+            self.progress.writing.store(true, Ordering::Release);
         }
         fn on_client_connected(&self, _: usize) -> LoopAction {
-            self.connected.store(true, Ordering::Release);
+            self.progress.connected.store(true, Ordering::Release);
             LoopAction::Continue
         }
         fn on_client_disconnected(&self, count: usize) -> LoopAction {
@@ -536,18 +541,15 @@ mod native {
         ))?;
         #[cfg(windows)]
         let mut server = super::windows::Server::bind(socket)?;
-        let connected = Arc::new(AtomicBool::new(false));
-        let writing = Arc::new(AtomicBool::new(false));
-        let shutdown = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(Progress::default());
         let handler = Monitor {
             prefix: prefix.to_owned(),
             header: fs::read_to_string(header)?,
             context: header.with_file_name("context"),
             fault: Mutex::new(Fault::default()),
-            connected: connected.clone(),
-            writing: writing.clone(),
-            shutdown: shutdown.clone(),
+            progress: progress.clone(),
         };
+        let watchdog = progress.clone();
         std::thread::Builder::new()
             .name("crash-monitor-watchdog".into())
             .spawn(move || {
@@ -555,12 +557,12 @@ mod native {
                 let mut dump_started = None;
                 loop {
                     std::thread::sleep(Duration::from_secs(1));
-                    if !connected.load(Ordering::Acquire)
+                    if !watchdog.connected.load(Ordering::Acquire)
                         && started.elapsed() > Duration::from_secs(10)
                     {
                         watchdog_exit(1);
                     }
-                    if writing.load(Ordering::Acquire) && dump_started.is_none() {
+                    if watchdog.writing.load(Ordering::Acquire) && dump_started.is_none() {
                         dump_started = Some(Instant::now());
                     }
                     if dump_started.is_some_and(|time| time.elapsed() > Duration::from_secs(30)) {
@@ -573,7 +575,7 @@ mod native {
                 }
             })?;
         #[cfg(not(windows))]
-        let result = server.run(Box::new(handler), &shutdown, None);
+        let result = server.run(Box::new(handler), &progress.shutdown, None);
         #[cfg(windows)]
         let result = server.run(handler);
         if let Err(error) = result {
@@ -611,6 +613,19 @@ mod native {
         result
     }
 
+    #[cfg(unix)]
+    fn disable_core_dumps() {
+        // SAFETY: synthetic crashes run in a disposable process, with valid
+        // limits on its stack. Avoid creating a potentially huge OS core.
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        unsafe {
+            libc::setrlimit(libc::RLIMIT_CORE, &limit);
+        }
+    }
+
     #[inline(never)]
     pub(super) fn self_test(directory: &Path, mode: &str) -> Result<()> {
         anyhow::ensure!(
@@ -618,14 +633,7 @@ mod native {
             "unknown crash self-test mode"
         );
         #[cfg(unix)]
-        unsafe {
-            // Synthetic CI crashes must not also leave a huge OS-managed core.
-            let limit = libc::rlimit {
-                rlim_cur: 0,
-                rlim_max: 0,
-            };
-            libc::setrlimit(libc::RLIMIT_CORE, &limit);
-        }
+        disable_core_dumps();
         let reports = crate::logging::init_at(directory);
         let _guard = start(&reports)?;
         if mode == "panic" {

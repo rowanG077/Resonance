@@ -31,9 +31,8 @@ fn timeline(bytes: &[u8], duration: f32) -> Result<Vec<(u16, NamedEvent)>> {
         }
         let row = le::chunk::<12>(bytes, cursor).context("truncated victory timeline")?;
         if at == -3 {
-            ensure!(
-                row[2] == 0 && row[4..8] == [0, 0, 0x48, 255] && float(row, 8)? == 0.5,
-                "unsupported victory completion posture"
+            requirements!("unsupported victory completion posture" =>
+                row[2] == 0, row[4..8] == [0, 0, 0x48, 255], float(row, 8)? == 0.5
             );
             let at = completed
                 .take()
@@ -46,41 +45,27 @@ fn timeline(bytes: &[u8], duration: f32) -> Result<Vec<(u16, NamedEvent)>> {
             cursor += 12;
             continue;
         }
-        let at = u16::try_from(at).context("unsupported victory timeline control")?;
-        ensure!(
-            events.last().is_none_or(|(previous, _)| *previous <= at),
-            "unordered victory events"
-        );
+        native!(at = u16::try_from(at).context("unsupported victory timeline control")? =>
+            events.last().is_none_or(|(previous, _)| *previous <= at), "unordered victory events");
         let event = if row[2] == 255 {
-            ensure!(
-                row[7..].iter().all(|&v| v == 0),
-                "unsupported victory expression"
-            );
+            requirements!("unsupported victory expression" => row[7..].iter().all(|&v| v == 0));
             NamedEvent::Expression(row[3..7].try_into()?)
         } else {
-            ensure!(
-                row[2] == 23 && row[7] == 255 && row[6] & !0x40 == 8,
-                "unsupported victory pose"
+            requirements!("unsupported victory pose" =>
+                row[2] == 23, row[7] == 255, row[6] & !0x40 == 8
             );
-            let rate = float(row, 8)?;
-            ensure!(
-                rate.is_finite() && (0.01..=4.).contains(&rate),
-                "invalid victory rate"
-            );
+            native!(rate = float(row, 8)? =>
+                rate.is_finite() && (0.01..=4.).contains(&rate), "invalid victory rate");
             let start = f32::from(row[4]) * rate;
-            let end = (row[5] != 0).then_some(f32::from(row[5]) * rate);
-            ensure!(
-                end.is_none_or(|end| end > start),
-                "invalid victory interval"
-            );
+            native!(end = (row[5] != 0).then_some(f32::from(row[5]) * rate) =>
+                end.is_none_or(|end| end > start), "invalid victory interval");
             completed = if row[6] & 0x40 == 0 {
                 let completion = f32::from(at)
                     + f32::from(row[3])
                     + ((end.unwrap_or(duration) - start) / rate).floor()
                     + 1.;
-                ensure!(
-                    completion.is_finite() && (0. ..=f32::from(u16::MAX)).contains(&completion),
-                    "victory completion exceeds timeline"
+                requirements!("victory completion exceeds timeline" =>
+                    completion.is_finite(), (0. ..=f32::from(u16::MAX)).contains(&completion)
                 );
                 Some(completion as u16)
             } else {
@@ -139,42 +124,36 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             (0x460367, &[0xc1, 0xe2, 7]),
         ],
     )?;
-    let bytes = source.require(image.pointer(0x46034f)?)?;
-    ensure!(
-        bytes.len() == 9 * 5 * 128,
-        "invalid victory package directory length"
-    );
+    native!(bytes = source.require(image.pointer(0x46034f)?)? =>
+        bytes.len() == 9 * 5 * 128, "invalid victory package directory length");
     let mut costumes = 0;
     let mut performances = 0;
     for character in 1..=9u8 {
         let name = PartyCharacterId::try_from(character)?
             .resource_name()
             .context("unnamed victory character")?;
-        let mut clips = Vec::new();
-        for selector in 0..5u8 {
+        let clips = read_rows(0..5u8, |selector| {
             let index = usize::from((character - 1) * 5 + selector);
             let package = Package::parse(&bytes[index * 128..(index + 1) * 128])?;
             ensure!(package.len() == 2, "invalid victory package");
             let animation =
                 Animation::read(&source.require(package.name(1, "missing victory motion")?)?)?;
-            clips.push((
+            Ok((
                 animation,
                 package.data(0, "missing victory timeline")?.to_vec(),
-            ));
-        }
+            ))
+        })?;
         let mut definition: Definition = Definition::default();
         let mut shared = BTreeMap::<String, BTreeMap<String, Performance>>::new();
         for costume in 0..7u8 {
-            let package_name = battle_party_mappings::source_name(image, character, costume)?;
-            let variant = battle_party_mappings::costume_name(image, character, costume)?;
+            let (package_name, variant) =
+                battle_party_mappings::costume(image, character, costume)?;
             let key = package_name.to_ascii_lowercase();
-            let selections = if let Some(selections) = shared.get(&key) {
-                selections.clone()
-            } else {
+            let selections = crate::battle_effect_media::intern(&mut shared, key, |_| {
                 let package = source.package(package_name)?;
                 let descriptor = package.name(0, "missing victory body descriptor")?;
                 let rig = model::Rig::read(&source.require(descriptor)?)?;
-                let owner = battle_party_mappings::source_key(image, character, costume)?;
+                let owner = battle_party_mappings::party_key(name, &variant)?;
                 let party: models::PartyDefinition = library.entry(&owner)?;
                 let body = party.parts.first().context("missing victory body mesh")?;
                 let skeleton = Skeleton::from_glb(&authoring::read_document(library, &body.mesh)?)?;
@@ -205,13 +184,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                     );
                 }
                 bank.write(library)?;
-                shared.insert(key, selections.clone());
-                selections
-            };
+                Ok(selections)
+            })?;
             performances += selections.len();
             costumes += 1;
             if let Some(prior) = definition.costumes.insert(variant, selections.clone()) {
-                ensure!(prior == selections, "aliased victory costumes disagree");
+                ensure!(&prior == selections, "aliased victory costumes disagree");
             }
         }
         library.save(format!("battle/party/{name}/victory.jsonc"), &definition)?;
@@ -231,20 +209,15 @@ mod tests {
 
     #[test]
     fn victory_completion_uses_shared_clip_frames_and_preserves_expression_bytes() -> Result<()> {
-        let mut row = vec![0, 0, 23, 2, 0, 0, 8, 255, 0, 0, 0, 0];
-        row[8..12].copy_from_slice(&0.5f32.to_le_bytes());
-        row.extend([0, 0, 255, 4, 0, 0, 0, 0, 0, 0, 0, 0]);
-        row.extend([253, 255, 0, 3, 0, 0, 72, 255, 0, 0, 0, 63]);
-        row.extend([254, 255]);
+        let row = native_row!(38;
+            2 => 23u8, 3 => 2u8, 6 => 8u8, 7 => 255u8, 8 => 0.5f32,
+            14 => 255u8, 15 => 4u8,
+            24 => -3i16, 27 => 3u8, 30 => 72u8, 31 => 255u8, 32 => 0.5f32,
+            36 => -2i16,
+        );
         let events = timeline(&row, 10.)?;
-        ensure!(
-            matches!(events[1], (0, NamedEvent::Expression([4, 0, 0, 0]))),
-            "victory expression changed"
-        );
-        ensure!(
-            matches!(events[2], (23, NamedEvent::Idle { blend: 3 })),
-            "victory completion clock changed"
-        );
+        std::assert_matches!(events[1], (0, NamedEvent::Expression([4, 0, 0, 0])));
+        std::assert_matches!(events[2], (23, NamedEvent::Idle { blend: 3 }));
         Ok(())
     }
 }

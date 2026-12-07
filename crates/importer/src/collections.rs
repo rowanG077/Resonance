@@ -67,12 +67,7 @@ pub(crate) fn group(
     previous: Option<&Path>,
     removed: Vec<String>,
 ) -> Result<Vec<String>> {
-    let mut files = Vec::new();
-    output::inspect_files(stage, &mut |file| {
-        if file.extension().is_some_and(|ext| ext == "jsonc") {
-            files.push(file.to_owned());
-        }
-    })?;
+    let files = stage.files()?;
     let mut groups = BTreeMap::<String, Changes>::new();
     let mut retired = Vec::new();
     for path in removed {
@@ -83,8 +78,11 @@ pub(crate) fn group(
             retired.push(path);
         }
     }
-    for file in files {
-        let path = output::asset_path(file.strip_prefix(stage)?)?;
+    for file in files
+        .iter()
+        .filter(|file| file.extension().is_some_and(|ext| ext == "jsonc"))
+    {
+        let path = output::asset_path(file)?;
         if let Some(file) = destination(&path) {
             groups.entry(file).or_default().writes.push(path);
         }

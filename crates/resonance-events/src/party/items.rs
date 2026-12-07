@@ -1,5 +1,6 @@
 //! Atomic inventory operations shared by item and equipment menus.
 use super::{ItemKey, Member, Party, stats::recover};
+use crate::ScriptResult;
 use anyhow::{Context, bail};
 use resonance_content::{
     menu_data::{ItemUse, MenuData},
@@ -83,7 +84,88 @@ impl Member {
     }
 }
 
+/// Imported events equip from stock. Authored field scripts may also request
+/// a doll currently assigned to a character outside the active formation.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EquipSource {
+    Scenario,
+    Authored,
+    /// Applying stock from Items confirms an already-equipped selection.
+    Items,
+}
+
 impl Party {
+    pub fn item_count(&self, id: &ItemKey) -> u8 {
+        self.items.get(id).copied().unwrap_or(0)
+    }
+
+    pub(super) fn wears_doll(&self, id: &ItemKey) -> bool {
+        self.members
+            .iter()
+            .any(|m| m.narikiri_doll.as_ref() == Some(id))
+    }
+
+    /// Cooking and crafting debit existing stacks without adding recent discoveries.
+    pub(super) fn consume(&mut self, id: &ItemKey, amount: u8) -> bool {
+        let Some(count) = self.items.get_mut(id) else {
+            return false;
+        };
+        *count -= amount;
+        if *count == 0 {
+            self.items.remove(id);
+        }
+        true
+    }
+
+    pub fn change_item(
+        &mut self,
+        data: &SessionData,
+        id: &ItemKey,
+        delta: i32,
+    ) -> Result<bool, String> {
+        let item = data.rules.items.get(id).ok_or("unknown item")?;
+        let previous = self.item_count(id);
+        let limit = self.item_limit(item);
+        if delta > 0 && (previous == limit || self.wears_doll(id)) || delta <= 0 && previous == 0 {
+            return Ok(false);
+        }
+        let count = i32::from(previous)
+            .saturating_add(delta)
+            .clamp(0, i32::from(limit)) as u8;
+        if delta <= 0 {
+            self.consume(id, previous - count);
+        } else {
+            self.items.insert(id.clone(), count);
+            self.found_items.insert(id.clone());
+            self.recent_items.retain(|old| old != id);
+            self.recent_items.insert(0, id.clone());
+            self.recent_items.truncate(32);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn equip(
+        &mut self,
+        data: &SessionData,
+        member: usize,
+        id: &ItemKey,
+        source: EquipSource,
+    ) -> anyhow::Result<bool> {
+        let item = data.rules.items.get(id).context("unknown item")?;
+        let wearer = self.members.get(member).context("unknown party member")?;
+        let Some(kind) = item.equipment_kind() else {
+            return Ok(false);
+        };
+        if source == EquipSource::Scenario && self.item_count(id) == 0 {
+            return Ok(false);
+        }
+        let slot = wearer.preferred_equipment_slot(kind);
+        if source == EquipSource::Items && wearer.equipped(slot) == Some(id) {
+            return Ok(true);
+        }
+        self.equip_slot(data, member, slot, Some(id))
+    }
+
     pub fn preview_loadout(
         &self,
         character: usize,
@@ -136,10 +218,10 @@ impl Party {
     pub fn optimize_equipment(
         &mut self,
         data: &SessionData,
-        menus: &MenuData,
         member: usize,
         thrust: bool,
     ) -> anyhow::Result<bool> {
+        let menus = &data.rules;
         if self
             .members
             .get(member)
@@ -165,7 +247,7 @@ impl Party {
                 .items
                 .keys()
                 .filter(|key| {
-                    data.items[*key].fits_slot(&wearer.character, slot) && value(key) > equipped
+                    menus.items[*key].fits_slot(&wearer.character, slot) && value(key) > equipped
                 })
                 .min_by_key(|key| {
                     (
@@ -218,7 +300,7 @@ impl Party {
             return Ok(false);
         }
         if let Some(id) = id {
-            let item = data.items.get(id).context("unknown item")?;
+            let item = data.rules.items.get(id).context("unknown item")?;
             if !item.fits_slot(&target.character, slot)
                 || transfer.is_none() && self.item_count(id) == 0
             {
@@ -226,7 +308,7 @@ impl Party {
             }
         }
         if let Some(old) = &old {
-            let item = data.items.get(old).context("unknown equipped item")?;
+            let item = data.rules.items.get(old).context("unknown equipped item")?;
             if self.item_count(old) >= self.item_limit(item) {
                 bail!(EquipmentInventoryFull);
             }
@@ -235,7 +317,7 @@ impl Party {
             self.replace_equipment(data, source, slot, None)?;
         }
         if let Some(id) = id
-            && !self.change_item(data, id, -1).map_err(anyhow::Error::msg)?
+            && !self.change_item(data, id, -1).runtime()?
         {
             bail!("equipped item is no longer in the inventory");
         }
@@ -245,7 +327,7 @@ impl Party {
             self.members[member].equipment[slot] = id.cloned();
         }
         if let Some(old) = &old
-            && !self.change_item(data, old, 1).map_err(anyhow::Error::msg)?
+            && !self.change_item(data, old, 1).runtime()?
         {
             bail!("equipped item cannot be returned to the inventory");
         }
@@ -285,19 +367,28 @@ impl Party {
     pub fn use_item(
         &mut self,
         data: &SessionData,
-        menus: &MenuData,
         id: &ItemKey,
         member: usize,
     ) -> Result<Option<ServiceCue>, String> {
+        let menus = &data.rules;
         if !self.contains_member(member) {
             return Err("item target is not in the party".into());
         }
         if self.item_count(id) == 0 {
             return Ok(None);
         }
-        data.items.get(id).ok_or("unknown inventory item")?;
-        let Some(action) = menus.items.get(id).ok_or("unknown item")?.field_use else {
+        let item = menus.items.get(id).ok_or("unknown inventory item")?;
+        if item.view.is_some() {
             return Ok(None);
+        }
+        let Some(action) = item.field_use else {
+            if self.members[member].knocked_out() {
+                return Ok(None);
+            }
+            return self
+                .equip(data, member, id, EquipSource::Items)
+                .map(|worn| worn.then_some(ServiceCue::Confirm))
+                .script();
         };
         let target = &mut self.members[member];
         let (changed, cue) = match action {
@@ -328,10 +419,9 @@ impl Party {
                 amount,
                 percent,
             } if !target.knocked_out() => {
-                let value = target
-                    .base_stats
-                    .get_mut(stat)
-                    .ok_or("unknown growth statistic")?;
+                let amount = stat.units(amount, percent);
+                let stat = stat as usize;
+                let value = &mut target.base_stats[stat];
                 let gain = if percent {
                     u32::from(*value) * u32::from(amount) / 100
                 } else {
@@ -341,9 +431,9 @@ impl Party {
                 let next = (u32::from(*value) + gain).min(cap) as u16;
                 (std::mem::replace(value, next) != next, ServiceCue::Recovery)
             }
-            ItemUse::EncounterRate { rate } => {
+            ItemUse::EncounterRate { aura } => {
                 self.encounter_modifier = Some(EncounterModifier {
-                    rate,
+                    rate: aura as u8,
                     remaining: EncounterModifier::DURATION,
                 });
                 (true, ServiceCue::Remedy)
@@ -359,10 +449,10 @@ impl Party {
     pub fn transform_item(
         &mut self,
         data: &SessionData,
-        menus: &MenuData,
         bottle: &ItemKey,
         id: &ItemKey,
     ) -> Result<bool, String> {
+        let menus = &data.rules;
         let item = menus.items.get(id).ok_or("unknown item")?;
         let Some(target) = &item.transforms_to else {
             return Ok(false);
@@ -377,10 +467,8 @@ impl Party {
         {
             return Ok(false);
         }
-        for item in [bottle, id, target] {
-            data.items.get(item).ok_or("unknown inventory item")?;
-        }
-        if self.item_count(target) >= self.item_limit(&data.items[target]) {
+        let result = menus.items.get(target).ok_or("unknown inventory item")?;
+        if self.item_count(target) >= self.item_limit(result) {
             return Ok(false);
         }
         self.change_item(data, bottle, -1)?;

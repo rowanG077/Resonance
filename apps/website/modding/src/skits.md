@@ -61,10 +61,10 @@ you see it. For a first viewing, finish the Unison Attack tutorial at
 Ossa Trail and step onto the Sylvarant world map. Entering the map is
 the `entry` trigger. Here's how to read the other requirements.
 
-- `party` requires Lloyd and Colette in the formation.
-- `story` runs from `UnisonAttackTutorialComplete` (1403000) through
-  `AifreadDepartureRumorHeard` (1502000), inclusive.
-- `condition` combines four `not` checks with `all`. Sheena must be out
+- The `party` check requires Lloyd and Colette in the formation.
+- The `story_progress` range runs from `UnisonAttackTutorialComplete`
+  (1403000) through `AifreadDepartureRumorHeard` (1502000), inclusive.
+- Four `not` checks in the `all` group require Sheena to be out
   of the formation and flags 201–203 must all be clear. Look up those
   numbers in `scripts/std/story.sym` under `StoryFlag`. They mark the
   defeat of the Water, Wind and Light Seal guardians.
@@ -91,15 +91,18 @@ into a separate mod.
 ```
 
 Open `workshop/pass-skit/skits/an-assassin/skit.jsonc`.
-In `notification`, replace `"location": "sylvarant"` with
-`"location": {"field": "fields/moonlit-pass"}`. Enable Moonlit Pass
-and your new mod together. The story and party requirements still apply.
+In `notification.condition.all`, replace `"sylvarant"` with
+`{"fields": ["fields/moonlit-pass"]}`. Enable Moonlit Pass and your
+new mod together. The story and party requirements still apply.
 
 | Inside `notification` | Choices |
 | --- | --- |
 | `trigger` | `entry` for arrival or `exploration` for periodic checks during free movement |
-| `location` | A `field` key, a `fields` array of keys, `"any_field"`, `"overworld"`, `"sylvarant"` or `"tethe_alla"`. Omit for anywhere. |
-| `condition` | Combine `all`, `any` and `not` with checks such as `flag`, `viewed`, `member`, `item` and `title`. |
+| `condition` | Combine `all`, `any` and `not` with checks such as `flag`, `viewed`, `member`, `item` and `title`. Omit for an unconditional prompt. |
+
+A `party` check names the characters required in the formation. A `fields`
+check lists the maps where the skit can appear. For broader areas, use
+`"any_field"`, `"overworld"`, `"sylvarant"` or `"tethe_alla"` as a condition.
 
 Use `range` with a `min`, a `max` or both to test story progress,
 level, time or affinity rank. For `affinity_rank`, list the comparison
@@ -140,7 +143,7 @@ time it stays on screen. Changing the words leaves the voice, talking animation
 and media waits intact. To refine the wording, edit the existing diff
 and press R.
 
-Keep the timing instructions, voice cues and `media.speed` when editing
+Keep the timing instructions, voice cues and `speed` when editing
 [translated lines](localization.md#translate-dialogue). Even a
 [silent voice](audio.md#replace-one-voice) can time a wait.
 To add a skit, give it a `skits/<name>/skit.jsonc`,

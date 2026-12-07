@@ -20,6 +20,16 @@ impl Context<'_> {
         Ok(match condition {
             None => true,
             Never => false,
+            Overworld => self.overworld.is_some(),
+            AnyField => self.field.is_some(),
+            Sylvarant | TetheAlla => {
+                self.overworld.is_some()
+                    && self.value(&Value::WorldSide)?
+                        == Some(i64::from(matches!(condition, TetheAlla)))
+            }
+            Party(required) => required
+                .iter()
+                .all(|member| self.party.formation.contains(member)),
             Fields(fields) => self.field.is_some_and(|field| fields.contains(field)),
             All(conditions) | Any(conditions) => {
                 let all = matches!(condition, All(_));
@@ -95,8 +105,7 @@ impl Context<'_> {
                 };
                 self.events
                     .resources()
-                    .menu_data
-                    .as_ref()?
+                    .rules()?
                     .items
                     .get(item)
                     .map(|item| i64::from(item.category.raw()))

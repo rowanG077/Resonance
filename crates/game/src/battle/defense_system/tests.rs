@@ -6,22 +6,21 @@ mod lifecycle;
 #[test]
 #[ignore = "requires a full current cook at RESONANCE_TEST_ASSETS; CPU only"]
 fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Result<()> {
-    use crate::battle::results::test_support::{Source, asset_root, fixture_options};
-    use resonance_content::{diagnostics::Diagnostics, library::Library};
+    use crate::battle::fixtures::{Source, asset_root, fixture_options};
+    use resonance_content::library::Library;
     use resonance_events::party::Party;
     let library = Library::open(&asset_root("cooked"), &[])?;
-    let source = Source::load(&library, &Diagnostics::new(true))?;
-    let menus = source.menus.as_ref();
+    let source = Source::from_library(&library)?;
     let party = Party::new(&source.session, Default::default())?;
     let options = || fixture_options(&library, 0x2345);
-    let (assets, prepared, _) = source
-        .capture(&party, 43)?
-        .prepare_named(menus, options()?)?;
+    let (assets, prepared, _) = source.capture(&party, 43)?.prepare_named(options()?)?;
     let content = resonance_content::battle_rules::defense(&source.files)?;
     let catalogue = assets.audio.clone();
-    let bound = content.clone().try_map(Ok, |key| {
-        catalogue.bind(&key, resonance_content::sound::Role::Effect)
-    })?;
+    let bound = content.clone().try_map(
+        Ok,
+        |key| catalogue.bind(&key, resonance_content::sound::Role::Effect),
+        Ok,
+    )?;
     let first_enemy = prepared.characters.len();
     let members: Vec<_> = assets
         .enemies
@@ -31,14 +30,17 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         .map(|(index, spawn)| {
             Ok((
                 ActorId::from_index(first_enemy + index)?,
-                assets.enemies.resources[spawn.resource].key.clone(),
+                assets.enemies.resources[spawn.resource]
+                    .resource
+                    .key
+                    .clone(),
             ))
         })
         .collect::<Result<_>>()?;
     for &(actor, ref monster) in &members {
         assert_eq!(
-            prepared.core.actors()[actor.index()].one_damage_per_hit,
-            monster == &content.arm
+            prepared.core.actors()[actor].one_damage_per_hit,
+            monster == &content.parts.arm
         );
     }
     let core = members
@@ -49,18 +51,14 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
     let core_model = prepared.core.models().unwrap().definition(core).unwrap();
     let audio = |sound| Ok(Some(sound));
     let native = definition(&bound, &members, core_model, audio)?;
-    assert_eq!(native.arms.map(|arm| arm.anchor.bone), [6, 3, 11, 9]);
-    assert_eq!(
-        prepared.core.actors()[core.index()].position,
-        content.core.position
+    observe!("Defense System deployment";
+        native.parts.arms.map(|arm| arm.anchor.bone) => [6, 3, 11, 9];
+        prepared.core.actors()[core].position => content.core.position;
+        prepared.core.actors()[core].heading => content.core.heading;
+        native.deployment.clip => 32;
+        native.deployment.ticks => 120;
+        native.deployment.hp_percent => 66;
     );
-    assert_eq!(
-        prepared.core.actors()[core.index()].heading,
-        content.core.heading
-    );
-    assert_eq!(native.deployment.clip, 32);
-    assert_eq!(native.deployment_ticks, 120);
-    assert_eq!(native.deployment_hp_percent, 66);
 
     let mut changed = bound.clone();
     let component = |name| {
@@ -69,10 +67,10 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         ))
     };
     changed.core.enemy = component("core")?;
-    changed.arm = component("arm")?;
-    changed.orbit = component("orbit")?;
+    changed.parts.arm = component("arm")?;
+    changed.parts.orbit = component("orbit")?;
     changed.repair.enemy = component("repair")?;
-    changed.arm_joints.reverse();
+    changed.parts.arm_joints.reverse();
     changed.repair.position = [300., 20., -50.];
     changed.repair.heading = 27.;
     changed.deployment.clip = 0;
@@ -84,47 +82,37 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
     changed.repair_cycle.orbit_ticks = 3;
     changed.messages.automatic = "Test repair".into();
     changed.repair_sound = resonance_battle::Sound::Cue(77);
+    let names =
+        std::collections::BTreeMap::from_iter(content.enemies().into_iter().zip(changed.enemies()));
     let renamed: Vec<_> = members
         .iter()
-        .map(|(actor, enemy)| {
-            (
-                *actor,
-                if enemy == &content.core.enemy {
-                    changed.core.enemy.clone()
-                } else if enemy == &content.arm {
-                    changed.arm.clone()
-                } else if enemy == &content.orbit {
-                    changed.orbit.clone()
-                } else {
-                    changed.repair.enemy.clone()
-                },
-            )
-        })
+        .map(|(actor, enemy)| (*actor, names[enemy].clone()))
         .collect();
     let translated = definition(&changed, &renamed, core_model, audio)?;
-    assert_eq!(translated.arms.map(|arm| arm.anchor.bone), [9, 11, 3, 6]);
-    assert_eq!(translated.repair.1, changed.repair.position);
-    assert_eq!(translated.repair_heading, 27.);
-    assert_eq!(translated.deployment.clip, 0);
-    assert_eq!(translated.deployment_ticks, 17);
-    assert_eq!(translated.deployment_hp_percent, 42);
-    assert_eq!(translated.deployment_pose.rate, 0.75);
-    assert_eq!(translated.deployment_pose.blend, 2);
-    assert_eq!(translated.repair_cycle, changed.repair_cycle);
-    assert_eq!(translated.messages.automatic, "Test repair");
-    assert_eq!(translated.repair_sound, resonance_battle::Sound::Cue(77));
-    assert_eq!(translated.orbits.len(), usize::from(changed.orbit_count));
+    assert_eq!(
+        translated.parts.arms.map(|arm| arm.anchor.bone),
+        [9, 11, 3, 6]
+    );
+    observe!("Remapped Defense System";
+        translated.repair.position => changed.repair.position;
+        translated.repair.heading => 27.;
+        translated.deployment => changed.deployment;
+        translated.repair_cycle => changed.repair_cycle;
+        translated.messages.automatic => "Test repair";
+        translated.repair_sound => resonance_battle::Sound::Cue(77);
+        translated.parts.orbits.len() => usize::from(changed.parts.orbit_count);
+    );
     assert!(definition(&changed, &renamed, core_model, |_| Ok(None)).is_err());
     assert!(definition(&changed, &members, core_model, audio).is_err());
     assert!(definition(&changed, &renamed[1..], core_model, audio).is_err());
     let mut missing = changed.clone();
-    missing.arm_joints[0] = "absent-joint".into();
+    missing.parts.arm_joints[0] = "absent-joint".into();
     assert!(definition(&missing, &renamed, core_model, audio).is_err());
     missing = changed.clone();
     missing.deployment.clip = u16::MAX;
     assert!(definition(&missing, &renamed, core_model, audio).is_err());
     let mut ambiguous = (**core_model).clone();
-    ambiguous.skeleton.bones[0].name = changed.arm_joints[0].clone();
+    ambiguous.skeleton.bones[0].name = changed.parts.arm_joints[0].clone();
     assert!(definition(&changed, &renamed, &ambiguous, audio).is_err());
     assert!(!assets.files.diagnostics().has_errors() && !prepared.core.is_diagnostic());
     #[cfg(feature = "test-support")]
@@ -144,35 +132,30 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         recipe.repair.heading = 27.;
         recipe.core.heading = -75.;
         recipe.camera_yaw_limits = [145., 190.];
-        assets.defense_system = recipe.clone();
+        assets.rules.defense = recipe.clone();
         let mut selected = resonance_content::battle_audio::Selection::default();
         let mut live = assets.prepare_fixture(
-            menus,
             options()?,
             |sound| catalogue.collect(&mut selected, assets.files.diagnostics(), sound),
             |actors| {
                 actors[core.index()].0.hp = actors[core.index()].0.equipment.max_hp / 2;
-                for id in std::iter::once(native.repair.0).chain(native.orbits.iter().copied()) {
+                for id in
+                    std::iter::once(native.repair.enemy).chain(native.parts.orbits.iter().copied())
+                {
                     actors[id.index()].0.hp = 0;
                     actors[id.index()].0.availability = ActorAvailability::Dead;
                 }
                 Ok(())
             },
         )?;
-        assert_eq!(
-            live.core.actors()[core.index()].heading,
-            recipe.core.heading
-        );
-        for arm in native.arms {
-            assert_eq!(
-                live.core.actors()[arm.actor.index()].heading,
-                recipe.core.heading
-            );
+        assert_eq!(live.core.actors()[core].heading, recipe.core.heading);
+        for arm in native.parts.arms {
+            assert_eq!(live.core.actors()[arm.actor].heading, recipe.core.heading);
         }
         assert!(selected.sounds.contains(&repair_sound));
-        assert!(live.feedback.recovery_tint.is_some());
+        assert!(live.feedback.tints.is_some());
         live.core.suppress_automatic_decisions();
-        let base_defense = live.core.actors()[core.index()].equipment.stats.defense;
+        let base_defense = live.core.actors()[core].equipment.stats.defense;
         let mut combat_ticks = 0;
         let mut paused = 0;
         let mut repairs = Vec::new();
@@ -195,9 +178,9 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
                 .context("prepared Defense System has no camera")?;
             assert!((145. ..=190.).contains(&camera.yaw));
             if running {
-                assert_eq!(frame.actors[native.repair.0.index()].heading, 27.);
+                assert_eq!(frame.actors[native.repair.enemy].heading, 27.);
                 assert_eq!(
-                    frame.actors[core.index()].equipment.stats.defense,
+                    frame.actors[core].equipment.stats.defense,
                     if combat_ticks <= 4 {
                         base_defense / 4 * 3
                     } else {
@@ -208,10 +191,14 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
             for cue in &frame.cues {
                 match cue {
                     Cue::Recovered { actor, applied, .. } => {
-                        let percent = if *actor == native.repair.0 { 40 } else { 30 };
+                        let percent = if *actor == native.repair.enemy {
+                            40
+                        } else {
+                            30
+                        };
                         assert_eq!(
                             *applied,
-                            frame.actors[actor.index()].equipment.max_hp * percent / 100
+                            frame.actors[actor].equipment.max_hp * percent / 100
                         );
                         let model = frame
                             .models
@@ -232,21 +219,16 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
                 break;
             }
         }
-        assert_eq!(paused, 5);
-        assert_eq!(
-            repairs,
-            [
-                (4, native.repair.0),
-                (7, native.orbits[0]),
-                (7, native.orbits[1])
-            ]
+        observe!("Defense System repair";
+            paused => 5;
+            repairs => [(4, native.repair.enemy), (7, native.parts.orbits[0]), (7, native.parts.orbits[1])];
+            sounds => 3;
+            notices => ["Alert", "Prepared repair", "Repair", "Repair"];
+            live.core.actors().iter().all(|actor| actor.available());
+            !assets.files.diagnostics().has_errors() && !live.core.is_diagnostic();
         );
-        assert_eq!(sounds, 3);
-        assert_eq!(notices, ["Alert", "Prepared repair", "Repair", "Repair"]);
-        assert!(live.core.actors().iter().all(|actor| actor.available()));
-        assert!(!assets.files.diagnostics().has_errors() && !live.core.is_diagnostic());
-        assets.defense_system.repair_cycle.self_ticks = 60;
-        assets.defense_system.repair_cycle.repeat_ticks = 20;
+        assets.rules.defense.repair_cycle.self_ticks = 60;
+        assets.rules.defense.repair_cycle.repeat_ticks = 20;
         lifecycle::check_repeated_contact_deaths(&assets, &source, options, &native)?;
     }
     Ok(())

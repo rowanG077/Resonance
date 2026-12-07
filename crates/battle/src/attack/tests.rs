@@ -7,7 +7,7 @@ use crate::{
     conditions::Condition,
     tests::{
         action_request, actor, actor_with_collider, assert_cue, attack_mut, contact_projectile,
-        fixed_melee, prepare_actors, prepared_action, step_idle, technique,
+        count_cues, cue_values, fixed_melee, prepare_actors, prepared_action, technique,
     },
 };
 use crate::{
@@ -19,6 +19,7 @@ use crate::{
     },
 };
 use AttackEvent as Event;
+use resonance_content::observe;
 use std::iter::repeat_n;
 
 const OWNER: ActorId = ActorId(0);
@@ -29,28 +30,24 @@ const ATTACK: Step = Start(0, 0, 1);
 // the row, including multiple launches on the same actor visit.
 macro_rules! events {
     ($($tick:expr => [$($event:expr),+ $(,)?]),+ $(,)?) => {
-        vec![$($(($tick, $event)),+),+]
+        vec![$($(($tick, Event::from($event))),+),+]
     };
 }
 
-const IMPACT: EffectAppearance = EffectAppearance {
-    resource: ResourceId(1),
-    member: 7,
-};
+const IMPACT: EffectAppearance = EffectAppearance::fixture(1, 7);
 
-fn timeline(end: u16, cost: u16, events: impl Into<Vec<(u16, Event)>>) -> ActionDefinition {
-    let mut attack = PreparedAttack::new(end);
-    attack.events = events.into();
-    ActionDefinition::attack(attack, cost)
+impl ActionDefinition {
+    pub(crate) fn timeline(end: u16, cost: u16, events: impl Into<Vec<(u16, Event)>>) -> Self {
+        let mut attack = PreparedAttack::new(end);
+        attack.events = events.into();
+        ActionDefinition::attack(attack, cost)
+    }
 }
 fn sound(id: u16) -> Event {
     Event::sound(Some(Sound::Cue(id)))
 }
 fn forward(speed: f32) -> Event {
-    Event::Move {
-        forward: Some(speed),
-        vertical: None,
-    }
+    Op::forward(speed).into()
 }
 fn cutin(scene: ArteScene, hold_ticks: u16) -> Event {
     Event::Cutin {
@@ -60,22 +57,38 @@ fn cutin(scene: ArteScene, hold_ticks: u16) -> Event {
         hold_ticks,
     }
 }
-fn pass_through(enabled: bool) -> Event {
-    Event::PassThrough {
-        enabled,
-        duration: 0,
+impl AttackEvent {
+    pub(crate) fn pass_through(enabled: bool) -> Self {
+        Self::Command(Op::PassThrough {
+            enabled,
+            duration: 0,
+        })
+    }
+
+    pub(crate) fn strike(mut definition: Arc<MeleeDefinition>, duration: u16) -> Self {
+        Arc::make_mut(&mut definition).duration = duration;
+        Self::Contact(definition)
+    }
+
+    pub(crate) fn land(
+        settle: Option<u16>,
+        effect: Option<EffectAppearance>,
+        recovery_pose: Option<AttackPose>,
+    ) -> Self {
+        Self::Land {
+            pose: None,
+            effect,
+            settle,
+            recovery_pose,
+        }
     }
 }
 
 fn start_attack(battle: &mut Battle, request: ActionRequest) -> Result<ActionId> {
     let mut cues = Vec::new();
     battle.start_admitted_action(request, &mut cues)?;
-    Ok(cues
-        .iter()
-        .find_map(|cue| match cue {
-            Cue::Started { action, .. } => Some(*action),
-            _ => None,
-        })
+    Ok(cue_values!(cues, Cue::Started {action, ..} => *action)
+        .next()
         .expect("admitted attack did not start"))
 }
 
@@ -95,8 +108,7 @@ fn steal_bonus_draws_before_the_use_gate_and_only_counts_on_success() -> Result<
         if count > 0 {
             expected.next_u16();
         }
-        assert_eq!(steal_bonus_count(odds, uses, luck, &mut random), count);
-        assert_eq!(random, expected);
+        observe!(steal_bonus_count(odds, uses, luck, &mut random) => count, random => expected);
     }
     Ok(())
 }
@@ -104,8 +116,7 @@ fn steal_bonus_draws_before_the_use_gate_and_only_counts_on_success() -> Result<
 #[test]
 fn target_traversal_eases_across_the_ground_to_its_endpoint() {
     for direction in [[1., 0., 0.], [-1., 0., 0.], [0.6, 0., 0.8]] {
-        let mut actor = actor(Party);
-        actor.position = [10., 12., 20.];
+        let mut actor = actor(Party).at([10., 12., 20.]);
         let start = actor.position;
         let end = std::array::from_fn(|axis| start[axis] + direction[axis] * 240.);
         let traversal = Traversal {
@@ -131,43 +142,34 @@ fn target_traversal_eases_across_the_ground_to_its_endpoint() {
 }
 
 fn movement_battle(events: Vec<(u16, AttackEvent)>) -> Result<Battle> {
-    let action = timeline(40, 0, events);
+    let action = ActionDefinition::timeline(40, 0, events);
     let mut owner = actor(Party);
     owner.heading = 90.;
     owner.facing_direction = [1., 0., 0.];
     owner.movement.direction = owner.facing_direction;
-    let mut target = actor(Enemy);
-    target.position[0] = 100.;
-    prepared_action(vec![owner, target], action).finish()
+    let target = actor(Enemy).at([100., 0., 0.]);
+    prepared_action([owner, target], action).finish()
 }
 
 fn attack_request(target: ActorId) -> ActionRequest {
-    action_request(0, ActionKey(0), target.0)
+    OWNER.request(ActionKey(0), target)
 }
 
 fn movement_input(tick: u16) -> Step {
     if tick == 0 { ATTACK } else { Tick }
 }
 
-fn traversal(at: u16, duration: u16, max_distance: f32) -> (u16, AttackEvent) {
-    (
-        at,
-        Event::TraverseTarget {
-            duration,
-            clearance: 70.,
-            max_distance,
-        },
-    )
-}
-
-fn scripted(actors: Vec<Actor>, action: ActionDefinition) -> Result<Battle> {
+fn scripted(
+    actors: impl IntoIterator<Item = impl Into<Actor>>,
+    action: ActionDefinition,
+) -> Result<Battle> {
     let mut prepared = prepare_actors(actors, 1);
     prepared.resources.actions.insert(action);
     prepared.finish()
 }
 
 fn admitted_attack(
-    actors: Vec<Actor>,
+    actors: impl IntoIterator<Item = impl Into<Actor>>,
     action: ActionDefinition,
     target: ActorId,
 ) -> Result<Battle> {
@@ -177,17 +179,7 @@ fn admitted_attack(
 }
 
 fn cue_sounds(frame: &BattleFrame) -> Vec<u16> {
-    frame
-        .cues
-        .iter()
-        .filter_map(|cue| match cue {
-            Cue::Sound {
-                sound: Sound::Cue(value),
-                ..
-            } => Some(*value),
-            _ => None,
-        })
-        .collect()
+    cue_values!(frame.cues, Cue::Sound {sound: Sound::Cue(value), ..} => *value).collect()
 }
 
 fn blend_pose() -> AttackPose {
@@ -198,10 +190,7 @@ fn blend_pose() -> AttackPose {
 }
 
 fn melee_contact(hit: HitRule, duration: u16) -> AttackEvent {
-    Event::Contact {
-        definition: fixed_melee(hit, 5., 5.),
-        duration,
-    }
+    Event::strike(fixed_melee(hit, 5., 5.), duration)
 }
 
 fn landing_contact(duration: u16) -> AttackEvent {
@@ -220,7 +209,6 @@ fn mystic_combo_spans_the_gap_only_for_shots_with_contact() -> Result<()> {
     use resonance_content::battle_martial::{ProjectileCondition, ProjectileVariant};
 
     let shot = Arc::new(contact_projectile(false, false));
-    let appearance = IMPACT;
     let odds = StealBonusOdds {
         minimum_uses: 0,
         base_percent: 100,
@@ -254,7 +242,7 @@ fn mystic_combo_spans_the_gap_only_for_shots_with_contact() -> Result<()> {
             },
             Event::CycloneContact {
                 definition: definition.clone(),
-                appearance,
+                appearance: IMPACT,
                 capture: None,
             },
             Event::ProjectileShot(Arc::new(ProjectileShot {
@@ -273,7 +261,7 @@ fn mystic_combo_spans_the_gap_only_for_shots_with_contact() -> Result<()> {
             hammer(Arc::default(), vec![variant]),
         ] {
             let mut battle = movement_battle(events! {
-                0 => [Event::MarkCycloneTarget(appearance), landing_contact(1)],
+                0 => [Event::MarkCycloneTarget(IMPACT), landing_contact(1)],
                 30 => [launch.clone()],
             })?;
             let caps = &mut battle.prepared.actor_setup[0].techniques[0].capabilities;
@@ -284,12 +272,7 @@ fn mystic_combo_spans_the_gap_only_for_shots_with_contact() -> Result<()> {
             battle.actors[1].body.collider = Some(crate::Collider::sphere(1.));
             let first = battle.play(ATTACK)?;
             assert_eq!(battle.actors[1].reaction.combo_hits, 1);
-            let waiting = |battle: &Battle| {
-                battle
-                    .pending_mystic_combo(TARGET, &Default::default())
-                    .is_some()
-            };
-            assert_eq!(waiting(&battle), pending);
+            assert_eq!(battle.mystic_pending(TARGET), pending);
             // Leave the other target intact to catch a launch using the wrong one.
             let sequence = battle.sequence_mut(&first.actions[0].0).unwrap();
             match launch {
@@ -297,7 +280,7 @@ fn mystic_combo_spans_the_gap_only_for_shots_with_contact() -> Result<()> {
                 Event::CycloneContact { .. } => sequence.cyclone_target = None,
                 _ => continue,
             }
-            assert!(!waiting(&battle));
+            assert!(!battle.mystic_pending(TARGET));
         }
     }
     Ok(())
@@ -332,22 +315,13 @@ fn speculative_voice_choices_replay_without_spending_combat_rolls() -> Result<()
 fn authored_offsets_keep_live_root_aim_and_world_origins_distinct() -> Result<()> {
     let mut battle = movement_battle(Vec::new())?;
 
-    battle.actors[1].position = [100., 40., 200.];
     battle.actors[1].body.center_offset = [0., 80., 0.];
     let offset = [10., 5., 20.];
-    use AttackOrigin::*;
-    let root = TargetRootOffset {
-        offset,
-        rotated: true,
-    };
-    let aim = TargetAimOffset {
-        offset,
-        rotated: true,
-    };
-    let world = WorldOffset {
-        offset,
-        rotated: true,
-    };
+    use resonance_content::battle_unison::Origin::*;
+    let rotated = true;
+    let root = TargetRootOffset { offset, rotated };
+    let aim = TargetAimOffset { offset, rotated };
+    let world = WorldOffset { offset, rotated };
     let clamped = TargetAimHeight {
         minimum_height: 200.,
     };
@@ -361,7 +335,7 @@ fn authored_offsets_keep_live_root_aim_and_world_origins_distinct() -> Result<()
         ([150., 300., 200.], clamped, [150., 380., 200.]),
     ] {
         battle.actors[1].position = position;
-        let actual = origin.resolve(&battle, OWNER, TARGET)?.0;
+        let actual = resolve_origin(origin, &battle, OWNER, TARGET)?.0;
         assert_vector_close(actual, expected, 0.001);
     }
     Ok(())
@@ -369,12 +343,15 @@ fn authored_offsets_keep_live_root_aim_and_world_origins_distinct() -> Result<()
 
 #[test]
 fn action_pause_holds_gameplay_and_resumes_pending_events_once() -> Result<()> {
-    let mut battle = movement_battle(vec![(1, Event::BattlePause(3)), (2, sound(123))])?;
+    let mut battle = movement_battle(vec![
+        (1, Event::Command(Op::BattlePause(3))),
+        (2, sound(123)),
+    ])?;
     battle.play(ATTACK)?;
     let entered = battle.idle()?;
     assert_eq!(battle.timed_hold_remaining(), Some(3));
     let age = battle.runtime[0].task().action().unwrap().1.age;
-    battle.step_paused()?;
+    battle.play(Pause)?;
     assert_eq!(battle.timed_hold_remaining(), Some(3));
     let held = (BattleClock::Rescue(OWNER), age, true, true);
     battle.trace(repeat_n((Tick, held), 3), |b, f| {
@@ -386,7 +363,7 @@ fn action_pause_holds_gameplay_and_resumes_pending_events_once() -> Result<()> {
     assert_eq!(resumed.clock, BattleClock::Running);
     assert_cue!(resumed.cues, Cue::Sound { .. });
     assert_cue!(not battle.idle()?.cues, Cue::Sound { .. });
-    assert!(movement_battle(vec![(0, Event::BattlePause(0))]).is_err());
+    assert!(movement_battle(vec![(0, Event::Command(Op::BattlePause(0)))]).is_err());
     Ok(())
 }
 
@@ -423,101 +400,96 @@ fn weighted_action_voice_selects_one_line_and_validates_probability() -> Result<
         sounds: [Some(Sound::Stream(11)), None],
         first_chance: 75,
     };
-    assert_eq!(choice.select(74), Some(Sound::Stream(11)));
-    assert_eq!(choice.select(75), None);
+    observe!(choice.select(74) => Some(Sound::Stream(11)), choice.select(75) => None);
     Ok(())
 }
 
-#[test]
-fn target_traversal_integrates_every_tick_including_admission() -> Result<()> {
-    for (at, duration) in [(0, 1), (1, 1), (0, 9), (16, 9)] {
-        let mut battle = movement_battle(vec![traversal(at, duration, 200.)])?;
+resonance_content::scenarios! {
+    setup {
+        let dash = |duration, max_distance| Op::TraverseTarget {
+            duration, clearance: 70., max_distance,
+        };
+    }
+
+    target_traversal_integrates_every_tick_including_admission(
+        (at, duration) in [(0, 1), (1, 1), (0, 9), (16, 9)]
+    ) {
+        let mut battle = movement_battle(events! { at => [dash(duration, 200.)] })?;
         for tick in 0..=at + duration {
             battle.play(movement_input(tick))?;
             let elapsed = (tick + 1).saturating_sub(at).min(duration);
             let t = f32::from(elapsed) / f32::from(duration);
             let expected = 170. * t * t * (3. - 2. * t);
-            assert!(
-                (battle.actors[0].position[0] - expected).abs() < 0.001,
-                "traversal at {at} for {duration} ticks missed movement at tick {tick}"
+            observe!(format_args!("tick {tick}");
+                (battle.actors[0].position[0] - expected).abs() < 0.001;
             );
         }
-        assert_eq!(battle.actors[0].movement.forward, 0.);
-    }
-    Ok(())
-}
+    } => [battle.actors[0].movement.forward => 0.];
 
-#[test]
-fn target_traversal_caps_travel_without_changing_close_range_passes() -> Result<()> {
-    for direction in [[1., 0., 0.], [-1., 0., 0.], [0.6, 0., 0.8]] {
-        for target_distance in [40., 120., 130., 131., 500., 2000.] {
-            let mut battle = movement_battle(vec![traversal(0, 9, 200.)])?;
-            battle.actors[1].position = direction.map(|component| component * target_distance);
+    target_traversal_caps_travel_without_changing_close_range_passes(
+        direction in [[1., 0., 0.], [-1., 0., 0.], [0.6, 0., 0.8]]
+    ) {
+        for range in [40., 120., 130., 131., 500., 2000.] {
+            let mut battle = movement_battle(events! { 0 => [dash(9, 200.)] })?;
+            battle.actors[1].position = direction.map(|component| component * range);
             for tick in 0..10 {
                 battle.play(movement_input(tick))?;
-                let position = battle.actors[0].position;
-                assert!(position[0].hypot(position[2]) <= 200.001);
+                let [x, _, z] = battle.actors[0].position;
                 // Nine-update smoothstep peaks below one sixth of its distance.
-                assert!(battle.actors[0].movement.forward <= 34.);
+                observe!(format_args!("range {range}, tick {tick}");
+                    x.hypot(z) <= 200.001;
+                    battle.actors[0].movement.forward <= 34.;
+                );
             }
-            let expected_distance = (target_distance + 70.).min(200.);
-            let position = battle.actors[0].position;
-            assert!((position[0] - direction[0] * expected_distance).abs() < 0.001);
-            assert!((position[2] - direction[2] * expected_distance).abs() < 0.001);
-            assert_eq!(battle.actors[0].movement.forward, 0.);
+            let distance = (range + 70.).min(200.);
+            let [x, _, z] = battle.actors[0].position;
+            observe!(format_args!("range {range}");
+                (x - direction[0] * distance).abs() < 0.001;
+                (z - direction[2] * distance).abs() < 0.001;
+                battle.actors[0].movement.forward => 0.;
+            );
         }
     }
-    Ok(())
-}
 
-#[test]
-fn target_traversal_captures_its_range_at_launch_and_does_not_chase() -> Result<()> {
-    let mut battle = movement_battle(vec![traversal(2, 9, 200.)])?;
-    battle.play(ATTACK)?;
-    battle.idle()?;
-    // A target leaving range during the windup must not increase dash speed.
-    battle.actors[1].position[0] = 2000.;
-    battle.idle()?;
-    // Nor may subsequent target motion drag the captured endpoint along.
-    battle.actors[1].position[0] = -2000.;
-    step_idle(&mut battle, 10)?;
-    assert!((battle.actors[0].position[0] - 200.).abs() < 0.001);
-    Ok(())
-}
+    target_traversal_captures_its_range_at_launch_and_does_not_chase {
+        let mut battle = movement_battle(events! { 2 => [dash(9, 200.)] })?;
+        battle.play(ATTACK)?;
+        battle.idle()?;
+        // A target leaving range during the windup must not increase dash speed.
+        battle.actors[1].position[0] = 2000.;
+        battle.idle()?;
+        // Nor may subsequent target motion drag the captured endpoint along.
+        battle.actors[1].position[0] = -2000.;
+        battle.play(Wait(10))?;
+    } => [(battle.actors[0].position[0] - 200.).abs() < 0.001];
 
-#[test]
-fn target_traversal_requires_a_positive_finite_travel_limit() {
-    for max_distance in [0., -1., f32::INFINITY, f32::NAN] {
-        assert!(movement_battle(vec![traversal(0, 9, max_distance)]).is_err());
-    }
-}
+    target_traversal_requires_a_positive_finite_travel_limit(
+        limit in [0., -1., f32::INFINITY, f32::NAN]
+    ) {
+        let result = movement_battle(events! { 0 => [dash(9, limit)] });
+    } => [result.is_err()];
 
-#[test]
-fn target_traversal_expiry_preserves_following_motion_after_hit_stop() -> Result<()> {
-    let mut events = events! {
-        3 => [forward(5.), Event::Acceleration(2.), Event::Braking(0.25)],
-    };
-    events.insert(0, traversal(1, 2, 200.));
-    let mut battle = movement_battle(events)?;
-    battle.play(ATTACK)?;
-    battle.idle()?;
-    assert_eq!(battle.actors[0].position[0], 85.);
-    battle.actors[0].hit_stop = 3;
-    battle.trace([(Wait(3), 85.), (Tick, 170.), (Tick, 175.)], |b, _| {
-        b.actors[0].position[0]
-    })?;
-    let movement = &battle.actors[0].movement;
-    assert_eq!(movement.forward, 6.75);
-    assert_eq!(movement.acceleration, 2.);
-    assert_eq!(movement.braking, 0.25);
-    battle.idle()?;
-    assert_eq!(battle.actors[0].position[0], 181.75);
-    Ok(())
+    target_traversal_expiry_preserves_following_motion_after_hit_stop {
+        let mut battle = movement_battle(events! {
+            1 => [dash(2, 200.)],
+            3 => [forward(5.), Op::Acceleration(2.), Op::Braking(0.25)],
+        })?;
+        battle.play(ATTACK)?;
+        battle.idle()?;
+        assert_eq!(battle.actors[0].position[0], 85.);
+        battle.actors[0].hit_stop = 3;
+        battle.trace([(Wait(3), 85.), (Tick, 170.), (Tick, 175.)], |b, _| {
+            b.actors[0].position[0]
+        })?;
+        let movement = &battle.actors[0].movement;
+        observe!(movement.forward => 6.75, movement.acceleration => 2., movement.braking => 0.25);
+        battle.idle()?;
+    } => [battle.actors[0].position[0] => 181.75];
 }
 
 #[test]
 fn ordinary_move_keeps_its_admission_hold() -> Result<()> {
-    let mut battle = movement_battle(vec![(0, forward(5.)), (0, Event::Braking(0.))])?;
+    let mut battle = movement_battle(events! { 0 => [forward(5.), Op::Braking(0.)] })?;
     let mut hasted = battle.clone();
     battle.trace([(ATTACK, 0.), (Tick, 5.)], |b, _| b.actors[0].position[0])?;
     hasted.actors[0].haste = crate::ActionRate::new(100, 1);
@@ -550,17 +522,17 @@ fn opening_normals_keep_faster_momentum_but_other_forward_rows_assign_speed() ->
         prepared.attack_mut(key.0).events = vec![(0, forward(6.))];
         let mut battle = prepared.finish()?;
         let id = start_attack(&mut battle, action_request(2, key, 3))?;
-        let mut sequence = battle.take_sequence(&id).unwrap();
+        let mut sequence = battle.take_sequence(ActorId(2), id).unwrap();
         battle.actors[2].movement.forward = 9.;
         battle.runtime[2].combo.normal_links = links;
-        step(
+        sequence.execution = Execution::Attack(AttackRun::Starting);
+        crate::action::step_sequence(
             &mut battle,
             id,
             &mut sequence,
-            AttackRun::Starting,
             &mut Default::default(),
             &mut crate::item::Unavailable,
-            &mut Vec::new(),
+            &mut vec![],
         )?;
         assert_eq!(
             battle.actors[2].movement.forward, expected,
@@ -572,12 +544,12 @@ fn opening_normals_keep_faster_momentum_but_other_forward_rows_assign_speed() ->
 
 #[test]
 fn nearby_ally_recovery_uses_recipient_traits_and_excludes_ineligible_actors() -> Result<()> {
-    let heal = Event::HealOtherAllies {
+    let heal = Event::Command(Op::HealOtherAllies {
         radius: 220.,
         percent: 5,
         tint: None,
-    };
-    let action = timeline(3, 0, [(1, heal)]);
+    });
+    let action = ActionDefinition::timeline(3, 0, [(1, heal)]);
     let mut actors = vec![actor(Party); 5];
     // The boundary is inclusive and range ignores airborne world Y.
     actors[1].position = [220., 800., 0.];
@@ -593,38 +565,32 @@ fn nearby_ally_recovery_uses_recipient_traits_and_excludes_ineligible_actors() -
     let frame = battle.play(Wait(2))?;
     let hp = battle.actors.iter().map(|actor| actor.hp);
     assert!(hp.eq([50, 62, 50, 50, 0]));
-    let recovered = frame.cues.iter().filter_map(|cue| match cue {
-        Cue::Recovered {
-            actor,
-            nominal,
-            applied,
-            floating: true,
-            ..
-        } => Some((*actor, *nominal, *applied)),
-        _ => None,
-    });
+    let recovered = cue_values!(frame.cues,
+        Cue::Recovered {actor, nominal, applied, floating: true, ..}
+            => (*actor, *nominal, *applied)
+    );
     assert!(recovered.eq([(TARGET, 12, 12)]));
     Ok(())
 }
 
 #[test]
 fn direct_sleep_respects_stun_resistance_and_expires() -> Result<()> {
-    let sleep = Event::AfflictOpponents {
+    let sleep = Event::Command(Op::AfflictOpponents {
         groups: vec![vec![Condition::Sleep]],
         value: 0,
         dispel: false,
-    };
+    });
     let mut battle = admitted_attack(
         vec![actor(Enemy), actor(Party), actor(Party)],
-        timeline(3, 0, [(1, sleep)]),
+        ActionDefinition::timeline(3, 0, [(1, sleep)]),
         TARGET,
     )?;
     battle.actors[1].reaction.stun.resistance = 100;
     battle.actors[2].reaction.stun.resistance = 50;
-    step_idle(&mut battle, 2)?;
+    battle.play(Wait(2))?;
     assert!(!battle.actors[1].conditions.sleeping());
     assert!(battle.actors[2].conditions.sleeping());
-    step_idle(&mut battle, 90)?;
+    battle.play(Wait(90))?;
     assert!(!battle.actors[2].conditions.sleeping());
     Ok(())
 }
@@ -633,16 +599,18 @@ fn direct_sleep_respects_stun_resistance_and_expires() -> Result<()> {
 fn opponent_affliction_respects_protection_and_immunity() -> Result<()> {
     use crate::conditions::{ConditionLabel, ConditionSet, Conditions, Cure, Layers, Traits};
     use Condition::{AttackDown, DefenseUp, Flare, Paralysis, PhysicalProtection, PoisonSevere};
-    let afflict = |physical, magical| Event::AfflictOpponents {
-        groups: vec![vec![physical], vec![magical]],
-        value: -20,
-        dispel: true,
+    let afflict = |physical, magical| {
+        Event::Command(Op::AfflictOpponents {
+            groups: vec![vec![physical], vec![magical]],
+            value: -20,
+            dispel: true,
+        })
     };
     let events = events! {
         1 => [afflict(PoisonSevere, AttackDown)],
         2 => [afflict(Paralysis, AttackDown)],
     };
-    let action = timeline(3, 0, events);
+    let action = ActionDefinition::timeline(3, 0, events);
     let mut protected = actor(Party);
     protected.equipment.damage.ailment_resistance = true;
     protected.conditions = Conditions::new(Layers {
@@ -726,11 +694,14 @@ fn self_stun_replaces_the_action_and_counts_its_entry_visit() -> Result<()> {
         sound: Sound::Cue(809),
         priority: VoicePriority::Announcement,
     };
-    let action = timeline(30, 0, [(0, announce), (0, Event::Stun), (0, sound(1))]);
-    let mut battle = admitted_attack(vec![actor(Enemy), actor(Party)], action, TARGET)?;
-    let actor = OWNER;
+    let action = ActionDefinition::timeline(
+        30,
+        0,
+        [(0, announce), (0, Event::Command(Op::Stun)), (0, sound(1))],
+    );
+    let mut battle = admitted_attack([Enemy, Party], action, TARGET)?;
     let frame = battle.idle()?;
-    assert_eq!(battle.activity(actor), Stunned);
+    assert_eq!(battle.activity(OWNER), Stunned);
     assert_cue!(
         frame.cues,
         Cue::Voice {
@@ -739,10 +710,10 @@ fn self_stun_replaces_the_action_and_counts_its_entry_visit() -> Result<()> {
         }
     );
     assert_cue!(not frame.cues, Cue::Sound { sound: Sound::Cue(1), .. });
-    battle.trace(repeat_n((Tick, Stunned), 180), |b, _| b.activity(actor))?;
+    battle.trace(repeat_n((Tick, Stunned), 180), |b, _| b.activity(OWNER))?;
     battle.trace(
         [(Tick, (Recovering, false)), (Tick, (Idle, true))],
-        |b, _| (b.activity(actor), b.actor_command_ready(actor)),
+        |b, _| (b.activity(OWNER), b.actor_command_ready(OWNER)),
     )
 }
 
@@ -769,9 +740,9 @@ fn embedded_spell_and_effect_follow_the_arte_aim() -> Result<()> {
         (opponent, Opponent, opponent),
         (ally, Opponent, opponent),
     ] {
-        let action = timeline(2, 0, [(0, direct_release(Primary, aim))]);
-        let mut battle = scripted(vec![actor(Enemy), actor(Party), actor(Enemy)], action)?;
-        battle.runtime[caster.index()].support_target = ally;
+        let action = ActionDefinition::timeline(2, 0, [(0, direct_release(Primary, aim))]);
+        let mut battle = scripted([Enemy, Party, Enemy], action)?;
+        battle.runtime[caster].support_target = ally;
         battle.start_admitted_action(attack_request(target), &mut Vec::new())?;
         let frame = battle.idle()?;
         let spell = battle.volleys.values().next().expect("embedded spell");
@@ -789,7 +760,7 @@ fn direct_spell_slots_release_once_without_chanting_or_repaying_and_outlive_the_
         0 => [release(Primary), release(Secondary)],
         1 => [release(Primary), release(Secondary)],
     };
-    let action = timeline(2, 7, events);
+    let action = ActionDefinition::timeline(2, 7, events);
     let mut owner = actor(Enemy);
     owner.equipment.max_tp = 50;
     owner.tp = 50;
@@ -800,8 +771,7 @@ fn direct_spell_slots_release_once_without_chanting_or_repaying_and_outlive_the_
         for cue in &frame.cues {
             match cue {
                 Cue::Released { actor, slot, .. } => {
-                    assert_eq!(*actor, OWNER);
-                    assert!(matches!(slot, Primary | Secondary));
+                    observe!(*actor => OWNER, matches!(slot, Primary | Secondary));
                     counts[0] += 1;
                 }
                 Cue::ProjectileStarted { .. } => counts[1] += 1,
@@ -816,8 +786,7 @@ fn direct_spell_slots_release_once_without_chanting_or_repaying_and_outlive_the_
         }
         assert_eq!(battle.actors[0].tp, 43);
         if tick == 5 {
-            assert_eq!(battle.activity(OWNER), Idle);
-            assert!(battle.spell_active(OWNER, Primary));
+            observe!(battle.activity(OWNER) => Idle, battle.spell_active(OWNER, Primary));
         }
     }
     assert_eq!(
@@ -838,7 +807,7 @@ fn airborne_entry_is_selected_once_without_repaying() -> Result<()> {
                 0 => [self::sound(sound)],
                 1 => [self::sound(sound + 10)],
             };
-            let mut action = timeline(12, 7, events);
+            let mut action = ActionDefinition::timeline(12, 7, events);
             let attack = attack_mut(&mut action);
             if chain {
                 attack.chain_at = Some(3);
@@ -884,12 +853,12 @@ fn grave_blade_selects_once_after_payment_and_wind_uses_the_common_clock() -> Re
         (200, 200, None, false),
         (17, 16, Some(Earth), true),
     ] {
-        let wind = Event::SecondaryWind {
+        let wind = Event::Command(Op::SecondaryWind {
             enabled: true,
             duration: 2,
-        };
+        });
         let variant = |id| {
-            timeline(
+            ActionDefinition::timeline(
                 12,
                 16,
                 events! {
@@ -922,7 +891,7 @@ fn grave_blade_selects_once_after_payment_and_wind_uses_the_common_clock() -> Re
         assert_eq!(cue_sounds(&frame), [if grave { 2 } else { 1 }]);
         assert_eq!(battle.actors[0].secondary_wind.force[1], 0.2);
         let wind = battle.actors[0].secondary_wind;
-        battle.step_paused().unwrap();
+        battle.play(Pause).unwrap();
         assert_eq!(battle.actors[0].secondary_wind, wind);
         battle.actors[0].hit_stop = 3;
         battle.trace(
@@ -972,13 +941,13 @@ fn hit_wait_preserves_event_spacing_pause_and_miss_deadline() {
         let mut rule = hit();
         rule.power = Power::Fixed(1);
         rule.prevents_defeat = contact == Survives;
-        rule.guard.breaks = contact == GuardBreak;
+        rule.breaks_guard = contact == GuardBreak;
         let mut definition = crate::tests::action(8);
         let attack = attack_mut(&mut definition);
         attack.recovery = 2;
         let wait_at = if previous_pose { 4 } else { 1 };
         let wait = if effective {
-            Event::WaitForEffectiveHit { deadline: 6 }
+            Event::Command(Op::WaitForEffectiveHit { deadline: 6 })
         } else {
             Event::WaitForHit {
                 deadline: 6,
@@ -1039,10 +1008,7 @@ fn hit_wait_preserves_event_spacing_pause_and_miss_deadline() {
                 battle.activity(OWNER) == Recovering
             })
             .unwrap();
-        assert_eq!(
-            battle.action_age(action),
-            Some(if continues { 8 } else { 6 })
-        );
+        observe!(battle.action_age(action) => Some(if continues { 8 } else { 6 }));
         let expected = match (continues, previous_pose) {
             (true, true) => vec![(1, 5), (2, 7)],
             (true, false) => vec![(1, 6), (2, 8)],
@@ -1060,8 +1026,7 @@ fn hit_wait_preserves_event_spacing_pause_and_miss_deadline() {
 #[test]
 fn ground_projectiles_choose_distinct_living_targets_at_release() {
     for living in [1, 3] {
-        let mut owner = actor(Party);
-        owner.position = [1000., 0., 0.];
+        let mut owner = actor(Party).at([1000., 0., 0.]);
         owner.heading = -90.;
         let mut actors = vec![owner];
         for index in 0..4 {
@@ -1082,7 +1047,7 @@ fn ground_projectiles_choose_distinct_living_targets_at_release() {
             definitions: [projectile.clone(), projectile],
             retreat: 225.,
         };
-        let definition = timeline(4, 0, [(2, shots)]);
+        let definition = ActionDefinition::timeline(4, 0, [(2, shots)]);
         let mut battle = prepared_action(actors, definition).finish().unwrap();
         let opening = battle.play(ATTACK).unwrap();
         assert!(opening.projectiles.is_empty());
@@ -1122,7 +1087,7 @@ fn cyclone_contacts_use_the_prior_center_in_both_roster_orders() {
             appearance: IMPACT,
             capture: None,
         };
-        let action = timeline(
+        let action = ActionDefinition::timeline(
             8,
             0,
             events! {
@@ -1132,7 +1097,7 @@ fn cyclone_contacts_use_the_prior_center_in_both_roster_orders() {
             },
         );
         let mut actors = vec![actor(Party); 2];
-        let enemy = &mut actors[target.index()];
+        let enemy = &mut actors[target];
         enemy.side = Enemy;
         enemy.control = Control::Manual;
         enemy.position = [100., 40., 300.];
@@ -1145,12 +1110,12 @@ fn cyclone_contacts_use_the_prior_center_in_both_roster_orders() {
         for tick in 0..6 {
             // Publish distinct centers on consecutive updates, so using the
             // live recipient or a cache refreshed earlier in roster order fails.
-            battle.actors[target.index()].position =
+            battle.actors[target].position =
                 [200. + 100. * tick as f32, 50. + 10. * tick as f32, 300.];
             if tick == 2 {
                 let age = battle.action_age(action);
                 let centers = battle.actor_emission_centers.clone();
-                let paused = battle.step_paused().unwrap();
+                let paused = battle.play(Pause).unwrap();
                 assert_eq!(battle.action_age(action), age);
                 assert_eq!(battle.actor_emission_centers, centers);
                 assert_cue!(not paused.cues, Cue::ProjectileStarted { .. });
@@ -1170,8 +1135,7 @@ fn cyclone_contacts_use_the_prior_center_in_both_roster_orders() {
                 }
             }
         }
-        assert_eq!(contacts, 2);
-        assert_eq!(contact_effects, 2);
+        observe!(contacts => 2, contact_effects => 2);
     }
 }
 
@@ -1200,7 +1164,8 @@ fn contact_burst_requires_hit_and_samples_moved_victim_once() {
             projectile.motion.origin = crate::ProjectileOrigin::ContactFloor;
             Event::projectile(Arc::new(projectile))
         };
-        let definition = timeline(4, 0, [(0, melee_contact(hit, 1)), (2, launch)]);
+        let definition =
+            ActionDefinition::timeline(4, 0, [(0, melee_contact(hit, 1)), (2, launch)]);
         let mut battle = prepared_action(vec![actor(Party), victim, selected], definition)
             .finish()
             .unwrap();
@@ -1213,13 +1178,9 @@ fn contact_burst_requires_hit_and_samples_moved_victim_once() {
         let mut births = 0;
         for _ in 0..20 {
             let frame = battle.idle().unwrap();
-            for cue in frame.cues {
-                match cue {
-                    Cue::InitializedEffect(effect) => effects.push(effect),
-                    Cue::ProjectileStarted { .. } => births += 1,
-                    _ => {}
-                }
-            }
+            effects
+                .extend(cue_values!(frame.cues, Cue::InitializedEffect(effect) => effect.clone()));
+            births += count_cues!(frame.cues, Cue::ProjectileStarted { .. });
             for projectile in frame.projectiles {
                 assert_eq!(projectile.position, [120., 0., 25.]);
             }
@@ -1243,8 +1204,7 @@ fn direct_defeat_preserves_hp_and_released_projectile_contacts() {
         let owner_hp = owner.hp;
         let target = actor_with_collider(Party, 1.);
         let target_hp = target.hp;
-        let mut survivor = actor(Enemy);
-        survivor.position[0] = 1000.;
+        let survivor = actor(Enemy).at([1000., 0., 0.]);
         let mut projectile = contact_projectile(false, true);
         projectile.lifetime = Some(6);
         projectile.active = Some([2, 3]);
@@ -1252,13 +1212,13 @@ fn direct_defeat_preserves_hp_and_released_projectile_contacts() {
         contact.radius = 100.;
         contact.hit.power = Power::Fixed(1);
         let mut events = events! {
-            1 => [Event::Projectile(Arc::new(projectile)), Event::Defeat { rewards }],
+            1 => [Event::Projectile(Arc::new(projectile)), Op::Defeat { rewards }],
             2 => [sound(1)],
         };
         if defeat_first {
             events.swap(0, 1);
         }
-        let mut action = timeline(4, 0, events);
+        let mut action = ActionDefinition::timeline(4, 0, events);
         attack_mut(&mut action).recovery = 2;
         let mut battle = prepared_action(vec![owner, target, survivor], action)
             .finish()
@@ -1288,24 +1248,10 @@ fn direct_defeat_preserves_hp_and_released_projectile_contacts() {
     }
 }
 
-fn land(
-    settle: Option<u16>,
-    effect: Option<EffectAppearance>,
-    recovery_pose: Option<AttackPose>,
-) -> Event {
-    Event::Land {
-        pose: None,
-        effect,
-        settle,
-        recovery_pose,
-    }
-}
 fn start_dive(attack: PreparedAttack, aim: ActorId) -> (Battle, ActionId) {
-    let mut owner = actor(Party);
-    owner.position[1] = 2000.;
+    let mut owner = actor(Party).at([0., 2000., 0.]);
     owner.equipment.combo_traits.aerial_arte = true;
-    let mut target = actor_with_collider(Enemy, 1.);
-    target.position[0] = 1000.;
+    let target = actor_with_collider(Enemy, 1.).at([1000., 0., 0.]);
     let action = ActionDefinition::attack(attack, 8);
     let mut prepared = prepared_action(vec![owner, target], action);
     prepared
@@ -1314,12 +1260,7 @@ fn start_dive(attack: PreparedAttack, aim: ActorId) -> (Battle, ActionId) {
         .capabilities
         .aerial = true;
     let mut battle = prepared
-        .with_camera(crate::CameraDefinition {
-            leader: OWNER,
-            stage_pitch: 0.,
-            auto_zoom: true,
-            yaw_limits: None,
-        })
+        .with_camera(crate::CameraDefinition::fixture(true))
         .unwrap()
         .finish()
         .unwrap();
@@ -1332,8 +1273,8 @@ fn landing_and_contacts_delay_recovery_but_trailing_feedback_does_not() -> Resul
     let mut attack = PreparedAttack::new(0);
     attack.recovery = 3;
     attack.events = events! {
-        0 => [land(None, None, None), landing_contact(3)],
-        u16::MAX => [sound(1), pass_through(false)],
+        0 => [Event::land(None, None, None), landing_contact(3)],
+        u16::MAX => [sound(1), Event::pass_through(false)],
     };
     let (mut battle, action) = start_dive(attack, OWNER);
     let waiting = |battle: &mut Battle, ticks| {
@@ -1348,16 +1289,13 @@ fn landing_and_contacts_delay_recovery_but_trailing_feedback_does_not() -> Resul
     waiting(&mut battle, 2)?;
     // Landing may happen after end_at, but the full strike window still runs.
     battle.actors[1].position = [0.; 3];
-    battle.idle().unwrap();
-    assert_eq!(battle.actors[1].hp, 49);
-    assert_eq!(battle.activity(OWNER), Recovering);
-    let mut completions = 0;
-    for _ in 0..10 {
-        let frame = battle.idle().unwrap();
-        completions +=
-            frame.count_cues(|cue| matches!(cue, Cue::Completed { action: id } if *id == action));
-    }
-    assert_eq!(completions, 1);
+    battle.idle()?;
+    observe!(battle.actors[1].hp => 49, battle.activity(OWNER) => Recovering);
+    let cues = battle.record([Wait(10)])?;
+    assert_eq!(
+        count_cues!(cues, Cue::Completed { action: id } if *id == action),
+        1
+    );
     assert_eq!(battle.actors[1].hp, 49);
     assert_eq!(battle.actors[0].tp, 32);
     assert_eq!(battle.activity(OWNER), Idle);
@@ -1369,17 +1307,17 @@ fn early_landing_only_applies_pending_armor_cleanup_on_recovery() -> Result<()> 
     use ProtectionMode::{Armor, Escape, None as Unprotected};
     for settle in [0, 4] {
         for (protection, before, cleanup, after) in [
-            (Event::ReactionArmor(90), Armor, true, Unprotected),
-            (Event::ReactionArmor(90), Armor, false, Armor),
-            (Event::TransitionProtection(90), Escape, true, Escape),
+            (Op::ReactionArmor(90), Armor, true, Unprotected),
+            (Op::ReactionArmor(90), Armor, false, Armor),
+            (Op::TransitionProtection(90), Escape, true, Escape),
         ] {
             let mut events = events! {
                 0 => [protection],
-                2 => [land(Some(settle), None, None)],
+                2 => [Event::land(Some(settle), None, None)],
                 12 => [sound(1), cutin(ArteScene::Skill(7), 2)],
             };
             if cleanup {
-                events.push((12, Event::ReactionArmor(0)));
+                events.push((12, Op::ReactionArmor(0).into()));
             }
             let mut battle = movement_battle(events)?;
             battle.play(ATTACK)?;
@@ -1398,49 +1336,37 @@ fn early_landing_only_applies_pending_armor_cleanup_on_recovery() -> Result<()> 
 }
 
 #[test]
-fn terminal_landing_keeps_action_age_and_settles_before_recovery() {
-    let landing_effect = EffectAppearance {
-        resource: ResourceId(7),
-        member: 3,
-    };
+fn terminal_landing_keeps_action_age_and_settles_before_recovery() -> Result<()> {
+    let landing_effect = EffectAppearance::fixture(7, 3);
     let mut attack = PreparedAttack::new(8);
     attack.recovery = 3;
     attack.chain_at = Some(6);
     attack.chain_retry_at = Some(7);
     attack.combo_input_until = Some(6);
     let wait = Event::WaitForLandingChain { settle: 4 };
-    let landing = land(Some(4), Some(landing_effect), Some(blend_pose()));
+    let landing = Event::land(Some(4), Some(landing_effect), Some(blend_pose()));
     let portrait = cutin(ArteScene::Form { arte: 7, owner: 0 }, 0);
     attack.events = events! {
-        0 => [Event::ReactionArmor(90), pass_through(true), landing_contact(14)],
+        0 => [Op::ReactionArmor(90), Event::pass_through(true), landing_contact(14)],
         2 => [wait, landing],
         5 => [sound(1), crate::tests::camera_shot(2, 30.), portrait],
-        12 => [sound(2), Event::ReactionArmor(0)],
-        13 => [pass_through(false)],
+        12 => [sound(2), Op::ReactionArmor(0)],
+        13 => [Event::pass_through(false)],
     };
     let (mut battle, action) = start_dive(attack, TARGET);
     let mut sounds = Vec::new();
     let mut cutins = Vec::new();
     let mut record_feedback = |age, frame: &BattleFrame| {
-        for cue in &frame.cues {
-            match cue {
-                Cue::Cutin { action, .. } => cutins.push((age, *action)),
-                Cue::Sound {
-                    actor: OWNER,
-                    sound: Sound::Cue(id),
-                    ..
-                } => sounds.push((age, *id)),
-                _ => {}
-            }
-        }
+        cutins.extend(cue_values!(frame.cues, Cue::Cutin {action, ..} => (age, *action)));
+        sounds.extend(cue_values!(frame.cues,
+            Cue::Sound { actor: OWNER, sound: Sound::Cue(id), .. } => (age, *id)));
     };
     for _ in 0..10 {
         let age = battle.action_age(action).unwrap();
-        let frame = battle.idle().unwrap();
+        let frame = battle.idle()?;
         record_feedback(age, &frame);
         let fov = (5..7).contains(&age).then_some(30.);
-        assert_eq!(frame.camera_fov_degrees, fov);
-        assert_eq!(battle.activity(OWNER), Action);
+        observe!(frame.camera_fov_degrees => fov, battle.activity(OWNER) => Action);
     }
     let landed_age = battle.action_age(action).unwrap();
     let dive = battle.sequence(&action).unwrap();
@@ -1455,65 +1381,62 @@ fn terminal_landing_keeps_action_age_and_settles_before_recovery() {
             battle.actors[1].position = battle.actors[0].position;
         }
         assert_eq!(battle.action_age(action), Some(landed_age + elapsed));
-        battle.step_paused().unwrap();
+        battle.play(Pause)?;
         assert_eq!(battle.action_age(action), Some(landed_age + elapsed));
-        let frame = battle.idle().unwrap();
+        let frame = battle.idle()?;
         record_feedback(landed_age + elapsed, &frame);
         let landing = battle.sequence(&action).unwrap();
         let window = landing.player_combo_window().unwrap();
-        assert_eq!(window.opens_at, landed_age + 2);
-        assert_eq!(window.retry_at, Some(landed_age + 3));
-        assert_eq!(window.ends_at, landed_age + 4);
-        assert_eq!(landing.accepts_combo_input(), elapsed < 2);
-        let effects = frame.count_cues(
-            |cue| matches!(cue, Cue::InitializedEffect(e) if e.appearance == landing_effect),
-        );
-        assert_eq!(effects, usize::from(elapsed == 0));
-        assert_eq!(battle.activity(OWNER), Action);
-        assert_eq!(landing.melee.is_some(), elapsed < 2);
-        assert_eq!(battle.actors[1].hp, if elapsed == 0 { 50 } else { 49 });
+        let effects =
+            count_cues!(frame.cues, Cue::InitializedEffect(e) if e.appearance == landing_effect);
         let mode = battle.actors[0].reaction.protection.mode;
-        assert_eq!(mode == ProtectionMode::Armor, landed_age + elapsed < 12);
-        assert_eq!(
-            battle.bypasses_body_collision(OWNER),
-            landed_age + elapsed < 13
+        let age = landed_age + elapsed;
+        observe!(format_args!("landing tick {elapsed}, age {age}");
+            window.opens_at => landed_age + 2;
+            window.retry_at => Some(landed_age + 3);
+            window.ends_at => landed_age + 4;
+            landing.accepts_combo_input() => elapsed < 2;
+            effects => usize::from(elapsed == 0);
+            battle.activity(OWNER) => Action;
+            landing.melee.is_some() => elapsed < 2;
+            battle.actors[1].hp => if elapsed == 0 { 50 } else { 49 };
+            mode == ProtectionMode::Armor => age < 12;
+            battle.bypasses_body_collision(OWNER) => age < 13;
         );
     }
     // The portrait and first sound ran during the dive, the second sound during settling.
-    assert_eq!(cutins, [(5, action)]);
-    assert_eq!(sounds, [(5, 1), (12, 2)]);
-    let frame = battle.idle().unwrap();
-    assert!(frame.model_requests.iter().any(|request| matches!(request,
-            crate::ModelRequest::Play { actor: OWNER, motion: MotionBinding { model: ResourceId(1), clip: 0 }, pose } if pose.repeat && pose.blend == 3
-        )));
-    assert_eq!(battle.action_age(action), Some(landed_age + 4));
-    let recovery = battle.sequence(&action).unwrap();
-    assert!(recovery.player_combo_window().is_none());
-    assert_eq!(battle.action_recovery_remaining(action), Some(3));
-    assert_eq!(battle.actors[0].tp, 32);
+    observe!(cutins => [(5, action)], sounds => [(5, 1), (12, 2)]);
+    let frame = battle.idle()?;
+    resonance_content::assert_member!(frame.model_requests,
+        crate::ModelRequest::Play {
+            actor: OWNER, motion: MotionBinding { model: ResourceId(1), clip: 0 }, pose,
+        } if pose.repeat && pose.blend == 3);
+    observe!("recovery";
+        battle.action_age(action) => Some(landed_age + 4);
+        battle.sequence(&action).unwrap().player_combo_window().is_none();
+        battle.action_recovery_remaining(action) => Some(3);
+        battle.actors[0].tp => 32;
+    );
     let cooldown = (0..3).rev().map(|n| (Tick, (Some(n), false)));
-    battle
-        .trace(cooldown, |b, _| {
-            (
-                b.action_recovery_remaining(action),
-                b.actor_command_ready(OWNER),
-            )
-        })
-        .unwrap();
-    let completed = battle.idle().unwrap();
+    battle.trace(cooldown, |b, _| {
+        (
+            b.action_recovery_remaining(action),
+            b.actor_command_ready(OWNER),
+        )
+    })?;
+    let completed = battle.idle()?;
     assert_cue!(completed.cues, Cue::Completed { action: id } if *id == action);
-    assert_eq!(battle.activity(OWNER), Recovering);
-    assert!(!battle.actor_command_ready(OWNER));
-    battle.idle().unwrap();
+    observe!(battle.activity(OWNER) => Recovering, !battle.actor_command_ready(OWNER));
+    battle.idle()?;
     assert!(battle.actor_command_ready(OWNER));
+    Ok(())
 }
 
 #[test]
-fn late_contact_applies_the_condition_to_the_hit_target_and_recovers_once() {
+fn late_contact_applies_the_condition_to_the_hit_target_and_recovers_once() -> Result<()> {
     let owner = actor(Party);
 
-    let mut enemy = actor_with_collider(Enemy, 1.);
-    enemy.position[0] = 1000.;
+    let mut enemy = actor_with_collider(Enemy, 1.).at([1000., 0., 0.]);
     enemy.equipment.luck = 0;
     let hit = HitRule {
         arte: true,
@@ -1531,17 +1454,16 @@ fn late_contact_applies_the_condition_to_the_hit_target_and_recovers_once() {
     };
     let mut attack = PreparedAttack::new(24);
     attack.recovery = 2;
-    let definition = fixed_melee(stronger, 10., 5.);
+    let mut definition = fixed_melee(stronger, 10., 5.);
+    Arc::make_mut(&mut definition).duration = 4;
     attack.events = events! {
         8 => [melee_contact(hit, 13)],
-        20 => [Event::ContinueContact { definition, duration: 4 }],
+        20 => [Event::ContinueContact(definition)],
     };
     let action = ActionDefinition::attack(attack, 4);
-    let mut battle = prepared_action(vec![owner, enemy.clone(), enemy], action)
-        .finish()
-        .unwrap();
-    battle.step(attack_request(ActorId(2)).into()).unwrap();
-    step_idle(&mut battle, 17).unwrap();
+    let mut battle = prepared_action([owner, enemy.clone(), enemy], action).finish()?;
+    battle.play(Start(0, 0, 2))?;
+    battle.play(Wait(17))?;
     let debuff = Condition::DefenseDown;
     assert!(
         battle
@@ -1552,7 +1474,7 @@ fn late_contact_applies_the_condition_to_the_hit_target_and_recovers_once() {
     // A different enemy enters the active hit volume after the windup.
     battle.actors[1].position = [0.; 3];
 
-    let contact = battle.idle().unwrap();
+    let contact = battle.idle()?;
     assert_cue!(contact.cues, Cue::Hit { actor: TARGET, .. });
     let first = &battle.actors[1].conditions;
     assert_eq!(first.magnitude(debuff), -10);
@@ -1560,30 +1482,23 @@ fn late_contact_applies_the_condition_to_the_hit_target_and_recovers_once() {
     let duration = first.remaining(debuff).unwrap();
     let action = contact.actions[0].0;
     let mut completions = 0;
-    let mut continued_hits = 0;
+    let mut continued_hits = Vec::new();
     for _ in 0..40 {
         // The first victim stays in reach. A second enters only after the
         // original window would expire, inside the enlarged volume.
         battle.actors[1].position = [0.; 3];
-        if battle
-            .sequence(&action)
-            .is_some_and(|sequence| sequence.age >= 22)
-        {
+        if battle.action_age(action).is_some_and(|age| age >= 22) {
             battle.actors[2].position = [8., 0., 0.];
         }
-        let frame = battle.idle().unwrap();
-        for cue in &frame.cues {
-            if let Cue::Hit { actor, result, .. } = cue {
-                assert_eq!(*actor, ActorId(2));
-                assert_eq!(result.hp_change, -2);
-                continued_hits += 1;
-            }
-        }
-        completions += frame.count_cues(|cue| matches!(cue, Cue::Completed { .. }));
+        let frame = battle.idle()?;
+        continued_hits.extend(cue_values!(frame.cues,
+            Cue::Hit { actor, result, .. } => (*actor, result.hp_change)));
+        completions += count_cues!(frame.cues, Cue::Completed { .. });
     }
-    assert_eq!(continued_hits, 1);
+    assert_eq!(continued_hits, [(ActorId(2), -2)]);
     assert_eq!(completions, 1);
     assert_eq!(battle.actors[0].tp, 36);
     assert_eq!(battle.activity(OWNER), Idle);
     assert!(battle.actors[1].conditions.remaining(debuff).unwrap() < duration);
+    Ok(())
 }

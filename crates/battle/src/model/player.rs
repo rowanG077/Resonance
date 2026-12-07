@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{Activity, Actor, ActorAvailability, ActorId, BattleFrame};
 use crate::{BattleClock, UnisonPhase, WeaponSlot};
+use resonance_content::requirements;
 
 use anyhow::{Context, Result, ensure};
 use glam::{Mat4, Quat, Vec3};
@@ -17,29 +18,31 @@ use std::{
 const DEFEAT_INITIAL_ALPHA: u8 = 248;
 const DEFEAT_ALPHA_STEP: u8 = 12;
 
-/// Playback interval and transition settings for a prepared pose.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Pose {
-    pub frame: f32,
-    pub end: Option<f32>,
-    pub rate: f32,
-    pub repeat: bool,
-    pub blend: u8,
-    pub loop_start: f32,
-    /// False keeps an already selected clip running.
-    pub restart: bool,
+state_record! {
+    /// Playback interval and transition settings for a prepared pose.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Pose {
+        fn default() -> Self {}
+
+        pub frame: f32,
+        pub end: Option<f32>,
+        pub rate: f32 = 0.5,
+        pub repeat: bool,
+        pub blend: u8 = 4,
+        pub loop_start: f32,
+        /// False keeps an already selected clip running.
+        pub restart: bool = true,
+    }
 }
 
-impl Default for Pose {
-    fn default() -> Self {
+impl Pose {
+    pub fn new(frame: f32, rate: f32, repeat: bool, blend: u8) -> Self {
         Self {
-            frame: 0.,
-            end: None,
-            rate: 0.5,
-            repeat: false,
-            blend: 4,
-            loop_start: 0.,
-            restart: true,
+            frame,
+            rate,
+            repeat,
+            blend,
+            ..Self::default()
         }
     }
 }
@@ -78,7 +81,9 @@ macro_rules! model_requests {
         impl ModelRequest {
             fn address(&self) -> (ActorId, bool) {
                 match self {
-                    $($(#[cfg($cfg)])? Self::$variant { actor, .. } => (*actor, model_requests!(@phase $phase)),)*
+                    $($(#[cfg($cfg)])?
+                        Self::$variant { actor, .. } => (*actor, model_requests!(@phase $phase)),
+                    )*
                 }
             }
 
@@ -104,21 +109,22 @@ model_requests! {
     apply(model, owner, outgoing, equipment);
 
     pose Play { motion: MotionBinding, pose: Pose } =>
-        model.request_play(motion, pose, false, outgoing)?,
+        model.start_pose(motion, pose, false, Some(outgoing))?,
     pose PartialPose { motion: MotionBinding, pose: Pose, bones: Vec<u16> } =>
         model.play_part(motion, pose, bones)?,
     pose PlayKeepingParts { motion: MotionBinding, pose: Pose } =>
-        model.request_play(motion, pose, true, outgoing)?,
+        model.start_pose(motion, pose, true, Some(outgoing))?,
     pose MotionAliases { aliases: BTreeMap<u16, Option<u16>> } => model.set_motion_aliases(aliases),
     pose BoneScales { scales: Vec<(u16, [f32; 3])> } => model.set_bone_scales(scales)?,
     draw CarriedPose { slot: WeaponSlot, clip: u16, rate: f32, repeat: bool } =>
-        model.play_carried_pose(slot, clip, rate, repeat)?,
+        model.carried_track(slot)?.play_carried_pose(clip, rate, repeat)?,
     draw WeaponAnimationRate { slot: WeaponSlot, rate: f32 } =>
-        model.weapon_animation_rate(slot, rate)?,
+        model.carried_track(slot)?.set_animation_rate(rate)?,
     pose AnimationRate { rate: f32 } => model.set_rate(rate)?,
     #[cfg(feature = "test-support")]
     pose FixtureClock {
-        loop_start: f32, elapsed_updates: u32, secondary: Option<(u16, Pose)>, defeated_hidden: bool,
+        loop_start: f32, elapsed_updates: u32,
+        secondary: Option<(u16, Pose)>, defeated_hidden: bool,
     } => model.restore_clock(owner, loop_start, elapsed_updates, secondary, defeated_hidden)?,
     pose Hurt { alternate: bool } => {
         if model.world_override.is_none() && model.hurt_clip(alternate).is_some() {
@@ -138,7 +144,8 @@ model_requests! {
         model.move_weapon(source, destination)?,
     draw DropWeapon { slot: WeaponSlot, world: resonance_content::animation::Matrix } =>
         model.drop_weapon(slot, world)?,
-    draw PrimaryWeapons { visible: bool } => model.primary_weapons_visible(visible),
+    draw PrimaryWeapons { visible: bool } =>
+        model.update_primary_weapons(|weapon| weapon.visible = visible),
     /// Enter result presentation and restore or hide this actor’s artwork.
     draw Result { visible: bool } => {
         model.in_results = true;
@@ -269,15 +276,15 @@ impl Models {
     pub(crate) fn entrance_idle(&self, actor: ActorId) -> Option<MotionBinding> {
         let model = self.get(actor)?;
         let clip = model.definition.idle_motions[0]?;
-        (!model.animation.clock.repeat && model.clip != clip && model.finishes_this_update(true))
+        (!model.animation.clock.repeat && model.clip() != clip && model.finishes_this_update(true))
             .then_some(model.definition.binding(clip))
     }
 
     /// Return control runs before the current update's pose visit.
     pub(crate) fn stop_finished_this_update(&self, actor: ActorId, advance: bool) -> bool {
         self.get(actor).is_none_or(|model| {
-            model.definition.reactions.stopping != Some(model.clip)
-                || model.motion_disabled(model.clip)
+            model.definition.reactions.stopping != Some(model.clip())
+                || model.motion_disabled(model.clip())
                 || model.finishes_this_update(advance)
         })
     }
@@ -307,12 +314,11 @@ impl Models {
         let model = self
             .get_mut(actor)
             .context("temporary weapon owner has no model")?;
-        ensure!(
+        requirements!("temporary weapon already has another owner" =>
             model
                 .save_weapons(Some(action))
                 .action
-                .is_none_or(|owner| owner == action),
-            "temporary weapon already has another owner"
+                .is_none_or(|owner| owner == action)
         );
         self.override_weapons(actor, definitions)
     }
@@ -371,26 +377,9 @@ impl Models {
         clock: BattleClock,
         settle: bool,
     ) -> Result<()> {
-        self.advance_with_release(frame, clock, settle, None, &[])?;
+        self.advance_phase(frame, clock, settle, UpdatePhase::Complete(None), &[], None)?;
         frame.place_attachments();
         Ok(())
-    }
-
-    pub(crate) fn advance_with_release(
-        &mut self,
-        frame: &mut BattleFrame,
-        clock: BattleClock,
-        settle: bool,
-        release_actor: Option<ActorId>,
-        hosted: &[crate::HostedParticipant],
-    ) -> Result<()> {
-        self.advance_for_contacts(
-            frame,
-            clock,
-            settle,
-            UpdatePhase::Complete(release_actor),
-            hosted,
-        )
     }
 
     pub(crate) fn advance_phase(
@@ -431,7 +420,7 @@ impl Models {
             );
         // A staged Unison target keeps its last hit pose until another hit or release.
         let held_target = unison
-            .filter(|scene| !scene.selected.is_empty())
+            .filter(|scene| !scene.selected_actions.is_empty())
             .and_then(|scene| scene.target);
         if !pose_only {
             for model in self.models.iter_mut().flatten() {
@@ -472,9 +461,8 @@ impl Models {
                 let host = self
                     .get(child.host)
                     .context("hosted participant is missing its host model")?;
-                ensure!(
-                    host.definition.resource == child.anchor.resource,
-                    "hosted participant has another host body"
+                requirements!("hosted participant has another host body" =>
+                    host.definition.resource == child.anchor.resource
                 );
                 let bone = host
                     .shown
@@ -504,7 +492,7 @@ impl Models {
                     || clock == BattleClock::Rescue(id)
                     || clock == BattleClock::Learning(id))
                 && unison.is_none_or(|scene| scene.animates(id));
-            let paused = frame.paused_actors.contains(&id);
+            let paused = frame.paused_actors.contains(id);
             // Playback resumes one update after the actor leaves hit-stop.
             let resuming = model.hit_stopped;
             if ticking && !pose_only {
@@ -570,22 +558,17 @@ impl Models {
                 if pose_only {
                     return model.sample_for_geometry(actor, advance_pose);
                 }
-                model.attach_weapons();
-                for flight in frame
-                    .weapon_flights
-                    .iter()
-                    .filter(|flight| flight.owner == id)
-                {
-                    let [x, y, z] = flight.direction;
-                    let yaw = Quat::from_rotation_y(x.atan2(z));
-                    let pitch =
-                        Quat::from_rotation_x(std::f32::consts::PI + y.clamp(-1., 1.).acos());
-                    let world = Mat4::from_rotation_translation(
-                        yaw * pitch,
-                        Vec3::from_array(flight.position),
-                    )
-                    .to_cols_array_2d();
-                    model.detach_weapon(flight.slot, Some(world));
+                for weapon in &mut model.weapons {
+                    let flight = frame
+                        .weapon_flights
+                        .iter()
+                        .rev()
+                        .find(|row| row.owner == id && Some(row.slot) == weapon.slot());
+                    if let Some(flight) = flight {
+                        weapon.detach(Some(flight.placement()));
+                    } else if !weapon.dropped {
+                        weapon.detach(None);
+                    }
                 }
                 let releasing = fresh
                     && clock == BattleClock::SpellTransition
@@ -609,14 +592,15 @@ impl Models {
                 }
                 // The caster's pose moves during the spell transition. Its hair
                 // and cloth must follow it while other actors remain frozen.
-                model.step_with_phases(
-                    actor,
-                    advance_pose,
-                    advance && !action_phase,
-                    ticking,
-                    (advance && !action_phase) || releasing,
-                    secondary_offset,
-                )?;
+                let effects = advance && !action_phase;
+                let clocks = super::DrawClocks {
+                    pose: advance_pose,
+                    effects,
+                    carried: ticking,
+                    secondary: effects || releasing,
+                    scene: None,
+                };
+                model.present(actor, clocks, secondary_offset)?;
                 model.appearance(actor, activity, ticking);
                 Ok(())
             })();
@@ -639,7 +623,7 @@ impl Models {
                 })
                 && model.shown.tint[3] != 0
                 && summon.is_none_or(|owner| owner == id)
-                && unison.is_none_or(|scene| !scene.hidden.contains(&id));
+                && unison.is_none_or(|scene| !scene.hidden.contains(id));
             let mut body = model.render_frame(actor);
             body.visible &= visible;
             body.place_for_draw(draw_offset);
@@ -663,21 +647,13 @@ impl Models {
             }
             frame.models.push(body);
         }
-        if pose_only {
-            frame.model_requests = requests;
+        // The pose pass defers visual requests to presentation. Drop requests
+        // for missing actors after the final visit, retaining the command buffer.
+        if !pose_only {
+            requests.clear();
         }
+        frame.model_requests = requests;
         Ok(())
-    }
-
-    pub(crate) fn advance_for_contacts(
-        &mut self,
-        frame: &mut BattleFrame,
-        clock: BattleClock,
-        settle: bool,
-        phase: UpdatePhase,
-        hosted: &[crate::HostedParticipant],
-    ) -> Result<()> {
-        self.advance_phase(frame, clock, settle, phase, hosted, None)
     }
 
     pub fn equipment_for_items(
@@ -686,6 +662,16 @@ impl Models {
         items: [Option<u16>; 2],
     ) -> Vec<Arc<WeaponDefinition>> {
         equipped(&self.equipment, actor, items)
+    }
+}
+
+impl crate::WeaponFlightFrame {
+    fn placement(&self) -> resonance_content::animation::Matrix {
+        let [x, y, z] = self.direction;
+        let yaw = Quat::from_rotation_y(x.atan2(z));
+        let pitch = Quat::from_rotation_x(std::f32::consts::PI + y.clamp(-1., 1.).acos());
+        Mat4::from_rotation_translation(yaw * pitch, Vec3::from_array(self.position))
+            .to_cols_array_2d()
     }
 }
 
@@ -744,29 +730,6 @@ impl Model {
         self.sample_shadow(actor);
     }
 
-    fn request_play(
-        &mut self,
-        motion: MotionBinding,
-        pose: Pose,
-        keep: bool,
-        outgoing: &mut bool,
-    ) -> Result<()> {
-        if self.motion_disabled(motion.clip) || !keep && !pose.restart && self.is_playing(motion)? {
-            return Ok(());
-        }
-        let prepared = self.prepare_play(motion, pose.frame, pose.rate, pose.repeat, pose.blend)?;
-        self.advance_outgoing(outgoing)?;
-        let saved = keep.then(|| std::mem::take(&mut self.parts));
-        self.apply_play(prepared);
-        if let Some(parts) = saved {
-            self.parts = parts;
-        }
-        if let Some(end) = pose.end {
-            self.set_end(end)?;
-        }
-        self.set_loop_start(pose.loop_start.max(pose.frame))
-    }
-
     #[cfg(feature = "test-support")]
     fn restore_clock(
         &mut self,
@@ -776,9 +739,8 @@ impl Model {
         secondary: Option<(u16, Pose)>,
         defeated_hidden: bool,
     ) -> Result<()> {
-        ensure!(
-            !defeated_hidden || (owner.availability == ActorAvailability::Dead && owner.hp == 0),
-            "hidden defeated fixture requires a dead actor"
+        requirements!("hidden defeated fixture requires a dead actor" =>
+            !defeated_hidden || (owner.availability == ActorAvailability::Dead && owner.hp == 0)
         );
         self.fixture_defeated_hidden = defeated_hidden;
         self.shown.visible = !defeated_hidden;
@@ -790,10 +752,10 @@ impl Model {
         let pending = self.animation.pending_sample;
         self.animation.sample(
             &self.definition.skeleton,
-            self.definition.motion(self.bound_clip)?,
+            self.definition.motion(self.animation.clock.bound)?,
             1.,
             false,
-            Some((&self.definition, self.bound_clip)),
+            Some(&self.definition),
         )?;
         self.animation.pending_sample = pending;
         if let Some((clip, pose)) = secondary {
@@ -861,20 +823,17 @@ impl Model {
         definitions: &[Arc<WeaponDefinition>],
         primary: bool,
     ) -> Result<()> {
-        ensure!(
-            primary || self.saved_weapons.is_some(),
-            "temporary weapons have not been saved"
+        requirements!("temporary weapons have not been saved" =>
+            primary || self.saved_weapons.is_some()
         );
         let mut replacements = self.prepare_weapons(definitions)?;
         if primary {
-            self.primary_weapons_enabled(false);
+            self.update_primary_weapons(|weapon| weapon.enabled = false);
         }
         for weapon in &mut replacements {
             weapon.enabled |= primary;
             weapon.visible = true;
-            for frame in weapon.frames_mut() {
-                frame.visible = self.shown.visible;
-            }
+            weapon.publish_visibility(self.shown.visible);
         }
         self.weapons
             .retain(|weapon| !definitions.iter().any(|item| item.slot == weapon.slot()));
@@ -923,7 +882,7 @@ impl Model {
         let Some(clip) = clip.filter(|&clip| !self.motion_disabled(clip)) else {
             return Ok(());
         };
-        if clip == self.clip {
+        if clip == self.clip() {
             match pose {
                 Idle => {
                     self.loop_idle();
@@ -934,13 +893,16 @@ impl Model {
                 _ => {}
             }
         }
-        let motion = self.definition.binding(clip);
-        let prepared = self.prepare_play(motion, 0., rate, repeat, blend)?;
-        self.advance_outgoing(outgoing)?;
-        self.apply_play(prepared);
+        let mut settings = Pose::new(0., rate, repeat, blend);
         if pose == Chant {
-            self.set_loop_start(m.chant_loop_start)?;
+            requirements!("invalid battle animation loop start" => m.chant_loop_start >= 0.);
+            settings.loop_start = m.chant_loop_start;
         }
-        Ok(())
+        self.start_pose(
+            self.definition.binding(clip),
+            settings,
+            false,
+            Some(outgoing),
+        )
     }
 }

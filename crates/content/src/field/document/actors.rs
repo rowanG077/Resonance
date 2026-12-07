@@ -2,20 +2,19 @@
 //! whose meaning belongs to one field are stored in that field's actor document.
 use super::*;
 use crate::SceneClip;
-use symphonia_constants::FIRST_SHARED_FIELD_RESOURCE;
 
 /// Script joint identifiers map to editable GLB node names once for the library.
 pub const JOINT_MAPPINGS: &str = "bindings/field-model-joints.jsonc";
 
+mod selection;
+pub use selection::ResourceSelection;
 mod models;
-pub use models::{MODEL_GROUPS, ModelGroup, ModelMappings};
+pub use models::{MODEL_GROUPS, ModelGroup, ModelMappings, model_selector};
 mod animations;
-pub use animations::{AnimationJoint, AnimationMappings, AnimationTarget};
+pub use animations::{AnimationBank, AnimationJoint, AnimationMappings, AnimationTarget};
 
 pub const MODELS: &str = "bindings/field-models.jsonc";
-pub const STANDALONE_MODELS: &str = "bindings/standalone-models.jsonc";
 pub const ANIMATIONS: &str = "bindings/animations.jsonc";
-pub const ANIMATION_BINDINGS: &str = "bindings/animation-targets.jsonc";
 
 #[symphonia_script::asset(sparse, strict, Default)]
 pub struct Actors {
@@ -24,12 +23,6 @@ pub struct Actors {
     /// Field-owned IDs take precedence over the global standalone catalogue.
     pub local_resources: BTreeSet<u32>,
     pub models: Vec<ModelBinding>,
-    /// Native field selectors deliberately override shared roster routes.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::resources::NativeBindings::is_empty"
-    )]
-    pub native_models: ModelMappings,
     pub animations: BTreeSet<String>,
     pub local_animations: BTreeMap<u32, Vec<AnimationBinding>>,
 }
@@ -46,67 +39,34 @@ pub enum ModelBinding {
 
 #[symphonia_script::asset(omit_none, strict, PartialEq, Eq)]
 pub struct Actor {
+    /// Optional native route. Several selectors can refer to the same body.
+    pub selector: Option<u32>,
     pub model: ModelKey,
     /// Omit to use the model's default visibility. An empty override shows all nodes.
     pub hidden_geometry: Option<Vec<String>>,
 }
 
-/// One GLB and gameplay slot can serve several actors and model parts. Keep
-/// genuinely different rigs as separate bindings; never infer sharing from names.
-#[symphonia_script::asset(sparse(pose_chains), strict)]
+const DEFAULT_SLOT: u16 = 12;
+
+/// Every field, global bank and authored script uses the same part targets.
+/// Inline overrides stay with the row, while named maps can serve many rigs.
+#[symphonia_script::asset(sparse(pose_chains), omit_none, strict, PartialEq, Eq, PartialOrd, Ord)]
 pub struct AnimationBinding {
     pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
     #[asset_schema(as = "crate::media::links::Motion")]
     pub motion: String,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub joints: crate::JointMap,
-    #[serde(default = "default_slot", skip_serializing_if = "is_default_slot")]
+    pub joints: Option<JointSelection>,
+    #[initial(DEFAULT_SLOT)]
     pub resource_slot: u16,
     pub pose_chains: Vec<String>,
 }
 
-/// Shared bank targets refer to one reusable joint map. Local field motions
-/// keep their joint overrides directly in `AnimationBinding`.
-#[symphonia_script::asset(sparse(rigs, tracks), strict, Default)]
-pub struct SharedBankBindings {
-    pub rigs: BTreeMap<String, Vec<AnimationJoint>>,
-    pub tracks: BTreeMap<u32, Vec<AnimationJoint>>,
-    pub joint_maps: BTreeMap<String, crate::JointMap>,
-    pub banks: BTreeMap<u32, Vec<SharedAnimationBinding>>,
-}
-
-#[symphonia_script::asset(sparse(pose_chains), omit_none, strict)]
-pub struct SharedAnimationBinding {
-    pub actors: Vec<ModelKey>,
-    pub parts: Vec<u16>,
-    #[asset_schema(as = "crate::media::links::Motion")]
-    pub motion: String,
-    pub joint_map: Option<String>,
-    #[serde(default = "default_slot", skip_serializing_if = "is_default_slot")]
-    pub resource_slot: u16,
-    pub pose_chains: Vec<String>,
-}
-
-const fn default_slot() -> u16 {
-    12
-}
-fn is_default_slot(slot: &u16) -> bool {
-    *slot == default_slot()
-}
-
-/// A selected resource already has a declared kind before preparation begins.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResourceSelection {
-    Model {
-        model: ModelKey,
-        binding: Option<u32>,
-    },
-    NativeAnimation(u32),
-    NativeCamera {
-        resource: u32,
-        path: String,
-    },
+#[symphonia_script::asset(PartialEq, Eq, PartialOrd, Ord)]
+#[serde(untagged)]
+pub enum JointSelection {
+    Inline(crate::JointMap),
+    Named(String),
 }
 
 impl ScenePart {
@@ -131,156 +91,46 @@ impl ScenePart {
     }
 }
 
+impl ActorAssets {
+    /// Warm a single default body or prepare one row of a field roster.
+    /// Both paths capture the current files and admit the same geometry.
+    pub(super) fn prepare(
+        catalogue: &crate::resources::Catalogue<Model>,
+        key: &ModelKey,
+        hidden: Option<&[String]>,
+        read: &mut impl crate::media::Reader,
+        common: Option<&Common>,
+    ) -> Result<Self> {
+        read.read(&key.entry_path())?;
+        let (handle, model) = catalogue.lookup(key)?;
+        let mut model = model.clone();
+        let resource = u32::try_from(handle)?;
+        for part in &mut model.parts {
+            Common::prepare_geometry(part, read.read(&part.mesh)?, common)
+                .with_context(|| part.mesh.clone())?;
+        }
+        model.validate().with_context(|| key.to_string())?;
+        let hidden_nodes = model
+            .hidden_nodes(hidden.unwrap_or(&model.hidden_geometry))
+            .with_context(|| key.to_string())?;
+        Ok(Self {
+            resource,
+            character: model.character,
+            native_resource: model.native_resource,
+            parts: model.parts,
+            collision: match &model.collision {
+                Some(path) => collision_mesh::decode_model(&read.read(path)?)
+                    .with_context(|| format!("decode {path}"))?,
+                None => ModelCollision::default(),
+            },
+            hidden_nodes,
+        })
+    }
+}
+
 impl Actors {
-    /// Resolve original script selectors using only declared native adapters.
-    pub fn select_native(
-        namespace: &crate::library::Library,
-        field: &Key,
-        resource: u32,
-    ) -> Result<ResourceSelection> {
-        let definition = namespace.catalogue::<Definition>()?.get(field)?;
-        let selected = namespace.document::<Self>(&definition.actors)?;
-        let (_, routes) = Self::expand_models(
-            selected.models.clone(),
-            selected.native_models.clone(),
-            namespace,
-        )?;
-        let local =
-            resource < FIRST_SHARED_FIELD_RESOURCE && selected.local_resources.contains(&resource);
-        if local {
-            return Ok(ResourceSelection::Model {
-                model: routes
-                    .get(&resource)
-                    .context("missing field-local model route")?
-                    .clone(),
-                binding: Some(resource),
-            });
-        }
-        if namespace
-            .optional_document::<AnimationMappings>(ANIMATIONS)?
-            .is_some_and(|m| m.0.contains_key(&resource))
-        {
-            return Ok(ResourceSelection::NativeAnimation(resource));
-        }
-        let standalone = resource < FIRST_SHARED_FIELD_RESOURCE;
-        let path = if standalone {
-            STANDALONE_MODELS
-        } else {
-            MODELS
-        };
-        let declared = namespace.optional_document::<ModelMappings>(path)?;
-        let model = routes
-            .get(&resource)
-            .filter(|_| !standalone)
-            .or_else(|| declared?.find(resource));
-        if let Some(model) = model {
-            return Ok(ResourceSelection::Model {
-                model: model.clone(),
-                binding: Some(if standalone {
-                    super::super::STANDALONE_MODEL_RESOURCE_BASE | resource
-                } else {
-                    resource
-                }),
-            });
-        }
-        let cameras = namespace.document::<CameraBindings>(CAMERAS)?;
-        let path = cameras.0.target(resource)?.to_owned();
-        validate_path(&path)?;
-        Ok(ResourceSelection::NativeCamera { resource, path })
-    }
-
-    /// Prepare the declared model, camera, or animation selected by a suspended script.
-    pub fn capture_resource(
-        snapshot: &mut crate::library::Snapshot,
-        assets: &mut FieldAssets,
-        selection: &ResourceSelection,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Vec<ActorAssets>> {
-        let namespace = snapshot.library().clone();
-        if let ResourceSelection::NativeCamera { resource, path } = selection {
-            ensure!(!cancelled(), "resource preparation cancelled");
-            let camera = crate::camera_motion::CameraMotion::decode(
-                &snapshot.read(path, crate::preparation::ASSET_LIMIT)?,
-            )?;
-            assets.camera_tracks.insert(*resource, camera);
-            return Ok(Vec::new());
-        }
-        let animations = namespace.optional_document::<AnimationMappings>(ANIMATIONS)?;
-        use crate::media::Reader as _;
-        let mut read = snapshot.reader(cancelled);
-        let (mut actors, routes, animation) = match selection {
-            ResourceSelection::NativeCamera { .. } => unreachable!(),
-            ResourceSelection::NativeAnimation(id) => {
-                let name = animations
-                    .context("missing native animation declarations")?
-                    .target(*id)?;
-                let mut actors = assets.actors.clone();
-                Self::bind_animations(
-                    [name.to_owned()].into(),
-                    BTreeMap::new(),
-                    &mut actors,
-                    &namespace,
-                    &mut read,
-                )?;
-                (actors, BTreeMap::new(), Some(*id))
-            }
-            ResourceSelection::Model { model, binding } => {
-                let animations = assets
-                    .actors
-                    .iter()
-                    .flat_map(|actor| &actor.parts)
-                    .flat_map(|part| &part.clips)
-                    .filter_map(|clip| animations?.0.get(&clip.animation_resource?))
-                    .map(|bank| bank.name().to_owned())
-                    .collect();
-                let selected = Self {
-                    models: vec![ModelBinding::Shared(model.clone())],
-                    animations,
-                    ..Default::default()
-                };
-                let (actors, mut routes) = selected.assemble(&namespace, &mut read, None)?;
-                routes.retain(|id, _| !assets.model_bindings.contains_key(id));
-                if let Some(id) = binding {
-                    routes.insert(
-                        *id,
-                        u32::try_from(namespace.catalogue::<Model>()?.resolve(model)?)?,
-                    );
-                }
-                (actors, routes, None)
-            }
-        };
-        super::prepare_clips(
-            actors.iter_mut().flat_map(|actor| &mut actor.parts),
-            &mut read,
-            animation,
-            None,
-            &mut super::Motions::new(),
-        )?;
-        for part in actors.iter().flat_map(|actor| &actor.parts) {
-            for path in std::iter::once(&part.mesh)
-                .chain(&part.textures)
-                .map(String::as_str)
-                .chain(part.clips.iter().map(|clip| clip.motion.as_str()))
-            {
-                read.read(path)?;
-            }
-        }
-        // A script can introduce the first save-point binding after field entry.
-        // Resolve its notices before publishing any of the new bindings.
-        if routes.contains_key(&SAVE_POINT_RESOURCE)
-            && !assets.model_bindings.contains_key(&SAVE_POINT_RESOURCE)
-        {
-            let definition = namespace.catalogue::<Definition>()?.get(&assets.key)?;
-            let scene: Scene = json(&mut read, &definition.scene)?;
-            let shared = namespace.document::<settings::Settings>(&assets.effects)?;
-            assets.set_save_point_text(shared.resolve_save_point(scene.save_point, &routes)?);
-        }
-        assets.model_bindings.extend(routes);
-        Ok(actors)
-    }
-
     pub(super) fn assemble(
-        self,
+        &self,
         namespace: &crate::library::Library,
         read: &mut impl crate::media::Reader,
         common: Option<&Common>,
@@ -292,72 +142,29 @@ impl Actors {
         {
             read.read(MODEL_GROUPS)?;
         }
-        let (models, routes) = Self::expand_models(self.models, self.native_models, namespace)?;
+        let (models, routes) = self.expand_models(namespace)?;
         let catalogue = namespace.catalogue::<Model>()?;
         let mut actors = Vec::with_capacity(models.len());
         let mut selected = BTreeMap::new();
-        for binding in models {
-            read.read(&binding.model.entry_path())?;
-            let (handle, model) = catalogue.lookup(&binding.model)?;
-            let mut model = model.clone();
-            let resource = u32::try_from(handle)?;
-            selected.insert(binding.model.clone(), resource);
-            for part in &mut model.parts {
-                Common::prepare_geometry(part, read.read(&part.mesh)?, common)
-                    .with_context(|| part.mesh.clone())?;
-            }
-            model
-                .validate()
-                .with_context(|| binding.model.to_string())?;
-            let hidden_nodes = model
-                .hidden_nodes(
-                    binding
-                        .hidden_geometry
-                        .as_deref()
-                        .unwrap_or(&model.hidden_geometry),
-                )
-                .with_context(|| binding.model.to_string())?;
-            actors.push(ActorAssets {
-                resource,
-                character: model.character,
-                native_resource: model.native_resource,
-                parts: model.parts,
-                collision: match &model.collision {
-                    Some(path) => collision_mesh::decode_model(&read.read(path)?)
-                        .with_context(|| format!("decode {path}"))?,
-                    None => ModelCollision::default(),
-                },
-                hidden_nodes,
-            });
+        for (key, hidden) in models {
+            let actor = ActorAssets::prepare(catalogue, key, hidden, read, common)?;
+            selected.insert(key, actor.resource);
+            actors.push(actor);
         }
         let mut bindings = BTreeMap::new();
-        for (path, encoded) in [
-            (MODELS, 0),
-            (
-                STANDALONE_MODELS,
-                super::super::STANDALONE_MODEL_RESOURCE_BASE,
-            ),
-        ] {
-            if namespace.contains_key(path) {
-                read.read(path)?;
-                for (original, key) in namespace.document::<ModelMappings>(path)?.iter() {
-                    if let Some(&handle) = selected.get(key) {
-                        bindings.insert(encoded | original, handle);
-                    }
+        if let Some(global) = namespace.optional_document::<ModelMappings>(MODELS)? {
+            read.read(MODELS)?;
+            for (id, model) in global.iter() {
+                if let Some(&handle) = selected.get(model) {
+                    bindings.insert(id, handle);
                 }
             }
         }
-        for (original, key) in routes {
-            bindings.insert(
-                original,
-                *selected.get(&key).with_context(|| {
-                    format!("native model route {original} targets unselected model {key}")
-                })?,
-            );
-        }
+        // Each override belongs to a row admitted to this roster.
+        bindings.extend(routes.into_iter().map(|(id, key)| (id, selected[&key])));
         Self::bind_animations(
-            self.animations,
-            self.local_animations,
+            &self.animations,
+            &self.local_animations,
             &mut actors,
             namespace,
             read,
@@ -366,8 +173,8 @@ impl Actors {
     }
 
     pub(super) fn bind_animations(
-        animations: BTreeSet<String>,
-        local_animations: BTreeMap<u32, Vec<AnimationBinding>>,
+        animations: &BTreeSet<String>,
+        local_animations: &BTreeMap<u32, Vec<AnimationBinding>>,
         actors: &mut [ActorAssets],
         namespace: &crate::library::Library,
         read: &mut impl crate::media::Reader,
@@ -378,63 +185,51 @@ impl Actors {
             .enumerate()
             .map(|(index, actor)| (actor.resource, index))
             .collect::<BTreeMap<_, _>>();
-        let mut banks = local_animations;
-        if !animations.is_empty() {
+        let mut banks = local_animations
+            .iter()
+            .map(|(&id, rows)| (id, rows))
+            .collect::<BTreeMap<_, _>>();
+        let mut joint_maps = None;
+        if !animations.is_empty()
+            || local_animations
+                .values()
+                .flatten()
+                .any(|b| matches!(b.joints, Some(JointSelection::Named(_))))
+        {
             read.read(ANIMATIONS)?;
-            read.read(ANIMATION_BINDINGS)?;
-            let motions = namespace.document::<AnimationMappings>(ANIMATIONS)?;
-            let definitions = namespace.document::<SharedBankBindings>(ANIMATION_BINDINGS)?;
-            let mut bank_names = BTreeMap::new();
-            for (id, name) in motions.iter() {
-                ensure!(
-                    bank_names.insert(name, id).is_none(),
-                    "duplicate animation bank name {name}"
-                );
-            }
+            let definitions = namespace.document::<AnimationMappings>(ANIMATIONS)?;
+            joint_maps = Some(&definitions.joint_maps);
+            let by_name = definitions
+                .banks
+                .iter()
+                .filter(|(_, bank)| animations.contains(&bank.name))
+                .map(|(&id, bank)| (&bank.name, (id, bank)))
+                .collect::<BTreeMap<_, _>>();
             for name in animations {
-                let resource = *bank_names
-                    .get(name.as_str())
+                let &(resource, bank) = by_name
+                    .get(name)
                     .with_context(|| format!("unknown animation bank {name}"))?;
                 ensure!(
-                    !banks.contains_key(&resource),
+                    banks.insert(resource, &bank.bindings).is_none(),
                     "animation bank {resource} selected twice"
                 );
-                let bindings = definitions
-                    .banks
-                    .get(&resource)
-                    .into_iter()
-                    .flatten()
-                    .map(|row| {
-                        let joints = match &row.joint_map {
-                            Some(name) => definitions
-                                .joint_maps
-                                .get(name)
-                                .with_context(|| {
-                                    format!(
-                                        "animation bank {resource} has unknown joint map {name}"
-                                    )
-                                })?
-                                .clone(),
-                            None => Default::default(),
-                        };
-                        Ok(AnimationBinding {
-                            actors: row.actors.clone(),
-                            parts: row.parts.clone(),
-                            motion: row.motion.clone(),
-                            joints,
-                            resource_slot: row.resource_slot,
-                            pose_chains: row.pose_chains.clone(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                definitions.fallback(resource, motions, models, actors)?;
-                banks.insert(resource, bindings);
+                definitions.fallback(resource, models, actors)?;
             }
         }
         for (resource, bank) in banks {
             let mut targets = BTreeSet::new();
             for binding in bank {
                 crate::animation::validate_reference(&binding.motion)?;
+                let joints = match &binding.joints {
+                    None => Default::default(),
+                    Some(JointSelection::Inline(map)) => map.clone(),
+                    Some(JointSelection::Named(name)) => joint_maps
+                        .and_then(|maps| maps.get(name))
+                        .with_context(|| {
+                            format!("animation bank {resource} has unknown joint map {name}")
+                        })?
+                        .clone(),
+                };
                 for name in &binding.actors {
                     let actor = u32::try_from(models.resolve(name)?)?;
                     for part in &binding.parts {
@@ -453,7 +248,7 @@ impl Actors {
                         );
                         let clip = SceneClip {
                             motion: binding.motion.clone(),
-                            joints: binding.joints.clone(),
+                            joints: joints.clone(),
                             resource_slot: binding.resource_slot,
                             duration_seconds: 0.,
                             animation_resource: Some(resource),
@@ -472,91 +267,74 @@ impl Actors {
 #[cfg(test)]
 mod installed_tests {
     use super::*;
-    use std::path::Path;
+    use crate::library::{Library, tests::installed_root};
 
-    #[test]
-    #[ignore = "requires the installed library; prepares representative shared-animation fields"]
-    fn installed_shared_motions_prepare_representative_fields() -> Result<()> {
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let library = crate::library::Library::open(Path::new(&root), &[])?;
-        for id in [332, 340, 359, 475] {
-            let started = std::time::Instant::now();
-            let mut snapshot = library.snapshot();
-            let key = library
-                .document::<crate::resources::NativeBindings<Definition>>("bindings/fields.jsonc")?
-                .target(id)?
-                .clone();
-            let path = key.entry_path();
-            let definition = snapshot.capture_resource(&key)?;
-            let mut reads = std::collections::BTreeMap::<_, usize>::new();
-            let mut names = library.snapshot();
-            let field = definition.assemble(
-                &key,
-                &library,
-                crate::media::reader(
-                    |path| {
-                        *reads.entry(snapshot.resolve(path)?.source).or_default() += 1;
-                        snapshot.read(path, 64 * 1024 * 1024)
-                    },
-                    |name| names.resolve(name),
-                ),
-            )?;
-            let mut motions = std::collections::BTreeMap::new();
-            let parts = field
-                .parts
-                .iter()
-                .chain(field.actors.iter().flat_map(|actor| &actor.parts));
-            let mut bindings = 0;
-            let mut motion_files = std::collections::BTreeSet::new();
-            for part in parts {
-                for index in 0..part.clips.len() {
-                    let (input, _) = part.retained_motion(index).context("missing motion")?;
-                    let file = &input.reference.source;
-                    motion_files.insert(file);
-                    assert_eq!(reads[file], 1, "read each shared file once per field");
-                    bindings += 1;
+    crate::scenarios! {
+        setup { let library = Library::open(&installed_root()?, &[])?; }
+
+        #[ignore = "requires the installed library; prepares representative shared-animation fields"]
+        installed_shared_motions_prepare_representative_fields {
+            for id in [332, 340, 359, 475] {
+                let started = std::time::Instant::now();
+                let mut snapshot = library.snapshot();
+                let key = library.native_key::<Definition>(id)?;
+                let path = key.entry_path();
+                let definition = snapshot.capture_resource(&key)?;
+                let mut reads = BTreeMap::<_, usize>::new();
+                let mut names = library.snapshot();
+                let field = definition.assemble(
+                    &key,
+                    &library,
+                    crate::media::reader(
+                        |path| {
+                            *reads.entry(snapshot.resolve(path)?.source).or_default() += 1;
+                            snapshot.read(path, 64 * 1024 * 1024)
+                        },
+                        |name| names.resolve(name),
+                    ),
+                )?;
+                let mut motions = BTreeMap::new();
+                let mut bindings = 0;
+                let mut motion_files = BTreeSet::new();
+                for part in field.all_parts() {
+                    for index in 0..part.clips.len() {
+                        let (input, _) = part.retained_motion(index).context("missing motion")?;
+                        let file = &input.reference.source;
+                        motion_files.insert(file);
+                        assert_eq!(reads[file], 1, "read each shared file once per field");
+                        bindings += 1;
+                    }
+                    crate::field::attachments::read(part, &mut motions, &mut snapshot)?;
                 }
-                crate::field::attachments::read(part, &mut motions, &mut snapshot)?;
+                assert!(motion_files.len() < bindings, "expected shared motions");
+                println!(
+                    "{path}: {bindings} bindings, {} shared files, assembly and attachments {:.3}s",
+                    motion_files.len(),
+                    started.elapsed().as_secs_f64()
+                );
             }
-            assert!(motion_files.len() < bindings, "expected shared motions");
+        }
+
+        #[ignore = "requires the installed library; reads current field bindings and mesh headers"]
+        installed_fields_assemble_current_model_and_animation_bindings {
+            let mut snapshot = library.snapshot();
+            let mappings = library
+                .document::<crate::resources::NativeBindings<Definition>>("bindings/fields.jsonc")?;
+            let mut count = 0;
+            for (_, key) in mappings.iter() {
+                let path = key.entry_path();
+                let definition: Definition = snapshot.json(&path, 1024 * 1024)?;
+                let field = definition.assemble_documents(key, &library, &mut snapshot, None)?;
+                for part in field.all_parts() {
+                    part.validate(|_| true)?;
+                }
+                count += 1;
+            }
+            ensure!(count == 509, "expected all 509 Steam fields, read {count}");
             println!(
-                "{path}: {bindings} bindings, {} shared files, assembly and attachments {:.3}s",
-                motion_files.len(),
-                started.elapsed().as_secs_f64()
+                "All {count} fields assemble current models, collisions, visibility and animation bindings."
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "requires the installed library; reads current field bindings and mesh headers"]
-    fn installed_fields_assemble_current_model_and_animation_bindings() -> Result<()> {
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let library = crate::library::Library::open(Path::new(&root), &[])?;
-        let mut snapshot = library.snapshot();
-        let mappings = library
-            .document::<crate::resources::NativeBindings<Definition>>("bindings/fields.jsonc")?;
-        let mut count = 0;
-        for (_, key) in mappings.iter() {
-            let path = key.entry_path();
-            let definition: super::super::Definition = snapshot.json(&path, 1024 * 1024)?;
-            let field = definition.assemble_documents(key, &library, &mut snapshot, None)?;
-            for part in field
-                .parts
-                .iter()
-                .chain(field.actors.iter().flat_map(|actor| &actor.parts))
-            {
-                part.validate(|_| true)?;
-            }
-            count += 1;
-        }
-        ensure!(count == 509, "expected all 509 Steam fields, read {count}");
-        println!(
-            "All {count} fields assemble current models, collisions, visibility and animation bindings."
-        );
-        Ok(())
     }
 }
 

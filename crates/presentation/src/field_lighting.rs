@@ -72,11 +72,10 @@ mod tests {
         world.texture_bindings.extend([(6, 20), (7, 30)]);
         world.insert_actor(30, resonance_events::Actor::new(0, [10., 20., 30.]));
         let light = resolve(&environment, &world, 999_996);
-        assert_eq!(light.positions[0], Vec4::ZERO);
-        assert_eq!(light.positions[1], Vec4::new(10., 20., 230., 2.));
-        assert_eq!(
-            resolve(&environment, &world, 30),
-            SceneryLighting::default()
+        resonance_content::observe!(
+            light.positions[0] => Vec4::ZERO,
+            light.positions[1] => Vec4::new(10., 20., 230., 2.),
+            resolve(&environment, &world, 30) => SceneryLighting::default(),
         );
         world.actors.get_mut(&30).unwrap().position[0] = 80.;
         assert_eq!(resolve(&environment, &world, 999_996).positions[1].x, 80.);

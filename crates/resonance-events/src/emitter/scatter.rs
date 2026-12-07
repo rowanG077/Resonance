@@ -1,5 +1,5 @@
 //! Soft sparks surround brighter motes whose paths wander as they fade.
-use super::{Orbit, Source, Visit, normalized};
+use super::{Orbit, ParticleRandom, Source, Visit, normalized};
 use crate::{
     effect::{BillboardController, Blend, Fade, GLOW_SPRITE},
     world::random,
@@ -51,7 +51,7 @@ impl Scatter {
         let alpha = if slot == 0 { 50 } else { 150 };
         let Some(c) = &self.cloud else {
             let mut p = src.particle(color, self.lifetime[slot]);
-            p.size = [self.size[slot] + (random(rng) % self.variation[slot]) as f32; 2];
+            p.size = [self.size[slot] + rng.sample(self.variation[slot]); 2];
             p.rgba[3] = if slot == 0 && !release { 125 } else { alpha };
             return p;
         };
@@ -78,7 +78,7 @@ impl Scatter {
         p
     }
 
-    pub fn emit(&mut self, visit: Visit<'_>, actor: &crate::Actor, phase: u8) {
+    pub fn emit(&mut self, visit: Visit<'_, '_>, actor: &crate::Actor, phase: u8) {
         if phase > 2 {
             return;
         }
@@ -94,7 +94,7 @@ impl Scatter {
         } else {
             1
         };
-        let sample = |rng: &mut u32| 90. - (random(rng) % 180) as f32;
+        let sample = |rng: &mut u32| 90. - rng.sample(180);
         for spoke in 0..glows {
             let mut spark = self.layer(src, phase, 0, self.palette, rng);
             spark.recipe = GLOW_SPRITE;
@@ -123,7 +123,7 @@ impl Scatter {
                     direction.swap(1, 2);
                 }
                 random(rng);
-                spark.size_delta = super::signed(rng, 0.25);
+                spark.size_delta = rng.signed(0.25);
                 if cloud || planar {
                     spark.controller = Some(Drift::Fixed.controller(direction, speed, planar));
                 }
@@ -136,7 +136,7 @@ impl Scatter {
                     spark.fade = Fade::Linear(-0.625);
                 }
             }
-            spark.rotation[2] = (random(rng) % 360) as f32;
+            spark.rotation[2] = rng.sample(360);
             out.push(spark);
         }
         if !periodic {
@@ -147,7 +147,7 @@ impl Scatter {
         }
         let color = if blend.is_some() {
             if cloud || phase == 0 {
-                super::palette(108, rng)
+                rng.palette(108)
             } else {
                 36
             }
@@ -216,7 +216,7 @@ impl Drift {
             Self::Wander => {
                 let axis = if random(rng).is_multiple_of(2) { 2 } else { 0 };
                 if direction[2 - axis] != 0. {
-                    direction[axis] += super::signed(rng, 2.);
+                    direction[axis] += rng.signed(2.);
                 }
             }
             Self::Horizontal | Self::Spatial => {
@@ -226,7 +226,7 @@ impl Drift {
                     (3, 2.)
                 };
                 for v in &mut direction[..axes] {
-                    *v += super::signed(rng, angle);
+                    *v += rng.signed(angle);
                 }
             }
         }

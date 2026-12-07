@@ -8,6 +8,7 @@ use bevy::{
     image::{CompressedImageFormatSupport, CompressedImageFormats},
     prelude::*,
 };
+use resonance_content::requirements;
 use resonance_content::{
     library::{Library, Snapshot},
     menu_data::CustomizeSettings,
@@ -34,7 +35,7 @@ pub(super) struct Prepared {
 enum Scene {
     Title,
     Field(Arc<Files>, Arc<field_audio::Assets>),
-    World(Arc<crate::overworld::Package>),
+    World(crate::overworld::Package),
 }
 
 /// Keep the player's saved preference for each selector hidden by this installation.
@@ -115,7 +116,7 @@ pub(super) fn update(world: &mut World) {
             warn!("Cannot restore language settings in config.toml: {error:#}");
         }
         if let Some(mut session) = world.get_resource_mut::<new_game::Session>() {
-            if let Some(party) = &mut session.events_mut().world.party {
+            if let Some(party) = &mut session.events.world.party {
                 restore_choices(&mut party.settings.preferences, &current);
             }
             if let Some(checkpoint) = session.menu_mut().and_then(|menu| menu.checkpoint.as_mut()) {
@@ -147,14 +148,12 @@ fn busy(world: &World) -> bool {
             .get_resource::<crate::Events>()
             .is_some_and(|events| events.0.authored_task_active());
     };
-    let events = session.events();
+    let events = &session.events;
     let active = match &session.scene {
         new_game::Scene::Field(field) => {
             field.session.authored_event_pending()
                 || field.session.active_skit.is_some()
-                || field.session.shop.is_some()
-                || field.session.crafting.is_some()
-                || field.session.casino.is_some()
+                || field.session.service.is_some()
         }
         new_game::Scene::World(scene, _) => {
             events.authored_task_active()
@@ -261,9 +260,8 @@ fn title_artwork(
     formats: CompressedImageFormats,
 ) -> Result<crate::Art> {
     let mut images = Vec::new();
-    for image in crate::Art::textures(&manifest) {
-        let path = &image.path;
-        let handle = match server.get_handle::<Image>(path.clone()) {
+    for path in manifest.iter().flat_map(startup::Artwork::images) {
+        let handle = match server.get_handle::<Image>(path.to_owned()) {
             Some(handle) if server.is_loaded(handle.id()) => handle,
             _ => server.add(crate::texture::decode(
                 path,
@@ -272,12 +270,9 @@ fn title_artwork(
                 snapshot.read(path, ASSET_LIMIT)?.to_vec(),
             )?),
         };
-        images.push(crate::TitleImage {
-            handle,
-            size: [image.width, image.height],
-        });
+        images.push(handle);
     }
-    Ok(crate::Art { manifest, images })
+    Ok(crate::Art::new(&manifest, images))
 }
 
 fn prepare(world: &World, previous: Library, text: String, audio: String) -> Result<Pending> {
@@ -294,7 +289,7 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
     let server = world.get_resource::<AssetServer>().cloned();
     let title_detached = world
         .get_resource::<crate::Art>()
-        .map(|art| art.images.iter().any(|image| image.handle.path().is_none()));
+        .map(|art| art.images.iter().any(|image| image.path().is_none()));
     let resident = world.get_resource::<crate::field_ui::Resident>().cloned();
     let mut field = None;
     let mut overworld = None;
@@ -305,33 +300,24 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
                 field = Some((scene.package.clone(), bank.clone()));
             }
             new_game::Scene::World(scene, _) => {
-                let mut assets = scene.session.events.persistent_assets()?;
-                assets.extend(bank.references());
-                let models = scene.required_models(&assets)?;
-                overworld = Some((assets, models));
+                overworld = Some(crate::overworld::Selection::active(
+                    scene,
+                    bank.references(),
+                )?);
             }
         }
     }
-    Pending::spawn("language settings", move |stop| {
+    Pending::spawn("language settings", move |cancelled| {
         let library = Library::open_paths_with_languages(&root, &mods, &text, &audio)?;
-        ensure!(
-            library.language() == text,
-            "text language {text} is unavailable"
-        );
-        ensure!(
-            library.audio_language() == audio,
-            "audio language {audio} is unavailable"
-        );
-        ensure!(
-            previous.document_paths().eq(library.document_paths()),
-            "the installed content changed, restart to load the new catalogues"
-        );
+        requirements! {
+            "text language {text} is unavailable" => library.language() == text;
+            "audio language {audio} is unavailable" => library.audio_language() == audio;
+            "the installed content changed, restart to load the new catalogues" =>
+                previous.document_paths().eq(library.document_paths());
+        }
         let changed_media = library.changed_localized_media(&previous);
-        let (common, audio) =
-            loading::startup::Common::capture(library.clone(), diagnostics.clone(), stop.clone())?;
-        let cancelled = || stop.load(std::sync::atomic::Ordering::Relaxed);
-        let mut cache = loading::Cache { audio, ..default() };
-        cache.common.install(common.clone());
+        let (common, mut audio) =
+            loading::startup::Common::capture(library.clone(), diagnostics.clone(), cancelled)?;
         // Share first reads while each scene keeps just its own dependencies.
         let capture = library.snapshot_with(&common.files)?.concurrent();
         let mut title_art = None;
@@ -353,8 +339,11 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
                     .artwork
                     != definition.artwork
                     || detached
-                        && crate::Art::textures(&definition.artwork)
-                            .any(|texture| changed_media.contains(&texture.path)))
+                        && definition
+                            .artwork
+                            .iter()
+                            .flat_map(startup::Artwork::images)
+                            .any(|path| changed_media.contains(path)))
             {
                 title_art = Some(title_artwork(
                     definition.artwork,
@@ -368,7 +357,7 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
         let title_menus = loading::startup::Common::menu_scripts(Some(&common), &title.0)?;
         let mut overlays = Vec::new();
         let scene = if let Some((package, previous)) = field {
-            let files = &package.files;
+            let files = &package.menu.files;
             let (files, bank) = recapture(capture.view(), files, &cancelled, |snapshot| {
                 overlays = crate::field_ui::OverlayChange::capture(
                     &package.assets.overlays,
@@ -377,29 +366,21 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
                     formats,
                 )?;
                 let definition = snapshot.capture_resource(&package.assets.key)?;
-                let mut bank = cache.audio.capture_named(
-                    &definition.audio,
-                    snapshot,
-                    diagnostics,
-                    cancelled,
-                )?;
+                let mut bank =
+                    audio.capture_named(&definition.audio, snapshot, diagnostics, cancelled)?;
                 let references = previous.references().collect::<Vec<_>>();
-                cache
-                    .audio
-                    .augment_named(&mut bank, &references, snapshot, &cancelled)?;
+                audio.augment_named(&mut bank, &references, snapshot, &cancelled)?;
                 Ok(bank)
             })?;
             Scene::Field(files, bank)
-        } else if let Some((assets, models)) = overworld {
-            Scene::World(Arc::new(crate::overworld::Package::from_snapshot(
+        } else if let Some(selection) = overworld {
+            Scene::World(selection.from_snapshot(
                 capture.view(),
-                &mut cache,
-                None,
-                &assets,
-                &models,
+                Some(&common),
+                &mut audio,
                 cancelled,
                 diagnostics,
-            )?))
+            )?)
         } else {
             Scene::Title
         };
@@ -420,7 +401,7 @@ fn prepare(world: &World, previous: Library, text: String, audio: String) -> Res
             library,
             replacements,
             common,
-            audio: cache.audio,
+            audio,
             ui,
             overlays,
             title,
@@ -437,9 +418,8 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
     let (title, title_audio) = prepared.title;
     let title_menus = prepared.title_menus;
     let common = prepared.common;
-    ensure!(
-        matches!(scene, Scene::Title) != world.contains_resource::<new_game::Session>(),
-        "scene changed during language switch"
+    requirements!("scene changed during language switch" =>
+        matches!(scene, Scene::Title) != world.contains_resource::<new_game::Session>()
     );
     let selector = matches!(scene, Scene::Title)
         .then(|| {
@@ -485,15 +465,15 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
                 package.audio = bank.clone();
                 bank
             }
-            (new_game::Scene::World(scene, package), Scene::World(updated)) => {
+            (new_game::Scene::World(scene, audio), Scene::World(updated)) => {
                 scene.session.change_language(&updated.world)?;
-                scene.package = updated.world.clone();
-                *package = updated;
-                package.audio.clone()
+                scene.package = updated.world;
+                *audio = updated.audio.clone();
+                updated.audio
             }
             _ => anyhow::bail!("scene changed during language switch"),
         };
-        bank.install_voice_clocks(&mut session.events_mut().world);
+        bank.install_voice_clocks(&mut session.events.world);
         session.select_audio(bank);
         session.files()
     } else {
@@ -569,24 +549,13 @@ fn apply(world: &mut World, prepared: Prepared) -> Result<()> {
 
 #[test]
 fn recapture_keeps_named_music_streamed_when_a_voice_changes_to_or_from_silence() -> Result<()> {
-    use resonance_content::{library, music};
-    use std::fs;
-
-    let root = tempfile::tempdir()?;
-    let root = root.path();
-    fs::write(
-        root.join(library::DESCRIPTOR),
-        serde_json::to_vec(&library::Descriptor {
-            version: library::VERSION,
-            game: library::GAME.into(),
-        })?,
-    )?;
-    fs::create_dir(root.join("_packed"))?;
-    fs::write(root.join("_packed/song.flac"), b"song")?;
-    fs::write(root.join("_packed/localized.flac"), b"localized song")?;
-    fs::write(root.join("_packed/line.flac"), b"dub")?;
-    fs::write(
-        root.join("audio.collection.jsonc"),
+    use resonance_content::music;
+    let root = crate::test_support::Overlay::base()?;
+    root.write("_packed/song.flac", b"song")?;
+    root.write("_packed/localized.flac", b"localized song")?;
+    root.write("_packed/line.flac", b"dub")?;
+    root.write(
+        "audio.collection.jsonc",
         br#"{
             "music#song":{"source":"_packed/song.flac"},
             "effects#chime":{"source":"_packed/song.flac"},
@@ -595,8 +564,8 @@ fn recapture_keeps_named_music_streamed_when_a_voice_changes_to_or_from_silence(
             "localization/japanese/takes#line":{"source":"_packed/line.flac"}
         }"#,
     )?;
-    let english = Library::open(root, &[])?;
-    let japanese = Library::open_with_languages(root, &[], "english", "japanese")?;
+    let english = root.library()?;
+    let japanese = Library::open_with_languages(&root.path(), &[], "english", "japanese")?;
     let song = |snapshot: &mut Snapshot| music::capture(snapshot, "music#song", &|| false);
     let capture = english.snapshot().concurrent();
     capture.view().read("effects#chime", ASSET_LIMIT)?;
@@ -623,84 +592,58 @@ fn recapture_keeps_named_music_streamed_when_a_voice_changes_to_or_from_silence(
 #[ignore = "requires multilingual Steam content in RESONANCE_TEST_ASSETS"]
 fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     use crate::{field_ui, field_view, new_game::Session, overworld};
-    use bevy::ecs::system::RunSystemOnce;
     use resonance_events::input::Button;
     use resonance_game::menu::{Menu, Page};
     let root = crate::test_support::installed_assets()?;
-    let custom = tempfile::tempdir()?;
-    resonance_content::library::init_mod(custom.path())?;
-    let localized = custom.path().join("localization/french/fonts/dialogue");
-    std::fs::create_dir_all(&localized)?;
-    std::fs::write(
-        localized.join("font.jsonc"),
-        r#"{
-        "/texture": "fonts/dialogue/french.ktx2",
-        "/width": 2000, "/glyphs/0/position/0": 2
-    }"#,
-    )?;
-    std::fs::create_dir_all(custom.path().join("fonts/dialogue"))?;
-    std::fs::write(
-        custom.path().join("fonts/dialogue/french.ktx2"),
-        resonance_formats::ktx2::encode_rgba8(2, 2, &[127; 16])?,
-    )?;
-    let gel = custom.path().join("localization/french/items/apple-gel");
-    std::fs::create_dir_all(&gel)?;
-    std::fs::write(
-        gel.join("item.jsonc"),
-        r#"{"/icon/image":"gel.ktx2","/icon/size":[13,17],"/icon/rect":[1,3,12,14]}"#,
-    )?;
-    std::fs::write(
-        custom.path().join("gel.ktx2"),
-        resonance_formats::ktx2::encode_rgba8(13, 17, &[69; 13 * 17 * 4])?,
-    )?;
-    let controls = custom.path().join("localization/french/ui/controls");
-    std::fs::create_dir_all(&controls)?;
-    std::fs::copy(
-        custom.path().join("gel.ktx2"),
-        controls.join("input-prompts.ktx2"),
-    )?;
-    std::fs::write(
-        controls.join("input-prompts.jsonc"),
-        r#"{"/size":[13,17],"/icons":{"button":[2,3,4,5]},"/pressed":{}}"#,
-    )?;
-    let overlay = custom
-        .path()
-        .join("localization/french/overlays/fields/iselia-0332/local-01");
-    std::fs::create_dir_all(&overlay)?;
-    std::fs::write(
-        overlay.join("overlay.jsonc"),
-        r#"{"/2/images/0":"caption.ktx2","/2/sampler":{"mag_filter":"nearest"}}"#,
-    )?;
-    std::fs::copy(
-        custom.path().join("gel.ktx2"),
-        custom.path().join("caption.ktx2"),
-    )?;
-    let buttons = custom.path().join("localization/french/ui/title");
-    std::fs::create_dir_all(&buttons)?;
-    std::fs::write(
-        custom.path().join("localization/french/ui/dialogue.jsonc"),
-        r#"{"/symbols/image":"gel.ktx2","/shading/image":"fonts/dialogue/french.ktx2","/cursor/image":"gel.ktx2"}"#,
-    )?;
-    std::fs::write(
-        buttons.join("title.jsonc"),
-        r#"{"/artwork/2/top":245.0,"/artwork/2/selected_image":{"image":"highlight.ktx2","size":[13,17]}}"#,
-    )?;
-    std::fs::copy(
-        custom.path().join("gel.ktx2"),
-        custom.path().join("highlight.ktx2"),
-    )?;
+    let custom = crate::test_support::Overlay::new()?;
+    use crate::test_support::{TestApp, observe};
+    use bevy::image::{ImageFilterMode, ImageSampler};
+    use resonance_formats::ktx2::encode_rgba8;
     // Two live surfaces start with identical bytes. Only one is localized.
-    std::fs::create_dir(custom.path().join("_packed"))?;
-    std::fs::copy(
-        custom.path().join("gel.ktx2"),
-        custom.path().join("_packed/sign.ktx2"),
-    )?;
-    std::fs::copy(
-        custom.path().join("fonts/dialogue/french.ktx2"),
-        custom.path().join("_packed/french.ktx2"),
-    )?;
-    std::fs::write(
-        custom.path().join("signs.collection.jsonc"),
+    let small = encode_rgba8(2, 2, &[127; 16])?;
+    let large = encode_rgba8(13, 17, &[69; 13 * 17 * 4])?;
+    for name in ["fonts/dialogue/french.ktx2", "_packed/french.ktx2"] {
+        custom.write(name, &small)?;
+    }
+    for name in [
+        "gel.ktx2",
+        "caption.ktx2",
+        "highlight.ktx2",
+        "_packed/sign.ktx2",
+        "localization/french/ui/controls/input-prompts.ktx2",
+    ] {
+        custom.write(name, &large)?;
+    }
+    for (name, patch) in [
+        (
+            "fonts/dialogue/font",
+            r#"{"/texture":"fonts/dialogue/french.ktx2","/width":2000,"/glyphs/0/position/0":2}"#,
+        ),
+        (
+            "items/apple-gel/item",
+            r#"{"/icon/image":"gel.ktx2","/icon/size":[13,17],"/icon/rect":[1,3,12,14]}"#,
+        ),
+        (
+            "ui/controls/input-prompts",
+            r#"{"/size":[13,17],"/icons":{"button":[2,3,4,5]},"/pressed":{}}"#,
+        ),
+        (
+            "overlays/fields/iselia-0332/local-01/overlay",
+            r#"{"/2/images/0":"caption.ktx2","/2/sampler":{"mag_filter":"nearest"}}"#,
+        ),
+        (
+            "ui/dialogue",
+            r#"{"/symbols/image":"gel.ktx2","/shading/image":"fonts/dialogue/french.ktx2","/cursor/image":"gel.ktx2"}"#,
+        ),
+        (
+            "ui/title/title",
+            r#"{"/artwork/2/top":245.0,"/artwork/2/selected_image":{"image":"highlight.ktx2","size":[13,17]}}"#,
+        ),
+    ] {
+        custom.write(format!("localization/french/{name}.jsonc"), patch)?;
+    }
+    custom.write(
+        "signs.collection.jsonc",
         r#"{
         "signs#north": {"source":"_packed/sign.ktx2"},
         "signs#south": {"source":"_packed/sign.ktx2"},
@@ -708,124 +651,83 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     }"#,
     )?;
     let mut options = crate::test_support::run_options(&root);
-    options.mods.push(custom.path().to_owned());
+    options.mods.push(custom.path());
     let library = Library::open_paths(&root, &options.mods)?;
-    ensure!(
+    requirements!("this test requires a multilingual Steam import" =>
         library
             .languages()
             .iter()
-            .any(|language| language.id == "french"),
-        "this test requires a multilingual Steam import"
+            .any(|language| language.id == "french")
     );
     let title = crate::title_field::prepare(&library, false, Default::default())?;
     let mut app = App::new();
     loading::install(&mut app, Some(&library));
-    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-        .init_asset::<Image>()
-        .init_asset::<Mesh>()
+    crate::test_support::image_plugins(&mut app);
+    app.init_asset::<Mesh>()
         .init_asset::<crate::TitleText>()
-        .register_asset_loader(crate::texture::Loader(CompressedImageFormats::NONE))
         .init_resource::<Preferences>();
-    *app.world()
-        .resource::<loading::Resident>()
+    app.read_resource::<loading::Resident>()
         .files
-        .write()
-        .unwrap() = Some(title.files.clone());
+        .install(title.files.clone());
     let button = title
+        .scene
         .art
         .iter()
         .find(|art| art.choice == Some(resonance_content::startup::Choice::NewGame))
         .unwrap();
     let selected = button.selected_image.as_ref().unwrap();
     let english_button = (button.top, [selected.width, selected.height]);
-    let handle = app
-        .world()
-        .resource::<AssetServer>()
-        .load::<Image>(button.image.path.clone());
+    let server = app.read_resource::<AssetServer>().clone();
+    let handle = server.load::<Image>(button.image.path.clone());
     let mut signs = library.snapshot();
-    signs.read("signs#north", ASSET_LIMIT)?;
-    signs.read("signs#south", ASSET_LIMIT)?;
-    let _scope = app
-        .world()
-        .resource::<loading::Resident>()
-        .scope(Arc::new(Files::from_snapshot(
-            signs,
-            || false,
-            Default::default(),
-        )?));
-    let [north, south] = ["signs#north", "signs#south"].map(|name| {
-        app.world()
-            .resource::<AssetServer>()
-            .load::<Image>(crate::texture::model_path(name))
-    });
-    let start = std::time::Instant::now();
-    while [&handle, &north, &south]
-        .iter()
-        .any(|&h| !app.world().resource::<Assets<Image>>().contains(h))
-    {
-        ensure!(
-            start.elapsed().as_secs() < 30,
-            "title button or signs did not load"
-        );
-        app.update();
-        std::thread::sleep(std::time::Duration::from_millis(1));
+    let names = ["signs#north", "signs#south"];
+    for name in names {
+        signs.read(name, ASSET_LIMIT)?;
     }
-    let world = app.world_mut();
-    assert_eq!(
-        world
-            .resource::<Assets<Image>>()
-            .get(&north)
-            .unwrap()
-            .width(),
-        13
+    let signs = Files::from_snapshot(signs, || false, default())?;
+    let _scope = app
+        .read_resource::<loading::Resident>()
+        .scope(Arc::new(signs));
+    let [north, south] = names.map(|name| server.load::<Image>(crate::texture::model_path(name)));
+    app.wait(
+        30,
+        "title button or signs did not load",
+        |app| {
+            [&handle, &north, &south]
+                .iter()
+                .all(|&h| app.read_resource::<Assets<Image>>().contains(h))
+        },
+        App::update,
     );
-    let original = world
-        .resource::<Assets<Image>>()
-        .get(&handle)
-        .unwrap()
-        .data
-        .clone();
+    assert_eq!(app.asset(&north).width(), 13);
+    let original = app.asset(&handle).data.clone();
+    let world = app.world_mut();
     world.insert_resource(options);
+    world.insert_resource(crate::Art::new(&title.scene.art, vec![]));
     world.insert_resource(title.scene);
-    world.insert_resource(crate::Art {
-        manifest: title.art,
-        images: Vec::new(),
-    });
     world.insert_resource(session_screen::Title {
         files: Some(title.files),
         menu_scripts: title.menu_scripts,
         events: Some(title.events),
         audio: Some(title.audio),
     });
-    let mut snapshot = library.snapshot();
-    resonance_content::preparation::records(&mut snapshot, &|| false)?;
-    let mut saved = crate::test_support::field_checkpoint(&Files::from_snapshot(
-        snapshot,
-        || false,
-        Default::default(),
-    )?)?;
+    let mut saved = crate::test_support::field_checkpoint(&loading::records(&library, default())?)?;
     saved.progress.party.settings.preferences.text_language = "french".into();
     saved.progress.party.settings.preferences.audio_language = "japanese".into();
-    let mut session = Session::capture_start(
-        &library,
-        Some(saved.clone()),
-        None,
-        &mut default(),
-        Default::default(),
-        || false,
-    )?;
+    let mut session = Session::start(&library, Some(&saved))?;
     let files = session.files();
-    *world.resource::<loading::Resident>().files.write().unwrap() = Some(files.clone());
+    world
+        .resource::<loading::Resident>()
+        .files
+        .install(files.clone());
     let resident = field_ui::Resident::default();
     let mut materials = Assets::<field_ui::Surface>::default();
-    let server = world.resource::<AssetServer>().clone();
     let mut effects = Assets::default();
     world.insert_resource(crate::field_effects::Artwork::load(
-        session.field_assets(),
+        session.field_package(),
         &server,
         &mut Assets::default(),
         &mut effects,
-        &files,
         None,
     )?);
     world.insert_resource(effects);
@@ -840,25 +742,19 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     )?;
     let original_gel = artwork.item_sprite("items/apple-gel")?;
     let original_button = artwork.input_sprite("button");
-    let cursor = server
-        .get_handle::<Image>("ui/cursors/gold-blade.ktx2")
-        .unwrap();
-    let dialogue = materials
-        .iter()
-        .find(|(_, surface)| {
-            let [source, _, frame, _] = surface.native().0;
-            source == cursor.id() && frame != source
-        })
-        .unwrap()
-        .0;
-    let caption = server
-        .get_handle::<Image>("overlays/fields/iselia-0332/local-01/texture-2.ktx2")
-        .unwrap();
-    let caption_surface = materials
-        .iter()
-        .find(|(_, surface)| surface.native().0[0] == caption.id())
-        .unwrap()
-        .0;
+    let surface = |handle: &Handle<Image>, frame_required: bool| {
+        materials
+            .iter()
+            .find_map(|(id, surface)| {
+                let [source, _, frame, _] = surface.native().0;
+                (source == handle.id() && (!frame_required || frame != source)).then_some(id)
+            })
+            .unwrap()
+    };
+    let image = |path: &'static str| server.get_handle::<Image>(path).unwrap();
+    let dialogue = surface(&image("ui/cursors/gold-blade.ktx2"), true);
+    let caption = image("overlays/fields/iselia-0332/local-01/texture-2.ktx2");
+    let caption_surface = surface(&caption, false);
     let title_menu = field_ui::MenuOverlay::load_with(
         |path| Ok(files.read(path)?.to_vec()),
         &library,
@@ -878,18 +774,18 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     );
     menu.ui.set("menu::main_state::selected", 3);
     session.field_mut().menu = Some(menu);
-    let previous = session.events().program().clone();
-    let tick = session.events().world.tick;
-    let progress = serde_json::to_value(session.events().save_progress()?)?;
+    let previous = session.events.program().clone();
+    let tick = session.events.world.tick;
+    let progress = serde_json::to_value(session.events.save_progress()?)?;
     let service = session.field_package().services.memory_tutorial.clone();
-    let owner = service.start(session.events_mut())?;
+    let owner = service.start(&mut session.events)?;
     world.insert_resource(session);
     crate::config::update(world);
     update(world);
     assert!(!world.contains_resource::<Pending>());
     world
         .resource_mut::<Session>()
-        .events_mut()
+        .events
         .cancel_authored(owner)?;
     update(world);
     assert!(world.contains_resource::<Pending>());
@@ -897,167 +793,124 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     world.init_resource::<ButtonInput<KeyCode>>();
     world.init_resource::<field_view::Controls>();
     world.init_resource::<overworld::Controls>();
-    let sample = |world: &mut World| {
-        world.run_system_once(field_view::gather_controls).unwrap();
-        world.run_system_once(overworld::controls).unwrap();
+    let sample = |world: &mut World, pressed: bool| {
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        if pressed {
+            keys.press(KeyCode::Space);
+        } else {
+            keys.release(KeyCode::Space);
+        }
+        world.run_once(field_view::gather_controls);
+        world.run_once(overworld::controls);
         world.resource_mut::<ButtonInput<KeyCode>>().clear();
     };
-    let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
-    keys.press(KeyCode::ArrowRight);
-    keys.press(KeyCode::Space);
-    sample(world);
     world
         .resource_mut::<ButtonInput<KeyCode>>()
-        .release(KeyCode::Space);
-    sample(world);
+        .press(KeyCode::ArrowRight);
+    sample(world, true);
+    sample(world, false);
     let buffered = world.resource::<field_view::Controls>().current();
     assert!(buffered.pressed(Button::Accept));
     while let Some(task) = world.get_resource::<Pending>() {
-        ensure!(
-            task.started.elapsed().as_secs() < 180,
-            "language change timed out"
-        );
+        requirements!("language change timed out" => task.started.elapsed().as_secs() < 180);
         std::thread::sleep(std::time::Duration::from_millis(10));
         update(world);
     }
     let confirm = |world: &mut World| {
         let field = world.resource_mut::<field_view::Controls>().consume();
         let map = world.resource_mut::<overworld::Controls>().consume();
-        assert_eq!(field.direction, [1., 0.]);
-        assert_eq!(map.travel.stick, field.direction);
+        observe!(field.direction => [1., 0.], map.travel.stick => field.direction);
         (field.pressed(Button::Accept), map.confirm)
     };
     assert_eq!(confirm(world), (false, false));
-    world
-        .resource_mut::<ButtonInput<KeyCode>>()
-        .press(KeyCode::Space);
-    sample(world);
+    sample(world, true);
     assert_eq!(confirm(world), (true, true));
     let button = |app: &mut App| {
         app.update();
         let world = app.world_mut();
-        let (quad, visibility) = world
-            .query::<(&crate::TitleQuad, &Visibility)>()
+        let mut quads = world.query::<(&crate::TitleQuad, &Visibility)>();
+        let art = world.resource::<crate::Art>();
+        let (quad, visibility) = quads
             .iter(world)
-            .find(|(quad, _)| quad.row == Some(0))
+            .find(|(quad, _)| art.slots[quad.0].row == 0)
             .unwrap();
         assert_eq!(*visibility, Visibility::Hidden);
-        let art = world.resource::<crate::Art>();
-        let image = &art.images[quad.selected_index.unwrap()];
-        let images = world.resource::<Assets<Image>>();
+        let slot = art.slots[quad.0];
+        assert_ne!(slot.images[0], slot.images[1]);
+        let image = &art.images[slot.images[1] as usize];
         (
-            (quad.top, image.size),
-            images.get(&image.handle).unwrap().size(),
+            (slot.top, slot.sizes[1].map(|size| size as u32)),
+            world.asset(image).size(),
         )
     };
     assert_eq!(button(&mut app), ((245., [13, 17]), UVec2::new(13, 17)));
     let world = app.world_mut();
     let session = world.resource::<Session>();
-    assert_eq!(tick, session.events().world.tick);
-    assert_eq!(
-        progress,
-        serde_json::to_value(session.events().save_progress()?)?
-    );
-    assert!(previous.same_scenario(session.events().program()));
-    assert!(previous.messages() != session.events().program().messages());
-    assert!(!Arc::ptr_eq(
-        &service,
-        &session.field_package().services.memory_tutorial
-    ));
+    let events = &session.events;
+    observe! {
+        tick => events.world.tick,
+        progress => serde_json::to_value(events.save_progress()?)?,
+        previous.same_scenario(events.program()),
+        previous.messages() != events.program().messages(),
+        !Arc::ptr_eq(&service, &session.field_package().services.memory_tutorial),
+        std::ptr::eq(events.resources(), session.field_package().resources.as_ref()),
+    }
     let images = world.resource::<Assets<Image>>();
-    let translated = images.get(&handle).unwrap();
-    assert_eq!(images.get(&north).unwrap().width(), 2);
-    assert_eq!(images.get(&south).unwrap().width(), 13);
     let art = world.resource::<field_ui::Artwork>();
-    assert_eq!(art.input_sprite("button"), ([2, 3, 4, 5], [13, 17]));
-    assert_eq!(art.font.width, 2000);
-    assert_eq!(art.font.glyphs[&' '].rect[0], 2);
-    assert_eq!(images.get(art.font_image()).unwrap().width(), 2);
+    let (rect, gel) = art.item_sprite("items/apple-gel")?;
     let surfaces = world.resource::<Assets<field_ui::Surface>>();
     let [pointer, _, frame, shading] = surfaces.get(dialogue).unwrap().native().0;
-    assert_eq!(images.get(pointer).unwrap().width(), 13);
-    assert_eq!(images.get(frame).unwrap().width(), 13);
-    assert_eq!(images.get(shading).unwrap().width(), 2);
-    assert!(
-        matches!(&images.get(frame).unwrap().sampler, bevy::image::ImageSampler::Descriptor(s) if s.mag_filter == bevy::image::ImageFilterMode::Linear)
-    );
-    assert!(
-        world
-            .resource::<field_ui::MenuOverlay>()
-            .images()
-            .any(|id| id.id() == pointer)
-    );
-    assert!(
-        world
-            .resource::<field_ui::MenuOverlay>()
-            .images()
-            .any(|image| image == art.font_image())
-    );
-    let (rect, gel) = art.item_sprite("items/apple-gel")?;
-    assert_eq!(rect, [1, 3, 12, 14]);
-    assert_eq!(images.get(&gel).unwrap().size(), UVec2::new(13, 17));
-    let binding = |world: &World| {
-        world
-            .resource::<Assets<field_ui::Surface>>()
-            .get(caption_surface)
-            .unwrap()
-            .native()
-            .0
+    let [source, sampling, ..] = surfaces.get(caption_surface).unwrap().native().0;
+    let menu_images = world.resource::<field_ui::MenuOverlay>();
+    let filter = |id: AssetId<Image>, mode| {
+        matches!(&images.get(id).unwrap().sampler,
+        ImageSampler::Descriptor(s) if s.mag_filter==mode)
     };
-    let [source, sampling, ..] = binding(world);
-    assert!(session.files().contains_key("caption.ktx2"));
-    assert_eq!(
-        source,
-        server.get_handle::<Image>("caption.ktx2").unwrap().id()
-    );
+    observe! {
+        images.get(&north).unwrap().width() => 2,
+        images.get(&south).unwrap().width() => 13,
+        art.input_sprite("button") => ([2,3,4,5],[13,17]),
+        art.font().width => 2000, art.font().glyphs[&' '].rect[0] => 2,
+        images.get(art.font_image()).unwrap().width() => 2,
+        images.get(pointer).unwrap().width() => 13,
+        images.get(frame).unwrap().width() => 13,
+        images.get(shading).unwrap().width() => 2,
+        filter(frame,ImageFilterMode::Linear),
+        menu_images.images().any(|id| id.id()==pointer),
+        menu_images.images().any(|id| id==art.font_image()),
+        rect => [1,3,12,14], images.get(&gel).unwrap().size() => UVec2::new(13,17),
+        session.files().contains_key("caption.ktx2"),source => image("caption.ktx2").id(),
+        filter(sampling,ImageFilterMode::Nearest),
+        menu_images.images().any(|id|id==&gel),
+    }
+    let title_surfaces = world.resource::<Assets<crate::materials::TitleSurface>>();
+    assert!(title_surfaces.iter().any(|(_, surface)| {
+        surface
+            .color
+            .as_ref()
+            .is_some_and(|handle| handle.id() == source)
+    }));
     assert!(
-        world
-            .resource::<Assets<crate::materials::TitleSurface>>()
-            .iter()
-            .any(|(_, surface)| {
-                surface
-                    .color
-                    .as_ref()
-                    .is_some_and(|image| image.id() == source)
-            })
-    );
-    assert!(
-        matches!(&images.get(sampling).unwrap().sampler, bevy::image::ImageSampler::Descriptor(s) if s.mag_filter == bevy::image::ImageFilterMode::Nearest)
-    );
-    assert!(
-        world
-            .resource::<field_ui::MenuOverlay>()
-            .images()
-            .any(|id| id == &gel)
-    );
-    assert!(
-        original != translated.data,
+        original != images.get(&handle).unwrap().data,
         "title texture is still English"
     );
     let menu = session.menu().unwrap();
-    assert_eq!(menu.ui.get("menu::main_state::selected", 0), 3);
     let resources = menu.resources.as_ref().unwrap();
     let active = resources.files.library().unwrap();
-    assert_eq!(active.language(), "french");
-    assert_eq!(active.audio_language(), "japanese");
-    let title = world.resource::<session_screen::Title>();
-    assert_eq!(
-        title
-            .events
-            .as_ref()
-            .unwrap()
-            .resources()
-            .library
-            .as_ref()
-            .unwrap()
-            .language(),
-        "french"
-    );
-    assert!(Arc::ptr_eq(&resources.session, session.data()));
-    assert!(Arc::ptr_eq(
-        &resources.session,
-        &world.resource::<loading::Resident>().save_data(&root)?
-    ));
+    let title = world
+        .resource::<session_screen::Title>()
+        .events
+        .as_ref()
+        .unwrap()
+        .resources();
+    let save_data = world.resource::<loading::Resident>().save_data(&root)?;
+    observe! {
+        menu.ui.get("menu::main_state::selected",0) => 3,
+        active.language() => "french", active.audio_language() => "japanese",
+        title.library.as_ref().unwrap().language() => "french",
+        Arc::ptr_eq(&resources.session,session.data()),
+        Arc::ptr_eq(&resources.session,&save_data),
+    }
     let reverse = prepare(world, active.clone(), "english".into(), "english".into())?;
     apply(world, crate::test_support::await_preparation(&reverse)?)?;
     assert_eq!(button(&mut app).0, english_button);
@@ -1065,12 +918,11 @@ fn switch_language_preserves_active_field_and_menu() -> Result<()> {
     let art = world.resource::<field_ui::Artwork>();
     assert_eq!(art.input_sprite("button"), original_button);
     assert_eq!(art.item_sprite("items/apple-gel")?, original_gel);
-    assert_eq!(binding(world)[0], caption.id());
-    assert!(
-        world
-            .resource::<field_ui::MenuOverlay>()
-            .images()
-            .all(|id| id != &gel)
+    let surfaces = world.resource::<Assets<field_ui::Surface>>();
+    let menu_images = world.resource::<field_ui::MenuOverlay>();
+    observe!(
+        surfaces.get(caption_surface).unwrap().native().0[0] => caption.id(),
+        menu_images.images().all(|id| id != &gel),
     );
     Ok(())
 }

@@ -51,17 +51,14 @@ impl Input {
     ) -> Result<(Actor, Arc<ModelDefinition>)> {
         let entry = output.files.resource(&self.key)?;
         let monster = output.files.resource(&entry.monster)?;
-        let stats = monster
-            .statistics
-            .first()
-            .context("missing opponent statistics")?;
         let rules = &entry.rules;
         let actor = battle::enemy::spawn(
             monster,
             rules,
-            battle::enemy::statistics(stats, Difficulty::Normal),
             0,
-            &battle::recoil::Parameters::from_table(common.rules.recoil.clone()),
+            Difficulty::Normal,
+            None,
+            &common.rules.recoil,
         )?;
         let art = EnemyArt {
             captured: &self.artwork,

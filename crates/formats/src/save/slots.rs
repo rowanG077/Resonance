@@ -14,10 +14,7 @@ impl SlotId {
     pub fn new(name: impl Into<String>) -> Result<Self> {
         let name = name.into();
         ensure!(
-            (1..=64).contains(&name.len())
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            crate::paths::valid_id(&name, 64),
             "slot ID must contain 1..64 ASCII letters, digits, hyphens or underscores"
         );
         Ok(Self(name))
@@ -51,13 +48,11 @@ impl Store {
         let mut slots = Vec::new();
         for entry in entries {
             let entry = entry?;
-            let path = entry.path();
+            let file = entry.file_name();
             if entry.file_type()?.is_file()
-                && path.extension().and_then(|s| s.to_str()) == Some("json")
-                && let Some(name) = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| s.strip_prefix("slot-"))
+                && let Some(name) = file
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("slot-")?.strip_suffix(".json"))
                 && let Ok(slot) = SlotId::new(name)
             {
                 slots.push(slot);

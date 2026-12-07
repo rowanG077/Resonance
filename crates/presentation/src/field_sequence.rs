@@ -1,15 +1,15 @@
 //! Temporal render diagnostics using real field updates and cooked assets.
-use super::{ActorPart, Art, Session};
+use super::{FieldSession, Session, observer::Frame};
 use anyhow::{Result, ensure};
 use bevy::{
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured},
 };
+use resonance_content::requirements;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -64,12 +64,6 @@ pub enum FieldScene {
     },
 }
 impl FieldScene {
-    pub(super) fn checkpoint(&self) -> Option<&resonance_game::field::FieldCheckpoint> {
-        match self {
-            Self::Restore { checkpoint } | Self::Arrival { checkpoint, .. } => Some(checkpoint),
-            _ => None,
-        }
-    }
     pub(super) fn script(&self) -> Option<&[u16]> {
         match self {
             Self::Arrival { script, .. } => script.as_deref(),
@@ -134,25 +128,26 @@ pub struct FieldControls {
     pub buttons: Vec<resonance_events::input::Button>,
 }
 impl FieldSequence {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(super) fn validate(&self) -> Result<Option<resonance_game::field::PreparedProgram>> {
         if let Some(seed) = &self.random_seed {
             ensure!(
                 self.scene.script().is_some() && seed.update < self.updates,
                 "effect random seed requires a script and an update inside the sequence"
             );
         }
-        if let Some(script) = self.scene.script() {
-            ensure!(
-                matches!(self.at, CaptureMoment::Tick { update: 0 }),
-                "effect script starts at update zero"
+        let program = if let Some(script) = self.scene.script() {
+            requirements!("effect script starts at update zero" =>
+                matches!(self.at, CaptureMoment::Tick { update: 0 })
             );
-            symphonia_script::Program::decode(
+            Some(resonance_game::field::PreparedProgram::decode(
                 &script
                     .iter()
                     .flat_map(|v| v.to_be_bytes())
                     .collect::<Vec<_>>(),
-            )?;
-        }
+            )?)
+        } else {
+            None
+        };
         if let Some(isolation) = &self.isolation {
             ensure!(isolation.backdrop.len() <= 128, "too many backdrop tiles");
             for tile in &isolation.backdrop {
@@ -160,36 +155,31 @@ impl FieldSequence {
             }
         }
         if let Some(camera) = self.isolation.as_ref().and_then(|i| i.camera.as_ref()) {
-            ensure!(
+            requirements!("invalid isolation camera" =>
                 camera
                     .position
                     .iter()
                     .chain(&camera.target)
-                    .all(|v| v.is_finite())
-                    && camera.position != camera.target,
-                "invalid isolation camera"
+                    .all(|v| v.is_finite()),
+                camera.position != camera.target
             );
         }
-        ensure!(
-            (1..=MAX_SEQUENCE_UPDATES).contains(&self.updates)
-                && (1..=8).contains(&self.renders_per_update),
-            "invalid sequence length/cadence"
-        );
-        ensure!(
-            self.capture_frames.windows(2).all(|w| w[0] < w[1])
-                && self
+        requirements! {
+            "invalid sequence length/cadence" =>
+                (1..=MAX_SEQUENCE_UPDATES).contains(&self.updates),
+                (1..=8).contains(&self.renders_per_update);
+            "invalid capture frames" =>
+                self.capture_frames.windows(2).all(|w| w[0] < w[1]),
+                self
                     .capture_frames
                     .iter()
-                    .all(|f| *f < self.updates * self.renders_per_update),
-            "invalid capture frames"
-        );
-        ensure!(
-            self.inputs.windows(2).all(|w| w[0].update < w[1].update)
-                && self.inputs.iter().all(|m| m.update < self.updates
-                    && m.direction.iter().all(|v| v.is_finite() && v.abs() <= 1.)),
-            "invalid input timeline"
-        );
-        Ok(())
+                    .all(|f| *f < self.updates * self.renders_per_update);
+            "invalid input timeline" =>
+                self.inputs.windows(2).all(|w| w[0].update < w[1].update),
+                self.inputs.iter().all(|m| m.update < self.updates
+                    && m.direction.iter().all(|v| v.is_finite() && v.abs() <= 1.));
+        }
+        Ok(program)
     }
 
     fn input(&self, update: u32) -> resonance_game::field::FieldInput {
@@ -209,48 +199,37 @@ impl FieldSequence {
 pub(super) struct Recording {
     spec: FieldSequence,
     output: PathBuf,
-    settled: u32,
+    phase: Phase,
     frame: u32,
     captured: u32,
-    presenting: bool,
-    rendered: bool,
     battle_victories: usize,
     since: Instant,
-    failure: Failure,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Failure(Arc<Mutex<Option<anyhow::Error>>>);
-impl Failure {
-    fn record(&self, error: anyhow::Error, exit: &mut MessageWriter<AppExit>) {
-        error!("field capture failed: {error:#}");
-        self.0.lock().unwrap().get_or_insert(error);
-        exit.write(AppExit::error());
-    }
-    pub(super) fn result(&self) -> Result<()> {
-        self.0.lock().unwrap().take().map_or(Ok(()), Err)
-    }
+#[derive(PartialEq)]
+enum Phase {
+    Settling(u8),
+    Advance,
+    Render,
+    Readback,
+    Finishing,
 }
 
-pub(super) fn install(app: &mut App, output: &Path, spec: &FieldSequence) -> Result<Failure> {
+pub(super) fn install(app: &mut App, output: &Path, spec: &FieldSequence) -> Result<()> {
     ensure!(!output.exists(), "sequence output already exists");
     fs::create_dir_all(output)?;
     fs::write(
         output.join("sequence.json"),
         serde_json::to_vec_pretty(spec)?,
     )?;
-    let failure = Failure::default();
     app.insert_resource(Recording {
         spec: spec.clone(),
         output: output.into(),
-        settled: 0,
+        phase: Phase::Settling(0),
         frame: 0,
         captured: 0,
-        presenting: false,
-        rendered: false,
         battle_victories: 0,
         since: Instant::now(),
-        failure: failure.clone(),
     })
     .add_systems(PreUpdate, advance)
     .add_systems(
@@ -260,108 +239,161 @@ pub(super) fn install(app: &mut App, output: &Path, spec: &FieldSequence) -> Res
             .after(bevy::asset::AssetEventSystems)
             .after(crate::field_audit::check),
     );
-    Ok(failure)
+    Ok(())
 }
 fn advance(
     mut recording: ResMut<Recording>,
     mut session: ResMut<Session>,
-    mut exit: MessageWriter<AppExit>,
+    mut exit: crate::diagnostics::Fatal,
 ) {
-    let frame_count = recording.spec.updates * recording.spec.renders_per_update;
-    let capture_count = if recording.spec.capture_frames.is_empty() {
-        frame_count
-    } else {
-        recording.spec.capture_frames.len() as u32
-    };
-    if recording.frame > frame_count && recording.captured == capture_count {
-        exit.write(AppExit::Success);
-        return;
+    match recording.advance(session.field_mut()) {
+        Ok(true) => exit.success(),
+        Ok(false) => {}
+        Err(error) => exit.fail("field capture failed", error),
     }
-    if recording.since.elapsed().as_secs() > 60 + u64::from(frame_count) / 20 {
-        recording.failure.record(
-            anyhow::anyhow!(
-                "field sequence timed out at frame {}, update {}",
-                recording.frame,
-                session.0.events.tick()
-            ),
-            &mut exit,
-        );
-        return;
+}
+impl Recording {
+    fn frames(&self) -> u32 {
+        self.spec.updates * self.spec.renders_per_update
     }
-    if recording.presenting
-        || recording.settled < 20
-        || recording.frame >= recording.spec.updates * recording.spec.renders_per_update
-    {
-        return;
-    }
-    if recording
-        .frame
-        .is_multiple_of(recording.spec.renders_per_update)
-    {
-        let update = recording.frame / recording.spec.renders_per_update;
-        if let Some(isolation) = &recording.spec.isolation {
-            if update == 0 && isolation.cancel_scripts {
-                session.0.events.cancel();
-                session.0.dialogue.clear();
-                let world = &mut session.0.events.world;
-                world.input_enabled = true;
-                world.triggers.clear();
-                world.fade = Some(resonance_events::Fade {
-                    start_tick: world.tick,
-                    duration: 0,
-                    from: 0.,
-                    to: 0.,
-                    white: false,
-                });
-            }
-            let world = &mut session.0.events.world;
-            if update == 0 {
-                for id in &isolation.remove_actors {
-                    world.actors.remove(id);
-                }
-                if isolation.clear_effects {
-                    world.billboards.clear();
-                    world.model_particles.clear();
-                    world.refractions.clear();
-                }
-            }
-            if recording.spec.scene.script().is_none() || update == 0 {
-                world.isolate_field_models(&isolation.visible_actors);
-                if recording.spec.scene.script().is_some() {
-                    for (&id, actor) in &mut world.actors {
-                        // A borrowed effect stage need not have floor under its actors.
-                        actor.grounded = false;
-                        if id == world.controlled_actor {
-                            if let Some(ai) = &mut actor.autonomy {
-                                ai.activity = resonance_events::Activity::Idle;
-                                ai.remaining = i32::MAX;
-                                ai.initialized = true;
-                            }
-                        } else {
-                            actor.autonomy = None;
-                        }
-                    }
-                }
-            }
+
+    fn advance(&mut self, field: &mut FieldSession) -> Result<bool> {
+        let frames = self.frames();
+        let wanted = if self.spec.capture_frames.is_empty() {
+            frames
+        } else {
+            self.spec.capture_frames.len() as u32
+        };
+        if self.phase == Phase::Finishing && self.captured == wanted {
+            return Ok(true);
         }
-        if let Some(seed) = &recording.spec.random_seed
+        ensure!(
+            self.since.elapsed().as_secs() <= 60 + u64::from(frames) / 20,
+            "field sequence timed out at frame {}, update {}",
+            self.frame,
+            field.events.tick()
+        );
+        if self.phase == Phase::Advance {
+            let rate = self.spec.renders_per_update;
+            if self.frame.is_multiple_of(rate) {
+                let update = self.frame / rate;
+                self.spec.step(field, update)?;
+                if !self.spec.battle_victories.is_empty() {
+                    self.grant_victory(field, update)
+                        .map_err(|error| error.context("field sequence battle grant failed"))?;
+                }
+            }
+            self.frame += 1;
+            self.phase = Phase::Render;
+        }
+        Ok(false)
+    }
+
+    fn grant_victory(&mut self, field: &mut FieldSession, update: u32) -> Result<()> {
+        use resonance_content::battle_rules::Formation;
+        use resonance_events::battle::Encounter;
+        let events = &mut field.events;
+        let grants = &self.spec.battle_victories;
+        let expected = grants
+            .get(self.battle_victories)
+            .map(|&id| {
+                let library = events.resources().namespace().map_err(anyhow::Error::msg)?;
+                library
+                    .native_key::<Formation>(u32::from(id))
+                    .map(Encounter::Formation)
+            })
+            .transpose()?;
+        if let Some(request) = &events.world.battle_request {
+            ensure!(
+                expected.as_ref() == Some(&request.setup.encounter),
+                "unexpected battle in field capture: {:?}",
+                request.setup
+            );
+            events
+                .skip_battle_as_victory()
+                .map_err(anyhow::Error::msg)?;
+            self.battle_victories += 1;
+        }
+        requirements!("unused battle victory grants" =>
+            update + 1 != self.spec.updates || self.battle_victories == grants.len()
+        );
+        Ok(())
+    }
+}
+
+impl FieldSequence {
+    fn step(&self, field: &mut FieldSession, update: u32) -> Result<()> {
+        if let Some(isolation) = &self.isolation {
+            isolation.apply(field, update == 0, self.scene.script().is_some());
+        }
+        if let Some(seed) = &self.random_seed
             && seed.update == update
         {
-            session.0.events.world.random_state = seed.state;
+            field.events.world.random_state = seed.state;
             if let Some(tick) = seed.effect_tick {
-                session.0.effect_clock = resonance_game::clock::PresentationClock::new(tick);
+                field.effect_clock = resonance_game::clock::PresentationClock::new(tick);
             }
         }
-        if let Some(camera) = &mut session.0.events.world.field_camera {
-            camera.view_aspect_ratio = recording.spec.resolution.aspect();
+        if let Some(camera) = &mut field.events.world.field_camera {
+            camera.view_aspect_ratio = self.resolution.aspect();
         }
-        if let Some(camera) = recording
-            .spec
-            .isolation
-            .as_ref()
-            .and_then(|i| i.camera.as_ref())
-        {
-            let world = &mut session.0.events.world;
+        field
+            .step(self.input(update))
+            .map_err(|error| error.context("field sequence update failed"))?;
+        let world = &mut field.events.world;
+        world.audio_commands.clear();
+        if let Some(isolation) = &self.isolation {
+            for (index, effect) in isolation.backdrop.iter().enumerate() {
+                effect.apply(world, index);
+            }
+        }
+        Ok(())
+    }
+}
+impl FieldIsolation {
+    fn apply(&self, field: &mut FieldSession, first: bool, scripted: bool) {
+        if first && self.cancel_scripts {
+            field.events.cancel();
+            field.dialogue.clear();
+            let world = &mut field.events.world;
+            world.input_enabled = true;
+            world.triggers.clear();
+            world.fade = Some(resonance_events::Fade {
+                start_tick: world.tick,
+                duration: 0,
+                from: 0.,
+                to: 0.,
+                white: false,
+            });
+        }
+        let world = &mut field.events.world;
+        if first {
+            for id in &self.remove_actors {
+                world.actors.remove(id);
+            }
+            if self.clear_effects {
+                world.effects.billboards.clear();
+                world.effects.model_particles.clear();
+                world.effects.refractions.clear();
+            }
+        }
+        if first || !scripted {
+            world.isolate_field_models(&self.visible_actors);
+        }
+        if first && scripted {
+            for (&id, actor) in &mut world.actors {
+                // A borrowed effect stage need not have floor under its actors.
+                actor.grounded = false;
+                if id != world.controlled_actor {
+                    actor.autonomy = None;
+                } else if let Some(ai) = &mut actor.autonomy {
+                    ai.activity = resonance_events::Activity::Idle;
+                    ai.remaining = i32::MAX;
+                    ai.initialized = true;
+                }
+            }
+        }
+        if let Some(camera) = &self.camera {
             world.camera = None;
             let rig = world.field_camera.as_mut().unwrap();
             rig.motion = None;
@@ -370,159 +402,76 @@ fn advance(
             rig.current_mut().position_bounds = camera.position.map(|v| [v; 2]);
             rig.current_mut().target_bounds = camera.target.map(|v| [v; 2]);
         }
-        if let Err(error) = session.0.step(recording.spec.input(update)) {
-            recording
-                .failure
-                .record(error.context("field sequence update failed"), &mut exit);
-            return;
-        }
-        session.0.events.world.audio_commands.clear();
-        if let Some(isolation) = &recording.spec.isolation {
-            for (index, effect) in isolation.backdrop.iter().enumerate() {
-                let world = &mut session.0.events.world;
-                effect.apply(world, index);
-            }
-        }
-        if !recording.spec.battle_victories.is_empty() {
-            let result = (|| -> Result<()> {
-                let expected = recording
-                    .spec
-                    .battle_victories
-                    .get(recording.battle_victories)
-                    .map(|id| {
-                        session
-                            .0
-                            .events
-                            .resources()
-                            .namespace()
-                            .map_err(anyhow::Error::msg)?
-                            .native_key::<resonance_content::battle_rules::Formation>(u32::from(
-                                *id,
-                            ))
-                    })
-                    .transpose()?;
-                let events = &mut session.0.events;
-                if let Some(request) = &events.world.battle_request {
-                    ensure!(
-                        expected.is_some_and(|key| request.setup.encounter
-                            == resonance_events::battle::Encounter::Formation(key)),
-                        "unexpected battle in field capture: {:?}",
-                        request.setup
-                    );
-                    events
-                        .skip_battle_as_victory()
-                        .map_err(anyhow::Error::msg)?;
-                    recording.battle_victories += 1;
-                }
-                ensure!(
-                    update + 1 != recording.spec.updates
-                        || recording.battle_victories == recording.spec.battle_victories.len(),
-                    "unused battle victory grants"
-                );
-                Ok(())
-            })();
-            if let Err(error) = result {
-                recording.failure.record(
-                    error.context("field sequence battle grant failed"),
-                    &mut exit,
-                );
-                return;
-            }
-        }
     }
-    recording.frame += 1;
-    recording.presenting = true;
 }
 #[allow(clippy::too_many_arguments)] // Readiness, current poses and GPU readback.
 fn capture(
     mut commands: Commands,
     mut recording: ResMut<Recording>,
-    session: Res<Session>,
-    art: Res<Art>,
-    (weapons, ready, refraction): (
-        crate::field_weapons::Readiness,
-        Res<crate::RenderReady>,
-        Res<crate::field_refraction::Ready>,
-    ),
+    scene: Frame,
+    weapons: crate::field_weapons::Readiness,
     applied: Res<crate::field_audit::Applied>,
-    target: Res<crate::Framebuffer>,
-    roots: Query<(Entity, &ActorPart)>,
-    children: Query<&Children>,
-    bones: Query<(&Name, &Transform, &GlobalTransform)>,
-    ui: Res<crate::field_ui::Artwork>,
     effects: Query<(&Mesh3d, &Visibility), With<crate::field_effects::EffectDraw>>,
     meshes: Res<Assets<Mesh>>,
     mut clear: ResMut<ClearColor>,
-    mut exit: MessageWriter<AppExit>,
+    mut exit: crate::diagnostics::Fatal,
 ) {
     if let Some(isolation) = &recording.spec.isolation {
         let [r, g, b] = isolation.background.map(|v| f32::from(v) / 255.);
         clear.0 = Color::linear_rgb(r, g, b);
     }
-    if recording.settled < 20 {
-        if art.ready
-            && art.gpu.is_some()
-            && weapons.ready(&session.0.events.world)
-            && !roots.is_empty()
-            && roots.iter().all(|(_, p)| p.prepared)
-            && ready.0.load(std::sync::atomic::Ordering::Acquire)
-            && refraction.get()
-        {
-            recording.settled += 1;
-        } else {
-            recording.settled = 0;
+    let session = scene.field.field();
+    let world = &session.events.world;
+    match &mut recording.phase {
+        Phase::Settling(count) => {
+            *count = if scene.settled() && weapons.ready(world) {
+                *count + 1
+            } else {
+                0
+            };
+            if *count == 20 {
+                recording.phase = Phase::Advance;
+            }
+            return;
         }
-        return;
-    }
-    if recording.frame == 0
-        || recording.frame > recording.spec.updates * recording.spec.renders_per_update
-    {
-        return;
+        Phase::Advance | Phase::Finishing => return,
+        Phase::Render | Phase::Readback => {}
     }
     // Short-lived models must be ready in their birth update, as in live play.
     // Waiting here would hide flicker caused by delayed scene instantiation.
-    let models_ready = match applied.model_particles_ready(session.0.events.tick()) {
-        Ok(ready) => ready,
-        Err(error) => {
-            recording.failure.record(error, &mut exit);
-            return;
-        }
-    };
-    if !models_ready {
-        recording.failure.record(
-            anyhow::anyhow!("model particle missed its birth update"),
-            &mut exit,
-        );
+    if let Err(error) = applied
+        .model_particles_ready(session.events.tick())
+        .and_then(|ready| {
+            ensure!(ready, "model particle missed its birth update");
+            Ok(())
+        })
+    {
+        exit.fail("field capture failed", error);
         return;
     }
-    if !recording.presenting
-        || !weapons.ready(&session.0.events.world)
-        || !ready.0.load(std::sync::atomic::Ordering::Acquire)
-        || !refraction.get()
-        || roots.iter().any(|(_, p)| !p.prepared)
-        || !art.has_actor_instances(&session.0.events.world)
-    {
-        recording.rendered = false;
+    if !weapons.ready(world) || !scene.prepared() || !scene.art.has_actor_instances(world) {
+        recording.phase = Phase::Render;
         return;
     }
     // Render the prepared pose once before requesting readback. New material
     // pipelines are queued during rendering, after this system has run.
-    if !std::mem::replace(&mut recording.rendered, true) {
+    if recording.phase == Phase::Render {
+        recording.phase = Phase::Readback;
         return;
     }
-    recording.rendered = false;
-    recording.presenting = false;
     let frame = recording.frame - 1;
-    if recording.frame == recording.spec.updates * recording.spec.renders_per_update {
+    recording.phase = if recording.frame == recording.frames() {
         recording.frame += 1;
-    }
+        Phase::Finishing
+    } else {
+        Phase::Advance
+    };
     if !recording.spec.capture_frames.is_empty()
         && recording.spec.capture_frames.binary_search(&frame).is_err()
     {
         return;
     }
     let path = recording.output.join(format!("frame-{frame:04}.png"));
-    let world = &session.0.events.world;
     let state = recording.spec.trace.then(|| serde_json::json!({
         "frame":frame, "tick":world.tick, "effect_tick":world.effect_tick,
         "random_state":world.random_state, "audio_device":false,
@@ -542,22 +491,22 @@ fn capture(
                 })),
             })
         }).collect::<Vec<_>>(),
-        "model_particles":world.model_particles.iter().map(|(id,p)|serde_json::json!({"id":id,"resource":p.resource,"position":p.position,"rotation":p.rotation,"scale":p.scale,"rgba":p.rgba})).collect::<Vec<_>>(),
+        "model_particles":world.effects.model_particles.iter().map(|(id,p)|serde_json::json!({"id":id,"resource":p.resource,"position":p.position,"rotation":p.rotation,"scale":p.scale,"rgba":p.rgba})).collect::<Vec<_>>(),
         "emotes":world.emotes.iter().map(|(id,e)|serde_json::json!({"instance":id,"id":e.id,"actor":e.actor,"kind":e.kind,"start_tick":e.start_tick,"phase":e.phase})).collect::<Vec<_>>(),
-        "billboards":world.billboards.iter().map(|(id,p)|serde_json::json!({"id":id,"draw_order":p.draw_order,"recipe":p.recipe,"born":p.born,"lifetime":p.lifetime,"position":p.position,"rotation":p.rotation,"size":p.size,"rgba":p.rgba,"alpha":p.alpha(world.tick),"velocity":p.velocity,"size_delta":p.size_delta,"blend":p.blend})).collect::<Vec<_>>(),
-        "poses":roots.iter().filter(|(_,p)|p.actor==world.controlled_actor && p.part==0).flat_map(|(root,_)|children.iter_descendants(root)).filter_map(|e|bones.get(e).ok()).map(|(name,t,g)|serde_json::json!({"name":name.as_str(),"translation":t.translation.to_array(),"rotation":t.rotation.to_array(),"world":g.to_matrix().to_cols_array()})).collect::<Vec<_>>(),
-        "refractions":world.refractions.iter().map(|(id,p)| {
+        "billboards":world.effects.billboards.iter().map(|(id,p)|serde_json::json!({"id":id,"draw_order":p.draw_order,"recipe":p.recipe,"born":p.born,"lifetime":p.lifetime,"position":p.position,"rotation":p.rotation,"size":p.size,"rgba":p.rgba,"alpha":p.alpha(world.tick),"velocity":p.velocity,"size_delta":p.size_delta,"blend":p.blend})).collect::<Vec<_>>(),
+        "poses":scene.pose(world.controlled_actor),
+        "refractions":world.effects.refractions.iter().map(|(id,p)| {
             let (position, size, alpha) = (p.position, p.size, p.alpha(world.tick));
             serde_json::json!({"id":id,"born":p.born,"position":position,"size":size,"alpha":alpha})
         }).collect::<Vec<_>>(),
         "save_points":world.save_points.iter().map(|p|serde_json::json!({"position":p.position,"active":p.active,"glow_scale":p.glow_scale})).collect::<Vec<_>>(),
         "effects":effects.iter().filter(|(_,v)| **v != Visibility::Hidden).map(|(mesh,visibility)|serde_json::json!({"visibility":format!("{visibility:?}"),"positions":format!("{:?}",meshes.get(mesh).and_then(|m|m.attribute(Mesh::ATTRIBUTE_POSITION)))})).collect::<Vec<_>>(),
-        "dialogue_layouts":ui.diagnostic_layouts(&session.0),
+        "dialogue_layouts":scene.ui.diagnostic_layouts(session),
     }));
-    commands.spawn(Screenshot(target.0.clone())).observe(
+    commands.spawn(Screenshot(scene.target.0.clone())).observe(
         move |event: On<ScreenshotCaptured>,
               mut recording: ResMut<Recording>,
-              mut exit: MessageWriter<AppExit>| {
+              mut exit: crate::diagnostics::Fatal| {
             let result = (|| -> Result<()> {
                 crate::screenshot::write(&event.image, &path, None)?;
                 if let Some(state) = &state {
@@ -566,9 +515,7 @@ fn capture(
                 Ok(())
             })();
             if let Err(error) = result {
-                recording
-                    .failure
-                    .record(error.context("writing field sequence capture"), &mut exit);
+                exit.fail("writing field sequence capture", error);
                 return;
             }
             recording.captured += 1;
@@ -581,13 +528,34 @@ mod tests {
     use super::*;
     use resonance_events::input::Button;
 
+    fn observe_frames(
+        root: &Path,
+        sequence: FieldSequence,
+        mut observe: impl FnMut(u32, &dyn Fn(usize, usize) -> [u8; 3]) -> Result<()>,
+    ) -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let output = directory.path().join("frames");
+        crate::capture_effect_sequence(root, &output, &sequence)?;
+        for frame in sequence.capture_frames {
+            let path = output.join(format!("frame-{frame:04}.png"));
+            let image = resonance_formats::texture::png(&fs::read(path)?)?;
+            observe(frame, &|x, y| {
+                let at = (y * image.width as usize + x) * 4;
+                image.rgba[at..at + 3].try_into().unwrap()
+            })?;
+        }
+        Ok(())
+    }
+
     fn story_arrival(
         root: &Path,
         map_id: u32,
         story: i32,
         position: [f32; 3],
     ) -> Result<FieldScene> {
-        let field = crate::field_test::Scene::story(root, map_id, story, |_| Ok(()))?;
+        let field = crate::test_support::Install::at(root.to_owned())?
+            .field(map_id)?
+            .story(story, |_, _| Ok(()))?;
         let checkpoint = resonance_game::field::FieldCheckpoint {
             field: field.field.field.clone(),
             new_game_plus: false,
@@ -607,7 +575,7 @@ mod tests {
     #[test]
     #[ignore = "requires locally cooked Dirk scenes and a graphics device"]
     fn fireplace_window_stays_visible_during_the_key_crest_conversation() -> Result<()> {
-        let root = PathBuf::from(std::env::var("RESONANCE_TEST_ASSETS")?);
+        let root = crate::test_support::installed_assets()?;
         let scene = story_arrival(&root, 374, 501_000, [1., 15., -3.])?;
         let inputs: Vec<_> = (0..1401)
             .step_by(6)
@@ -625,23 +593,13 @@ mod tests {
             "updates": 1401, "renders_per_update": 1,
             "capture_frames": [200, 1400], "inputs": inputs
         }))?;
-        let directory = tempfile::tempdir()?;
-        let output = directory.path().join("frames");
-        crate::capture_effect_sequence(&root, &output, &sequence)?;
-        for frame in sequence.capture_frames {
-            let image = resonance_formats::texture::png(&fs::read(
-                output.join(format!("frame-{frame:04}.png")),
-            )?)?;
+        observe_frames(&root, sequence, |frame, rgb| {
             // The right window pane should show greenery throughout the light animation.
             // Check its area, allowing smoke and small shading differences.
             let green = (125..155)
                 .flat_map(|y| (190..220).map(move |x| (x, y)))
                 .filter(|&(x, y)| {
-                    let index = (y * image.width as usize + x) * 4;
-                    let [r, g, b] = image.rgba[index..index + 3]
-                        .try_into()
-                        .unwrap_or([0; 3])
-                        .map(u16::from);
+                    let [r, g, b] = rgb(x, y);
                     g > 30 && g > r && g > b
                 })
                 .count();
@@ -649,14 +607,14 @@ mod tests {
                 green > 30 * 30 / 2,
                 "window obscured at frame {frame}: {green} green pixels"
             );
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     #[test]
     #[ignore = "requires locally cooked Sylvarant Base and a graphics device"]
     fn cell_guard_blends_from_standing_into_his_first_step() -> Result<()> {
-        let root = PathBuf::from(std::env::var("RESONANCE_TEST_ASSETS")?);
+        let root = crate::test_support::installed_assets()?;
         let sequence: FieldSequence = serde_json::from_value(serde_json::json!({
             "resolution": {"width": 640, "height": 480},
             "scene": story_arrival(&root, 267, 1_101_000, [0.; 3])?,
@@ -666,20 +624,13 @@ mod tests {
             "updates": 379, "renders_per_update": 1, "capture_frames": [363, 375, 378],
             "inputs": [{"update": 2, "buttons": ["accept"]}, {"update": 3}]
         }))?;
-        let directory = tempfile::tempdir()?;
-        let output = directory.path().join("frames");
-        crate::capture_effect_sequence(&root, &output, &sequence)?;
         let mut widths = Vec::new();
-        for frame in sequence.capture_frames {
-            let image = resonance_formats::texture::png(&fs::read(
-                output.join(format!("frame-{frame:04}.png")),
-            )?)?;
+        observe_frames(&root, sequence, |_, rgb| {
             // The guard's red boots draw together against the green cell floor.
             let mut boots = (200..280).filter(|&x| {
                 (198..221).any(|y| {
-                    let at = (y * image.width as usize + x) * 4;
-                    let rgb = &image.rgba[at..at + 3];
-                    rgb[0] > rgb[1].saturating_mul(2) && rgb[0] > rgb[2]
+                    let [r, g, b] = rgb(x, y);
+                    r > g.saturating_mul(2) && r > b
                 })
             });
             let left = boots.next().expect("guard's boots should be visible");
@@ -687,7 +638,8 @@ mod tests {
                 .next_back()
                 .expect("guard's boots span multiple pixels");
             widths.push(right - left);
-        }
+            Ok(())
+        })?;
         assert!(
             widths[0] > widths[1] + 5 && widths[1] > widths[2] + 5,
             "{widths:?}"
@@ -712,28 +664,13 @@ mod tests {
         for update in 0..15 {
             let input = sequence.input(update);
             buttons.sample(input.held_buttons, input.pressed_buttons);
-            assert_eq!(
-                buttons.pressed.contains(Button::Accept),
-                matches!(update, 3 | 12)
-            );
-            assert_eq!(
-                buttons.pressed.contains(Button::Ring),
-                matches!(update, 3 | 12)
-            );
-            assert_eq!(
-                input
-                    .held_buttons
-                    .contains(resonance_events::input::Button::Ring),
-                matches!(update, 3..=8 | 12..=14)
-            );
-            assert_eq!(
-                input.direction,
-                if matches!(update, 7..=8) {
-                    [1., 0.]
-                } else {
-                    [0.; 2]
-                }
-            );
+            let pressed = matches!(update, 3 | 12);
+            resonance_content::observe! {format_args!("update {update}");
+                buttons.pressed.contains(Button::Accept) => pressed;
+                buttons.pressed.contains(Button::Ring) => pressed;
+                input.held_buttons.contains(Button::Ring) => matches!(update,3..=8|12..=14);
+                input.direction => if matches!(update,7..=8) { [1.,0.] } else {[0.;2]};
+            }
         }
     }
 }

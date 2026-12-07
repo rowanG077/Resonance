@@ -71,8 +71,7 @@ mod tests {
         assert_eq!(frame, [0.7, -0.5]);
         let mut burst = [0.9, -1.8];
         limiter.process(&mut burst);
-        assert!((0.80..0.89).contains(&-burst[1]));
-        assert_eq!(burst[0] * 2., -burst[1]);
+        resonance_content::observe!((0.80..0.89).contains(&-burst[1]), burst[0] * 2. => -burst[1]);
         limiter.process(&mut frame);
         assert!(frame[0] < 0.7);
         for _ in 0..RATE {

@@ -5,12 +5,9 @@ use std::{fs, path::PathBuf};
 pub(crate) fn path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
     let mut path = output::checked(files)?;
     for component in name.split('/') {
-        ensure!(
-            !component.is_empty()
-                && component != "."
-                && component != ".."
-                && !component.contains(char::from(92)),
-            "invalid native resource path {name}"
+        requirements!("invalid native resource path {name}" =>
+            !component.is_empty(), component != ".", component != "..",
+            !component.contains(char::from(92))
         );
         let mut found = None;
         for entry in fs::read_dir(&path)? {
@@ -36,15 +33,11 @@ pub(crate) fn path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
 /// The resource-group banks (including SKT) store offset/length pairs.
 /// A zero-length slot has no independent payload; its caller decides how it is used.
 pub(crate) fn group_member(bytes: &[u8], index: usize) -> Result<Option<&[u8]>> {
-    let count = dol::u32(bytes, 0)? as usize;
-    ensure!(
-        index < count && count <= (bytes.len() - 4) / 8,
-        "invalid resource bank directory"
-    );
+    native!(be bytes; count: offset @ 0 =>
+        index < count && count <= (bytes.len() - 4) / 8, "invalid resource bank directory");
     let directory_end = 4 + count * 8;
     let entry = 4 + index * 8;
-    let start = dol::u32(bytes, entry)? as usize;
-    let size = dol::u32(bytes, entry + 4)? as usize;
+    native!(be bytes; offset { start: entry, size: entry + 4 });
     if size == 0 {
         return Ok(None);
     }
@@ -59,12 +52,16 @@ pub(crate) fn group_member(bytes: &[u8], index: usize) -> Result<Option<&[u8]>> 
 
 /// Native directories can be aliased and unordered. The next distinct
 /// pointer, not the next directory entry, ends the selected member.
-fn next_offset(directory: &[u8], start: usize) -> Option<usize> {
+pub(crate) fn next_offset(
+    directory: &[u8],
+    start: usize,
+    word: fn([u8; 4]) -> u32,
+) -> Option<usize> {
     directory
         .as_chunks::<4>()
         .0
         .iter()
-        .map(|&raw| u32::from_be_bytes(raw) as usize)
+        .map(|&raw| word(raw) as usize)
         .filter(|&offset| offset > start)
         .min()
 }
@@ -82,22 +79,22 @@ pub(crate) fn battle_member<'a>(
         return Ok(None);
     }
     ensure!((directory.end..package.len()).contains(&start), invalid);
-    let end = next_offset(&package[directory], start).unwrap_or(package.len());
+    let end = next_offset(&package[directory], start, u32::from_be_bytes).unwrap_or(package.len());
     Ok(Some(&package[start..end.min(package.len())]))
 }
 
 pub(crate) fn member(bytes: &[u8], index: usize, expected: usize) -> Result<Option<&[u8]>> {
-    let count = dol::u32(bytes, 0)? as usize;
-    ensure!(
-        count == expected && index < count,
-        "unexpected native archive"
-    );
-    ensure!(count <= (bytes.len() - 4) / 4, "truncated executable word");
-    let start = dol::u32(bytes, 4 + index * 4)? as usize;
+    native! { be bytes;
+        count: offset @ 0;
+        check count == expected && index < count, "unexpected native archive";
+        check count <= (bytes.len() - 4) / 4, "truncated executable word";
+        start: offset @ 4 + index * 4;
+    }
     if start == 0 {
         return Ok(None);
     }
-    let end = next_offset(&bytes[4..4 + count * 4], start).unwrap_or(bytes.len());
+    let end =
+        next_offset(&bytes[4..4 + count * 4], start, u32::from_be_bytes).unwrap_or(bytes.len());
     ensure!(start >= 4 + count * 4, "archive member overlaps directory");
     Ok(Some(
         lookup!(bytes[start..end] => "archive member exceeds file")?,

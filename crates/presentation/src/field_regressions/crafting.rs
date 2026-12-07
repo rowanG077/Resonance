@@ -8,14 +8,14 @@ fn luin_crafting_returns_to_the_shopkeeper_and_restores_control() -> Result<()> 
     let mut field = MARTEL_START.playable(461)?;
     assert!(field.events.interact(310)?);
     field.advance_until(|f| {
-        f.crafting.as_ref().and_then(|c| {
+        f.crafting().and_then(|c| {
             c.scripts
                 .as_ref()?
                 .frame()?
                 .value("menu::crafting_state::view.fade")
         }) == Some(0)
     })?;
-    assert!(!field.crafting.as_ref().unwrap().recipes().is_empty());
+    assert!(!field.crafting().unwrap().recipes().is_empty());
     assert!(!field.player_has_control());
     assert!(field.checkpoint().is_err());
     field.press(Button::Cancel)?;
@@ -28,7 +28,7 @@ fn luin_crafting_returns_to_the_shopkeeper_and_restores_control() -> Result<()> 
         saw_farewell,
         "closing must resume the shopkeeper's dialogue"
     );
-    assert!(field.crafting.is_none());
+    assert!(field.crafting().is_none());
     field.check_script()?;
     Ok(())
 }

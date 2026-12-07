@@ -44,12 +44,8 @@ fn technique_slots(action: &source::Definition, profile: &ProfileKey) -> Option<
     for row in std::iter::once(track).chain(alternate) {
         slots.extend(row.pose_sequence.iter().map(|step| step.pose.clip));
         slots.extend(row.finish_pose.map(|pose| pose.clip));
-        slots.extend(row.landing.map(|landing| landing.pose.clip));
-        for (_, event) in row
-            .events
-            .iter()
-            .chain(row.steal.iter().flat_map(|steal| &steal.success_events))
-        {
+        slots.extend(row.callbacks.landing.map(|landing| landing.pose.clip));
+        for event in row.all_events() {
             if let Event::Pose(pose) = event {
                 slots.insert(pose.clip);
             }
@@ -72,13 +68,9 @@ fn shared_technique_binds_only_the_selected_users_tracks() -> Result<()> {
         }
     }))?;
     let selected = |key| technique_slots(&action, &key);
-    assert_eq!(
-        selected(ProfileKey::new("battle/profiles/lloyd")?),
-        Some([35, 36, 37].into())
-    );
-    assert_eq!(
-        selected(ProfileKey::new("battle/profiles/zelos")?),
-        Some([34].into())
+    observe!("named action profile";
+        selected(ProfileKey::new("battle/profiles/lloyd")?) => Some([35, 36, 37].into());
+        selected(ProfileKey::new("battle/profiles/zelos")?) => Some([34].into());
     );
     let equips = |key| equips_skill_weapon(&action, &key);
     assert!(equips(ProfileKey::new("battle/profiles/lloyd")?));
@@ -210,21 +202,7 @@ impl MotionBindings {
     }
 }
 
-/// Direct cues and voice takes use the same named resources on both martial timelines.
-pub(super) fn audio_or_movement<H, E, P, F>(
-    event: &Event<H, E, sound::Key, sound::Key, P, F>,
-    voices: bool,
-    mut bind: impl FnMut(&sound::Key, sound::Role) -> Result<Option<engine::Sound>>,
-) -> Result<Option<engine::AttackEvent>> {
-    if let Event::Sound { cue, priority } = event {
-        return Ok(Some(engine::AttackEvent::Sound {
-            sound: bind(cue, sound::Role::Effect)?,
-            priority: *priority,
-        }));
-    }
-    let voice = voices.then_some(|key: &sound::Key| bind(key, sound::Role::ActionVoice));
-    super::normal::voice_or_movement(event, voice)
-}
+use super::normal::{Audio, feedback};
 
 #[test]
 fn technique_audio_keeps_effect_priority_and_silent_voice_draws() -> Result<()> {
@@ -239,27 +217,29 @@ fn technique_audio_keeps_effect_priority_and_silent_voice_draws() -> Result<()> 
         sounds: [None, Some(key.clone())],
         first_chance: 30,
     });
-    let bind = |line: &sound::Key, role| {
-        assert_eq!(line, &key);
-        Ok(match role {
-            sound::Role::Effect => Some(Sound::Named(7)),
-            sound::Role::ActionVoice => None,
-            sound::Role::RecordedVoice => panic!("unexpected recorded voice restriction"),
+    let bind = |line| {
+        Ok(match line {
+            Audio::Effect(line) => {
+                assert_eq!(line, &key);
+                Some(Sound::Named(7))
+            }
+            Audio::Voice(line) => {
+                assert_eq!(line, &key);
+                None
+            }
         })
     };
     assert!(matches!(
-        audio_or_movement(&cue, true, bind)?,
+        feedback(&cue, true, bind)?,
         Some(AttackEvent::Sound {
             sound: Some(Sound::Named(7)),
             priority: 3,
         })
     ));
-    let Some(AttackEvent::WeightedVoice { choice, .. }) = audio_or_movement(&weighted, true, bind)?
-    else {
+    let Some(AttackEvent::WeightedVoice { choice, .. }) = feedback(&weighted, true, bind)? else {
         panic!("missing weighted voice draw")
     };
-    assert_eq!(choice.sounds, [None; 2]);
-    assert_eq!(choice.first_chance, 30);
+    resonance_content::observe!(choice.sounds => [None; 2], choice.first_chance => 30);
     Ok(())
 }
 
@@ -267,7 +247,8 @@ impl super::encounter::resources::Resources<'_> {
     fn named_effect(&mut self, reference: &source::EffectRef) -> Result<engine::EffectAppearance> {
         let key = &reference.bank;
         self.prepared.effect_member(
-            self.authored_effects
+            self.scenes
+                .authored
                 .get(key)
                 .with_context(|| format!("uncaptured action effect {key}"))?,
             reference.member(self.files.catalogue()?)?,
@@ -295,7 +276,7 @@ impl super::encounter::resources::Resources<'_> {
     }
 
     fn hit(&mut self, source: &source::Hit) -> Result<engine::HitRule> {
-        let mut hit = super::hit::rules(source, self.recoil)?;
+        let mut hit = super::hit::rules(source, &self.rules.recoil)?;
         hit.effect = self.optional_effect(&source.effect)?;
         hit.sound = self.effect_sound(&source.sound)?;
         Ok(hit)
@@ -335,11 +316,11 @@ impl super::encounter::resources::Resources<'_> {
                     .transpose()?,
                 ..Default::default()
             };
-            bindings.push((doc, hit, source.cooldown, effects));
+            bindings.push((doc, hit, effects));
         }
         // Bind on the way back from the last rebound, keeping each child's birth effects first.
         let mut rebound = None;
-        for (doc, hit, cooldown, mut effects) in bindings.into_iter().rev() {
+        for (doc, hit, mut effects) in bindings.into_iter().rev() {
             effects.rebound_projectile = rebound;
             let refs = &doc.bindings;
             let birth = self.optional_effect(&refs.birth)?;
@@ -347,7 +328,6 @@ impl super::encounter::resources::Resources<'_> {
                 doc,
                 refs.offset,
                 hit,
-                cooldown,
                 birth,
                 effects,
             )));
@@ -365,7 +345,7 @@ impl super::encounter::resources::Resources<'_> {
     ) -> Result<engine::PreparedAttack> {
         use super::martial::authored::append_poses;
         let voices = self.voices.available_voices(actor)?.is_some();
-        let motions = self.authored_motions;
+        let motions = &self.authored_motions;
         let clip = |name: String| {
             motions.slot(
                 model.context("action pose has no owner model")?,
@@ -373,30 +353,31 @@ impl super::encounter::resources::Resources<'_> {
                 &name,
             )
         };
-        let mut timeline = Vec::with_capacity(source.events.len() + source.pose_sequence.len());
-        for (at, event) in &source.events {
-            timeline.push((*at, event.clone().try_map_motion(clip)?));
-        }
-        let mut poses = Vec::with_capacity(source.pose_sequence.len());
-        for step in &source.pose_sequence {
-            poses.push(resonance_content::battle_martial::PoseStep {
-                start: step.start,
-                pose: step.pose.clone().try_map(clip)?,
-            });
-        }
+        let mut track = source.clone().try_map(
+            |event| event.try_map(Ok, Ok, Ok, Ok, Ok, Ok, clip),
+            |step| step.try_map(clip),
+        )?;
         let duration = |clip| Some(model?.motions.get(&clip)?.duration_frames);
-        append_poses(&poses, &mut timeline, duration, false, Vec::new())?;
+        append_poses(
+            &track.pose_sequence,
+            &mut track.events,
+            duration,
+            false,
+            Vec::new(),
+        )?;
         // Preserve explicit commands before sequence poses on ties.
-        timeline.sort_by_key(|(at, _)| *at);
+        track.events.sort_by_key(|(at, _)| *at);
         let mut events = Vec::new();
-        for (at, event) in &timeline {
+        for (at, event) in &track.events {
             let event = match event {
                 Event::Pose(pose) => engine::AttackEvent::Pose(
                     super::model::action_pose(model, *pose)
                         .context("action motion is not prepared")?,
                 ),
-                Event::Contact(contact) => {
-                    super::normal::contact_event(contact, model, self.hit(&contact.hit)?)?
+                Event::Contact(_) | Event::Throw { .. } => {
+                    super::normal::weapon_event(event, model, true, *at, &mut events, |hit| {
+                        self.hit(hit)
+                    })?
                 }
                 Event::Projectile {
                     member,
@@ -411,19 +392,12 @@ impl super::encounter::resources::Resources<'_> {
                     appearance: self.named_effect(key)?,
                     origin: engine::AttackOrigin::ActorRoot,
                 },
-                Event::Throw {
-                    slot,
-                    flight,
-                    radius,
-                    hit,
-                } => engine::AttackEvent::Throw(Arc::new(super::normal::flight(
-                    *slot,
-                    *flight,
-                    *radius,
-                    self.hit(hit)?,
-                ))),
                 other => {
-                    let Some(event) = audio_or_movement(other, voices, |key, role| {
+                    let Some(event) = feedback(other, voices, |line| {
+                        let (key, role) = match line {
+                            Audio::Effect(key) => (key, sound::Role::Effect),
+                            Audio::Voice(key) => (key, sound::Role::ActionVoice),
+                        };
                         self.named_sound(key, role).map(Some)
                     })?
                     else {
@@ -467,11 +441,11 @@ impl super::encounter::resources::Resources<'_> {
         }
         for (at, key) in &spell.effects {
             release.effects.push(engine::SpellEffect {
-                at: *at,
-                appearance: self.named_effect(key)?,
+                tick: *at,
+                member: self.named_effect(key)?,
                 placement: engine::SpellEffectPlacement::Scene([0.; 3]),
                 deferred: false,
-                captured_heading_offset: Some(0.),
+                heading_offset: Some(0.),
             });
         }
         for (at, key) in &spell.sounds {
@@ -492,7 +466,14 @@ impl super::encounter::resources::Resources<'_> {
         aim: resonance_content::arte::TechniqueTarget,
         release: Arc<engine::PreparedSpell>,
     ) -> Result<engine::CastingDefinition> {
-        let motions = self.authored_motions;
+        let voices = self.voices.available_voices(actor)?.is_some();
+        let release_voice = spell
+            .voice
+            .as_ref()
+            .filter(|_| voices)
+            .map(|key| self.named_sound(key, sound::Role::ActionVoice))
+            .transpose()?;
+        let motions = &self.authored_motions;
         let pose = |pose: &ActionPose<String>| -> Result<_> {
             let model = model.context("action pose has no owner model")?;
             let pose = pose
@@ -500,14 +481,8 @@ impl super::encounter::resources::Resources<'_> {
                 .try_map(|name| motions.slot(model, key, &name))?;
             super::model::action_pose(Some(model), pose).context("action motion is not prepared")
         };
-        let voices = self.voices.available_voices(actor)?.is_some();
         Ok(engine::CastingDefinition {
-            release_voice: spell
-                .voice
-                .as_ref()
-                .filter(|_| voices)
-                .map(|key| self.named_sound(key, sound::Role::ActionVoice))
-                .transpose()?,
+            release_voice,
             duration_override: Some(u32::from(spell.cast_ticks)),
             fixed_timing: spell.fixed_timing,
             profile_ticks: i16::try_from(spell.cast_ticks)?,

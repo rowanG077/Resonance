@@ -3,6 +3,7 @@ use super::{PreparedAttack, Sound, Technique, attack::entry_choice};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{AttackEvent, AttackPose, EntryCondition, ModelDefinition};
+use resonance_content::battle_action::Command as Op;
 use resonance_content::{
     action::TechniqueTrack as Attack,
     battle_action::ActionHit,
@@ -20,7 +21,7 @@ fn take_recovery_pose(attack: &mut PreparedAttack) -> Result<AttackPose> {
         .events
         .iter()
         .rposition(|(at, event)| matches!(event, AttackEvent::Pose(pose)
-            if *at == attack.end_at || pose.motion.clip == crate::battle::model::MotionRole::Idle.id()))
+            if *at == attack.end_at || pose.clip.clip == crate::battle::model::MotionRole::Idle.id()))
         .context("missing aerial recovery pose")?;
     let (_, AttackEvent::Pose(pose)) = attack.events.remove(index) else {
         unreachable!()
@@ -32,7 +33,7 @@ fn after_contact(attack: &PreparedAttack, dive_at: u16) -> Result<u16> {
     attack
         .events
         .iter()
-        .filter_map(|(at, event)| matches!(event, AttackEvent::Contact { .. }).then_some(*at))
+        .filter_map(|(at, event)| matches!(event, AttackEvent::Contact(_)).then_some(*at))
         .max()
         .context("missing dive contact")?
         .max(dive_at)
@@ -45,9 +46,9 @@ fn after_strikes(attack: &PreparedAttack) -> Result<u16> {
     for (at, event) in &attack.events {
         let end = match event {
             // A late camera cue must not delay landing or recovery.
-            AttackEvent::CameraShot(_) => continue,
-            AttackEvent::Contact { duration, .. } => at
-                .checked_add(*duration)
+            AttackEvent::Command(Op::CameraShot(_)) => continue,
+            AttackEvent::Contact(definition) => at
+                .checked_add(definition.duration)
                 .context("strike exceeds landing timeline")?,
             _ => *at,
         };
@@ -106,7 +107,7 @@ impl Technique<'_> {
                 &mut action,
                 Some(self.model),
                 landing,
-                &timeline.callback_hits,
+                &timeline.callbacks.callback_hits,
             )?;
             return Ok(action);
         };
@@ -122,12 +123,19 @@ impl Technique<'_> {
                 .events
                 .iter()
                 .find_map(|(at, event)| {
-                    matches!(event, AttackEvent::PassThrough { enabled: true, .. }).then_some(*at)
+                    matches!(
+                        event,
+                        AttackEvent::Command(Op::PassThrough { enabled: true, .. })
+                    )
+                    .then_some(*at)
                 })
                 .context("dive requires pass-through")?;
             let landing_at = after_contact(&action, dive_at)?;
             for (at, event) in &mut action.events {
-                if matches!(event, AttackEvent::PassThrough { enabled: false, .. }) {
+                if matches!(
+                    event,
+                    AttackEvent::Command(Op::PassThrough { enabled: false, .. })
+                ) {
                     // The closing command's tick is the last bypassed update.
                     *at = at.checked_add(1).context("dive bypass exceeds timeline")?;
                 }
@@ -208,7 +216,7 @@ mod tests {
     #[test]
     fn after_strikes_ignores_recovery_poses_and_late_camera_cues() -> Result<()> {
         use resonance_content::battle_normal::{CameraKey, CameraShot};
-        let shot = AttackEvent::CameraShot(
+        let shot = AttackEvent::Command(Op::CameraShot(
             CameraShot {
                 vertical_fov_degrees: 40.,
                 keys: [0, 4]
@@ -222,9 +230,9 @@ mod tests {
                     .into(),
             }
             .into(),
-        );
+        ));
         let pose = AttackPose {
-            motion: resonance_battle::MotionBinding {
+            clip: resonance_battle::MotionBinding {
                 model: resonance_battle::ResourceId(0),
                 clip: 1,
             },
@@ -235,7 +243,7 @@ mod tests {
             blend: 0,
         };
         let mut idle = pose;
-        idle.motion.clip = 0;
+        idle.clip.clip = 0;
         idle.rate = 0.5;
         for at in [24, 30] {
             let mut attack = PreparedAttack::new(30);
@@ -245,7 +253,7 @@ mod tests {
                 (at, AttackEvent::Pose(idle)),
                 (100, AttackEvent::Pose(pose)),
             ];
-            assert_eq!(take_recovery_pose(&mut attack)?.motion.clip, 0);
+            assert_eq!(take_recovery_pose(&mut attack)?.clip.clip, 0);
             let at = after_strikes(&attack)?;
             insert_landing(&mut attack, at, [landing()])?;
             assert!(matches!(
@@ -253,52 +261,55 @@ mod tests {
                 [
                     (20, AttackEvent::Pose(_)),
                     (20, AttackEvent::Land { .. }),
-                    (23, AttackEvent::CameraShot(_))
+                    (23, AttackEvent::Command(Op::CameraShot(_)))
                 ]
             ));
         }
         Ok(())
     }
 
-    #[test]
-    fn landing_keeps_same_tick_events_and_later_feedback_in_order() -> Result<()> {
-        let mut attack = PreparedAttack::new(12);
-        attack.events = vec![
-            (4, AttackEvent::Gravity(-1.)),
-            (6, AttackEvent::sound(Some(Sound::Cue(1)))),
-            (6, AttackEvent::ReactionArmor(0)),
-            (
-                8,
-                AttackEvent::PassThrough {
-                    enabled: false,
-                    duration: 0,
-                },
-            ),
-        ];
-        insert_landing(
-            &mut attack,
-            4,
-            [AttackEvent::WaitForLandingChain { settle: 8 }, landing()],
-        )?;
-        assert!(matches!(
-            attack.events.as_slice(),
-            [
-                (4, AttackEvent::Gravity(-1.)),
-                (4, AttackEvent::WaitForLandingChain { .. }),
-                (4, AttackEvent::Land { .. }),
-                (6, AttackEvent::Sound { .. }),
-                (6, AttackEvent::ReactionArmor(0)),
-                (8, AttackEvent::PassThrough { enabled: false, .. }),
-            ]
-        ));
-        Ok(())
-    }
+    resonance_content::scenarios! {
+        setup { let mut attack = PreparedAttack::new(12); }
+        landing_keeps_same_tick_events_and_later_feedback_in_order {
+            attack.events = vec![
+                (4, AttackEvent::Command(Op::Gravity(-1.))),
+                (6, AttackEvent::sound(Some(Sound::Cue(1)))),
+                (6, AttackEvent::Command(Op::ReactionArmor(0))),
+                (
+                    8,
+                    AttackEvent::Command(Op::PassThrough {
+                        enabled: false,
+                        duration: 0,
+                    }),
+                ),
+            ];
+            insert_landing(
+                &mut attack,
+                4,
+                [AttackEvent::WaitForLandingChain { settle: 8 }, landing()],
+            )?;
+            assert!(matches!(
+                attack.events.as_slice(),
+                [
+                    (4, AttackEvent::Command(Op::Gravity(-1.))),
+                    (4, AttackEvent::WaitForLandingChain { .. }),
+                    (4, AttackEvent::Land { .. }),
+                    (6, AttackEvent::Sound { .. }),
+                    (6, AttackEvent::Command(Op::ReactionArmor(0))),
+                    (
+                        8,
+                        AttackEvent::Command(Op::PassThrough { enabled: false, .. })
+                    ),
+                ]
+            ));
+        }
 
-    #[test]
-    fn landing_rejects_late_gameplay_instead_of_dropping_it() {
-        let mut attack = PreparedAttack::new(12);
-        attack.events.push((7, AttackEvent::Gravity(-1.)));
-        let error = insert_landing(&mut attack, 4, [landing()]).unwrap_err();
-        assert!(error.to_string().contains("tick 7"));
+        landing_rejects_late_gameplay_instead_of_dropping_it {
+            attack
+                .events
+                .push((7, AttackEvent::Command(Op::Gravity(-1.))));
+            let error = insert_landing(&mut attack, 4, [landing()]).unwrap_err();
+            assert!(error.to_string().contains("tick 7"));
+        }
     }
 }

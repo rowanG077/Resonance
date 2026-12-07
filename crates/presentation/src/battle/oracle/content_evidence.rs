@@ -2,6 +2,8 @@
 //! original byte identities belong to independent evidence, never to mod files.
 use super::{Observation, Witness, random_inputs::Pin};
 use anyhow::{Context as ContextExt, Result, ensure};
+use resonance_content::battle_effect::{EffectOperation, ParticleBirth, ScheduledEvent};
+use resonance_content::requirements;
 use resonance_content::{
     action, arte, battle_effect, battle_scene, diagnostics::Diagnostics, media,
 };
@@ -98,10 +100,7 @@ impl Evidence {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.version == 1,
-            "unsupported named-content evidence version"
-        );
+        requirements!("unsupported named-content evidence version" => self.version == 1);
         resonance_content::library::validate_path(&self.entry)?;
         ensure!(
             self.files.contains_key(&self.entry),
@@ -134,9 +133,8 @@ impl Evidence {
     }
 
     pub fn read(&self, name: &str) -> Result<Arc<[u8]>> {
-        ensure!(
-            self.version == 1 && self.files.contains_key(&self.entry),
-            "invalid current content evidence"
+        requirements!("invalid current content evidence" =>
+            self.version == 1, self.files.contains_key(&self.entry)
         );
         let binding = self.resolve(name)?;
         ensure!(
@@ -154,9 +152,8 @@ impl Evidence {
     }
 
     pub fn source(&self) -> Result<Vec<u8>> {
-        ensure!(
-            self.version == 1 && self.files.contains_key(&self.entry),
-            "invalid current content evidence"
+        requirements!("invalid current content evidence" =>
+            self.version == 1, self.files.contains_key(&self.entry)
         );
         self.source.read_bytes()
     }
@@ -184,13 +181,21 @@ impl Evidence {
             .effect_templates
             .as_ref()
             .context("missing observed template bindings")?;
-        let (index, _) = templates
-            .iter()
-            .enumerate()
-            .filter(|(_, aliases)| aliases.contains(&original))
-            .only()
-            .context("missing unique current template for observed behavior")?;
-        Ok(index as u64)
+        resolve_template(templates, original)
+    }
+
+    pub fn scene_bank(
+        &self,
+        effects: &Self,
+        range: [usize; 2],
+    ) -> Result<(battle_scene::Scene, battle_effect::SourceBank)> {
+        self.includes(effects)?;
+        self.contains_source(effects, range)?;
+        let (scene, bank) = self.scene()?;
+        requirements!("registered effects do not belong to the current scene" =>
+            scene.effects.as_deref()==Some(effects.entry.as_str())
+        );
+        Ok((scene, bank))
     }
 
     pub fn source_template(&self, member: usize) -> Result<usize> {
@@ -211,15 +216,13 @@ impl Evidence {
         setup: &serde_json::Value,
     ) -> Result<battle_effect::SourceBank> {
         let observed = Self::parse(&setup["effect_inputs"][&self.entry])?;
-        ensure!(
-            self.source_digest()? == observed.source_digest()?,
-            "effect source differs from independently captured evidence"
+        requirements!("effect source differs from independently captured evidence" =>
+            self.source_digest()? == observed.source_digest()?
         );
         self.includes(&observed)?;
         observed.includes(self)?;
-        ensure!(
-            self.effect_templates == observed.effect_templates,
-            "original effect bindings differ"
+        requirements!("original effect bindings differ" =>
+            self.effect_templates == observed.effect_templates
         );
         self.effects()
     }
@@ -232,18 +235,16 @@ impl Evidence {
         let bindings: resonance_content::resources::NativeBindings<
             resonance_content::battle_rules::Formation,
         > = self.json("bindings/formations.jsonc")?;
-        ensure!(
-            bindings.target(original.into())?.entry_path() == self.entry,
-            "formation evidence does not match original selector"
+        requirements!("formation evidence does not match original selector" =>
+            bindings.target(original.into())?.entry_path() == self.entry
         );
         self.json(&self.entry)
     }
 
     pub fn verify_catalogue(&self, trace: &super::Trace) -> Result<()> {
         let pin: Pin = serde_json::from_value(trace.setup["catalogue"].clone())?;
-        ensure!(
-            pin.read_bytes()?.as_slice() == self.read(&self.entry)?.as_ref(),
-            "enemy catalogue and selected dependencies disagree"
+        requirements!("enemy catalogue and selected dependencies disagree" =>
+            pin.read_bytes()?.as_slice() == self.read(&self.entry)?.as_ref()
         );
         Ok(())
     }
@@ -260,9 +261,8 @@ impl Evidence {
         };
         let mappings: resonance_content::resources::NativeBindings<enemy::Entry> =
             self.json(enemy::MAPPINGS)?;
-        ensure!(
-            mappings.target(u32::from(id))?.entry_path() == self.entry,
-            "enemy evidence does not match its machine ID"
+        requirements!("enemy evidence does not match its machine ID" =>
+            mappings.target(u32::from(id))?.entry_path() == self.entry
         );
         let entry: enemy::Entry = self.json(&self.entry)?;
         let artwork = entry.artwork.context("enemy evidence has no artwork")?;
@@ -284,20 +284,16 @@ impl Evidence {
                 .map(|key| Ok((key.clone(), self.json(&key.entry_path())?)))
                 .collect::<Result<Vec<_>>>()?,
         )?;
-        let mut preview = previews::read(&artwork.model.entry_path(), |path| self.read(path))?;
+        let mut preview = previews::read(&artwork.preview.entry_path(), |path| self.read(path))?;
         previews::prepare(&mut preview, self)?;
         preview.validate()?;
-        battle_model::Rig::from_glb(
-            &self.read(&preview.parts[0].scene.mesh)?,
-            &artwork.attachment_nodes,
-        )?;
-        ensure!(
+        battle_model::Rig::from_glb(&self.read(&preview.parts[0].scene.mesh)?, &artwork.body)?;
+        requirements!("enemy evidence declares a populated motion as empty" =>
             preview.parts[0]
                 .scene
                 .clips
                 .iter()
-                .all(|clip| !rules.null_motions.contains(&clip.resource_slot)),
-            "enemy evidence declares a populated motion as empty"
+                .all(|clip| !rules.null_motions.contains(&clip.resource_slot))
         );
         Ok((
             EnemyEvidence {
@@ -310,37 +306,32 @@ impl Evidence {
     }
 
     pub fn recoil(&self) -> Result<resonance_content::battle_recoil::Table> {
-        ensure!(
-            self.entry == resonance_content::battle_recoil::PATH,
-            "wrong current recoil entry"
+        requirements!("wrong current recoil entry" =>
+            self.entry == resonance_content::battle_recoil::PATH
         );
-        let declaration: resonance_content::battle_rules::Recoil = self.json(&self.entry)?;
-        declaration.prepare()
+        self.json(&self.entry)
     }
 
     pub fn projectiles(&self) -> Result<resonance_content::battle_projectile::Table> {
-        ensure!(
-            self.entry == resonance_content::battle_projectile::PATH,
-            "wrong current projectile entry"
+        requirements!("wrong current projectile entry" =>
+            self.entry == resonance_content::battle_projectile::PATH
         );
         self.json(&self.entry)
     }
 
     /// A subresource proof must refer to the same captured current documents.
     pub fn includes(&self, child: &Self) -> Result<()> {
-        ensure!(
+        requirements!("evidence metadata generations differ" =>
             self.source_inputs.iter().all(|(path, pin)| child
                 .source_inputs
                 .get(path)
-                .is_some_and(|other| pin.sha256 == other.sha256)),
-            "evidence metadata generations differ"
+                .is_some_and(|other| pin.sha256 == other.sha256))
         );
         for (pins, required) in [(&self.files, &child.files), (&self.media, &child.media)] {
             for (name, pin) in required {
-                ensure!(
+                requirements!("evidence snapshots disagree at {name}" =>
                     pins.get(name)
-                        .is_some_and(|parent| parent.sha256 == pin.sha256),
-                    "evidence snapshots disagree at {name}"
+                        .is_some_and(|parent| parent.sha256 == pin.sha256)
                 );
             }
         }
@@ -351,9 +342,8 @@ impl Evidence {
     pub fn contains_source(&self, child: &Self, range: [usize; 2]) -> Result<()> {
         let source = self.source()?;
         let child = child.source()?;
-        ensure!(
-            source.get(range[0]..range[1]) == Some(child.as_slice()),
-            "original child evidence differs from its parent byte range"
+        requirements!("original child evidence differs from its parent byte range" =>
+            source.get(range[0]..range[1]) == Some(child.as_slice())
         );
         Ok(())
     }
@@ -374,27 +364,20 @@ pub(super) fn registered_spell(
     if registration["kind"] != "spell" || registration["physical_release"] != false {
         return Ok(None);
     }
-    ensure!(
-        source.setup["stored_scenes"] == native.setup["stored_scenes"],
-        "spell registration differs"
+    requirements!("spell registration differs" =>
+        source.setup["stored_scenes"] == native.setup["stored_scenes"]
     );
-    let Some(slot) = source.setup["source_actor_map"]
-        .as_array()
-        .and_then(|actors| {
-            select!(actors, actor = source.setup["owner"])
-                .next()
-                .and_then(|actor| actor["source_slot"].as_u64())
-        })
-    else {
+    let Some(slot) = source.setup.source_slot(&source.setup["owner"]) else {
         return Ok(None);
     };
-    if !source.setup["initial_battle"]["actors"]
-        .as_array()
-        .is_some_and(|actors| {
-            actors.iter().any(|actor| {
-                observes!(actor, slot, address = registration["owner"]) && actor["address"].is_u64()
-            })
-        })
+    let address = &registration["owner"];
+    let owns = |actors: &Vec<serde_json::Value>| {
+        select!(actors, slot, address = *address).next().is_some()
+    };
+    if !address.is_u64()
+        || !source.setup["initial_battle"]["actors"]
+            .as_array()
+            .is_some_and(owns)
     {
         return Ok(None);
     }
@@ -417,29 +400,45 @@ pub(super) fn registered_scene(
 ) -> Result<(battle_scene::Scene, battle_effect::SourceBank)> {
     let scene = Evidence::parse(&registration["scene"])?;
     let effects = Evidence::parse(&registration["effects"])?;
-    ensure!(
-        registration["package_sha256"] == scene.source_digest()?
-            && registration["bank_sha256"] == effects.source_digest()?,
-        "registered scene original byte identities differ"
+    requirements!("registered scene original byte identities differ" =>
+        registration["package_sha256"] == scene.source_digest()?,
+        registration["bank_sha256"] == effects.source_digest()?
     );
-    scene.includes(&effects)?;
-    scene.contains_source(
-        &effects,
-        serde_json::from_value(registration["effects_range"].clone())?,
-    )?;
-    let (document, bank) = scene.scene()?;
-    ensure!(
-        document.effects.as_deref() == Some(effects.entry.as_str()),
-        "registered effects do not belong to the current scene"
-    );
-    Ok((document, bank))
+    scene.scene_bank(&effects, registration.read("effects_range")?)
 }
 
-pub(super) fn effect_value(bank: battle_effect::SourceBank) -> Result<serde_json::Value> {
-    let art = bank
-        .art
-        .map(|art| serde_json::json!({"textures": art.textures, "models": art.models}));
-    Ok(serde_json::json!({"programs": bank.programs, "actors": bank.actors, "art": art}))
+/// Spawn indices ignore sounds, motion changes and other non-emitting operations.
+pub(super) fn spawns(events: &[ScheduledEvent]) -> impl Iterator<Item = (u32, u8, &ParticleBirth)> {
+    events.iter().filter_map(|event| match &event.operation {
+        EffectOperation::Spawn {
+            particle, birth, ..
+        } => Some((event.at, *particle, birth.as_ref())),
+        _ => None,
+    })
+}
+
+pub(super) fn single_birth(events: &[ScheduledEvent]) -> Option<(u8, &ParticleBirth)> {
+    let (at, particle, birth) = spawns(events).next()?;
+    (events.len() == 1 && at == 0).then_some((particle, birth))
+}
+
+/// Match against the same prepared declarations as playback. Keep numeric
+/// selectors in the observation only, never decode an intermediate JSON bank.
+pub(super) fn static_model(
+    bank: &battle_effect::SourceBank,
+    member: u64,
+) -> Result<(&battle_effect::ParticleTemplate, u8)> {
+    let Some(battle_effect::declaration::Declaration::ModelParticle {
+        template, binding, ..
+    }) = bank.actors.get(usize::try_from(member)?)
+    else {
+        anyhow::bail!("effect {member} is not a model particle")
+    };
+    ensure!(
+        binding.animation.is_none(),
+        "effect {member} has an animated model"
+    );
+    Ok((template, binding.slot))
 }
 
 pub(super) fn technique(trace: &super::Trace, original: u16) -> Result<serde_json::Value> {
@@ -473,19 +472,15 @@ pub(super) fn template_member(trace: &super::Trace, bank: &str, original: usize)
     let receipt = receipts
         .values()
         .filter(|value| value["source"]["sha256"] == bank)
-        .only()
-        .context("missing unique effect observation")?;
-    let templates = receipt.rows("effect_templates")?;
-    let index = templates
+        .witness("missing unique effect observation")?;
+    resolve_template(&receipt.read::<Vec<_>>("effect_templates")?, original)
+}
+
+fn resolve_template(aliases: &[Vec<usize>], original: usize) -> Result<u64> {
+    let (index, _) = aliases
         .iter()
         .enumerate()
-        .filter(|(_, aliases)| {
-            aliases
-                .as_array()
-                .is_some_and(|ids| ids.iter().any(|id| id.as_u64() == Some(original as u64)))
-        })
-        .only()
-        .context("missing unique current template for observed behavior")?
-        .0;
+        .filter(|(_, ids)| ids.contains(&original))
+        .witness("missing unique current template for observed behavior")?;
     Ok(index as u64)
 }

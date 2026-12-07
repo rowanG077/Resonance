@@ -1,6 +1,7 @@
 //! Data that survives a field change. Actors, waits, and VM instances do not.
 use crate::{GameWorld, party::Party, world::EventRecord};
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::session::SessionData;
 use std::collections::{BTreeMap, BTreeSet};
 use symphonia_script::vm::{Memory, NativeValue};
@@ -24,9 +25,8 @@ impl SavedAssetCell {
     fn range(&self) -> Result<std::ops::Range<usize>> {
         let start = usize::from(self.offset);
         let end = start + self.native_width()?.bytes();
-        ensure!(
-            start >= usize::from(STORY_GLOBALS_START) && end <= usize::from(GLOBAL_BYTES),
-            "script resource cell exceeds persistent memory"
+        requirements!("script resource cell exceeds persistent memory" =>
+            start >= usize::from(STORY_GLOBALS_START), end <= usize::from(GLOBAL_BYTES)
         );
         Ok(start..end)
     }
@@ -130,7 +130,7 @@ macro_rules! persistent_fields {
                 }
             }
 
-            fn with_memory(self, memory: Memory) -> PersistentState {
+            pub(crate) fn with_memory(self, memory: Memory) -> PersistentState {
                 PersistentState {
                     memory, script_state: self.script_state, party: Some(self.party),
                     $($field: self.$field,)*
@@ -161,25 +161,23 @@ persistent_fields! {
 
 impl SavedProgress {
     fn memory_layout(&self) -> Result<[bool; GLOBAL_BYTES as usize]> {
-        ensure!(
-            self.script_globals.len() == usize::from(GLOBAL_BYTES / 4),
-            "invalid persistent script globals"
-        );
-        ensure!(
-            self.script_globals[..usize::from(STORY_GLOBALS_START / 4)]
-                .iter()
-                .all(|word| *word == 0),
-            "persistent save contains expression temporaries"
-        );
+        requirements! {
+            "invalid persistent script globals" =>
+                self.script_globals.len() == usize::from(GLOBAL_BYTES / 4);
+            "persistent save contains expression temporaries" =>
+                self.script_globals[..usize::from(STORY_GLOBALS_START / 4)]
+                    .iter()
+                    .all(|word| *word == 0);
+        }
         let mut occupied = [false; GLOBAL_BYTES as usize];
         for cell in &self.script_assets {
             for byte in cell.range()? {
                 let used = &mut occupied[byte];
-                ensure!(!*used, "overlapping script resource cells");
-                ensure!(
-                    self.script_globals[byte / 4].to_be_bytes()[byte % 4] == 0,
-                    "resource cell contains numeric identity bytes"
-                );
+                requirements! {
+                    "overlapping script resource cells" => !*used;
+                    "resource cell contains numeric identity bytes" =>
+                        self.script_globals[byte / 4].to_be_bytes()[byte % 4] == 0;
+                }
                 *used = true;
             }
         }
@@ -285,16 +283,19 @@ impl SavedProgress {
     pub fn into_state(mut self, data: &SessionData) -> Result<PersistentState> {
         self.recover(data)?;
         let memory = self.script_memory(data)?;
+        self.normalize_records(data);
+        Ok(self.with_memory(memory))
+    }
+
+    pub(crate) fn normalize_records(&mut self, data: &SessionData) {
+        let levels = 1..=data.max_level();
         self.event_records.retain(|id, record| {
             record.tick = record.tick.min(self.tick);
-            record.level = record
-                .level
-                .filter(|level| (1..=data.max_level()).contains(level));
+            record.level = record.level.filter(|level| levels.contains(level));
             record.recorded_at = record
                 .recorded_at
                 .filter(|time| (0..=253402300799).contains(time));
             *id <= 200
         });
-        Ok(self.with_memory(memory))
     }
 }

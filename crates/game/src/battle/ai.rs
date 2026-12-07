@@ -1,7 +1,8 @@
 //! Bind prepared enemy choices to executable battle actions.
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{Difficulty, EnemyChoice, EnemyChoiceId, EnemyDecisionDefinition, EnemyId};
-use resonance_content::battle_enemy;
+use resonance_content::requirements;
+use resonance_content::{battle_action as rule, battle_enemy};
 use std::collections::BTreeSet;
 
 pub fn disabled_by_flags<E, A, I>(
@@ -23,21 +24,20 @@ pub fn definition(
     difficulty: Difficulty,
     model: Option<&resonance_battle::ModelDefinition>,
     files: &resonance_content::prepared::Files,
+    weapons: impl FnOnce(rule::EnemyWeapons) -> Result<resonance_battle::EnemyWeapons>,
 ) -> Result<EnemyDecisionDefinition> {
     let enemies = files.catalogue::<battle_enemy::document::Entry>()?;
     let policy = &source.actions.policy;
     if let Some(reason) = &policy.unsupported_reason {
         anyhow::bail!("{reason}");
     }
-    ensure!(
-        actions.len() == source.actions.rows.len(),
-        "enemy action/decision row count differs"
+    requirements!("enemy action/decision row count differs" =>
+        actions.len() == source.actions.rows.len()
     );
     if let (Some(walk), Some(model)) = (policy.walk_override, model) {
         let (clip, replacement) = walk.motion_alias;
-        ensure!(
-            model.motions.contains_key(&clip) && model.motions.contains_key(&replacement),
-            "missing low-health walking motion"
+        requirements!("missing low-health walking motion" =>
+            model.motions.contains_key(&clip), model.motions.contains_key(&replacement)
         );
     }
     use resonance_content::battle_action::EnemyApproach;
@@ -112,97 +112,67 @@ pub fn definition(
         cast_override: policy.cast_override,
         behavior: policy
             .behavior
-            .as_ref()
-            .map(|behavior_source| behavior(behavior_source, model, &source.null_motions))
-            .transpose()?
-            .flatten(),
-        walk_motion: policy.walk_override.and_then(|_| motion(Walk)),
+            .clone()
+            .map(|behavior| {
+                if let rule::EnemyBehavior::ReplaceWeapon {
+                    source,
+                    destination,
+                    ..
+                } = &behavior
+                {
+                    let model =
+                        model.context("enemy weapon replacement requires a prepared body")?;
+                    requirements!("enemy weapon replacement has an unprepared slot" =>
+                        [source, destination].into_iter().all(|slot| model
+                            .weapons
+                            .iter()
+                            .any(|weapon| weapon.slot == Some(*slot)))
+                    );
+                }
+                behavior.try_map(
+                    |clip| {
+                        let target = (!source.null_motions.contains(&clip)).then_some(clip);
+                        ensure!(
+                            target
+                                .is_none_or(|clip| model
+                                    .is_some_and(|model| model.motions.contains_key(&clip))),
+                            "missing transformed enemy motion"
+                        );
+                        Ok(target)
+                    },
+                    |parts| {
+                        let model =
+                            model.context("enemy part overrides require a prepared body")?;
+                        parts
+                            .into_iter()
+                            .map(|(name, scale)| {
+                                let bone = model
+                                    .skeleton
+                                    .bone(&name)
+                                    .with_context(|| format!("missing enemy part bone {name}"))?;
+                                Ok((bone, [scale; 3]))
+                            })
+                            .collect()
+                    },
+                    |names| {
+                        let model =
+                            model.context("enemy transformation requires a prepared body")?;
+                        names
+                            .into_iter()
+                            .map(|name| {
+                                model
+                                    .skeleton
+                                    .bone(&name)
+                                    .with_context(|| format!("missing transformation bone {name}"))
+                            })
+                            .collect()
+                    },
+                    weapons,
+                )
+            })
+            .transpose()?,
+        walk_motion: motion(Walk),
         run_motion: motion(Run),
         turn_ticks: profile.turn_ticks,
     })
-}
-
-fn behavior(
-    source: &resonance_content::battle_action::EnemyBehavior,
-    model: Option<&resonance_battle::ModelDefinition>,
-    null_motions: &BTreeSet<u16>,
-) -> Result<Option<resonance_battle::EnemyBehavior>> {
-    use resonance_battle::EnemyBehavior;
-    use resonance_content::battle_action::EnemyBehavior as Source;
-    let motions = |aliases: &[(u16, u16)]| {
-        aliases
-            .iter()
-            .map(|&(clip, target)| {
-                let target = (!null_motions.contains(&target)).then_some(target);
-                ensure!(
-                    target.is_none_or(
-                        |clip| model.is_some_and(|model| model.motions.contains_key(&clip))
-                    ),
-                    "missing transformed enemy motion"
-                );
-                Ok((clip, target))
-            })
-            .collect::<Result<Vec<_>>>()
-    };
-    let id = |action: u8| EnemyChoiceId(usize::from(action));
-    let choices = |range: &std::ops::Range<u8>| id(range.start)..id(range.end);
-    let bones = |names: &[String]| -> Result<Vec<u16>> {
-        let model = model.context("enemy transformation requires a prepared body")?;
-        names
-            .iter()
-            .map(|name| {
-                model
-                    .skeleton
-                    .bone(name)
-                    .with_context(|| format!("missing transformation bone {name}"))
-            })
-            .collect()
-    };
-    Ok(Some(
-        super::normal::bind_variants!(source, Source => EnemyBehavior;
-            values []
-            records [
-                HealthRecoil { hp_percent, knockdown_immune, clear_pending_on_hit },
-                Retreat { hp_percent, after_ticks },
-                CarriedAnimationRate { slot, rate },
-                HealthStage {
-                    hp_percent, motion_aliases => motions(motion_aliases)?, release, initial_station,
-                    initial_actions => choices(initial_actions), final_actions => choices(final_actions),
-                },
-                ThreeStations {
-                    action => id(*action), rearm_ticks => u64::from(*rearm_ticks),
-                    stations, change_at => u32::from(*change_at),
-                },
-                Transformation {
-                    reveal_hp_percent, revealed_bones => bones(revealed_bones)?, reveal_armor,
-                    airborne_hp_percent, airborne_recover_in_air, airborne_walk_speed,
-                    airborne_motions => motions(airborne_motions)?, hover_height,
-                    initial_actions => choices(initial_actions), final_actions => choices(final_actions),
-                },
-                ReplaceWeapon {
-                    action => id(*action), hide_at => u32::from(*hide_at),
-                    replace_at => u32::from(*replace_at),
-                    source => {
-                        let model = model.context("enemy weapon replacement requires a prepared body")?;
-                        ensure!([source, destination].into_iter().all(|slot|
-                            model.weapons.iter().any(|weapon| weapon.slot == Some(*slot))
-                        ), "enemy weapon replacement has an unprepared slot");
-                        *source
-                    },
-                    destination, disabled_action => id(*disabled_action),
-                },
-                ModelParts { bone_scales => {
-                    let model = model.context("enemy part overrides require a prepared body")?;
-                    let mut scales = Vec::new();
-                    for (name, scale) in bone_scales {
-                        let bone = model.skeleton.bone(name)
-                            .with_context(|| format!("missing enemy part bone {name}"))?;
-                        scales.push((bone, [*scale; 3]));
-                    }
-                    scales
-                }},
-            ]
-            Source::ActionWeapons { .. } => return Ok(None),
-        ),
-    ))
 }

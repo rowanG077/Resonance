@@ -31,38 +31,29 @@ pub(in crate::battle_scenes::settings) fn holy_judgment(
     voice: &Voice<'_>,
 ) -> Result<SpellRecipe> {
     let image = source.executable.as_ref();
-    ensure!(
-        init == 0x41e9b0
-            && image.word(0x41ea08)? == 0x41eb90
-            && image.slice(0x41ed6e, 4)? == [0x66, 0x83, 0x7e, 0x36]
-            && image.slice(0x41ed75, 3)? == [0x6a, 3, 0xbf]
-            && image.slice(0x41edae, 3)? == [0x8d, 0x41, 70]
-            && image.slice(0x41eddc, 4)? == [0x66, 0x39, 0x56, 0x36]
-            && image.slice(0x41ee04, 6)? == [0xc7, 0x83, 0x94, 0x3a, 1, 0]
-            && image.slice(0x41ee7c, 4)? == [0x66, 0x39, 0x4e, 0x36]
-            && image.slice(0x41ee86, 5)? == [0xe8, 0xa5, 0xfa, 0xff, 0xff]
-            && image.slice(0x41eedf, 2)? == [0x6a, 90]
-            && image.word(0x41e95a)? == 0x8ea6bc
-            && handler == 0x8ea6bc + 24,
-        "Holy Judgment scene callback changed"
+    requirements!("Holy Judgment scene callback changed" =>
+        init == 0x41e9b0,
+        image.word(0x41ea08)? == 0x41eb90, image.matches(0x41ed6e, &[0x66, 0x83, 0x7e, 0x36])?,
+        image.matches(0x41ed75, &[0x6a, 3, 0xbf])?, image.matches(0x41edae, &[0x8d, 0x41, 70])?,
+        image.matches(0x41eddc, &[0x66, 0x39, 0x56, 0x36])?,
+        image.matches(0x41ee04, &[0xc7, 0x83, 0x94, 0x3a, 1, 0])?,
+        image.matches(0x41ee7c, &[0x66, 0x39, 0x4e, 0x36])?,
+        image.matches(0x41ee86, &[0xe8, 0xa5, 0xfa, 0xff, 0xff])?,
+        image.matches(0x41eedf, &[0x6a, 90])?, image.word(0x41e95a)? == 0x8ea6bc,
+        handler == 0x8ea6bc + 24
     );
     let tick = image.small(0x41ed72)?;
+    let voices = vec![
+        (tick, voice(image.word(0x41ed78)?)?),
+        (image.narrow(0x41edd8)?, voice(image.word(0x41ee0a)?)?),
+    ];
     let cutin = PatternCutin {
-        tick,
-        duration: 104,
-        hold_ticks: 71,
-        voices: vec![
-            (tick, voice(image.word(0x41ed78)?)?),
-            (image.narrow(0x41edd8)?, voice(image.word(0x41ee0a)?)?),
-        ],
         reveal: Some((
             image.narrow(0x41ee78)?,
             title(source, handler)?,
             image.byte(0x41eee0)?.into(),
         )),
-        deferred_notice: None,
-        enemy_portrait: None,
-        enemy_speaker: None,
+        ..portrait(tick, 104, 71, voices)
     };
     judgment(image, points, Some(cutin))
 }
@@ -98,9 +89,8 @@ pub(super) fn divine_judgment(
             (0x40fe5f, &[0x81, 0xe1, 7, 0, 0, 0x80]),
         ],
     )?;
-    ensure!(
-        points.len() == 16 && image.word(0x40fd0e)? == 235,
-        "Divine Judgment beam point count or second speaker changed"
+    requirements!("Divine Judgment beam point count or second speaker changed" =>
+        points.len() == 16, image.word(0x40fd0e)? == 235
     );
     let mut contacts = vec![PatternContact::new(2, 1, Some(0))];
     contacts.extend(
@@ -137,10 +127,7 @@ pub(super) fn divine_judgment(
                 except: crate::monsters::enemy_key(image.half(0x40f93f)?)?,
             }),
             // The party-only voice test explicitly admits the enemy Zelos.
-            enemy_speaker: Some(crate::monsters::enemy_key(half(
-                image.slice(0x40fd41, 2)?,
-                0,
-            )?)?),
+            enemy_speaker: Some(crate::monsters::enemy_key(image.half(0x40fd41)?)?),
         }),
         ..PatternSpell::new(PatternOrigin::SceneGround { toward_caster: 0. })
     };
@@ -156,20 +143,14 @@ pub(super) fn judgment(
 ) -> Result<SpellRecipe> {
     let holy = cutin.is_some();
     let (first, end, step, beam) = if holy {
-        (
-            image.narrow(0x41ef47)?,
-            image.narrow(0x41ef55)?,
-            image.narrow(0x41ef6a)?,
-            image.small(0x41f032)?,
-        )
+        (image.narrow(0x41ef47)?, 0x41ef55, 0x41ef6a, 0x41f032)
     } else {
-        (
-            image.small(0x41857c)?,
-            image.narrow(0x418584)?,
-            image.narrow(0x418597)?,
-            image.small(0x41865d)?,
-        )
+        (image.small(0x41857c)?, 0x418584, 0x418597, 0x41865d)
     };
+    native! { pe image;
+        narrow { end: end, step: step };
+        beam: small @ beam;
+    }
     let mut pattern = PatternSpell::new(CENTER);
     pattern.heading_offset = image.double_as_float(0x8829a8)?;
     pattern.cutin = cutin;
@@ -189,10 +170,7 @@ pub(super) fn judgment(
         pattern.startup_deferred = false;
     }
     let ticks = (first..end).step_by(step.into());
-    ensure!(
-        ticks.len() == points.len(),
-        "Judgment beam array does not match callback"
-    );
+    requirements!("Judgment beam array does not match callback" => ticks.len() == points.len());
     for (tick, &offset) in ticks.zip(points) {
         pattern.contacts.push(PatternContact {
             offset,
@@ -201,55 +179,4 @@ pub(super) fn judgment(
         });
     }
     Ok(SpellRecipe::FixedPattern(pattern))
-}
-
-pub(super) fn read(image: &PeImage, init: u32) -> Result<Option<PatternSpell>> {
-    let pattern = match init {
-        // Angel Feathers builds three velocity vectors on the callback stack.
-        0x417da0 => {
-            let mut pattern = PatternSpell::new(PatternOrigin::SceneCasterCenter);
-            pattern.startup_member = image.small(0x417e32)?;
-            let down = image.load_float(0x417ec1)?;
-            let forward = image.load_float(0x417ed0)?;
-            let right = image.load_float(0x417eeb)?;
-            let velocities = [
-                [image.load_float(0x417eb2)?, down, forward],
-                [image.load_float(0x417ee0)?, right, forward],
-                [right, down, forward],
-            ];
-            let ticks = image.small(0x417f02)?..image.small(0x417f0c)?;
-            let period = usize::from(image.byte(0x417f1b)?) + 1;
-            for (tick, velocity) in ticks.step_by(period).zip(velocities) {
-                pattern.contacts.push(PatternContact {
-                    aim: PatternAim::CasterAbove {
-                        center_height_scale: 2.,
-                        height_offset: image.load_double(0x417f4f)?,
-                    },
-                    velocity: Some(velocity),
-                    ..PatternContact::new(tick, 1, None)
-                });
-            }
-            pattern
-        }
-        // Corrine and Heart share a single returning projectile and model.
-        0x41a910 => {
-            let mut pattern = PatternSpell::new(PatternOrigin::SceneAboveTarget);
-            pattern.startup_member = image.small(0x41a9a7)?;
-            pattern.resident_banks = true;
-            pattern.contacts.push(PatternContact {
-                departure_animation: Some(resonance_content::battle_effect::ModelAnimation {
-                    model: 0,
-                    clip: 0,
-                    frame: 0.,
-                    rate: 0.5,
-                    repeat: true,
-                    blend_ticks: 4,
-                }),
-                ..PatternContact::new(image.small(0x41aa10)?, 1, None)
-            });
-            pattern
-        }
-        _ => return Ok(None),
-    };
-    Ok(Some(pattern))
 }

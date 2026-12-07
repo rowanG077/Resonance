@@ -142,7 +142,7 @@ pub(super) fn render(
     let Some(background) = art.panorama.as_mut() else {
         return;
     };
-    let Some(camera) = &state.get().events.world.field_camera else {
+    let Some(camera) = &state.events.world.field_camera else {
         return;
     };
     let Ok((view, projection)) = views.single() else {

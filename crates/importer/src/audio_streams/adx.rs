@@ -1,7 +1,9 @@
 //! Steam ADX streams retain their authored sample clock and loop boundaries.
 use crate::prelude::lookup;
+use crate::prelude::native;
 use anyhow::{Context, Result, ensure};
 use resonance_content::field_audio::speech::Clock;
+use resonance_content::requirements;
 use std::ops::Range;
 
 pub(super) struct Adx<'a> {
@@ -16,31 +18,24 @@ pub(super) struct Adx<'a> {
 impl<'a> Adx<'a> {
     /// Muted recordings need a validated clock and payload extent, without PCM.
     pub fn parse(bytes: &'a [u8]) -> Result<Self> {
-        ensure!(
-            bytes.len() >= 20 && bytes[..2] == [0x80, 0],
-            "invalid ADX header"
-        );
+        requirements!("invalid ADX header" => bytes.len() >= 20, bytes[..2] == [0x80, 0]);
         let start = usize::from(u16::from_be_bytes(bytes[2..4].try_into()?)) + 4;
         let clock = Clock {
             channels: u16::from(bytes[7]),
             sample_rate: u32::from_be_bytes(bytes[8..12].try_into()?),
             frames: u32::from_be_bytes(bytes[12..16].try_into()?),
         };
-        clock.validate()?;
+        clock.validate_speech()?;
         let encoding = bytes[4];
         let cutoff = u16::from_be_bytes(bytes[16..18].try_into()?);
-        let version = u16::from_be_bytes(bytes[18..20].try_into()?);
-        ensure!(
-            (2..=4).contains(&encoding)
-                && bytes[5..7] == [18, 4]
+        native!(version = u16::from_be_bytes(bytes[18..20].try_into()?) =>
+            (2..=4).contains(&encoding) && bytes[5..7] == [18, 4]
                 && matches!(version, 0x0300 | 0x0400 | 0x0500)
                 && u32::from(cutoff) < clock.sample_rate / 2,
-            "unsupported ADX profile"
-        );
+            "unsupported ADX profile");
         let minimum = if version == 0x0400 { 0x20 } else { 0x14 };
-        ensure!(
-            start >= minimum + 6 && bytes.get(start - 6..start) == Some(b"(c)CRI"),
-            "invalid ADX data offset"
+        requirements!("invalid ADX data offset" =>
+            start >= minimum + 6, bytes.get(start - 6..start) == Some(b"(c)CRI")
         );
         let header = &bytes[..start - 6];
         let mut history = [[0; 2]; 2];
@@ -75,11 +70,8 @@ impl<'a> Adx<'a> {
             return Ok(None);
         }
         let start = u32::from_be_bytes(row[8..12].try_into()?);
-        let end = u32::from_be_bytes(row[16..20].try_into()?);
-        ensure!(
-            start < end && end <= self.clock.frames,
-            "ADX loop outside recording"
-        );
+        native!(end = u32::from_be_bytes(row[16..20].try_into()?) =>
+            start < end && end <= self.clock.frames, "ADX loop outside recording");
         Ok(Some(start..end))
     }
 

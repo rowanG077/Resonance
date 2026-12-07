@@ -1,61 +1,47 @@
 //! Knowledge acquired about an encountered enemy; catalogue data stays in content.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MonsterKnowledge {
-    pub seen: bool,
-    pub scanned: bool,
-    pub weakness_known: bool,
-    pub resistance_known: bool,
-    pub drops: [bool; 2],
-    pub steal: bool,
-    pub location: bool,
-    /// Highest encountered repeat-battle variant, zero for the base statistics.
-    pub variant: u8,
+scene_state! {
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct MonsterKnowledge {
+        pub seen: bool = true,
+        pub scanned: bool,
+        pub weakness_known: bool,
+        pub resistance_known: bool,
+        pub drops: [bool; 2],
+        pub steal: bool,
+        pub location: bool,
+        /// Highest encountered repeat-battle variant, zero for the base statistics.
+        pub variant: u8,
+    }
 }
 
-impl Default for MonsterKnowledge {
-    fn default() -> Self {
-        Self {
-            seen: true,
-            scanned: false,
-            weakness_known: false,
-            resistance_known: false,
-            drops: [false; 2],
-            steal: false,
-            location: false,
-            variant: 0,
-        }
-    }
+// Script bit order differs from serialized field order. The very same
+// projection forms both the byte's source and its assignment targets.
+macro_rules! script_order {
+    ($entry:ident) => {
+        [
+            $entry.seen,
+            $entry.scanned,
+            $entry.drops[0],
+            $entry.drops[1],
+            $entry.steal,
+            $entry.location,
+            $entry.weakness_known,
+            $entry.resistance_known,
+        ]
+    };
 }
 
 impl MonsterKnowledge {
     /// Script bits describe discovery, scan, drops, steal, location and elemental knowledge.
     pub fn script_flags(&self) -> u8 {
-        [
-            self.seen,
-            self.scanned,
-            self.drops[0],
-            self.drops[1],
-            self.steal,
-            self.location,
-            self.weakness_known,
-            self.resistance_known,
-        ]
-        .into_iter()
-        .enumerate()
-        .fold(0, |flags, (bit, known)| flags | u8::from(known) << bit)
+        script_order!(self)
+            .into_iter()
+            .enumerate()
+            .fold(0, |flags, (bit, known)| flags | u8::from(known) << bit)
     }
     pub(crate) fn set_script_flags(&mut self, flags: u8) {
-        [
-            self.seen,
-            self.scanned,
-            self.drops[0],
-            self.drops[1],
-            self.steal,
-            self.location,
-            self.weakness_known,
-            self.resistance_known,
-        ] = std::array::from_fn(|bit| flags & (1 << bit) != 0);
+        script_order!(self) = std::array::from_fn(|bit| flags & (1 << bit) != 0);
     }
 }
 

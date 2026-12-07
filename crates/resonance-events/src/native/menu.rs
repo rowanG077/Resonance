@@ -43,11 +43,7 @@ impl NativeHost<'_> {
     pub(crate) fn queue_menu(&mut self, target: crate::menu::Target) -> Reply {
         require(self.world.menu_request.is_none(), "nested menu request")?;
         require(self.world.party.is_some(), "script menu requires a party")?;
-        let data = self
-            .resources
-            .menu_data
-            .as_ref()
-            .ok_or("menu data is not cooked")?;
+        let data = self.resources.rules().ok_or("menu data is not cooked")?;
         if let crate::menu::Target::Shop(id) = &target {
             require(data.world_map.shops.contains_key(id), "shop is not cooked")?;
         }

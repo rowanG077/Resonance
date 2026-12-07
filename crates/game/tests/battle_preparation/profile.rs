@@ -35,14 +35,14 @@ fn shared_combat_profile_follows_an_owner_without_a_native_role_across_weapon_sw
         profiles.member(&character(1))?.combat,
         profiles.member(&character(6))?.combat
     );
-    let session = SessionData::load(&files)?;
-    let mut menus = MenuData::load(&files)?;
+    let mut session = SessionData::load(&files)?;
+    let menus = Arc::make_mut(&mut session.rules);
     menus.items.get_mut(&item(2)).unwrap().category = symphonia_constants::ItemCategory::Dagger;
     let mut party = resonance_events::party::Party::new(&session, Default::default())?;
     let member = &mut party.members[0];
     for (weapon, short) in [(1, false), (2, true), (1, false)] {
         member.equipment[0] = Some(item(weapon));
-        let loadout = battle::party::loadout(&menus, member, &session)?;
+        let loadout = battle::party::loadout(member, &session)?;
         assert_eq!(loadout.attributes.dagger_reach, short);
         assert_eq!(loadout.attributes.normal_combo_limit, 4);
         assert_eq!(loadout.arte_chain_limit, Some(2));
@@ -53,7 +53,7 @@ fn shared_combat_profile_follows_an_owner_without_a_native_role_across_weapon_sw
 #[test]
 fn party_templates_use_prepared_hp_and_preserve_session_statistics() -> Result<()> {
     let files = files();
-    let recoil = battle::recoil::Parameters::load(&files)?;
+    let recoil = resonance_content::battle_rules::recoil(&files)?;
     let template = profile();
     for (max_hp, break_pressure) in [
         (1, 3),
@@ -70,20 +70,19 @@ fn party_templates_use_prepared_hp_and_preserve_session_statistics() -> Result<(
         session.equipment.stats.slash = 321;
         let mut ready = session.clone();
         battle::profile::apply(&recoil, &template, &mut ready)?;
-        assert_eq!(ready.guard.break_pressure, break_pressure);
-        assert_eq!(ready.guard.reduction, 75);
-        assert!(ready.guard.allow_airborne);
-        assert!(!ready.guard.auto_disabled);
-        assert_eq!(ready.hp, session.hp);
-        assert_eq!(ready.tp, session.tp);
-        assert_eq!(ready.equipment.stats, session.equipment.stats);
-        assert_eq!(ready.control, session.control);
-        assert!(ready.reaction.recover_in_air);
-        assert_eq!(
-            ready.reaction.profile.vertical,
-            resonance_battle::VerticalRecoil::Scale(0.75)
+        observe!("prepared guard";
+            ready.guard.break_pressure => break_pressure;
+            ready.guard.reduction => 75;
+            ready.guard.allow_airborne;
+            !ready.guard.auto_disabled;
+            ready.hp => session.hp;
+            ready.tp => session.tp;
+            ready.equipment.stats => session.equipment.stats;
+            ready.control => session.control;
+            ready.reaction.recover_in_air;
+            ready.reaction.profile.vertical => resonance_battle::VerticalRecoil::Scale(0.75);
+            ready.reaction.profile.clear_pending;
         );
-        assert!(ready.reaction.profile.clear_pending);
     }
     let mut changed = profile();
     changed.traits = battle_profile::ProfileTraits {
@@ -100,7 +99,7 @@ fn party_templates_use_prepared_hp_and_preserve_session_statistics() -> Result<(
 
 #[test]
 fn authored_information_is_applied_without_clearing_learned_knowledge() -> Result<()> {
-    let recoil = battle::recoil::Parameters::load(&files())?;
+    let recoil = resonance_content::battle_rules::recoil(&files())?;
     let mut template = profile();
     template.traits.initial_weakness_known = true;
     let mut ready = actor();
@@ -129,7 +128,7 @@ fn condition_profiles_compose_saved_and_gear_layers_but_cannot_freeze_actors() -
     });
     let files = files();
     battle::profile::apply(
-        &battle::recoil::Parameters::load(&files)?,
+        &resonance_content::battle_rules::recoil(&files)?,
         &template,
         &mut owner,
     )?;
@@ -155,7 +154,7 @@ fn condition_profiles_compose_saved_and_gear_layers_but_cannot_freeze_actors() -
         let before = owner.conditions.clone();
         assert!(
             battle::profile::apply(
-                &battle::recoil::Parameters::load(&files)?,
+                &resonance_content::battle_rules::recoil(&files)?,
                 &invalid,
                 &mut owner
             )

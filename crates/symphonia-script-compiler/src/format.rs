@@ -1,12 +1,9 @@
 use crate::{
-    Checked, Location, SourceResolver,
+    Checked, SourceResolver,
     scenario::Source,
-    syntax::{Cursor, Kind, Token, lex},
+    syntax::{Cursor, ESCAPES, Kind, Token, lex},
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fmt::Write,
-};
+use std::{borrow::Cow, collections::BTreeMap, fmt::Write};
 use symphonia_script::message::TextEncoding;
 
 /// Normalize indentation and spacing while preserving every comment and text
@@ -29,88 +26,43 @@ pub fn format_modules(
     sources: &impl SourceResolver,
 ) -> Checked<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
-    let mut scenarios = BTreeSet::new();
-    let mut fragments = Vec::new();
-    for module in modules {
-        if scenarios.contains(module) {
-            continue;
-        }
-        let source = sources
-            .original_source(module)
-            .ok_or_else(|| Location::start(module).error("module not found"))?;
-        let tokens = lex(module, source)?;
-        let mut input = Cursor::new(&tokens);
-        if !input.token().is("script") {
-            fragments.push(input.at().clone());
-            continue;
-        }
-        if input.authored_entry()?.is_some() {
-            result.insert(module.clone(), render(&tokens, false));
-        } else {
-            scenarios.insert(module.clone());
-            // Resolve message names against the selected table, but never
-            // write a joined translation back into the shared script.
-            let tokens = if crate::message_separator(source.as_bytes()).is_some() {
-                lex(module, sources.source(module).unwrap_or(source))?
-            } else {
-                tokens
-            };
-            Source::from_modules(module, tokens, sources, |id| {
-                scenarios.insert(id);
-            })?
-            .validate_syntax()?;
-        }
-    }
-    for at in fragments {
-        if !scenarios.contains(&at.file) {
-            return at.reject("expected a script header or a part included by a selected scenario");
-        }
-    }
-    // Render the original files, preserving directives and comments.
-    for id in scenarios {
-        let tokens = lex(
-            &id,
-            sources
-                .original_source(&id)
-                .expect("resolved scenario source"),
-        )?;
-        result.insert(id, render(&tokens, true));
-    }
+    crate::compile::prepare_sources(modules, sources, Some(&mut result))?;
     Ok(result)
 }
 
-fn render(tokens: &[Token], scenario: bool) -> String {
+pub(crate) fn render(tokens: &[Token], scenario: bool) -> String {
     let mut output = String::new();
     let mut indent = 0usize;
     let mut parentheses = 0usize;
     let mut brackets = 0usize;
     let mut screen_angles = 0usize;
-    let mut previous = String::new();
+    let mut previous = Cow::Borrowed("");
     let mut after_operand = false;
     let mut after_prefix = false;
     let mut line_start = true;
     for (index, token) in tokens.iter().enumerate() {
-        let text = match &token.kind {
+        let spelling = match &token.kind {
             Kind::End => break,
-            Kind::Word(v) | Kind::Number(v) | Kind::Symbol(v) | Kind::Comment(v) => v.clone(),
-            Kind::Text(v) => quote(v),
-            Kind::Bytes(bytes, encoding) => quote_bytes(bytes, *encoding),
+            Kind::Word(v) | Kind::Number(v) | Kind::Comment(v) => Cow::Borrowed(v.as_str()),
+            Kind::Symbol(v) => Cow::Borrowed(*v),
+            Kind::Text(v) => Cow::Owned(quote(v)),
+            Kind::Bytes(bytes, encoding) => Cow::Owned(quote_bytes(bytes, *encoding)),
         };
+        let text = spelling.as_ref();
         if text == "}" {
             indent = indent.saturating_sub(1);
         }
         if line_start {
             output.push_str(&"    ".repeat(indent));
-            line_start = false;
         }
         if matches!(token.kind, Kind::Comment(_)) {
             if !output.is_empty() && !output.ends_with([' ', '\n']) {
                 output.push(' ');
             }
-            output.push_str(&text);
+            output.push_str(text);
             output.push('\n');
             line_start = true;
-            previous.clear();
+            previous = Cow::Borrowed("");
             continue;
         }
         // Preserve page and control breaks within a long message declaration.
@@ -125,77 +77,68 @@ fn render(tokens: &[Token], scenario: bool) -> String {
         {
             output.push_str("\n        ");
         }
-        let sign = scenario && matches!(text.as_str(), "+" | "-" | "++" | "--");
-        let postfix = sign && after_operand && matches!(text.as_str(), "++" | "--");
+        let sign = scenario && matches!(text, "+" | "-" | "++" | "--");
+        let postfix = sign && after_operand && matches!(text, "++" | "--");
         // The comma in a Screen<Request, Reply> declaration is part of the type.
         let opening = !scenario && text == "<" && (previous == "Screen" || screen_angles > 0);
-        let closing = screen_angles > 0 && matches!(text.as_str(), ">" | ">>");
+        let closing = screen_angles > 0 && matches!(text, ">" | ">>");
         let tight_before = opening
             || closing
             || postfix
-            || matches!(text.as_str(), ";" | "," | ")" | "]" | "::" | "." | ":")
+            || matches!(text, ";" | "," | ")" | "]" | "::" | "." | ":")
             || text == "("
-                && !matches!(previous.as_str(), "if" | "while" | "match" | "for")
+                && !matches!(previous.as_ref(), "if" | "while" | "match" | "for")
                 && (!scenario
-                    || after_operand && !matches!(previous.as_str(), "if_false" | "case" | "when"))
-            || text == "[" && !matches!(previous.as_str(), "=" | ":" | "return");
+                    || after_operand && !matches!(previous.as_ref(), "if_false" | "case" | "when"))
+            || text == "[" && !matches!(previous.as_ref(), "=" | ":" | "return");
         // Keep adjacent unary signs separate so they cannot lex as ++ or --.
         let tight_after = screen_angles > 0 && previous == "<"
             || after_prefix && !sign
-            || matches!(previous.as_str(), "(" | "[" | "::" | "." | "!" | "~" | "");
+            || matches!(previous.as_ref(), "(" | "[" | "::" | "." | "!" | "~" | "");
         if !tight_before && !tight_after && !output.ends_with([' ', '\n']) {
             output.push(' ');
         }
-        output.push_str(&text);
-        match text.as_str() {
+        output.push_str(text);
+        match text {
             "<" if opening => screen_angles += 1,
             ">" | ">>" if closing => screen_angles = screen_angles.saturating_sub(text.len()),
             "(" => parentheses += 1,
             ")" => parentheses -= 1,
             "[" => brackets += 1,
             "]" => brackets -= 1,
+            "{" => indent += 1,
+            _ => {}
+        }
+        let grouping = parentheses + brackets;
+        let following = &tokens[index + 1..];
+        line_start = match text {
+            // Keep a single literal field inline unless it has a trailing comma.
             "{" => {
-                indent += 1;
-                // Keep a single literal field inline unless it has a trailing comma.
-                let inline = !scenario
-                    && matches!(&tokens[index + 1..], [field, colon, value, close, ..]
+                scenario
+                    || !matches!(following, [field, colon, value, close, ..]
                         if matches!(field.kind, Kind::Word(_)) && colon.is(":") && close.is("}")
                             && (matches!(value.kind, Kind::Text(_) | Kind::Number(_))
-                                || value.is("true") || value.is("false")));
-                if !inline {
-                    output.push('\n');
-                    line_start = true;
-                }
+                                || value.is("true") || value.is("false")))
             }
-            "}" => {
-                let next = tokens.get(index + 1);
-                if !next.is_some_and(|t| t.is(";") || t.is(",") || t.is(")") || t.is("else")) {
-                    output.push('\n');
-                    line_start = true;
-                }
-            }
-            ";" if parentheses == 0 && brackets == 0 => {
-                output.push('\n');
-                line_start = true;
-            }
-            "," if parentheses == 0 && brackets == 0 && screen_angles == 0 => {
-                output.push('\n');
-                line_start = true;
-            }
-            ":" if scenario && parentheses == 0 && brackets == 0 => {
-                output.push('\n');
-                line_start = true;
-            }
-            _ => {}
+            "}" => !following
+                .first()
+                .is_some_and(|t| t.is(";") || t.is(",") || t.is(")") || t.is("else")),
+            ";" => grouping == 0,
+            "," => grouping == 0 && screen_angles == 0,
+            ":" => scenario && grouping == 0,
+            _ => false,
+        };
+        if line_start {
+            output.push('\n');
         }
         after_prefix = sign && !after_operand;
         after_operand = postfix
-            || matches!(text.as_str(), ")" | "]")
+            || matches!(text, ")" | "]")
             || matches!(
                 token.kind,
                 Kind::Word(_) | Kind::Number(_) | Kind::Text(_) | Kind::Bytes(..)
-            ) && (previous == "::" || !matches!(text.as_str(), "argument" | "push"));
-        previous = text;
+            ) && (previous == "::" || !matches!(text, "argument" | "push"));
+        previous = spelling;
     }
     while output.ends_with([' ', '\n']) {
         output.pop();
@@ -210,14 +153,12 @@ fn render(tokens: &[Token], scenario: bool) -> String {
 
 fn quote(value: &str) -> String {
     let mut text = String::from("\"");
-    for character in value.chars() {
-        match character {
-            '\n' => text.push_str("\\n"),
-            '\r' => text.push_str("\\r"),
-            '\t' => text.push_str("\\t"),
-            '\\' => text.push_str("\\\\"),
-            '"' => text.push_str("\\\""),
-            character => text.push(character),
+    for ch in value.chars() {
+        if let Some((code, _)) = ESCAPES.iter().find(|(_, literal)| *literal == ch) {
+            text.push('\\');
+            text.push(*code);
+        } else {
+            text.push(ch);
         }
     }
     text.push('"');

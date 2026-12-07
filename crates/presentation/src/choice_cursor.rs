@@ -93,8 +93,7 @@ mod tests {
 
     #[test]
     fn dialogue_coordinates_preserve_the_original_cursor_size_and_rounding() {
-        assert_eq!(drawing_y(375.), 350.);
-        assert_eq!(drawing_y(68.), 63.);
+        resonance_content::observe!(drawing_y(375.) => 350., drawing_y(68.) => 63.);
         let rect = overlay_rect([203., 358., 235., 390.]);
         assert_eq!(rect[2] - rect[0], 32.);
         assert!((rect[3] - rect[1] - 32. * 480. / 448.).abs() < 0.0001);

@@ -2,20 +2,24 @@ use super::*;
 use crate::{
     ActionId, ActionRate, Activity, AttackPose, BattleClock, BattleFrame, BattleInput, Control,
     ControlInput, ModelDefinition, ModelRequest, OverLimit, PreparedBattle, PreparedTechnique,
-    RecoveryBenefit, RecoveryTargets, ResourceId, Side, Sound, SpellSlot, TechniqueId,
-    TechniqueTarget, WeaponSlot,
+    RecoveryBenefit, RecoveryTargets, Side, Sound, SpellSlot, TechniqueId, TechniqueTarget,
+    WeaponSlot,
     tests::{
-        action_request, assert_cue, assign_action, attack_pose, cast_mut, counted_techniques, heal,
-        model_definition, models, recovery, step_idle,
+        action_request, assert_cue, assign_action, attack_pose, cast_mut, count_cues,
+        counted_techniques, cue_values, heal, model_definition, models, recovery,
     },
 };
+use resonance_content::{observe, scenarios};
 
 use crate::{
     Activity::{Approaching, Guarding, Idle, Recovering},
     Control::{Auto, Manual, SemiAuto},
     tests::{
         self,
-        scenario::Step::{self, Hold, Input, Interrupt, Pause, Start, Tick, Wait},
+        scenario::{
+            Step::{self, Hold, Interrupt, Pause, Start, Tick, Wait},
+            commands,
+        },
     },
 };
 use std::iter::repeat_n;
@@ -47,23 +51,18 @@ const UNAFFORDABLE: Cue = Cue::Rejected {
 };
 const BEGIN: Step = Start(CASTER.0, CAST.0, TARGET.0);
 
-#[track_caller]
-fn assert_cast_use(battle: &Battle, tp: u16, count: u16) {
-    assert_eq!(battle.actors[0].tp, tp);
-    assert_eq!(battle.technique_uses(CASTER, BASE_TECHNIQUE), Some(count));
+impl Battle {
+    /// Observe payment and training together across release, interruption and storage.
+    fn spell_account(&self) -> (u16, u16) {
+        (
+            self.actors[CASTER].tp,
+            self.technique_uses(CASTER, BASE_TECHNIQUE).unwrap(),
+        )
+    }
 }
-
 impl BattleFrame {
     fn casting_cues(&self) -> impl Iterator<Item = (ActorId, ActionKey, CastPhase)> + '_ {
-        self.cues.iter().filter_map(|cue| match *cue {
-            Cue::Casting {
-                actor,
-                action,
-                phase,
-                ..
-            } => Some((actor, action, phase)),
-            _ => None,
-        })
+        cue_values!(self.cues, Cue::Casting {actor, action, phase, ..} => (*actor, *action, *phase))
     }
 
     fn casting_actions(&self, phase: CastPhase) -> impl Iterator<Item = ActionKey> + '_ {
@@ -77,21 +76,14 @@ impl BattleFrame {
     }
 
     fn cast_source(&self) -> (ActionId, ActionId) {
-        self.cues
-            .iter()
-            .find_map(|cue| match cue {
-                Cue::Released {
-                    action,
-                    parent: Some(parent),
-                    ..
-                } => Some((*action, *parent)),
-                _ => None,
-            })
-            .expect("released scene with parent")
+        cue_values!(self.cues, Cue::Released {action, parent: Some(parent), ..}
+            => (*action, *parent))
+        .next()
+        .expect("released scene with parent")
     }
 
     fn release_count(&self) -> usize {
-        self.count_cues(|cue| matches!(cue, Cue::Released { .. }))
+        count_cues!(self.cues, Cue::Released { .. })
     }
     fn has_phase(&self, phase: CastPhase) -> bool {
         self.casting_actions(phase).next().is_some()
@@ -117,15 +109,6 @@ fn release_definition(prepared: &mut PreparedBattle) -> &mut crate::PreparedSpel
     Arc::make_mut(&mut casting_definition(prepared).release)
 }
 
-fn cast_announcement(source: ActionId, phase: CastPhase) -> Cue {
-    Cue::Casting {
-        source: Some(source),
-        actor: CASTER,
-        action: CAST,
-        phase,
-    }
-}
-
 fn caster_model(
     motions: impl IntoIterator<Item = (u16, f32)>,
     cast: Option<u16>,
@@ -136,19 +119,12 @@ fn caster_model(
     model.reactions.cast = cast;
     model
 }
-fn install_caster(battle: &mut Battle, model: ModelDefinition) -> Result<()> {
-    let mut bodies = vec![None; battle.actors.len()];
-    bodies[0] = Some(Arc::new(model));
-    battle.set_models(models(battle.actors(), bodies)?);
-    Ok(())
-}
-
 fn battle(control: Control, duration: u16, tp: u16) -> Battle {
     prepared_cast(control, duration, tp).finish().unwrap()
 }
 
 fn casting_definition(prepared: &mut PreparedBattle) -> &mut crate::CastingDefinition {
-    cast_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]))
+    cast_mut(prepared.action_mut(CAST.0))
 }
 
 fn scene_release(cast: &mut crate::CastingDefinition) {
@@ -174,13 +150,23 @@ fn casting_technique(action: ActionKey, catalogue: u16) -> PreparedTechnique {
 }
 
 fn prepared_cast(control: Control, duration: u16, tp: u16) -> PreparedBattle {
+    cast_party(control, duration, tp, [])
+}
+
+fn cast_party<const N: usize>(
+    control: Control,
+    duration: u16,
+    tp: u16,
+    others: [Actor; N],
+) -> PreparedBattle {
     let mut action = tests::cast(u32::from(duration), 7);
     cast_mut(&mut action).recovery = 90;
     let mut actor = tests::actor(Side::Party);
     actor.control = control;
     actor.tp = tp;
     actor.equipment.max_tp = 100;
-    let mut prepared = tests::prepare_actors(vec![actor, tests::actor(Side::Enemy)], 1);
+    let actors = [actor, Side::Enemy.into()].into_iter().chain(others);
+    let mut prepared = tests::prepare_actors(actors, 1);
     assert_eq!(prepared.resources.actions.insert(action), CAST);
     prepared.resources.actor_setup[0]
         .techniques
@@ -188,37 +174,98 @@ fn prepared_cast(control: Control, duration: u16, tp: u16) -> PreparedBattle {
     prepared
 }
 
-fn with_extra_enemy(prepared: PreparedBattle) -> Result<Battle> {
+impl PreparedBattle {
+    /// A substitution starts with the same chant and release, but has its own cost and training.
+    fn spell_variant(
+        &mut self,
+        key: ActionKey,
+        catalogue: u16,
+        cost: u16,
+    ) -> &mut crate::CastingDefinition {
+        let mut action = self.resources.actions[CAST].as_ref().clone();
+        action.tp_cost = cost;
+        assert_eq!(self.resources.actions.insert(action), key);
+        self.resources.actor_setup[CASTER]
+            .techniques
+            .push(casting_technique(key, catalogue));
+        cast_mut(self.action_mut(key.0))
+    }
+}
+
+fn cast_traits(prepared: &mut PreparedBattle, actor: ActorId) -> &mut crate::TechniqueCapabilities {
+    &mut prepared
+        .resources
+        .technique_mut(actor.index(), CAST)
+        .capabilities
+}
+
+// Rebuild the roster so targeting, contribution slots and dead actors are
+// initialized by the usual preparation path, including any changes in order.
+fn extend_roster(
+    prepared: PreparedBattle,
+    side: Side,
+    setup: crate::ActorSetup,
+    replace: Option<usize>,
+) -> Result<PreparedBattle> {
     let mut actors: Vec<_> = prepared
         .actors
         .into_iter()
         .zip(prepared.resources.actor_setup)
         .collect();
-    actors.push((tests::actor(Side::Enemy), Default::default()));
-    PreparedBattle::new(actors, prepared.resources.actions, 1)?.finish()
+    let last = actors.len();
+    actors.push((side.into(), setup));
+    if let Some(slot) = replace {
+        actors.swap(slot, last);
+    }
+    PreparedBattle::new(actors, prepared.resources.actions, 1)
 }
 
-fn action_input(actor: ActorId, action: ActionKey, target: ActorId) -> BattleInput {
-    action_request(actor.0, action, target.0).into()
+fn with_extra_enemy(prepared: PreparedBattle) -> Result<Battle> {
+    extend_roster(prepared, Side::Enemy, Default::default(), None)?.finish()
 }
 
-fn held(actor: ActorId, guard: bool, technique: bool) -> BattleInput {
-    let mut input = ControlInput::neutral(actor);
-    input.guard.held = guard;
-    input.technique.held = technique;
-    input.into()
+fn enemy_caster(prepared: &mut PreparedBattle) {
+    prepared.actors[0].side = Side::Enemy;
+    prepared.actors[1].side = Side::Party;
+    prepared.resources.actor_setup[0].techniques.clear();
+    assign_action(prepared, 0, CAST);
+}
+
+// Inputs are sampled for each owner before any caster advances.
+#[derive(Clone, Copy, Debug)]
+enum Buttons {
+    Neutral,
+    Guard,
+    Tech,
+    GuardTech,
+    Delay,
+    Store(bool),
+    Attack(bool),
+}
+use Buttons::*;
+
+impl Buttons {
+    fn for_actor(self, actor: ActorId) -> BattleInput {
+        let mut sample = ControlInput::neutral(actor);
+        sample.guard.held = matches!(self, Guard | GuardTech);
+        sample.technique.held = matches!(self, Tech | GuardTech | Store(_));
+        sample.delay_spell.held = matches!(self, Delay);
+        if let Store(pressed) | Attack(pressed) = self {
+            sample.attack.held = true;
+            sample.attack.pressed = pressed;
+        }
+        sample.into()
+    }
+}
+
+impl From<Buttons> for BattleInput {
+    fn from(buttons: Buttons) -> Self {
+        buttons.for_actor(CASTER)
+    }
 }
 
 fn request() -> BattleInput {
-    action_input(CASTER, CAST, TARGET)
-}
-
-fn caster_motion(battle: &Battle) -> crate::MainMotionObservation {
-    battle
-        .models()
-        .unwrap()
-        .main_motion_observation(CASTER)
-        .unwrap()
+    CASTER.request(CAST, TARGET).into()
 }
 
 #[test]
@@ -234,17 +281,12 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> Result<()> 
         current: Some(TechniqueId(2)),
         airborne: false,
     };
-    assert_eq!(
-        learner.member.select_after_count(attempt, |_| true, || 0)?,
-        Some(TechniqueId(1))
-    );
+    observe!(learner.select_after_count(attempt, |_| true, || 0)? => Some(TechniqueId(1)));
     for (available, requires_overlimit) in [(false, false), (true, false), (true, true)] {
         let mut prepared = prepared_cast(Manual, 1, 7);
         prepared.resources.actor_setup[0].techniques[0].catalogue = TechniqueId(2);
         if available {
-            let mut learned = prepared.resources.actions[CAST].as_ref().clone();
-            learned.tp_cost = 9;
-            let cast = cast_mut(&mut learned);
+            let cast = prepared.spell_variant(ALTERNATE, 1, 9);
             cast.recovery = 3;
             let spell = Arc::make_mut(&mut cast.release);
             spell.projectiles.clear();
@@ -257,20 +299,12 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> Result<()> 
                     duration: Some(30),
                 },
             )];
-            let learned = prepared.resources.actions.insert(learned);
-            assert_eq!(learned, ALTERNATE);
-            let mut technique = casting_technique(learned, 1);
-            technique.capabilities.target = TechniqueTarget::Ally;
-            technique.capabilities.requires_overlimit = requires_overlimit;
-            prepared.resources.actor_setup[0].techniques.push(technique);
+            let caps = &mut prepared.resources.technique_mut(0, ALTERNATE).capabilities;
+            caps.target = TechniqueTarget::Ally;
+            caps.requires_overlimit = requires_overlimit;
         }
         let mut battle = prepared
-            .with_camera(crate::CameraDefinition {
-                leader: CASTER,
-                stage_pitch: 0.,
-                auto_zoom: false,
-                yaw_limits: None,
-            })?
+            .with_camera(crate::CameraDefinition::fixture(false))?
             .with_technique_learning_members(vec![learner.clone()])?
             .finish()?;
         battle.actors[1].overlimit = OverLimit::active(1000)?;
@@ -331,7 +365,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> Result<()> 
                     assert_ne!(frame.camera, camera);
                     let remaining = battle.timed_hold_remaining();
                     battle.frame_command_menu()?;
-                    let paused = battle.step_paused()?;
+                    let paused = battle.play(Pause)?;
                     assert_eq!(paused.camera, frame.camera);
                     assert_eq!(battle.timed_hold_remaining(), remaining);
                     assert_eq!(battle.ledger.elapsed_ticks, elapsed + tick);
@@ -345,15 +379,14 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> Result<()> 
                 assert_eq!(releases, [ALTERNATE]);
             }
         }
-        assert_eq!(releases, [expected]);
-        assert_eq!(residents, 1);
-        assert_eq!(battle.actors[0].tp, if available { 7 } else { 0 });
-        assert_eq!(
-            battle.actors[0].casting_state.previous_spell,
-            Some(expected)
+        observe!(
+            releases => [expected],
+            residents => 1,
+            battle.actors[0].tp => if available { 7 } else { 0 },
+            battle.actors[0].casting_state.previous_spell => Some(expected),
+            !battle.is_diagnostic(),
+            battle.technique_uses(CASTER, TechniqueId(2)) => Some(50),
         );
-        assert!(!battle.is_diagnostic());
-        assert_eq!(battle.technique_uses(CASTER, TechniqueId(2)), Some(50));
         let learned = battle.technique_acquisitions();
         let current = battle.current_techniques(CASTER);
         let base = TechniqueId(2);
@@ -405,7 +438,7 @@ fn incantations_follow_the_remaining_cast_clock_and_skip_short_casts() {
         assert!(incantations(&started).next().is_none());
         let mut spoken = Vec::new();
         for update in 1..=50 {
-            let paused = battle.step_paused().unwrap();
+            let paused = battle.play(Pause).unwrap();
             assert!(incantations(&paused).next().is_none());
             let frame = battle.idle().unwrap();
             spoken.extend(incantations(&frame).map(|phase| (update, phase)));
@@ -433,11 +466,7 @@ fn casting_advances_through_local_hit_stop_but_menu_holds_the_cast() {
     let started = battle.play(BEGIN).unwrap();
     assert!(started.has_phase(CastPhase::Started));
     assert!(!started.has_phase(CastPhase::Chanting));
-    let start_pose = started
-        .model_requests
-        .iter()
-        .any(|request| matches!(request, ModelRequest::Play { motion, .. } if motion.clip == 0));
-    assert!(start_pose);
+    assert_cue!(started.model_requests, ModelRequest::Play { motion, .. } if motion.clip == 0);
     let mut poses = vec![0];
     let mut pulses = Vec::new();
     let initial = cast_remaining(&battle);
@@ -467,11 +496,11 @@ fn casting_advances_through_local_hit_stop_but_menu_holds_the_cast() {
         if update <= 2 {
             continue;
         }
-        for request in &frame.model_requests {
-            if let ModelRequest::Play { motion, .. } = request {
-                poses.push(update);
-                assert_eq!(u32::from(motion.clip), update);
-            }
+        for clip in
+            cue_values!(frame.model_requests, ModelRequest::Play { motion, .. } => motion.clip)
+        {
+            poses.push(update);
+            assert_eq!(u32::from(clip), update);
         }
         assert!(!frame.has_phase(CastPhase::Started));
         releases += frame.release_count();
@@ -483,15 +512,12 @@ fn casting_advances_through_local_hit_stop_but_menu_holds_the_cast() {
     let mut ordinary = self::battle(Auto, 1000, CASTER_TP);
     let mut hasted = self::battle(Auto, 1000, CASTER_TP);
     hasted.actors[0].haste = ActionRate::new(20, 1800);
-    ordinary.step(request()).unwrap();
-    hasted.step(request()).unwrap();
+    ordinary.play(BEGIN).unwrap();
+    hasted.play(BEGIN).unwrap();
     for _ in 0..20 {
         let normal = ordinary.idle().unwrap();
         let fast = hasted.idle().unwrap();
-        assert_eq!(
-            normal.has_phase(CastPhase::Chanting),
-            fast.has_phase(CastPhase::Chanting)
-        );
+        observe!(normal.has_phase(CastPhase::Chanting) => fast.has_phase(CastPhase::Chanting));
     }
     assert_eq!(cast_remaining(&ordinary) - cast_remaining(&hasted), 4);
     assert_eq!(hasted.actors[0].haste.remaining(), 1779);
@@ -500,7 +526,7 @@ fn casting_advances_through_local_hit_stop_but_menu_holds_the_cast() {
 fn start_cast(battle: &mut Battle) -> ActionId {
     let mut cues = Vec::new();
     battle
-        .start(action_request(0, CAST, 1), &mut cues)
+        .start(CASTER.request(CAST, TARGET), &mut cues)
         .expect("casting admission");
     match cues.as_slice() {
         [Cue::Started { action, .. }] => *action,
@@ -519,18 +545,14 @@ fn release_survives_forgetting_then_interruption_and_counts_and_pays_once() -> R
     let first = battle.play(BEGIN)?;
     assert!(matches!(battle.activity(CASTER), Activity::Casting { .. }));
     battle.forget_technique(CASTER, CAST)?;
-    assert_eq!(
-        battle.technique_is_current(CASTER, BASE_TECHNIQUE),
-        Some(false)
-    );
+    observe!(battle.technique_is_current(CASTER, BASE_TECHNIQUE) => Some(false));
     let frame = if first.release_count() > 0 {
         first
     } else {
         battle.idle_until(199, |_, frame| frame.release_count() > 0)?
     };
-    assert_eq!(frame.release_count(), 1);
-    assert_cast_use(&battle, 40, 50);
-    battle.step_interrupt(ActionId(1))?;
+    observe!(frame.release_count() => 1, battle.spell_account() => (40, 50));
+    battle.play(Interrupt(ActionId(1)))?;
     assert!(battle.primary_active());
     battle.actors[0].equipment.casting.reducer = true;
     assert_eq!(
@@ -539,8 +561,7 @@ fn release_survives_forgetting_then_interruption_and_counts_and_pays_once() -> R
         "a released spell keeps its repeat discount after caster interruption"
     );
     battle.expect_no_release(120)?;
-    assert_cast_use(&battle, 40, 50);
-    assert!(!battle.primary_active());
+    observe!(battle.spell_account() => (40, 50), !battle.primary_active());
     Ok(())
 }
 
@@ -552,7 +573,7 @@ fn interruption_before_release_does_not_pay_or_record_a_use() -> Result<()> {
     battle.play(Wait(5))?;
     battle.play(Interrupt(ActionId(1)))?;
     battle.expect_no_release(100)?;
-    assert_cast_use(&battle, 47, 49);
+    assert_eq!(battle.spell_account(), (47, 49));
     Ok(())
 }
 
@@ -581,7 +602,7 @@ fn battle_event_clears_released_spells_and_return_cancels_the_held_cast() -> Res
         let pending_projectiles: Vec<_> = battle.projectiles.keys().copied().collect();
         let hp = battle.actors[1].hp;
         let tp = battle.actors[0].tp;
-        battle.step_paused()?;
+        battle.play(Pause)?;
         let cues = battle.clear_event_effects()?;
         assert!(cues.contains(&Cue::ClearEffects));
         for action in pending_spells {
@@ -590,14 +611,13 @@ fn battle_event_clears_released_spells_and_return_cancels_the_held_cast() -> Res
         for projectile in pending_projectiles {
             assert!(cues.contains(&Cue::ProjectileExpired { projectile }));
         }
-        assert!(battle.volleys.is_empty());
-        assert!(battle.projectiles.is_empty());
-        assert_eq!(
-            battle.runtime[0].task().action().map(|(id, _)| *id),
-            actor_action
+        observe!(
+            battle.volleys.is_empty(),
+            battle.projectiles.is_empty(),
+            battle.runtime[0].task().action().map(|(id, _)| *id) => actor_action,
         );
         for _ in 0..30 {
-            battle.step_paused()?;
+            battle.play(Pause)?;
         }
         battle.resume_event_combat(&formation)?;
         assert!(battle.runtime[0].task().action().is_none());
@@ -606,8 +626,7 @@ fn battle_event_clears_released_spells_and_return_cancels_the_held_cast() -> Res
         battle.trace(repeat_n((Tick, (true, 0)), 120), |_, f| {
             (f.projectiles.is_empty(), f.release_count())
         })?;
-        assert_eq!(battle.actors[1].hp, hp);
-        assert_eq!(battle.actors[0].tp, tp);
+        observe!(battle.actors[1].hp => hp, battle.actors[0].tp => tp);
     }
     Ok(())
 }
@@ -624,36 +643,26 @@ fn recovery_pauses_with_the_menu_and_expires() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn unaffordable_cast_is_rejected_at_admission() {
-    let mut battle = battle(Manual, 1, 6);
-    let frame = battle.play(BEGIN).unwrap();
-    assert!(frame.cues.contains(&UNAFFORDABLE));
-    assert!(frame.actions.is_empty());
-    assert_eq!(battle.actors[0].tp, 6);
+commands! {
+    unaffordable_cast_is_rejected_at_admission(b[CASTER] = battle(Manual, 1, 6)) {
+        BEGIN [owner] -> frame => [
+            frame.cues.contains(&UNAFFORDABLE), frame.actions.is_empty(), owner.tp => 6,
+        ];
+    }
 }
 
 fn assert_cast_release(battle: &mut Battle, first: BattleFrame, expected: ActionKey) -> Result<()> {
     use CastPhase::{Released, Started};
-    let mut phases = vec![];
-    let mut releases = 0;
-    let mut observe = |frame: &BattleFrame| {
-        phases.extend(
-            frame
-                .casting_cues()
-                .filter_map(|(_, action, phase)| match phase {
-                    Started | Released => Some((phase, action)),
-                    _ => None,
-                }),
-        );
-        releases += frame.release_count();
-    };
-    observe(&first);
-    for _ in 0..140 {
-        observe(&battle.idle()?);
-    }
-    assert_eq!(phases, [(Started, expected), (Released, expected)]);
-    assert_eq!(releases, 1);
+    let mut cues = first.cues;
+    cues.extend(battle.record([Wait(140)])?);
+    let phases: Vec<_> = cue_values!(cues,
+        Cue::Casting { action, phase: phase @ (Started | Released), .. } => (*phase, *action)
+    )
+    .collect();
+    observe!(
+        phases => [(Started, expected), (Released, expected)],
+        count_cues!(cues, Cue::Released { .. }) => 1,
+    );
     Ok(())
 }
 
@@ -680,116 +689,86 @@ fn spell_admission_and_payment_share_repeat_and_physical_modifiers() -> Result<(
     Ok(())
 }
 
-#[test]
-fn zero_hp_revival_waits_for_cast_pose_completion() -> Result<()> {
-    let mut prepared = prepared_cast(Manual, 1, CASTER_TP);
-    let spell = release_definition(&mut prepared);
-    spell.projectiles.clear();
-    spell.origin = crate::SpellOrigin::Target;
-    spell.duration = 1;
-    spell.recovery = vec![recovery(
-        1,
-        RecoveryTargets::Target,
-        RecoveryBenefit::Resurrect { percent: 0 },
-    )];
-    let technique = prepared.resources.technique_mut(0, CAST);
-    technique.capabilities.target = TechniqueTarget::Ally;
-    prepared.actors[1].side = Side::Party;
-    prepared.actors[1].hp = 0;
-    let mut battle = with_extra_enemy(prepared)?;
-    let cast_frames = 15.;
-    install_caster(
-        &mut battle,
-        caster_model([(0, 1.), (1, cast_frames)], Some(1)),
-    )?;
-    battle.play(BEGIN)?;
-    battle.idle()?;
-    // Payment, then four blend updates and the half-frame release clip.
-    let delay = 1 + 4 + (cast_frames * 2.) as usize;
-    battle.trace(repeat_n((Tick, (PAID_TP, 0, false)), delay), |b, f| {
-        (f.actors[0].tp, f.release_count(), b.actors[1].available())
-    })?;
-    let release = battle.idle()?;
-    assert!(release.release_count() > 0);
-    assert!(!battle.actors[1].available());
-    let next = battle.idle()?;
-    assert_eq!(next.actors[0].tp, PAID_TP);
-    assert!(battle.actors[1].available());
-    assert_eq!(battle.actors[1].hp, 0);
-    let pose = caster_motion(&battle);
-    assert_eq!(pose.clip, 1);
-    assert_eq!(pose.frame, pose.end);
-    Ok(())
-}
+resonance_content::scenarios! {
+    setup { let mut prepared = prepared_cast(Manual, 1, CASTER_TP); }
 
-#[test]
-fn simultaneous_casts_pay_in_turn_as_scene_reservations_end() -> Result<()> {
-    let mut prepared = prepared_cast(Manual, 1, CASTER_TP);
-    assign_action(&mut prepared, 1, CAST);
-    let spell = release_definition(&mut prepared);
-    spell.projectiles.remove(0);
-    spell.transition_ticks = 2;
-    spell.caster_protection =
-        Some(resonance_content::battle_scene::CasterProtection::Transition(3));
-    spell.reservation = Some(resonance_content::battle_scene::SpellReservation {
-        party_protection: 2,
-        release_at: 1,
-    });
-    let mut battle = prepared.finish()?;
-    let mut input = request();
-    input.actions.push(action_request(1, CAST, 0));
-    let tp = battle.actors[1].tp;
-    battle.step(input)?;
-    battle.idle()?;
-    // First release, two transition ticks, initialization, then active ticks 0 and 1.
-    battle.trace(repeat_n((Tick, (PAID_TP, tp, Some(0))), 6), |b, f| {
-        (f.actors[0].tp, f.actors[1].tp, b.casting_remaining(TARGET))
-    })?;
-    let frame = battle.idle()?;
-    assert_eq!(frame.actors[1].tp, tp - 7);
-    assert!(frame.announced(TARGET, CastPhase::SceneOpening));
-    Ok(())
+    zero_hp_revival_waits_for_cast_pose_completion {
+        let spell = release_definition(&mut prepared);
+        spell.projectiles.clear();
+        spell.origin = crate::SpellOrigin::Target;
+        spell.duration = 1;
+        spell.recovery = vec![recovery(
+            1,
+            RecoveryTargets::Target,
+            RecoveryBenefit::Resurrect { percent: 0 },
+        )];
+        let technique = prepared.resources.technique_mut(0, CAST);
+        technique.capabilities.target = TechniqueTarget::Ally;
+        prepared.actors[1].side = Side::Party;
+        prepared.actors[1].hp = 0;
+        let mut battle = with_extra_enemy(prepared)?;
+        let cast_frames = 15.;
+        battle.show_owner(caster_model([(0, 1.), (1, cast_frames)], Some(1)))?;
+        battle.play(BEGIN)?;
+        battle.idle()?;
+        // Payment, then four blend updates and the half-frame release clip.
+        let delay = 1 + 4 + (cast_frames * 2.) as usize;
+        battle.trace(repeat_n((Tick, (PAID_TP, 0, false)), delay), |b, f| {
+            (f.actors[0].tp, f.release_count(), b.actors[1].available())
+        })?;
+        let release = battle.idle()?;
+        assert!(release.release_count() > 0);
+        assert!(!battle.actors[1].available());
+        let next = battle.idle()?;
+        assert_eq!(next.actors[0].tp, PAID_TP);
+        assert!(battle.actors[1].available());
+        assert_eq!(battle.actors[1].hp, 0);
+        let pose = battle.motion(CASTER);
+        observe!(pose.clip => 1, pose.frame => pose.end);
+    }
+
+    simultaneous_casts_pay_in_turn_as_scene_reservations_end {
+        assign_action(&mut prepared, 1, CAST);
+        let spell = release_definition(&mut prepared);
+        spell.projectiles.remove(0);
+        spell.transition_ticks = 2;
+        spell.caster_protection =
+            Some(resonance_content::battle_scene::CasterProtection::Transition(3));
+        spell.reservation = Some(resonance_content::battle_scene::SpellReservation {
+            party_protection: 2,
+            release_at: 1,
+        });
+        let mut battle = prepared.finish()?;
+        let mut input = request();
+        input.actions.push(action_request(1, CAST, 0));
+        let tp = battle.actors[1].tp;
+        battle.step(input)?;
+        battle.idle()?;
+        // First release, two transition ticks, initialization, then active ticks 0 and 1.
+        battle.trace(repeat_n((Tick, (PAID_TP, tp, Some(0))), 6), |b, f| {
+            (f.actors[0].tp, f.actors[1].tp, b.casting_remaining(TARGET))
+        })?;
+        let frame = battle.idle()?;
+        observe!(frame.actors[1].tp => tp - 7, frame.announced(TARGET, CastPhase::SceneOpening));
+    }
 }
 
 fn scene_models(battle: &mut Battle, has_release: bool, release_frames: f32) -> Result<()> {
-    use crate::{WeaponDefinition, WeaponLayerDefinition, WeaponPlayback};
-    use resonance_content::animation::{Channel, Interpolation, NodeTrack, Track};
+    use crate::model::tests::{linear_track, weapon_layer};
+    use crate::{WeaponDefinition, WeaponPlayback};
     let chant_frames = if has_release { 1. } else { 100. };
     let mut model = caster_model(
         [(0, chant_frames), (12, release_frames), (13, 1.)],
         Some(12),
     );
-    let node = NodeTrack {
-        visibility: None,
-        bind: Default::default(),
-        rotation: None,
-        scale: None,
-        translation: Some(Channel {
-            times: vec![0., 0.5],
-            interpolation: Interpolation::Linear,
-            values: vec![[0.; 3], [15., 0., 0.]],
-        }),
-    };
+    let slide = linear_track(0, 15., [[0.; 3], [15., 0., 0.]]);
     Arc::make_mut(model.motions.get_mut(&12).unwrap())
         .tracks
-        .push(Track {
-            bone: 0,
-            nodes: vec![Arc::new(node)],
-        });
-    let layer = |resource, playback, motions| WeaponLayerDefinition {
-        resource: ResourceId(resource),
-        skeleton: model.skeleton.clone(),
-        motions,
-        playback,
-        secondary_motion: vec![],
-        texture_animation: None,
-    };
+        .push(slide);
+    // Test layer slots start at resource 8. Reserve resources 20 through 23 for this caster.
     for slot in 0..3 {
-        let rigid = layer(
-            20 + u32::from(slot),
-            WeaponPlayback::Rigid,
-            Default::default(),
-        );
+        let mut rigid = weapon_layer(&model, 12 + slot, WeaponPlayback::Rigid);
+        rigid.motions.clear();
         model.weapons.push(Arc::new(WeaponDefinition::new(
             WeaponSlot(slot),
             0,
@@ -804,21 +783,23 @@ fn scene_models(battle: &mut Battle, has_release: bool, release_frames: f32) -> 
             ..model.initial
         },
     };
-    let motions = model
+    let mut secondary = weapon_layer(&model, 15, body);
+    secondary.motions = secondary
         .motions
-        .iter()
-        .map(|(&clip, motion)| (clip + 40, motion.clone()))
+        .into_iter()
+        .map(|(clip, motion)| (clip + 40, motion))
         .collect();
-    let secondary = layer(23, body, motions);
     model
         .weapons
         .push(Arc::new(WeaponDefinition::body(None, vec![secondary])?));
-    let bodies = [model, model_definition(8, [(0, 100.)])].map(|model| Some(Arc::new(model)));
-    battle.set_models(models(battle.actors(), bodies)?);
-    Ok(())
+    battle.show_models([(CASTER, model), (TARGET, model_definition(8, [(0, 100.)]))])
 }
 
-fn show_cast(battle: &mut Battle, frame: &mut BattleFrame, show_primary: bool) -> Result<()> {
+fn show_cast(
+    battle: &mut Battle,
+    frame: &mut BattleFrame,
+    show_primary: bool,
+) -> Result<crate::MotionClock> {
     let clock = frame.clock;
     battle.advance_models(frame, clock, clock == BattleClock::Running)?;
     for weapon in &frame.weapons {
@@ -829,7 +810,7 @@ fn show_cast(battle: &mut Battle, frame: &mut BattleFrame, show_primary: bool) -
             weapon.slot
         );
     }
-    Ok(())
+    Ok(battle.motion(CASTER))
 }
 
 #[test]
@@ -853,9 +834,8 @@ fn release_opening_keeps_scene_timing_and_respects_interruption() -> Result<()> 
         };
         let release_at = if long_release || !has_release { 0 } else { 26 };
         cast.release_pose = CastReleasePose::Scene {
-            opening: has_opening.then_some(opening),
-            release: has_release.then_some(release_pose),
-            release_loop_start: 0.,
+            opening: has_opening.then_some(CastReleasePose::gesture(opening, 0.)),
+            release: has_release.then_some(CastReleasePose::gesture(release_pose, 0.)),
             at: release_at,
         };
         scene_release(cast);
@@ -875,25 +855,18 @@ fn release_opening_keeps_scene_timing_and_respects_interruption() -> Result<()> 
             (_, true) => 13,
             _ => 0,
         };
-        let opening = cast_announcement(parent, CastPhase::SceneOpening);
+        let opening = CastPhase::SceneOpening.cue(CASTER, CAST, Some(parent));
         assert!(paid.cues.contains(&opening));
-        let announced = cast_announcement(parent, CastPhase::Released);
+        let announced = CastPhase::Released.cue(CASTER, CAST, Some(parent));
         let play = ModelRequest::Play {
             actor: CASTER,
-            motion: release_pose.motion,
+            motion: release_pose.clip,
             pose: release_pose.playback(),
         };
-        assert_eq!(caster_motion(&battle).clip, opening_clip);
-        assert_eq!(battle.volleys[&resident].age, 1);
-        let held = battle.step_paused()?;
-        assert!(held.cues.is_empty());
-        assert_eq!(battle.volleys[&resident].age, 1);
-        let enemy_frame = battle
-            .models()
-            .unwrap()
-            .main_motion_observation(TARGET)
-            .unwrap()
-            .frame;
+        observe!(battle.motion(CASTER).clip => opening_clip, battle.volleys[&resident].age => 1);
+        let held = battle.play(Pause)?;
+        observe!(held.cues.is_empty(), battle.volleys[&resident].age => 1);
+        let enemy_frame = battle.motion(TARGET).frame;
         let mut interrupted_frame = None;
         let mut births = 0;
         let mut previous_cast_blend = 0.;
@@ -901,11 +874,11 @@ fn release_opening_keeps_scene_timing_and_respects_interruption() -> Result<()> 
             if interrupt_at == Some(elapsed) {
                 // Use the same ownership cancellation as reactions; gameplay input waits
                 // for scene framing, whereas this check must survive any lost parent.
-                interrupted_frame = Some(caster_motion(&battle).frame);
+                interrupted_frame = Some(battle.motion(CASTER).frame);
                 battle.interrupt_actor(CASTER, &mut Vec::new());
                 battle.enter_idle(CASTER);
             }
-            let previous_cast_frame = caster_motion(&battle).frame;
+            let previous_cast_frame = battle.motion(CASTER).frame;
             let mut frame = battle.idle()?;
             assert_eq!(
                 frame.cues.contains(&announced),
@@ -916,9 +889,7 @@ fn release_opening_keeps_scene_timing_and_respects_interruption() -> Result<()> 
             assert_eq!(frame.model_requests.contains(&play), reaches_pose);
             // The host consumes published pose requests while scene framing holds
             // other actors; there is no contact-sampling advance in this phase.
-            let clock = frame.clock;
-            show_cast(&mut battle, &mut frame, interrupted_frame.is_some())?;
-            let pose = caster_motion(&battle);
+            let pose = show_cast(&mut battle, &mut frame, interrupted_frame.is_some())?;
             if elapsed <= 60 {
                 assert_eq!(frame.models[1].frame, enemy_frame);
                 if let Some(held_frame) = interrupted_frame {
@@ -938,29 +909,31 @@ fn release_opening_keeps_scene_timing_and_respects_interruption() -> Result<()> 
                     assert!(pose.frame > 0.);
                     assert!(frame.models[0].bones[0][3][0] > 0.);
                     // The host can republish a frame without advancing it twice.
+                    let clock = frame.clock;
                     battle.advance_models(&mut frame, clock, false)?;
-                    assert_eq!(caster_motion(&battle).frame, pose.frame);
+                    assert_eq!(battle.motion(CASTER).frame, pose.frame);
                 }
             }
             previous_cast_blend = frame.models[0].blend_weight;
             let secondary = frame
                 .weapons
                 .iter()
-                .find(|weapon| weapon.slot.is_none())
+                .find(|w| w.slot.is_none())
                 .expect("secondary layer");
-            assert_eq!(secondary.clip, Some(pose.clip + 40));
-            assert_eq!(secondary.frame, pose.frame);
-            births += frame.count_cues(|cue| matches!(cue, Cue::ProjectileStarted { .. }));
+            observe!(secondary.clip => Some(pose.clip + 40), secondary.frame => pose.frame);
+            births += count_cues!(frame.cues, Cue::ProjectileStarted { .. });
             assert_eq!(frame.actors[0].tp, PAID_TP);
             if !has_release || interrupt_at.is_some_and(|at| at < 26) {
-                assert_ne!(caster_motion(&battle).clip, 12);
+                assert_ne!(battle.motion(CASTER).clip, 12);
             } else {
-                let clip = if elapsed < release_at {
-                    opening_clip
-                } else {
-                    12
-                };
-                assert_eq!(pose.clip, clip);
+                assert_eq!(
+                    pose.clip,
+                    if elapsed < release_at {
+                        opening_clip
+                    } else {
+                        12
+                    }
+                );
                 if elapsed <= 60 && interrupted_frame.is_none() {
                     assert!(battle.cast_in_progress(parent));
                 }
@@ -971,13 +944,12 @@ fn release_opening_keeps_scene_timing_and_respects_interruption() -> Result<()> 
         if long_release {
             let mut recovered = false;
             for _ in 0..130 {
-                let previous = caster_motion(&battle);
+                let previous = battle.motion(CASTER);
                 let mut frame = battle.idle()?;
                 let clock = frame.clock;
                 battle.advance_models(&mut frame, clock, clock == BattleClock::Running)?;
                 if !battle.cast_in_progress(parent) {
-                    assert_eq!(previous.frame, release_frames);
-                    assert!(frame.cues.contains(&announced));
+                    observe!(previous.frame => release_frames, frame.cues.contains(&announced));
                     recovered = true;
                     break;
                 }
@@ -1008,27 +980,29 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> Result<
         let mut model = caster_model(clips, Some(1));
         model.idle_motions = [Some(0); 2];
         model.reactions.cast_recovery = recovery_frames.map(|_| 2);
-        install_caster(&mut battle, model)?;
+        battle.show_owner(model)?;
         battle.trace_actor(CASTER, [(BEGIN, false), (Tick, false)], |actor| {
             actor.cast_releasing
         })?;
         assert!(!battle.ledger.achievements[0].attacked_or_hit);
         let paid = battle.idle()?;
-        assert_eq!(paid.actors[0].tp, PAID_TP);
-        assert!(paid.actors[0].cast_releasing);
-        assert!(battle.ledger.achievements[0].attacked_or_hit);
-        assert_eq!(battle.ledger.achievements[0].released_elements, 0);
-        assert_eq!(paid.actors[0].activity, Activity::Casting { held: false });
-        assert_eq!(paid.release_count(), 0);
-        let announcement = cast_announcement(paid.actions[0].0, CastPhase::Released);
-        assert!(!paid.cues.contains(&announcement));
-        assert_eq!(caster_motion(&battle).clip, 1);
-        assert_eq!(caster_motion(&battle).frame, 0.);
-        battle.actors[0].haste = ActionRate::new(100, 1800);
-        let held = battle.step_paused()?;
-        assert_eq!(held.release_count(), 0);
-        assert!(held.actors[0].cast_releasing);
-        assert_eq!(caster_motion(&battle).frame, 0.);
+        let actor = &paid.actors[CASTER];
+        let facts = &battle.ledger.achievements[CASTER];
+        let announcement = CastPhase::Released.cue(CASTER, CAST, Some(paid.actions[0].0));
+        let pose = battle.motion(CASTER);
+        observe!(
+            actor.tp => PAID_TP, actor.cast_releasing,
+            actor.activity => Activity::Casting { held: false },
+            facts.attacked_or_hit, facts.released_elements => 0,
+            paid.release_count() => 0, !paid.cues.contains(&announcement),
+            pose.clip => 1, pose.frame => 0.,
+        );
+        battle.actors[CASTER].haste = ActionRate::new(100, 1800);
+        let held = battle.play(Pause)?;
+        observe!(
+            held.release_count() => 0, held.actors[CASTER].cast_releasing,
+            battle.motion(CASTER).frame => 0.,
+        );
 
         // The start frame and four blend updates precede the half-frame clock.
         // A shorter clip must shorten release too; no spell-specific delay is used.
@@ -1042,27 +1016,23 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> Result<
                 f.actors[0].tp,
             )
         })?;
-        assert_eq!(caster_motion(&battle).frame, clip_frames);
-        assert!(!caster_motion(&battle).finished);
+        observe!(battle.motion(CASTER).frame => clip_frames, !battle.motion(CASTER).finished);
         let release = battle.idle()?;
-        assert!(release.release_count() > 0);
-        assert_ne!(battle.ledger.achievements[0].released_elements, 0);
-        assert!(release.cues.contains(&announcement));
-        assert!(release.actors[0].cast_releasing);
-        assert!(battle.primary_active());
-        assert_eq!(release.actors[0].tp, PAID_TP);
-        assert_eq!(caster_motion(&battle).clip, 1);
-        battle.actors[0].haste = Default::default();
+        let actor = &release.actors[CASTER];
+        observe!(
+            release.release_count() > 0, release.cues.contains(&announcement),
+            battle.ledger.achievements[CASTER].released_elements != 0, battle.primary_active(),
+            actor.cast_releasing, actor.tp => PAID_TP, battle.motion(CASTER).clip => 1,
+        );
+        battle.actors[CASTER].haste = Default::default();
         let next = battle.idle()?;
-        assert_eq!(next.release_count(), 0);
-        assert_eq!(next.actors[0].tp, PAID_TP);
-        assert!(next.actors[0].cast_releasing);
-        assert_eq!(next.actors[0].activity, Recovering);
-        assert_eq!(caster_motion(&battle).frame, clip_frames);
-        assert_eq!(
-            caster_motion(&battle).clip,
-            1,
-            "recovery retains the completed cast pose"
+        let actor = &next.actors[CASTER];
+        let pose = battle.motion(CASTER);
+        // Recovery retains the completed cast pose.
+        observe!(
+            next.release_count() => 0, actor.tp => PAID_TP,
+            actor.cast_releasing, actor.activity => Recovering,
+            pose.frame => clip_frames, pose.clip => 1,
         );
         let recovery = battle.prepared.casting(CAST).unwrap().recovery;
         let mut closing_frames = vec![];
@@ -1070,7 +1040,7 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> Result<
             let frame = battle.idle()?;
             assert_eq!(frame.actors[0].tp, PAID_TP);
             if frame.actors[0].activity == Recovering {
-                let motion = caster_motion(&battle);
+                let motion = battle.motion(CASTER);
                 match motion.clip {
                     1 => assert!(closing_frames.is_empty()),
                     2 => closing_frames.push(motion.frame),
@@ -1086,8 +1056,7 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> Result<
             assert!(closing_frames.is_empty());
         }
         let idle = battle.idle()?;
-        assert!(!idle.actors[0].cast_releasing);
-        assert_eq!(caster_motion(&battle).clip, 0);
+        observe!(!idle.actors[0].cast_releasing, battle.motion(CASTER).clip => 0);
     }
     Ok(())
 }
@@ -1127,10 +1096,7 @@ fn anticipated_and_authored_release_clocks_match_pose_endpoints() -> Result<()> 
         let authored = kind == Authored;
         let mut prepared = prepared_cast(control, duration, CASTER_TP);
         if control == Enemy {
-            prepared.actors[0].side = Side::Enemy;
-            prepared.actors[1].side = Side::Party;
-            prepared.resources.actor_setup[0].techniques.clear();
-            assign_action(&mut prepared, 0, CAST);
+            enemy_caster(&mut prepared);
         }
         let pose = AttackPose {
             repeat: loop_start.is_some(),
@@ -1142,10 +1108,10 @@ fn anticipated_and_authored_release_clocks_match_pose_endpoints() -> Result<()> 
         cast.release_pose = if authored {
             CastReleasePose::Authored(Some(pose))
         } else {
-            CastReleasePose::Anticipated {
-                release: Some(pose),
-                release_loop_start: loop_start.unwrap_or(0.),
-            }
+            CastReleasePose::Anticipated(Some(CastReleasePose::gesture(
+                pose,
+                loop_start.unwrap_or(0.),
+            )))
         };
         if kind == Stored {
             scene_release(cast);
@@ -1153,25 +1119,25 @@ fn anticipated_and_authored_release_clocks_match_pose_endpoints() -> Result<()> 
         let mut battle = prepared.finish()?;
         let mut model = caster_model([(0, 1.), (1, clip_frames)], (!authored).then_some(1));
         model.idle_motions = [Some(0); 2];
-        install_caster(&mut battle, model)?;
+        battle.show_owner(model)?;
         battle.play(BEGIN)?;
-        let visits = (1..=release).map(|clock| {
-            let tp = if clock <= duration {
-                CASTER_TP
-            } else {
-                PAID_TP
-            };
-            let expected = (
-                tp,
-                u16::from(clock >= start),
-                clock == release,
-                usize::from(authored && clock == release),
-            );
-            ((control, kind, duration, clock), expected)
-        });
-        battle.check_steps(visits, |battle, &(_, _, _, clock)| {
+        for clock in 1..=release {
             let frame = battle.idle()?;
-            let motion = caster_motion(battle);
+            let motion = battle.motion(CASTER);
+            let released = clock == release;
+            let voices = count_cues!(
+                frame.cues,
+                Cue::Voice {
+                    sound: Sound::Cue(0),
+                    ..
+                }
+            );
+            observe!(format_args!("{control:?} {kind:?} duration={duration}, clock={clock}");
+                frame.actors[CASTER].tp => if clock <= duration { CASTER_TP } else { PAID_TP };
+                motion.clip => u16::from(clock >= start);
+                frame.release_count() > 0 => released;
+                voices => usize::from(authored && released);
+            );
             if clock == start {
                 assert_eq!(motion.frame, first, "{kind:?} at {clock}");
             }
@@ -1185,28 +1151,12 @@ fn anticipated_and_authored_release_clocks_match_pose_endpoints() -> Result<()> 
                 }
             }
             if clock == release && kind != Stored {
-                assert!(motion.finished);
-                assert_eq!(
-                    motion.frame,
-                    loop_start.map_or(clip_frames, |start| start + rate)
+                observe!(
+                    motion.finished,
+                    motion.frame => loop_start.map_or(clip_frames, |start| start + rate),
                 );
             }
-            let voices = frame.count_cues(|cue| {
-                matches!(
-                    cue,
-                    Cue::Voice {
-                        sound: Sound::Cue(0),
-                        ..
-                    }
-                )
-            });
-            Ok((
-                frame.actors[0].tp,
-                motion.clip,
-                frame.release_count() > 0,
-                voices,
-            ))
-        })?;
+        }
     }
     Ok(())
 }
@@ -1226,16 +1176,11 @@ fn trained_cast_replacement_releases_once_and_pays_for_the_selected_spell() -> R
     ] {
         let mut prepared = prepared_cast(Manual, 1, tp);
         prepared.random_seed = seed;
-        let mut replacement = prepared.resources.actions[CAST].as_ref().clone();
-        replacement.tp_cost = 100;
-        assert_eq!(prepared.resources.actions.insert(replacement), ALTERNATE);
+        prepared.spell_variant(ALTERNATE, REPLACEMENT, 100);
         prepared.resources.actions.insert(tests::cast(1, 7));
         let setup = &mut prepared.resources.actor_setup[0];
-        setup.techniques = vec![
-            casting_technique(CAST, SONG),
-            casting_technique(ALTERNATE, REPLACEMENT),
-            casting_technique(NORMAL, JUDGMENT),
-        ];
+        setup.techniques[0].catalogue = TechniqueId(SONG);
+        setup.techniques.push(casting_technique(NORMAL, JUDGMENT));
         setup.techniques[0].capabilities.target = TechniqueTarget::SelfTarget;
         setup.cast_replacements.push(crate::CastReplacement {
             input: CAST,
@@ -1251,12 +1196,11 @@ fn trained_cast_replacement_releases_once_and_pays_for_the_selected_spell() -> R
             )?
             .finish()?;
         battle.finisher_ready_at = ready_at;
-        let frame = battle.step(action_input(CASTER, CAST, CASTER))?;
+        let frame = battle.step(CASTER.request(CAST, CASTER).into())?;
         assert_cast_release(&mut battle, frame, if replaces { ALTERNATE } else { CAST })?;
-        assert_eq!(battle.actors[0].tp, tp - if replaces { 100 } else { 7 });
-        assert_eq!(
-            battle.technique_is_current(CASTER, TechniqueId(REPLACEMENT)),
-            Some(false)
+        observe!(
+            battle.actors[0].tp => tp - if replaces { 100 } else { 7 },
+            battle.technique_is_current(CASTER, TechniqueId(REPLACEMENT)) => Some(false),
         );
         let (id, count) = if replaces {
             (REPLACEMENT, 1)
@@ -1278,38 +1222,35 @@ fn add_finisher(setup: &mut crate::ActorSetup, minimum: u16, trigger: CastReplac
     });
 }
 
-#[test]
-fn ineligible_cast_finisher_skips_the_chance_roll() -> Result<()> {
-    let mut prepared = delay::controlled_prepared(Manual, 1, CASTER_TP);
-    let setup = &mut prepared.resources.actor_setup[0];
-    add_finisher(setup, 50, CastReplacementTrigger::Chance { one_in: 1 });
-    let output = &mut setup.techniques[1].capabilities;
-    output.requires_overlimit = true;
-    output.hp_below_percent = Some(50);
-    let mut battle = prepared
-        .trained(CASTER, &[66], &[(65, 0), (66, 50)])?
-        .finish()?;
-    let (_, mut sequence) = battle.allocate_sequence(CAST, CASTER, TARGET)?;
-    let random = battle.random_state();
-    battle.actors[0].hp = 49;
-    assert!(battle.replace_cast(&mut sequence).is_none());
-    battle.actors[0].overlimit = OverLimit::active(1000)?;
-    battle.actors[0].hp = 50;
-    assert!(battle.replace_cast(&mut sequence).is_none());
-    assert_eq!(sequence.action, CAST);
-    assert_eq!(battle.random_state(), random);
-    battle.actors[0].hp = 49;
-    assert!(battle.replace_cast(&mut sequence).is_some());
-    assert_eq!(sequence.action, ALTERNATE);
-    Ok(())
-}
+resonance_content::scenarios! {
+    setup { let mut prepared = delay::controlled_prepared(Manual, 1, CASTER_TP); }
 
-#[test]
-fn shared_finisher_spends_overlimit_only_for_the_selected_rule() -> Result<()> {
-    for (command, uses, remains_active) in
-        [(CAST, 50, true), (CAST, 49, false), (ALTERNATE, 50, true)]
-    {
-        let mut prepared = delay::controlled_prepared(Manual, 1, CASTER_TP);
+    ineligible_cast_finisher_skips_the_chance_roll {
+        let setup = &mut prepared.resources.actor_setup[0];
+        add_finisher(setup, 50, CastReplacementTrigger::Chance { one_in: 1 });
+        let output = &mut setup.techniques[1].capabilities;
+        output.requires_overlimit = true;
+        output.hp_below_percent = Some(50);
+        let mut battle = prepared
+            .trained(CASTER, &[66], &[(65, 0), (66, 50)])?
+            .finish()?;
+        let (_, mut sequence) = battle.allocate_sequence(CAST, CASTER, TARGET)?;
+        let random = battle.random_state();
+        battle.actors[0].hp = 49;
+        assert!(battle.replace_cast(&mut sequence).is_none());
+        battle.actors[0].overlimit = OverLimit::active(1000)?;
+        battle.actors[0].hp = 50;
+        assert!(battle.replace_cast(&mut sequence).is_none());
+        assert_eq!(sequence.action, CAST);
+        assert_eq!(battle.random_state(), random);
+        battle.actors[0].hp = 49;
+        observe!(battle.replace_cast(&mut sequence).is_some(), sequence.action => ALTERNATE);
+    }
+
+    shared_finisher_spends_overlimit_only_for_the_selected_rule(
+        (command, uses, remains_active) in
+            [(CAST, 50, true), (CAST, 49, false), (ALTERNATE, 50, true)]
+    ) {
         prepared.actors[0].overlimit = OverLimit::active(1000)?;
         let setup = &mut prepared.resources.actor_setup[0];
         // Both rules choose the same learned spell. At 50 uses the chance rule wins.
@@ -1318,18 +1259,15 @@ fn shared_finisher_spends_overlimit_only_for_the_selected_rule() -> Result<()> {
         let mut battle = prepared
             .trained(CASTER, &[65, 66], &[(65, 0), (66, uses)])?
             .finish()?;
-        battle.step(action_input(CASTER, command, TARGET))?;
+        battle.step(CASTER.request(command, TARGET).into())?;
         battle.idle()?;
         assert!(battle.actors[0].overlimit.is_active());
         let frame = battle.idle()?;
-        assert!(
-            frame
-                .casting_actions(CastPhase::Released)
-                .any(|action| action == ALTERNATE)
+        observe!(
+            frame.casting_actions(CastPhase::Released).any(|action| action == ALTERNATE),
+            battle.actors[0].overlimit.is_active() => remains_active,
         );
-        assert_eq!(battle.actors[0].overlimit.is_active(), remains_active);
     }
-    Ok(())
 }
 
 #[test]
@@ -1345,7 +1283,7 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> Res
         (50, 100, false, false, false),
     ] {
         let mut prepared = delay::controlled_prepared(Auto, 1, tp);
-        Arc::make_mut(&mut prepared.resources.actions.entries[ALTERNATE.0]).tp_cost = 100;
+        prepared.action_mut(ALTERNATE.0).tp_cost = 100;
         let setup = &mut prepared.resources.actor_setup[0];
         setup.techniques = vec![
             casting_technique(CAST, INDIGNATION),
@@ -1368,19 +1306,17 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> Res
             .finish()?;
         assert!(battle.queue_technique_target(CASTER, CAST, TARGET)?);
         let frame = battle.play(BEGIN)?;
-        assert_eq!(battle.runtime[0].combo.history.finisher, replaces);
-        assert_eq!(
-            battle.actors[0].overlimit.is_active(),
-            active && (replaces || !gated_input)
+        observe!(
+            battle.runtime[0].combo.history.finisher => replaces,
+            battle.actors[0].overlimit.is_active() => active && (replaces || !gated_input),
         );
         // An interruption here must leave the learned command available to retry.
         assert_eq!(battle.pending_technique(CASTER), Some(CAST));
         assert_cast_release(&mut battle, frame, if replaces { ALTERNATE } else { CAST })?;
-        assert_eq!(battle.pending_technique(CASTER), None);
-        assert_eq!(battle.actors[0].tp, tp - if replaces { 100 } else { 7 });
-        assert_eq!(
-            battle.actors[0].overlimit.is_active(),
-            active && !replaces && !gated_input
+        observe!(
+            battle.pending_technique(CASTER) => None,
+            battle.actors[0].tp => tp - if replaces { 100 } else { 7 },
+            battle.actors[0].overlimit.is_active() => active && !replaces && !gated_input,
         );
     }
     Ok(())

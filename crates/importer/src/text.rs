@@ -19,33 +19,33 @@ pub(super) fn action_prompt(text: &str) -> Result<MenuText> {
 
 pub struct Bank {
     bytes: Box<[u8]>,
-    strings: Vec<Range<usize>>,
-    limits: Vec<usize>,
+    /// Controls can carry zero operands. A record always extends up to
+    /// the next distinct offset, even when its plain text ends earlier.
+    strings: Vec<(Range<usize>, usize)>,
 }
 
 impl Bank {
+    fn record(&self, index: u32, missing: &'static str) -> Result<&[u8]> {
+        let (span, _) = self.strings.get(index as usize).context(missing)?;
+        Ok(&self.bytes[span.clone()])
+    }
+
     /// Plain native text without menu-control interpretation (for staff rolls).
     pub(crate) fn plain(
         &self,
         index: u32,
         encoding: &'static encoding_rs::Encoding,
     ) -> Result<String> {
-        let range = self
-            .strings
-            .get(index as usize)
-            .context("plain text ID exceeds bank")?;
-        let (text, invalid) = encoding.decode_without_bom_handling(&self.bytes[range.clone()]);
+        let (span, end) = lookup!(self.strings[index as usize] => "plain text ID exceeds bank")?;
+        let text = &self.bytes[span.start..*end];
+        let (text, invalid) = encoding.decode_without_bom_handling(text);
         ensure!(!invalid, "invalid plain text encoding");
         Ok(text.into_owned())
     }
     /// Literal field-service text uses dialogue controls rather than menu controls.
     pub(super) fn system(&self, index: u32) -> Result<Vec<resonance_content::font::TextSpan>> {
         use resonance_content::font::TextSpan;
-        let range = self
-            .strings
-            .get(index as usize)
-            .context("system text ID exceeds bank")?;
-        let bytes = &self.bytes[range.start..self.limits[index as usize]];
+        let bytes = self.record(index, "system text ID exceeds bank")?;
         let mut spans = Vec::new();
         let (mut at, mut start, mut color) = (0, 0, 0);
         loop {
@@ -83,9 +83,8 @@ impl Bank {
                 at += 2;
                 start = at;
             } else {
-                ensure!(
-                    byte >= 32 || matches!(byte, 10 | 12),
-                    "unsupported system text control"
+                requirements!("unsupported system text control" =>
+                    byte >= 32 || matches!(byte, 10 | 12)
                 );
                 at += 1;
             }
@@ -97,23 +96,16 @@ impl Bank {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self> {
-        ensure!(
-            bytes.get(..4) == Some(b"BRXT") && word(bytes, 4)? == 110,
-            "unsupported Steam text bank"
+        requirements!("unsupported Steam text bank" =>
+            bytes.get(..4) == Some(b"BRXT"), word(bytes, 4)? == 110
         );
-        let base = word(bytes, 20)? as usize;
-        ensure!(base >= 32, "Steam text section overlaps header");
-        let section = lookup!(bytes[base..] => "Steam text section exceeds file")?;
-        ensure!(
-            section.get(..4) == Some(b"NBXT"),
-            "missing Steam text strings"
-        );
-        let count = word(section, 4)? as usize;
-        let table = word(section, 16)? as usize;
-        ensure!(
-            count <= 1_000_000 && table >= 32,
-            "invalid Steam text directory"
-        );
+        native!(le bytes; base: offset @ 20 => base >= 32, "Steam text section overlaps header");
+        native!(section = lookup!(bytes[base..] => "Steam text section exceeds file")? =>
+            section.get(..4) == Some(b"NBXT"), "missing Steam text strings");
+        native! { le section;
+            offset { count: 4, table: 16 };
+            check count <= 1_000_000 && table >= 32, "invalid Steam text directory";
+        }
         let table_end = table
             .checked_add(count * 4)
             .context("Steam text directory overflow")?;
@@ -124,17 +116,16 @@ impl Bank {
             false,
             "Steam text string overlaps directory or exceeds file",
         )?;
-        let (strings, limits) = read_table(spans, |Range { start, end }| {
-            let length = section[start..end]
-                .iter()
-                .position(|&v| v == 0)
-                .context("unterminated Steam text string")?;
-            Ok((base + start..base + start + length, base + end))
+        let strings = read_rows(spans, |span| {
+            let text = terminated(&section[span.clone()], "unterminated Steam text string")?;
+            Ok((
+                base + span.start..base + span.end,
+                base + span.start + text.len(),
+            ))
         })?;
         Ok(Self {
             bytes: bytes.into(),
             strings,
-            limits,
         })
     }
 
@@ -152,12 +143,7 @@ impl Bank {
         encoding: &'static encoding_rs::Encoding,
         button: impl Fn(u8) -> Result<u8>,
     ) -> Result<String> {
-        let start = self
-            .strings
-            .get(index as usize)
-            .context("Steam text ID exceeds bank")?
-            .start;
-        let bytes = &self.bytes[start..self.limits[index as usize]];
+        let bytes = self.record(index, "Steam text ID exceeds bank")?;
         // TOS_TEXT.TXB has a stray 0x8e before Spanish ¡/¿ and German Ü
         // in these records. Elsewhere it can be a real Ž or a Shift-JIS lead.
         let bytes = match (index, bytes) {
@@ -174,12 +160,7 @@ impl Bank {
     }
 
     pub(super) fn menu_paragraphs(&self, index: u32) -> Result<Vec<String>> {
-        let start = self
-            .strings
-            .get(index as usize)
-            .context("Steam text ID exceeds bank")?
-            .start;
-        let mut bytes = &self.bytes[start..self.limits[index as usize]];
+        let mut bytes = self.record(index, "Steam text ID exceeds bank")?;
         let mut paragraphs = Vec::new();
         loop {
             ensure!(paragraphs.len() < 32, "too many Steam menu paragraphs");
@@ -242,9 +223,8 @@ impl Bank {
                 at += 2;
                 part = at;
             } else {
-                ensure!(
-                    value >= 32 || matches!(value, 9 | 10),
-                    "unsupported Steam menu text control"
+                requirements!("unsupported Steam menu text control" =>
+                    value >= 32 || matches!(value, 9 | 10)
                 );
                 at += 1;
             }
@@ -254,48 +234,31 @@ impl Bank {
 
 pub(crate) fn string(exe: &[u8], address: u32) -> Result<String> {
     ensure!(address != 0, "null required menu text");
-    Ok(source(exe, address)?.0)
-}
-
-/// Native button/color controls include an operand that may be zero.
-pub(crate) fn source(exe: &[u8], address: u32) -> Result<(String, u32)> {
+    // A native control owns the following byte, including a zero operand.
+    let at = |offset| address.checked_add(offset).context("menu address overflow");
+    let byte = |offset| -> Result<_> { Ok(dol::slice(exe, at(offset)?, 1)?[0]) };
     let mut source = String::new();
-    let mut at = 0u32;
-    let mut start = 0u32;
+    let (mut offset, mut start) = (0, 0);
     loop {
-        ensure!(at < 65536, "unterminated menu text");
-        let value = dol::slice(
-            exe,
-            address.checked_add(at).context("menu address overflow")?,
-            1,
-        )?[0];
-        if matches!(value, 0 | 11 | 12) {
-            if start < at {
-                let bytes = dol::slice(exe, address + start, (at - start) as usize)?;
-                let (decoded, _, invalid) = encoding_rs::SHIFT_JIS.decode(bytes);
-                ensure!(!invalid, "invalid menu text encoding");
-                source.push_str(&decoded);
-            }
-            if value == 0 {
-                return Ok((
-                    source,
-                    address
-                        .checked_add(at + 1)
-                        .context("menu address overflow")?,
-                ));
-            }
-            source.push(char::from(value));
-            at += 1;
-            source.push(char::from(
-                dol::slice(
-                    exe,
-                    address.checked_add(at).context("menu address overflow")?,
-                    1,
-                )?[0],
-            ));
-            start = at + 1;
+        ensure!(offset < 65536, "unterminated menu text");
+        let value = byte(offset)?;
+        if !matches!(value, 0 | 11 | 12) {
+            offset += 1;
+            continue;
         }
-        at += 1;
+        if start < offset {
+            let bytes = dol::slice(exe, at(start)?, (offset - start) as usize)?;
+            let (decoded, _, invalid) = encoding_rs::SHIFT_JIS.decode(bytes);
+            ensure!(!invalid, "invalid menu text encoding");
+            source.push_str(&decoded);
+        }
+        if value == 0 {
+            at(offset + 1)?;
+            return Ok(source);
+        }
+        source.extend([char::from(value), char::from(byte(offset + 1)?)]);
+        offset += 2;
+        start = offset;
     }
 }
 
@@ -345,87 +308,63 @@ pub fn decode(source: &str, mut color: u8) -> Result<MenuText> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use encoding_rs::WINDOWS_1252 as WESTERN;
 
     fn fixture() -> Vec<u8> {
-        let mut b = vec![0; 80];
+        let mut b = native_row!(80; 4 => 110u32, 20 => 32u32, 36 => 4u32, 48 => 32u32,
+            64 => 56u32, 68 => 48u32, 72 => 56u32, 76 => 62u32)
+        .to_vec();
         b[..4].copy_from_slice(b"BRXT");
-        b[4..8].copy_from_slice(&110u32.to_le_bytes());
-        b[20..24].copy_from_slice(&32u32.to_le_bytes());
         b[32..36].copy_from_slice(b"NBXT");
-        b[36..40].copy_from_slice(&4u32.to_le_bytes());
-        b[48..52].copy_from_slice(&32u32.to_le_bytes());
-        for (i, offset) in [56u32, 48, 56, 62].into_iter().enumerate() {
-            b[64 + i * 4..68 + i * 4].copy_from_slice(&offset.to_le_bytes());
-        }
         b.extend(b"Fant\xf4me\0Yuan\0\0\0");
         b
     }
 
+    fn single(value: &[u8]) -> Result<Bank> {
+        let mut bytes = fixture();
+        native_row!(mut bytes; 36 => 1u32);
+        bytes.truncate(88);
+        bytes.extend_from_slice(value);
+        Bank::parse(&bytes)
+    }
+
     #[test]
     fn western_menu_symbols_keep_the_native_glyph_without_consuming_accents() -> Result<()> {
-        let mut bytes = fixture();
-        bytes[36..40].copy_from_slice(&1_u32.to_le_bytes());
-        bytes.truncate(88);
-        bytes.extend_from_slice(b"Pr\xe9s\xe9a \x81\xcd\0");
-        let bank = Bank::parse(&bytes)?;
-        assert_eq!(bank.menu(0, encoding_rs::WINDOWS_1252)?, "Préséa ∀");
+        let bank = single(b"Pr\xe9s\xe9a \x81\xcd\0")?;
+        assert_eq!(bank.menu(0, WESTERN)?, "Préséa ∀");
         Ok(())
     }
 
     #[test]
     fn menu_controls_preserve_zero_and_non_ascii_operands() -> Result<()> {
-        let mut bytes = fixture();
-        bytes.truncate(80);
-        for at in [64, 68, 72, 76] {
-            bytes[at..at + 4].copy_from_slice(&48u32.to_le_bytes());
-        }
-        bytes.extend(b"A\x0b\x00B\x0c\xffC\0");
-        let bank = Bank::parse(&bytes)?;
-        assert_eq!(bank.menu(0, encoding_rs::WINDOWS_1252)?, "A\u{b}\0B\u{c}ÿC");
-        bytes.truncate(80);
-        bytes.extend(b"A\x0b\0");
-        assert!(
-            Bank::parse(&bytes)?
-                .menu(0, encoding_rs::WINDOWS_1252)
-                .is_err()
-        );
+        let aliases = |body: &[u8]| {
+            let mut bytes = fixture();
+            bytes.truncate(80);
+            for at in [64, 68, 72, 76] {
+                native_row!(mut bytes; at => 48u32);
+            }
+            bytes.extend(body);
+            Bank::parse(&bytes)
+        };
+        let bank = aliases(b"A\x0b\x00B\x0c\xffC\0")?;
+        assert_eq!(bank.menu(0, WESTERN)?, "A\u{b}\0B\u{c}ÿC");
+        assert!(aliases(b"A\x0b\0")?.menu(0, WESTERN).is_err());
         Ok(())
     }
 
     #[test]
     fn device_button_controls_normalize_to_shared_gamecube_glyphs() -> Result<()> {
-        let mut bytes = fixture();
-        bytes[36..40].copy_from_slice(&1_u32.to_le_bytes());
-        bytes.truncate(88);
-        bytes.extend_from_slice(b"Use \r\x17 or \r\x08 and \r\0.\0");
-        let bank = Bank::parse(&bytes)?;
-        assert_eq!(
-            bank.menu(0, encoding_rs::WINDOWS_1252)?,
-            "Use \u{b}\x17 or \u{b}\x08 and \u{b}\0."
-        );
-        assert_eq!(
-            bank.menu_with_buttons(0, encoding_rs::WINDOWS_1252, |id| Ok(if id == 8 {
-                6
-            } else {
-                id
-            }))?,
-            "Use \u{b}\x17 or \u{b}\x06 and \u{b}\0."
-        );
-        bytes.truncate(88);
-        bytes.extend_from_slice(b"Press \x06\x12 to save.\0");
-        let notice = resonance_content::font::SystemText(Bank::parse(&bytes)?.system(0)?);
-        assert_eq!(
-            serde_json::to_string(&notice)?,
-            r#"["Press ",{"button":"a_pressed"}," to save."]"#
+        let bank = single(b"Use \r\x17 or \r\x08 and \r\0.\0")?;
+        let remap = |id| Ok(if id == 8 { 6 } else { id });
+        let save = single(b"Press \x06\x12 to save.\0")?;
+        let notice = resonance_content::font::SystemText(save.system(0)?);
+        observe!("device and system operands";
+            bank.menu(0,WESTERN)? => "Use \u{b}\x17 or \u{b}\x08 and \u{b}\0.";
+            bank.menu_with_buttons(0,WESTERN,remap)? => "Use \u{b}\x17 or \u{b}\x06 and \u{b}\0.";
+            serde_json::to_string(&notice)? => r#"["Press ",{"button":"a_pressed"}," to save."]"#;
         );
         for suffix in [&b"\r\x20\0"[..], b"\r\0"] {
-            bytes.truncate(88);
-            bytes.extend_from_slice(suffix);
-            assert!(
-                Bank::parse(&bytes)?
-                    .menu(0, encoding_rs::WINDOWS_1252)
-                    .is_err()
-            );
+            assert!(single(suffix)?.menu(0, WESTERN).is_err(), "{suffix:?}");
         }
         Ok(())
     }
@@ -434,36 +373,23 @@ mod tests {
     fn indexed_captions_retain_aliases_empty_strings_and_language_encoding() -> Result<()> {
         let bytes = fixture();
         let bank = Bank::parse(&bytes)?;
-        assert_eq!(bank.menu(0, encoding_rs::WINDOWS_1252)?, "Yuan");
-        assert_eq!(bank.menu(1, encoding_rs::WINDOWS_1252)?, "Fantôme");
-        assert_eq!(
-            bank.menu(0, encoding_rs::WINDOWS_1252)?,
-            bank.menu(2, encoding_rs::WINDOWS_1252)?
+        observe!(
+            bank.menu(0, WESTERN)? => "Yuan",
+            bank.menu(1, WESTERN)? => "Fantôme",
+            bank.menu(0, WESTERN)? => bank.menu(2, WESTERN)?,
+            bank.menu(3, WESTERN)? => "",
+            bank.menu(4, WESTERN).is_err(),
         );
-        assert_eq!(bank.menu(3, encoding_rs::WINDOWS_1252)?, "");
-        assert!(bank.menu(4, encoding_rs::WINDOWS_1252).is_err());
-        for (offset, value) in [
-            (4, 0),
-            (20, 4),
-            (36, u32::MAX),
-            (48, 8),
-            (64, 1),
-            (64, u32::MAX),
-        ] {
-            let mut bad = bytes.clone();
-            bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
-            assert!(Bank::parse(&bad).is_err());
-        }
+        crate::tests::rejects_native!(bytes, Bank::parse;
+            4 => 0u32, 20 => 4u32, 36 => u32::MAX,
+            48 => 8u32, 64 => 1u32, 64 => u32::MAX,
+        );
         let mut bad = bytes.clone();
         bad[80..88].fill(b'x');
         assert!(Bank::parse(&bad).is_err());
         let mut expression = bytes.clone();
         expression[88] = 5;
-        assert!(
-            Bank::parse(&expression)?
-                .menu(0, encoding_rs::WINDOWS_1252)
-                .is_err()
-        );
+        assert!(Bank::parse(&expression)?.menu(0, WESTERN).is_err());
         Ok(())
     }
 }

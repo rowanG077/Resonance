@@ -42,9 +42,8 @@ impl Model {
             let slot = u8::try_from(index)?;
             let scene = &layer.model.scene;
             let skeleton = Skeleton::from_glb(&files.read(&scene.mesh)?)?;
-            let bones = skeleton.bones.iter().map(|bone| &bone.name);
             ensure!(
-                bones.eq(&scene.bone_names),
+                scene.matches_skeleton(&skeleton),
                 "stage bone indices differ from its mesh"
             );
             let motion = if let Some((_, clip)) = layer.model.selected_clip()? {
@@ -90,7 +89,7 @@ mod tests {
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; samples existing arena GLBs on the CPU"]
     fn installed_arenas_sample_every_named_layer_and_attachment() -> Result<()> {
-        let library = crate::battle::results::test_support::installed_assets()?;
+        let library = crate::battle::fixtures::installed_assets()?;
         let mappings = library.document::<resonance_content::resources::NativeBindings<
             battle_stage::document::Definition,
         >>(battle_stage::document::MAPPINGS)?;

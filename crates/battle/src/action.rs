@@ -3,17 +3,7 @@ use crate::{ActionDefinition, ActionExecution, ActionId, ActorId, Battle, Cue};
 use anyhow::Result;
 use std::sync::Arc;
 
-pub(crate) fn positive(value: f32) -> bool {
-    value.is_finite() && value > 0.
-}
-
-pub(crate) fn nonnegative(value: f32) -> bool {
-    value.is_finite() && value >= 0.
-}
-
-pub(crate) fn finite<const N: usize>(point: [f32; N]) -> bool {
-    point.into_iter().all(f32::is_finite)
-}
+pub(crate) use resonance_content::battle_action::{finite, nonnegative, positive};
 
 /// Sorted tracks can share a tick. The first and last entries bound the schedule.
 pub(crate) fn scheduled<T>(track: &[T], at: impl Fn(&T) -> u16, first: u32, end: u16) -> bool {
@@ -24,7 +14,15 @@ pub(crate) fn scheduled<T>(track: &[T], at: impl Fn(&T) -> u16, first: u32, end:
         && track.last().is_none_or(|entry| at(entry) <= end)
 }
 
-/// Tracks retain authored ordering, including simultaneous events. A scene
+/// Sample a validated sorted track directly by age. Simultaneous events stay in
+/// source order. No cursor has to advance when a release loses its recipient.
+pub(crate) fn at_tick<T>(track: &[T], age: u32, tick: impl Fn(&T) -> u16) -> &[T] {
+    let first = track.partition_point(|entry| u32::from(tick(entry)) < age);
+    let remaining = &track[first..];
+    &remaining[..remaining.partition_point(|entry| u32::from(tick(entry)) == age)]
+}
+
+/// Unsorted tracks retain authored ordering, including simultaneous events. A scene
 /// can begin after age zero, so sampling never depends on earlier visits.
 pub(crate) fn due<T>(track: &[(u16, T)], age: u32) -> impl Iterator<Item = &T> {
     track
@@ -51,7 +49,7 @@ impl ActionDefinition {
 #[derive(Clone)]
 pub(crate) enum Execution {
     Attack(crate::attack::AttackRun),
-    Casting(crate::casting::CastingRun),
+    Casting(Option<crate::casting::CastRun>),
     LeavingArena,
     Recovering {
         remaining: u32,
@@ -75,7 +73,7 @@ state_record! {
             started_at: u64,
         ) -> Self {
             let execution = match &action.execution {
-                ActionExecution::Casting(_) => Execution::Casting(crate::casting::CastingRun::Starting),
+                ActionExecution::Casting(_) => Execution::Casting(None),
                 ActionExecution::Attack(_) => Execution::Attack(crate::attack::AttackRun::Starting),
                 ActionExecution::LeaveArena => Execution::LeavingArena,
             };
@@ -103,8 +101,9 @@ state_record! {
         pub elemental_change: bool,
         /// The first use waits for its acquisition presentation before starting.
         pub learning: bool,
-        pub struck_target: Option<ActorId>,
-        pub struck_damage: i32,
+        /// An effective contact supplies both the victim for seals or theft
+        /// and the nominal damage available to a drain.
+        pub struck: Option<(ActorId, i32)>,
         pub cyclone_target: Option<(ActorId, [f32; 3])>,
         pub traversal: Option<crate::attack::Traversal>,
         pub camera_shot: Option<crate::camera::AttackShot>,
@@ -112,6 +111,10 @@ state_record! {
     }
 }
 impl Sequence {
+    pub(crate) fn struck_target(&self) -> Option<ActorId> {
+        self.struck.map(|(actor, _)| actor)
+    }
+
     /// Haste can advance a second action tick during the admission update.
     pub(crate) fn at_admission(&self, update: u64) -> bool {
         self.started_at == update && self.age == 0
@@ -169,7 +172,7 @@ impl Sequence {
             Execution::LeavingArena => crate::Activity::Escaping,
             Execution::Complete | Execution::Recovering { .. } => crate::Activity::Recovering,
             Execution::Casting(run) => crate::Activity::Casting {
-                held: matches!(run, crate::casting::CastingRun::Running(cast) if cast.held),
+                held: run.as_ref().is_some_and(|cast| cast.held),
             },
             _ => crate::Activity::Action,
         }
@@ -193,19 +196,15 @@ impl Sequence {
         }
         battle.end_action_scene(id);
         if self.traversal.take().is_some() {
-            battle.actors[self.actor.index()].movement.forward = 0.;
+            battle.actors[self.actor].movement.forward = 0.;
         }
         self.cancel_attack_events();
         self.execution = Execution::Recovering { remaining };
         cues.push(Cue::RetireActionEffects(id));
         battle.clear_special_guard(self.actor);
         battle.clear_special_guard_pending(self.actor);
-        let actor = &mut battle.actors[self.actor.index()];
-        actor.movement.gravity = if actor.movement.flying {
-            0.
-        } else {
-            crate::movement::GRAVITY
-        };
+        let actor = &mut battle.actors[self.actor];
+        actor.movement.restore_gravity();
         if actor.side == crate::Side::Enemy {
             actor.reaction.armor.threshold = 0;
             actor.reaction.armor.received = 0;
@@ -221,6 +220,28 @@ impl Sequence {
     }
 }
 
+/// A single visit to an in-flight action. The detached sequence belongs to
+/// this visit until its next stage or the handoff to recovery is known.
+pub(crate) struct ActionTick<'a> {
+    pub battle: &'a mut Battle,
+    pub id: ActionId,
+    pub sequence: &'a mut Sequence,
+    pub cues: &'a mut Vec<Cue>,
+}
+
+pub(crate) type ActionStep = Result<Option<u32>>;
+
+impl ActionTick<'_> {
+    pub fn parts(&mut self) -> (&mut Battle, ActionId, &mut Sequence, &mut Vec<Cue>) {
+        (self.battle, self.id, self.sequence, self.cues)
+    }
+
+    pub fn resume(self, execution: Execution) -> ActionStep {
+        self.sequence.execution = execution;
+        Ok(None)
+    }
+}
+
 pub(crate) fn step_sequence(
     battle: &mut Battle,
     id: ActionId,
@@ -228,15 +249,17 @@ pub(crate) fn step_sequence(
     contacts: &mut crate::contact::Contacts,
     items: &mut dyn crate::item::Provider,
     cues: &mut Vec<Cue>,
-) -> Result<Option<u32>> {
-    match std::mem::replace(&mut sequence.execution, Execution::Complete) {
-        Execution::Attack(run) => {
-            crate::attack::step(battle, id, sequence, run, contacts, items, cues)
-        }
-        Execution::Casting(run) => crate::casting::step(battle, id, sequence, run, cues),
-        execution => {
-            sequence.execution = execution;
-            Ok(None)
-        }
+) -> ActionStep {
+    let run = std::mem::replace(&mut sequence.execution, Execution::Complete);
+    let tick = ActionTick {
+        battle,
+        id,
+        sequence,
+        cues,
+    };
+    match run {
+        Execution::Attack(run) => crate::attack::step(tick, run, contacts, items),
+        Execution::Casting(run) => crate::casting::step(tick, run),
+        execution => tick.resume(execution),
     }
 }

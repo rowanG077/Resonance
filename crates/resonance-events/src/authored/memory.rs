@@ -9,9 +9,9 @@ field_types! {
 fn message(h: &NativeHost<'_>, id: i32) -> Result<ResolvedMessage, String> {
     let text = &h.resources.memory_circle_text;
     let spans = match id {
-        0 => &text.tutorial,
-        1 => &text.unlock,
-        2 => &text.no_gem,
+        0 => &text.tutorial.0,
+        1 => &text.unlock.0,
+        2 => &text.no_gem.0,
         _ => return Err("invalid memory-circle message".into()),
     };
     if spans.is_empty() {
@@ -58,10 +58,7 @@ field_api! {
         {
             return Err("invalid choice line range".into());
         }
-        let body = ResolvedMessage {
-            tokens: vec![TextToken::Text { text }],
-        };
-        choose(h, body, (first - 1) as u8, (last - 1) as u8)
+        choose(h, text.into(), (first - 1) as u8, (last - 1) as u8)
     };
     #[values]
     memory::unlock(POINT, ITEM) -> Bool => |h, a, _| {

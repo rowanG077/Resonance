@@ -3,6 +3,7 @@
 use crate::state::ActorTask;
 use crate::{ActorId, Battle, Cue, PreparedBattle, Side};
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use std::{
     collections::{BTreeMap, btree_map::OccupiedEntry},
     sync::Arc,
@@ -42,141 +43,70 @@ pub trait Provider {
     fn steal(&mut self, _: StealRequest) -> Result<Option<Stolen>> {
         anyhow::bail!("battle stealing storage is not available")
     }
-    fn acquire_item(&mut self, request: Release) -> Result<ItemLoan<'_>>;
-    fn acquire_scan(&mut self, request: Release) -> Result<ScanLoan<'_>>;
+    fn acquire_item(&mut self, _: Release, scan: bool) -> Result<ItemLoan<'_>> {
+        let kind = if scan { "scan" } else { "item" };
+        anyhow::bail!("battle {kind} storage is not available")
+    }
 }
 
 pub struct Unavailable;
-impl Provider for Unavailable {
-    fn acquire_item(&mut self, _: Release) -> Result<ItemLoan<'_>> {
-        anyhow::bail!("battle item storage is not available")
-    }
-    fn acquire_scan(&mut self, _: Release) -> Result<ScanLoan<'_>> {
-        anyhow::bail!("battle scan storage is not available")
-    }
-}
+impl Provider for Unavailable {}
 
+/// Dropping a preflight must leave inventory, species knowledge and gel history
+/// untouched. Consuming it performs all three writes and reports new discoveries.
 #[must_use = "a validated release must consume its inventory loan"]
-pub struct ItemLoan<'a> {
-    consume: Box<dyn FnOnce() + 'a>,
-    gel_history: Option<&'a mut bool>,
-}
+pub struct ItemLoan<'a>(Box<dyn FnOnce(bool) -> bool + 'a>);
+
 impl<'a> ItemLoan<'a> {
     pub fn new<K: Ord + 'a>(
         mut stack: OccupiedEntry<'a, K, u8>,
-        gel_history: Option<&'a mut bool>,
+        gel_history: &'a mut bool,
+        discover: impl FnOnce() -> bool + 'a,
     ) -> Result<Self> {
         let remaining = stack
             .get()
             .checked_sub(1)
             .context("empty battle item stack")?;
-        Ok(Self {
-            consume: Box::new(move || {
-                if remaining == 0 {
-                    stack.remove();
-                } else {
-                    *stack.get_mut() = remaining;
-                }
-            }),
-            gel_history,
-        })
+        Ok(Self(Box::new(move |record_gel| {
+            let learned = discover();
+            *gel_history |= record_gel;
+            if remaining == 0 {
+                stack.remove();
+            } else {
+                *stack.get_mut() = remaining;
+            }
+            learned
+        })))
     }
-    pub fn record_gel_use(&mut self) {
-        if let Some(history) = &mut self.gel_history {
-            **history = true;
-        }
-    }
-    pub fn consume(self) {
-        (self.consume)();
+
+    pub fn consume(self, record_gel: bool) -> bool {
+        (self.0)(record_gel)
     }
 }
 
-#[must_use = "a validated scan must consume its inventory loan"]
-pub struct ScanLoan<'a> {
-    item: ItemLoan<'a>,
-    scanned: &'a mut bool,
-    location: Option<&'a mut bool>,
-}
-impl<'a> ScanLoan<'a> {
-    pub fn new(item: ItemLoan<'a>, scanned: &'a mut bool, location: Option<&'a mut bool>) -> Self {
-        Self {
-            item,
-            scanned,
-            location,
-        }
+/// A first scan or a first location learned by Raine triggers the discovery notice.
+pub fn record_scan(scanned: &mut bool, location: Option<&mut bool>) -> bool {
+    let mut learned = !*scanned;
+    *scanned = true;
+    if let Some(location) = location {
+        learned |= !*location;
+        *location = true;
     }
-    pub fn scan(&mut self) -> bool {
-        let mut learned = !*self.scanned;
-        *self.scanned = true;
-        if let Some(location) = &mut self.location {
-            learned |= !**location;
-            **location = true;
-        }
-        learned
-    }
-    pub fn consume(self) {
-        self.item.consume();
-    }
+    learned
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct ActorDefinition {
+pub struct User {
     /// Requested visual pose; item timing and release do not depend on it.
     pub motion: Option<crate::MotionBinding>,
     pub quick: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-pub struct TargetDefinition {
-    pub inactive_selectable: bool,
-    pub excluded: bool,
-}
+/// Inventory and notices keep their handles. Targeting, simulation, and
+/// presentation share the effect and flags prepared by the content layer.
+pub use resonance_content::items::{BattlePolicy as Policy, BattleUse as Effect};
 
-/// Behavior prepared by the game boundary. Item IDs remain inventory/notice keys only.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Effect {
-    Recover { hp: u8, tp: u8 },
-    PartyRecover { hp: u8, tp: u8 },
-    FullRecovery,
-    Revive,
-    Cure(crate::conditions::Cure),
-    Buff(crate::conditions::Buff),
-    Scan,
-    AllDivide,
-    AllMultiply,
-    Haste { percent: u8, updates: u16 },
-    UnisonGauge,
-    Overlimit,
-    Hourglass,
-}
-
-impl Effect {
-    /// These effects release from the user without a recipient picker.
-    pub fn targets_user(self) -> bool {
-        matches!(
-            self,
-            Self::PartyRecover { .. }
-                | Self::AllDivide
-                | Self::AllMultiply
-                | Self::UnisonGauge
-                | Self::Hourglass
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct Policy {
-    pub effect: Effect,
-    pub records_gel_use: bool,
-    pub records_potion_use: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct Definition {
-    pub policies: Arc<BTreeMap<u16, Policy>>,
-    pub actors: Vec<Option<ActorDefinition>>,
-    pub targets: Vec<TargetDefinition>,
-}
+pub type Policies = Arc<BTreeMap<u16, Policy>>;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Use {
@@ -195,26 +125,18 @@ pub(crate) struct State {
     pub pending: Option<Release>,
     pub cooldown: u16,
     /// All-Divide remains active until the battle ends.
-    pub all_divide: bool,
-    pub all_multiply: bool,
-    pub revealed: crate::ActorSet,
+    pub damage: crate::damage::BattleDamageScale,
 }
 
 impl PreparedBattle {
-    pub fn with_items(mut self, definition: Definition) -> Result<Self> {
+    pub fn with_items(mut self, policies: Policies) -> Result<Self> {
         ensure!(self.resources.items.is_none(), "duplicate item preparation");
-        ensure!(
-            definition.actors.len() == self.actors.len()
-                && definition.targets.len() == self.actors.len(),
-            "item/actor count differs"
-        );
-        for (actor, binding) in self.actors.iter().zip(&definition.actors) {
-            ensure!(
-                binding.is_none() || actor.side == Side::Party,
-                "enemy cannot use the party item inventory"
+        for (actor, setup) in self.actors.iter().zip(&self.resources.actor_setup) {
+            requirements!("enemy cannot use the party item inventory" =>
+                setup.item_user.is_none() || actor.side == Side::Party
             );
         }
-        self.resources.items = Some(definition);
+        self.resources.items = Some(policies);
         Ok(self)
     }
 }
@@ -222,15 +144,14 @@ impl PreparedBattle {
 impl Battle {
     /// Reveal enemy information for both lens items and scanning spells.
     pub(crate) fn reveal_enemy(&mut self, target: ActorId, cues: &mut Vec<Cue>) {
-        self.actors[target.index()].weakness_known = true;
-        self.actors[target.index()].resistance_known = true;
-        self.items.revealed.insert(target);
+        self.actors[target].weakness_known = true;
+        self.actors[target].resistance_known = true;
         self.ledger.discovered_scans.insert(target);
         self.ledger.enemy_was_scanned = true;
         cues.push(Cue::EnemyScanned { actor: target });
     }
     pub fn item_policy(&self, item: u16) -> Option<&Policy> {
-        self.prepared.items.as_ref()?.policies.get(&item)
+        self.prepared.items.as_ref()?.get(&item)
     }
     pub fn pending_item(&self) -> Option<Release> {
         self.items.pending
@@ -239,10 +160,10 @@ impl Battle {
         self.items.cooldown
     }
     pub fn all_divide_active(&self) -> bool {
-        self.items.all_divide
+        self.items.damage.divide
     }
     pub fn all_multiply_active(&self) -> bool {
-        self.items.all_multiply
+        self.items.damage.multiply
     }
     /// Longest remaining actor freeze; no separate shared clock.
     pub fn hourglass_remaining(&self) -> u16 {
@@ -253,11 +174,8 @@ impl Battle {
             .unwrap_or(0)
     }
     pub fn enemy_scanned(&self, actor: ActorId) -> Result<bool> {
-        ensure!(
-            self.actor(actor)?.side == Side::Enemy,
-            "scan reveal needs an enemy"
-        );
-        Ok(self.items.revealed.contains(actor))
+        requirements!("scan reveal needs an enemy" => self.actor(actor)?.side == Side::Enemy);
+        Ok(self.ledger.discovered_scans.contains(actor))
     }
     pub fn can_queue_item(&self, user: ActorId) -> Result<bool> {
         let actor = self.actor(user)?;
@@ -267,11 +185,8 @@ impl Battle {
             && actor.available()
             && self.items.cooldown == 0
             && self.items.pending.is_none()
-            && self
-                .prepared
-                .items
-                .as_ref()
-                .is_some_and(|items| items.actors[user.index()].is_some()))
+            && self.prepared.items.is_some()
+            && self.prepared.actor_setup[user].item_user.is_some())
     }
     pub fn item_target_eligible(&self, item: u16, target: ActorId) -> Result<bool> {
         Ok(self.item_for_target(item, target)?.is_some())
@@ -282,33 +197,30 @@ impl Battle {
         let policy = *self.item_policy(item).context("unprepared battle item")?;
         let valid = match policy.effect {
             Effect::Scan => {
-                let flags = self.prepared.items.as_ref().unwrap().targets[target.index()];
+                let flags = &self.prepared.actor_setup[target];
                 actor.side == Side::Enemy
-                    && !flags.excluded
-                    && (actor.available() || flags.inactive_selectable)
+                    && !flags.item_target_excluded
+                    && (actor.available() || flags.inactive_item_target)
             }
             _ if actor.side != Side::Party => false,
-            Effect::Cure(cure) => {
-                (actor.available() || actor.is_petrified())
-                    && (actor.conditions.needs_cure(cure)
-                        || cure == crate::conditions::Cure::All && actor.haste.remaining() > 0)
-            }
             Effect::Revive => actor.availability == crate::ActorAvailability::Dead,
-            Effect::Overlimit => actor.available() && !actor.overlimit.is_active(),
+            Effect::OverLimit => actor.available() && !actor.overlimit.is_active(),
+            Effect::Cure { scope } => {
+                (actor.available() || actor.is_petrified())
+                    && (actor.conditions.needs_cure(scope)
+                        || scope == crate::conditions::Cure::All && actor.haste.remaining() > 0)
+            }
             _ => actor.available(),
         };
         Ok(valid.then_some(policy))
     }
 
     pub fn queue_item(&mut self, request: Release) -> Result<()> {
-        ensure!(
-            self.can_queue_item(request.user)?,
-            "battle item user or reservation is unavailable"
-        );
-        ensure!(
-            self.item_target_eligible(request.item, request.target)?,
-            "battle item target is ineligible"
-        );
+        requirements! {
+            "battle item user or reservation is unavailable" => self.can_queue_item(request.user)?;
+            "battle item target is ineligible" =>
+                self.item_target_eligible(request.item, request.target)?;
+        }
         self.items.pending = Some(request);
         Ok(())
     }
@@ -319,11 +231,10 @@ impl Battle {
         current: ActorId,
         step: i8,
     ) -> Result<Option<ActorId>> {
-        ensure!(matches!(step, -1 | 1), "item target step must be -1 or 1");
-        ensure!(
-            self.actor(user)?.side == Side::Party,
-            "item selector needs a party user"
-        );
+        requirements! {
+            "item target step must be -1 or 1" => matches!(step, -1 | 1);
+            "item selector needs a party user" => self.actor(user)?.side == Side::Party;
+        }
         self.actor(current)?;
         for offset in 1..=self.actors.len() {
             let index = (current.index() as isize + offset as isize * isize::from(step))
@@ -346,25 +257,21 @@ impl Battle {
         }
     }
     pub(crate) fn start_pending_item(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> Result<()> {
-        let index = actor.index();
         if !self.has_pending_item(actor)
             || self.action_scene_blocks(actor)
             || self.phase() != crate::BattlePhase::Combat
-            || !self.actors[index].available()
+            || !self.actors[actor].available()
             || self.activity(actor) != crate::Activity::Idle
-            || !matches!(self.runtime[index].task(), ActorTask::None)
+            || !matches!(self.runtime[actor].task(), ActorTask::None)
         {
             return Ok(());
         }
-        let binding = self
-            .prepared
-            .items
-            .as_ref()
-            .and_then(|items| items.actors[actor.index()])
+        let binding = self.prepared.actor_setup[actor]
+            .item_user
             .context("missing item user binding")?;
         let action = self.allocate_action_id()?;
         self.interrupt_actor(actor, cues);
-        let owner = &mut self.actors[index];
+        let owner = &mut self.actors[actor];
         owner.reaction.protection.item();
         owner.movement.gravity = -f32::from(u8::from(!owner.movement.flying));
         owner.movement.locomotion = crate::Locomotion::Action;
@@ -374,7 +281,7 @@ impl Battle {
             USE_TICKS
         };
         self.set_task(
-            index,
+            actor.index(),
             ActorTask::Item(Use {
                 action,
                 elapsed: 0,
@@ -397,13 +304,12 @@ impl Battle {
         provider: &mut dyn Provider,
         cues: &mut Vec<Cue>,
     ) -> Result<()> {
-        let index = actor.index();
-        if !self.actors[index].available() {
+        if !self.actors[actor].available() {
             self.interrupt_actor(actor, cues);
             return Ok(());
         }
         item.elapsed += 1;
-        self.set_task(index, ActorTask::Item(item));
+        self.set_task(actor.index(), ActorTask::Item(item));
         if item.elapsed == RELEASE_TICKS
             && let Err(error) = self.release_item(actor, provider, cues)
         {

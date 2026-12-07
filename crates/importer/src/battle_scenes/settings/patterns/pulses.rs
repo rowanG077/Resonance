@@ -1,56 +1,19 @@
 //! Spell scenes that reuse one origin for a sequence of projectile births.
 use super::*;
 
-pub(super) fn read(image: &PeImage, init: u32) -> Result<Option<PatternSpell>> {
-    // Each spell selects a startup effect and a pulse sequence.
-    // Several spells share the same sequence.
-    let (origin, member, callback) = match init {
-        // Spread, Gravity Well, Grave and the other spells here keep the
-        // initial ground point one unit from the target toward the caster.
-        0x4103e0 | 0x4108e0 | 0x411000 | 0x411330 | 0x411550 | 0x411690 | 0x411ee0 | 0x412390
-        | 0x4124d0 | 0x412a40 => (GROUND, 0x73, 0x95),
-        0x410480 => (CENTER, 0x7d, 0x9f),
-        0x4105d0 | 0x411140 | 0x412610 => (
-            PatternOrigin::SceneCasterAhead {
-                distance: image.load_double(init + 0x48)?,
-                height: image.load_float(init + 0x9e)?,
-            },
-            0xcb,
-            0xed,
-        ),
-        0x410f20 => (
-            PatternOrigin::SceneTarget {
-                minimum_height: image.load_float(init + 0x42)?,
-            },
-            0xa4,
-            0xc8,
-        ),
-        0x412b80 => (
-            PatternOrigin::SceneTargetPlane {
-                height: image.load_float(init + 0x42)?,
-                toward_caster: 0.,
-                body_center: true,
-            },
-            0x97,
-            0xbb,
-        ),
-        0x412f60 => (
-            PatternOrigin::SceneTargetPlane {
-                height: image.load_float(init + 0x42)?,
-                toward_caster: 1.,
-                body_center: false,
-            },
-            0x7b,
-            0x9d,
-        ),
-        0x415a00 => (PatternOrigin::FollowingTarget, 0x94, 0xb8),
-        _ => return Ok(None),
-    };
+pub(super) fn read(
+    image: &PeImage,
+    init: u32,
+    origin: PatternOrigin,
+    member: u32,
+    callback: u32,
+) -> Result<Option<PatternSpell>> {
     // Photon and Dark Sphere select a second tint before loading the timer.
-    let mut pattern = PatternSpell::new(origin);
-    pattern.startup_member = image.byte(init + member)?.into();
-    pattern.contacts = contacts(image, image.word(init + callback)?, origin)?;
-    Ok(Some(pattern))
+    Ok(Some(PatternSpell {
+        startup_member: image.small(init + member)?,
+        contacts: contacts(image, image.word(init + callback)?, origin)?,
+        ..PatternSpell::new(origin)
+    }))
 }
 
 fn contacts(image: &PeImage, update: u32, origin: PatternOrigin) -> Result<Vec<PatternContact>> {
@@ -78,11 +41,10 @@ fn contacts(image: &PeImage, update: u32, origin: PatternOrigin) -> Result<Vec<P
             )?
         }
         // Stalagmite
-        0x4113d0 => vec![
-            PatternContact::new(tick(0x13)?, 0, Some(0)),
-            pulse(tick(0x8e)?, 0xd7, 0xec)?,
-            pulse(tick(0x103)?, 0x14d, 0x162)?,
-        ],
+        0x4113d0 => image.pulses(
+            update,
+            &[[0x13, 0, 0], [0x8e, 0xd7, 0xec], [0x103, 0x14d, 0x162]],
+        )?,
         // Grave's four comparisons branch to the same contact.
         0x411730 => {
             let mut rows = vec![PatternContact::new(tick(0x13)?, 0, Some(0))];
@@ -105,12 +67,11 @@ fn contacts(image: &PeImage, update: u32, origin: PatternOrigin) -> Result<Vec<P
             rows
         }
         // Photon and Dark Sphere
-        0x415ad0 => vec![pulse(tick(0xd)?, 0x6e, 0)?, pulse(tick(0x9a)?, 0xe8, 0xfd)?],
+        0x415ad0 => image.pulses(update, &[[0xd, 0x6e, 0], [0x9a, 0xe8, 0xfd]])?,
         _ => {
-            ensure!(
-                image.slice(update + 9, 4)? == [0x66, 0x83, 0x79, 0x36]
-                    && image.slice(update + 0x6c, 2)? == [0x8d, 0x86],
-                "unknown Steam spell pulse callback {update:#x}"
+            requirements!("unknown Steam spell pulse callback {update:#x}" =>
+                image.matches(update + 9, &[0x66, 0x83, 0x79, 0x36])?,
+                image.matches(update + 0x6c, &[0x8d, 0x86])?
             );
             vec![pulse(tick(0xd)?, 0x6e, 0)?]
         }

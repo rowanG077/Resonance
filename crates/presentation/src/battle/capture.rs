@@ -1,18 +1,11 @@
 //! Read-only observations for the existing checkpoint recorder and screenshot sidecars.
 use super::{Owner, Scene, SceneState};
 use bevy::prelude::World;
-use resonance_battle::{ActorId, BattleFrame, BattlePhase, BattleResult, Control, Side};
+use resonance_battle::{ActorId, BattleFrame, BattlePhase, Control, Side};
 use resonance_game::battle::command::View;
 use serde_json::{Value, json};
 
-fn model_material(material: resonance_battle::ModelMaterial) -> &'static str {
-    match material {
-        resonance_battle::ModelMaterial::Normal => "normal",
-        resonance_battle::ModelMaterial::RedChannel => "red_channel",
-    }
-}
-
-fn main_motion(motion: resonance_battle::MainMotionObservation) -> Value {
+fn main_motion(motion: resonance_battle::MotionClock) -> Value {
     json!({
         "clip": motion.clip, "frame": motion.frame,
         "end": motion.end, "loop_start": motion.loop_start, "rate": motion.rate,
@@ -30,25 +23,23 @@ fn main_motion(motion: resonance_battle::MainMotionObservation) -> Value {
 fn command_view(view: &View, editor: Option<&resonance_game::menu::script::Frame>) -> Value {
     match view {
         View::Strip => json!({"kind": "strip"}),
-        View::TechTarget { target } => {
-            json!({"kind": "tech_target", "target": target.map(|id| id.index())})
+        View::TechTarget(tech) => {
+            json!({"kind": "tech_target", "target": tech.selected})
         }
-        View::User(actors) | View::Ally(actors) => {
-            let kind = if matches!(view, View::User(_)) {
+        View::User(actors, _) | View::Ally(actors, _) => {
+            let kind = if matches!(view, View::User(..)) {
                 "user"
             } else {
                 "ally"
             };
-            json!({"kind": kind, "actors": actors.iter().map(|actor| json!({
-                "actor":actor.actor.index(), "name":actor.name, "eligible":actor.eligible
-            })).collect::<Vec<_>>()})
+            json!({"kind": kind, "actors": actors.as_ref()})
         }
-        View::Inventory(list) => json!({"kind": "inventory",
-            "rows": list.rows.iter().map(|row| json!({"id": row.id, "count": row.count,
+        View::Inventory(list, _) => json!({"kind": "inventory",
+            "rows": list.iter().map(|row| json!({"id": row.id, "count": row.count,
                 "recent": row.recent, "urgent": row.urgent})).collect::<Vec<_>>()}),
         View::Editor(page) => json!({"kind": page.screen().trim_start_matches("menus/"),
             "state": editor.map(|frame| frame.snapshot())}),
-        View::Enemy { target } => json!({"kind": "enemy", "target": target.index()}),
+        View::Enemy { target, .. } => json!({"kind": "enemy", "target": target}),
     }
 }
 
@@ -74,19 +65,14 @@ impl Owner {
             .get_resource::<super::transition::State>()
             .map_or(Value::Null, super::transition::State::diagnostic);
         if let Some(scene) = self.scene() {
-            result["state"] = json!(match scene.state {
-                SceneState::Warming => "warming",
-                SceneState::Activating => "activating",
-                SceneState::Revealing => "revealing",
-                SceneState::Active => "active",
-            });
+            result["state"] = json!(scene.state);
         }
         Some(result)
     }
 
     pub(crate) fn capture_clock(&self) -> Option<(u64, u64, u32)> {
         let scene = self.scene()?;
-        let frame = scene.frame.as_ref()?;
+        let frame = &scene.frame;
         (scene.state == SceneState::Active).then_some((
             self.request.id(),
             frame.update,
@@ -100,20 +86,8 @@ impl Owner {
         if scene.state != SceneState::Active || scene.failure.is_some() {
             return None;
         }
-        let frame = scene.frame.as_ref()?;
+        let frame = &scene.frame;
         let ledger = scene.sim.core.ledger();
-        let phase = match scene.sim.core.phase() {
-            BattlePhase::Entry => "entry",
-            BattlePhase::Combat => "combat",
-            BattlePhase::Ending => "ending",
-            BattlePhase::Results => "results",
-            BattlePhase::Finished => "finished",
-        };
-        let result = |value| match value {
-            BattleResult::Victory => "victory",
-            BattleResult::Defeat => "defeat",
-            BattleResult::Escaped => "escaped",
-        };
         let strategy_party = scene.sim.candidate.as_ref().map(|candidate| {
             let page = candidate.strategy_page();
             let presets = page.presets();
@@ -125,29 +99,24 @@ impl Owner {
         });
         let mut diagnostic = json!({
             "request": self.request.id(), "encounter": self.request.setup.encounter,
-            "arena": self.request.setup.arena, "phase": phase,
+            "arena": self.request.setup.arena, "phase": scene.sim.core.phase(),
             "update": frame.update, "input_tick": self.input_tick,
             "gameplay_tick": ledger.elapsed_ticks, "combat_tick": ledger.combat_ticks,
             "random_state": {"entry_seed": scene.entry_seed, "state": scene.sim.core.random_state()},
-            "recognized_result": frame.recognized_result.map(result),
+            "recognized_result": frame.recognized_result,
             "item_cooldown": frame.item_cooldown,
             "scanned_enemies": (0..frame.actors.len()).filter(|&index|
                 frame.scanned_enemies.contains(resonance_battle::ActorId::from_index(index).unwrap()))
                 .collect::<Vec<_>>(),
-            "target_selector": frame.target_selector.map(|id| id.index()),
-            "command": scene.sim.lifecycle.command_frame().map(|command| json!({
-                "actor": command.actor.index(), "state": scene.sim.candidate.as_ref().and_then(|c| c.command_script()).map(|frame| frame.snapshot()),
+            "target_selector": frame.target_selector,
+            "command": scene.sim.lifecycle.commands().frame().map(|command| json!({
+                "actor": command.actor, "state": scene.sim.candidate.as_ref().and_then(|c| c.command_script()).map(|frame| frame.snapshot()),
                 "enabled": command.enabled,
                 "controller": command.controller.index(),
                 "view": command_view(&command.view, scene.sim.candidate.as_ref().and_then(|c| c.editor_frame())),
             })),
             "strategy_party": strategy_party,
-            "enemy_presentation": frame.enemy_presentation.as_ref().map(|opening| json!({
-                "hide_hud": opening.hide_hud, "hide_party": opening.hide_party,
-                "letterbox": opening.letterbox,
-                "flash": opening.flash.as_ref().map(|flash| json!({"color":flash.color,"alpha":flash.alpha})),
-                "feedback": opening.feedback.map(|feedback| json!({"remaining":feedback.remaining,"expansion":feedback.expansion,"alpha":feedback.alpha})),
-            })),
+            "enemy_presentation": frame.enemy_presentation,
             "stage_color": scene.view.stage_color(),
             "camera": frame.camera.map(|camera| json!({
                 "eye": camera.eye, "target": camera.focus,
@@ -162,10 +131,11 @@ impl Owner {
         // in json! would serialize every pose and bone matrix a second time.
         record_actors(&mut diagnostic, scene, frame);
         record_models(&mut diagnostic, scene, frame);
-        diagnostic["controller_motors"] = json!(scene.sim.feedback.motors(scene.feedback_paused()));
+        diagnostic["controller_motors"] =
+            json!(scene.sim.feedback.motors(frame.clock.feedback_paused()));
         diagnostic["quick_order"] = json!({
-            "selected": scene.sim.lifecycle.order_selection() as u8,
-            "revision": scene.sim.lifecycle.order_revision(),
+            "selected": scene.sim.lifecycle.commands().order() as u8,
+            "revision": scene.sim.lifecycle.commands().revision(),
         });
         diagnostic["pause"] = json!({
             "clock": format!("{:?}", frame.clock),
@@ -177,19 +147,19 @@ impl Owner {
             "generation": unison.generation,
             "phase": format!("{:?}", unison.phase),
             "elapsed": unison.elapsed,
-            "initiator": unison.initiator.index(),
-            "target": unison.target.map(|actor| actor.index()),
+            "initiator": unison.initiator,
+            "target": unison.target,
             "blocked_slots": unison.blocked_slots,
-            "selected": unison.selected.iter().map(|actor| actor.index()).collect::<Vec<_>>(),
+            "selected": unison.selected_actions.iter().map(|(actor,_)| actor).collect::<Vec<_>>(),
             "selected_actions": unison.selected_actions.iter().map(|(actor, action)| json!({
-                "actor": actor.index(), "action": action.0,
+                "actor": actor, "action": action.0,
             })).collect::<Vec<_>>(),
-            "hidden": unison.hidden.iter().map(|actor| actor.index()).collect::<Vec<_>>(),
+            "hidden": scene.sim.core.actor_ids().filter(|&id| unison.hidden.contains(id)).collect::<Vec<_>>(),
             "stage_color": unison.stage_color,
             "completion": unison.completion.as_ref().map(|completion| format!("{completion:?}")),
             "combination": unison.combination.as_ref().map(|combination| json!({
                 "id": combination.id.0,
-                "actors": combination.actors.map(|actor| actor.index()),
+                "actors": combination.actors,
             })),
         }));
         diagnostic["last_unison_completion"] = json!(
@@ -256,7 +226,7 @@ fn record_actors(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
             "activity": format!("{:?}", actor.activity),
             "cast_releasing": actor.cast_releasing,
             "stun_remaining": actor.stun_remaining,
-            "clock_paused": id.is_some_and(|id| frame.paused_actors.contains(&id)),
+            "clock_paused": id.is_some_and(|id| frame.paused_actors.contains(id)),
             "casting": id.and_then(|actor| scene.sim.core.casting_remaining(actor))
                 .map(|remaining| json!({"remaining": remaining})),
             "overlimit_active": actor.overlimit.is_active(),
@@ -267,14 +237,8 @@ fn record_actors(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
                 "equipment_overlay": actor.conditions.layers().equipment_overlay,
                 "immunity": actor.conditions.immunity(),
                 "effective": actor.conditions.effective(),
-                "active_effects": actor.conditions.active_effects().iter().map(|effect| json!({
-                    "condition": effect.condition, "remaining": effect.remaining,
-                    "magnitude": effect.magnitude,
-                })).collect::<Vec<_>>(),
-                "periodic_effects": actor.conditions.periodic_effects().iter().map(|effect| json!({
-                    "condition": effect.condition, "remaining": effect.remaining,
-                    "period": effect.period,
-                })).collect::<Vec<_>>(),
+                "active_effects": actor.conditions.active_effects(),
+                "periodic_effects": actor.conditions.periodic_effects(),
             },
             "elements": {
                 "action": actor.elements.action.map_or(0, |value| value as u8 + 1),
@@ -287,7 +251,7 @@ fn record_actors(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
             "center": actor.effect_origin(), "center_offset": actor.body.center_offset,
             "target_center": actor.target_center(), "model_scale": actor.body.scale,
             "target_hold_ticks": target_hold_counts.get(index).copied().flatten(),
-            "target": frame.targets.get(index).copied().flatten().map(|id| id.index()),
+            "target": frame.targets.get(index).copied().flatten(),
             "hit_stop": actor.hit_stop, "overlimit_charge": actor.overlimit.charge(), "overlimit_remaining": actor.overlimit.remaining(), "hud": hud,
             "portrait_draw": portrait_draw,
         })
@@ -297,7 +261,7 @@ fn record_actors(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
 fn record_models(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
     diagnostic["models"] = rows(&frame.models, |model| {
         json!({
-            "actor": model.actor.index(), "resource": model.resource.0,
+            "actor": model.actor, "resource": model.resource.0,
             "visible": model.visible, "clip": model.clip, "frame": model.frame,
             // Live post-callback flag; the pose above can be held from an
             // earlier drawing boundary. Terminal stop uses this flag too.
@@ -305,37 +269,34 @@ fn record_models(diagnostic: &mut Value, scene: &Scene, frame: &BattleFrame) {
             "blend_weight": model.blend_weight,
             "root_translation": model.root_translation,
             "world": model.world, "bones": &model.bones.global,
-            "tint": model.tint, "material": model_material(model.material),
+            "tint": model.tint, "material": model.material,
             "outline_tint": super::appearance::outline(
                 &frame.actors[model.actor.index()], frame.recognized_result.is_none() && !frame.clock.paused(),
                 frame.update, model.tint[3]),
             "texture_layers": model.texture_layers,
             "light": model.light,
-            "shadow": model.shadow.map(|shadow| json!({
-                "position": shadow.position, "scale": shadow.scale,
-                "color": shadow.color,
-            })),
+            "shadow": model.shadow,
         })
     });
     diagnostic["weapons"] = rows(&frame.weapons, |weapon| {
         json!({
-            "actor": weapon.owner.index(), "slot": weapon.slot.map_or(u8::MAX, |slot| slot.0),
+            "actor": weapon.owner, "slot": weapon.slot.map_or(u8::MAX, |slot| slot.0),
             "resource": weapon.resource.0, "visible": weapon.visible, "draw_visible": weapon.draw_visible(),
             "clip": weapon.clip, "frame": weapon.frame,
             "texture_offset": weapon.texture.as_ref().map(|t| (t.texture, t.offset)),
             "world": weapon.world, "bones": &weapon.bones.global,
-            "tint": weapon.tint, "material": model_material(weapon.material), "links": weapon.links,
+            "tint": weapon.tint, "material": weapon.material, "links": weapon.links,
         })
     });
     diagnostic["actions"] = rows(&frame.actions, |(id, actor, age)| {
         json!({
-            "handle": format!("{id:?}"), "actor": actor.index(), "age": age,
+            "handle": format!("{id:?}"), "actor": actor, "age": age,
             "recovery_remaining": scene.sim.core.action_recovery_remaining(*id),
         })
     });
     diagnostic["particles"] = rows(&scene.sim.particles, |particle| {
         json!({
-            "handle": format!("{:?}", particle.id), "actor": particle.owner.index(),
+            "handle": format!("{:?}", particle.id), "actor": particle.owner,
             "resource": particle.resource.0, "member": particle.member,
             "origin": particle.origin, "offset": particle.state.offset,
             "owner_bone": particle.owner_bone,
@@ -370,7 +331,7 @@ fn record_party(diagnostic: &mut Value, scene: &Scene) {
     );
     diagnostic["pending_item"] = scene.sim.core.pending_item().map_or(Value::Null, |item| {
         json!({
-            "user": item.user.index(), "target": item.target.index(), "item": item.item,
+            "user": item.user, "target": item.target, "item": item.item,
         })
     });
     // The release removes exhausted stacks; an absent item key is zero.

@@ -1,9 +1,10 @@
 //! Field-to-battle handoff. The field keeps its VM and clocks while the game
 //! prepares and runs the encounter, then resumes the original caller once.
+use crate::ScriptResult;
 use crate::world::distance_squared;
 use crate::{ACTOR_CONTACT_HEIGHT, Operation, party::Party};
 use resonance_content::{
-    battle_rules::{FormationKey, FormationPool, Hunting, PoolKey},
+    battle_rules::{FormationKey, Hunting, PoolKey},
     battle_stage::document::Definition as BattleStage,
     characters::Key as CharacterKey,
     field::document::{Model, ModelKey},
@@ -189,11 +190,26 @@ impl Request {
     }
 }
 
+// The scene keeps each neighboring actor instance paired with its encounter
+// until admission, then the field and battle receive their respective halves.
+type JoinedEncounter = ((i32, u64), Encounter);
+
 impl crate::GameWorld {
     /// Publish an encounter from a non-scripted scene, with cancellation owned
     /// by the same runtime as scripted services. Combat may take the request;
     /// the world retains the returned clone until results have been applied.
     pub fn request_battle(&mut self, setup: Setup) -> Result<Request, String> {
+        self.publish_battle(setup, None, Vec::new())
+    }
+
+    // Do not reserve a scene operation or consume a transition override until
+    // every additional encounter has a validated symbol and pool.
+    fn publish_battle(
+        &mut self,
+        setup: Setup,
+        hunting_symbol: Option<HuntingSymbol>,
+        neighbors: Vec<Result<JoinedEncounter, String>>,
+    ) -> Result<Request, String> {
         if self.battle_request.is_some() {
             return Err("nested battle request".into());
         }
@@ -202,15 +218,17 @@ impl crate::GameWorld {
             .as_ref()
             .ok_or("battle requires a party")?
             .battle_rules;
+        let (joined_symbols, additional_encounters) =
+            neighbors.into_iter().collect::<Result<_, _>>()?;
         let request = Request {
             setup,
-            additional_encounters: Vec::new(),
-            hunting_symbol: None,
-            joined_symbols: Vec::new(),
+            additional_encounters,
+            hunting_symbol,
+            joined_symbols,
             rules,
             lineup: None,
-            transition_white: self.next_transition_white.take(),
             operation: self.operations.begin()?,
+            transition_white: self.next_transition_white.take(),
         };
         self.battle_request = Some(request.clone());
         Ok(request)
@@ -234,7 +252,8 @@ impl crate::GameWorld {
             let player = self
                 .actors
                 .get(&self.controlled_actor)
-                .ok_or("battle player is missing")?;
+                .ok_or("battle player is missing")?
+                .position;
             for (&id, actor) in &self.actors {
                 let Some(enemy) = actor.enemy.as_ref() else {
                     continue;
@@ -248,54 +267,40 @@ impl crate::GameWorld {
                 {
                     continue;
                 }
-                let arena = resources.key_if_bound::<BattleStage>(&enemy.event_parameters[1]);
-                if arena.is_ok_and(|arena| arena.as_ref() == Some(&setup.arena))
-                    && (actor.position[2] - player.position[2]).abs() <= ACTOR_CONTACT_HEIGHT
-                    && distance_squared(actor.position, player.position)
-                        <= COMBINED_BATTLE_RADIUS.powi(2)
+                let [pool, arena] = &enemy.event_parameters;
+                if (actor.position[2] - player[2]).abs() <= ACTOR_CONTACT_HEIGHT
+                    && distance_squared(actor.position, player) <= COMBINED_BATTLE_RADIUS.powi(2)
+                    && resources
+                        .key_if_bound::<BattleStage>(arena)
+                        .is_ok_and(|arena| arena.as_ref() == Some(&setup.arena))
                 {
-                    joined.push((id, actor.instance));
+                    joined.push(
+                        resources
+                            .key(pool)
+                            .map(|key| ((id, actor.instance), Encounter::Pool(key))),
+                    );
                 }
             }
         }
         // Only the initiating field pool supplies Hunter credit. Neighboring
         // symbols and overworld encounters do not select a hunting group.
         let hunting = match &setup.encounter {
-            Encounter::Pool(pool) => {
-                resources
-                    .namespace()?
-                    .catalogue::<FormationPool>()
-                    .and_then(|pools| pools.get(pool))
-                    .map_err(|e| e.to_string())?
-                    .hunting
-            }
+            Encounter::Pool(pool) => resources.entry(pool)?.hunting,
             _ => Hunting::Model,
         };
-        let hunting_symbol = match hunting {
-            Hunting::Skip => None,
-            Hunting::Group(group) => Some(HuntingSymbol::Group(group)),
-            Hunting::Model => match self.actors[&symbol].resource {
-                Some(resource) => {
-                    let key = resources
-                        .namespace()?
-                        .catalogue::<Model>()
-                        .and_then(|c| c.key(resource as usize))
-                        .map_err(|e| e.to_string())?;
-                    Some(HuntingSymbol::Model(key.clone()))
-                }
-                None => None,
-            },
+        let credit = match (hunting, self.actors[&symbol].resource) {
+            (Hunting::Group(group), _) => Some(HuntingSymbol::Group(group)),
+            (Hunting::Model, Some(id)) => {
+                let key = resources
+                    .namespace()?
+                    .catalogue::<Model>()
+                    .and_then(|c| c.key(id as usize))
+                    .script()?;
+                Some(HuntingSymbol::Model(key.clone()))
+            }
+            _ => None,
         };
-        let mut request = self.request_battle(setup)?;
-        request.hunting_symbol = hunting_symbol;
-        for &(id, _) in &joined {
-            let enemy = self.actors[&id].enemy.as_ref().unwrap();
-            let pool = resources.key(&enemy.event_parameters[0])?;
-            request.additional_encounters.push(Encounter::Pool(pool));
-        }
-        request.joined_symbols = joined;
-        self.battle_request = Some(request.clone());
-        Ok(request)
+        self.publish_battle(setup, credit, joined)
     }
 
     pub fn complete_battle(&mut self, request: &Request, outcome: Outcome) -> Result<(), String> {
@@ -326,7 +331,8 @@ impl crate::GameWorld {
                     .is_some_and(|actor| actor.instance == instance)
                 {
                     self.remove_actor(id);
-                    self.refractions
+                    self.effects
+                        .refractions
                         .retain(|_, particle| particle.owner != Some(id));
                 }
             }
@@ -352,7 +358,7 @@ impl crate::EventRuntime {
             }
             party
                 .begin_battle(&active, self.resources.namespace()?)
-                .map_err(|error| error.to_string())?;
+                .script()?;
             party.battles.combat_ticks = 0;
             party.battles.formation_count = u32::try_from(request.formation_count())
                 .map_err(|_| "invalid battle formation count")?;
@@ -369,9 +375,6 @@ impl crate::EventRuntime {
 }
 
 #[cfg(test)]
-use crate::menu_fixture as battle_source;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{Actor, Enemy, GameWorld, party::Party};
@@ -379,41 +382,21 @@ mod tests {
     fn resources() -> &'static crate::ResourceLibrary {
         static SOURCE: std::sync::OnceLock<crate::ResourceLibrary> = std::sync::OnceLock::new();
         SOURCE.get_or_init(|| {
-            let (_, library) = battle_source::library_with(|root| {
-                use battle_source::write;
-                use serde_json::json;
-                write(
-                    root,
-                    "battle/formations/test/formation.jsonc",
-                    &json!({"actors":[]}),
-                )?;
-                write(
-                    root,
-                    "battle/arenas/test/arena.jsonc",
-                    &json!({"light_position":[0.,0.,0.],"layers":[]}),
-                )?;
-                write(
-                    root,
-                    "bindings/arenas.jsonc",
-                    &json!({"2":"battle/arenas/test"}),
-                )?;
-                for (name, group) in [("root", 0), ("neighbor-a", 1), ("neighbor-b", 2)] {
-                    write(
-                        root,
-                        &format!("battle/encounter-pools/{name}/pool.jsonc"),
-                        &json!({"choices":[{"formation":"battle/formations/test","weight":1}], "hunting":{"group":group}}),
-                    )?;
-                }
-                write(
-                    root,
-                    "bindings/encounter-pools.jsonc",
-                    &json!({
-                    "10":"battle/encounter-pools/root", "11":"battle/encounter-pools/neighbor-a",
-                    "12":"battle/encounter-pools/neighbor-b"}),
-                )?;
-                Ok(())
-            })
-            .unwrap();
+            use serde_json::json;
+            let mut files = json!({
+                "battle/formations/test/formation.jsonc": {"actors":[]},
+                "battle/arenas/test/arena.jsonc": {"light_position":[0.,0.,0.],"layers":[]},
+                "bindings/arenas.jsonc": {"2":"battle/arenas/test"}
+            });
+            for (name, group) in [("root", 0), ("neighbor-a", 1), ("neighbor-b", 2)] {
+                let key = format!("battle/encounter-pools/{name}");
+                files["bindings/encounter-pools.jsonc"][(10 + group).to_string()] = json!(key);
+                files[format!("{key}/pool.jsonc")] = json!({
+                    "choices": [{"formation":"battle/formations/test", "weight":1}],
+                    "hunting": {"group":group}
+                });
+            }
+            let (_, library) = crate::party::fixture::package(files).unwrap();
             crate::ResourceLibrary {
                 library: Some(library),
                 ..Default::default()
@@ -421,12 +404,8 @@ mod tests {
         })
     }
 
-    fn pool(original: u16) -> resonance_content::battle_rules::PoolKey {
-        resources()
-            .key::<resonance_content::battle_rules::FormationPool>(
-                &symphonia_script::vm::NativeValue::Scalar(i32::from(original)),
-            )
-            .unwrap()
+    fn pool(original: i32) -> PoolKey {
+        resources().key(&original.into()).unwrap()
     }
 
     fn world(enabled: bool) -> GameWorld {
@@ -457,23 +436,19 @@ mod tests {
         world
     }
 
+    fn setup() -> Setup {
+        Setup {
+            encounter: Encounter::Pool(pool(10)),
+            arena: resources().key(&2.into()).unwrap(),
+            defeat: DefeatPolicy::ResumeEvent,
+            music: None,
+            route: [0; 5],
+        }
+    }
+
     fn request(world: &mut GameWorld) -> Request {
         world
-            .request_symbol_battle(
-                resources(),
-                10,
-                Setup {
-                    encounter: Encounter::Pool(pool(10)),
-                    arena: resources()
-                        .key::<resonance_content::battle_stage::document::Definition>(
-                            &symphonia_script::vm::NativeValue::Scalar(2),
-                        )
-                        .unwrap(),
-                    defeat: DefeatPolicy::ResumeEvent,
-                    music: None,
-                    route: [0; 5],
-                },
-            )
+            .request_symbol_battle(resources(), 10, setup())
             .unwrap()
     }
 
@@ -518,8 +493,7 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let before = voices(&std::mem::take(&mut world.audio_commands));
-            assert_eq!(before.len(), 2);
-            assert_eq!([before[0].1, before[1].1], [5, 6]);
+            resonance_content::observe!(before.len() => 2, [before[0].1, before[1].1] => [5, 6]);
             let request = request(&mut world);
             if let Some(outcome) = outcome {
                 world.complete_battle(&request, outcome).unwrap();
@@ -541,6 +515,17 @@ mod tests {
 
     #[test]
     fn combined_battles_use_player_radius_and_retire_only_defeated_neighbors() {
+        // A bad neighboring pool must leave the field free to try again.
+        let mut invalid = world(true);
+        invalid.next_transition_white = Some(true);
+        let actor = invalid.actors.get_mut(&11).unwrap();
+        actor.enemy.as_mut().unwrap().event_parameters[0] = 9999.into();
+        resonance_content::observe!(
+            invalid.request_symbol_battle(resources(), 10, setup()).is_err(),
+            invalid.battle_request.is_none(),
+            invalid.next_transition_white => Some(true),
+        );
+
         let mut disabled = world(false);
         assert_eq!(request(&mut disabled).formation_count(), 1);
         for outcome in [Outcome::Victory, Outcome::Escaped, Outcome::Defeat] {

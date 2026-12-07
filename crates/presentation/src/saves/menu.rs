@@ -3,14 +3,10 @@ mod metadata;
 use super::*;
 use base64::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, futures::check_ready};
+use resonance_content::requirements;
 use resonance_game::menu::{Command, Menu, Page, Slot, SlotDirectory};
 use std::{collections::BTreeMap, ops::Range, sync::Arc};
 
-enum Completion {
-    Loaded(Box<new_game::Session>),
-    Slots(SlotDirectory, Option<Previews>),
-    Saved(usize, Slot),
-}
 #[derive(Resource)]
 struct Previews {
     store: Store,
@@ -20,12 +16,53 @@ struct Previews {
     reads: BTreeMap<usize, Task<Slot>>,
 }
 
-/// The browser admits one operation at a time. A load has a distinct
-/// result type until its fully prepared session is ready to publish.
+/// One outstanding command. Its task carries exactly the value that gets
+/// installed on success. A pending thumbnail also needs render submissions.
 #[derive(Resource)]
 enum Pending {
-    Browse(loading::Task<Completion>, Option<Entity>),
+    List(loading::Task<(SlotDirectory, Option<Previews>)>),
+    Save(usize, loading::Task<Slot>, Option<Entity>),
     Load(loading::Pending),
+}
+impl Pending {
+    fn preparing(&self) -> bool {
+        match self {
+            Self::List(task) => task.is_running(),
+            Self::Save(_, task, readback) => readback.is_none() && task.is_running(),
+            Self::Load(task) => task.is_running(),
+        }
+    }
+
+    fn publish(&self, world: &mut World) -> Option<Result<()>> {
+        Some(match self {
+            Self::Load(task) => task.result()?.map(|session| install_loaded(world, session)),
+            Self::List(task) => task.result()?.map(|(slots, previews)| {
+                if let Some(mut menu) = recipient(world) {
+                    menu.slots = Some(slots.into());
+                    menu.finish(None);
+                    if let Some(previews) = previews {
+                        world.insert_resource(previews);
+                    }
+                }
+            }),
+            Self::Save(index, task, readback) => {
+                let result = task.result()?;
+                if let Some(entity) = readback {
+                    world.despawn(*entity);
+                }
+                result.map(|slot| {
+                    let notice =
+                        world.resource::<loading::Resident>().menu_labels()["slot_success"].clone();
+                    if let Some(mut menu) = recipient(world)
+                        && let Some(slots) = &mut menu.slots
+                    {
+                        Arc::make_mut(slots).insert(*index, slot);
+                        menu.finish(Some(notice));
+                    }
+                })
+            }
+        })
+    }
 }
 
 pub(super) fn loading(world: &World) -> bool {
@@ -34,55 +71,24 @@ pub(super) fn loading(world: &World) -> bool {
 }
 
 pub(super) fn preparing(world: &World) -> bool {
-    // A thumbnail readback needs further render submissions, even in replay.
     world
         .get_resource::<Pending>()
-        .is_some_and(|job| match job {
-            Pending::Browse(task, readback) => readback.is_none() && task.is_running(),
-            Pending::Load(task) => task.is_running(),
-        })
+        .is_some_and(Pending::preparing)
         || world.get_resource::<Previews>().is_some_and(|p| {
             !p.reads.is_empty() && p.reads.values().all(|task| !task.is_finished())
         })
 }
 
 pub(super) fn update(world: &mut World) {
-    if let Some(job) = world.get_resource::<Pending>() {
-        let result = match job {
-            Pending::Browse(task, _) => task.result(),
-            Pending::Load(task) => task
-                .result()
-                .map(|r| r.map(Box::new).map(Completion::Loaded)),
+    if let Some(result) = world.try_resource_scope(|world, job: Mut<Pending>| job.publish(world)) {
+        let Some(result) = result else {
+            return;
         };
-        let Some(result) = result else { return };
-        if let Some(Pending::Browse(_, Some(entity))) = world.remove_resource::<Pending>() {
-            world.despawn(entity);
-        }
-        match result {
-            Ok(Completion::Loaded(candidate)) => install_loaded(world, *candidate),
-            Ok(Completion::Slots(slots, previews)) => {
-                if let Some(mut menu) = recipient(world) {
-                    menu.slots = Some(slots.into());
-                    menu.finish(None);
-                    if let Some(previews) = previews {
-                        world.insert_resource(previews);
-                    }
-                }
-            }
-            Ok(Completion::Saved(index, slot)) => {
-                let notice =
-                    world.resource::<loading::Resident>().menu_labels()["slot_success"].clone();
-                if let Some(mut menu) = recipient(world)
-                    && let Some(slots) = &mut menu.slots
-                {
-                    Arc::make_mut(slots).insert(index, slot);
-                    menu.finish(Some(notice));
-                }
-            }
-            Err(error) => failed(world, error),
+        world.remove_resource::<Pending>();
+        if let Err(error) = result {
+            failed(world, error);
         }
     }
-
     let ready = loading::startup::ready(world);
     let Some(mut menu) = current(world) else {
         world.remove_resource::<Previews>();
@@ -136,7 +142,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
         Command::ReadSlots => {
             world.remove_resource::<Previews>();
             let resident = world.resource::<loading::Resident>().clone();
-            let assets = world.resource::<super::super::RunOptions>().assets.clone();
+            let assets = world.resource::<crate::RunOptions>().assets.clone();
             let active = world
                 .get_resource::<new_game::Session>()
                 .map(|s| s.data().clone());
@@ -154,9 +160,9 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                     window: 0..0,
                     reads: BTreeMap::new(),
                 });
-                Ok(Completion::Slots(slots, previews))
+                Ok((slots, previews))
             })?;
-            Pending::Browse(job, None)
+            Pending::List(job)
         }
         Command::Save(index) => {
             let session = world.resource::<new_game::Session>();
@@ -167,10 +173,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                 .as_ref()
                 .context("save slots unavailable")?
                 .get(index);
-            ensure!(
-                !matches!(slot_state, Slot::Loading(_)),
-                "save preview pending"
-            );
+            requirements!("save preview pending" => !matches!(slot_state, Slot::Loading(_)));
             let vacant = matches!(slot_state, Slot::Empty);
             let checkpoint = menu
                 .checkpoint
@@ -188,12 +191,11 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             let slot = slot_id(index)?;
             let (readback, capture) = thumbnail::request(world).unzip();
             let job = loading::Task::spawn(format!("write save slot {index}"), move |_| {
-                let mut screenshot = capture.and_then(|capture| match capture.png() {
-                    Ok(png) => Some(png),
-                    Err(error) => {
-                        warn!("Omitting save preview: {error:#}");
-                        None
-                    }
+                let mut screenshot = capture.and_then(|capture| {
+                    capture
+                        .png()
+                        .inspect_err(|error| warn!("Omitting save preview: {error:#}"))
+                        .ok()
                 });
                 let bytes = resonance_formats::save::encode_with_screenshot(
                     &header,
@@ -211,37 +213,28 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                 } else {
                     store.write(&slot, &bytes)?;
                 }
-                Ok(Completion::Saved(
-                    index,
-                    Slot::Saved {
-                        location,
-                        saved_at: metadata::saved_at(&header),
-                        synopsis,
-                        screenshot: screenshot.map(Into::into),
-                        played_ticks,
-                        party: party.into(),
-                    },
-                ))
+                Ok(Slot::Saved {
+                    location,
+                    saved_at: metadata::saved_at(&header),
+                    synopsis,
+                    screenshot: screenshot.map(Into::into),
+                    played_ticks,
+                    party: party.into(),
+                })
             })
             .inspect_err(|_| {
                 if let Some(entity) = readback {
                     world.despawn(entity);
                 }
             })?;
-            Pending::Browse(job, readback)
+            Pending::Save(index, job, readback)
         }
         Command::Load(index) => {
             let slot = slot_id(index)?;
             // Decode again at load time: another process may have replaced the
             // selected file since its summary was read.
             let bytes = store.read(&slot)?;
-            let pending = loading::Pending::start(
-                world.resource::<super::super::RunOptions>().assets.clone(),
-                Some(bytes),
-                None,
-                world.resource::<loading::Resident>(),
-            )?;
-            Pending::Load(pending)
+            Pending::Load(loading::Pending::request(world, Some(bytes), None)?)
         }
     };
     world.insert_resource(pending);

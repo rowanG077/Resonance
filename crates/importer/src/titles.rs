@@ -19,10 +19,7 @@ pub(crate) fn insertion(character: PartyCharacterId) -> u8 {
 }
 
 pub(crate) fn costume_name(owner: u8, variant: u8) -> Result<String> {
-    ensure!(
-        (1..=9).contains(&owner) && variant < 7,
-        "invalid Steam costume"
-    );
+    requirements!("invalid Steam costume" => (1..=9).contains(&owner), variant < 7);
     if variant >= 5 || (owner, variant) == (9, 4) {
         return Ok(format!("costume-{variant}"));
     }
@@ -74,12 +71,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
             .filter(|id| (**id as u16 >> 8) == u16::from(character - 1))
             .filter_map(|id| id.resource_name())
             .collect();
-        ensure!(
-            end - start == known.len() + 2,
-            "unexpected added title count"
-        );
-        let mut variants = Vec::new();
-        for variant in 0..7 {
+        requirements!("unexpected added title count" => end - start == known.len() + 2);
+        let variants = read_rows(0..7, |variant| {
             let key = costume_key(character.into(), variant)?;
             let costume = costumes::Entry {
                 character: member.clone(),
@@ -91,13 +84,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<Bindings> {
             };
             declare!(costumes, key.clone() => costume,
                 "duplicate costume identity for character {character}, selector {variant}");
-            variants.push((u32::from(variant), key));
-        }
+            Ok((u32::from(variant), key))
+        })?;
         let variants = NativeBindings::new(variants)?;
-        ensure!(
-            selected_costumes.get(&(character, u32::from(insertion(role)))) == Some(&5)
-                && selected_costumes.get(&(character, (end - start) as u32)) == Some(&6),
-            "unexpected native costume title positions for character {character}"
+        requirements!("unexpected native costume title positions for character {character}" =>
+            selected_costumes.get(&(character, u32::from(insertion(role)))) == Some(&5),
+            selected_costumes.get(&(character, (end - start) as u32)) == Some(&6)
         );
         let owner = role.resource_name().context("unnamed party member")?;
         let mut names = BTreeMap::new();
@@ -182,24 +174,19 @@ fn costumes(image: &PeImage) -> Result<BTreeMap<(u8, u32), u8>> {
         instruction!(image, at, "unknown costume title immediate"; [0xba] => title: u32);
         Ok(i16::try_from(title)?)
     };
+    let final_slots = [
+        0x528415, 0x528421, 0x52842a, 0x52843b, 0x52843b, 0x528448, 0x528451, 0x528451, 0x528464,
+    ];
     let mut titles = [
         [immediate(0x528366)?; 9],
         [immediate(0x52838f)?; 9],
         [immediate(0x5283bb)?; 9],
         [immediate(0x5283e7)?; 9],
-        [0; 9],
+        read_array(|i| immediate(final_slots[i]))?,
     ];
     titles[1][8] = -1;
     titles[2][8] = -1;
     titles[3][8] = immediate(0x52840c)?;
-    for (i, address) in [
-        0x528415, 0x528421, 0x52842a, 0x52843b, 0x52843b, 0x528448, 0x528451, 0x528451, 0x528464,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        titles[4][i] = immediate(address)?;
-    }
     let mut variants = image.slice(0x5284d5, 4)?.to_vec();
     variants.push(image.byte(0x5284dc)?);
     ensure!(variants == [1, 2, 4, 5, 6], "unknown title costume slots");
@@ -209,12 +196,11 @@ fn costumes(image: &PeImage) -> Result<BTreeMap<(u8, u32), u8>> {
             if title < 0 {
                 continue;
             }
-            ensure!(
-                title > 0
-                    && result
-                        .insert((index as u8 + 1, title as u32), variant)
-                        .is_none(),
-                "invalid or repeated title costume binding"
+            requirements!("invalid or repeated title costume binding" =>
+                title > 0,
+                result
+                    .insert((index as u8 + 1, title as u32), variant)
+                    .is_none()
             );
         }
     }
@@ -222,11 +208,9 @@ fn costumes(image: &PeImage) -> Result<BTreeMap<(u8, u32), u8>> {
 }
 
 fn call(image: &PeImage, address: u32, target: u32) -> Result<()> {
-    let bytes = image.slice(address, 5)?;
-    ensure!(
+    native!(bytes = image.slice(address, 5)? =>
         bytes[0] == 0xe8 && address.wrapping_add(5).wrapping_add(word(bytes, 1)?) == target,
-        "Steam title award call changed at {address:#x}"
-    );
+        "Steam title award call changed at {address:#x}");
     Ok(())
 }
 
@@ -245,9 +229,8 @@ fn title<'a>(
         0x68 => (word(bytes, 1)?, 5),
         _ => bail!("Steam title argument changed at {address:#x}"),
     };
-    ensure!(
-        packed >> 8 < 9 && (1..32).contains(&(packed & 255)),
-        "invalid Steam title argument"
+    requirements!("invalid Steam title argument" =>
+        packed >> 8 < 9, (1..32).contains(&(packed & 255))
     );
     let character = (packed >> 8) as u8 + 1;
     let (_, entry) = rows
@@ -265,7 +248,6 @@ fn battle_awards(
 ) -> Result<()> {
     use titles::BattleCheck::*;
     let byte = |at| image.byte(at);
-    let count = |at| -> Result<u16> { Ok(image.word(at)?.try_into()?) };
     let party = |at: u32| -> Result<titles::BattleCheck> {
         call(image, at, 0x462b20)?;
         let characters = read_table([1, 3, 7, 9], |offset| {
@@ -291,15 +273,11 @@ fn battle_awards(
         )?;
         // Oblivious encodes both boolean arguments as zero in two bytes.
         let manual = if at == 0x484675 {
-            ensure!(
-                image.slice(at - 2, 2)? == [0x51, 0x51],
-                "Steam poison check changed"
-            );
+            requirements!("Steam poison check changed" => image.slice(at - 2, 2)? == [0x51, 0x51]);
             false
         } else {
-            ensure!(
-                image.slice(at - 4, 3)? == [0x6a, u8::from(formation.is_some()), 0x6a],
-                "Steam title overwrite policy changed at {at:#x}"
+            requirements!("Steam title overwrite policy changed at {at:#x}" =>
+                image.slice(at - 4, 3)? == [0x6a, u8::from(formation.is_some()), 0x6a]
             );
             byte(at - 1)? != 0
         };
@@ -312,30 +290,24 @@ fn battle_awards(
         } else {
             format!("battle-{}", entry.awards.len() + 1)
         };
+        let condition = Condition::Battle {
+            manual,
+            at_entry: (10..LIVE).contains(&priority),
+            formation,
+            check,
+        };
         entry.awards.insert(
             name,
             Award {
                 order: entry.order,
-                condition: Condition::Battle {
-                    manual,
-                    at_entry: (10..LIVE).contains(&priority),
-                    formation,
-                    check,
-                },
+                condition,
             },
         );
         Ok(())
     };
-    for (index, (at, operand)) in [
-        (0x4843a5, 0x48438e),
-        (0x4843c8, 0x4843b8),
-        (0x4843eb, 0x4843db),
-        (0x484411, 0x484401),
-        (0x484434, 0x484424),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let challenges = [0x4843a5, 0x4843c8, 0x4843eb, 0x484411, 0x484434];
+    for (index, at) in challenges.into_iter().enumerate() {
+        let operand = at - if index == 0 { 0x17 } else { 0x10 };
         let check = match byte(at - 7)? {
             1 => WoodenBladeOnly,
             2 => NoDeath,
@@ -348,47 +320,27 @@ fn battle_awards(
         };
         add(at, index as i32, Some(operand), check)?;
     }
-    add(
-        0x45cba1,
-        10,
-        None,
-        HardVictories {
-            minimum: count(0x45cb89)?,
-        },
-    )?;
-    for (index, (at, comparison)) in [
-        (0x45cbc9, 0x45cbb9),
-        (0x45cbf4, 0x45cbe4),
-        (0x45cc1f, 0x45cc0f),
-        (0x45cc4a, 0x45cc3a),
-        (0x45cc75, 0x45cc65),
-        (0x45cce5, 0x45cc90),
-        (0x45cce5, 0x45cca7),
-        (0x45cce5, 0x45ccbe),
-        (0x45cce5, 0x45ccd5),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        add(at, 11 + index as i32, None, party(comparison)?)?;
+    let minimum = image.narrow(0x45cb89)?;
+    add(0x45cba1, 10, None, HardVictories { minimum })?;
+    // Five independent party checks, then four alternative compositions
+    // converging on one packed title argument.
+    for index in 0..5 {
+        let at = 0x45cbc9 + index * 0x2b;
+        add(at, 11 + index as i32, None, party(at - 0x10)?)?;
     }
-    add(
-        0x408b26,
-        LIVE,
-        None,
-        Theft {
-            minimum: count(0x408b1c)?,
-        },
-    )?;
+    for index in 0..4 {
+        add(
+            0x45cce5,
+            16 + index as i32,
+            None,
+            party(0x45cc90 + index * 0x17)?,
+        )?;
+    }
+    let minimum = image.narrow(0x408b1c)?;
+    add(0x408b26, LIVE, None, Theft { minimum })?;
     // The use count includes the first start and must exceed the threshold.
-    add(
-        0x43fd96,
-        LIVE,
-        None,
-        RepeatedTechnique {
-            minimum: u16::from(byte(0x43fd8f)?) + 1,
-        },
-    )?;
+    let minimum = u16::from(byte(0x43fd8f)?) + 1;
+    add(0x43fd96, LIVE, None, RepeatedTechnique { minimum })?;
     for at in [0x43fe26, 0x43fe44, 0x43fe61] {
         add(at, LIVE, None, chain.clone())?;
     }
@@ -425,22 +377,18 @@ fn battle_awards(
     result(0x4846ad, &|_| NoRunning)?;
     result(0x4846c9, &|_| NoAttackOrHit)?;
     // The engine numbers the spell elements from bit zero.
-    add(
-        0x4846e7,
-        priority,
-        None,
-        SpellElements {
-            mask: byte(0x4846de)?.rotate_right(1),
-        },
-    )?;
+    let mask = byte(0x4846de)?.rotate_right(1);
+    add(0x4846e7, priority, None, SpellElements { mask })?;
     Ok(())
 }
 
 fn awards(image: &PeImage, rows: &mut TitleRows) -> Result<()> {
-    for (order, address) in [0x464665, 0x46467e, 0x464697, 0x4646b0]
-        .into_iter()
-        .enumerate()
-    {
+    let grant = |entry: &mut Entry, priority, name, order, condition| {
+        entry.battle_priority = Some(priority);
+        entry.awards.insert(name, Award { order, condition });
+    };
+    for order in 0..4 {
+        let address = 0x464665 + order * 0x19;
         instruction!(image, address, "Steam combo title condition changed";
             [0x83, 0xbb, 0xb4, 2, 0, 0] => minimum: u8;
             [0x7c, 0x10, 0x6a, 0, 0x6a, 0]);
@@ -451,13 +399,13 @@ fn awards(image: &PeImage, rows: &mut TitleRows) -> Result<()> {
         );
         call(image, address + 15 + size, 0x462920)?;
         let minimum = u16::from(minimum);
-        entry.battle_priority = Some(LIVE);
-        entry.awards.insert(
-            format!("combo-{minimum}"),
-            Award {
-                order: order as i32,
-                condition: Condition::Combo { minimum },
-            },
+        let name = format!("combo-{minimum}");
+        grant(
+            entry,
+            LIVE,
+            name,
+            order as i32,
+            Condition::Combo { minimum },
         );
     }
     let mut address = 0x48475c;
@@ -467,26 +415,18 @@ fn awards(image: &PeImage, rows: &mut TitleRows) -> Result<()> {
             [] => _: u8, [] => _: u32, [0x83, 0xc4, 4, 0x85, 0xc0, 0x74] => jump: u8);
         call(image, address + 4, 0x484a00)?;
         let (character, entry, size) = title(image, address + 16, rows)?;
-        ensure!(
-            character == recipient
-                && image.matches(address + 16 + size, &[0x6a, character])?
-                && u32::from(jump) == size + 10,
-            "Steam level title recipient changed"
+        requirements!("Steam level title recipient changed" =>
+            character == recipient,
+            image.matches(address + 16 + size, &[0x6a, character])?,
+            u32::from(jump) == size + 10
         );
         call(image, address + 18 + size, 0x4629f0)?;
-        entry.battle_priority = Some(60);
-        entry.awards.insert(
-            format!("level-{minimum}"),
-            Award {
-                order,
-                condition: Condition::Level { minimum },
-            },
-        );
+        let name = format!("level-{minimum}");
+        grant(entry, 60, name, order, Condition::Level { minimum });
         address += size + 26;
     }
-    ensure!(
-        address == 0x4849fd && image.matches(address, &[0xc3])?,
-        "Steam level title bounds changed"
+    requirements!("Steam level title bounds changed" =>
+        address == 0x4849fd, image.matches(address, &[0xc3])?
     );
     let item = |address, opcode| {
         instruction!(image, address, "Steam equipment title item changed"; [opcode] => item: u32);
@@ -495,38 +435,23 @@ fn awards(image: &PeImage, rows: &mut TitleRows) -> Result<()> {
     call(image, 0x4846f6, 0x461cd0)?; // Select the preferred party leader.
     let (_, entry, size) = title(image, 0x48474d, rows)?;
     call(image, 0x48474d + size + 2, 0x462920)?;
-    entry.battle_priority = Some(52);
+    let order = entry.order;
+    let requirement = |slots: Vec<_>, operands: &[(u32, u8)]| -> Result<_> {
+        let items = read_rows(operands, |&(address, opcode)| item(address, opcode))?;
+        Ok(EquipmentRequirement { slots, items })
+    };
+    use Slot::*;
     let requirements = vec![
-        EquipmentRequirement {
-            slots: vec![Slot::Weapon],
-            items: vec![item(0x4846fd, 0xb9)?],
-        },
-        EquipmentRequirement {
-            slots: vec![Slot::Body],
-            items: vec![item(0x484708, 0xba)?],
-        },
-        EquipmentRequirement {
-            slots: vec![Slot::Head],
-            items: vec![item(0x484713, 0xb9)?],
-        },
-        EquipmentRequirement {
-            slots: vec![Slot::Accessory1, Slot::Accessory2],
-            items: vec![item(0x48471e, 0xba)?],
-        },
-        EquipmentRequirement {
-            slots: vec![Slot::Arm],
-            items: vec![item(0x484735, 0xba)?, item(0x48473f, 0xb9)?],
-        },
+        requirement(vec![Weapon], &[(0x4846fd, 0xb9)])?,
+        requirement(vec![Body], &[(0x484708, 0xba)])?,
+        requirement(vec![Head], &[(0x484713, 0xb9)])?,
+        requirement(vec![Accessory1, Accessory2], &[(0x48471e, 0xba)])?,
+        requirement(vec![Arm], &[(0x484735, 0xba), (0x48473f, 0xb9)])?,
     ];
-    entry.awards.insert(
-        "equipment".into(),
-        Award {
-            order: entry.order,
-            condition: Condition::Equipment {
-                check_leader: true,
-                requirements,
-            },
-        },
-    );
+    let condition = Condition::Equipment {
+        check_leader: true,
+        requirements,
+    };
+    grant(entry, 52, "equipment".into(), order, condition);
     Ok(())
 }

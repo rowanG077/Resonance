@@ -1,4 +1,6 @@
 use super::*;
+use crate::{new_game::Session, test_support::TestApp};
+use resonance_events::Outcome;
 use resonance_events::{EventRuntime, GameWorld};
 use resonance_game::clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR};
 
@@ -6,19 +8,13 @@ use resonance_game::clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR};
 #[ignore = "requires RESONANCE_TEST_ASSETS; runs credits audio without a device"]
 fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Result<()> {
     let root = crate::test_support::installed_assets()?;
-    let mut session = crate::new_game::Session::load(&root)?;
-    let resources = Arc::new(session.events().resources().clone());
-    let mut snapshot = resources
-        .namespace()
-        .map_err(anyhow::Error::msg)?
-        .snapshot();
-    resonance_content::credits::document::capture(&mut snapshot, &|| false)?;
-    let files = resonance_content::prepared::Files::from_snapshot(
-        snapshot,
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let dialogue: resonance_content::font::DialogueArt = files.json("ui/dialogue.jsonc")?;
+    let mut session = Session::load(&root)?;
+    let resources = Arc::new(session.events.resources().clone());
+    let library = resources.namespace().map_err(anyhow::Error::msg)?;
+    let (files, _) = crate::test_support::capture(library, |snapshot, _| {
+        resonance_content::credits::document::capture(snapshot, &|| false)
+    })?;
+    let dialogue: DialogueArt = files.json("ui/dialogue.jsonc")?;
     let font: BitmapFont = files.json(&dialogue.font)?;
     let Prepared {
         manifest,
@@ -30,29 +26,25 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
         &files,
         &font,
         &dialogue.glyph_widths,
-        bevy::image::CompressedImageFormats::NONE,
+        CompressedImageFormats::NONE,
     )?
     .context("credits were not captured")?;
-    assert!(batches[1].positions.len() > 4);
-    assert!(
-        batches[1]
-            .positions
-            .iter()
-            .all(|p| p[0].abs() <= WIDTH as f32 * 0.5 + 0.001)
+    let text = &batches[1];
+    let positions = batches
+        .iter()
+        .flat_map(|b| b.iter())
+        .flat_map(|q| q.positions)
+        .flatten();
+    resonance_content::observe!("credits layout";
+        text.len() > 1;
+        text.iter().flat_map(|q|q.positions).all(|p| p[0].abs() <= WIDTH as f32 * 0.5 + 0.001);
+        positions.into_iter().all(|v| v.is_finite());
     );
-    assert!(
-        batches
-            .iter()
-            .flat_map(|b| &b.positions)
-            .flatten()
-            .all(|v| v.is_finite())
+    let call = crate::field_ui::fixture::call(
+        symphonia_script::NativeCall::ConfigureSession,
+        &[symphonia_constants::SessionCommand::Credits as i32, 0],
     );
-    let program = Arc::new(symphonia_script::Program::decode(
-        &symphonia_script::scenario::assemble(
-            ".scenario\n.code_base 4\n.word 4\n.word 0\n.word 0\n.word 0\n\
-         push.s8 18\ncalc 0\narg\npush.s8 0\ncalc 0\narg\nproc 0x6d\nend\n",
-        )?,
-    )?);
+    let program = Arc::new(symphonia_script::Program::decode(&call)?);
     let mut world = World::new();
     world.init_resource::<crate::loading::Resident>();
     world.init_resource::<Assets<crate::field_audio::FieldSource>>();
@@ -65,40 +57,23 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
         state.party = session.field_mut().events.world.party.take();
         session.field_mut().events =
             EventRuntime::with_state(program.clone(), resources.clone(), state, default())?;
-        let operation = session
-            .events()
-            .world
-            .screen_request
-            .as_ref()
-            .unwrap()
-            .operation
-            .clone();
+        let request = session.events.world.screen_request.as_ref().unwrap();
+        let operation = request.operation.clone();
         world.insert_resource(session);
         begin(
             &mut world,
             audio.clone(),
-            manifest.final_hold_ticks,
+            manifest.roll.final_hold_ticks,
             background.clone(),
         )?;
-        let entity = world.resource::<Playback>().audio;
-        let movie = world
-            .resource::<Playback>()
-            .background
-            .as_ref()
-            .map(|video| video.movie.entity);
-        assert_eq!(movie.is_some(), manifest.background.is_some());
-        if cancel {
-            world
-                .resource_mut::<crate::new_game::Session>()
-                .events_mut()
-                .cancel();
+        let playback = world.resource::<Playback>();
+        let entity = playback.audio;
+        let movie = playback.background.as_ref().map(|video| video.movie.entity);
+        assert_eq!(movie.is_some(), manifest.roll.background.is_some());
+        let outcome = if cancel {
+            world.resource_mut::<Session>().events.cancel();
             retire_cancelled(&mut world);
-            assert!(!world.contains_resource::<Playback>());
-            assert!(world.get_entity(entity).is_err());
-            assert_eq!(
-                operation.progress().outcome,
-                Some(resonance_events::Outcome::Cancelled)
-            );
+            Outcome::Cancelled
         } else {
             // No sink yet: preparation must not consume any of the credits clock.
             advance(&mut world);
@@ -122,14 +97,9 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
                 frame = until;
                 advance(&mut world);
                 assert!(operation.is_pending());
-                world
-                    .resource_mut::<crate::new_game::Session>()
-                    .field_mut()
-                    .step(default())?;
-                assert_eq!(
-                    world.resource::<crate::new_game::Session>().events().tick(),
-                    0
-                );
+                let mut session = world.resource_mut::<Session>();
+                session.field_mut().step(default())?;
+                assert_eq!(session.events.tick(), 0);
                 if world.resource::<Playback>().tail.is_some() {
                     break;
                 }
@@ -137,31 +107,26 @@ fn credits_finish_the_music_and_hold_before_resuming_and_cancel_cleanly() -> Res
             assert!(audible);
             assert_eq!(world.resource::<Playback>().tail, Some(0));
             if let Some(video) = &world.resource::<Playback>().background {
-                let image = world
-                    .resource::<Assets<Image>>()
-                    .get(&video.texture)
-                    .unwrap();
+                let image = world.asset(&video.texture);
                 assert!(image.data.as_ref().unwrap().iter().any(|&v| v != 0));
             }
-            for _ in 1..manifest.final_hold_ticks {
+            for _ in 1..manifest.roll.final_hold_ticks {
                 advance(&mut world);
                 assert!(operation.is_pending());
             }
             assert!(world.resource::<Playback>().brightness(0.) < 0.01);
             advance(&mut world);
-            assert_eq!(
-                operation.progress().outcome,
-                Some(resonance_events::Outcome::Completed(Some(0)))
-            );
-            assert!(!world.contains_resource::<Playback>());
-            assert!(world.get_entity(entity).is_err());
-            let mut current = world.resource_mut::<crate::new_game::Session>();
-            assert!(current.events().world.screen_request.is_none());
-            current.events_mut().step()?;
-            assert_eq!(current.events().active_instances(), 0);
-        }
+            let mut current = world.resource_mut::<Session>();
+            assert!(current.events.world.screen_request.is_none());
+            current.events.step()?;
+            assert_eq!(current.events.active_instances(), 0);
+            Outcome::Completed(Some(0))
+        };
+        assert_eq!(operation.progress().outcome, Some(outcome));
+        assert!(!world.contains_resource::<Playback>());
+        assert!(world.get_entity(entity).is_err());
         assert!(movie.is_none_or(|entity| world.get_entity(entity).is_err()));
-        session = world.remove_resource::<crate::new_game::Session>().unwrap();
+        session = world.remove_resource::<Session>().unwrap();
     }
     Ok(())
 }

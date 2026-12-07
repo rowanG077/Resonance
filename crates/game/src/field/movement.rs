@@ -6,10 +6,16 @@ use resonance_content::field::CollisionQuery;
 use resonance_events::{
     ACTOR_CONTACT_HEIGHT, Actor, ActorContact, ActorMotion, EventRuntime, GameWorld,
 };
-use std::{cell::Cell, collections::BTreeMap};
+use std::collections::BTreeMap;
 
 type Point = [f32; 3];
-type Destination = (i32, Point, Option<f32>);
+/// One input sample controls both motion and the attempted touch dispatched afterwards.
+pub(super) struct Destination {
+    pub player: i32,
+    pub target: Point,
+    pub heading: Option<f32>,
+    pub contact: Option<i32>,
+}
 
 const SLIDING_SPEED: f32 = 8.;
 
@@ -31,8 +37,9 @@ fn cylinder(actor: &Actor) -> bool {
 // owner moves. Scripts see live bodies, including new and removed actors.
 #[derive(Default)]
 pub(super) struct Body {
-    start: Option<(Point, f32)>,
-    pub resolved: Option<Point>,
+    pub position: Point,
+    radius: Option<f32>,
+    pub resolved: bool,
 }
 
 pub(super) fn snapshot(world: &GameWorld) -> BTreeMap<i32, Body> {
@@ -40,13 +47,13 @@ pub(super) fn snapshot(world: &GameWorld) -> BTreeMap<i32, Body> {
         .actors
         .iter()
         .filter(|(_, actor)| cylinder(actor))
-        .map(|(&id, actor)| {
-            let start = Some((actor.position, actor.radius));
+        .map(|(&id, a)| {
             (
                 id,
                 Body {
-                    start,
-                    resolved: None,
+                    position: a.position,
+                    radius: Some(a.radius),
+                    resolved: false,
                 },
             )
         })
@@ -124,8 +131,8 @@ pub(super) fn resolve_motion(
         };
         if let Some(bodies) = bodies {
             for (&other, body) in bodies {
-                if let Some((start, radius)) = body.start {
-                    clip(other, body.resolved.unwrap_or(start), radius);
+                if let Some(radius) = body.radius {
+                    clip(other, body.position, radius);
                 }
             }
         } else {
@@ -216,7 +223,6 @@ impl PlayerMovement {
         input: Option<FieldInput>,
         falling: bool,
         interaction_target: Option<i32>,
-        attempted_contact: &Cell<Option<i32>>,
     ) -> anyhow::Result<Option<Destination>> {
         let world = &events.world;
         let id = world.controlled_actor;
@@ -239,7 +245,6 @@ impl PlayerMovement {
         } else {
             self.step(walkmesh, world, actor, delta)
         };
-        attempted_contact.set(contact);
         self.instance = Some(actor.instance);
         self.position = [target[0], target[1]];
         self.velocity = [target[0] - start[0], target[1] - start[1]];
@@ -274,7 +279,12 @@ impl PlayerMovement {
                 .trunc();
             self.conversation_facing = Some((target, previous_heading, other.target_heading));
         }
-        Ok(Some((id, target, heading)))
+        Ok(Some(Destination {
+            player: id,
+            target,
+            heading,
+            contact,
+        }))
     }
     pub(super) fn restore_conversation(&mut self, world: &mut GameWorld) {
         if world.input_enabled
@@ -439,28 +449,30 @@ fn clip_cylinder(start: Point, mut delta: [f32; 2], other: Point, radius: f32) -
 
 #[cfg(test)]
 mod tests {
+    use crate::common::scene::Scene;
     use crate::field::{
         FieldSession,
-        tests::{empty_session, run},
+        tests::{run, walking},
     };
     use resonance_content::field::CollisionGroup;
     use resonance_events::Actor;
 
     fn walking_from(start: [f32; 3], obstacles: &[[f32; 3]]) -> FieldSession {
-        let mut field = empty_session();
-        field.walkmesh = super::WalkMesh::new(&[CollisionGroup {
-            surface: 0,
-            vertices: vec![
-                [-150., -300., 0.],
-                [300., -300., 0.],
-                [300., 120., 0.],
-                [-70., 120., 0.],
-                [-150., -60., 0.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3], [0, 3, 4]],
-        }])
-        .unwrap();
-        field.place_player(1, start);
+        let mut field = walking(
+            1,
+            start,
+            &[CollisionGroup {
+                surface: 0,
+                vertices: vec![
+                    [-150., -300., 0.],
+                    [300., -300., 0.],
+                    [300., 120., 0.],
+                    [-70., 120., 0.],
+                    [-150., -60., 0.],
+                ],
+                triangles: vec![[0, 1, 2], [0, 2, 3], [0, 3, 4]],
+            }],
+        );
         let world = &mut field.events.world;
         for (index, &position) in obstacles.iter().enumerate() {
             let mut obstacle = Actor::new(2, position);
@@ -471,8 +483,26 @@ mod tests {
     }
 
     fn step(field: &mut FieldSession, motion: [f32; 2]) -> [f32; 3] {
-        field.step(run(motion.map(|v| v / 12.))).unwrap();
+        field.send(run(motion.map(|v| v / 12.)));
         field.actor(1).position
+    }
+
+    fn move_relative(
+        field: &mut FieldSession,
+        id: i32,
+        distance: i32,
+        pace: &str,
+    ) -> anyhow::Result<i32> {
+        start_move(
+            field,
+            id,
+            &format!(
+                r#"
+            actors::move_relative(actor, 0, {distance}, Pace::{pace}, actors::Facing::KeepHeading);
+            while actors::is_moving(actor) {{ await field::next_update(); }}
+        "#
+            ),
+        )
     }
 
     fn start_move(field: &mut FieldSession, id: i32, body: &str) -> anyhow::Result<i32> {
@@ -505,16 +535,7 @@ mod tests {
     fn negative_distance_steps_backwards_for_both_paces() -> anyhow::Result<()> {
         for pace in ["Speed(5)", "Duration(2ticks)"] {
             let mut field = walking_from([0.; 3], &[]);
-            let task = start_move(
-                &mut field,
-                1,
-                &format!(
-                    r#"
-                actors::move_relative(actor, 0, -10, Pace::{pace}, actors::Facing::KeepHeading);
-                while actors::is_moving(actor) {{ await field::next_update(); }}
-            "#
-                ),
-            )?;
+            let task = move_relative(&mut field, 1, -10, pace)?;
             for y in [0., 5., 10.] {
                 assert_eq!(step(&mut field, [0.; 2]), [0., y, 0.], "{pace}");
             }
@@ -557,14 +578,7 @@ mod tests {
         // The first step hits the floor edge or the stationary player's cylinder.
         for start in [[0., 120., 0.], [0., -92., 0.]] {
             let mut field = walking_from([0.; 3], &[start]);
-            let task = start_move(
-                &mut field,
-                100,
-                r#"
-                actors::move_relative(actor, 0, -20, Pace::Speed(5), actors::Facing::KeepHeading);
-                while actors::is_moving(actor) { await field::next_update(); }
-            "#,
-            )?;
+            let task = move_relative(&mut field, 100, -20, "Speed(5)")?;
             step(&mut field, [0.; 2]);
             let actor = field.actor(100);
             assert!(actor.appearance.fixed_heading.is_some());
@@ -582,8 +596,7 @@ mod tests {
         let mut field = walking_from([-70., 60., 0.], &[[0.; 3]]);
         // Terrain stops the outward X step. The chest permits the Y component.
         let wedged = step(&mut field, [-8.5, -8.]);
-        assert_eq!(wedged[0], -70.);
-        assert!((wedged[1] - 52.).abs() < 0.001);
+        resonance_content::observe!(wedged[0] => -70., (wedged[1] - 52.).abs() < 0.001);
         for _ in 0..30 {
             assert_eq!(step(&mut field, [-8.5, -8.]), wedged);
         }
@@ -640,11 +653,10 @@ mod tests {
         let a = [-74., -94., 0.];
         let b = [96., -150., 0.];
         // B clips X. A only clips Y if it sees that change first.
-        assert_eq!(
-            step(&mut walking_from(start, &[a, b]), [8., 8.]),
-            [0., -142., 0.]
+        resonance_content::observe!(
+            step(&mut walking_from(start, &[a, b]), [8., 8.]) => [0., -142., 0.],
+            step(&mut walking_from(start, &[b, a]), [8., 8.]) => start,
         );
-        assert_eq!(step(&mut walking_from(start, &[b, a]), [8., 8.]), start);
 
         // The cylinder clips X and the cliff clips Y. Holding this diagonal
         // cannot move the player or build up the delay for a later push.

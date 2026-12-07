@@ -23,9 +23,7 @@ pub(super) fn dialogue_can_advance(
     request: Option<&resonance_events::dialogue::Dialogue>,
 ) -> bool {
     crate::field_ui::displayed_dialogue(page, request).is_some()
-        && !page.closed
-        && !page.persistent
-        && page.fully_revealed()
+        && page.readable()
         && page.accepts_input()
         && page.voice_finished()
 }
@@ -114,41 +112,10 @@ pub(super) fn menu_settled(world: &World, menu: &resonance_game::menu::Menu) -> 
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(remote = "resonance_battle::BattlePhase", rename_all = "snake_case")]
-enum BattleStage {
-    Entry,
-    Combat,
-    Ending,
-    Results,
-    Finished,
-}
-macro_rules! menu_pages {
-    ($($page:ident),+) => {
-        #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub(crate) enum MenuPage { $($page,)+ Save, Load }
-        impl MenuPage {
-            fn page(self) -> resonance_game::menu::Page {
-                use resonance_game::menu::{Page, Mode};
-                match self {
-                    $(Self::$page => Page::$page,)+
-                    Self::Save => Page::Slots(Mode::Save),
-                    Self::Load => Page::Slots(Mode::Load),
-                }
-            }
-        }
-    };
-}
-menu_pages!(
-    Main, Items, Equip, Tech, Unison, Strategy, Status, Cooking, System, Customize, Monsters,
-    Figurines
-);
-
 impl Event {
     pub(crate) fn menu_value(page: MenuPage, key: &str, value: i32) -> Self {
         Self::MenuValue {
-            screen: resonance_content::menu_screen::Key::new(page.page().screen())
+            screen: resonance_content::menu_screen::Key::new(page.screen())
                 .expect("valid stock menu key"),
             key: key.into(),
             value,
@@ -215,7 +182,7 @@ events! {
         })
     },
     FieldBillboard { field: FieldKey, recipe: u16 } => drawn(field)?.is_some_and(|(scene, art)| {
-        scene.billboards.iter().any(|(&id, effect)| {
+        scene.effects.billboards.iter().any(|(&id, effect)| {
             effect.recipe == *recipe && art.drawn(&Request::Billboard(id), scene.tick)
         })
     }),
@@ -233,7 +200,7 @@ events! {
     }),
     Battle {
         encounter: FormationKey,
-        #[serde(with = "BattleStage")] phase: resonance_battle::BattlePhase,
+        phase: resonance_battle::BattlePhase,
         combat_tick: Option<u32>
     } => world.get_resource::<crate::battle::Owner>()
         .and_then(|owner| owner.replay_phase())
@@ -242,11 +209,11 @@ events! {
                 && stage == *phase
         }),
     Menu { page: MenuPage } => native_menu(world).is_some_and(|menu| {
-        menu.page() == page.page() && !menu.busy && !menu.main_animating()
+        menu.page() == *page && !menu.busy && !menu.main_animating()
     }),
     /// Observe completed menu transitions without restricting ordinary input.
     MenuSettled { page: MenuPage } => native_menu(world)
-        .is_some_and(|menu| menu.page() == page.page() && menu_settled(world, menu)),
+        .is_some_and(|menu| menu.page() == *page && menu_settled(world, menu)),
     /// The active scripted screen has finished drawing.
     MenuScreen { screen: ScreenKey } => current_menu(world)
         .is_some_and(|menu| menu.script_key() == Some(screen) && menu_settled(world, menu)),
@@ -264,7 +231,7 @@ events! {
                 && menu.script_frame().and_then(|frame| frame.value(key)) == Some(*value)
         }),
     MenuNotice { page: MenuPage } => native_menu(world).is_some_and(|menu| {
-        menu.page() == page.page() && !menu.busy && menu.notice.is_some()
+        menu.page() == *page && !menu.busy && menu.notice.is_some()
     }),
     TitleLoad => scene::phase(world)? == scene::Phase::Title
         && title_confirmation(world)? == Some(resonance_game::TitleAction::Load),

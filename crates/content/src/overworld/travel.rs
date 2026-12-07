@@ -1,5 +1,5 @@
 use super::{Position, World};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::f32::consts::TAU;
 
 pub use symphonia_constants::MountId as Mount;
@@ -44,13 +44,26 @@ pub struct TravelState {
     pub altitude: f32,
 }
 impl TravelState {
+    /// Neutral on-foot entry. The supplied height is the initial altitude.
+    pub fn standing(world: World, position: Position) -> Self {
+        Self {
+            world,
+            position,
+            heading: 0.,
+            camera_yaw: 0.,
+            alternate_perspective: false,
+            map_display: Default::default(),
+            mount: Mount::Foot,
+            altitude: position.map()[2],
+        }
+    }
+
     pub fn validate_shape(&self) -> Result<()> {
-        ensure!(
+        requirements!("invalid saved world heading or altitude" =>
             [self.heading, self.camera_yaw]
                 .into_iter()
-                .all(|v| v.is_finite() && (0.0..TAU).contains(&v))
-                && self.altitude.is_finite(),
-            "invalid saved world heading or altitude"
+                .all(|v| v.is_finite() && (0.0..TAU).contains(&v)),
+            self.altitude.is_finite()
         );
         Ok(())
     }

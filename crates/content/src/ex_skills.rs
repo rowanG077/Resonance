@@ -1,6 +1,6 @@
 //! Named EX skills declare capabilities independently of native numeric selectors.
 use crate::{diagnostics::Diagnostics, menu_data as runtime};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -113,9 +113,8 @@ pub fn prepare(
                 ))
             })
             .collect::<Result<indexmap::IndexMap<_, _>>>()?;
-        ensure!(
-            compounds.len() == character.compounds.len(),
-            "duplicate compound EX skill for {owner}"
+        requirements!("duplicate compound EX skill for {owner}" =>
+            compounds.len() == character.compounds.len()
         );
         data.characters.insert(
             owner.clone(),

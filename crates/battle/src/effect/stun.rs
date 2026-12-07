@@ -19,9 +19,8 @@ impl Effects {
     ) -> Result<Self> {
         if let Some((_, definition)) = &definition {
             definition.validate()?;
-            ensure!(
-                definition.model.is_none() && definition.data.lifetime.is_none(),
-                "stun birds require a controller-owned sprite particle"
+            requirements!("stun birds require a controller-owned sprite particle" =>
+                definition.model.is_none(), definition.data.lifetime.is_none()
             );
         }
         self.stun_particle = definition;
@@ -86,7 +85,9 @@ impl Effects {
                     member: definition.member,
                 };
                 let request = appearance.at(owner, owner, origin, actor.heading);
-                let mut particle = self.prepare_particle(definition.clone(), &request)?;
+                let mut particle = self
+                    .prepare_particle(definition.clone(), &request, true)?
+                    .context("missing stun particle")?;
                 crate::particle::apply_scale(&mut particle.frame.state, actor.effect_scale)?;
                 let id = particle.publish(self);
                 self.stunned.insert(owner, id);

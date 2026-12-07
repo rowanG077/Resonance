@@ -2,7 +2,8 @@
 #[cfg(test)]
 use crate::ResourceId;
 use crate::{ActionId, ActorId, Battle, MeleeAnchor, state::ActorTask};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::requirements;
 
 const INTERRUPTED_HITSTUN: u16 = 30;
 
@@ -33,23 +34,21 @@ impl State {
 
 impl Battle {
     fn capture_running(&self, captor: ActorId, action: ActionId) -> bool {
-        self.runtime[captor.index()]
-            .task()
-            .action()
+        self.actor_sequence(captor)
             .is_some_and(|(id, sequence)| *id == action && sequence.running())
     }
 
     fn capture_link(&self, victim: ActorId) -> Option<Link> {
-        self.runtime[victim.index()].capture.held_by
+        self.runtime[victim].capture.held_by
     }
 
     fn held_link_mut(&mut self, captor: ActorId) -> Option<&mut Link> {
         let victim = self.held_victim(captor)?;
-        self.runtime[victim.index()].capture.held_by.as_mut()
+        self.runtime[victim].capture.held_by.as_mut()
     }
 
     pub(crate) fn held_victim(&self, captor: ActorId) -> Option<ActorId> {
-        self.runtime[captor.index()].capture.held_victim
+        self.runtime[captor].capture.held_victim
     }
 
     /// Contact can start a capture after this update's attachment visit.
@@ -81,10 +80,8 @@ impl Battle {
         {
             return Ok(());
         }
-        ensure!(
-            captor != victim
-                && matches!(self.runtime[victim.index()].task(), ActorTask::Hurt { .. }),
-            "capture requires an initialized hurt reaction"
+        requirements!("capture requires an initialized hurt reaction" =>
+            captor != victim, matches!(self.runtime[victim].task(), ActorTask::Hurt { .. })
         );
         let models = self
             .models
@@ -93,10 +90,7 @@ impl Battle {
         let body = models
             .definition(captor)
             .context("capture has no body model")?;
-        ensure!(
-            anchor.resource == body.resource,
-            "capture requires a body attachment"
-        );
+        requirements!("capture requires a body attachment" => anchor.resource == body.resource);
         models.anchor(captor, anchor)?;
         let link = Link {
             captor,
@@ -104,12 +98,12 @@ impl Battle {
             anchor,
             placed: false,
             hidden: false,
-            release_kind: self.actors[victim.index()].reaction.recoil.kind,
+            release_kind: self.actors[victim].reaction.recoil.kind,
             release_hitstun: None,
         };
-        self.runtime[captor.index()].capture.held_victim = Some(victim);
-        self.runtime[victim.index()].capture.held_by = Some(link);
-        self.actors[victim.index()].reaction.recoil.kind = crate::RecoilKind::Normal;
+        self.runtime[captor].capture.held_victim = Some(victim);
+        self.runtime[victim].capture.held_by = Some(link);
+        self.actors[victim].reaction.recoil.kind = crate::RecoilKind::Normal;
         Ok(())
     }
 
@@ -122,12 +116,8 @@ impl Battle {
         let Some(link) = self.capture_link(victim) else {
             return Ok(false);
         };
-        ensure!(
-            self.held_victim(link.captor) == Some(victim),
-            "nonreciprocal capture"
-        );
-        if !self.actors[link.captor.index()].available()
-            || !self.capture_running(link.captor, link.action)
+        requirements!("nonreciprocal capture" => self.held_victim(link.captor) == Some(victim));
+        if !self.actors[link.captor].available() || !self.capture_running(link.captor, link.action)
         {
             self.interrupt_capture(link.captor);
             return Ok(false);
@@ -142,11 +132,11 @@ impl Battle {
             .as_ref()
             .context("capture lost model playback")?
             .anchor_at(link.captor, link.anchor, Some(placement))?;
-        position[1] -= self.actors[victim.index()].body.center_offset[1];
-        self.actors[victim.index()].position = position;
+        position[1] -= self.actors[victim].body.center_offset[1];
+        self.actors[victim].position = position;
         if let Some(hitstun) = link.release_hitstun {
             self.release_captured(link.captor, hitstun);
-        } else if let Some(link) = &mut self.runtime[victim.index()].capture.held_by {
+        } else if let Some(link) = &mut self.runtime[victim].capture.held_by {
             link.placed = true;
         }
         Ok(true)
@@ -171,7 +161,7 @@ impl Battle {
         let Some(victim) = self.held_victim(captor) else {
             return;
         };
-        let movement = &mut self.actors[victim.index()].movement;
+        let movement = &mut self.actors[victim].movement;
         if let Some(value) = forward {
             movement.forward = value;
         }
@@ -188,12 +178,12 @@ impl Battle {
     }
 
     fn release_captured(&mut self, captor: ActorId, hitstun: u16) {
-        let Some(victim) = self.runtime[captor.index()].capture.held_victim.take() else {
+        let Some(victim) = self.runtime[captor].capture.held_victim.take() else {
             return;
         };
-        let link = self.runtime[victim.index()].capture.held_by.take();
-        let origin = self.actors[captor.index()].position;
-        let actor = &mut self.actors[victim.index()];
+        let link = self.runtime[victim].capture.held_by.take();
+        let origin = self.actors[captor].position;
+        let actor = &mut self.actors[victim];
         if let Some(link) = link {
             actor.reaction.recoil.kind = link.release_kind;
         }
@@ -226,308 +216,186 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActionKey, AttackEvent, BattleInput, ContactSource, Cue, Side};
-    use resonance_content::animation::{Bone, Channel, Interpolation, Track, Transform};
-    use std::{collections::BTreeMap, sync::Arc};
+    use crate::{
+        ActionDefinition, ContactSource, Cue, HitRule, Side,
+        model::tests::{anchor, linear_track, swing},
+        tests::{
+            actor, actor_with_collider, assert_cue, hit, model_definition, prepare_actors,
+            scenario::Step::Start,
+        },
+    };
+    use std::sync::Arc;
+
+    const VICTIM: ActorId = ActorId(0);
+    const CAPTOR: ActorId = ActorId(1);
+
+    fn capture_battle(guarded: bool, hand: MeleeAnchor) -> Result<Battle> {
+        let mut target = actor_with_collider(Side::Party, 60.).at([20., 0., 0.]);
+        target.control = crate::Control::Manual;
+        target.guard.active = guarded;
+        target.guard.break_pressure = 10;
+        target.facing_direction = [0., 0., -1.];
+        target.body.center_offset[1] = 12.;
+        let mut prepared = prepare_actors([target, actor(Side::Enemy)], 1);
+        let mut model = model_definition(7, [(0, 10.)]);
+        // Model Z is battle height; model Y points along negative battle Z.
+        let track = [[20., 0., 50.], [40., 0., 50.]];
+        model.add_bone("hold", 0, track[0]);
+        model.clip_mut(0).tracks.push(linear_track(1, 10., track));
+        model.sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
+        let mut victim = model_definition(8, [(0, 10.)]);
+        victim.sole_points = Some(Arc::from([(0, [0., 0., -60.])]));
+        victim.add_bone("reception", 0, [0., 0., 12.]);
+        victim.reception_spheres = Some(vec![crate::BodySphere {
+            bone: 1,
+            radius: 0.,
+        }]);
+        victim.attach_layer(0, 0, victim.rigid_layer(1))?;
+
+        let contact = |capture, radius| {
+            let mut rule = HitRule {
+                power: crate::Power::Fixed(5),
+                arte: true,
+                prevents_defeat: true,
+                ..hit()
+            };
+            rule.hitstun = 12;
+            rule.capture = capture;
+            rule.launch = !capture;
+            swing(vec![hand], 1, radius, 0., rule)
+        };
+        let events = [
+            (0, contact(true, 60.)),
+            (
+                1,
+                resonance_content::battle_action::Command::CapturedVisibility(false).into(),
+            ),
+            // Narrow enough that the previous update's reception point misses.
+            (2, contact(false, 0.25)),
+            (
+                3,
+                resonance_content::battle_action::Command::ReleaseCaptured { hitstun: 30 }.into(),
+            ),
+        ];
+        prepared.bind_action(CAPTOR, ActionDefinition::timeline(30, 0, events));
+        let mut battle = prepared.finish()?;
+        battle.show_models([(VICTIM, victim), (CAPTOR, model)])?;
+        Ok(battle)
+    }
+
+    fn visible(battle: &mut Battle, expected: bool) -> Result<()> {
+        let mut frame = battle.snapshot();
+        battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
+        let body = &frame.models[0];
+        let weapon = &frame.weapons[0];
+        assert_eq!((body.actor, weapon.owner), (VICTIM, VICTIM));
+        assert_eq!((body.visible, weapon.visible), (expected, expected));
+        assert_eq!(weapon.world, body.world);
+        if battle.placed_captor(VICTIM) == Some(CAPTOR) {
+            let mut placement = battle.models().unwrap().body_placements()[VICTIM.index()].unwrap();
+            // The hand's lift takes precedence over the victim's deeper sole.
+            placement[3][1] += 5.;
+            assert_eq!(
+                body.world, placement,
+                "the victim follows the current hand pose"
+            );
+        } else {
+            assert_eq!(body.world[3][1], 60.);
+        }
+        Ok(())
+    }
+
+    fn check_released(battle: &mut Battle) -> Result<()> {
+        visible(battle, true)?;
+        assert!(!battle.is_captured(VICTIM));
+        assert_eq!(battle.held_victim(CAPTOR), None);
+        Ok(())
+    }
 
     #[test]
     fn capture_requires_a_hurt_contact_and_preserves_the_victim_until_release() -> Result<()> {
-        let victim = ActorId(0);
-        let captor = ActorId(1);
+        let hand = anchor(ResourceId(7), 1);
+        let hand_at = |battle: &Battle| {
+            let [x, y, z] = battle.models().unwrap().anchor(CAPTOR, hand)?;
+            Ok::<_, anyhow::Error>([x, y - 12., z])
+        };
         for (guarded, reflected) in [(true, false), (false, false), (false, true)] {
-            let mut target = crate::tests::actor(Side::Party);
-            target.control = crate::Control::Manual;
-            target.guard.active = guarded;
-            target.guard.break_pressure = 10;
-            target.facing_direction = [0., 0., -1.];
-            target.position = [20., 0., 0.];
-            target.body.collider = Some(crate::Collider::sphere(60.));
-            target.body.center_offset[1] = 12.;
-            let owner = crate::tests::actor(Side::Enemy);
-            let mut model = crate::tests::model_definition(7, [(0, 10.)]);
-            model.skeleton.bones.push(Bone {
-                name: "hold".into(),
-                parent: Some(0),
-                parent_transform: None,
-                shadow_bounds: true,
-                bind: Transform {
-                    // Model Z is battle height; model Y points along negative battle Z.
-                    translation: [20., 0., 50.],
-                    ..Default::default()
-                },
-            });
-            Arc::make_mut(model.motions.get_mut(&0).unwrap())
-                .tracks
-                .push(Track {
-                    bone: 1,
-                    nodes: vec![std::sync::Arc::new(
-                        resonance_content::animation::NodeTrack {
-                            visibility: None,
-                            bind: resonance_content::animation::Transform::default(),
-                            translation: Some(Channel {
-                                times: (vec![0., 10.])
-                                    .into_iter()
-                                    .map(|frame| frame / 30.)
-                                    .collect(),
-                                interpolation: Interpolation::Linear,
-                                values: vec![[20., 0., 50.], [40., 0., 50.]],
-                            }),
-                            rotation: None,
-                            scale: None,
-                        },
-                    )],
-                });
-            let mut victim_model = crate::tests::model_definition(8, [(0, 10.)]);
-            model.sole_points = Some(Arc::from([(0, [0., 0., -5.])]));
-            victim_model.sole_points = Some(Arc::from([(0, [0., 0., -60.])]));
-            victim_model.skeleton.bones.push(Bone {
-                name: "reception".into(),
-                parent: Some(0),
-                parent_transform: None,
-                shadow_bounds: true,
-                bind: Transform {
-                    translation: [0., 0., 12.],
-                    ..Default::default()
-                },
-            });
-            victim_model.reception_spheres = Some(vec![crate::BodySphere {
-                bone: 1,
-                radius: 0.,
-            }]);
-            victim_model
-                .weapons
-                .push(Arc::new(crate::WeaponDefinition::new(
-                    crate::WeaponSlot(0),
-                    0,
-                    vec![crate::WeaponLayerDefinition {
-                        resource: ResourceId(9),
-                        skeleton: victim_model.skeleton.clone(),
-                        motions: BTreeMap::new(),
-                        playback: crate::WeaponPlayback::Rigid,
-                        secondary_motion: vec![],
-                        texture_animation: None,
-                    }],
-                    vec![],
-                )?));
-            let mut action = crate::tests::action(30);
-            crate::tests::attack_mut(&mut action).events.push((
-                0,
-                AttackEvent::Contact {
-                    duration: 1,
-                    definition: Arc::new(crate::MeleeDefinition {
-                        volume: crate::MeleeVolume::Attached {
-                            anchors: vec![MeleeAnchor {
-                                group: None,
-                                resource: ResourceId(7),
-                                bone: 1,
-                            }],
-                            shape: crate::HitShape::Sphere,
-                            radius: 60.,
-                            half_height: 0.,
-                        },
-                        trail: None,
-                        hit: crate::HitRule {
-                            power: crate::Power::Fixed(5),
-                            arte: true,
-                            prevents_defeat: true,
-                            reaction: crate::ReactionRule {
-                                capture: true,
-                                hitstun: 12,
-                                ..Default::default()
-                            },
-                            ..crate::tests::hit()
-                        },
-                    }),
-                },
-            ));
-            crate::tests::attack_mut(&mut action)
-                .events
-                .push((1, AttackEvent::CapturedVisibility(false)));
-            let AttackEvent::Contact { definition, .. } =
-                &crate::tests::attack_mut(&mut action).events[0].1
-            else {
-                unreachable!()
-            };
-            let mut terminal_contact = (**definition).clone();
-            terminal_contact.hit.reaction.capture = false;
-            terminal_contact.hit.reaction.recoil.launch = true;
-            // Narrow enough that the previous update's reception point misses.
-            let crate::MeleeVolume::Attached { radius, .. } = &mut terminal_contact.volume else {
-                unreachable!()
-            };
-            *radius = 0.25;
-            crate::tests::attack_mut(&mut action).events.push((
-                2,
-                AttackEvent::Contact {
-                    duration: 1,
-                    definition: Arc::new(terminal_contact),
-                },
-            ));
-            crate::tests::attack_mut(&mut action)
-                .events
-                .push((3, AttackEvent::ReleaseCaptured { hitstun: 30 }));
-            let mut prepared = crate::PreparedBattle::new(
-                vec![(target, Default::default()), (owner, Default::default())],
-                vec![action].into(),
-                1,
-            )?;
-            crate::tests::assign_action(&mut prepared, captor.index(), ActionKey(0));
-            let mut battle = prepared.finish()?;
-            battle.set_models(crate::Models::new(
-                battle.actors(),
-                vec![Some(Arc::new(victim_model)), Some(Arc::new(model))],
-                BTreeMap::new(),
-                resonance_content::diagnostics::Diagnostics::new(true),
-            )?);
-            let frame = battle.step(BattleInput::from(crate::ActionRequest {
-                actor: captor,
-                target: victim,
-                action: ActionKey(0),
-            }))?;
-            assert!(frame.cues.iter().any(|cue| matches!(cue,
-                Cue::Hit { source: ContactSource::Melee { .. }, actor, .. } if *actor == victim
-            )));
-            assert_eq!(battle.is_captured(victim), !guarded);
-            let visible = |battle: &mut Battle, expected: bool| -> Result<()> {
-                let mut frame = battle.snapshot();
-                battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
-                let body = frame
-                    .models
-                    .iter()
-                    .find(|model| model.actor == victim)
-                    .unwrap();
-                assert_eq!(body.visible, expected);
-                if battle.placed_captor(victim) == Some(captor) {
-                    let mut placement =
-                        battle.models().unwrap().body_placements()[victim.index()].unwrap();
-                    // The hand's lift takes precedence over the victim's deeper sole.
-                    placement[3][1] += 5.;
-                    assert_eq!(
-                        body.world, placement,
-                        "the victim follows the current hand pose"
-                    );
-                } else {
-                    assert_eq!(body.world[3][1], 60.);
+            let mut battle = capture_battle(guarded, hand)?;
+            let frame = battle.play(Start(1, 0, 0))?;
+            assert_cue!(
+                frame.cues,
+                Cue::Hit {
+                    source: ContactSource::Melee { .. },
+                    actor: VICTIM,
+                    ..
                 }
-                assert_eq!(frame.weapons[0].world, body.world);
-                assert_eq!(
-                    frame
-                        .weapons
-                        .iter()
-                        .find(|weapon| weapon.owner == victim)
-                        .unwrap()
-                        .visible,
-                    expected
-                );
-                Ok(())
-            };
+            );
+            assert_eq!(battle.is_captured(VICTIM), !guarded);
             if guarded {
-                battle.captured_visibility(captor, false);
+                battle.captured_visibility(CAPTOR, false);
                 visible(&mut battle, true)?;
                 continue;
             }
-            assert_eq!(battle.held_victim(captor), Some(victim));
-            assert_eq!(battle.placed_captor(victim), None);
+            assert_eq!(battle.held_victim(CAPTOR), Some(VICTIM));
+            assert_eq!(battle.placed_captor(VICTIM), None);
             visible(&mut battle, true)?;
-            let before = match battle.runtime[victim.index()].task() {
+            let hurt_time = |battle: &Battle| match battle.runtime[VICTIM].task() {
                 ActorTask::Hurt { remaining } => *remaining,
                 _ => panic!("capture did not retain hurt"),
             };
-            battle.actors[victim.index()].hit_stop = 4;
-            battle.captured_velocity(captor, Some(6.), Some(16.));
-            let anchor = MeleeAnchor {
-                group: None,
-                resource: ResourceId(7),
-                bone: 1,
-            };
-            let previous_anchor = battle.models.as_ref().unwrap().anchor(captor, anchor)?;
-            battle.step(BattleInput::default())?;
-            let current_anchor = battle.models.as_ref().unwrap().anchor(captor, anchor)?;
-            assert!(current_anchor[0] > previous_anchor[0]);
-            let actor = &battle.actors[victim.index()];
-            assert_eq!(
-                actor.position,
-                [
-                    current_anchor[0],
-                    current_anchor[1] - 12.,
-                    current_anchor[2]
-                ]
+            let before = hurt_time(&battle);
+            battle.actors[VICTIM].hit_stop = 4;
+            battle.captured_velocity(CAPTOR, Some(6.), Some(16.));
+            let previous = hand_at(&battle)?;
+            battle.idle()?;
+            let current = hand_at(&battle)?;
+            assert!(current[0] > previous[0]);
+            let actor = &battle.actors[VICTIM];
+            assert_eq!(actor.position, current);
+            let motion = &actor.movement;
+            resonance_content::observe!(
+                (actor.hit_stop, motion.forward, motion.vertical) => (4, 6., 16.),
+                hurt_time(&battle) => before,
+                battle.is_captured(VICTIM),
+                battle.placed_captor(VICTIM) => Some(CAPTOR),
             );
-            assert_eq!(
-                (
-                    actor.hit_stop,
-                    actor.movement.forward,
-                    actor.movement.vertical
-                ),
-                (4, 6., 16.)
-            );
-            assert!(
-                matches!(battle.runtime[victim.index()].task(), ActorTask::Hurt { remaining } if *remaining == before)
-            );
-            assert!(battle.is_captured(victim));
-            assert_eq!(battle.placed_captor(victim), Some(captor));
             visible(&mut battle, false)?;
             if reflected {
-                let actor = &mut battle.actors[victim.index()];
+                let actor = &mut battle.actors[VICTIM];
                 actor.equipment.reaction_ex.reflect_damage = true;
                 actor.equipment.luck = u16::MAX;
             }
-            battle.step(BattleInput::default())?;
-            let actor = &battle.actors[victim.index()];
+            battle.idle()?;
+            let actor = &battle.actors[VICTIM];
             assert_eq!(actor.reaction.combo_hits, 2);
             if reflected {
                 assert_eq!(actor.reaction.recoil.kind, crate::RecoilKind::Launched);
                 assert_eq!((actor.movement.forward, actor.movement.vertical), (0., 0.));
-                assert!(!battle.is_captured(victim));
-                assert_eq!(battle.held_victim(captor), None);
-                assert_eq!(battle.activity(captor), crate::Activity::Hurt);
-                visible(&mut battle, true)?;
+                assert_eq!(battle.activity(CAPTOR), crate::Activity::Hurt);
+                check_released(&mut battle)?;
                 continue;
             }
             assert_eq!(actor.reaction.recoil.kind, crate::RecoilKind::Normal);
             assert_eq!((actor.movement.forward, actor.movement.vertical), (6., 16.));
             let position = actor.position;
             visible(&mut battle, false)?;
-            battle.captured_visibility(captor, true);
+            battle.captured_visibility(CAPTOR, true);
             visible(&mut battle, true)?;
-            battle.captured_visibility(captor, false);
-            battle.step(BattleInput::default())?;
-            visible(&mut battle, true)?;
-            assert!(!battle.is_captured(victim));
-            assert_eq!(battle.held_victim(captor), None);
-            let release_anchor = battle.models.as_ref().unwrap().anchor(captor, anchor)?;
-            assert_ne!(battle.actors[victim.index()].position, position);
-            assert_eq!(
-                battle.actors[victim.index()].position,
-                [
-                    release_anchor[0],
-                    release_anchor[1] - 12.,
-                    release_anchor[2]
-                ]
-            );
-            assert_eq!(battle.actors[victim.index()].movement.vertical, 16.);
-            assert_eq!(
-                battle.actors[victim.index()].reaction.recoil.kind,
-                crate::RecoilKind::Launched
-            );
-            let action = *battle.runtime[captor.index()].task().action().unwrap().0;
-            battle.capture_contact(
-                captor,
-                victim,
-                action,
-                MeleeAnchor {
-                    group: None,
-                    resource: ResourceId(7),
-                    bone: 1,
-                },
-            )?;
-            assert_eq!(battle.placed_captor(victim), None);
-            battle.captured_visibility(captor, false);
+            battle.captured_visibility(CAPTOR, false);
+            battle.idle()?;
+            check_released(&mut battle)?;
+            let released = &battle.actors[VICTIM];
+            assert_ne!(released.position, position);
+            assert_eq!(released.position, hand_at(&battle)?);
+            assert_eq!(released.movement.vertical, 16.);
+            assert_eq!(released.reaction.recoil.kind, crate::RecoilKind::Launched);
+            let (&action, _) = battle.actor_sequence(CAPTOR).unwrap();
+            battle.capture_contact(CAPTOR, VICTIM, action, hand)?;
+            assert_eq!(battle.placed_captor(VICTIM), None);
+            battle.captured_visibility(CAPTOR, false);
             visible(&mut battle, false)?;
-            battle.enter_death(captor, &mut Vec::new());
-            visible(&mut battle, true)?;
-            assert!(!battle.is_captured(victim));
-            assert_eq!(battle.held_victim(captor), None);
+            battle.enter_death(CAPTOR, &mut Vec::new());
+            check_released(&mut battle)?;
         }
         Ok(())
     }

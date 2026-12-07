@@ -4,12 +4,8 @@ use resonance_battle::{MAX_ESCAPE_GAUGE, MAX_UNISON_GAUGE, item::ITEM_COOLDOWN_T
 
 pub(super) const COUNT: usize = 7;
 
-pub(super) fn draw(
-    frame: &BattleFrame,
-    time: HudTime,
-    art: &Art,
-    batches: &mut [Batch],
-) -> Result<()> {
+pub(super) fn draw(input: HudInput, art: &Art, batches: &mut [Batch]) -> Result<()> {
+    let HudInput { frame, time, .. } = input;
     if frame.recognized_result.is_some() {
         return Ok(());
     }
@@ -54,7 +50,7 @@ pub(super) fn draw(
             })
             .and_then(|actor| {
                 let ground = [actor.position[0], 0., actor.position[2]];
-                crate::battle::ScreenProjection::new(frame)?.point(ground)
+                input.projection?.point(ground)
             })
             .is_some_and(|[x, _]| x > 320.);
         let [x, y] = art.feedback.escape_positions[usize::from(right)].map(f32::from);
@@ -72,7 +68,7 @@ pub(super) fn draw(
         let pivot = [x + 72. - 320., 240. - (y + 172.)];
         let angle = -(55. * fraction - 27.5).to_radians();
         let (sin, cos) = angle.sin_cos();
-        for vertex in &mut needle.positions {
+        for vertex in positions_mut(needle) {
             let [dx, dy] = [vertex[0] - pivot[0], vertex[1] - pivot[1]];
             vertex[0] = pivot[0] + cos * dx - sin * dy;
             vertex[1] = pivot[1] + sin * dx + cos * dy;

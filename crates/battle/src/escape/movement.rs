@@ -37,8 +37,8 @@ impl Battle {
         self.ordinary_escape_ending()
             && self.party_member(actor)
             && matches!(
-                self.runtime[actor.index()].task().mobility(),
-                Some(Jump { launched: true } | Breakfall)
+                self.runtime[actor].task().mobility(),
+                Some(Jump | Breakfall)
             )
     }
 
@@ -46,11 +46,11 @@ impl Battle {
     /// commands. Forced escape interrupts it immediately.
     pub(crate) fn advance_escape_actor(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> bool {
         let i = actor.index();
-        let owner = &self.actors[i];
+        let owner = &self.actors[actor];
         if !self.escape_ending_phase() || owner.side != Side::Party || !owner.available() {
             return false;
         }
-        let task = self.runtime[i].task();
+        let task = self.runtime[actor].task();
         let free = matches!(
             task,
             ActorTask::None
@@ -64,7 +64,7 @@ impl Battle {
         {
             return false;
         }
-        let Some(control) = &self.prepared.actor_setup[i].control else {
+        let Some(control) = &self.prepared.actor_setup[actor].control else {
             return false;
         };
         let speed = control.run_speed;
@@ -73,14 +73,14 @@ impl Battle {
         if !matches!(task, ActorTask::Escaping) {
             let target = self
                 .target(actor)
-                .map_or(owner.position, |id| self.actors[id.index()].position);
+                .map_or(owner.position, |id| self.actors[id].position);
             let direction = away_from(owner, target);
             self.cancel_pending_item(actor);
             self.clear_technique_command(actor);
             self.interrupt_actor(actor, cues);
             self.enter_idle(actor);
             self.set_task(i, ActorTask::Escaping);
-            let m = &mut self.actors[i].movement;
+            let m = &mut self.actors[actor].movement;
             m.locomotion = Run;
             m.direction = direction;
         }
@@ -95,13 +95,13 @@ impl Battle {
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let i = actor.index();
-        let Some((&id, s)) = self.runtime[i].task().action() else {
+        let Some((&id, s)) = self.runtime[actor].task().action() else {
             return Ok(false);
         };
         if !matches!(s.execution, crate::action::Execution::LeavingArena) {
             return Ok(false);
         }
-        let owner = &self.actors[i];
+        let owner = &self.actors[actor];
         if owner.hit_stop != 0 {
             return Ok(true);
         }
@@ -109,7 +109,7 @@ impl Battle {
         let definition = if start {
             self.enemy_decision(actor)?
         } else {
-            self.prepared.actor_setup[i]
+            self.prepared.actor_setup[actor]
                 .enemy_decision
                 .as_ref()
                 .context("departing enemy has no movement profile")?
@@ -118,8 +118,8 @@ impl Battle {
         let step = 180. / f32::from(definition.turn_ticks);
         if start {
             // Resolve the direction after earlier actors completed this visit.
-            let direction = away_from(owner, self.actors[s.target.index()].position);
-            let owner = &mut self.actors[i];
+            let direction = away_from(owner, self.actors[s.target].position);
+            let owner = &mut self.actors[actor];
             owner.guard.active = false;
             owner.guard.recovery = 0;
             owner.movement.locomotion = Run;
@@ -131,12 +131,12 @@ impl Battle {
             return Ok(true);
         }
         self.departure_stride(actor, definition.walk_speed, step, motion);
-        if let Some((_, s)) = self.runtime[i].action_mut() {
+        if let Some((_, s)) = self.runtime[actor].action_mut() {
             s.age += 1;
         }
-        let [x, _, z] = self.actors[i].position;
+        let [x, _, z] = self.actors[actor].position;
         if x.hypot(z) >= ENEMY_DEPARTURE_RADIUS {
-            self.actors[i].availability = crate::ActorAvailability::Absent;
+            self.actors[actor].availability = crate::ActorAvailability::Absent;
             self.ledger.exclude_reward(actor);
             self.set_task(i, ActorTask::None);
             cues.push(Cue::Completed { action: id });
@@ -152,7 +152,7 @@ impl Battle {
         motion: Option<crate::MotionBinding>,
     ) {
         let i = actor.index();
-        let owner = &mut self.actors[i];
+        let owner = &mut self.actors[actor];
         face(owner, owner.movement.direction, step);
         owner.accelerate(speed);
         owner.movement.integrate(&mut owner.position);

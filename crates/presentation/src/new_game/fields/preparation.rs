@@ -1,15 +1,6 @@
 //! The checkpoint's independent CPU branches over one captured namespace.
 use super::*;
-use crate::loading::joined;
 use resonance_content::field::document;
-
-pub(super) struct Captured {
-    pub snapshot: Snapshot,
-    pub assets: FieldAssets,
-    pub audio: Arc<crate::field_audio::Assets>,
-    pub program: resonance_game::field::PreparedProgram,
-    pub scripts: Scripts,
-}
 
 pub(super) struct Scripts {
     pub assets: Vec<symphonia_script::authored::AssetReference>,
@@ -17,7 +8,7 @@ pub(super) struct Scripts {
     pub services: Arc<resonance_game::authored::FieldServices>,
 }
 
-fn prepare_scripts(
+pub(super) fn prepare_scripts(
     mut snapshot: Snapshot,
     definition: &document::Definition,
     text: &GameText,
@@ -53,68 +44,5 @@ pub(super) fn compile_scripts(
         assets: resources.assets,
         authored,
         services,
-    })
-}
-
-pub(super) fn capture(
-    snapshot: Snapshot,
-    (field, definition): (&document::Key, document::Definition),
-    cache: &mut Cache,
-    text: &GameText,
-    diagnostics: &Diagnostics,
-    cancelled: &(impl Fn() -> bool + Sync),
-    captured: &mut dyn FnMut(&mut Snapshot, &mut FieldAssets) -> Result<()>,
-) -> Result<Captured> {
-    let startup = cache.common.get();
-    let common = startup.as_ref().and_then(|common| common.field.as_ref());
-    let audio_cache = &mut cache.audio;
-    let capture = snapshot.concurrent();
-    let mut scene_view = capture.view();
-    let (scene, audio, program, scripts) = std::thread::scope(|scope| -> Result<_> {
-        let scripts = scope.spawn(|| prepare_scripts(capture.view(), &definition, text, cancelled));
-        let audio = scope.spawn(|| {
-            audio_cache.capture_named(
-                &definition.audio,
-                &mut capture.view(),
-                diagnostics.clone(),
-                cancelled,
-            )
-        });
-        let screen = scope.spawn(|| {
-            resonance_game::screen_resources::capture_program(
-                &mut capture.view(),
-                &definition.script,
-                diagnostics,
-                cancelled,
-            )
-        });
-        let scene = definition.capture_scene(&mut scene_view, field, cancelled, common, captured);
-        // Publish graphics and prepare motion without waiting for either compiler.
-        // Join every worker even if another branch failed.
-        let scripts = joined(scripts, "field script");
-        let screen = joined(screen, "field screen");
-        let audio = joined(audio, "field audio");
-        let scene = scene?;
-        let program = screen?;
-        let mut scripts = scripts?;
-        for asset in program.assets() {
-            scripts.assets.push(
-                scene_view
-                    .library()
-                    .asset_reference(&asset.kind, &asset.path)?,
-            );
-        }
-        let program = resonance_game::field::PreparedProgram::for_field(program, &definition)?;
-        Ok((scene, audio?, program, scripts))
-    })?;
-    drop(scene_view);
-    let snapshot = capture.finish()?;
-    ensure!(!cancelled(), "field preparation cancelled");
-    Ok(Captured {
-        snapshot,
-        assets: scene,
-        audio,
-        program,
-        scripts,
     })
 }

@@ -1,8 +1,9 @@
 //! Steam's length-prefixed DDS images become the shared RGBA8 KTX2 profile.
 //! Authored mip levels, BC1 transparency and BC2/BC3 straight alpha survive.
 use super::archive::u32 as word;
-use crate::prelude::lookup;
+use crate::prelude::{extension, lookup, map_rows, native};
 use anyhow::{Result, bail, ensure};
+use resonance_content::requirements;
 use resonance_formats::texture::{MAX_BYTES, MAX_DIMENSION, Pixels};
 
 mod descriptor;
@@ -32,11 +33,7 @@ impl Decoded {
         Ok(resonance_formats::ktx2::encode_levels(
             self.levels[0].width,
             self.levels[0].height,
-            &self
-                .levels
-                .iter()
-                .map(|level| level.rgba.as_slice())
-                .collect::<Vec<_>>(),
+            &map_rows(&self.levels, |level| level.rgba.as_slice()),
         )?)
     }
 }
@@ -44,41 +41,24 @@ impl Decoded {
 /// Decode a TOTEXP_P resource, including its native length prefix. Descriptors
 /// and material samplers are separate resources and cannot be inferred here.
 pub fn decode(bytes: &[u8]) -> Result<Decoded> {
-    ensure!(
-        word(bytes, 0)? as usize == bytes.len() - 4,
-        "Steam DDS length mismatch"
-    );
-    let bytes = &bytes[4..];
-    ensure!(
-        bytes.len() >= 128 && bytes.starts_with(b"DDS "),
-        "invalid Steam DDS"
-    );
-    ensure!(
-        word(bytes, 4)? == 124 && word(bytes, 76)? == 32,
-        "invalid DDS header size"
-    );
-    let flags = word(bytes, 8)?;
-    ensure!(flags & 0x1007 == 0x1007, "missing DDS texture fields");
-    let width = word(bytes, 16)?;
-    let height = word(bytes, 12)?;
+    requirements!("Steam DDS length mismatch" => word(bytes, 0)? as usize == bytes.len() - 4);
+    native!(bytes = &bytes[4..] =>
+        bytes.len() >= 128 && bytes.starts_with(b"DDS "), "invalid Steam DDS");
+    requirements!("invalid DDS header size" => word(bytes, 4)? == 124, word(bytes, 76)? == 32);
+    native!(flags = word(bytes, 8)? => flags & 0x1007 == 0x1007, "missing DDS texture fields");
+    native!(archive bytes; u32 {width:16, height:12});
     // Bound allocation independently of the caller's archive limits.
-    ensure!(
-        (1..=MAX_DIMENSION).contains(&width) && (1..=MAX_DIMENSION).contains(&height),
-        "DDS dimensions exceed limits"
-    );
-    ensure!(
-        word(bytes, 24)? == 0
-            && word(bytes, 112)? == 0
-            && word(bytes, 116)? == 0
-            && word(bytes, 120)? == 0
-            && flags & 0x800000 == 0,
-        "unsupported DDS volume, cube or complex surface"
-    );
-    ensure!(word(bytes, 108)? & 0x1000 != 0, "DDS is not a texture");
-    ensure!(
-        word(bytes, 80)? == 4 && bytes[88..108].iter().all(|&b| b == 0),
-        "unsupported DDS pixel format"
-    );
+    requirements! {
+        "DDS dimensions exceed limits" =>
+            (1..=MAX_DIMENSION).contains(&width), (1..=MAX_DIMENSION).contains(&height);
+        "unsupported DDS volume, cube or complex surface" =>
+            word(bytes, 24)? == 0, word(bytes, 112)? == 0, word(bytes, 116)? == 0,
+            word(bytes, 120)? == 0,
+            flags & 0x800000 == 0;
+        "DDS is not a texture" => word(bytes, 108)? & 0x1000 != 0;
+        "unsupported DDS pixel format" =>
+            word(bytes, 80)? == 4, bytes[88..108].iter().all(|&b| b == 0);
+    }
     let compression = match &bytes[84..88] {
         b"DXT1" => Compression::Bc1,
         b"DXT3" => Compression::Bc2,
@@ -93,10 +73,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
         ensure!(authored <= 1, "DDS mip count has no flag");
         1
     };
-    ensure!(
-        count <= width.max(height).ilog2() + 1,
-        "DDS has too many mip levels"
-    );
+    requirements!("DDS has too many mip levels" => count <= width.max(height).ilog2() + 1);
     let mut offset = 128;
     let mut decoded_bytes = 0;
     let mut levels = Vec::new();
@@ -105,10 +82,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
         let width = (width >> level).max(1) as usize;
         let height = (height >> level).max(1) as usize;
         decoded_bytes += width * height * 4;
-        ensure!(
-            decoded_bytes <= MAX_BYTES,
-            "DDS mip levels exceed pixel budget"
-        );
+        requirements!("DDS mip levels exceed pixel budget" => decoded_bytes <= MAX_BYTES);
         let size = width.div_ceil(4) * height.div_ceil(4) * compression.block_size();
         let start = offset;
         offset += size;
@@ -118,14 +92,10 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded> {
             lookup!(bytes[start..offset] => "truncated DDS mip level")?,
         ))
     })?;
-    ensure!(
-        offset == bytes.len(),
-        "unexpected bytes after DDS mip levels"
-    );
+    requirements!("unexpected bytes after DDS mip levels" => offset == bytes.len());
     if flags & 0x80000 != 0 {
-        ensure!(
-            word(bytes, 20)? as usize == ranges[0].2.len(),
-            "incorrect DDS base level length"
+        requirements!("incorrect DDS base level length" =>
+            word(bytes, 20)? as usize == ranges[0].2.len()
         );
     }
     for (width, height, source) in ranges {
@@ -154,32 +124,13 @@ fn decode_block(bytes: &[u8], compression: Compression) -> [[u8; 4]; 16] {
     let colors = &bytes[bytes.len() - 8..];
     let first = u16::from_le_bytes(colors[..2].try_into().unwrap());
     let second = u16::from_le_bytes(colors[2..4].try_into().unwrap());
-    let rgb = |v: u16| {
-        [
-            expand5(v >> 11),
-            expand6((v >> 5) & 63),
-            expand5(v & 31),
-            255,
-        ]
-    };
-    let mut palette = [rgb(first), rgb(second), [0; 4], [0; 4]];
-    if first > second || compression != Compression::Bc1 {
-        for channel in 0..3 {
-            let a = u16::from(palette[0][channel]);
-            let b = u16::from(palette[1][channel]);
-            palette[2][channel] = ((2 * a + b + 1) / 3) as u8;
-            palette[3][channel] = ((a + 2 * b + 1) / 3) as u8;
-        }
-        palette[2][3] = 255;
-        palette[3][3] = 255;
+    use crate::world_texture::Palette;
+    let mode = if compression == Compression::Bc1 {
+        Palette::Bc1
     } else {
-        for channel in 0..3 {
-            palette[2][channel] =
-                ((u16::from(palette[0][channel]) + u16::from(palette[1][channel])) / 2) as u8;
-        }
-        palette[2][3] = 255;
-        // BC1's transparent entry is transparent black, including RGB.
-    }
+        Palette::Opaque
+    };
+    let palette = mode.colors(first, second);
     let indices = u32::from_le_bytes(colors[4..8].try_into().unwrap());
     let mut result = std::array::from_fn(|i| palette[((indices >> (2 * i)) & 3) as usize]);
     match compression {
@@ -210,10 +161,3 @@ fn decode_block(bytes: &[u8], compression: Compression) -> [[u8; 4]; 16] {
 
 #[cfg(test)]
 mod tests;
-
-fn expand5(v: u16) -> u8 {
-    ((v << 3) | (v >> 2)) as u8
-}
-fn expand6(v: u16) -> u8 {
-    ((v << 2) | (v >> 4)) as u8
-}

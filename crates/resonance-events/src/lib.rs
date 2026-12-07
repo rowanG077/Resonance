@@ -2,22 +2,68 @@
 //! No Bevy, title sequence, disc format, or GameCube address-space dependency.
 #[cfg(test)]
 extern crate self as resonance_events;
+/// Declare scene fields with their initial values. Unspecified fields use
+/// their default. Without a constructor signature the type implements Default.
+/// For a prediction snapshot, specify a policy for every field. Use `copy`
+/// for scalar values, `clone` for detached data or immutable shared assets,
+/// and `fork` for values that can share live operations.
+#[macro_export]
+macro_rules! scene_state {
+    (@initial) => { Default::default() };
+    (@initial $value:expr) => { $value };
+    (@create $name:ident $body:block) => {
+        impl Default for $name { fn default() -> Self $body }
+    };
+    (@create $name:ident $body:block $(#[$note:meta])* $vis:vis fn $ctor:ident $args:tt) => {
+        impl $name { $(#[$note])* $vis fn $ctor $args -> Self $body }
+    };
+    (@snapshot $source:expr, $fork:ident, copy) => { $source };
+    (@snapshot $source:expr, $fork:ident, clone) => { $source.clone() };
+    (@snapshot $source:expr, $fork:ident, fork) => { $crate::Fork::fork(&$source, $fork) };
+    ($(#[$attr:meta])* $scope:vis struct $name:ident {
+        $($(#[$doc:meta])* $vis:vis $field:ident: $ty:ty $(= $value:expr)? => $policy:ident,)+
+    } $($constructor:tt)*) => {
+        $crate::scene_state! {
+            $(#[$attr])*
+            $scope struct $name {
+                $($(#[$doc])* $vis $field: $ty $(= $value)?,)+
+            }
+            $($constructor)*
+        }
+        impl $crate::Fork for $name {
+            fn fork(&self, _fork: &mut $crate::OperationFork) -> Self {
+                Self { $($field: $crate::scene_state!(@snapshot self.$field, _fork, $policy),)+ }
+            }
+        }
+    };
+    ($(#[$attr:meta])* $scope:vis struct $name:ident {
+        $($(#[$doc:meta])* $vis:vis $field:ident: $ty:ty $(= $value:expr)?,)*
+    } $( $(#[$note:meta])* $access:vis fn $ctor:ident $args:tt -> Self; )?) => {
+        $(#[$attr])*
+        $scope struct $name {
+            $($(#[$doc])* $vis $field: $ty,)*
+        }
+        $crate::scene_state!(@create $name {
+            Self { $($field: $crate::scene_state!(@initial $($value)?),)* }
+        } $($(#[$note])* $access fn $ctor $args)?);
+    };
+}
+
 mod ambient;
 pub mod animation;
 mod attachments;
 pub mod authored;
 mod autonomy;
-#[cfg(test)]
-#[path = "../tests/common/bytecode.rs"]
-mod bytecode;
 mod emitter;
 pub mod emote;
 mod enemy_source;
 mod environment;
 #[cfg(test)]
-#[path = "../../game/tests/common/menu_party.rs"]
-mod menu_fixture;
+#[path = "../tests/common/scene.rs"]
+pub mod scene;
 pub use ambient::AmbientSound;
+#[cfg(test)]
+use scene::{bytecode, commands, menu_fixture, model as model_fixture};
 pub mod battle;
 mod battle_party;
 pub use native::prepare_field_program;
@@ -38,10 +84,28 @@ pub use wings::{WingEcho, WingStyle, Wings};
 mod world;
 pub use animation::Animation;
 pub use resources::{
-    AnimationClip, AttachmentPose, MemoryCircleText, ModelAttachments, ModelResource, ParticleKind,
-    ResourceAction, ResourceKind, ResourceLibrary, ResourceRequest,
+    ModelKind, ModelResource, ParticleKind, ResourceKind, ResourceLibrary, ResourceRequest,
 };
 pub use scheduler::EventRuntime;
+
+/// Convert errors only where services cross the VM boundary. Scripts receive
+/// plain diagnostics so the VM can attach its call site. Runtime callers get
+/// the same message as an error they can extend with context.
+pub trait ScriptResult<T> {
+    fn script(self) -> Result<T, String>;
+    fn runtime(self) -> anyhow::Result<T>;
+}
+
+impl<T, E: std::fmt::Display + std::fmt::Debug + Send + Sync + 'static> ScriptResult<T>
+    for Result<T, E>
+{
+    fn script(self) -> Result<T, String> {
+        self.map_err(|error| error.to_string())
+    }
+    fn runtime(self) -> anyhow::Result<T> {
+        self.map_err(anyhow::Error::msg)
+    }
+}
 pub use world::random as libc_random;
 pub use world::{
     ACTOR_CONTACT_HEIGHT, Actor, ActorContact, ActorMotion, ActorRole, Appearance, Attachment,
@@ -55,6 +119,7 @@ pub use world::{
 mod operation;
 mod prediction;
 pub use operation::{Operation, OperationFork, Outcome, Progress};
+pub use prediction::Fork;
 pub mod camera;
 pub mod caption;
 pub mod collision;

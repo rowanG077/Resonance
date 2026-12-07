@@ -29,8 +29,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
     menus.presentation.world_map = None;
     assert!(menus.validate().is_err());
     menus.validate_gameplay()?;
-    fixture.menus = Arc::new(menus.clone());
-    fixture.session.rules = Some(fixture.menus.clone());
+    Arc::make_mut(&mut fixture.session).rules = Arc::new(menus);
     let mut party = fixture.party(&[1, 2, 3])?;
     for (index, level) in [(0, 3), (1, 1), (2, 2)] {
         party
@@ -38,9 +37,9 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
             .map_err(anyhow::Error::msg)?;
     }
 
-    let mut invalid = menus.clone();
+    let mut invalid = fixture.session.as_ref().clone();
     let zombie = native_key::<resonance_content::monster::Monster>(retained, 36)?;
-    invalid
+    Arc::make_mut(&mut invalid.rules)
         .presentation
         .monsters
         .as_mut()
@@ -54,7 +53,6 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
         super::capture_fixture(
             retained,
             &invalid,
-            &fixture.session,
             &party,
             opening_setup(retained, 1, DefeatPolicy::GameOver)?,
         )
@@ -73,7 +71,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
                 ..opening_options(retained, 0x2345)?
             })
         };
-        let (assets, prepared) =
+        let (mut assets, prepared) =
             fixture.prepare_with(&party, formation, DefeatPolicy::GameOver, options()?)?;
 
         for path in [
@@ -97,21 +95,21 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
             };
             let source = audio.sounds.get(key)?;
             let valid = match request {
-                Sound::Cue(_) => source.effect_file().is_some(),
+                Sound::Cue(_) => source.is_effect(),
                 Sound::Stream(_) => source.voice().is_some(),
-                Sound::Named(_) => source.effect_file().is_some() || source.voice().is_some(),
+                Sound::Named(_) => source.is_effect() || source.voice().is_some(),
             };
             anyhow::ensure!(valid, "unpublished battle sound {request:?} ({key})");
             Ok(Some(request))
         };
         if formation == 1 {
-            let mut changed = menus.clone();
-            changed.items.clear();
+            Arc::make_mut(&mut assets.menus).items.clear();
             let error = assets
-                .prepare(&changed, options()?, sound)
+                .prepare(options()?, sound)
                 .err()
                 .expect("changed selected equipment must be checked before deriving stats");
             assert!(error.to_string().contains("missing equipped item"));
+            assets.menus = fixture.session.rules.clone();
         }
         assert_eq!(prepared.characters, party.formation);
         let models = prepared.core.models().unwrap();
@@ -124,10 +122,9 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
             Ok((definition, render))
         };
         let (colette, render) = body(1)?;
-        assert_eq!(colette.forced_eye_frame, (formation == 2).then_some(15));
-        assert_eq!(
-            prepared.results.formation,
-            native_key(retained, u32::from(formation))?
+        observe!("Colette story state";
+            colette.forced_eye_frame => (formation == 2).then_some(15);
+            prepared.results.formation => native_key(retained, u32::from(formation))?;
         );
         let part = &render.parts[0];
         let crystal = part
@@ -147,11 +144,10 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
                     .is_some_and(|binding| binding.texture == crystal)
             })
             .context("missing crystal material")?;
-        assert_eq!(
-            part.uv_offsets[material][1],
-            if formation == 2 { 0.5 } else { 0.75 }
+        observe!("material UV offset";
+            part.uv_offsets[material][1] => if formation == 2 { 0.5 } else { 0.75 };
+            prepared.results.enemies.len() => usize::from(formation);
         );
-        assert_eq!(prepared.results.enemies.len(), usize::from(formation));
         let (_, body) = body(0)?;
         let bandage = body
             .skeleton
@@ -165,7 +161,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
             "battle appearance must preserve the story's uncovered Exsphere"
         );
         let first = prepared.core;
-        let second = assets.prepare(&menus, options()?, sound)?.core;
+        let second = assets.prepare(options()?, sound)?.core;
         assert_eq!(first.snapshot(), second.snapshot());
         assert_eq!(first.actors().len(), 3 + usize::from(formation));
         // The held snapshot must not consume one of the registered world visits.
@@ -174,12 +170,10 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
         assert_eq!(first.random_state(), seed);
         std::fs::write(&path, b"false")?;
         // Replay uses the admitted generation despite a corrupt selected source.
-        let replay = assets.prepare(&menus, options()?, sound)?.core;
-        assert_eq!(first.snapshot(), replay.snapshot());
-        assert!(
-            retained
-                .read(resonance_content::battle_projectile::PATH)
-                .is_ok()
+        let replay = assets.prepare(options()?, sound)?.core;
+        observe!("deterministic replay";
+            first.snapshot() => replay.snapshot();
+            retained.read(resonance_content::battle_projectile::PATH).is_ok();
         );
     }
     // A fresh capture still rejects a broken required document.

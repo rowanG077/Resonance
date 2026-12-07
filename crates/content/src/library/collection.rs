@@ -42,14 +42,10 @@ pub(super) fn read(
             continue;
         }
         validate_path(&key)?;
-        ensure!(
-            key.ends_with(".jsonc")
-                && !key.ends_with(COLLECTION_SUFFIX)
-                && key != DESCRIPTOR
-                && key != MANIFEST
-                && !key.ends_with("/language.jsonc")
-                && !key.split('/').any(|part| part.starts_with('.')),
-            "invalid collection member {key:?}"
+        requirements!("invalid collection member {key:?}" =>
+            key.ends_with(".jsonc"), !key.ends_with(COLLECTION_SUFFIX), key != DESCRIPTOR,
+            key != MANIFEST, !key.ends_with("/language.jsonc"),
+            !key.split('/').any(|part| part.starts_with('.'))
         );
         batch.push((key, Member::Document(value)));
     }

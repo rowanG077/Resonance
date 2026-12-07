@@ -33,6 +33,8 @@ impl Depth {
 #[derive(Clone)]
 pub(super) struct HudLayer {
     scratch: Batch,
+    /// An unavailable optional image still warms a valid binding but cannot draw.
+    pub(super) omitted: bool,
     pub(super) material: Handle<Surface>,
     pub(super) rendered: Option<Layer>,
     pub(super) image: Handle<Image>,
@@ -48,6 +50,7 @@ impl HudLayer {
         Self {
             image,
             scratch: default(),
+            omitted: false,
             material: default(),
             rendered: None,
             size,
@@ -103,10 +106,9 @@ impl HudLayer {
         &mut self,
         nearest: &Handle<Image>,
         materials: &mut Assets<Surface>,
-        resident: &Resident,
+        inventory: &resident::Inventory,
     ) {
         // Canvases need distinct slots, but identical layers may share a material.
-        let inventory = resident.0.lock().unwrap();
         self.material = match inventory
             .hud
             .get(&GraphicsKey::of(self))
@@ -140,6 +142,9 @@ impl HudLayer {
             .rendered
             .as_mut()
             .context("battle HUD layer was not prepared")?;
+        if self.omitted {
+            batch.clear();
+        }
         batch.translate_uv(self.offset);
         layer.publish_ref(&batch, self.size, commands);
         batch.clear();
@@ -151,16 +156,32 @@ impl HudLayer {
             layer.show(visible, commands);
         }
     }
+    fn position(&self, commands: &mut Commands) {
+        if let Some(layer) = &self.rendered {
+            // Battle publication follows transform propagation.
+            let pose = Transform::from_xyz(0., 0., self.depth);
+            commands
+                .entity(layer.entity)
+                .insert((pose, GlobalTransform::from(pose)));
+        }
+    }
+
+    pub(super) fn restore(&mut self, rendered: &Layer, commands: &mut Commands) {
+        let mut layer = rendered.clone();
+        #[cfg(test)]
+        {
+            layer.uploaded = None;
+        }
+        layer.visible = false;
+        self.material.clone_from(&layer.material);
+        self.rendered = Some(layer);
+        self.position(commands);
+    }
+
     pub(super) fn set_depth(&mut self, depth: f32, commands: &mut Commands) {
         if self.depth != depth {
             self.depth = depth;
-            if let Some(layer) = &self.rendered {
-                // Battle publication follows transform propagation.
-                let transform = Transform::from_xyz(0., 0., depth);
-                commands
-                    .entity(layer.entity)
-                    .insert((transform, GlobalTransform::from(transform)));
-            }
+            self.position(commands);
         }
     }
 }
@@ -173,8 +194,8 @@ fn hud_upload_translates_clipped_sprite_and_pattern_coordinates() -> Result<()> 
     let mut layer = HudLayer::hud(Handle::default(), &region, Depth::Notice);
     let mut batch = Batch::default();
     batch.quad([0., 0., 8., 8.], [64., 48., 72., 56.], [1.; 4]);
-    batch.clip_vertical(0, 238., 232.);
-    batch.pattern_uv = vec![[96., 64.]; 4];
+    batch[0].clip_axis::<1>(238., 232.);
+    batch[0].pattern = Some([[96., 64.]; 4]);
 
     let mut world = World::new();
     layer.prepare(&mut world.commands());
@@ -236,44 +257,35 @@ impl Palette<'_> {
 
 /// Allocation, binding and warmup must walk the same layers in the same order.
 macro_rules! hud_layers {
-    (
-        groups { $($group:ident: $ty:ty,)* }
-        singles { $($layer:ident),* $(,)? }
-    ) => {
+    ($($group:ident: $ty:ty,)*) => {
         pub(super) struct UiLayers {
             $(pub(super) $group: $ty,)*
-            $(pub(super) $layer: HudLayer,)*
+            pub(super) transition: HudLayer,
         }
         impl UiLayers {
             pub(super) fn iter(&self) -> impl Iterator<Item = &HudLayer> {
-                [$(self.$group.as_slice(),)*].into_iter().flatten()
-                    .chain([$(&self.$layer,)*])
+                [$(self.$group.as_slice(),)*].into_iter().flatten().chain([&self.transition])
             }
             pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut HudLayer> {
-                [$(self.$group.as_mut_slice(),)*].into_iter().flatten()
-                    .chain([$(&mut self.$layer,)*])
+                [$(self.$group.as_mut_slice(),)*].into_iter().flatten().chain([&mut self.transition])
             }
         }
     };
 }
 
 hud_layers! {
-    groups {
-        portraits: [HudLayer; 9],
-        petrified_portraits: [HudLayer; 9],
-        stat_icons: [HudLayer; 10],
-        unison: Vec<HudLayer>,
-        commands: [HudLayer; 4],
-        ribbons: [HudLayer; 3],
-        results: [HudLayer; 5],
-        notice: Vec<HudLayer>,
-        labels: [HudLayer; 2],
-        scan: Vec<HudLayer>,
-    }
-    singles {
-        rhythm_prompt, gauges, font, patterned_vitals, reserved_commands,
-        floating, recovery, transition,
-    }
+    portraits: [HudLayer; 9],
+    petrified_portraits: [HudLayer; 9],
+    stat_icons: [HudLayer; 10],
+    unison: Vec<HudLayer>,
+    commands: [HudLayer; 4],
+    ribbons: [HudLayer; 3],
+    results: [HudLayer; 5],
+    notice: Vec<HudLayer>,
+    labels: [HudLayer; 2],
+    scan: Vec<HudLayer>,
+    vitals: [HudLayer; 5],
+    numbers: [HudLayer; 2],
 }
 impl UiLayers {
     pub(super) fn load(palette: &mut Palette, art: &Art, enemies: &[EnemyHud]) -> Self {
@@ -305,16 +317,19 @@ impl UiLayers {
             unison,
             scan,
             labels: [solid(Labels), text(Labels)],
-            gauges: solid(Vitals),
-            font: text(Vitals),
-            patterned_vitals: palette
-                .font
-                .at(Vitals, 2.)
-                .effect(TextureEffect::GlyphPattern),
-            reserved_commands: palette.font.at(Vitals, 3.),
+            vitals: [
+                palette.prompt.clone(),
+                solid(Vitals),
+                text(Vitals),
+                palette
+                    .font
+                    .at(Vitals, 2.)
+                    .effect(TextureEffect::GlyphPattern),
+                // Command labels cover both ordinary and patterned vitals.
+                palette.font.at(Vitals, 3.),
+            ],
             // Above the unison frame and escape art at Meters + 1.
-            floating: palette.font.at(Meters, 1.5),
-            recovery: text(Recovery),
+            numbers: [palette.font.at(Meters, 1.5), text(Recovery)],
             transition: solid(Transition),
             commands: [
                 solid(Commands),
@@ -335,7 +350,6 @@ impl UiLayers {
                 .map(|layer| layer.effect(TextureEffect::RedChannel)),
             portraits,
             stat_icons,
-            rhythm_prompt: palette.prompt.clone(),
         }
     }
 }

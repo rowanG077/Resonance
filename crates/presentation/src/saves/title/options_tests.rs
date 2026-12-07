@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    new_game::tests::scenarios::{Install, observe, scenarios, write_layer},
     test_support::installed_assets,
+    test_support::{Install, observe, scenarios, write_layer},
 };
 use resonance_content::{
     diagnostics::Diagnostics,
@@ -116,7 +116,7 @@ scenarios! {
             snapshot.read(options::PATH, JSON_LIMIT)?;
             let files = Arc::new(Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?);
             let resident = crate::loading::Resident::default();
-            *resident.files.write().unwrap() = Some(files.clone());
+            resident.files.install(files.clone());
             let mut preferences = CustomizeSettings::default();
             preferences.message_speed = 7;
             preferences.battle_rank = 2;

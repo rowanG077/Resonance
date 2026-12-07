@@ -1,17 +1,15 @@
 //! Unison attack recipes, opener timings and scene bindings from the Steam executable.
 use crate::{
     battle_audio::Audio,
-    battle_martial::{CommandSet, track_sounds},
-    battle_party_native::{HitRules, action_pose},
+    battle_martial::CommandSet,
+    battle_party_native::{ContactKind, HitRules, action_pose},
     battle_voices, characters,
     prelude::*,
     techniques,
 };
 use resonance_content::{
     action,
-    battle_action::{ActionHit, ContactAttachments, MeleeContact},
     battle_normal::Event,
-    battle_projectile::{DamageKind, HitShape},
     battle_rules::{Unison, UnisonMember, unison},
     battle_scene::document as scene,
     battle_unison::{
@@ -30,9 +28,8 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     let mut catalogue: Catalogue = english.load(PATH)?;
     let scenes: NativeBindings<scene::Definition> = english.load(scene::TECHNIQUES)?;
     let translated = combinations(&source.menu()?)?;
-    ensure!(
-        catalogue.combinations.len() == translated.len(),
-        "Unison recipe count changed"
+    requirements!("Unison recipe count changed" =>
+        catalogue.combinations.len() == translated.len()
     );
     for (row, native) in catalogue.combinations.iter_mut().zip(translated) {
         ensure!(
@@ -105,12 +102,10 @@ pub(crate) fn cook(source: &Source, library: &Path, audio: &Audio<'_>) -> Result
 
 fn combinations(menu: &Menu<'_>) -> Result<Vec<NativeCombination>> {
     let image = menu.image;
-    let start = image.word(0x472e58)?;
-    let end = image.word(0x472f90)?;
-    ensure!(
-        start == 0x8de490 && end == 0x8debd0,
-        "Unison recipe bounds changed"
-    );
+    native! { pe image;
+        u32 { start: 0x472e58, end: 0x472f90 };
+        check start == 0x8de490 && end == 0x8debd0, "Unison recipe bounds changed";
+    }
     let table = image.slice(start, (end - start) as usize)?;
     let captions = menu.directory(0x8e3e9c)?;
     decode_combinations(table, |index| menu.caption(captions, index))
@@ -177,18 +172,11 @@ fn openers(
     library: &Path,
     audio: &Audio<'_>,
 ) -> Result<BTreeMap<resonance_content::characters::Key, UnisonMember>> {
-    let tracks = decode_openers(OpenerSource {
-        config: image.slice(0x8e3eb4, 24)?,
-        rules: image.slice(0x8e3ecc, 28)?,
-        pose: image.slice(0x8e3ee8, 24)?,
-        contacts: [image.slice(0x8e3f00, 64)?, image.slice(0x8e3f40, 64)?],
-        commands: image.slice(0x8e3f80, 24)?,
-    })?;
+    let tracks = decode_openers(image)?;
     let extra = image.slice(0x471266, 4)?;
-    let base = u16::from(image.byte(0x4712d5)?);
-    let mut members = BTreeMap::new();
-    for (original, mut track) in PartyCharacterId::ALL.into_iter().zip(tracks) {
-        track_sounds(&mut track.events)?;
+    let base = image.small(0x4712d5)?;
+    let openers = PartyCharacterId::ALL.into_iter().zip(tracks);
+    read_table(openers, |(original, track)| {
         let opener = action::Key::new(format!(
             "battle/artes/unison-openers/{}",
             original.resource_name().context("unnamed native opener")?
@@ -205,16 +193,15 @@ fn openers(
         let voice = battle_voices::sound(image.word(operand)?)?
             .map(audio)
             .transpose()?;
-        members.insert(
+        Ok((
             characters::source_key(original.into())?,
             UnisonMember {
                 opener,
                 contact_ticks: base + u16::from(extra.get(index).copied().unwrap_or_default()),
                 voice,
             },
-        );
-    }
-    Ok(members)
+        ))
+    })
 }
 
 fn host(image: &PeImage, scenes: &NativeBindings<scene::Definition>) -> Result<Host> {
@@ -231,10 +218,10 @@ fn host(image: &PeImage, scenes: &NativeBindings<scene::Definition>) -> Result<H
         restore_height: image.float(0x882e7c)?,
         windup_rate: image.float(0x72f3b8)?,
         windup_color: [image.byte(0x46fdd2)?; 3],
-        entry_recovery: u16::from(image.byte(0x472d35)?),
-        combination_recovery: u16::from(image.byte(0x471ddf)?),
+        entry_recovery: image.small(0x472d35)?,
+        combination_recovery: image.small(0x471ddf)?,
         prelude: Prelude {
-            duration: u16::from(image.byte(0x471c7c)?),
+            duration: image.small(0x471c7c)?,
             // Steam subtracts slot * spacing from first_x. Three scene
             // comparisons reverse the subtraction before placing the actors.
             first_x: image.double_as_float(0x883ef8)?,
@@ -360,72 +347,15 @@ fn float(bytes: &[u8], at: usize) -> Result<f32> {
     Ok(value)
 }
 
-fn opening_contact(rules: &[u8], row: &[u8]) -> Result<MeleeContact> {
-    let row = row.get(..34).context("truncated Unison opening contact")?;
-    ensure!(
-        half(row, 32)? == u16::MAX && half(row, 22)? == 0,
-        "unsupported Unison opening contact list"
-    );
-    let count = usize::from(row[3]);
-    ensure!(
-        (1..=4).contains(&count) && row[16] == 0 && row[19] <= 1,
-        "unsupported Unison opening contact"
-    );
-    ensure!(
-        row[18] == 0 && row[17] == 0 && word(rules, 8)? == 0,
-        "unsupported Unison opening hit"
-    );
-    ensure!(
-        half(rules, 0)? & !0x83ff == 0,
-        "unsupported Unison opening hit flags"
-    );
-    ensure!(
-        rules[13] <= 2,
-        "unsupported opening power mode {}",
-        rules[13]
-    );
-    ensure!(
-        matches!(rules[2], 0 | 10),
-        "unsupported Unison opening element {}",
-        rules[2]
-    );
-    ensure!(
-        rules[12] == 0 && rules[22..28] == [0; 6],
-        "unsupported opening condition/effect"
-    );
-    Ok(MeleeContact {
-        duration: u16::from(row[2]) + 1,
-        attachments: ContactAttachments::Groups(row[4..4 + count].to_vec()),
-        shape: HitShape::Box,
-        radius: float(row, 8)?,
-        height: float(row, 12)?,
-        hit: ActionHit {
-            bypass_guard: row[19] == 0,
-            // Openers always allow the guard sound, even with flag 0x8000.
-            suppress_guard_sound: false,
-            ..HitRules::local(rules).decode(0, DamageKind::Slash, row[20])?
-        },
-    })
-}
-
 /// Steam's shared opening pose and commands, with a separate contact for Genis.
-pub struct OpenerSource<'a> {
-    pub config: &'a [u8],
-    pub rules: &'a [u8],
-    pub pose: &'a [u8],
-    pub contacts: [&'a [u8]; 2],
-    pub commands: &'a [u8],
-}
-
-pub fn decode_openers(source: OpenerSource<'_>) -> Result<[Opener; 9]> {
-    let pose = source
-        .pose
-        .get(..12)
-        .context("truncated Unison opening pose")?;
-    ensure!(source.rules.len() >= 28, "truncated Unison opening hit");
-    ensure!(
-        half(pose, 0)? == 0 && pose[6] == 8 && pose[7] == 255,
-        "unsupported Unison opening pose"
+fn decode_openers(image: &PeImage) -> Result<[Opener; 9]> {
+    let config = image.bytes::<24>(0x8e3eb4)?;
+    let rules = HitRules::local(image.bytes::<28>(0x8e3ecc)?);
+    let pose = image.bytes::<24>(0x8e3ee8)?;
+    let contacts = [image.bytes::<64>(0x8e3f00)?, image.bytes::<64>(0x8e3f40)?];
+    let commands = image.bytes::<24>(0x8e3f80)?;
+    requirements!("unsupported Unison opening pose" =>
+        half(pose, 0)? == 0, pose[6] == 8, pose[7] == 255
     );
     let pose = action_pose(pose)?;
     ensure!(pose.rate.is_finite(), "non-finite Unison value");
@@ -438,15 +368,21 @@ pub fn decode_openers(source: OpenerSource<'_>) -> Result<[Opener; 9]> {
         .context("Unison opening timeline overflow")
     };
     let mut events = vec![(0, Event::Pose(pose))];
-    CommandSet::Opener.read(source.commands, 0, &mut events, elapsed)?;
-    let duration = half(source.config, 0)?;
-    ensure!(duration > 0, "empty Unison opener");
-    let recovery = half(source.config, 2)?;
-    let contact_events = |row: &[u8]| -> Result<Vec<_>> {
+    CommandSet::Opener.read(commands, 0, &mut events, elapsed)?;
+    native!(duration = half(config, 0)? => duration > 0, "empty Unison opener");
+    let recovery = half(config, 2)?;
+    let contact_events = |row: &[u8; 64]| -> Result<Vec<_>> {
         let mut result = events.clone();
+        let tick = elapsed(half(row, 0)?)?;
+        let (contact, tail) = row
+            .split_first_chunk::<32>()
+            .context("truncated Unison opening contact")?;
+        requirements!("unsupported Unison opening contact list" =>
+            half(tail, 0)? == u16::MAX, half(contact, 22)? == 0
+        );
         result.push((
-            elapsed(half(row, 0)?)?,
-            Event::Contact(opening_contact(source.rules, row)?),
+            tick,
+            Event::Contact(rules.contact(contact, ContactKind::Opener)?),
         ));
         result.sort_by_key(|(tick, _)| *tick);
         Ok(result)
@@ -454,10 +390,10 @@ pub fn decode_openers(source: OpenerSource<'_>) -> Result<[Opener; 9]> {
     let common = Opener {
         duration,
         recovery,
-        events: contact_events(source.contacts[0])?,
+        events: contact_events(contacts[0])?,
     };
     let mut openers = std::array::from_fn(|_| common.clone());
-    openers[PartyCharacterId::Genis.index()].events = contact_events(source.contacts[1])?;
+    openers[PartyCharacterId::Genis.index()].events = contact_events(contacts[1])?;
     Ok(openers)
 }
 
@@ -466,26 +402,23 @@ pub fn decode_combinations(
     table: &[u8],
     mut caption: impl FnMut(u32) -> Result<String>,
 ) -> Result<Vec<NativeCombination>> {
-    ensure!(
-        !table.is_empty() && table.len().is_multiple_of(64) && table.len() / 64 <= u8::MAX as usize,
-        "invalid Unison combination table length"
+    requirements!("invalid Unison combination table length" =>
+        !table.is_empty(), table.len().is_multiple_of(64), table.len() / 64 <= u8::MAX as usize
     );
     read_table(
         table.as_chunks::<64>().0.iter().enumerate(),
         |(index, row)| {
             let native_id = half(row, 4)?;
-            ensure!(
-                native_id != 0 && half(row, 6)? == 2 && row[0x3a..0x3c] == [0; 2],
-                "invalid Unison combination row"
+            requirements!("invalid Unison combination row" =>
+                native_id != 0, half(row, 6)? == 2, row[0x3a..0x3c] == [0; 2]
             );
             let mut recipes = Vec::new();
             for source in row[8..56].as_chunks::<8>().0 {
                 if source.iter().all(|&byte| byte == 0) {
                     continue;
                 }
-                ensure!(
-                    source[4..].iter().all(|&byte| byte == 0),
-                    "Unison recipe exceeds participant count"
+                requirements!("Unison recipe exceeds participant count" =>
+                    source[4..].iter().all(|&byte| byte == 0)
                 );
                 let pair = [half(source, 0)?, half(source, 2)?];
                 ensure!(!pair.contains(&0), "invalid Unison ingredient");

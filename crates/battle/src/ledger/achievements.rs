@@ -92,14 +92,14 @@ impl ActorAchievements {
 impl Battle {
     /// Called only after the equipment transaction is accepted.
     pub fn record_weapon_change(&mut self, actor: ActorId) {
-        let count = &mut self.ledger.achievements[actor.index()].weapon_changes;
+        let count = &mut self.ledger.achievements[actor].weapon_changes;
         *count = count.saturating_add(1);
     }
     /// A quick order counts after its notice completes, not while browsing Strategy.
     pub fn record_strategy_order(&mut self, preset: bool) {
         // The preferred leader can differ from the issuer when the notice ends.
         if let Some(leader) = self.preferred_party_leader() {
-            let count = &mut self.ledger.achievements[leader.index()].orders_as_leader;
+            let count = &mut self.ledger.achievements[leader].orders_as_leader;
             *count = count.saturating_add(1);
         }
         // Returning to personal instructions counts above. Only a preset
@@ -153,12 +153,11 @@ mod tests {
         battle.ledger.combo_contact(&battle.actors, Side::Enemy, 10);
         battle.record_strategy_order(true);
         let facts = &battle.ledger.achievements;
-        assert_eq!(
-            facts[2].title_milestones,
-            [(TitleMilestone::SoleCommand, 10, true)]
+        resonance_content::observe!(
+            facts[2].title_milestones => [(TitleMilestone::SoleCommand, 10, true)],
+            facts[0].title_milestones.is_empty(),
+            facts[0].title_combo => 0,
         );
-        assert!(facts[0].title_milestones.is_empty());
-        assert_eq!(facts[0].title_combo, 0);
     }
 
     #[test]

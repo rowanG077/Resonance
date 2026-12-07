@@ -1,7 +1,7 @@
 //! Repeated real contact deaths exercise prepared models and shared revival ownership.
 use super::*;
 use crate::battle::encounter::{Assets, PrepareOptions};
-use crate::battle::results::test_support::{Source, technique};
+use crate::battle::fixtures::{Source, technique};
 use resonance_battle::{
     ActionRequest, Activity, BattleClock, BattleFrame, BattleInput, BattlePhase, Cue,
 };
@@ -18,7 +18,6 @@ pub(super) fn check_repeated_contact_deaths(
         let mut selected = resonance_content::battle_audio::Selection::default();
         let mut battle = assets
             .prepare_fixture(
-                &source.menus,
                 options()?,
                 |sound| {
                     assets
@@ -36,7 +35,7 @@ pub(super) fn check_repeated_contact_deaths(
         let fades_on_defeat = battle
             .models()
             .context("models missing")?
-            .definition(roles.repair.0)
+            .definition(roles.repair.enemy)
             .context("repair model missing")?
             .defeat_appearance
             == resonance_battle::DefeatAppearance::Fade;
@@ -65,12 +64,12 @@ pub(super) fn check_repeated_contact_deaths(
         let pause = deaths.len() == 1 && revivals.is_empty() && paused < 5;
         paused += u32::from(pause);
         let next_attack = match attacks {
-            0 => Some(roles.repair.0),
+            0 => Some(roles.repair.enemy),
             1 | 2 if revivals.len() == attacks && combat_ticks > revivals[attacks - 1] + 140 => {
                 Some(if attacks == 1 {
-                    roles.repair.0
+                    roles.repair.enemy
                 } else {
-                    roles.core
+                    roles.core.enemy
                 })
             }
             _ => None,
@@ -84,7 +83,7 @@ pub(super) fn check_repeated_contact_deaths(
                     && battle.activity(leader) == Activity::Idle
                     && let Some(target) = next_attack
                 {
-                    let position = battle.actors()[target.index()].position;
+                    let position = battle.actors()[target].position;
                     battle.restore_fixture_placement(
                         leader,
                         [position[0] - 180., position[1], position[2]],
@@ -121,10 +120,10 @@ pub(super) fn check_repeated_contact_deaths(
         let model = frame
             .models
             .iter()
-            .find(|m| m.actor == roles.repair.0)
+            .find(|m| m.actor == roles.repair.enemy)
             .context("repair model missing")?;
         fully_faded |= !model.visible && model.tint[3] == 0;
-        retained_dead_body |= frame.actors[roles.repair.0.index()].availability
+        retained_dead_body |= frame.actors[roles.repair.enemy].availability
             == resonance_battle::ActorAvailability::Dead
             && model.visible
             && model.tint[3] != 0;
@@ -133,9 +132,13 @@ pub(super) fn check_repeated_contact_deaths(
                 contacts.push((combat_ticks, cue.clone()));
             }
             match cue {
-                Cue::Defeated { actor } if *actor == roles.repair.0 => deaths.push(combat_ticks),
-                Cue::Defeated { actor } if *actor == roles.core => core_dead = Some(frame.update),
-                Cue::Recovered { actor, .. } if *actor == roles.repair.0 => {
+                Cue::Defeated { actor } if *actor == roles.repair.enemy => {
+                    deaths.push(combat_ticks)
+                }
+                Cue::Defeated { actor } if *actor == roles.core.enemy => {
+                    core_dead = Some(frame.update)
+                }
+                Cue::Recovered { actor, .. } if *actor == roles.repair.enemy => {
                     assert!(model.visible && model.tint[3] != 0 && model.depth_write);
                     revivals.push(combat_ticks);
                 }
@@ -143,8 +146,8 @@ pub(super) fn check_repeated_contact_deaths(
             }
         }
         if core_dead.is_some_and(|update| frame.update > update) {
-            assert!(roles.components.iter().all(|id| {
-                let actor = &frame.actors[id.index()];
+            assert!(roles.parts.components.iter().all(|id| {
+                let actor = &frame.actors[id];
                 actor.hp == 0 && !actor.available()
             }));
             assert!(

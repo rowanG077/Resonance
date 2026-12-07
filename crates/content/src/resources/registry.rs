@@ -11,8 +11,9 @@ type NativeEntries = fn(&Erased) -> Box<dyn Iterator<Item = (u32, &str)> + '_>;
 
 type Admit = Box<dyn Fn(&Value) -> Result<Admitted> + Send + Sync>;
 type Collect = fn(Vec<(String, Admitted)>) -> Result<Erased>;
+type Lookup = for<'a> fn(&'a Erased, &str) -> Option<&'a dyn Any>;
 type Links = Box<dyn Fn(&Library, &[String]) -> Result<()> + Send + Sync>;
-pub(crate) type Predicate = Box<dyn Fn(&Library, &str) -> Result<()> + Send + Sync>;
+pub(crate) type Predicate = Box<dyn Fn(&dyn Any) -> Result<()> + Send + Sync>;
 
 /// Context-dependent selectors can match a key without defining its arithmetic identity.
 pub(crate) enum Selectors<T> {
@@ -33,7 +34,7 @@ pub(crate) enum Pattern {
     Resource {
         family: &'static str,
         collect: Collect,
-        contains: fn(&Erased, &str) -> bool,
+        lookup: Lookup,
         root: &'static str,
         entry: &'static str,
     },
@@ -202,19 +203,16 @@ impl Registry {
             .export(script_type, schema)
             .map_err(anyhow::Error::msg)?;
         let collection = self.graph.register::<Collection>();
-        ensure!(
-            crate::script_identifier(field),
-            "invalid Library field {field}"
-        );
-        ensure!(
-            self.descriptors
-                .iter()
-                .all(|previous| previous.field != field)
-                && pattern
+        requirements! {
+            "invalid Library field {field}" => crate::script_identifier(field);
+            "duplicate metadata family or Library field {field}" =>
+                self.descriptors
+                    .iter()
+                    .all(|previous| previous.field != field),
+                pattern
                     .family()
-                    .is_none_or(|family| !self.families.contains_key(family)),
-            "duplicate metadata family or Library field {field}"
-        );
+                    .is_none_or(|family| !self.families.contains_key(family));
+        }
         let id = self.descriptors.len();
         if let Some(family) = pattern.family() {
             self.families.insert(family.into(), (id, None));
@@ -249,9 +247,8 @@ impl Registry {
         script_type: &str,
     ) -> Result<()> {
         crate::library::validate_path(T::ROOT)?;
-        ensure!(
-            T::ENTRY.ends_with(".jsonc") && !T::ENTRY.contains('/'),
-            "invalid resource entry"
+        requirements!("invalid resource entry" =>
+            T::ENTRY.ends_with(".jsonc"), !T::ENTRY.contains('/')
         );
         let pattern = Pattern::Resource {
             family: T::FAMILY,
@@ -269,15 +266,12 @@ impl Registry {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(Arc::new(Catalogue::ordered(rows)))
             },
-            // Link resolution always sees the full published family. Compare
-            // the borrowed key directly without rebuilding a path per link.
-            contains: |catalogue, key| {
-                let catalogue = catalogue.downcast_ref::<Catalogue<T>>().unwrap();
-                debug_assert!(catalogue.selected.is_none());
-                catalogue
-                    .entries
-                    .binary_search_by(|(candidate, _)| candidate.as_str().cmp(key))
-                    .is_ok()
+            // Link checks and document reads both consult the actual selected
+            // catalogue. Neither needs to construct another key or index.
+            lookup: |catalogue, key| {
+                let rows = catalogue.downcast_ref::<Catalogue<T>>()?;
+                let handle = rows.search(key).ok()?;
+                Some(&rows.entry(handle).ok()?.1)
             },
         };
         let resource = self
@@ -316,7 +310,7 @@ impl Registry {
     }
 
     fn predicate<T: Resource>(validate: fn(&T) -> Result<()>) -> Predicate {
-        Box::new(move |library, key| validate(library.catalogue::<T>()?.get(&Key::new(key)?)?))
+        Box::new(move |row| validate(row.downcast_ref::<T>().expect("registered resource type")))
     }
 
     pub fn alias_checked<T: Resource>(
@@ -341,10 +335,9 @@ impl Registry {
         for root in roots {
             crate::library::validate_path(root)?;
         }
-        ensure!(
-            !roots.is_empty()
-                && entry.is_none_or(|entry| entry.ends_with(".jsonc") && !entry.contains('/')),
-            "invalid document pattern"
+        requirements!("invalid document pattern" =>
+            !roots.is_empty(),
+            entry.is_none_or(|entry| entry.ends_with(".jsonc") && !entry.contains('/'))
         );
         self.install::<T, BTreeMap<String, T>>(
             field,

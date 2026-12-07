@@ -2,6 +2,7 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::{AttackEvent, AttackOrigin, ModelDefinition, SpellCamera, StageTint};
+use resonance_content::battle_action::Command as Op;
 use resonance_content::battle_martial::Presentation;
 
 impl Resources<'_> {
@@ -20,7 +21,8 @@ impl Resources<'_> {
             Presentation::SkillEffect { member, bone } => {
                 let skill = skill.context("skill effect requires an arte")?;
                 let bank = self
-                    .arte_scenes
+                    .scenes
+                    .artes
                     .get(&resonance_battle::ArteScene::Skill(skill))
                     .and_then(|scene| scene.bank.as_ref())
                     .context("authored presentation has no stored skill artwork")?;
@@ -60,7 +62,8 @@ impl Resources<'_> {
                     .copied()
                     .unwrap_or(image);
                 ensure!(
-                    self.arte_scenes
+                    self.scenes
+                        .artes
                         .get(&resonance_battle::ArteScene::Skill(skill))
                         .and_then(|scene| scene.choreography.cutin.as_ref())
                         .and_then(|cutin| cutin.images.get(usize::from(image)))
@@ -85,7 +88,7 @@ impl Resources<'_> {
             ),
             Presentation::RestoreWeapons => AttackEvent::RestoreWeapons,
             Presentation::WeaponVisibility { slot, visible } => {
-                AttackEvent::WeaponVisibility(vec![(Some(slot), visible)])
+                AttackEvent::Command(Op::WeaponVisibility(vec![(Some(slot), visible)]))
             }
         })
     }

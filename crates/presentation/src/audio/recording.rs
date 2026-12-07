@@ -8,18 +8,17 @@ use std::{
     sync::{Arc, Weak},
 };
 
-struct Entry {
-    identity: StreamIdentity,
-    recording: Weak<Recording>,
+pub(crate) struct Recording {
+    main: Arc<Prepared>,
+    pub(crate) gains: [f32; 128],
 }
 
-/// Only startup or live audio owns recordings. Reuse never accumulates whole songs.
-#[derive(Default)]
-pub(crate) struct Cache(BTreeMap<String, Entry>);
+/// Weak references keep recordings owned by live scenes or startup.
+pub(crate) type Recordings = BTreeMap<String, (StreamIdentity, Weak<Recording>)>;
 
-impl Cache {
-    pub(crate) fn capture(
-        &mut self,
+impl Recording {
+    pub(crate) fn cached(
+        recordings: &mut Recordings,
         snapshot: &mut Snapshot,
         path: &str,
         cancelled: &impl Fn() -> bool,
@@ -27,10 +26,10 @@ impl Cache {
         let file = music::capture(snapshot, path, cancelled)?;
         let identity = file.identity()?;
         let gains = mix::Mix::music_gains(snapshot)?;
-        self.0.retain(|_, entry| entry.recording.strong_count() > 0);
-        if let Some(entry) = self.0.get(path)
-            && identity.as_ref() == Some(&entry.identity)
-            && let Some(recording) = entry.recording.upgrade()
+        recordings.retain(|_, (_, track)| track.strong_count() > 0);
+        if let Some((original, track)) = recordings.get(path)
+            && identity.as_ref() == Some(original)
+            && let Some(recording) = track.upgrade()
             && recording.gains == gains
         {
             ensure!(!cancelled(), "music preparation cancelled");
@@ -38,28 +37,11 @@ impl Cache {
         }
         let recording = Recording::prepare(file, gains, path, cancelled)?;
         if let Some(identity) = identity {
-            self.0.insert(
-                path.into(),
-                Entry {
-                    identity,
-                    recording: Arc::downgrade(&recording),
-                },
-            );
+            recordings.insert(path.into(), (identity, Arc::downgrade(&recording)));
         }
         Ok(recording)
     }
 
-    pub(crate) fn adopt(&mut self, other: Self) {
-        self.0.extend(other.0);
-    }
-}
-
-pub(crate) struct Recording {
-    main: Arc<Prepared>,
-    pub(crate) gains: [f32; 128],
-}
-
-impl Recording {
     #[cfg(test)]
     pub(crate) fn test(
         pcm: &[[i16; 2]],

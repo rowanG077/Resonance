@@ -2,20 +2,21 @@ use super::*;
 use crate::{
     ActionId, Affinity, Control, Cue, GuardResult, HitRule, Power, RecoilKind, Rejection,
     damage::cases::Combat,
-    tests::scenario::Step::Tick,
+    tests::scenario::Step::{Interrupt, Pause, Tick, Wait},
     tests::{
-        action, action_request, actor, actor_with_collider, assert_cue, assign_action,
+        action, action_request, actor, actor_with_collider, assert_cue, count_cues, cue_values,
         model_definition, prepare_actors,
     },
 };
+use resonance_content::observe;
 
 const VICTIM: ActorId = ActorId(1);
 
 fn hit() -> HitRule {
     let mut rule = crate::tests::hit();
     rule.power = Power::Fixed(32);
-    rule.reaction.stagger = 5;
-    rule.reaction.hitstun = 20;
+    rule.stagger = 5;
+    rule.hitstun = 20;
     rule
 }
 
@@ -46,25 +47,16 @@ fn set_target_model(battle: &mut Battle, model: crate::ModelDefinition) {
     );
 }
 
-fn motion(battle: &Battle) -> crate::MainMotionObservation {
-    battle
-        .models()
-        .unwrap()
-        .main_motion_observation(ActorId(1))
-        .unwrap()
-}
-
 fn assert_paused(battle: &mut Battle, id: ActorId) {
-    let before = battle.actors[id.index()].clone();
+    let before = battle.actors[id].clone();
     let motion = |state: &Battle| {
         state
             .models()
             .and_then(|models| models.main_motion_observation(id))
     };
     let pose = motion(battle);
-    battle.step_paused().unwrap();
-    assert_eq!(battle.actors[id.index()], before);
-    assert_eq!(motion(battle), pose);
+    battle.play(Pause).unwrap();
+    observe!(battle.actors[id] => before, motion(battle) => pose);
 }
 
 #[track_caller]
@@ -78,19 +70,18 @@ fn expect_get_up(battle: &mut Battle, id: ActorId, limit: usize) {
         })
         .unwrap();
     assert!(rising, "actor {id:?} skipped the get-up phase");
-    assert_eq!(battle.activity(id), Activity::Idle);
-    assert_eq!(
-        battle.actors[id.index()].reaction.protection.mode,
-        ProtectionMode::Recovery
+    observe!(
+        battle.activity(id) => Activity::Idle,
+        battle.actors[id].reaction.protection.mode => ProtectionMode::Recovery,
     );
 }
 
 #[track_caller]
-fn assert_down_remaining(battle: &Battle, remaining: u32) {
-    assert!(matches!(
-        battle.runtime[1].task(),
-        ActorTask::Knockdown(Recovery::Down { remaining: actual }) if *actual == remaining
-    ));
+fn down_remaining(b: &Battle) -> u32 {
+    let ActorTask::Knockdown(Recovery::Down { remaining }) = b.runtime[VICTIM].task() else {
+        panic!("expected knockdown, got {:?}", b.activity(VICTIM));
+    };
+    *remaining
 }
 
 #[test]
@@ -98,36 +89,32 @@ fn protection_preserves_side_window_and_hits_down_rules() {
     use HitProtection::{Armored, Avoided, Reduced};
     use ProtectionMode::{Down, Recovery};
     use Side::{Enemy, Party};
-    let mut c = knockdown();
-    c.rule.reaction.armor_damage = 3;
-    c.check(
-        [
-            ((Down, Party, 0, false), (Avoided, 0)),
-            ((Down, Enemy, 0, false), (Reduced, 8)),
-            ((Down, Party, 1, false), (Reduced, 4)),
-            ((Down, Enemy, 1, false), (Reduced, 4)),
-            ((Down, Party, 1, true), (Armored, 32)),
-            ((Down, Enemy, 1, true), (Armored, 32)),
-            ((Down, Party, 0, true), (Avoided, 0)),
-            ((Recovery, Party, 1, true), (Avoided, 0)),
-            ((Recovery, Enemy, 1, true), (Reduced, 4)),
-        ],
-        |c, (mode, side, window, hits_down)| {
-            c.target = actor(side);
-            c.target.reaction.protection.mode = mode;
-            c.target.reaction.stagger.window = window;
-            c.target.reaction.armor.threshold = 1;
-            c.rule.reaction.hits_down = hits_down;
-        },
-        |c, i| {
-            let hit = i.hit;
-            let reaction = &c.target.reaction;
-            assert_eq!(c.target.hp, 50 - hit.amount);
-            assert_eq!(reaction.armor.received, u8::from(hit.protection != Avoided));
-            assert_eq!(reaction.stagger.received, 0);
-            (hit.protection, hit.amount)
-        },
-    );
+    for (mode, side, window, hits_down, protection, amount) in [
+        (Down, Party, 0, false, Avoided, 0),
+        (Down, Enemy, 0, false, Reduced, 8),
+        (Down, Party, 1, false, Reduced, 4),
+        (Down, Enemy, 1, false, Reduced, 4),
+        (Down, Party, 1, true, Armored, 32),
+        (Down, Enemy, 1, true, Armored, 32),
+        (Down, Party, 0, true, Avoided, 0),
+        (Recovery, Party, 1, true, Avoided, 0),
+        (Recovery, Enemy, 1, true, Reduced, 4),
+    ] {
+        let mut c = knockdown();
+        c.rule.armor_damage = 3;
+        c.target = actor(side);
+        c.target.reaction.protection.mode = mode;
+        c.target.reaction.stagger.window = window;
+        c.target.reaction.armor.threshold = 1;
+        c.rule.hits_down = hits_down;
+        let hit = c.strike().hit;
+        let reaction = &c.target.reaction;
+        resonance_content::observe!(format_args!("{mode:?} {side:?} {window} {hits_down}");
+            hit.protection => protection; hit.amount => amount; c.target.hp => 50 - hit.amount;
+            reaction.armor.received => u8::from(hit.protection != Avoided);
+            reaction.stagger.received => 0;
+        );
+    }
     let mut c = knockdown();
     c.target = actor(Party);
     c.target.reaction.protection.mode = Recovery;
@@ -182,18 +169,16 @@ fn buildup_saturates_and_only_guard_break_allows_guarded_buildup() {
     c.target.guard.active = true;
     c.target.guard.break_pressure = 10;
     c.target.guard.reduction = 75;
-    assert!(c.strike().hit.blocked());
-    assert_eq!(c.target.reaction.stagger.received, 2);
-    c.rule.guard.breaks = true;
-    assert_eq!(c.strike().hit.guard, GuardResult::Broken);
-    assert_eq!(c.target.reaction.stagger.received, 7);
+    observe!(c.strike().hit.blocked(), c.target.reaction.stagger.received => 2);
+    c.rule.breaks_guard = true;
+    observe!(c.strike().hit.guard => GuardResult::Broken, c.target.reaction.stagger.received => 7);
 }
 
 #[test]
 fn knockdown_without_models_recovers_and_preserves_pause() -> Result<()> {
     let mut target = actor(Side::Enemy);
     target.reaction.stagger.duration = 2;
-    let mut battle = prepare_actors(vec![target], 1).finish()?;
+    let mut battle = prepare_actors([target], 1).finish()?;
     battle.enter_knockdown(ActorId(0), &mut vec![]);
     battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::default());
     assert_paused(&mut battle, ActorId(0));
@@ -205,7 +190,7 @@ fn knockdown_without_models_recovers_and_preserves_pause() -> Result<()> {
     expect_get_up(&mut battle, ActorId(0), 20);
     assert!(battle.actors[0].reaction.protection.remaining > 0);
     assert!(!battle.is_diagnostic());
-    crate::tests::step_idle(&mut battle, 120)?;
+    battle.play(Wait(120))?;
     assert_eq!(battle.actors[0].reaction.protection, Protection::default());
     Ok(())
 }
@@ -222,7 +207,7 @@ fn reaching_threshold_precedes_stun_even_for_knockdown_immune_profiles() -> Resu
     for immune in [false, true] {
         let mut target = stagger_target(12);
         target.reaction.profile.can_knock_down = !immune;
-        let mut battle = prepare_actors(vec![actor(Side::Party), target], 1).finish()?;
+        let mut battle = prepare_actors([actor(Side::Party), target], 1).finish()?;
         let mut model =
             model_definition(7, [(0, 20.), (3, 3.), (7, 2.), (8, 2.), (9, 2.), (10, 2.)]);
         model.reactions.hurt = [Some(3); 2];
@@ -233,7 +218,7 @@ fn reaching_threshold_precedes_stun_even_for_knockdown_immune_profiles() -> Resu
         model.idle_motions[0] = Some(0);
         set_target_model(&mut battle, model);
         let mut rule = hit();
-        rule.reaction.stun_chance = 100;
+        rule.stun_chance = 100;
         let cues = contact(&mut battle, rule);
         let target = &battle.actors[1];
         let expected = if immune {
@@ -269,9 +254,8 @@ fn reaching_threshold_precedes_stun_even_for_knockdown_immune_profiles() -> Resu
 
 #[test]
 fn stagger_interrupts_actor_tasks_but_preserves_released_work() -> Result<()> {
-    let mut prepared = prepare_actors(vec![actor(Side::Party), stagger_target(20)], 1);
-    let key = prepared.resources.actions.insert(action(30));
-    assign_action(&mut prepared, 1, key);
+    let mut prepared = prepare_actors([actor(Side::Party), stagger_target(20)], 1);
+    let key = prepared.bind_action(VICTIM, action(30));
     let mut battle = prepared.finish()?;
     let resident = battle
         .release_volley(
@@ -285,21 +269,13 @@ fn stagger_interrupts_actor_tasks_but_preserves_released_work() -> Result<()> {
         .unwrap();
     let request = action_request(1, key, 1);
     let frame = battle.step(request.into())?;
-    let shots = |frame: &crate::BattleFrame| {
-        frame.count_cues(|cue| matches!(cue, Cue::ProjectileStarted { .. }))
-    };
+    let shots = |frame: &crate::BattleFrame| count_cues!(frame.cues, Cue::ProjectileStarted { .. });
     let mut emitted = shots(&frame);
-    let mut started = frame.cues.iter().filter_map(|cue| match cue {
-        Cue::Started { action, .. } => Some(*action),
-        _ => None,
-    });
+    let mut started = cue_values!(frame.cues, Cue::Started { action, .. } => *action);
     let interrupted = started.next().expect("stagger victim started an action");
     assert_eq!(started.next(), None);
     let cues = contact(&mut battle, hit());
-    let interruptions = cues.iter().filter_map(|cue| match cue {
-        Cue::Interrupted { action } => Some(*action),
-        _ => None,
-    });
+    let interruptions = cue_values!(cues, Cue::Interrupted { action } => *action);
     assert!(interruptions.eq([interrupted]), "{cues:?}");
     assert!(battle.sequence(&interrupted).is_none());
     assert!(battle.volleys.contains_key(&resident));
@@ -310,136 +286,117 @@ fn stagger_interrupts_actor_tasks_but_preserves_released_work() -> Result<()> {
         actor: ActorId(1),
         reason: Rejection::Busy
     }));
-    for _ in 0..35 {
-        emitted += shots(&battle.idle()?);
-    }
+    battle.visit([Wait(35)], |_, frame| emitted += shots(&frame))?;
     assert_eq!(emitted, 3, "stagger must not interrupt the released volley");
-    assert!(battle.step_interrupt(interrupted).is_err());
+    assert!(battle.play(Interrupt(interrupted)).is_err());
     Ok(())
 }
 
 fn contact_battle(mut target: Actor) -> Battle {
-    let mut owner = actor(Side::Party);
+    let mut owner = actor(Side::Party).at(target.position);
     owner.control = Control::Manual;
-    owner.position = target.position;
     target.hp = 500;
     target.equipment.max_hp = 500;
     target.control = Control::Enemy;
     target.heading = 180.;
     target.facing_direction = [0., 0., -1.];
     target.body.collider = Some(crate::Collider::sphere(1.));
-    prepare_actors(vec![owner, target], 1).finish().unwrap()
+    prepare_actors([owner, target], 1).finish().unwrap()
 }
 
 fn submit_contact(battle: &mut Battle, knock_down: bool) {
     let mut rule = hit();
     rule.arte = true;
-    rule.reaction.stagger = 1;
-    rule.reaction.hitstun = 45;
-    rule.reaction.recoil.impulse = [16., 0.];
-    rule.reaction.recoil.knock_down = knock_down;
+    rule.stagger = 1;
+    rule.hitstun = 45;
+    rule.recoil.impulse = [16., 0.];
+    rule.knock_down = knock_down;
     contact(battle, rule);
 }
 
-#[test]
-fn contact_down_waits_then_gets_up_and_recovers() -> Result<()> {
-    let mut target = actor(Side::Enemy);
-    target.reaction.stagger.duration = 2;
-    let mut battle = contact_battle(target);
-    submit_contact(&mut battle, true);
-    assert_eq!(battle.activity(VICTIM), Activity::Hurt);
-    assert_eq!(battle.actors[1].reaction.recoil.kind, RecoilKind::Down);
-
-    assert_eq!(battle.actors[1].movement.forward, 16.);
-    assert_eq!(battle.actors[1].reaction.stagger.received, 1);
-    battle.idle()?;
-    // The landing visit consumes the first tick of the down duration.
-    assert_eq!(battle.activity(VICTIM), Activity::KnockedDown);
-
-    assert_eq!(battle.actors[1].reaction.stagger.received, 1);
-    assert_eq!(battle.actors[1].reaction.stagger.window, 59);
-
-    assert_paused(&mut battle, VICTIM);
-
-    battle.trace_actor(
-        VICTIM,
-        [(Tick, Activity::KnockedDown), (Tick, Activity::GettingUp)],
-        |a| a.activity,
-    )?;
-    expect_get_up(&mut battle, VICTIM, 90);
-    assert_eq!(battle.actors[1].reaction.recoil.kind, RecoilKind::Down);
-
-    let mut definition = model_definition(7, [(0, 20.), (4, 2.), (8, 2.), (10, 2.)]);
-    definition.initial = crate::Playback {
-        clip: 4,
-        frame: 1.,
-        rate: 0.5,
-        repeat: false,
-    };
-    definition.idle_motions = [Some(0), None];
-    definition.reactions.down = Some(8);
-    definition.reactions.get_up = Some(10);
-    set_target_model(&mut battle, definition);
-    battle.set_task(
-        VICTIM.index(),
-        ActorTask::Knockdown(Recovery::Down { remaining: 3 }),
-    );
-
-    battle.idle()?;
-    assert_down_remaining(&battle, 3);
-    let hurt = motion(&battle);
-    assert_eq!((hurt.clip, hurt.frame, hurt.finished), (4, 2., false));
-    assert_paused(&mut battle, VICTIM);
-
-    battle.idle()?;
-    assert_eq!(motion(&battle).clip, 8);
-    // Replacing the completed hurt pose consumes its final ready tick.
-    assert_down_remaining(&battle, 2);
-    battle.idle_until(32, |battle, _| {
-        if motion(battle).finished {
-            return true;
+crate::tests::scenario::commands! {
+    contact_down_waits_then_gets_up_and_recovers(
+        b[VICTIM] = {
+            let mut target = actor(Side::Enemy);
+            target.reaction.stagger.duration = 2;
+            contact_battle(target)
         }
-        assert_down_remaining(battle, 2);
-        false
-    })?;
-    assert_down_remaining(&battle, 1);
-    battle.idle()?;
-    assert_down_remaining(&battle, 0);
-    battle.idle()?;
-    assert_eq!(battle.activity(VICTIM), Activity::GettingUp);
-    assert_eq!(motion(&battle).clip, 10);
-    battle.idle_until(32, |battle, _| battle.activity(VICTIM) == Activity::Idle)?;
-    assert_eq!(battle.activity(VICTIM), Activity::Idle);
-    assert!(battle.actor_command_ready(VICTIM));
-    let completed = motion(&battle);
-    assert_eq!(
-        (completed.clip, completed.frame, completed.finished),
-        (10, 2., true)
-    );
-    assert_paused(&mut battle, VICTIM);
-    battle.idle()?;
-    let idle = motion(&battle);
-    assert_eq!((idle.clip, idle.frame, idle.repeat), (0, 0., true));
-    battle.trace(std::iter::repeat_n((Tick, idle), 8), |b, _| motion(b))?;
-    battle.idle()?;
-    assert_eq!(motion(&battle).frame, 0.5);
-    Ok(())
-}
+    ) {
+        { submit_contact(b, true); } [victim] => [
+            b.activity(VICTIM) => Activity::Hurt, victim.reaction.recoil.kind => RecoilKind::Down,
+            victim.movement.forward => 16., victim.reaction.stagger.received => 1,
+        ];
+        // The landing visit consumes the first tick of the down duration.
+        Tick [victim] => [
+            b.activity(VICTIM) => Activity::KnockedDown,
+            victim.reaction.stagger.received => 1, victim.reaction.stagger.window => 59,
+        ];
+        {
+            assert_paused(b, VICTIM);
+            b.trace_actor(VICTIM, [(Tick, Activity::KnockedDown), (Tick, Activity::GettingUp)],
+                |a| a.activity)?;
+            expect_get_up(b, VICTIM, 90);
+        } [victim] => [victim.reaction.recoil.kind => RecoilKind::Down];
 
-#[test]
-fn contact_down_waits_for_landing_even_with_air_recovery() -> Result<()> {
-    let mut target = actor(Side::Enemy);
-    target.position[1] = 30.;
-    target.reaction.recover_in_air = true;
-    target.reaction.stagger.duration = 12;
-    let mut battle = contact_battle(target);
-    submit_contact(&mut battle, true);
-    battle.idle()?;
-    assert_eq!(battle.activity(VICTIM), Activity::Hurt);
-    assert!(battle.actors[1].position[1] > 0.1);
-    battle.idle_until(30, |battle, _| battle.activity(VICTIM) != Activity::Hurt)?;
-    assert_eq!(battle.activity(VICTIM), Activity::KnockedDown);
-    Ok(())
+        {
+            let mut model = model_definition(7, [(0, 20.), (4, 2.), (8, 2.), (10, 2.)]);
+            model.initial = crate::Playback::new(4, 1., 0.5, false);
+            model.idle_motions = [Some(0), None];
+            model.reactions.down = Some(8);
+            model.reactions.get_up = Some(10);
+            set_target_model(b, model);
+            b.set_task(VICTIM.index(), ActorTask::Knockdown(Recovery::Down { remaining: 3 }));
+            let pose = |b: &Battle| {
+                let motion = b.motion(VICTIM);
+                (motion.clip, motion.frame, motion.finished)
+            };
+        } Tick => [down_remaining(b) => 3, pose(b) => (4, 2., false)];
+        // Replacing the completed hurt pose consumes its final ready tick.
+        { assert_paused(b, VICTIM); } Tick => [b.motion(VICTIM).clip => 8, down_remaining(b) => 2];
+        {
+            b.idle_until(32, |b, _| {
+                if b.motion(VICTIM).finished {
+                    return true;
+                }
+                assert_eq!(down_remaining(b), 2);
+                false
+            })?;
+        } => [down_remaining(b) => 1];
+        Tick => [down_remaining(b) => 0];
+        Tick => [b.activity(VICTIM) => Activity::GettingUp, b.motion(VICTIM).clip => 10];
+        { b.until_activity(VICTIM, Activity::Idle, 32)?; } => [
+            b.activity(VICTIM) => Activity::Idle, b.actor_command_ready(VICTIM),
+            pose(b) => (10, 2., true),
+        ];
+        {
+            assert_paused(b, VICTIM);
+            b.idle()?;
+            let mut idle = b.motion(VICTIM);
+        } => [(idle.clip, idle.frame, idle.repeat) => (0, 0., true)];
+        {
+            for age in 1..=8 {
+                b.idle()?;
+                idle.blend_age = age;
+                assert_eq!(b.motion(VICTIM), idle, "idle blend tick {age}");
+            }
+        } Tick => [b.motion(VICTIM).frame => 0.5];
+    }
+
+    contact_down_waits_for_landing_even_with_air_recovery(
+        b[VICTIM] = {
+            let mut target = actor(Side::Enemy).at([0., 30., 0.]);
+            target.reaction.recover_in_air = true;
+            target.reaction.stagger.duration = 12;
+            contact_battle(target)
+        }
+    ) {
+        { submit_contact(b, true); } Tick [victim] => [
+            b.activity(VICTIM) => Activity::Hurt, victim.position[1] > 0.1,
+        ];
+        { b.idle_until(30, |b, _| b.activity(VICTIM) != Activity::Hurt)?; } => [
+            b.activity(VICTIM) => Activity::KnockedDown,
+        ];
+    }
 }
 
 #[test]
@@ -483,8 +440,7 @@ fn contact_down_retains_existing_guard_profile_and_protection_gates() -> Result<
 
 #[test]
 fn pratfall_counts_ground_impacts_once_and_not_airborne_knockdowns() {
-    let mut target = actor(Side::Party);
-    target.position[1] = 10.;
+    let target = actor(Side::Party).at([0., 10., 0.]);
     let mut battle = contact_battle(target);
     battle.actors[1].reaction.recoil.kind = RecoilKind::Launched;
     let mut cues = Vec::new();

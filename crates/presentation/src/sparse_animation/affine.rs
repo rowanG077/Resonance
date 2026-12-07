@@ -1,6 +1,6 @@
 //! Affine local poses for authored matrix keys and their attached scene instances.
 use bevy::{
-    ecs::{entity::EntityHashMap, system::SystemParam},
+    ecs::{entity::EntityHashMap, query::QueryEntityError, system::SystemParam},
     math::Affine3A,
     prelude::*,
 };
@@ -30,9 +30,7 @@ impl MatrixEndpoint {
 }
 
 pub(crate) struct Matrices {
-    pairs: Vec<PosePair>,
-    parents: Vec<Option<usize>>,
-    order: Vec<usize>,
+    joints: Vec<(usize, Option<usize>, MatrixEndpoint)>,
     from: Vec<Matrix>,
     to: Vec<Matrix>,
 }
@@ -47,47 +45,31 @@ impl Matrices {
             to.len(),
             "matrix endpoints require matching skeletons"
         );
-        let mut parents = Vec::with_capacity(from.len());
-        let pairs: Vec<_> = from
-            .joints
-            .iter()
-            .zip(&to.joints)
-            .enumerate()
-            .map(|(i, (a, b))| {
-                if a.parent == b.parent {
-                    parents.push(a.parent);
-                    PosePair::new(a.local.into(), b.local.into())
+        let mut joints = Vec::with_capacity(from.len());
+        // Different parent frames can only be compared in model space.
+        let local = |i: usize| from.joints[i].parent == to.joints[i].parent;
+        resonance_content::animation::walk_forest(
+            from.len(),
+            "cyclic sampled skeleton",
+            |i| from.joints[i].parent.filter(|_| local(i)),
+            |_| Ok(()),
+            |i, parent| {
+                let endpoint = if local(i) {
+                    MatrixEndpoint {
+                        poses: PosePair::new(
+                            from.joints[i].local.into(),
+                            to.joints[i].local.into(),
+                        ),
+                    }
                 } else {
-                    // Different parent frames can only be compared in model space.
-                    parents.push(None);
-                    MatrixEndpoint::new(&from[i], &to[i]).poses
-                }
-            })
-            .collect();
-        let mut order = Vec::with_capacity(from.len());
-        let mut visited = vec![false; from.len()];
-        fn visit(
-            i: usize,
-            parents: &[Option<usize>],
-            visited: &mut [bool],
-            order: &mut Vec<usize>,
-        ) {
-            if visited[i] {
-                return;
-            }
-            visited[i] = true;
-            if let Some(parent) = parents[i] {
-                visit(parent, parents, visited, order);
-            }
-            order.push(i);
-        }
-        for i in 0..from.len() {
-            visit(i, &parents, &mut visited, &mut order);
-        }
+                    MatrixEndpoint::new(&from[i], &to[i])
+                };
+                joints.push((i, parent, endpoint));
+            },
+        )
+        .expect("validated skeletons");
         Self {
-            pairs,
-            parents,
-            order,
+            joints,
             from: from.global.clone(),
             to: to.global.clone(),
         }
@@ -102,19 +84,15 @@ impl Matrices {
     }
 
     pub fn sample(&self, alpha: f32, output: &mut [Matrix]) {
-        assert_eq!(self.pairs.len(), output.len());
+        assert_eq!(self.joints.len(), output.len());
         if alpha <= 0. {
             output.copy_from_slice(&self.from);
         } else if alpha >= 1. {
             output.copy_from_slice(&self.to);
         } else {
-            for &i in &self.order {
-                let local = self.pairs[i]
-                    .sample(alpha)
-                    .global()
-                    .to_matrix()
-                    .to_cols_array_2d();
-                output[i] = self.parents[i].map_or(local, |parent| {
+            for (i, parent, pair) in &self.joints {
+                let local = pair.sample(alpha);
+                output[*i] = parent.map_or(local, |parent| {
                     resonance_content::animation::multiply(output[parent], local)
                 });
             }
@@ -200,14 +178,13 @@ pub(crate) fn apply_poses(
         return;
     }
     let helper = transforms.p0();
-    let empty = BTreeMap::new();
     work.cache.clear();
     work.pins.clear();
     work.worlds.clear();
     work.locals.clear();
     for endpoint in endpoints {
         if let PoseSpace::Pinned([from, to]) = endpoint.space
-            && let Ok(world) = helper.global_with(endpoint.entity, &empty, Some(&mut work.cache))
+            && let Ok(world) = helper.global(endpoint.entity, Layer::Live, Some(&mut work.cache))
         {
             work.pins.insert(
                 endpoint.entity,
@@ -219,7 +196,7 @@ pub(crate) fn apply_poses(
         let entity = endpoint.entity;
         let pin = match endpoint.space {
             PoseSpace::Guide(guide) => {
-                if let Ok(world) = helper.global_with(guide, &empty, Some(&mut work.cache)) {
+                if let Ok(world) = helper.global(guide, Layer::Live, Some(&mut work.cache)) {
                     work.worlds.push((entity, world));
                 }
                 continue;
@@ -243,7 +220,7 @@ pub(crate) fn apply_poses(
         let world = work.cache[&entity];
         let parent = helper
             .parent(entity)
-            .and_then(|p| helper.raw_global(p, Some(&mut work.cache), |_| None).ok())
+            .and_then(|p| helper.raw(p, Layer::Live, Some(&mut work.cache)).ok())
             .and_then(inverse);
         work.locals.push((
             entity,
@@ -602,6 +579,33 @@ impl Locals {
     }
 }
 
+/// A disposable endpoint holds its own authored joints, script offsets and
+/// solved worlds. Bind all matching outline joints before projecting a frame.
+#[derive(Default)]
+pub(crate) struct ProjectedPose {
+    pub locals: BTreeMap<Entity, Pose>,
+    pub adjustments: Locals,
+    pub dynamics: BTreeMap<Entity, GlobalTransform>,
+    pub driven: BTreeMap<Entity, Entity>,
+}
+
+/// Which edits to apply over the live skeleton. Current layers can inherit
+/// simulation results. Prediction is isolated and carries its own offsets.
+#[derive(Clone, Copy)]
+enum Layer<'a> {
+    Live,
+    Authored,
+    Attached(&'a BTreeMap<Entity, Pose>),
+    Prediction(
+        &'a BTreeMap<Entity, Pose>,
+        &'a Locals,
+        &'a BTreeMap<Entity, GlobalTransform>,
+    ),
+}
+
+type Worlds = EntityHashMap<GlobalTransform>;
+type WorldPose = Result<GlobalTransform, QueryEntityError>;
+
 /// The same current local pose feeds attachment queries and final propagation.
 #[derive(SystemParam)]
 pub(crate) struct Helper<'w, 's> {
@@ -615,18 +619,22 @@ impl Helper<'_, '_> {
     pub fn pose_endpoints<'a>(
         &'a self,
         entities: impl Iterator<Item = Entity> + 'a,
-        locals: &'a BTreeMap<Entity, Pose>,
-        adjustments: &'a Locals,
-        dynamics: &'a BTreeMap<Entity, GlobalTransform>,
-        driven: &'a BTreeMap<Entity, Entity>,
-    ) -> impl Iterator<Item = Result<PoseEndpoint, bevy::ecs::query::QueryEntityError>> + 'a {
-        let authored = self.affine.as_ref().map(|a| &a.authored);
+        pose: &'a ProjectedPose,
+    ) -> impl Iterator<Item = Result<PoseEndpoint, QueryEntityError>> + 'a {
+        let ProjectedPose {
+            locals,
+            adjustments,
+            dynamics,
+            driven,
+        } = pose;
+        let empty = BTreeMap::new();
         let mut current_cache = EntityHashMap::default();
         let mut future_cache = EntityHashMap::default();
         let mut solved_cache = EntityHashMap::default();
         entities
             .map(move |entity| {
-                let current = authored.and_then(|a| a.get(&entity)).copied();
+                let next = Layer::Prediction(locals, adjustments, &empty);
+                let current = self.authored(entity);
                 let from = current.map_or_else(|| self.local(entity), Ok)?;
                 let to = locals.get(&entity).copied().unwrap_or(from);
                 let mut base = PoseEndpoint {
@@ -634,31 +642,19 @@ impl Helper<'_, '_> {
                     poses: PosePair::new(from, to),
                     space: PoseSpace::Local,
                 };
-                let current_world = |node, cache: &mut EntityHashMap<_>| {
-                    self.global_from(node, Some(cache), |e| {
-                        authored.and_then(|map| map.get(&e)).copied()
-                    })
-                };
-                let future_world = |node, cache: &mut EntityHashMap<_>| {
-                    self.predicted_global(node, locals, adjustments, &BTreeMap::new(), Some(cache))
-                };
                 if current.is_none()
                     && let Some(a) = self.world_override(entity)
                 {
-                    let b = if let Some(world) = dynamics.get(&entity) {
-                        let mut raw = world.affine();
-                        raw.translation -= bevy::math::Vec3A::from(
-                            self.offset(entity, Some(&adjustments.translations)),
-                        );
-                        raw
-                    } else {
-                        future_world(entity, &mut future_cache)?;
-                        future_cache[&entity].affine()
+                    let b = match dynamics.get(&entity) {
+                        Some(world) => self.untranslated(entity, next, *world),
+                        None => self.raw(entity, next, Some(&mut future_cache))?.affine(),
                     };
                     let parents = self.parent(entity).and_then(|p| {
-                        current_world(p, &mut current_cache).ok()?;
-                        future_world(p, &mut future_cache).ok()?;
-                        Some((inverse(current_cache[&p])?, inverse(future_cache[&p])?))
+                        let a = self
+                            .raw(p, Layer::Authored, Some(&mut current_cache))
+                            .ok()?;
+                        let b = self.raw(p, next, Some(&mut future_cache)).ok()?;
+                        Some((inverse(a)?, inverse(b)?))
                     });
                     let (a, b) = if let Some((pa, pb)) = parents {
                         (pa * a.affine(), pb * b)
@@ -670,10 +666,7 @@ impl Helper<'_, '_> {
                 }
                 if self.has_world_translation(entity) || adjustments.has_translation(entity) {
                     // An absent boundary inherits the nearest ancestor's offset.
-                    let offsets = [
-                        self.offset(entity, self.affine.as_ref().map(|a| &a.translations)),
-                        self.offset(entity, Some(&adjustments.translations)),
-                    ];
+                    let offsets = [self.offset(entity, Layer::Live), self.offset(entity, next)];
                     base.space = if base.space == PoseSpace::World {
                         PoseSpace::WorldOffset(offsets)
                     } else {
@@ -683,14 +676,15 @@ impl Helper<'_, '_> {
                 let overlay = if let Some(&to) = dynamics.get(&entity) {
                     let space = match driven.get(&entity).copied() {
                         Some(pin) if pin == entity => PoseSpace::Pinned([
-                            current_world(entity, &mut current_cache)?.translation(),
-                            future_world(entity, &mut future_cache)?.translation(),
+                            self.global(entity, Layer::Authored, Some(&mut current_cache))?
+                                .translation(),
+                            self.global(entity, next, Some(&mut future_cache))?
+                                .translation(),
                         ]),
                         Some(pin) => PoseSpace::Dynamic(pin),
                         None => PoseSpace::Guide(entity),
                     };
-                    let from =
-                        self.global_with(entity, &BTreeMap::new(), Some(&mut solved_cache))?;
+                    let from = self.global(entity, Layer::Live, Some(&mut solved_cache))?;
                     Some(PoseEndpoint {
                         entity,
                         space,
@@ -719,27 +713,18 @@ impl Helper<'_, '_> {
     pub fn predicted_global(
         &self,
         entity: Entity,
-        locals: &BTreeMap<Entity, Pose>,
-        adjustments: &Locals,
-        overrides: &BTreeMap<Entity, GlobalTransform>,
-        cache: Option<&mut EntityHashMap<GlobalTransform>>,
-    ) -> Result<GlobalTransform, bevy::ecs::query::QueryEntityError> {
-        let pose = self.resolve(entity, cache, &|node| {
-            if let Some(pose) = overrides.get(&node) {
-                // World overrides already include their own authored offset.
-                let mut matrix = pose.affine();
-                matrix.translation -=
-                    bevy::math::Vec3A::from(self.offset(node, Some(&adjustments.translations)));
-                Ok((matrix.into(), true))
-            } else {
-                let local = locals
-                    .get(&node)
-                    .copied()
-                    .map_or_else(|| self.local(node), Ok)?;
-                Ok((local.global(), false))
-            }
-        })?;
-        Ok(self.translated(entity, pose, Some(&adjustments.translations)))
+        pose: &ProjectedPose,
+        cache: Option<&mut Worlds>,
+    ) -> WorldPose {
+        self.global(
+            entity,
+            Layer::Prediction(&pose.locals, &pose.adjustments, &pose.dynamics),
+            cache,
+        )
+    }
+
+    fn authored(&self, entity: Entity) -> Option<Pose> {
+        self.affine.as_ref()?.authored.get(&entity).copied()
     }
 
     pub fn predicted_has_affine(&self, entity: Entity, locals: &BTreeMap<Entity, Pose>) -> bool {
@@ -758,7 +743,7 @@ impl Helper<'_, '_> {
         self.parents.get(entity).ok().map(ChildOf::parent)
     }
 
-    pub fn local(&self, entity: Entity) -> Result<Pose, bevy::ecs::query::QueryEntityError> {
+    pub fn local(&self, entity: Entity) -> Result<Pose, QueryEntityError> {
         let transform = *self.transforms.get(entity)?;
         Ok(self
             .affine
@@ -785,7 +770,11 @@ impl Helper<'_, '_> {
             .is_some_and(|affine| affine.translations.contains_key(&entity))
     }
 
-    fn offset(&self, entity: Entity, translations: Option<&EntityHashMap<Vec3>>) -> Vec3 {
+    fn offset(&self, entity: Entity, layer: Layer) -> Vec3 {
+        let translations = match layer {
+            Layer::Prediction(_, edits, _) => Some(&edits.translations),
+            _ => self.affine.as_ref().map(|a| &a.translations),
+        };
         let Some(translations) = translations.filter(|values| !values.is_empty()) else {
             return Vec3::ZERO;
         };
@@ -795,35 +784,20 @@ impl Helper<'_, '_> {
             .unwrap_or_default()
     }
 
-    fn translated(
-        &self,
-        entity: Entity,
-        pose: GlobalTransform,
-        translations: Option<&EntityHashMap<Vec3>>,
-    ) -> GlobalTransform {
+    // Solver results include the offset. Hierarchy products must exclude it
+    // because a descendant can replace its parent's translation boundary.
+    fn untranslated(&self, entity: Entity, layer: Layer, pose: GlobalTransform) -> Affine3A {
         let mut matrix = pose.affine();
-        matrix.translation += bevy::math::Vec3A::from(self.offset(entity, translations));
-        matrix.into()
+        matrix.translation -= bevy::math::Vec3A::from(self.offset(entity, layer));
+        matrix
     }
 
-    /// The shared hierarchy cache stores matrices before inherited world offsets.
-    pub fn cache_world(
-        &self,
-        cache: &mut EntityHashMap<GlobalTransform>,
-        entity: Entity,
-        world: GlobalTransform,
-    ) {
-        let offset = self.offset(entity, self.affine.as_ref().map(|a| &a.translations));
-        let mut matrix = world.affine();
-        matrix.translation -= bevy::math::Vec3A::from(offset);
-        cache.insert(entity, matrix.into());
+    pub fn cache_world(&self, cache: &mut Worlds, entity: Entity, world: GlobalTransform) {
+        cache.insert(entity, self.untranslated(entity, Layer::Live, world).into());
     }
 
-    pub fn compute_global_transform(
-        &self,
-        entity: Entity,
-    ) -> Result<GlobalTransform, bevy::ecs::query::QueryEntityError> {
-        self.global_with(entity, &BTreeMap::new(), None)
+    pub fn compute_global_transform(&self, entity: Entity) -> WorldPose {
+        self.global(entity, Layer::Live, None)
     }
 
     /// Resolve a batch against this unchanged pose, sharing ancestor products.
@@ -832,34 +806,12 @@ impl Helper<'_, '_> {
     pub fn compute_global_transforms(
         &self,
         entities: impl IntoIterator<Item = Entity>,
-    ) -> Result<Vec<GlobalTransform>, bevy::ecs::query::QueryEntityError> {
+    ) -> Result<Vec<GlobalTransform>, QueryEntityError> {
         let mut cache = EntityHashMap::default();
-        let locals = BTreeMap::new();
         entities
             .into_iter()
-            .map(|entity| self.global_with(entity, &locals, Some(&mut cache)))
+            .map(|entity| self.global(entity, Layer::Live, Some(&mut cache)))
             .collect()
-    }
-
-    /// Resolve either pose source with the same hierarchy walk. Cached values
-    /// exclude translation boundaries: children can replace their parent's offset.
-    fn resolve(
-        &self,
-        entity: Entity,
-        mut cache: Option<&mut EntityHashMap<GlobalTransform>>,
-        source: &impl Fn(Entity) -> Result<(GlobalTransform, bool), bevy::ecs::query::QueryEntityError>,
-    ) -> Result<GlobalTransform, bevy::ecs::query::QueryEntityError> {
-        if let Some(&pose) = cache.as_deref().and_then(|cache| cache.get(&entity)) {
-            return Ok(pose);
-        }
-        let (mut pose, world) = source(entity)?;
-        if !world && let Some(parent) = self.parent(entity) {
-            pose = self.resolve(parent, cache.as_deref_mut(), source)? * pose;
-        }
-        if let Some(cache) = cache {
-            cache.insert(entity, pose);
-        }
-        Ok(pose)
     }
 
     /// Parent overrides let attached actors resolve in dependency order.
@@ -867,36 +819,47 @@ impl Helper<'_, '_> {
         &self,
         entity: Entity,
         locals: &BTreeMap<Entity, Pose>,
-        cache: Option<&mut EntityHashMap<GlobalTransform>>,
-    ) -> Result<GlobalTransform, bevy::ecs::query::QueryEntityError> {
-        self.global_from(entity, cache, |node| locals.get(&node).copied())
+        cache: Option<&mut Worlds>,
+    ) -> WorldPose {
+        self.global(entity, Layer::Attached(locals), cache)
     }
 
-    fn global_from(
-        &self,
-        entity: Entity,
-        cache: Option<&mut EntityHashMap<GlobalTransform>>,
-        local: impl Fn(Entity) -> Option<Pose>,
-    ) -> Result<GlobalTransform, bevy::ecs::query::QueryEntityError> {
-        let pose = self.raw_global(entity, cache, local)?;
-        Ok(self.translated(entity, pose, self.affine.as_ref().map(|a| &a.translations)))
+    fn global(&self, entity: Entity, layer: Layer, cache: Option<&mut Worlds>) -> WorldPose {
+        let mut matrix = self.raw(entity, layer, cache)?.affine();
+        matrix.translation += bevy::math::Vec3A::from(self.offset(entity, layer));
+        Ok(matrix.into())
     }
 
-    fn raw_global(
-        &self,
-        entity: Entity,
-        cache: Option<&mut EntityHashMap<GlobalTransform>>,
-        local: impl Fn(Entity) -> Option<Pose>,
-    ) -> Result<GlobalTransform, bevy::ecs::query::QueryEntityError> {
-        self.resolve(entity, cache, &|node| {
-            if let Some(local) = local(node) {
-                Ok((local.global(), false))
-            } else if let Some(pose) = self.world_override(node) {
-                Ok((pose, true))
-            } else {
-                Ok((self.local(node)?.global(), false))
+    /// One walk and one cache convention for attachments, solver input and
+    /// final drawing. A world-space edit terminates the walk at that joint.
+    fn raw(&self, entity: Entity, layer: Layer, mut cache: Option<&mut Worlds>) -> WorldPose {
+        if let Some(&pose) = cache.as_deref().and_then(|cache| cache.get(&entity)) {
+            return Ok(pose);
+        }
+        let world = self.world_override(entity);
+        let (local, world) = match layer {
+            Layer::Live => (None, world),
+            Layer::Authored => (self.authored(entity), world),
+            Layer::Attached(locals) => (locals.get(&entity).copied(), world),
+            Layer::Prediction(locals, _, overrides) => match overrides.get(&entity) {
+                Some(&pose) => (None, Some(self.untranslated(entity, layer, pose).into())),
+                None => (locals.get(&entity).copied(), None),
+            },
+        };
+        let pose = match (local, world) {
+            (None, Some(world)) => world,
+            _ => {
+                let pose = local.map_or_else(|| self.local(entity), Ok)?.global();
+                match self.parent(entity) {
+                    Some(parent) => self.raw(parent, layer, cache.as_deref_mut())? * pose,
+                    None => pose,
+                }
             }
-        })
+        };
+        if let Some(cache) = cache {
+            cache.insert(entity, pose);
+        }
+        Ok(pose)
     }
 }
 
@@ -951,16 +914,98 @@ pub(crate) fn reset(world: &mut World) {
 }
 
 #[cfg(test)]
+pub(crate) fn transform_app() -> App {
+    let mut app = App::new();
+    app.add_plugins(crate::renderer::SerialTransformPlugin);
+    install(&mut app);
+    app
+}
+#[cfg(test)]
+pub(crate) trait PoseFixture: crate::test_support::TestApp {
+    /// Spawn each successive joint under the preceding one.
+    fn hierarchy<const N: usize>(
+        &mut self,
+        mut parent: Entity,
+        locals: [Transform; N],
+    ) -> [Entity; N] {
+        locals.map(|local| {
+            parent = self.spawn_node((local, ChildOf(parent)));
+            parent
+        })
+    }
+
+    #[track_caller]
+    fn expect_global(&self, entity: Entity, expected: Affine3A) {
+        let actual = self.global_pose(entity).affine();
+        assert!(
+            actual.abs_diff_eq(expected, 0.0001),
+            "joint {entity:?} {actual:?} != {expected:?}"
+        );
+    }
+
+    fn set_local_matrix(&mut self, entity: Entity, value: Affine3A) {
+        self.run_once(
+            move |mut locals: ResMut<Locals>, mut nodes: Query<&mut Transform>| {
+                locals.set(
+                    entity,
+                    &mut nodes.get_mut(entity).unwrap(),
+                    Pose::Affine(value),
+                );
+            },
+        );
+    }
+
+    fn sampled_globals<const N: usize>(&mut self, entities: [Entity; N]) -> Vec<GlobalTransform> {
+        self.run_once(move |helper: Helper| helper.compute_global_transforms(entities).unwrap())
+    }
+}
+#[cfg(test)]
+impl<A: crate::test_support::TestApp> PoseFixture for A {}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sparse_animation::Binding;
+    use crate::{sparse_animation::Binding, test_support::TestApp};
+    use bevy::ecs::system::SystemState;
     use resonance_content::animation::{FRAME_HZ, Motion, Transform as Bind};
 
-    fn transform_app() -> App {
-        let mut app = App::new();
-        app.add_plugins(crate::renderer::SerialTransformPlugin);
-        install(&mut app);
-        app
+    /// Reuse a single pair of predicted frames. A sampled pose must never be
+    /// taken as input to the next sample, including when alpha goes backwards.
+    fn sampler<const N: usize>(
+        world: &mut World,
+        entities: [Entity; N],
+        pose: ProjectedPose,
+        expected_world: Option<(usize, bool)>,
+    ) -> impl FnMut(&mut World, f32) + use<N> {
+        let endpoints = world.run_once(move |helper: Helper| {
+            helper
+                .pose_endpoints(entities.into_iter(), &pose)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        });
+        if let Some((index, expected)) = expected_world {
+            assert_eq!(endpoints[index].space == PoseSpace::World, expected);
+        }
+        let mut transforms =
+            SystemState::<ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>>::new(world);
+        let mut work = PoseWorkspace::default();
+        move |world, alpha| {
+            apply_poses(
+                &endpoints,
+                alpha,
+                &mut transforms.get_mut(world).unwrap(),
+                &mut work,
+            )
+        }
+    }
+
+    fn sheared(translation: Vec3) -> Affine3A {
+        Affine3A::from_cols(
+            Vec3::X.into(),
+            Vec3::new(0.5, 1., 0.).into(),
+            Vec3::Z.into(),
+            translation.into(),
+        )
     }
 
     #[derive(Resource)]
@@ -970,64 +1015,39 @@ mod tests {
     fn battle_holds_the_outgoing_pose_until_the_field_camera_is_hidden() {
         let mut app = transform_app();
         app.init_resource::<crate::loading::Resident>();
-        let camera = app
-            .world_mut()
-            .spawn((crate::FieldCamera, Camera::default()))
-            .id();
-        let bone = app.world_mut().spawn(Transform::IDENTITY).id();
+        let camera = app.spawn_node((crate::FieldCamera, Camera::default()));
+        let bone = app.spawn_node(Transform::IDENTITY);
         app.update();
 
         let last_pose = GlobalTransform::from_translation(Vec3::Y);
-        app.world_mut()
-            .resource_mut::<Locals>()
-            .set_world(bone, last_pose);
+        app.edit_resource::<Locals>().set_world(bone, last_pose);
         app.world_mut().run_schedule(PostUpdate);
-        app.world()
-            .resource::<crate::loading::Resident>()
+        app.read_resource::<crate::loading::Resident>()
             .battle
             .store(true, std::sync::atomic::Ordering::Release);
         app.update();
-        assert_eq!(
-            *app.world().get::<GlobalTransform>(bone).unwrap(),
-            last_pose
-        );
+        assert_eq!(app.global_pose(bone), last_pose);
 
-        app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = false;
+        app.edit_component::<Camera>(camera).is_active = false;
         app.update();
-        assert_eq!(
-            *app.world().get::<GlobalTransform>(bone).unwrap(),
-            GlobalTransform::IDENTITY
-        );
+        assert_eq!(app.global_pose(bone), GlobalTransform::IDENTITY);
     }
 
     #[test]
     fn reset_restores_all_overrides_before_same_frame_actor_retirement() {
         let mut app = transform_app();
-        let matrix_bone = app.world_mut().spawn(Transform::IDENTITY).id();
-        let world_bone = app
-            .world_mut()
-            .spawn(Transform::from_scale(Vec3::ZERO))
-            .id();
-        let translated_bone = app.world_mut().spawn(Transform::IDENTITY).id();
+        let matrix_bone = app.spawn_node(Transform::IDENTITY);
+        let world_bone = app.spawn_node(Transform::from_scale(Vec3::ZERO));
+        let translated_bone = app.spawn_node(Transform::IDENTITY);
         app.update();
-        let matrix = bevy::math::Affine3A::from_mat4(Mat4::from_cols(
-            Vec4::X,
-            Vec4::new(0.5, 1., 0., 0.),
-            Vec4::Z,
-            Vec4::new(1., 2., 3., 1.),
-        ));
+        let matrix = sheared(Vec3::new(1., 2., 3.));
         let held_world = GlobalTransform::from_translation(Vec3::new(10., 20., 30.));
         let translation = Vec3::new(40., 50., 60.);
-        app.world_mut()
-            .resource_scope(|world, mut locals: Mut<Locals>| {
-                locals.set(
-                    matrix_bone,
-                    &mut world.get_mut::<Transform>(matrix_bone).unwrap(),
-                    Pose::Affine(matrix),
-                );
-                locals.set_world(world_bone, held_world);
-                locals.translate(translated_bone, translation);
-            });
+        app.set_local_matrix(matrix_bone, matrix);
+        app.edit_resource::<Locals>()
+            .set_world(world_bone, held_world);
+        app.edit_resource::<Locals>()
+            .translate(translated_bone, translation);
         app.world_mut().run_schedule(PostUpdate);
         for (bone, expected) in [
             (matrix_bone, matrix),
@@ -1037,13 +1057,7 @@ mod tests {
                 Transform::from_translation(translation).compute_affine(),
             ),
         ] {
-            assert!(
-                app.world()
-                    .get::<GlobalTransform>(bone)
-                    .unwrap()
-                    .affine()
-                    .abs_diff_eq(expected, 0.0001)
-            );
+            app.expect_global(bone, expected);
         }
         reset(app.world_mut());
         // Field return can retire actors before the next pose propagation.
@@ -1051,17 +1065,13 @@ mod tests {
         // Disposal resumes this frame without another PreUpdate clear.
         app.world_mut().run_schedule(PostUpdate);
         for bone in [matrix_bone, translated_bone] {
-            assert_eq!(
-                *app.world().get::<GlobalTransform>(bone).unwrap(),
-                GlobalTransform::IDENTITY
-            );
+            assert_eq!(app.global_pose(bone), GlobalTransform::IDENTITY);
         }
         reset(&mut World::new());
     }
 
     #[test]
     fn turning_actor_moves_cloth_only_by_its_pin_and_keeps_guides_authored() {
-        use bevy::ecs::system::SystemState;
         let actor = |t: f32| {
             Transform::from_xyz(t * 20., 5., 0.).with_rotation(Quat::from_rotation_y(2.5 * t))
         };
@@ -1072,17 +1082,18 @@ mod tests {
         };
         let mut world = World::new();
         world.init_resource::<Locals>();
-        let root = world.spawn(actor(0.)).id();
-        let mut child = |parent, offset| {
-            world
-                .spawn((Transform::from_translation(offset), ChildOf(parent)))
-                .id()
-        };
-        let pin = child(root, Vec3::X * 5.);
-        let spacer = child(pin, Vec3::Z * 3.);
-        let free = child(spacer, Vec3::Z * 7.);
-        let nested_pin = child(free, Vec3::Z * 10.);
-        let guide = child(nested_pin, Vec3::Z * 10.);
+        let root = world.spawn_node(actor(0.));
+        let [pin, _, free, nested_pin, guide] = world.hierarchy(
+            root,
+            [
+                Vec3::X * 5.,
+                Vec3::Z * 3.,
+                Vec3::Z * 7.,
+                Vec3::Z * 10.,
+                Vec3::Z * 10.,
+            ]
+            .map(Transform::from_translation),
+        );
         let joints = [pin, free, nested_pin, guide];
         let pin_at = |t| actor(t).transform_point(Vec3::X * 5.);
         let free_at = Vec3::new(5., 5., 10.);
@@ -1101,13 +1112,12 @@ mod tests {
             ]
         };
         for (joint, pose) in joints.into_iter().zip(expected(0.)) {
-            let local = *world.get::<Transform>(joint).unwrap();
+            let local = *world.component::<Transform>(joint);
             world
                 .resource_mut::<Locals>()
                 .remember_authored(joint, local);
             world.resource_mut::<Locals>().set_world(joint, pose);
         }
-        let mut helper = SystemState::<Helper>::new(&mut world);
         let locals = [
             (root, actor(1.).into()),
             (
@@ -1120,39 +1130,25 @@ mod tests {
         .into();
         let dynamics = joints.into_iter().zip(expected(1.)).collect();
         let driven = [(pin, pin), (free, pin), (nested_pin, nested_pin)].into();
-        let endpoints = helper
-            .get(&world)
-            .unwrap()
-            .pose_endpoints(
-                [root, pin, free, nested_pin, guide].into_iter(),
-                &locals,
-                &Locals::default(),
-                &dynamics,
-                &driven,
-            )
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        let mut params =
-            SystemState::<ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>>::new(
-                &mut world,
-            );
+        let mut sample = sampler(
+            &mut world,
+            [root, pin, free, nested_pin, guide],
+            ProjectedPose {
+                locals,
+                dynamics,
+                driven,
+                ..default()
+            },
+            None,
+        );
         let attachment =
             Transform::from_xyz(100., -30., 50.).with_rotation(Quat::from_rotation_z(0.7));
         for t in [0., 0.5, 1., 0.25] {
-            apply_poses(
-                &endpoints,
-                t,
-                &mut params.get_mut(&mut world).unwrap(),
-                &mut PoseWorkspace::default(),
-            );
+            sample(&mut world, t);
             // Attach the sampled actor just as the field does, then reuse the same endpoints.
-            *world.get_mut::<Transform>(root).unwrap() =
-                attachment * *world.get::<Transform>(root).unwrap();
-            let actual = helper
-                .get(&world)
-                .unwrap()
-                .compute_global_transforms(joints)
-                .unwrap();
+            *world.edit_component::<Transform>(root) =
+                attachment * *world.component::<Transform>(root);
+            let actual = world.sampled_globals(joints);
             for ((joint, actual), expected) in joints.into_iter().zip(actual).zip(expected(t)) {
                 let expected = attachment.compute_affine() * expected.affine();
                 assert!(
@@ -1165,15 +1161,12 @@ mod tests {
 
     #[test]
     fn pose_endpoints_keep_dynamic_children_attached_and_handle_collapsed_parents() {
-        use bevy::ecs::system::SystemState;
         for collapsed in [false, true] {
             let mut world = World::new();
             world.init_resource::<Locals>();
             let scale = if collapsed { Vec3::ZERO } else { Vec3::ONE };
-            let root = world.spawn(Transform::from_scale(scale)).id();
-            let child = world
-                .spawn((Transform::from_xyz(50., 0., 0.), ChildOf(root)))
-                .id();
+            let root = world.spawn_node(Transform::from_scale(scale));
+            let child = world.spawn_node((Transform::from_xyz(50., 0., 0.), ChildOf(root)));
             world
                 .resource_mut::<Locals>()
                 .set_world(child, GlobalTransform::from_translation(Vec3::X * 50.));
@@ -1181,37 +1174,20 @@ mod tests {
                 .with_scale(scale);
             let locals = [(root, next.into())].into();
             let dynamics = [(child, GlobalTransform::from_translation(Vec3::Y * 50.))].into();
-            let mut helper = SystemState::<Helper>::new(&mut world);
-            let endpoints = helper
-                .get(&world)
-                .unwrap()
-                .pose_endpoints(
-                    [root, child].into_iter(),
-                    &locals,
-                    &Locals::default(),
-                    &dynamics,
-                    &BTreeMap::new(),
-                )
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            let mut transforms = SystemState::<
-                ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>,
-            >::new(&mut world);
-            assert_eq!(endpoints[1].space == PoseSpace::World, collapsed);
+            let mut sample = sampler(
+                &mut world,
+                [root, child],
+                ProjectedPose {
+                    locals,
+                    dynamics,
+                    ..default()
+                },
+                Some((1, collapsed)),
+            );
             // Reusing endpoints must not feed a previous rendered pose back into prediction.
             for alpha in [0., 0.25, 0.5, 0.75, 0.999] {
-                apply_poses(
-                    &endpoints,
-                    alpha,
-                    &mut transforms.get_mut(&mut world).unwrap(),
-                    &mut PoseWorkspace::default(),
-                );
-                let position = helper
-                    .get(&world)
-                    .unwrap()
-                    .compute_global_transform(child)
-                    .unwrap()
-                    .translation();
+                sample(&mut world, alpha);
+                let position = world.sampled_globals([child])[0].translation();
                 let expected = if collapsed {
                     (Vec3::X * 50.).lerp(Vec3::Y * 50., alpha)
                 } else {
@@ -1227,20 +1203,13 @@ mod tests {
 
     #[test]
     fn platform_and_child_effect_receive_independent_world_translations() {
-        use bevy::ecs::system::SystemState;
         for scale in [Vec3::ONE, Vec3::new(0., 1., 1.)] {
             let mut app = transform_app();
             let world = app.world_mut();
-            let root = world.spawn(Transform::from_scale(scale)).id();
-            let mut spawn = |parent, z| {
-                world
-                    .spawn((Transform::from_xyz(0., 0., z), ChildOf(parent)))
-                    .id()
-            };
-            let platform = spawn(root, 0.);
-            let effect = spawn(platform, 20.);
-            let child = spawn(effect, 30.);
-            let mesh = spawn(effect, 0.);
+            let root = world.spawn_node(Transform::from_scale(scale));
+            let [platform, effect, child] =
+                world.hierarchy(root, [0., 20., 30.].map(|z| Transform::from_xyz(0., 0., z)));
+            let [mesh] = world.hierarchy(effect, [Transform::IDENTITY]);
             // The platform stays 100 units along world X while the parent turns.
             // The effect releases its offset and its child gains a zero boundary.
             let platform_offset = Vec3::X * 100.;
@@ -1262,30 +1231,16 @@ mod tests {
             .into();
             let mut helper = SystemState::<Helper>::new(world);
             let authored = helper.get(world).unwrap();
-            let guide = authored
-                .predicted_global(effect, &next, &next_offsets, &BTreeMap::new(), None)
-                .unwrap();
-            let endpoints = authored
-                .pose_endpoints(
-                    [root, platform, effect, child].into_iter(),
-                    &next,
-                    &next_offsets,
-                    &[(effect, guide)].into(),
-                    &BTreeMap::new(),
-                )
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap();
-            let mut transforms = SystemState::<
-                ParamSet<(Helper, (Query<&mut Transform>, ResMut<Locals>))>,
-            >::new(world);
-            let mut workspace = PoseWorkspace::default();
+            let mut pose = ProjectedPose {
+                locals: next,
+                adjustments: next_offsets,
+                ..default()
+            };
+            let guide = authored.predicted_global(effect, &pose, None).unwrap();
+            pose.dynamics.insert(effect, guide);
+            let mut sample = sampler(world, [root, platform, effect, child], pose, None);
             for t in [0., 0.5, 1., 0.] {
-                apply_poses(
-                    &endpoints,
-                    t,
-                    &mut transforms.get_mut(world).unwrap(),
-                    &mut workspace,
-                );
+                sample(world, t);
                 world.run_schedule(PostUpdate);
                 let movement = Quat::IDENTITY.slerp(turn, t) * (scale * Vec3::X * (10. * t));
                 let inherited = effect_offset.lerp(platform_offset, t) + Vec3::Z * 20.;
@@ -1296,13 +1251,9 @@ mod tests {
                     inherited,
                     effect_offset * (1. - t) + Vec3::Z * 50.,
                 ];
-                let computed = helper
-                    .get(world)
-                    .unwrap()
-                    .compute_global_transforms(entities)
-                    .unwrap();
+                let computed = world.sampled_globals(entities);
                 for ((entity, pose), offset) in entities.into_iter().zip(computed).zip(offsets) {
-                    assert_eq!(*world.get::<GlobalTransform>(entity).unwrap(), pose);
+                    assert_eq!(world.global_pose(entity), pose);
                     assert!(
                         pose.translation().abs_diff_eq(movement + offset, 0.001),
                         "{} at {t}",
@@ -1312,88 +1263,39 @@ mod tests {
             }
             let driven = GlobalTransform::from_translation(Vec3::new(10., 20., 900.));
             world.resource_mut::<Locals>().set_world(effect, driven);
-            assert_eq!(
-                helper
-                    .get(world)
-                    .unwrap()
-                    .compute_global_transforms([mesh, effect, mesh])
-                    .unwrap(),
-                [driven; 3]
-            );
+            assert_eq!(world.sampled_globals([mesh, effect, mesh]), [driven; 3]);
             // Releasing the controllers restores ordinary propagation.
             app.update();
-            assert_eq!(
-                app.world()
-                    .get::<GlobalTransform>(effect)
-                    .unwrap()
-                    .translation(),
-                Vec3::Z * 20.
-            );
+            assert_eq!(app.global_pose(effect).translation(), Vec3::Z * 20.);
         }
     }
 
     #[test]
     #[ignore = "requires locally cooked Thoda scenery; no devices"]
     fn thoda_platform_and_teleporter_bones_rise_by_the_same_amount() -> anyhow::Result<()> {
-        use resonance_content::{animation::Skeleton, field::document, library::Library};
-        let root = std::path::PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
-        let library = Library::open(&root, &[])?;
-        let key = library.native_key::<document::Definition>(9)?;
-        let (_, field) = document::capture_scene(&mut library.snapshot(), &key, || false)?;
-        let skeleton = Skeleton::from_glb(&std::fs::read(root.join(&field.parts[0].mesh))?)?;
+        let (_, skeleton) = crate::field_test::scenery(9, |_| true)?;
         // The platform and both teleporters must rise together.
         let targets = ["AQU_D03_BASE00", "AQU_D03_PO00", "AQU_D03_PO01"]
             .map(|name| skeleton.bone(name).unwrap());
         assert_eq!(skeleton.bones[targets[1] as usize].parent, Some(targets[0]));
         assert_eq!(skeleton.bones[targets[2] as usize].parent, Some(targets[0]));
         let mut app = transform_app();
-        let actor = app
-            .world_mut()
-            .spawn(
-                Transform::from_rotation(Quat::from_rotation_x(0.5))
-                    .with_scale(Vec3::new(2., 3., 4.)),
-            )
-            .id();
-        let mut entities = Vec::new();
-        for bone in &skeleton.bones {
-            let bind = bone.bind;
-            let parent = bone.parent.map_or(actor, |i| entities[i as usize]);
-            entities.push(
-                app.world_mut()
-                    .spawn((
-                        Transform {
-                            translation: Vec3::from_array(bind.translation),
-                            rotation: Quat::from_array(bind.rotation),
-                            scale: Vec3::from_array(bind.scale),
-                        },
-                        ChildOf(parent),
-                    ))
-                    .id(),
-            );
-        }
-        app.update();
-        let before: Vec<_> = entities
-            .iter()
-            .map(|e| *app.world().get::<GlobalTransform>(*e).unwrap())
-            .collect();
-        let nodes = entities.clone();
-        app.insert_resource(Playback(None)).add_systems(
-            Update,
-            move |frame: Res<Playback>, mut affine: ResMut<Locals>| {
-                for &node in &nodes {
-                    affine.translation_boundary(node);
-                }
-                for target in targets {
-                    affine.translate(
-                        nodes[target as usize],
-                        Vec3::Z * frame.0.unwrap_or_default(),
-                    );
-                }
-            },
+        let actor = app.spawn_node(
+            Transform::from_rotation(Quat::from_rotation_x(0.5)).with_scale(Vec3::new(2., 3., 4.)),
         );
+        let binding = Binding::spawn(app.world_mut(), actor, &skeleton, None);
+        let entities: Vec<_> = binding.0.into_iter().map(|(e, _)| e).collect();
+        app.update();
+        let before: Vec<_> = entities.iter().map(|e| app.global_pose(*e)).collect();
         for height in [600. / 180., 300., 600.] {
-            app.world_mut().resource_mut::<Playback>().0 = Some(height);
-            app.update();
+            let mut offsets = app.edit_resource::<Locals>();
+            for &node in &entities {
+                offsets.translation_boundary(node);
+            }
+            for target in targets {
+                offsets.translate(entities[target as usize], Vec3::Z * height);
+            }
+            app.world_mut().run_schedule(PostUpdate);
             for (i, &entity) in entities.iter().enumerate() {
                 let expected = before[i].translation()
                     + if targets.contains(&(i as u16)) {
@@ -1401,11 +1303,7 @@ mod tests {
                     } else {
                         Vec3::ZERO
                     };
-                let actual = app
-                    .world()
-                    .get::<GlobalTransform>(entity)
-                    .unwrap()
-                    .translation();
+                let actual = app.global_pose(entity).translation();
                 assert!(
                     actual.distance(expected) < 0.001,
                     "{}: {actual:?} != {expected:?}",
@@ -1418,45 +1316,29 @@ mod tests {
 
     #[test]
     fn world_pose_survives_collapsed_parent_and_restores_after_release() {
-        use bevy::ecs::system::RunSystemOnce;
         let mut app = transform_app();
         let collapsed = Transform::from_scale(Vec3::new(0., 0., 3.));
-        let root = app.world_mut().spawn(collapsed).id();
+        let root = app.spawn_node(collapsed);
         let rest = Transform::from_xyz(1., 2., 3.);
-        let bone = app.world_mut().spawn((rest, ChildOf(root))).id();
         let offset = Transform::from_xyz(4., 5., 6.);
-        let child = app.world_mut().spawn((offset, ChildOf(bone))).id();
+        let [bone, child] = app.hierarchy(root, [rest, offset]);
         // Dynamics can place the bone outside the collapsed parent's Z axis;
         // no local transform under that parent could reproduce this matrix.
         let driven = GlobalTransform::from_translation(Vec3::new(20., 30., 40.));
-        app.add_systems(
-            Update,
-            move |mut locals: ResMut<Locals>, mut once: Local<bool>| {
-                if !*once {
-                    locals.set_world(bone, driven);
-                    *once = true;
-                }
-            },
-        );
-        app.update();
+        app.edit_resource::<Locals>().set_world(bone, driven);
+        app.world_mut().run_schedule(PostUpdate);
         let expected = driven.mul_transform(offset);
-        assert_eq!(
-            *app.world().get::<GlobalTransform>(child).unwrap(),
-            expected
-        );
-        app.world_mut()
-            .run_system_once(move |helper: Helper| {
-                assert_eq!(helper.compute_global_transform(child).unwrap(), expected);
-                assert_eq!(
-                    helper.global_with(child, &BTreeMap::new(), None).unwrap(),
-                    expected
-                );
-            })
-            .unwrap();
-        assert_eq!(*app.world().get::<Transform>(bone).unwrap(), rest);
+        assert_eq!(app.global_pose(child), expected);
+        app.run_once(move |helper: Helper| {
+            resonance_content::observe!(
+                helper.compute_global_transform(child).unwrap() => expected,
+                helper.global_with(child, &BTreeMap::new(), None).unwrap() => expected,
+            );
+        });
+        assert_eq!(*app.component::<Transform>(bone), rest);
         app.update();
         assert_eq!(
-            *app.world().get::<GlobalTransform>(child).unwrap(),
+            app.global_pose(child),
             GlobalTransform::from(collapsed)
                 .mul_transform(rest)
                 .mul_transform(offset)
@@ -1464,7 +1346,7 @@ mod tests {
         app.world_mut().entity_mut(root).insert(Transform::IDENTITY);
         app.update();
         assert_eq!(
-            *app.world().get::<GlobalTransform>(child).unwrap(),
+            app.global_pose(child),
             GlobalTransform::from(rest).mul_transform(offset)
         );
     }
@@ -1474,12 +1356,7 @@ mod tests {
         let entity = Entity::PLACEHOLDER;
         let mut transform = Transform::IDENTITY;
         let mut poses = Locals::default();
-        let matrix = Affine3A::from_cols(
-            Vec3::X.into(),
-            Vec3::new(0.5, 1., 0.).into(),
-            Vec3::Z.into(),
-            Vec3::splat(10.).into(),
-        );
+        let matrix = sheared(Vec3::splat(10.));
         poses.set(entity, &mut transform, Pose::Affine(matrix));
         poses.rotate(entity, &mut transform, Quat::from_rotation_z(1.));
         let rotated = poses.get(entity, transform).global().affine();
@@ -1509,83 +1386,59 @@ mod tests {
                 values,
             })
         }
-        let node = |translations: Vec<[f32; 3]>, rotations, scale| {
+        // Cooked shear is split across two TRS nodes per bone. The second parent
+        // key reverses the y/z components of each quaternion.
+        let track = |bone, translations: Vec<[f32; 3]>, scale, parent, child| {
             let count = translations.len();
-            std::sync::Arc::new(NodeTrack {
-                translation: stepped(translations),
-                rotation: stepped(rotations),
-                scale: stepped(vec![scale; count]),
-                ..NodeTrack::new(default())
-            })
+            let node = |values, [x, y, z, w]: [f32; 4], scale| {
+                let keys = [[x, y, z, w], [x, -y, -z, w]];
+                std::sync::Arc::new(NodeTrack {
+                    translation: stepped(values),
+                    rotation: stepped(keys[..count].to_vec()),
+                    scale: stepped(vec![scale; count]),
+                    ..NodeTrack::new(default())
+                })
+            };
+            Track {
+                bone,
+                nodes: vec![
+                    node(translations, parent, scale),
+                    node(vec![[0.; 3]; count], child, [1.; 3]),
+                ],
+            }
         };
         let motion = Motion {
             duration_frames: 2.,
             tracks: vec![
-                Track {
-                    bone: 0,
-                    nodes: vec![
-                        node(
-                            vec![[3., 4., 5.], [6., 7., 8.]],
-                            vec![
-                                [0.668_619, 0.230_105_71, 0.230_105_71, 0.668_619],
-                                [0.668_619, -0.230_105_71, -0.230_105_71, 0.668_619],
-                            ],
-                            [1.280_776_4, 1., 0.780_776_4],
-                        ),
-                        node(
-                            vec![[0.; 3]; 2],
-                            vec![
-                                [-0.635_494_35, -0.310_075_7, -0.310_075_7, 0.635_494_35],
-                                [-0.635_494_35, 0.310_075_7, 0.310_075_7, 0.635_494_35],
-                            ],
-                            [1.; 3],
-                        ),
-                    ],
-                },
-                Track {
-                    bone: 1,
-                    nodes: vec![
-                        node(
-                            vec![[1., 2., 3.]],
-                            vec![[-0.286_790_28, 0.646_336_85, 0.646_336_85, -0.286_790_28]],
-                            [1.104_987_6, 1., 0.904_987_6],
-                        ),
-                        node(
-                            vec![[0.; 3]],
-                            vec![[-0.254_237_8, 0.659_820_56, 0.659_820_56, 0.254_237_8]],
-                            [1.; 3],
-                        ),
-                    ],
-                },
+                track(
+                    0,
+                    vec![[3., 4., 5.], [6., 7., 8.]],
+                    [1.280_776_4, 1., 0.780_776_4],
+                    [0.668_619, 0.230_105_71, 0.230_105_71, 0.668_619],
+                    [-0.635_494_35, -0.310_075_7, -0.310_075_7, 0.635_494_35],
+                ),
+                track(
+                    1,
+                    vec![[1., 2., 3.]],
+                    [1.104_987_6, 1., 0.904_987_6],
+                    [-0.286_790_28, 0.646_336_85, 0.646_336_85, -0.286_790_28],
+                    [-0.254_237_8, 0.659_820_56, 0.659_820_56, 0.254_237_8],
+                ),
             ],
         };
-        let mut skeleton = resonance_content::animation::Skeleton::single("parent");
-        skeleton.bones.push(resonance_content::animation::Bone {
-            name: "child".into(),
-            parent: Some(0),
-            parent_transform: None,
-            shadow_bounds: true,
-            bind: resonance_content::animation::Transform::default(),
-        });
+        let mut skeleton = resonance_content::animation::Skeleton::roots(["parent", "child"]);
+        skeleton.bones[1].parent = Some(0);
         let motion = Motion::decode(&motion.encode(&skeleton).unwrap()).unwrap();
         let mut app = transform_app();
         let parent_pose = Transform::from_xyz(10., 20., 30.)
             .with_scale(Vec3::new(2., 3., 4.))
             .with_rotation(Quat::from_rotation_z(0.4));
-        let root = app.world_mut().spawn(parent_pose).id();
+        let root = app.spawn_node(parent_pose);
         let rest = Transform::from_xyz(2., 4., 6.);
-        let bone = app.world_mut().spawn((rest, ChildOf(root))).id();
-        let nested = app
-            .world_mut()
-            .spawn((Transform::IDENTITY, ChildOf(bone)))
-            .id();
         let child_pose = Transform::from_xyz(2., 3., 4.);
-        let child = app.world_mut().spawn((child_pose, ChildOf(nested))).id();
-        let attachment = app.world_mut().spawn(Transform::IDENTITY).id();
-        let attachment_child = app
-            .world_mut()
-            .spawn((child_pose, ChildOf(attachment)))
-            .id();
+        let [bone, nested, child] = app.hierarchy(root, [rest, Transform::IDENTITY, child_pose]);
+        let attachment = app.spawn_node(Transform::IDENTITY);
+        let attachment_child = app.spawn_node((child_pose, ChildOf(attachment)));
         let offset = Transform::from_xyz(4., 5., 6.);
         let mut clip = Binding(vec![(bone, rest), (nested, Transform::IDENTITY)]).clip();
         let sampled = motion.clone();
@@ -1618,7 +1471,7 @@ mod tests {
                 .chain(),
         );
         for frame in [0.125, 1., 1.75] {
-            app.world_mut().resource_mut::<Playback>().0 = Some(frame);
+            app.edit_resource::<Playback>().0 = Some(frame);
             app.update();
             let matrix = |index: usize| {
                 Affine3A::from_mat4(Mat4::from_cols_array_2d(
@@ -1629,67 +1482,34 @@ mod tests {
             };
             let expected =
                 parent_pose.compute_affine() * matrix(0) * matrix(1) * child_pose.compute_affine();
-            assert!(
-                app.world()
-                    .get::<GlobalTransform>(child)
-                    .unwrap()
-                    .affine()
-                    .abs_diff_eq(expected, 0.0001)
-            );
-            assert!(
-                app.world()
-                    .get::<GlobalTransform>(attachment_child)
-                    .unwrap()
-                    .affine()
-                    .abs_diff_eq(
-                        expected * offset.compute_affine() * child_pose.compute_affine(),
-                        0.0001
-                    )
+            app.expect_global(child, expected);
+            app.expect_global(
+                attachment_child,
+                expected * offset.compute_affine() * child_pose.compute_affine(),
             );
         }
-        app.world_mut().resource_mut::<Playback>().0 = None;
+        app.edit_resource::<Playback>().0 = None;
         app.update();
         let ordinary =
             parent_pose.compute_affine() * rest.compute_affine() * child_pose.compute_affine();
-        assert!(
-            app.world()
-                .get::<GlobalTransform>(child)
-                .unwrap()
-                .affine()
-                .abs_diff_eq(ordinary, 0.0001)
-        );
-        assert_eq!(*app.world().get::<Transform>(bone).unwrap(), rest);
+        app.expect_global(child, ordinary);
+        assert_eq!(*app.component::<Transform>(bone), rest);
     }
 }
 
 #[cfg(test)]
 mod interpolation_tests {
     use super::*;
+    use crate::test_support::TestApp;
     #[test]
     fn skeletons_preserve_local_offsets_through_turns_and_collapsed_parent_scales() {
         use resonance_content::animation::{
-            Bone, Skeleton, Transform as Trs,
+            Skeleton, Transform as Trs,
             pose::{LocalPose, Palette},
         };
         // Children need not precede their parents in the source palette.
-        let skeleton = Skeleton {
-            bones: vec![
-                Bone {
-                    name: "child".into(),
-                    parent: Some(1),
-                    shadow_bounds: true,
-                    parent_transform: None,
-                    bind: Trs::default(),
-                },
-                Bone {
-                    name: "parent".into(),
-                    parent: None,
-                    shadow_bounds: true,
-                    parent_transform: None,
-                    bind: Trs::default(),
-                },
-            ],
-        };
+        let mut skeleton = Skeleton::roots(["child", "parent"]);
+        skeleton.bones[0].parent = Some(1);
         let child = Trs {
             translation: [50., 0., 0.],
             ..Default::default()
@@ -1773,21 +1593,18 @@ mod interpolation_tests {
     fn collapsed_endpoint_borrows_orientation_without_spinning() {
         let rotation = Quat::from_euler(EulerRot::XYZ, 0.3, -0.6, 1.8);
         let pose = |scale| {
-            Pose::Affine(
-                Transform::from_rotation(rotation)
-                    .with_scale(scale)
-                    .compute_affine(),
-            )
+            Pose::Affine(Affine3A::from_scale_rotation_translation(
+                scale,
+                rotation,
+                Vec3::ZERO,
+            ))
         };
-        let pair = PosePair::new(pose(Vec3::ZERO), pose(Vec3::new(0.1, 3., 2.)));
+        let size = Vec3::new(0.1, 3., 2.);
+        let pair = PosePair::new(pose(Vec3::ZERO), pose(size));
         for alpha in [0.1, 0.5, 0.9] {
-            let expected = pose(Vec3::new(0.1, 3., 2.) * alpha).global().affine();
-            assert!(
-                pair.sample(alpha)
-                    .global()
-                    .affine()
-                    .abs_diff_eq(expected, 0.00001)
-            );
+            let expected = pose(size * alpha).global().affine();
+            let actual = pair.sample(alpha).global().affine();
+            assert!(actual.abs_diff_eq(expected, 0.00001), "{alpha}: {actual:?}");
         }
     }
     #[test]
@@ -1802,71 +1619,44 @@ mod interpolation_tests {
             translation: matrix.translation + bevy::math::Vec3A::Z,
             ..matrix
         });
+        let still = PosePair::new(pose, pose);
+        let moved = PosePair::new(pose, translated);
         for alpha in [0.01, 0.25, 0.5, 0.9, 0.99] {
-            assert_eq!(PosePair::new(pose, pose).sample(alpha), pose);
-            assert_eq!(
-                PosePair::new(pose, translated)
-                    .sample(alpha)
-                    .global()
-                    .affine()
-                    .matrix3,
-                matrix.matrix3
-            );
+            resonance_content::observe! { format_args!("stationary basis at {alpha}");
+                still.sample(alpha) => pose;
+                moved.sample(alpha).global().affine().matrix3 => matrix.matrix3;
+            }
         }
     }
     #[test]
     fn predicted_solver_poses_respect_independent_translation_boundaries() {
-        use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
-        let parent = world.spawn(Transform::IDENTITY).id();
-        let child = world
-            .spawn((Transform::from_xyz(0., 0., 10.), ChildOf(parent)))
-            .id();
-        world
-            .run_system_once(move |helper: Helper| {
-                let mut adjustments = Locals::default();
-                adjustments.translate(parent, Vec3::Z * 600.);
-                adjustments.translation_boundary(child);
-                let overrides =
-                    [(parent, GlobalTransform::from_translation(Vec3::Z * 900.))].into();
-                let locals = BTreeMap::new();
-                for order in [[parent, child], [child, parent]] {
-                    let mut cache = EntityHashMap::default();
-                    for entity in order {
-                        assert_eq!(
-                            helper
-                                .predicted_global(
-                                    entity,
-                                    &locals,
-                                    &adjustments,
-                                    &overrides,
-                                    Some(&mut cache)
-                                )
-                                .unwrap(),
-                            helper
-                                .predicted_global(entity, &locals, &adjustments, &overrides, None)
-                                .unwrap(),
-                        );
-                    }
+        let parent = world.spawn_node(Transform::IDENTITY);
+        let child = world.spawn_node((Transform::from_xyz(0., 0., 10.), ChildOf(parent)));
+        world.run_once(move |helper: Helper| {
+            let mut adjustments = Locals::default();
+            adjustments.translate(parent, Vec3::Z * 600.);
+            adjustments.translation_boundary(child);
+            let mut pose = ProjectedPose {
+                adjustments,
+                ..default()
+            };
+            pose.dynamics
+                .insert(parent, GlobalTransform::from_translation(Vec3::Z * 900.));
+            let sample = |entity, cache: Option<&mut Worlds>| {
+                helper.predicted_global(entity, &pose, cache).unwrap()
+            };
+            for order in [[parent, child], [child, parent]] {
+                let mut cache = Worlds::default();
+                for entity in order {
+                    assert_eq!(sample(entity, Some(&mut cache)), sample(entity, None));
                 }
-                assert_eq!(
-                    helper
-                        .predicted_global(parent, &locals, &adjustments, &overrides, None)
-                        .unwrap()
-                        .translation()
-                        .z,
-                    900.
-                );
-                assert_eq!(
-                    helper
-                        .predicted_global(child, &locals, &adjustments, &overrides, None)
-                        .unwrap()
-                        .translation()
-                        .z,
-                    310.
-                );
-            })
-            .unwrap();
+            }
+            resonance_content::observe! {
+                sample(parent, None).translation().z => 900.,
+                sample(child, None).translation().z => 310.,
+            }
+        });
     }
 
     #[test]

@@ -4,8 +4,7 @@ use resonance_content::menu_data::SYNOPSIS_MONTHS;
 
 menu_reads! {
     synopsis::count() -> I32 => |h| { h.page(Page::Synopsis)?.synopsis_count() as i32 };
-    synopsis::entry(row: usize) => |h, t| {
-        let menu = h.page(Page::Synopsis)?;
+    synopsis::entry(row: usize) => |menu = page(Page::Synopsis), t| {
         let (entry, record) = menu.synopsis_entry_at(row).script()?;
         let date = record.recorded_at
             .and_then(|stamp| time::OffsetDateTime::from_unix_timestamp(stamp).ok());
@@ -39,7 +38,7 @@ menu_api! {
         let count = match h.menu.synopsis_entry_at(row) {
             Ok((entry, record)) => entry.lines(record.value).len() as i32,
             Err(error) => {
-                h.require_update()?;
+                h.updating()?;
                 h.menu.report_failure("Synopsis is unavailable", error);
                 -1
             }

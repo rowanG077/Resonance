@@ -49,10 +49,7 @@ impl Kind {
             return Ok((Self::Media(entry.clone()), key.into()));
         }
         if key.contains('#') {
-            ensure!(
-                name == key && key.starts_with(Effect::ROOT),
-                "unknown media {name}"
-            );
+            requirements!("unknown media {name}" => name == key, key.starts_with(Effect::ROOT));
             let bank = library.resource_entry(Effect::FAMILY, key)?;
             return Ok((Self::Program, bank));
         }
@@ -80,7 +77,7 @@ pub fn list(root: &Path, mods: &[PathBuf]) -> Result<BTreeSet<String>> {
     let english = Language::English.name();
     let library = inputs.select(Some((english, english)))?;
     for (name, file) in &library.index.files {
-        if public(name) && (file.layer.is_some() || file.resolved.is_some()) {
+        if public(name) && (file.layer.is_some() || file.document.is_some()) {
             names.insert(name.clone());
         }
     }
@@ -114,11 +111,10 @@ impl Asset {
             (Some(id), path) if !path.ends_with(".messages") => (Some(id), path),
             _ => (None, name),
         };
-        ensure!(
-            public(key)
-                && !(language.is_some()
-                    && (key.ends_with(".sym") || key.starts_with("localization/"))),
-            "{name} is a layer input. Choose a public asset from assets list"
+        requirements!("{name} is a layer input. Choose a public asset from assets list" =>
+            public(key),
+            !(language.is_some()
+                && (key.ends_with(".sym") || key.starts_with("localization/")))
         );
         let english = Language::English.name();
         let audio = localization::audio_resource(key);

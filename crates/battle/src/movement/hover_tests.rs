@@ -8,10 +8,8 @@ fn hovering_battle() -> Battle {
     let mut ghost = actor(Side::Enemy);
     ghost.movement.flying = true;
     ghost.movement.hover_height = 50.;
-    let prepared = prepared(vec![actor(Side::Party), ghost], 1);
-    prepared
-        .with_hover_bobbing(vec![ActorId(1)])
-        .unwrap()
+    ghost.movement.hover.bobbing = true;
+    prepared(vec![actor(Side::Party), ghost], 1)
         .finish()
         .unwrap()
 }

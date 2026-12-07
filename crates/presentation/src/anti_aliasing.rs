@@ -201,6 +201,7 @@ fn configure_cameras(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
     #[test]
     fn unsupported_gpu_modes_are_hidden_and_fall_back_safely() {
         let caps = AntiAliasingCapabilities(
@@ -230,35 +231,25 @@ mod tests {
     #[test]
     #[ignore = "requires current cooked assets and a GPU; renders the production field/refraction pipeline"]
     fn spatial_aa_renders_a_cooked_field_with_refraction_depth() -> anyhow::Result<()> {
-        use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
-        let root = crate::test_support::installed_assets()?;
-        let library = Library::open(&root, &[])?;
-        let mut snapshot = library.snapshot();
-        let diagnostics = Diagnostics::new(true);
-        resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-        let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
+        let install = crate::test_support::Install::new()?;
+        let (files, _) = crate::test_support::capture(&install.base, |snapshot, diagnostics| {
+            resonance_content::preparation::gameplay(snapshot, diagnostics, &|| false)
+        })?;
         let checkpoint = crate::test_support::field_checkpoint(&files)?;
-        let work = tempfile::tempdir()?;
-        let save = work.path().join("checkpoint.json");
-        crate::saves::prepare_checkpoint_fixture(&library, checkpoint, &save)?;
         let output = std::env::var_os("RESONANCE_AA_CAPTURE")
             .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| work.path().join("msaa-field.png"));
-        let mut options = crate::test_support::run_options(root);
-        options.capture = Some(output.clone());
-        options.saves.directory = Some(work.path().join("slots"));
-        options.saves.load = Some(save);
+            .unwrap_or_else(|| install.path("msaa-field.png"));
+        let options = install.checkpoint_options(checkpoint, output.clone())?;
         let (mut app, _) = crate::build_app_with_display(options, crate::Resolution::default())?;
         let selected = std::env::var("RESONANCE_AA_MODE")
             .ok()
             .map(|mode| serde_json::from_value(serde_json::Value::String(mode)))
             .transpose()?
             .unwrap_or(AntiAliasing::Msaa4);
-        app.world_mut().resource_mut::<AntiAliasingSettings>().0 = selected;
+        app.edit_resource::<AntiAliasingSettings>().0 = selected;
         crate::test_support::gpu::warm_field(&mut app, 1)?;
         anyhow::ensure!(
-            app.world()
-                .resource::<AntiAliasingCapabilities>()
+            app.read_resource::<AntiAliasingCapabilities>()
                 .supports(selected),
             "requested AA mode {selected:?} is not supported by the selected adapter"
         );
@@ -279,61 +270,50 @@ mod tests {
         let warm_target = RenderTarget::Image(
             Handle::<Image>::from(bevy::asset::uuid::Uuid::from_u128(1)).into(),
         );
-        let scene = app
-            .world_mut()
-            .spawn((Camera3d::default(), target.clone(), Msaa::Off))
-            .id();
-        let ui = app
-            .world_mut()
-            .spawn((Camera2d, target.clone(), Msaa::Off))
-            .id();
-        let output = app.world_mut().spawn((Camera2d, Msaa::Off)).id();
-        let overlay = app
-            .world_mut()
-            .spawn((Camera2d, warm_target, Msaa::Off, SceneMsaa))
-            .id();
+        let scene = app.spawn_node((Camera3d::default(), target.clone(), Msaa::Off));
+        let ui = app.spawn_node((Camera2d, target.clone(), Msaa::Off));
+        let output = app.spawn_node((Camera2d, Msaa::Off));
+        let overlay = app.spawn_node((Camera2d, warm_target, Msaa::Off, SceneMsaa));
         let mut masks = app
             .world_mut()
             .query_filtered::<Entity, With<crate::native::ShadowCamera>>();
         for choice in AntiAliasing::ALL.into_iter().chain([AntiAliasing::Off]) {
-            app.world_mut().resource_mut::<AntiAliasingSettings>().0 = choice;
+            app.edit_resource::<AntiAliasingSettings>().0 = choice;
             app.update();
             let mask = masks.single(app.world()).unwrap();
-            assert_eq!(
-                app.world().get::<Msaa>(scene).unwrap().samples(),
-                choice.samples()
-            );
-            assert_eq!(app.world().get::<Msaa>(ui), app.world().get::<Msaa>(scene));
-            assert_eq!(app.world().get::<Msaa>(output), Some(&Msaa::Off));
-            assert!(app.world().get::<Smaa>(scene).copied() == Smaa::new(choice));
-            assert!(app.world().get::<Smaa>(ui).is_none());
-            assert!(app.world().get::<Smaa>(output).is_none());
+            let world = app.world();
+            let samples = app.component::<Msaa>(scene);
+            assert_eq!(samples.samples(), choice.samples());
+            assert_eq!(world.get::<Msaa>(output), Some(&Msaa::Off));
+            for camera in [ui, mask, overlay] {
+                assert_eq!(
+                    world.get::<Msaa>(camera),
+                    Some(samples),
+                    "{choice:?} camera {camera:?} must use the scene's pipeline"
+                );
+            }
+            assert!(world.get::<Smaa>(scene).copied() == Smaa::new(choice));
+            for camera in [ui, output, overlay, mask] {
+                assert!(
+                    world.get::<Smaa>(camera).is_none(),
+                    "{choice:?} camera {camera:?}"
+                );
+            }
             assert!(
-                app.world()
+                world
                     .get::<bevy::render::camera::TemporalJitter>(scene)
                     .is_none()
             );
-            assert!(app.world().get::<Smaa>(overlay).is_none());
-            assert!(app.world().get::<Smaa>(mask).is_none());
-            assert_eq!(
-                app.world().get::<Msaa>(mask),
-                app.world().get::<Msaa>(scene)
-            );
-            assert_eq!(
-                app.world().get::<Msaa>(overlay),
-                app.world().get::<Msaa>(scene),
-                "{choice:?}: warmup must use the scene's pipeline"
-            );
         }
-        app.world_mut().resource_mut::<AntiAliasingSettings>().0 = AntiAliasing::Msaa4;
-        let preview = app.world_mut().spawn((Camera3d::default(), Msaa::Off)).id();
+        app.edit_resource::<AntiAliasingSettings>().0 = AntiAliasing::Msaa4;
+        let preview = app.spawn_node((Camera3d::default(), Msaa::Off));
         app.update();
         assert!(app.world().get::<Smaa>(preview).is_none());
         assert_eq!(app.world().get::<Msaa>(preview), Some(&Msaa::Sample4));
 
         // Restarting on an adapter without MSAA must configure every scene/UI
         // camera with one sample and apply the spatial fallback.
-        app.world_mut().resource_mut::<AntiAliasingCapabilities>().0 = AntiAliasing::ALL
+        app.edit_resource::<AntiAliasingCapabilities>().0 = AntiAliasing::ALL
             .into_iter()
             .filter(|mode| mode.samples() == 1)
             .collect();
@@ -343,7 +323,7 @@ mod tests {
             AntiAliasing::Msaa8,
             AntiAliasing::SmaaS2x,
         ] {
-            app.world_mut().resource_mut::<AntiAliasingSettings>().0 = choice;
+            app.edit_resource::<AntiAliasingSettings>().0 = choice;
             app.update();
             for entity in [scene, preview] {
                 assert_eq!(app.world().get::<Msaa>(entity), Some(&Msaa::Off));

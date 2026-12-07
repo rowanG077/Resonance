@@ -2,7 +2,9 @@
 use super::{
     DONE, NativeHost, NativeResult, Reply, ResourceLibrary, Wait, answer, exchange, require,
 };
-use crate::party::{Member, Party};
+use crate::ScriptResult;
+use crate::party::{EquipSource, Member, Party};
+use resonance_content::field::document::{ModelKey, ResourceSelection};
 use resonance_content::resources::{Key, Resource};
 use resonance_content::session::SessionData;
 use resonance_content::{
@@ -70,6 +72,30 @@ impl ResourceLibrary {
     }
 }
 
+impl crate::GameWorld {
+    /// Costume changes may suspend on a model load, or use the prepared
+    /// scene as a closed set. Field setup can prepare the whole wardrobe.
+    pub(crate) fn prepare_model(
+        &mut self,
+        resources: &ResourceLibrary,
+        model: ModelKey,
+        allow_load: bool,
+    ) -> Result<Option<crate::Operation>, String> {
+        if resources.prepared_model(&model)?.is_some() {
+            return Ok(None);
+        }
+        require(
+            allow_load,
+            "selected costume model is not prepared for this scene",
+        )?;
+        let selection = ResourceSelection::Model {
+            model,
+            binding: None,
+        };
+        self.request_resource(selection, None).map(Some)
+    }
+}
+
 impl NativeHost<'_> {
     pub(super) fn party_property(
         &mut self,
@@ -103,11 +129,7 @@ impl NativeHost<'_> {
             Tp => signed_word(&mut member.tp),
             Level if value.is_none() => i32::from(member.level),
             Luck => {
-                let menu = self
-                    .resources
-                    .menu_data
-                    .as_ref()
-                    .ok_or("menu data is not cooked")?;
+                let menu = self.resources.rules().ok_or("menu data is not cooked")?;
                 i32::from(member.stats(menu).luck)
             }
             RerollLuck if value.is_some() && live => {
@@ -196,10 +218,7 @@ impl NativeHost<'_> {
             let index = a.member(p)?;
             let member = &mut p.members[index];
             let previous = resource(Some(&member.title));
-            if !a
-                .scalar(1)
-                .is_ok_and(|value| value <= TitleSelection::Query.raw())
-            {
+            if !a.scalar(1).is_ok_and(|value| value <= TitleSelection::Query.raw()) {
                 let key = a.key::<titles::Entry>(1)?;
                 require(
                     h.resources.entry(&key)?.character == member.character,
@@ -249,45 +268,32 @@ impl NativeHost<'_> {
             }
             let resources = h.resources;
             let selected = resources.costume(&owner, &a.values[1])?;
-            let visible = h
-                .world
-                .actors
-                .values()
-                .any(|actor| actor.party_member && actor.character.as_ref() == Some(&owner));
+            let visible = h.world.actors.values().any(|actor| {
+                actor.party_member && actor.character.as_ref() == Some(&owner)
+            });
             if visible || resources.dynamic_resources {
                 let model = selected
                     .field_model(resources.namespace()?)
-                    .map_err(|e| e.to_string())?;
+                    .script()?;
                 require(
                     model.is_some() || !visible,
                     "selected costume has no declared field model",
                 )?;
-                if let Some(model) = model {
-                    use resonance_content::field::document::ResourceSelection;
-                    let selection = ResourceSelection::Model {
-                        model,
-                        binding: None,
-                    };
-                    if resources.selection(&selection)?.is_none() {
-                        require(
-                            resources.dynamic_resources,
-                            "selected costume model is not prepared for this scene",
-                        )?;
-                        let operation = h
-                            .world
-                            .request_resource(selection, crate::ResourceAction::Prepare)?;
-                        return h.suspend(Wait::CostumeChange {
-                            operation,
-                            character: owner,
-                            previous,
-                            selected,
-                        });
-                    }
+                if let Some(model) = model
+                    && let Some(operation) =
+                        h.world.prepare_model(resources, model, resources.dynamic_resources)?
+                {
+                    return h.suspend(Wait::CostumeChange {
+                        operation,
+                        character: owner,
+                        previous,
+                        selected,
+                    });
                 }
             }
             h.world
                 .change_costume(resources, &owner, &previous, selected)
-                .map_err(|e| e.to_string())?;
+                .script()?;
             Ok(resource(Some(&previous)))
         };
         GetRingTimer(h, p, _) => answer(p.travel.ring_timer as i32);
@@ -400,7 +406,7 @@ impl NativeHost<'_> {
             if op == NativeCall::ChangeItemCount {
                 answer(p.change_item(a.data, &key, a.scalar(1)?)?)
             } else {
-                answer(p.items.get(&key).copied().unwrap_or(0))
+                answer(p.item_count(&key))
             }
         };
         IsTreasureOpened | MarkTreasureOpened(h, p, a, op) {
@@ -418,13 +424,15 @@ impl NativeHost<'_> {
         };
         EquipItem(h, p, a) {
             if a.values[1] != Scalar(0) {
-                p.equip(a.data, a.member(p)?, &h.resources.item(&a.values[1])?)?;
+                let member = a.member(p)?;
+                let item = h.resources.item(&a.values[1])?;
+                p.equip(a.data, member, &item, EquipSource::Scenario).script()?;
             }
         }
         UnequipItem(h, p, a) {
             let index = a.member(p)?;
             let slot = usize::try_from(a.scalar(1)?).map_err(|_| "invalid equipment slot")?;
-            p.unequip(a.data, index, slot)?;
+            p.equip_slot(a.data, index, slot, None).script()?;
         }
         LearnTechnique | HasTechnique | ForgetTechnique(h, p, a, op) {
             let key = a.key::<artes::Entry>(1)?;
@@ -498,12 +506,7 @@ impl NativeHost<'_> {
                 }
                 n => u8::try_from(n).map_err(|_| "invalid target level")?,
             };
-            let growth = h
-                .resources
-                .menu_data
-                .as_ref()
-                .and_then(|menu| menu.titles.get(&member.title))
-                .map(|title| title.growth);
+            let growth = a.data.rules.titles.get(&member.title).map(|title| title.growth);
             p.raise_level(a.data, index, level, growth, || {
                 h.world.gameplay_random.next_u32()
             })?;
@@ -515,7 +518,7 @@ impl NativeHost<'_> {
             let next = a.scalar(1)?;
             let rules = &mut p.battle_rules;
             match rule {
-                Modifiers => answer(p.exchange_battle_flags(next).map_err(|e| e.to_string())?),
+                Modifiers => answer(p.exchange_battle_flags(next).script()?),
                 DisabledCommands => answer(replace(&mut rules.disabled_commands, next as u8)),
                 Coliseum => answer(replace(&mut rules.coliseum, next != 0)),
                 AttackPercent => answer(replace(&mut rules.attack_adjustment, next as i8)),
@@ -614,20 +617,13 @@ impl NativeHost<'_> {
                 StartNewGamePlus => {
                     h.world
                         .start_new_game_plus(memory, a.data)
-                        .map_err(|e| e.to_string())?;
+                        .script()?;
                     answer(0)
                 }
-                RecordGameClear => {
-                    let menu = h
-                        .resources
-                        .menu_data
-                        .as_ref()
-                        .ok_or("Grade Shop is not cooked")?;
-                    answer(
-                        p.record_clear(&menu.grade_shop)
-                            .map_err(|e| e.to_string())?,
-                    )
-                }
+                RecordGameClear => answer(
+                    p.record_clear(&a.data.rules.grade_shop)
+                        .script()?,
+                ),
                 GameClearCount => answer(p.game_clears),
                 MenuDisabled => {
                     let previous = h.world.menu_blocked();

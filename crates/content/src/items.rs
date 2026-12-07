@@ -1,12 +1,10 @@
 //! Item rules, media and captions owned by their resource directory.
 use crate::{
     diagnostics::Diagnostics,
-    menu_data::{self, EquipmentProperties, Item, ItemText, ItemUse},
-    session::ItemDefinition,
+    menu_data::{self, EquipmentProperties, ItemText},
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use std::collections::BTreeMap;
 mod format;
 pub use format::*;
 mod descriptions;
@@ -40,7 +38,10 @@ pub struct Entry {
     pub field_usable: bool,
     pub battle_usable: bool,
     pub view: Option<menu_data::ItemView>,
-    pub stats: BTreeMap<Statistic, i16>,
+    /// Slash, thrust, defense, intelligence, accuracy, evasion and luck.
+    pub equipment_stats: [i16; 7],
+    /// Break inventory sort ties. Defaults to the first matching native binding.
+    pub native_order: Option<u32>,
     pub properties: EquipmentProperties,
     pub price: u32,
     pub transforms_to: Option<Key>,
@@ -78,22 +79,11 @@ pub enum BattleUse {
     },
     FullRecovery,
     Revive,
-    Cure,
-    CureAll,
-    AntiMagic,
-    Flare,
-    Guard,
-    Acuity,
-    PhysicalAilmentGuard,
-    MagicalAilmentGuard,
-    PhysicalBarrier {
-        persistent: bool,
+    Cure {
+        scope: crate::battle_conditions::Cure,
     },
-    MagicalBarrier {
-        persistent: bool,
-    },
-    Quartz {
-        element: menu_data::Element,
+    Grant {
+        buff: crate::battle_conditions::Buff,
     },
     Scan,
     AllDivide,
@@ -107,6 +97,20 @@ pub enum BattleUse {
     },
 }
 
+impl BattleUse {
+    /// Party-wide and field effects use the item user's slot for targeting.
+    pub fn targets_user(self) -> bool {
+        matches!(
+            self,
+            Self::Recover { party: true, .. }
+                | Self::AllDivide
+                | Self::AllMultiply
+                | Self::UnisonGauge
+                | Self::Hourglass
+        )
+    }
+}
+
 impl crate::menu::Captioned for Entry {
     type Caption = ItemText;
     const CAPTION_KIND: &'static str = "item";
@@ -117,7 +121,6 @@ impl crate::menu::Captioned for Entry {
 
 pub struct Prepared {
     pub menu: menu_data::MenuItems,
-    pub inventory: BTreeMap<Key, ItemDefinition>,
     pub(crate) entries: crate::resources::Catalogue<Entry>,
     pub status: menu_data::StatusData,
     descriptions: crate::resources::Catalogue<Description>,
@@ -129,7 +132,6 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
         .native_priorities::<Entry>("bindings/items.jsonc")?;
     let mut result = Prepared {
         menu: menu_data::MenuItems::new(),
-        inventory: BTreeMap::new(),
         entries: files.catalogue::<Entry>()?.clone(),
         status: Default::default(),
         descriptions: files.catalogue::<Description>()?.clone(),
@@ -144,54 +146,15 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
         );
     }
     for (key, entry) in result.entries.iter() {
-        let category = entry.category;
         if entry.properties.battle_form.is_some() {
-            ensure!(
-                entry.stack_limit == Some(1),
-                "Narikiri Dolls must be unique: {key}"
-            );
+            requirements!("Narikiri Dolls must be unique: {key}" => entry.stack_limit == Some(1));
         }
-        let mut stats = [0; 7];
-        for (&stat, &value) in &entry.stats {
-            stats[stat as usize] = value;
+        let mut item = entry.clone();
+        item.native_order = item.native_order.or_else(|| order.get(key).copied());
+        if !item.field_usable {
+            item.field_use = None;
         }
-        result.menu.insert(
-            key.clone(),
-            Item {
-                category,
-                native_order: order.get(key).copied(),
-                field_usable: entry.field_usable,
-                battle_usable: entry.battle_usable,
-                view: entry.view,
-                equipment_stats: stats,
-                properties: entry.properties.clone(),
-                price: entry.price,
-                transforms_to: entry.transforms_to.clone(),
-                field_use: entry
-                    .field_use
-                    .filter(|_| entry.field_usable)
-                    .map(ItemUse::from),
-                attention: entry.attention,
-                meal_recovery_excluded: entry.meal_recovery_excluded,
-                battle_use: entry.battle_use,
-                icon: entry.icon.clone(),
-                model: entry.model.clone(),
-            },
-        );
-        result.inventory.insert(
-            key.clone(),
-            ItemDefinition {
-                equipment_kind: if entry.properties.battle_form.is_some() {
-                    Some(crate::session::NARIKIRI_KIND)
-                } else {
-                    entry.category.equipment_kind()
-                },
-                allowed_characters: entry.characters.clone(),
-                stack_limit: entry
-                    .stack_limit
-                    .unwrap_or_else(|| crate::session::item_stack_limit(category)),
-            },
-        );
+        result.menu.insert(key.clone(), item);
     }
     Ok(result)
 }

@@ -275,13 +275,17 @@ fn recovery(
 impl super::Artwork {
     pub(super) fn render_numbers(
         &mut self,
-        frame: &BattleFrame,
-        time: super::HudTime,
+        input: super::HudInput,
         commands: &mut super::Commands,
     ) -> Result<()> {
-        let mut floating = self.ui.floating.begin();
-        let mut recovered = self.ui.recovery.begin();
-        let projection = crate::battle::ScreenProjection::new(frame);
+        let mut batches = self.ui.numbers.each_mut().map(super::HudLayer::begin);
+        let [floating, recovered] = &mut batches;
+        let super::HudInput {
+            projection,
+            frame,
+            time,
+            ..
+        } = input;
         for (actor, numbers) in frame.actors.iter().zip(&self.numbers.actors) {
             for hit in &numbers.floating {
                 let camera = projection
@@ -291,7 +295,7 @@ impl super::Artwork {
                     continue;
                 };
                 draw_floating(
-                    &mut floating,
+                    floating,
                     &self.art,
                     hit,
                     actor.side,
@@ -303,7 +307,7 @@ impl super::Artwork {
                 for (row, number) in numbers.recovery.iter().enumerate() {
                     if let Some(number) = number {
                         recovery(
-                            &mut recovered,
+                            recovered,
                             &self.art,
                             number,
                             actor.control_slot.index(),
@@ -314,15 +318,14 @@ impl super::Artwork {
                 }
             }
         }
-        self.ui.floating.upload(floating, commands)?;
-        self.ui.recovery.upload(recovered, commands)?;
-        Ok(())
+        super::layers::upload(&mut self.ui.numbers, batches, commands)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::observe;
 
     #[test]
     fn repeated_hits_keep_four_anchors_and_expire_with_their_animation() {
@@ -330,11 +333,10 @@ mod tests {
         for value in 1..=5 {
             numbers.float(value, NumberStyle::Normal, [value as f32, 50., 0.]);
         }
-        assert_eq!(
-            numbers.floating.iter().map(|n| n.value).collect::<Vec<_>>(),
-            [2, 3, 4, 5]
+        observe!(
+            numbers.floating.iter().map(|n| n.value).collect::<Vec<_>>() => [2, 3, 4, 5],
+            numbers.floating.last().unwrap().origin => [5., 50., 0.],
         );
-        assert_eq!(numbers.floating.last().unwrap().origin, [5., 50., 0.]);
         numbers.advance([50, 25], 0, 0);
         assert!(numbers.floating.iter().all(|n| n.age == 0));
         numbers.advance([50, 25], FLOATING_HOLD, FLOATING_HOLD);
@@ -352,16 +354,12 @@ mod tests {
         numbers.recover(RecoveryKind::Hp, 12, [10., 80., 0.], Side::Party, true);
         numbers.recover(RecoveryKind::Hp, 7, [20., 80., 0.], Side::Party, true);
         numbers.advance([100, 80], 0, 0);
-        assert_eq!(numbers.recovery[0].as_ref().unwrap().value, 19);
-        assert_eq!(
-            numbers.floating.iter().map(|n| n.value).collect::<Vec<_>>(),
-            [12, 7]
+        observe!(
+            numbers.recovery[0].as_ref().unwrap().value => 19,
+            numbers.floating.iter().map(|n| n.value).collect::<Vec<_>>() => [12, 7],
+            numbers.floating[1].origin => [20., 80., 0.],
+            matches!( numbers.floating[1].style, NumberStyle::Recovery(RecoveryKind::Hp) ),
         );
-        assert_eq!(numbers.floating[1].origin, [20., 80., 0.]);
-        assert!(matches!(
-            numbers.floating[1].style,
-            NumberStyle::Recovery(RecoveryKind::Hp)
-        ));
         numbers.advance([40, 30], 10, 10);
         assert_eq!(numbers.trails, [90, 70]);
         numbers.advance([40, 30], 100, 100);
@@ -373,18 +371,16 @@ mod tests {
         numbers.recover(RecoveryKind::Tp, 0, [0.; 3], Side::Enemy, true);
         assert!(numbers.recovery[1].is_none());
         let number = numbers.floating.last().unwrap();
-        assert_eq!(number.value, 0);
-        assert!(matches!(
-            number.style,
-            NumberStyle::Recovery(RecoveryKind::Tp)
-        ));
+        observe!(
+            number.value => 0,
+            matches!( number.style, NumberStyle::Recovery(RecoveryKind::Tp) ),
+        );
 
         let mut frame = super::super::fixtures::frame(1, 0);
         frame.actors[0].tp = 100;
         let mut numbers = Numbers::default();
         numbers.advance(&frame, 1);
-        assert_eq!(numbers.actors[0].vitals, Some([800, 100]));
-        assert_eq!(numbers.actors[0].trails, [0; 2]);
+        observe!(numbers.actors[0].vitals => Some([800, 100]), numbers.actors[0].trails => [0; 2]);
         frame.actors[0].hp = 543;
         frame.actors[0].tp = 66;
         // Menu pause holds feedback lifetimes but permits the counters to settle.

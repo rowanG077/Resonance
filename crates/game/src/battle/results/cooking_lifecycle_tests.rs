@@ -1,7 +1,6 @@
 //! Meals share admission with their prompt and publish one complete result transaction.
-use super::test_support::{Scenario, defeat, native_battle, native_fixture, native_session};
-use super::*;
-use resonance_battle::{Control, Side, conditions::Condition};
+use super::{test_support::*, *};
+use resonance_battle::{Side, conditions::Condition};
 use resonance_content::menu_data::{FoodPreferences, Ingredient};
 use resonance_events::party::{CookingError, Poison, StatBuff};
 
@@ -13,7 +12,7 @@ fn ingredient() -> ItemKey {
 }
 fn meal(party: &mut Party, menus: &mut MenuData) {
     // Use the fixture recipe with its real grade and ingredient projections.
-    let mut cooking = native_session().rules.as_ref().unwrap().cooking.clone();
+    let mut cooking = native_session().rules.cooking.clone();
     for member in &party.members {
         cooking.preferences.insert(
             member.character.clone(),
@@ -44,7 +43,7 @@ fn meal(party: &mut Party, menus: &mut MenuData) {
 fn meal_fixture() -> Result<(Party, MenuData)> {
     let session = super::test_support::reward_session();
     let mut party = Party::new(&session, Default::default())?;
-    let mut menus = native_session().rules.as_deref().unwrap().clone();
+    let mut menus = native_session().rules.as_ref().clone();
     meal(&mut party, &mut menus);
     Ok((party, menus))
 }
@@ -145,23 +144,19 @@ fn meal_admission_and_outcomes_do_not_depend_on_random_seeds() -> Result<()> {
         let dish = attempt
             .cook(&menus, || rolls.next().unwrap_or(0))
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        assert_eq!(dish.success, success);
-        assert_eq!(attempt.cooking.last_success, success);
-        assert_eq!(dish.effects.is_empty(), !has_effects);
-        assert_eq!(attempt.items[&ingredient()], 2);
-        assert_eq!(
-            attempt.members[0].cooking[&recipe()],
-            if success { 1 } else { 2 }
+        observe!("cooking outcome";
+            dish.success => success;
+            attempt.cooking.last_success => success;
+            dish.effects.is_empty() => !has_effects;
+            attempt.items[&ingredient()] => 2;
+            attempt.members[0].cooking[&recipe()] => if success { 1 } else { 2 };
+            attempt.members[0].hp > 1 => has_effects;
+            attempt.members[1].ailments.petrified => !has_effects;
+            attempt.members[1].ailments.poison == Poison::None => has_effects;
+            attempt.members[2].hp > 0 => has_effects;
+            attempt.members[1].queued_buffs.is_empty() => !has_effects;
+            attempt.cooking_chef_index(&menus) => Err(CookingError::Full);
         );
-        assert_eq!(attempt.members[0].hp > 1, has_effects);
-        assert_eq!(attempt.members[1].ailments.petrified, !has_effects);
-        assert_eq!(
-            attempt.members[1].ailments.poison == Poison::None,
-            has_effects
-        );
-        assert_eq!(attempt.members[2].hp > 0, has_effects);
-        assert_eq!(attempt.members[1].queued_buffs.is_empty(), !has_effects);
-        assert_eq!(attempt.cooking_chef_index(&menus), Err(CookingError::Full));
         assert_eq!(
             attempt
                 .cook(&menus, || panic!("second meal drew randomness"))
@@ -175,42 +170,35 @@ fn meal_admission_and_outcomes_do_not_depend_on_random_seeds() -> Result<()> {
 
 #[test]
 fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
+    let mut native = Native::new(&[1, 2, 3])?;
+    meal(&mut native.party, &mut native.menus);
+    // A practiced, lucky chef guarantees success without fixing a random sequence.
+    native.party.members[0].cooking.insert(recipe(), 6);
+    native.party.members[0].luck = 200;
+    native.party.members[0].base_stats[1] = 250;
     let Scenario {
         mut candidate,
         mut battle,
         field,
         ..
-    } = native_fixture(
-        &[1, 2, 3],
-        |party, _, menus| {
-            meal(party, menus);
-            // A practiced, lucky chef guarantees success without fixing a random sequence.
-            party.members[0].cooking.insert(recipe(), 6);
-            party.members[0].luck = 200;
-            party.members[0].base_stats[1] = 250;
-            Ok(())
-        },
-        |mut actors, _| {
-            defeat(&mut actors, Side::Enemy);
-            actors[2].availability = ActorAvailability::Absent;
-            // Combat-only conditions must not become persistent meal effects.
-            actors[0].conditions = resonance_battle::conditions::Conditions::new(
-                resonance_battle::conditions::Layers {
-                    base: Condition::Flare.into(),
-                    intrinsic: Condition::Guard.into(),
-                    ..Default::default()
-                },
-            );
-            native_battle(actors)
-        },
-    )?;
+    } = native.stage(|actors, _| {
+        defeat(actors, Side::Enemy);
+        actors[2].availability = ActorAvailability::Absent;
+        // Combat-only conditions must not become persistent meal effects.
+        actors[0].conditions =
+            resonance_battle::conditions::Conditions::new(resonance_battle::conditions::Layers {
+                base: Condition::Flare.into(),
+                intrinsic: Condition::Guard.into(),
+                ..Default::default()
+            });
+    })?;
     assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
     battle.retire_combat()?;
     let (chef, character) = candidate.setup.actors[0].clone();
     candidate.select_leader(None);
     candidate.prepare_results(&mut battle)?;
     assert_eq!(candidate.party.members[0].tp, 20);
-    assert_eq!(battle.actors()[chef.index()].tp, 20);
+    assert_eq!(battle.actors()[chef].tp, 20);
     assert_eq!(
         candidate
             .results
@@ -248,7 +236,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     assert_eq!(candidate.party.items[&ingredient()], 2);
     assert_eq!(candidate.party.members[0].overlimit, 5);
     assert!(candidate.party.members[0].tp > 20);
-    assert_eq!(battle.actors()[chef.index()].overlimit.saved_percent(), 5);
+    assert_eq!(battle.actors()[chef].overlimit.saved_percent(), 5);
     let results = candidate.results.as_ref().unwrap();
     assert_eq!(&results.notices[..notices.len()], notices);
     assert_eq!(
@@ -261,7 +249,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     );
     assert_eq!(results.cook_prompt, None);
     for (id, character) in &candidate.setup.actors {
-        let actor = &battle.actors()[id.index()];
+        let actor = &battle.actors()[id];
         let member = candidate
             .party
             .member(character)
@@ -281,7 +269,7 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
         assert!(member.queued_buffs.contains(&StatBuff::AttackUp));
     }
     assert!(
-        !battle.actors()[chef.index()]
+        !battle.actors()[chef]
             .conditions
             .effective()
             .intersects(ConditionSet::of(&[Condition::Flare, Condition::Guard]))
@@ -297,7 +285,6 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     assert_eq!(candidate.results.as_ref().unwrap().notices, notices);
     assert_eq!(serde_json::to_value(&field)?, field_before);
 
-    let menus = candidate.menus.clone();
     let session = candidate.session.clone();
     candidate.accept_victory()?;
     let outcome = battle.finish_result()?.outcome.context("missing result")?;
@@ -307,8 +294,8 @@ fn result_meal_publishes_once_after_all_recipients_are_ready() -> Result<()> {
     assert!(completed.party.cooking.full);
     assert_eq!(completed.party.members[0].cooking[&recipe()], 7);
     let member = &completed.party.members[1];
-    let loadout = super::super::party::loadout(&menus, member, &session)?;
-    let next = super::super::party::actor(&loadout, member, Control::Manual, [0.; 3], 0.)?;
+    let loadout = super::super::party::loadout(member, &session)?;
+    let next = loadout.standing(member)?;
     assert!(next.hp > 0 && !next.is_petrified());
     assert!(next.conditions.base().contains(Condition::AttackUp));
     assert_eq!(member.ailments.poison, Poison::None);

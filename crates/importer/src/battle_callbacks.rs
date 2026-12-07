@@ -1,5 +1,6 @@
 //! Executable-owned launch callbacks normalized to ordinary martial events.
-use crate::{package::scene_member, prelude::*};
+use crate::{battle_party_native::HitRules, package::scene_member, prelude::*};
+use resonance_content::battle_action::Command as Op;
 use resonance_content::{
     battle_action::ActionHit,
     battle_martial::{Attack, Presentation, gameplay_tick},
@@ -7,10 +8,35 @@ use resonance_content::{
     battle_projectile::{DamageKind, Projectile, ProjectileOrigin},
 };
 use schedule::Callback;
+pub(crate) use schedule::calls;
 mod finishers;
 mod guardian_field;
 mod schedule;
 mod seals;
+
+/// Read an immediate only after matching the complete instruction and
+/// claiming its full encoded width from initialized image data.
+#[derive(Clone, Copy)]
+pub(crate) struct Instructions<'a>(pub &'a PeImage, pub &'static str);
+
+impl Instructions<'_> {
+    pub fn operand<const N: usize>(self, at: u32, opcode: &[u8]) -> Result<[u8; N]> {
+        let bytes = self.0.slice(at, opcode.len() + N)?;
+        let value = bytes
+            .strip_prefix(opcode)
+            .with_context(|| format!("{} changed at {at:#x}", self.1))?;
+        Ok(value.try_into()?)
+    }
+
+    pub fn byte(self, at: u32, opcode: &[u8]) -> Result<u8> {
+        let [value] = self.operand(at, opcode)?;
+        Ok(value)
+    }
+
+    pub fn word(self, at: u32, opcode: &[u8]) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.operand(at, opcode)?))
+    }
+}
 
 /// Steam takes the upper 32 bits of the product before the final right shift.
 pub(crate) fn luck_divisor(multiplier: u32, shift: u8) -> Result<u16> {
@@ -143,7 +169,8 @@ pub(crate) fn enemy_finisher(
     for (_, event) in &attack.events {
         let at = match event {
             Event::EmitProjectile { .. } => ages.next().context("extra finisher projectile")?.age,
-            Event::TransitionProtection(_) | Event::ActionScene { .. } => 0,
+            Event::Command(Op::TransitionProtection(_))
+            | Event::Command(Op::ActionScene { .. }) => 0,
             _ => continue,
         };
         events.push((at, callback(event.clone())));
@@ -195,33 +222,37 @@ pub(crate) fn enemy_finisher(
 pub(crate) fn attach(
     source: &Source,
     member: u16,
-    bytes: &[u8],
+    mut rules: HitRules<'_>,
     projectiles: &[u8],
     attack: &mut Attack,
+    holds: &[(u16, u8)],
 ) -> Result<()> {
-    let image = source.executable.as_ref();
+    // A callback addresses the stored hit table directly, without the
+    // variant stream's alias for martial effects.
+    rules.martial = false;
+    let script = || Callback::read(&source.executable, member);
     let first_event = attack.events.len();
-    let first_launch = attack.launches.len();
     match member {
-        51 => grand_fall(source, image, bytes, attack)?,
-        63..=73 | 77 | 80 => seals::attach(image, member, bytes, projectiles, attack)?,
-        150 => guardian_field::attach(image, bytes, attack)?,
-        140 | 146..=148 | 151 | 152 => finishers::attach(source, image, member, bytes, attack)?,
+        51 => grand_fall(source, &script()?, rules, attack)?,
+        63..=73 | 77 | 80 => seals::attach(&script()?, rules, projectiles, attack)?,
+        150 => guardian_field::attach(&script()?, rules, attack)?,
+        140 | 146..=148 | 151 | 152 => finishers::attach(source, &script()?, rules, attack)?,
         _ => return Ok(()),
     }
     // A model-dependent sequence (Falcon's Crest) keeps its raw clocks
     // until playback. Otherwise apply blend holds once to every callback
     // event. The initial scene setup runs before the first pose blend.
     if !attack.blend_timing {
-        let holds = pose_holds(bytes)?;
         let events = attack.events[first_event..].iter_mut().map(|(age, _)| age);
         let presentation = attack.presentation.iter_mut().flatten().map(|(age, _)| age);
-        let launches = attack.launches[first_launch..]
+        let launches = attack
+            .callbacks
+            .launches
             .iter_mut()
             .map(|launch| &mut launch.at);
         for age in events.chain(presentation).chain(launches) {
             if *age > 0 {
-                *age = gameplay_tick(*age, 0, &holds)?;
+                *age = gameplay_tick(*age, 0, holds)?;
             }
         }
     }
@@ -233,7 +264,7 @@ pub(crate) fn attach(
 /// Both specify the sound priority before the cue ID.
 fn positional_sound(args: &[u8]) -> Result<Event> {
     Ok(Event::Sound {
-        cue: word(args, 9)?.try_into()?,
+        cue: crate::audio_effects::id(word(args, 9)?.try_into()?)?,
         priority: args[1],
     })
 }
@@ -260,16 +291,13 @@ pub(crate) fn stationary_pulse(lifetime: u32, radius: f32, height: f32, y: f32) 
         active: None,
         motion: Default::default(),
         contact: Contact {
-            repeat_limit: 0,
             shape: HitShape::Cylinder,
-            recoil_direction: RecoilDirection::AwayFromOwner,
+            bypass_guard: false,
+            hit: RecoilDirection::AwayFromOwner,
             radius,
             height,
-            growth: [0.; 2],
-            offset: [0.; 3],
             survives_contact: true,
-            clashes: false,
-            bypass_guard: false,
+            ..Contact::default()
         },
         shadow: None,
         bindings: resonance_content::battle_projectile::NativeBindings {
@@ -296,28 +324,18 @@ fn projectile(image: &PeImage, row: &crate::battle_projectiles::Template) -> Res
     Ok(definition)
 }
 
-fn projectile_hit(rules: &[u8], index: u8, row: &[u8]) -> Result<ActionHit> {
+fn projectile_hit(rules: HitRules<'_>, index: u8, row: &[u8]) -> Result<ActionHit> {
     let kind = crate::battle_party_native::damage_kind(row[17])?;
-    crate::battle_party_native::HitRules::local(rules).decode(index, kind, row[19])
+    rules.decode(index, kind, row[19])
 }
 
-fn pose_holds(bytes: &[u8]) -> Result<Vec<(u16, u8)>> {
-    let poses = le::section(bytes, 8, "missing callback poses")?;
-    let mut holds = Vec::new();
-    for row in poses.chunks_exact(12) {
-        let at = half(row, 0)? as i16;
-        if at == -2 {
-            break;
-        }
-        if at >= 0 && row[2] < 254 {
-            holds.push((at as u16, row[3]));
-        }
-    }
-    Ok(holds)
-}
-
-fn grand_fall(source: &Source, image: &PeImage, bytes: &[u8], attack: &mut Attack) -> Result<()> {
-    let callback = Callback::read(image, 51)?;
+fn grand_fall(
+    source: &Source,
+    callback: &Callback<'_>,
+    rules: HitRules<'_>,
+    attack: &mut Attack,
+) -> Result<()> {
+    let image = callback.image;
     let code = callback.code;
     let call = callback
         .calls(0x48ca80)
@@ -342,7 +360,7 @@ fn grand_fall(source: &Source, image: &PeImage, bytes: &[u8], attack: &mut Attac
     let mut definition = projectile(image, row).context("Grand Fall projectile")?;
     definition.motion.origin = ProjectileOrigin::TargetFloor;
     definition.bindings.spawn_offset[1] += image.float(word(height, 2)?)?;
-    let hit = grand_fall_hit(bytes, row)?;
+    let hit = projectile_hit(rules, 0, row)?;
     attack.events.push((
         age,
         Event::EmitProjectile {
@@ -358,5 +376,6 @@ fn grand_fall(source: &Source, image: &PeImage, bytes: &[u8], attack: &mut Attac
 /// bank also contains a separate contact for projectile zero.
 pub(crate) fn grand_fall_hit(bytes: &[u8], row: &[u8]) -> Result<ActionHit> {
     let rules = le::section(bytes, 0, "missing Grand Fall hit rules")?;
-    projectile_hit(rules, 0, row)
+    let kind = crate::battle_party_native::damage_kind(row[17])?;
+    crate::battle_party_native::HitRules::local(rules).record(0, kind, row[19])
 }

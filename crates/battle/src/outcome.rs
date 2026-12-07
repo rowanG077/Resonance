@@ -1,9 +1,13 @@
 //! Recognition, transition primitives and explicit terminal ownership. The game
 //! authors the result timeline; recognition never destroys the live battle.
 use crate::conditions::{Condition, ConditionSet};
-use crate::{ActorId, Battle, BattleFrame, BattleOutcome, BattleResult, Cue, Side};
+use crate::{
+    ActorId, Battle, BattleFrame, BattleOutcome, BattleResult, Cue, ModelRequest, MotionBinding,
+    Pose, Side,
+};
 use anyhow::{Context, Result, ensure};
 use resonance_content::battle_action::EventHpHold;
+use resonance_content::requirements;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy)]
@@ -14,7 +18,8 @@ pub(crate) struct EventBossHold {
     thrust: i32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BattlePhase {
     Entry,
     Combat,
@@ -39,13 +44,13 @@ pub enum TransitionKind {
 }
 
 /// Closing wipe: each screen row starts at a different horizontal offset.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TransitionWipe {
-    pub offsets: Arc<[u16; 480]>,
+    pub offsets: Arc<[u16]>,
     pub progress: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TransitionFrame {
     pub color: [u8; 3],
     pub alpha: u8,
@@ -150,7 +155,7 @@ impl Battle {
             && self
                 .action_scenes
                 .iter()
-                .any(|scene| self.actors[scene.owner.index()].side == Side::Enemy);
+                .any(|scene| self.actors[scene.owner].side == Side::Enemy);
         // Suppress automatic retreat from the lethal hit through scene release.
         // A revival restores the ordinary retreat rules.
         self.terminal.defeat_deferred =
@@ -160,10 +165,8 @@ impl Battle {
             && !self.clock.paused()
             && !self.is_paused()
             && self.actor_ids().any(|id| {
-                let actor = &self.actors[id.index()];
-                let policy = self.prepared.actor_setup[id.index()]
-                    .enemy_decision
-                    .as_ref();
+                let actor = &self.actors[id];
+                let policy = self.prepared.actor_setup[id].enemy_decision.as_ref();
                 actor.side == Side::Enemy
                     && actor.available()
                     && matches!(policy.and_then(|row| row.behavior.as_ref()),
@@ -193,7 +196,7 @@ impl Battle {
         // Idle actors stop when combat ends; AI no longer owns their movement.
         for id in self.actor_ids() {
             if self.actor_command_ready(id) {
-                let movement = &mut self.actors[id.index()].movement;
+                let movement = &mut self.actors[id].movement;
                 movement.forward = 0.;
                 movement.locomotion = crate::Locomotion::Idle;
             }
@@ -214,8 +217,8 @@ impl Battle {
     /// Each survivor finishes its own action and returns to idle before celebrating.
     pub(crate) fn advance_enemy_victory(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
         if self.terminal.result != Some(BattleResult::Defeat)
-            || self.actors[actor.index()].side != Side::Enemy
-            || self.actors[actor.index()].hit_stop != 0
+            || self.actors[actor].side != Side::Enemy
+            || self.actors[actor].hit_stop != 0
             || !self.actor_command_ready(actor)
             || self
                 .models
@@ -224,27 +227,17 @@ impl Battle {
         {
             return;
         }
-        let setup = &mut self.prepared.actor_setup[actor.index()];
+        let setup = &mut self.prepared.actor_setup[actor];
         let motion = setup.enemy_victory_motion.take();
         if let Some(sound) = setup.enemy_victory_voice.take() {
             cues.push(self.voice_cue(actor, sound, crate::VoicePriority::Announcement, None));
         }
-        self.request_pose(
-            actor,
-            motion,
-            crate::Pose {
-                blend: 8,
-                ..Default::default()
-            },
-        );
+        self.request_pose(actor, motion, Pose::new(0., 0.5, false, 8));
     }
 
     /// Called after Escape succeeds.
     pub fn recognize_escape(&mut self, forced: bool) -> Result<()> {
-        ensure!(
-            self.phase() == BattlePhase::Combat,
-            "battle is already ending"
-        );
+        requirements!("battle is already ending" => self.phase() == BattlePhase::Combat);
         self.terminal.departure = Some(if forced {
             DepartureReason::ForcedEscape
         } else {
@@ -264,9 +257,8 @@ impl Battle {
     /// Some enemies retain a complete defeat performance before the victory wash.
     pub fn victory_animation_finished(&self) -> bool {
         self.actor_ids().all(|actor| {
-            let index = actor.index();
-            self.actors[index].side != Side::Enemy
-                || !self.prepared.actor_setup[index].wait_for_defeat_animation
+            self.actors[actor].side != Side::Enemy
+                || !self.prepared.actor_setup[actor].wait_for_defeat_animation
                 || self
                     .models
                     .as_ref()
@@ -293,15 +285,14 @@ impl Battle {
     /// Retire released combat work and its surviving command owners before
     /// staging the party. Current poses, velocities and voices continue.
     pub fn retire_combat(&mut self) -> Result<Vec<Cue>> {
-        ensure!(
-            self.phase() == BattlePhase::Ending && !self.terminal.victory_pending,
-            "combat retirement is not pending"
+        requirements!("combat retirement is not pending" =>
+            self.phase() == BattlePhase::Ending, !self.terminal.victory_pending
         );
         let mut cues = Vec::new();
         if self.terminal.result == Some(BattleResult::Victory) {
             self.grant_finisher_techniques(&mut cues)?;
             for id in self.actor_ids() {
-                if self.runtime[id.index()].task().handle().is_some() {
+                if self.runtime[id].task().handle().is_some() {
                     self.interrupt_actor(id, &mut cues);
                 }
             }
@@ -317,14 +308,13 @@ impl Battle {
     /// Hide enemies after title awards regardless of death fade. Their ordinary lifecycle
     /// continues until cleanup.
     pub fn hide_result_enemies(&mut self) -> Result<()> {
-        ensure!(
-            self.phase() == BattlePhase::Results,
-            "enemy result hiding outside results"
+        requirements!("enemy result hiding outside results" =>
+            self.phase() == BattlePhase::Results
         );
         for (index, actor) in self.actors.iter_mut().enumerate() {
             if actor.side == Side::Enemy {
                 actor.availability = crate::ActorAvailability::Dead;
-                self.model_requests.push(crate::ModelRequest::Result {
+                self.model_requests.push(ModelRequest::Result {
                     actor: ActorId(index as u8),
                     visible: false,
                 });
@@ -336,23 +326,15 @@ impl Battle {
     /// Replace party combat controls with result controls. Select pose before normalizing
     /// availability; preserve zero HP and petrification.
     pub fn reset_result_actor(&mut self, id: ActorId) -> Result<Vec<Cue>> {
-        ensure!(
-            self.phase() == BattlePhase::Results,
-            "actor reset outside results"
-        );
-        ensure!(
-            self.actor(id)?.side == Side::Party,
-            "result reset needs a party actor"
-        );
-        let index = id.index();
+        self.result_actor(id, "actor reset", "result reset needs a party actor")?;
         // End Hourglass without changing its screen transition.
         self.clear_hourglass();
         let mut cues = Vec::new();
         self.interrupt_actor(id, &mut cues);
-        self.runtime[index].companion_policy = None;
-        self.runtime[index].control = None;
+        self.runtime[id].companion_policy = None;
+        self.runtime[id].control = None;
         self.weapon_flights.retain(|&(owner, _), _| owner != id);
-        let actor = &mut self.actors[index];
+        let actor = &mut self.actors[id];
         actor.conditions.clear_stat_changes();
         actor.position[1] = 0.;
         actor.hit_stop = 0;
@@ -361,7 +343,7 @@ impl Battle {
         if actor.availability != crate::ActorAvailability::Petrified {
             actor.availability = crate::ActorAvailability::Active;
         }
-        self.model_requests.push(crate::ModelRequest::Result {
+        self.model_requests.push(ModelRequest::Result {
             actor: id,
             visible: true,
         });
@@ -372,45 +354,59 @@ impl Battle {
     /// Hide the selected Colette leader’s weapons after restoring result actors. Retain
     /// attachments and playback.
     pub fn hide_result_weapons(&mut self, id: ActorId) -> Result<()> {
-        ensure!(
-            self.phase() == BattlePhase::Results,
-            "weapon visibility outside results"
-        );
-        ensure!(
-            self.actor(id)?.side == Side::Party,
-            "result weapons need a party actor"
-        );
-        self.model_requests
-            .push(crate::ModelRequest::PrimaryWeapons {
-                actor: id,
-                visible: false,
-            });
+        self.result_actor(id, "weapon visibility", "result weapons need a party actor")?;
+        self.model_requests.push(ModelRequest::PrimaryWeapons {
+            actor: id,
+            visible: false,
+        });
         Ok(())
     }
 
-    /// Reload prepared party state without replacing its result animation or controller; support
-    /// KO and petrification.
-    #[allow(clippy::too_many_arguments)]
-    pub fn refresh_result_member(
+    fn result_actor(&self, id: ActorId, operation: &str, wrong_side: &str) -> Result<()> {
+        requirements! {
+            "{operation} outside results" => self.phase() == BattlePhase::Results;
+            "{wrong_side}" => self.actor(id)?.side == Side::Party;
+        }
+        Ok(())
+    }
+
+    /// Play a celebration once; the model holds its final pose independently of results.
+    pub fn play_victory_pose(&mut self, actor: ActorId, motion: MotionBinding) -> Result<()> {
+        self.set_result_posture(actor, None, [0; 4])?;
+        self.request_pose(actor, Some(motion), Pose::new(0., 0.5, false, 12));
+        Ok(())
+    }
+
+    /// Apply an authored result pose without resetting the current expression.
+    pub fn play_result_pose(
         &mut self,
-        id: ActorId,
-        hp: i32,
-        max_hp: i32,
-        tp: u16,
-        max_tp: u16,
-        overlimit: crate::OverLimit,
-        petrified: bool,
-        layers: crate::conditions::Layers,
+        actor: ActorId,
+        motion: MotionBinding,
+        pose: Pose,
     ) -> Result<()> {
-        ensure!(
-            self.phase() == BattlePhase::Results && self.actor(id)?.side == Side::Party,
-            "member refresh outside party results"
-        );
-        let mut conditions = self.actor(id)?.conditions.clone();
-        conditions.reload_layers(layers);
-        self.refresh_result_member_conditions(
-            id, hp, max_hp, tp, max_tp, overlimit, petrified, conditions,
-        )
+        self.result_actor(actor, "result pose", "result pose needs a party actor")?;
+        self.request_pose(actor, Some(motion), pose);
+        Ok(())
+    }
+
+    /// Petrified actors can change expression without replacing their frozen pose.
+    pub fn set_result_posture(
+        &mut self,
+        actor: ActorId,
+        motion: Option<MotionBinding>,
+        expression: [u8; 4],
+    ) -> Result<()> {
+        self.result_actor(
+            actor,
+            "result posture",
+            "result posture needs a party actor",
+        )?;
+        self.model_requests.push(ModelRequest::Expression {
+            actor,
+            layers: expression,
+        });
+        self.request_pose(actor, motion, Pose::new(0., 0.5, true, 0));
+        Ok(())
     }
 
     /// Publish a fully prepared result reload without entering combat cure or
@@ -427,12 +423,11 @@ impl Battle {
         petrified: bool,
         conditions: crate::conditions::Conditions,
     ) -> Result<()> {
-        ensure!(
-            self.phase() == BattlePhase::Results && self.actor(id)?.side == Side::Party,
-            "member refresh outside party results"
+        requirements!("member refresh outside party results" =>
+            self.phase() == BattlePhase::Results, self.actor(id)?.side == Side::Party
         );
         self.set_actor_vitals(id, hp, max_hp, tp, max_tp)?;
-        let actor = &mut self.actors[id.index()];
+        let actor = &mut self.actors[id];
         actor.conditions = conditions;
         if !actor
             .conditions
@@ -454,20 +449,19 @@ impl Battle {
         if self.event_boss.map(|hold| (hold.actor, hold.rule)) != request {
             if let Some((id, rule)) = request {
                 let actor = self.actor(id)?;
-                ensure!(
-                    actor.side == crate::Side::Enemy
-                        && (1..=100).contains(&rule.hp_floor_percent)
-                        && rule.attack_reduction_percent <= 100,
-                    "invalid event health hold actor"
+                requirements!("invalid event health hold actor" =>
+                    actor.side == crate::Side::Enemy,
+                    (1..=100).contains(&rule.hp_floor_percent),
+                    rule.attack_reduction_percent <= 100
                 );
             }
             if let Some(hold) = self.event_boss.take() {
-                let stats = &mut self.actors[hold.actor.index()].equipment.stats;
+                let stats = &mut self.actors[hold.actor].equipment.stats;
                 stats.slash = hold.slash;
                 stats.thrust = hold.thrust;
             }
             if let Some((actor, rule)) = request {
-                let stats = &mut self.actors[actor.index()].equipment.stats;
+                let stats = &mut self.actors[actor].equipment.stats;
                 self.event_boss = Some(EventBossHold {
                     actor,
                     rule,
@@ -490,7 +484,7 @@ impl Battle {
         let Some(hold) = self.event_boss.filter(|hold| hold.actor == actor) else {
             return false;
         };
-        let actor = &mut self.actors[actor.index()];
+        let actor = &mut self.actors[actor];
         let floor = i64::from(actor.equipment.max_hp) * i64::from(hold.rule.hp_floor_percent) / 100;
         actor.hp = actor.hp.max((floor as i32).max(1));
         true
@@ -504,9 +498,8 @@ impl Battle {
         tp: u16,
         maximum_tp: u16,
     ) -> Result<()> {
-        ensure!(
-            !self.ended && maximum_hp > 0 && (0..=maximum_hp).contains(&hp) && tp <= maximum_tp,
-            "invalid result vitals"
+        requirements!("invalid result vitals" =>
+            !self.ended, maximum_hp > 0, (0..=maximum_hp).contains(&hp), tp <= maximum_tp
         );
         let actor = self
             .actors
@@ -528,7 +521,7 @@ impl Battle {
     ) -> Result<()> {
         ensure!(!self.ended && speed != 0, "invalid battle transition");
         let wipe = (kind == TransitionKind::WipeOut).then(|| TransitionWipe {
-            offsets: Arc::new(std::array::from_fn(|_| self.random.next_u16() % 640)),
+            offsets: (0..480).map(|_| self.random.next_u16() % 640).collect(),
             progress: 0,
         });
         let (alpha, step) = match kind {
@@ -568,8 +561,10 @@ impl Battle {
 
     /// Retire live task and weapon ownership before issuing the completed result.
     pub fn finish_result(&mut self) -> Result<BattleFrame> {
-        ensure!(!self.ended, "battle outcome was already consumed");
-        ensure!(!self.terminal.victory_pending, "victory is still pending");
+        requirements! {
+            "battle outcome was already consumed" => !self.ended;
+            "victory is still pending" => !self.terminal.victory_pending;
+        }
         let result = self
             .terminal
             .result
@@ -611,50 +606,38 @@ impl Battle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{actor, prepared};
+    use crate::{
+        Activity, ActorAvailability,
+        Side::{Enemy, Party},
+        Sound,
+        tests::{
+            action, actor, attack_mut, attack_pose, cast, cue_values, model_definition,
+            prepare_actors, prepared,
+            scenario::Step::{Pause, Start, Tick, Wait},
+        },
+    };
+    use resonance_content::observe;
 
     #[test]
     fn victory_waits_only_for_an_authored_defeat_performance() -> Result<()> {
-        use crate::{
-            ActorAvailability, ActorSetup, BattleClock, BattleInput, Models, PreparedBattle,
-        };
-        let mut enemy = actor(Side::Enemy);
+        let mut enemy = actor(Enemy);
         enemy.hp = 0;
         enemy.availability = ActorAvailability::Dead;
-        let mut battle = PreparedBattle::new(
-            vec![
-                (actor(Side::Party), ActorSetup::default()),
-                (
-                    enemy.clone(),
-                    ActorSetup {
-                        wait_for_defeat_animation: true,
-                        ..Default::default()
-                    },
-                ),
-                (enemy, ActorSetup::default()),
-            ],
-            Default::default(),
-            1,
-        )?
-        .finish()?;
+        let mut prepared = prepare_actors([actor(Party), enemy.clone(), enemy], 1);
+        prepared.resources.actor_setup[1].wait_for_defeat_animation = true;
+        let mut battle = prepared.finish()?;
         let model = |resource, duration| {
             let mut definition =
                 crate::tests::model_definition(resource, [(0, 100.), (1, duration)]);
             definition.reactions.defeated = Some(1);
-            Some(Arc::new(definition))
+            (ActorId(resource as u8), definition)
         };
-        battle.set_models(Models::new(
-            battle.actors(),
-            vec![None, model(1, 3.), model(2, 100.)],
-            Default::default(),
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )?);
+        battle.show_models([model(1, 3.), model(2, 100.)])?;
         assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
         assert!(!battle.victory_animation_finished());
         battle.begin_transition(TransitionKind::FadeOut, [255; 3], 6)?;
         for _ in 0..40 {
-            let mut frame = battle.step(BattleInput::default())?;
-            battle.advance_models(&mut frame, BattleClock::Running, true)?;
+            battle.model_step(Tick, true)?;
             if battle.victory_animation_finished() {
                 let models = battle.models().unwrap();
                 let defeated = models.main_motion_observation(ActorId(1)).unwrap();
@@ -663,14 +646,8 @@ mod tests {
                 assert!(!models.main_motion_observation(ActorId(2)).unwrap().finished);
                 assert!(!battle.advance_victory_fade()?);
                 assert_eq!(battle.transition().unwrap().alpha, 6);
-                assert!(
-                    battle
-                        .snapshot()
-                        .enemy_presentation
-                        .unwrap()
-                        .feedback
-                        .is_some()
-                );
+                let scene = battle.snapshot().enemy_presentation.unwrap();
+                assert!(scene.feedback.is_some());
                 return Ok(());
             }
             assert!(!battle.advance_victory_fade()?);
@@ -682,104 +659,68 @@ mod tests {
 
     #[test]
     fn surviving_enemies_celebrate_once_as_each_returns_to_idle() -> Result<()> {
-        use crate::tests::{
-            action, assign_action, attack_mut, model_definition, models, prepare_actors,
-        };
-        use crate::{ActionRequest, Activity, AttackPose, BattleClock, MotionBinding, Sound};
-
         let party = ActorId(0);
         let boss = ActorId(1);
         let ally = ActorId(2);
         let fallen = ActorId(3);
         let line = Sound::Stream(41);
-        let mut prepared = prepare_actors(
-            [Side::Party, Side::Enemy, Side::Enemy, Side::Enemy]
-                .map(actor)
-                .into(),
-            1,
-        );
+        let mut prepared = prepare_actors([Party, Enemy, Enemy, Enemy], 1);
         let mut body = model_definition(1, [(0, 60.), (12, 12.), (27, 8.)]);
         body.idle_motions[0] = Some(0);
-        let motion = |clip| MotionBinding {
-            model: body.resource,
-            clip,
-        };
         let mut strike = action(3);
-        attack_mut(&mut strike).opening = Some(AttackPose {
-            motion: motion(12),
-            start: 0.,
-            end: None,
-            repeat: false,
-            rate: 0.5,
-            blend: 0,
-        });
-        let attack = prepared.resources.actions.insert(strike);
-        assign_action(&mut prepared, boss.index(), attack);
+        attack_mut(&mut strike).opening = Some(attack_pose(1, 12, 0.5, 0));
+        prepared.bind_action(boss, strike);
         for setup in &mut prepared.resources.actor_setup[1..] {
             setup.enemy_victory_voice = Some(line);
         }
-        prepared.resources.actor_setup[boss.index()].enemy_victory_motion = Some(motion(27));
+        prepared.resources.actor_setup[boss].enemy_victory_motion =
+            Some(attack_pose(1, 27, 0.5, 0).clip);
         let mut battle = prepared.finish()?;
         let voice_only = model_definition(2, [(8, 60.)]);
-        battle.set_models(models(
-            battle.actors(),
-            [None, Some(body.into()), Some(voice_only.into()), None],
-        )?);
-        let command = ActionRequest {
-            actor: boss,
-            action: attack,
-            target: party,
-        };
+        battle.show_models([(boss, body), (ally, voice_only)])?;
         let mut poses = Vec::new();
         let mut lines = Vec::new();
         let mut step = |battle: &mut Battle, input| -> Result<()> {
-            let mut frame = battle.step(input)?;
-            battle.advance_models(&mut frame, BattleClock::Running, true)?;
+            let frame = battle.model_step(input, true)?;
             let clip = frame.models[0].clip;
             if poses.last().is_none_or(|&(_, last)| clip != last) {
                 poses.push((frame.update, clip));
             }
-            for cue in frame.cues {
-                if let Cue::Voice {
-                    actor,
-                    sound,
-                    priority,
-                    centered,
-                    ..
-                } = cue
-                {
-                    assert_eq!(
-                        (sound, priority, centered),
-                        (line, crate::VoicePriority::Announcement, false)
-                    );
-                    lines.push((frame.update, actor));
-                }
+            let announcements = cue_values!(frame.cues,
+                Cue::Voice { actor, sound, priority, centered, .. }
+                    => (*actor, *sound, *priority, *centered)
+            );
+            for (actor, sound, priority, centered) in announcements {
+                assert_eq!(
+                    (sound, priority, centered),
+                    (line, crate::VoicePriority::Announcement, false)
+                );
+                lines.push((frame.update, actor));
             }
             Ok(())
         };
-        step(&mut battle, command.into())?;
-        assert_eq!(battle.recognize_result(), None);
-        assert_eq!(battle.activity(boss), Activity::Action);
+        step(&mut battle, Start(1, 0, 0))?;
+        observe!(battle.recognize_result() => None, battle.activity(boss) => Activity::Action);
 
         for victim in [party, fallen] {
-            battle.actors[victim.index()].hp = 0;
+            battle.actors[victim].hp = 0;
             battle.enter_death(victim, &mut Vec::new());
         }
         assert_eq!(battle.recognize_result(), Some(BattleResult::Defeat));
         for _ in 0..80 {
-            step(&mut battle, Default::default())?;
+            step(&mut battle, Tick)?;
         }
         let [(opening, 12), (idle, 0), (victory, 27), (_, 0)] = poses[..] else {
             panic!("unexpected boss poses {poses:?}");
         };
-        assert_eq!(victory, idle + 1);
-        assert_eq!(lines, [(opening + 1, ally), (victory, boss)]);
+        observe!(victory => idle + 1, lines => [(opening + 1, ally), (victory, boss)]);
         Ok(())
     }
 
     #[test]
     fn enemy_retreat_uses_health_or_elapsed_time_and_waits_while_paused() -> Result<()> {
-        use crate::{ActionKey, ActionRequest, BattleInput, EnemyBehavior, PreparedBattle};
+        use crate::{EnemyBehavior, prepare::ENTRY_RESUME_UPDATE};
+        let caster = ActorId(1);
 
         for (maximum, hp, retreats) in [
             (40_000, 20_400, false),
@@ -789,87 +730,52 @@ mod tests {
             let mut enemy = actor(Side::Enemy);
             enemy.hp = maximum;
             enemy.equipment.max_hp = maximum;
-            let mut prepared = PreparedBattle::new(
-                vec![
-                    (actor(Side::Party), Default::default()),
-                    (enemy, Default::default()),
-                ],
-                vec![crate::tests::cast(80, 0)].into(),
-                1,
-            )?;
-            crate::tests::assign_action(&mut prepared, 1, ActionKey(0));
-            prepared.resources.actor_setup[1]
-                .enemy_decision
-                .as_mut()
-                .unwrap()
-                .behavior = Some(EnemyBehavior::Retreat {
+            let mut prepared = prepare_actors([actor(Party), enemy], 1);
+            prepared.bind_action(caster, cast(80, 0));
+            prepared.resources.enemy_mut(1).behavior = Some(EnemyBehavior::Retreat {
                 hp_percent: 50,
                 after_ticks: 3600,
             });
             let mut battle = prepared.with_entry().finish()?;
-            for _ in 0..crate::prepare::ENTRY_RESUME_UPDATE {
-                battle.step(BattleInput::default())?;
-            }
-            assert_eq!(
-                battle.ledger.elapsed_ticks,
-                u32::from(crate::prepare::ENTRY_RESUME_UPDATE)
-            );
+            let entry = u32::from(ENTRY_RESUME_UPDATE);
+            battle.play(Wait(entry))?;
+            assert_eq!(battle.ledger.elapsed_ticks, entry);
             assert!(battle.ledger.combat_ticks < battle.ledger.elapsed_ticks);
-            battle.step(BattleInput::from(ActionRequest {
-                actor: ActorId(1),
-                action: ActionKey(0),
-                target: ActorId(0),
-            }))?;
-            assert!(battle.casting_remaining(ActorId(1)).is_some());
+            battle.play(Start(1, 0, 0))?;
+            assert!(battle.casting_remaining(caster).is_some());
             battle.actors[1].hp = hp;
-            battle.step(BattleInput {
-                paused: true,
-                ..Default::default()
-            })?;
-            assert_eq!(battle.recognize_result(), None);
-            assert!(battle.casting_remaining(ActorId(1)).is_some());
+            battle.play(Pause)?;
+            observe!(battle.recognize_result() => None, battle.casting_remaining(caster).is_some());
 
             let party_hp = battle.actors[0].hp;
             let combat_ticks = battle.ledger().combat_ticks;
-            battle.step(BattleInput::default())?;
-            assert_eq!(
-                battle.recognize_result(),
-                retreats.then_some(BattleResult::Escaped)
+            battle.idle()?;
+            observe!(format_args!("retreat with {hp}/{maximum} HP");
+                battle.recognize_result() => retreats.then_some(BattleResult::Escaped);
+                battle.departure_reason() => retreats.then_some(DepartureReason::EnemyRetreat);
+                battle.casting_remaining(caster).is_none() => retreats;
+                battle.actors[0].hp => party_hp;
+                battle.ledger().combat_ticks => combat_ticks + u32::from(!retreats);
+                battle.ledger().ordinary_escape.is_none();
+                !battle.forced_escape();
             );
-            assert_eq!(
-                battle.departure_reason(),
-                retreats.then_some(DepartureReason::EnemyRetreat)
-            );
-            assert_eq!(battle.casting_remaining(ActorId(1)).is_none(), retreats);
-            assert_eq!(battle.actors[0].hp, party_hp);
-            assert_eq!(
-                battle.ledger().combat_ticks,
-                combat_ticks + u32::from(!retreats)
-            );
-            assert!(battle.ledger().ordinary_escape.is_none());
-            assert!(!battle.forced_escape());
 
             if !retreats {
                 battle.ledger.elapsed_ticks = 3599;
                 assert_eq!(battle.recognize_result(), None);
-                battle.step(BattleInput {
-                    paused: true,
-                    ..Default::default()
-                })?;
-                assert_eq!(battle.ledger.elapsed_ticks, 3599);
-                assert_eq!(battle.recognize_result(), None);
-                battle.step(BattleInput::default())?;
-                assert_eq!(battle.ledger.elapsed_ticks, 3600);
-                assert_eq!(battle.recognize_result(), Some(BattleResult::Escaped));
-                assert_eq!(
-                    battle.departure_reason(),
-                    Some(DepartureReason::EnemyRetreat)
+                battle.play(Pause)?;
+                observe!(battle.ledger.elapsed_ticks => 3599, battle.recognize_result() => None);
+                battle.idle()?;
+                observe!("timed retreat";
+                    battle.ledger.elapsed_ticks => 3600;
+                    battle.recognize_result() => Some(BattleResult::Escaped);
+                    battle.departure_reason() => Some(DepartureReason::EnemyRetreat);
+                    battle.phase() => BattlePhase::Ending;
+                    battle.casting_remaining(caster).is_some();
                 );
-                assert_eq!(battle.phase(), BattlePhase::Ending);
-                assert!(battle.casting_remaining(ActorId(1)).is_some());
                 let combat_ticks = battle.ledger.combat_ticks;
-                battle.step(BattleInput::default())?;
-                assert!(battle.casting_remaining(ActorId(1)).is_none());
+                battle.idle()?;
+                assert!(battle.casting_remaining(caster).is_none());
                 assert_eq!(battle.ledger.combat_ticks, combat_ticks);
                 assert_eq!(battle.actors[0].hp, party_hp);
                 assert!(battle.ledger.ordinary_escape.is_none());
@@ -881,7 +787,7 @@ mod tests {
     #[test]
     fn victory_party_reset_expires_combat_stat_changes() -> Result<()> {
         use crate::conditions::{Condition::*, Layers};
-        let mut battle = prepared(vec![actor(Side::Party)], 0).finish()?;
+        let mut battle = prepared([Party], 0).finish()?;
         let id = ActorId(0);
         battle.actors[0].conditions.reload_layers(Layers {
             base: ConditionSet::of(&[Curse, AttackUp, DefenseDown]),
@@ -891,12 +797,9 @@ mod tests {
         battle.terminal.result = Some(BattleResult::Victory);
         assert!(!battle.snapshot().victory_results_active);
         battle.retire_combat()?;
-        assert!(battle.snapshot().victory_results_active);
-        assert!(
-            battle.actors[0]
-                .conditions
-                .effective()
-                .contains(DefenseDown)
+        observe!("before victory reset";
+            battle.snapshot().victory_results_active;
+            battle.actors[id].conditions.effective().contains(DefenseDown);
         );
         battle.reset_result_actor(id)?;
         assert_eq!(battle.actors[0].conditions.base(), Curse.into());
@@ -905,49 +808,34 @@ mod tests {
     }
 
     #[test]
-    fn cooking_member_reload_preserves_movement_and_restores_availability() {
-        let mut battle = prepared(vec![actor(Side::Party)], 0).finish().unwrap();
-        assert!(
-            battle
-                .refresh_result_member(
-                    ActorId(0),
-                    50,
-                    100,
-                    10,
-                    20,
-                    crate::OverLimit::new(50).unwrap(),
-                    false,
-                    Default::default(),
-                )
-                .is_err()
-        );
-        battle.recognize_escape(true).unwrap();
+    fn cooking_member_reload_preserves_movement_and_restores_availability() -> Result<()> {
+        use ActorAvailability::*;
+        let id = ActorId(0);
+        let mut battle = prepared([Party], 0).finish()?;
+        let refresh = |battle: &mut Battle, hp, petrified, charge| {
+            let overlimit = crate::OverLimit::new(charge)?;
+            let mut conditions = battle.actors[id].conditions.clone();
+            conditions.reload_layers(Default::default());
+            battle.refresh_result_member_conditions(
+                id, hp, 100, 10, 20, overlimit, petrified, conditions,
+            )
+        };
+        assert!(refresh(&mut battle, 50, false, 50).is_err());
+        battle.recognize_escape(true)?;
         battle.recognize_result().unwrap();
-        battle.retire_combat().unwrap();
+        battle.retire_combat()?;
         let movement = battle.actors[0].movement;
-        for (hp, petrified, expected) in [
-            (50, false, crate::ActorAvailability::Active),
-            (50, true, crate::ActorAvailability::Petrified),
-            (0, true, crate::ActorAvailability::Dead),
-        ] {
-            battle.actors[0].availability = crate::ActorAvailability::Dead;
-            battle
-                .refresh_result_member(
-                    ActorId(0),
-                    hp,
-                    100,
-                    10,
-                    20,
-                    crate::OverLimit::new(70).unwrap(),
-                    petrified,
-                    Default::default(),
-                )
-                .unwrap();
+        for (hp, petrified, expected) in
+            [(50, false, Active), (50, true, Petrified), (0, true, Dead)]
+        {
+            battle.actors[id].availability = Dead;
+            refresh(&mut battle, hp, petrified, 70)?;
             let actor = &battle.actors[0];
             assert_eq!(actor.availability, expected);
             assert_eq!(actor.movement, movement);
             assert_eq!(actor.overlimit.charge(), 70);
             assert!(!actor.overlimit.is_active());
         }
+        Ok(())
     }
 }

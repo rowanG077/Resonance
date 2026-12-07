@@ -49,8 +49,8 @@ pub enum Shape {
     Reference {
         family: String,
     },
-    /// String-valued fields can point to named assets while retaining ordinary
-    /// string operations and assignments in patches.
+    /// A named link keeps its underlying string or typed resource key in
+    /// patches. Final admission can require a narrower resource role.
     StringReference {
         string: TypeId,
         family: String,
@@ -153,13 +153,18 @@ pub type ResourceReference = (String, String, String);
 
 /// Keep the path on the call stack; only a discovered resource key needs a formatted string.
 struct Traversal<'a, const COLLECT: bool, const COMPACT: bool = false> {
+    graph: &'a Graph,
     path: &'a dyn std::fmt::Display,
     found: &'a mut Vec<ResourceReference>,
 }
 
 impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPACT> {
-    fn root(found: &'a mut Vec<ResourceReference>) -> Self {
-        Self { path: &"$", found }
+    fn root(graph: &'a Graph, found: &'a mut Vec<ResourceReference>) -> Self {
+        Self {
+            graph,
+            path: &"$",
+            found,
+        }
     }
 
     fn member<R>(
@@ -169,6 +174,7 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
     ) -> R {
         if COLLECT {
             f(&mut Traversal {
+                graph: self.graph,
                 path: &format_args!("{}{suffix}", self.path),
                 found: self.found,
             })
@@ -177,18 +183,15 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
         }
     }
 
-    fn normalize(
+    fn child(
         &mut self,
-        graph: &Graph,
-        depth: usize,
         suffix: std::fmt::Arguments<'_>,
         ty: TypeId,
         value: Value,
+        depth: usize,
     ) -> Result<Value, String> {
-        self.member(suffix, |child| {
-            graph.normal_at(ty, value, depth, None, child)
-        })
-        .map_err(|error| format!("{suffix}: {error}"))
+        self.member(suffix, |child| child.normalize(ty, value, depth + 1, None))
+            .map_err(|error| format!("{suffix}: {error}"))
     }
 
     fn reference(&mut self, family: &str, key: &str) {
@@ -196,6 +199,294 @@ impl<'a, const COLLECT: bool, const COMPACT: bool> Traversal<'a, COLLECT, COMPAC
             self.found
                 .push((family.into(), key.into(), self.path.to_string()));
         }
+    }
+    fn normalize(
+        &mut self,
+        id: TypeId,
+        value: Value,
+        depth: usize,
+        unused: Option<&mut Map<String, Value>>,
+    ) -> Result<Value, String> {
+        let graph = self.graph;
+        if depth > 128 {
+            return Err("asset nesting exceeds 128 levels".into());
+        }
+        let id = graph.resolve_type::<COLLECT>(id);
+        let fail = || format!("expected {}", graph.get(id).name);
+        Ok(match &graph.get(id).shape {
+            Shape::Json => value,
+            Shape::Unit if value.is_null() => value,
+            Shape::Bool if value.is_boolean() => value,
+            Shape::String if value.is_string() => value,
+            Shape::Reference { family } | Shape::StringReference { family, .. } => {
+                self.reference(family, value.as_str().ok_or_else(fail)?);
+                value
+            }
+            Shape::Integer {
+                signed,
+                bits,
+                nonzero,
+            } => {
+                let number = if *signed {
+                    value.as_i64().map(i128::from)
+                } else {
+                    value.as_u64().map(i128::from)
+                }
+                .ok_or_else(fail)?;
+                let limit = 1_i128 << (bits - u8::from(*signed));
+                if !(-limit..limit).contains(&number) || (*nonzero && number == 0) {
+                    return Err(fail());
+                }
+                value
+            }
+            Shape::Float(bits) => {
+                let number = value.as_f64().ok_or_else(fail)?;
+                let number = if *bits == 32 {
+                    f64::from(number as f32)
+                } else {
+                    number
+                };
+                Value::Number(serde_json::Number::from_f64(number).ok_or_else(fail)?)
+            }
+            Shape::Option(inner) => {
+                if value.is_null() {
+                    value
+                } else {
+                    self.normalize(*inner, value, depth + 1, unused)?
+                }
+            }
+            array @ (Shape::List { .. } | Shape::Tuple(_)) => {
+                let Value::Array(values) = value else {
+                    return Err(fail());
+                };
+                // A list repeats its element type; a tuple supplies one type per slot.
+                let types = match array {
+                    Shape::List { element, len } if len.is_none_or(|n| n == values.len()) => {
+                        std::slice::from_ref(element)
+                    }
+                    Shape::Tuple(types) if types.len() == values.len() => types.as_slice(),
+                    _ => return Err(fail()),
+                };
+                let pairs = values.into_iter().zip(types.iter().cycle());
+                let mut result = Vec::with_capacity(pairs.size_hint().0);
+                for (i, (value, &ty)) in pairs.enumerate() {
+                    result.push(self.child(format_args!("[{i}]"), ty, value, depth)?);
+                }
+                Value::Array(result)
+            }
+            Shape::Map { key, value: ty } => {
+                let Value::Object(values) = value else {
+                    return Err(fail());
+                };
+                let mut result = Map::new();
+                let key_shape = COLLECT.then(|| &graph.get(graph.resolve_type::<true>(*key)).shape);
+                for (wire, value) in values {
+                    let name = Graph::key_text(graph.decode_key(*key, &wire)?)?;
+                    let value = self
+                        .member(format_args!("[{name:?}]"), |child| {
+                            if let Some(
+                                Shape::Reference { family } | Shape::StringReference { family, .. },
+                            ) = key_shape
+                            {
+                                child.reference(family, &name);
+                            }
+                            child.normalize(*ty, value, depth + 1, None)
+                        })
+                        .map_err(|e| format!("[{wire:?}]: {e}"))?;
+                    if result.insert(name.clone(), value).is_some() {
+                        return Err(format!("duplicate map key {name:?}"));
+                    }
+                }
+                Value::Object(result)
+            }
+            Shape::Record(fields) => {
+                let Value::Object(mut rest) = value else {
+                    return Err(fail());
+                };
+                let mut result = Map::new();
+                for field in fields.iter().filter(|f| !f.flatten) {
+                    let value = rest.remove(&field.name).or_else(|| field.default.clone());
+                    if let Some(value) = value {
+                        let path = &field.name;
+                        let value =
+                            self.child(format_args!("[{path:?}]"), field.ty, value, depth)?;
+                        if !COMPACT || field.default.as_ref() != Some(&value) {
+                            result.insert(field.name.clone(), value);
+                        }
+                    } else if !field.optional {
+                        return Err(format!("missing field {:?}", field.name));
+                    }
+                }
+                for field in fields.iter().filter(|f| f.flatten) {
+                    let input = Value::Object(std::mem::take(&mut rest));
+                    let Value::Object(flattened) =
+                        self.normalize(field.ty, input, depth + 1, Some(&mut rest))?
+                    else {
+                        return Err("flatten requires a record or map".into());
+                    };
+                    for (key, value) in flattened {
+                        if result.insert(key.clone(), value).is_some() {
+                            return Err(format!("duplicate flattened field {key:?}"));
+                        }
+                    }
+                }
+                Self::leftovers(rest, unused, |key| format!("unknown field {key:?}"))?;
+                Value::Object(result)
+            }
+            Shape::Enum { .. } => {
+                let (index, payload) = self.decode_enum(id, value, depth, unused)?;
+                graph.wrap(id, index, payload)?
+            }
+            Shape::Variant { owner, .. } => {
+                graph.project(id, &value)?;
+                self.normalize(*owner, value, depth + 1, unused)?
+            }
+            _ => return Err(fail()),
+        })
+    }
+    fn leftovers(
+        fields: Map<String, Value>,
+        unused: Option<&mut Map<String, Value>>,
+        error: impl FnOnce(&str) -> String,
+    ) -> Result<(), String> {
+        if let Some(rest) = unused {
+            *rest = fields;
+        } else if let Some(key) = fields.keys().next() {
+            return Err(error(key));
+        }
+        Ok(())
+    }
+    fn decode_enum(
+        &mut self,
+        owner: TypeId,
+        value: Value,
+        depth: usize,
+        unused: Option<&mut Map<String, Value>>,
+    ) -> Result<(usize, Value), String> {
+        let graph = self.graph;
+        let Shape::Enum { tag, variants } = &graph.get(owner).shape else {
+            return Err("expected enum".into());
+        };
+        let tagged = |value: Value,
+                      mut unused: Option<&mut Map<String, Value>>,
+                      refs: &mut Self| {
+            let find = |label: &str| {
+                variants
+                    .iter()
+                    .position(|variant| !variant.untagged && variant.wire == label)
+            };
+            let selected =
+                |label: &str| find(label).ok_or_else(|| format!("unknown variant {label:?}"));
+            let unit = |index: usize| matches!(*graph.shape(variants[index].ty), Shape::Unit);
+            let (index, payload) = match tag {
+                Tag::External => match value {
+                    Value::String(label) => (selected(&label)?, Value::Null),
+                    Value::Object(mut fields) if fields.len() == 1 || unused.is_some() => {
+                        let (index, label) = fields
+                            .keys()
+                            .find_map(|label| Some((find(label)?, label.clone())))
+                            .ok_or("missing enum variant")?;
+                        let payload = fields.remove(&label).unwrap();
+                        if let Some(rest) = unused.as_deref_mut() {
+                            *rest = fields;
+                        }
+                        (index, payload)
+                    }
+                    _ => return Err("expected enum label or one variant field".into()),
+                },
+                Tag::Internal(key) | Tag::Adjacent(key, _) => {
+                    let Value::Object(mut fields) = value else {
+                        return Err("expected tagged enum record".into());
+                    };
+                    let label = fields.remove(key).ok_or("missing enum tag")?;
+                    let index = selected(label.as_str().ok_or("missing enum tag")?)?;
+                    let payload = match tag {
+                        Tag::Adjacent(_, content) => {
+                            let payload = fields.remove(content).unwrap_or(Value::Null);
+                            Self::leftovers(fields, unused.as_deref_mut(), |_| {
+                                "unknown adjacent enum field".into()
+                            })?;
+                            payload
+                        }
+                        _ if unit(index) => {
+                            Self::leftovers(fields, unused.as_deref_mut(), |_| {
+                                "unit variant has a payload".into()
+                            })?;
+                            Value::Null
+                        }
+                        _ => Value::Object(fields),
+                    };
+                    (index, payload)
+                }
+                Tag::Untagged => unreachable!(),
+            };
+            // Only internally tagged payloads share their object with sibling fields.
+            let sibling_fields = unused.filter(|_| matches!(tag, Tag::Internal(_)));
+            if unit(index) && !payload.is_null() {
+                return Err("unit variant has a payload".into());
+            }
+            let variant = &variants[index];
+            let normalize = |child: &mut Traversal<'_, COLLECT, COMPACT>| {
+                child.normalize(variant.ty, payload, depth + 1, sibling_fields)
+            };
+            let payload = match tag {
+                Tag::External => refs.member(format_args!("[{:?}]", variant.wire), normalize),
+                Tag::Adjacent(_, content) => refs.member(format_args!("[{content:?}]"), normalize),
+                _ => normalize(refs),
+            }?;
+            Ok((index, payload))
+        };
+        if !matches!(tag, Tag::Untagged) && !variants.iter().any(|v| v.untagged) {
+            return tagged(value, unused, self);
+        }
+        let select =
+            |value: &Value, mut unused: Option<&mut Map<String, Value>>, refs: &mut Self| {
+                let start = refs.found.len();
+                let mut error = if matches!(tag, Tag::Untagged) {
+                    format!("no matching variant of {}", graph.get(owner).name)
+                } else {
+                    match tagged(value.clone(), unused.as_deref_mut(), refs) {
+                        Ok(decoded) => return Ok(decoded),
+                        Err(error) => error,
+                    }
+                };
+                for (index, variant) in variants.iter().enumerate() {
+                    if matches!(tag, Tag::Untagged) || variant.untagged {
+                        if COLLECT {
+                            refs.found.truncate(start);
+                        }
+                        if let Some(rest) = unused.as_deref_mut() {
+                            rest.clear();
+                        }
+                        match refs.normalize(
+                            variant.ty,
+                            value.clone(),
+                            depth + 1,
+                            unused.as_deref_mut(),
+                        ) {
+                            Ok(payload) => return Ok((index, payload)),
+                            // Preserve the nested property when a named fallback fails.
+                            Err(reason) if variant.untagged => {
+                                error.push_str(&format!(" ({}: {reason})", variant.name))
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(error)
+            };
+        let start = self.found.len();
+        let (index, payload) = select(&value, unused, self)?;
+        // A default can make an earlier case match the canonical wire.
+        // Only this changed, ambiguous payload needs its reference ownership resolved again.
+        if COLLECT
+            && (variants[index].untagged || (matches!(tag, Tag::Untagged) && index > 0))
+            && payload != value
+        {
+            self.found.truncate(start);
+            select(&payload, None, self)?;
+        }
+        Ok((index, payload))
     }
 }
 
@@ -209,12 +500,11 @@ impl Graph {
     ) -> Result<(Value, Vec<ResourceReference>), String> {
         self.check()?;
         let mut found = Vec::new();
-        let wire = self.normal_at(
+        let wire = Traversal::<true>::root(self, &mut found).normalize(
             root,
             value,
             enclosing_depth,
             None,
-            &mut Traversal::<true>::root(&mut found),
         )?;
         Ok((wire, found))
     }
@@ -333,7 +623,10 @@ impl Graph {
                 return Err(format!("invalid child type in {}", node.name));
             }
             if let Shape::StringReference { string, .. } = node.shape
-                && !matches!(self.get(string).shape, Shape::String)
+                && !matches!(
+                    self.get(string).shape,
+                    Shape::String | Shape::Reference { .. }
+                )
             {
                 return Err(format!("invalid string reference in {}", node.name));
             }
@@ -594,7 +887,39 @@ impl Graph {
             _ => None,
         }
     }
-    pub fn assignable(&self, target: TypeId, mut source: TypeId) -> bool {
+    /// Assignment in asset scripts follows the same aliases, untagged alternatives
+    /// and element types as wire normalization. Numeric bounds are checked on write.
+    pub fn assignable(&self, target: TypeId, source: TypeId) -> bool {
+        fn fits(g: &Graph, a: TypeId, b: TypeId, seen: &mut BTreeSet<(TypeId, TypeId)>) -> bool {
+            let a = g.resolve_alias(a);
+            let b = g.resolve_alias(b);
+            if g.nominal(a, b) || !seen.insert((a, b)) {
+                return true;
+            }
+            let accepted = match (&g.get(a).shape, &g.get(b).shape) {
+                (Shape::Integer { .. }, Shape::Integer { .. })
+                | (Shape::Float(_), Shape::Integer { .. } | Shape::Float(_)) => true,
+                (Shape::List { element: a, len: x }, Shape::List { element: b, len: y }) => {
+                    (x.is_none() || x == y) && fits(g, *a, *b, seen)
+                }
+                (Shape::Option(a), Shape::Option(b)) => fits(g, *a, *b, seen),
+                (Shape::Option(a), _) => fits(g, *a, b, seen),
+                (Shape::Enum { tag, variants }, _) => variants.iter().any(|variant| {
+                    (matches!(tag, Tag::Untagged) || variant.untagged)
+                        && fits(g, variant.ty, b, seen)
+                }),
+                (Shape::Map { key: a, value: x }, Shape::Map { key: b, value: y }) => {
+                    g.resolve_alias(*a) == g.resolve_alias(*b) && fits(g, *x, *y, seen)
+                }
+                _ => false,
+            };
+            seen.remove(&(a, b));
+            accepted
+        }
+        fits(self, target, source, &mut BTreeSet::new())
+    }
+
+    fn nominal(&self, target: TypeId, mut source: TypeId) -> bool {
         let target = self.resolve_alias(target);
         if matches!(self.get(target).shape, Shape::Json) {
             return true;
@@ -643,9 +968,6 @@ impl Graph {
         .ok_or_else(|| format!("invalid map key {text:?}"))?;
         self.normal(ty, value, 0)
     }
-    pub fn encode_key(&self, ty: TypeId, value: &Value) -> Result<String, String> {
-        Self::key_text(self.normal(ty, value.clone(), 0)?)
-    }
     fn key_text(value: Value) -> Result<String, String> {
         match value {
             Value::String(value) => Ok(value),
@@ -670,181 +992,10 @@ impl Graph {
     /// check the result against the original when untagged cases can overlap.
     pub fn omit_defaults(&self, root: TypeId, value: Value) -> Result<Value, String> {
         self.check()?;
-        self.normal_at(
-            root,
-            value,
-            0,
-            None,
-            &mut Traversal::<false, true>::root(&mut Vec::new()),
-        )
+        Traversal::<false, true>::root(self, &mut Vec::new()).normalize(root, value, 0, None)
     }
     fn normal(&self, id: TypeId, value: Value, depth: usize) -> Result<Value, String> {
-        self.normal_at(
-            id,
-            value,
-            depth,
-            None,
-            &mut Traversal::<false>::root(&mut Vec::new()),
-        )
-    }
-    fn normal_at<const COLLECT: bool, const COMPACT: bool>(
-        &self,
-        id: TypeId,
-        value: Value,
-        depth: usize,
-        unused: Option<&mut Map<String, Value>>,
-        refs: &mut Traversal<'_, COLLECT, COMPACT>,
-    ) -> Result<Value, String> {
-        if depth > 128 {
-            return Err("asset nesting exceeds 128 levels".into());
-        }
-        let id = self.resolve_type::<COLLECT>(id);
-        let fail = || format!("expected {}", self.get(id).name);
-        Ok(match &self.get(id).shape {
-            Shape::Json => value,
-            Shape::Unit if value.is_null() => value,
-            Shape::Bool if value.is_boolean() => value,
-            Shape::String if value.is_string() => value,
-            Shape::Reference { family } | Shape::StringReference { family, .. } => {
-                refs.reference(family, value.as_str().ok_or_else(fail)?);
-                value
-            }
-            Shape::Integer {
-                signed,
-                bits,
-                nonzero,
-            } => {
-                let number = if *signed {
-                    value.as_i64().map(i128::from)
-                } else {
-                    value.as_u64().map(i128::from)
-                }
-                .ok_or_else(fail)?;
-                let limit = 1_i128 << (bits - u8::from(*signed));
-                if !(-limit..limit).contains(&number) || (*nonzero && number == 0) {
-                    return Err(fail());
-                }
-                value
-            }
-            Shape::Float(bits) => {
-                let number = value.as_f64().ok_or_else(fail)?;
-                let number = if *bits == 32 {
-                    f64::from(number as f32)
-                } else {
-                    number
-                };
-                Value::Number(serde_json::Number::from_f64(number).ok_or_else(fail)?)
-            }
-            Shape::Option(inner) => {
-                if value.is_null() {
-                    value
-                } else {
-                    self.normal_at(*inner, value, depth + 1, unused, refs)?
-                }
-            }
-            array @ (Shape::List { .. } | Shape::Tuple(_)) => {
-                let Value::Array(values) = value else {
-                    return Err(fail());
-                };
-                // A list repeats its element type; a tuple supplies one type per slot.
-                let types = match array {
-                    Shape::List { element, len } if len.is_none_or(|n| n == values.len()) => {
-                        std::slice::from_ref(element)
-                    }
-                    Shape::Tuple(types) if types.len() == values.len() => types.as_slice(),
-                    _ => return Err(fail()),
-                };
-                let pairs = values.into_iter().zip(types.iter().cycle());
-                let mut result = Vec::with_capacity(pairs.size_hint().0);
-                for (i, (value, &ty)) in pairs.enumerate() {
-                    result.push(refs.normalize(
-                        self,
-                        depth + 1,
-                        format_args!("[{i}]"),
-                        ty,
-                        value,
-                    )?);
-                }
-                Value::Array(result)
-            }
-            Shape::Map { key, value: ty } => {
-                let Value::Object(values) = value else {
-                    return Err(fail());
-                };
-                let mut result = Map::new();
-                let key_shape = COLLECT.then(|| &self.get(self.resolve_type::<true>(*key)).shape);
-                for (wire, value) in values {
-                    let name = Self::key_text(self.decode_key(*key, &wire)?)?;
-                    let value = refs
-                        .member(format_args!("[{name:?}]"), |child| {
-                            if let Some(
-                                Shape::Reference { family } | Shape::StringReference { family, .. },
-                            ) = key_shape
-                            {
-                                child.reference(family, &name);
-                            }
-                            self.normal_at(*ty, value, depth + 1, None, child)
-                        })
-                        .map_err(|e| format!("[{wire:?}]: {e}"))?;
-                    if result.insert(name.clone(), value).is_some() {
-                        return Err(format!("duplicate map key {name:?}"));
-                    }
-                }
-                Value::Object(result)
-            }
-            Shape::Record(fields) => {
-                let Value::Object(mut rest) = value else {
-                    return Err(fail());
-                };
-                let mut result = Map::new();
-                for field in fields.iter().filter(|f| !f.flatten) {
-                    let value = rest.remove(&field.name).or_else(|| field.default.clone());
-                    if let Some(value) = value {
-                        let path = &field.name;
-                        let value = refs.normalize(
-                            self,
-                            depth + 1,
-                            format_args!("[{path:?}]"),
-                            field.ty,
-                            value,
-                        )?;
-                        if !COMPACT || field.default.as_ref() != Some(&value) {
-                            result.insert(field.name.clone(), value);
-                        }
-                    } else if !field.optional {
-                        return Err(format!("missing field {:?}", field.name));
-                    }
-                }
-                for field in fields.iter().filter(|f| f.flatten) {
-                    let input = Value::Object(std::mem::take(&mut rest));
-                    let Value::Object(flattened) =
-                        self.normal_at(field.ty, input, depth + 1, Some(&mut rest), refs)?
-                    else {
-                        return Err("flatten requires a record or map".into());
-                    };
-                    for (key, value) in flattened {
-                        if result.insert(key.clone(), value).is_some() {
-                            return Err(format!("duplicate flattened field {key:?}"));
-                        }
-                    }
-                }
-                if let Some(unused) = unused {
-                    *unused = rest;
-                } else if let Some(key) = rest.keys().next() {
-                    return Err(format!("unknown field {key:?}"));
-                }
-                Value::Object(result)
-            }
-            Shape::Enum { .. } => {
-                let (index, payload) = self.decode_enum(id, value, depth, unused, refs)?;
-                self.wrap(id, index, payload)?
-            }
-            Shape::Variant { owner, .. } => {
-                self.project(id, &value)?;
-                self.normal_at(*owner, value, depth + 1, unused, refs)?
-            }
-            _ => return Err(fail()),
-        })
+        Traversal::<false>::root(self, &mut Vec::new()).normalize(id, value, depth, None)
     }
     pub fn construct(&self, id: TypeId, payload: Value) -> Result<Value, String> {
         match *self.shape(id) {
@@ -928,16 +1079,15 @@ impl Graph {
         let enum_id = self.enum_owner(owner).ok_or("expected enum value")?;
         let mut source = self.project(owner, wire)?;
         let mut found = Vec::new();
-        let mut refs = Traversal::<false>::root(&mut found);
+        let mut refs = Traversal::<false>::root(self, &mut found);
         if owner == enum_id {
-            return self.decode_enum(enum_id, source, 0, None, &mut refs);
+            return refs.decode_enum(enum_id, source, 0, None);
         }
         let common = self.take_record_fields(
             owner,
             source.as_object_mut().ok_or("expected flattened record")?,
         );
-        let (index, payload) =
-            self.decode_enum(enum_id, source, 0, Some(&mut Map::new()), &mut refs)?;
+        let (index, payload) = refs.decode_enum(enum_id, source, 0, Some(&mut Map::new()))?;
         let variant = self.variant(owner, index).unwrap();
         let mut values = if matches!(*self.shape(variant.ty), Shape::Record(_)) {
             payload.as_object().cloned().unwrap_or_default()
@@ -950,143 +1100,6 @@ impl Graph {
         };
         values.extend(common);
         Ok((index, Value::Object(values)))
-    }
-    fn decode_enum<const COLLECT: bool, const COMPACT: bool>(
-        &self,
-        owner: TypeId,
-        value: Value,
-        depth: usize,
-        unused: Option<&mut Map<String, Value>>,
-        refs: &mut Traversal<'_, COLLECT, COMPACT>,
-    ) -> Result<(usize, Value), String> {
-        let Shape::Enum { tag, variants } = &self.get(owner).shape else {
-            return Err("expected enum".into());
-        };
-        fn leave(
-            fields: Map<String, Value>,
-            unused: Option<&mut Map<String, Value>>,
-            error: &str,
-        ) -> Result<(), String> {
-            if let Some(rest) = unused {
-                *rest = fields;
-            } else if !fields.is_empty() {
-                return Err(error.into());
-            }
-            Ok(())
-        }
-        let tagged = |value: Value,
-                      mut unused: Option<&mut Map<String, Value>>,
-                      refs: &mut Traversal<'_, COLLECT, COMPACT>| {
-            let find = |label: &str| {
-                variants
-                    .iter()
-                    .position(|variant| !variant.untagged && variant.wire == label)
-            };
-            let selected =
-                |label: &str| find(label).ok_or_else(|| format!("unknown variant {label:?}"));
-            let unit = |index: usize| matches!(*self.shape(variants[index].ty), Shape::Unit);
-            let (index, payload) = match tag {
-                Tag::External => match value {
-                    Value::String(label) => (selected(&label)?, Value::Null),
-                    Value::Object(mut fields) if fields.len() == 1 || unused.is_some() => {
-                        let (index, label) = fields
-                            .keys()
-                            .find_map(|label| Some((find(label)?, label.clone())))
-                            .ok_or("missing enum variant")?;
-                        let payload = fields.remove(&label).unwrap();
-                        if let Some(rest) = unused.as_deref_mut() {
-                            *rest = fields;
-                        }
-                        (index, payload)
-                    }
-                    _ => return Err("expected enum label or one variant field".into()),
-                },
-                Tag::Internal(key) | Tag::Adjacent(key, _) => {
-                    let Value::Object(mut fields) = value else {
-                        return Err("expected tagged enum record".into());
-                    };
-                    let label = fields.remove(key).ok_or("missing enum tag")?;
-                    let index = selected(label.as_str().ok_or("missing enum tag")?)?;
-                    let payload = match tag {
-                        Tag::Adjacent(_, content) => {
-                            let payload = fields.remove(content).unwrap_or(Value::Null);
-                            leave(fields, unused.as_deref_mut(), "unknown adjacent enum field")?;
-                            payload
-                        }
-                        _ if unit(index) => {
-                            leave(fields, unused.as_deref_mut(), "unit variant has a payload")?;
-                            Value::Null
-                        }
-                        _ => Value::Object(fields),
-                    };
-                    (index, payload)
-                }
-                Tag::Untagged => unreachable!(),
-            };
-            // Only internally tagged payloads share their object with sibling fields.
-            let sibling_fields = unused.filter(|_| matches!(tag, Tag::Internal(_)));
-            if unit(index) && !payload.is_null() {
-                return Err("unit variant has a payload".into());
-            }
-            let variant = &variants[index];
-            let normalize = |child: &mut Traversal<'_, COLLECT, COMPACT>| {
-                self.normal_at(variant.ty, payload, depth + 1, sibling_fields, child)
-            };
-            let payload = match tag {
-                Tag::External => refs.member(format_args!("[{:?}]", variant.wire), normalize),
-                Tag::Adjacent(_, content) => refs.member(format_args!("[{content:?}]"), normalize),
-                _ => normalize(refs),
-            }?;
-            Ok((index, payload))
-        };
-        if !matches!(tag, Tag::Untagged) && !variants.iter().any(|v| v.untagged) {
-            return tagged(value, unused, refs);
-        }
-        let select = |value: &Value,
-                      mut unused: Option<&mut Map<String, Value>>,
-                      refs: &mut Traversal<'_, COLLECT, COMPACT>| {
-            let start = refs.found.len();
-            let error = if matches!(tag, Tag::Untagged) {
-                format!("no matching variant of {}", self.get(owner).name)
-            } else {
-                match tagged(value.clone(), unused.as_deref_mut(), refs) {
-                    Ok(decoded) => return Ok(decoded),
-                    Err(error) => error,
-                }
-            };
-            for (index, variant) in variants.iter().enumerate() {
-                if matches!(tag, Tag::Untagged) || variant.untagged {
-                    if COLLECT {
-                        refs.found.truncate(start);
-                    }
-                    if let Some(rest) = unused.as_deref_mut() {
-                        rest.clear();
-                    }
-                    if let Ok(payload) = self.normal_at(
-                        variant.ty,
-                        value.clone(),
-                        depth + 1,
-                        unused.as_deref_mut(),
-                        refs,
-                    ) {
-                        return Ok((index, payload));
-                    }
-                }
-            }
-            Err(error)
-        };
-        let start = refs.found.len();
-        let (index, payload) = select(&value, unused, refs)?;
-        // A default can make an earlier case match the canonical wire.
-        // Only this changed, ambiguous payload needs its reference ownership resolved again.
-        if COLLECT
-            && (variants[index].untagged || (matches!(tag, Tag::Untagged) && index > 0))
-            && payload != value
-        {
-            refs.found.truncate(start);
-            select(&payload, None, refs)?;
-        }
-        Ok((index, payload))
     }
     fn wrap(&self, owner: TypeId, index: usize, payload: Value) -> Result<Value, String> {
         let Shape::Enum { tag, variants } = &self.get(owner).shape else {
@@ -1124,77 +1137,68 @@ impl Graph {
     }
 }
 
-macro_rules! scalar {
-    ($($ty:ty => $shape:expr),* $(,)?) => {$(impl AssetSchema for $ty { fn register(g:&mut Graph)->TypeId { g.declare::<Self>(|_|$shape) } })*};
-}
-scalar! {()=>Shape::Unit,bool=>Shape::Bool,String=>Shape::String,str=>Shape::String,Value=>Shape::Json,f32=>Shape::Float(32),f64=>Shape::Float(64)}
-impl AssetSchema for Map<String, Value> {
-    fn register(g: &mut Graph) -> TypeId {
-        g.declare::<Self>(|g| Shape::Map {
-            key: g.register::<String>(),
-            value: g.register::<Value>(),
-        })
-    }
-}
-macro_rules! integers {
-    ($signed:expr;$($ty:ty),*) => {$(impl AssetSchema for $ty {fn register(g:&mut Graph)->TypeId{g.declare::<Self>(|_|Shape::Integer{signed:$signed,bits:<$ty>::BITS as u8,nonzero:false})}})*};
-}
-integers!(true;i8,i16,i32,i64,isize);
-integers!(false;u8,u16,u32,u64,usize);
-macro_rules! nonzero_integers {
-    ($signed:expr; $($ty:ty => $bits:expr),* $(,)?) => {$(impl AssetSchema for $ty {
-        fn register(g: &mut Graph) -> TypeId { g.declare::<Self>(|_| Shape::Integer { signed: $signed, bits: $bits, nonzero: true }) }
-    })*};
-}
-nonzero_integers!(false; std::num::NonZeroU8=>8, std::num::NonZeroU16=>16, std::num::NonZeroU32=>32, std::num::NonZeroU64=>64, std::num::NonZeroUsize=>usize::BITS as u8);
-nonzero_integers!(true; std::num::NonZeroI8=>8, std::num::NonZeroI16=>16, std::num::NonZeroI32=>32, std::num::NonZeroI64=>64, std::num::NonZeroIsize=>isize::BITS as u8);
-impl<T: AssetSchema> AssetSchema for Option<T> {
-    fn register(g: &mut Graph) -> TypeId {
-        g.declare::<Self>(|g| Shape::Option(T::register(g)))
-    }
-}
-macro_rules! ranges {
-    ($($range:ident),*) => {$(impl<T: AssetSchema> AssetSchema for std::ops::$range<T> {
-        fn register(g: &mut Graph) -> TypeId {
-            g.declare::<Self>(|g| {
-                let ty = g.register::<T>();
-                Shape::Record(["start", "end"].into_iter().map(|name| Field {
-                    name: name.into(), ty, optional: false, flatten: false, default: None
-                }).collect())
-            })
+// A distinct Rust type always keeps its own graph identity, even when
+// several Rust types share the same wire shape.
+macro_rules! schema {
+    ($ty:ty, $build:expr $(, $parameter:ident)*) => {
+        impl<$($parameter: AssetSchema),*> AssetSchema for $ty {
+            fn register(g: &mut Graph) -> TypeId { g.declare::<Self>($build) }
         }
-    })*};
+    };
 }
-ranges!(Range, RangeInclusive);
-impl<T: AssetSchema> AssetSchema for Vec<T> {
-    fn register(g: &mut Graph) -> TypeId {
-        g.declare::<Self>(|g| Shape::List {
-            element: T::register(g),
-            len: None,
-        })
+
+schema!((), |_| Shape::Unit);
+schema!(bool, |_| Shape::Bool);
+schema!(String, |_| Shape::String);
+schema!(str, |_| Shape::String);
+schema!(Value, |_| Shape::Json);
+schema!(f32, |_| Shape::Float(32));
+schema!(f64, |_| Shape::Float(64));
+
+macro_rules! integers {
+    ($($ty:ty),*) => {$(
+        schema!($ty, |_| Shape::Integer {
+            signed: <$ty>::MIN != 0, bits: <$ty>::BITS as u8, nonzero: false
+        });
+        schema!(std::num::NonZero<$ty>, |_| Shape::Integer {
+            signed: <$ty>::MIN != 0, bits: <$ty>::BITS as u8, nonzero: true
+        });
+    )*};
+}
+integers!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+fn range<T: AssetSchema>(g: &mut Graph) -> Shape {
+    let ty = T::register(g);
+    Shape::Record(
+        ["start", "end"]
+            .map(|name| Field::required(name.into(), ty))
+            .into(),
+    )
+}
+fn list<T: AssetSchema>(g: &mut Graph) -> Shape {
+    Shape::List {
+        element: T::register(g),
+        len: None,
     }
 }
-impl<T: AssetSchema> AssetSchema for BTreeSet<T> {
-    fn register(g: &mut Graph) -> TypeId {
-        g.declare::<Self>(|g| Shape::List {
-            element: T::register(g),
-            len: None,
-        })
+fn map<K: AssetSchema, V: AssetSchema>(g: &mut Graph) -> Shape {
+    Shape::Map {
+        key: K::register(g),
+        value: V::register(g),
     }
 }
+schema!(Option<T>, |g| Shape::Option(T::register(g)), T);
+schema!(std::ops::Range<T>, range::<T>, T);
+schema!(std::ops::RangeInclusive<T>, range::<T>, T);
+schema!(Vec<T>, list::<T>, T);
+schema!(BTreeSet<T>, list::<T>, T);
+schema!(Map<String, Value>, map::<String,Value>);
+schema!(BTreeMap<K, V>, map::<K,V>, K, V);
 impl<T: AssetSchema, const N: usize> AssetSchema for [T; N] {
     fn register(g: &mut Graph) -> TypeId {
         g.declare::<Self>(|g| Shape::List {
             element: T::register(g),
             len: Some(N),
-        })
-    }
-}
-impl<K: AssetSchema, V: AssetSchema> AssetSchema for BTreeMap<K, V> {
-    fn register(g: &mut Graph) -> TypeId {
-        g.declare::<Self>(|g| Shape::Map {
-            key: K::register(g),
-            value: V::register(g),
         })
     }
 }
@@ -1208,7 +1212,11 @@ impl<T: AssetSchema + ?Sized> AssetSchema for std::sync::Arc<T> {
         T::register(g)
     }
 }
-macro_rules! tuples {($(($($t:ident),+)),*)=>{$(impl<$($t:AssetSchema),+>AssetSchema for($($t,)+){fn register(g:&mut Graph)->TypeId{g.declare::<Self>(|g|Shape::Tuple(vec![$($t::register(g)),+]))}})*};}
+macro_rules! tuples {
+    ($(($($t:ident),+)),*) => {$(
+        schema!(($($t,)+), |g| Shape::Tuple(vec![$($t::register(g)),+]), $($t),+);
+    )*};
+}
 tuples!((A), (A, B), (A, B, C), (A, B, C, D));
 
 fn known_enum<T: symphonia_constants::KnownId + Serialize>(graph: &mut Graph) -> Shape {
@@ -1236,13 +1244,11 @@ fn known_enum<T: symphonia_constants::KnownId + Serialize>(graph: &mut Graph) ->
         variants,
     }
 }
-macro_rules! known_enums {
-    ($($ty:ty),* $(,)?) => {$(impl AssetSchema for $ty {
-        fn register(graph: &mut Graph) -> TypeId {
-            graph.declare::<Self>(known_enum::<Self>)
-        }
-    })*};
-}
+schema!(symphonia_constants::WorldId, known_enum::<Self>);
+schema!(symphonia_constants::MountId, known_enum::<Self>);
+schema!(symphonia_constants::PartyCharacterId, known_enum::<Self>);
+schema!(symphonia_constants::WorldInteraction, known_enum::<Self>);
+
 impl AssetSchema for symphonia_constants::EquipmentClass {
     fn register(graph: &mut Graph) -> TypeId {
         graph.register::<u8>()
@@ -1255,15 +1261,48 @@ impl AssetSchema for symphonia_constants::ItemCategory {
     }
 }
 
-known_enums!(
-    symphonia_constants::WorldId,
-    symphonia_constants::MountId,
-    symphonia_constants::PartyCharacterId,
-    symphonia_constants::WorldInteraction
-);
-
 /// Serialization predicate used by sparse asset declarations.
 #[doc(hidden)]
 pub fn is_default<T: Default + PartialEq>(value: &T) -> bool {
     value == &T::default()
+}
+
+/// Canonical decimal resource IDs, including maps nested in tagged enums.
+/// Reading the text before inserting preserves duplicate-key diagnostics
+/// and rejects aliases such as "01" and "+1".
+pub fn id_table<'de, D, K, V>(input: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Ord + std::str::FromStr + std::fmt::Display,
+    K::Err: std::fmt::Display,
+    V: serde::Deserialize<'de>,
+{
+    use serde::de::{Error, MapAccess, Visitor};
+    use std::{fmt, marker::PhantomData, str::FromStr};
+    struct Table<K, V>(PhantomData<(K, V)>);
+    impl<'de, K, V> Visitor<'de> for Table<K, V>
+    where
+        K: Ord + FromStr + fmt::Display,
+        K::Err: fmt::Display,
+        V: serde::Deserialize<'de>,
+    {
+        type Value = BTreeMap<K, V>;
+        fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+            out.write_str("an object mapping decimal IDs to resources")
+        }
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut rows = BTreeMap::new();
+            while let Some((key, target)) = map.next_entry::<String, V>()? {
+                let id = K::from_str(&key).map_err(M::Error::custom)?;
+                if id.to_string() != key {
+                    return Err(M::Error::custom(format!("noncanonical mapping ID {key:?}")));
+                }
+                if rows.insert(id, target).is_some() {
+                    return Err(M::Error::custom(format!("duplicate mapping ID {key}")));
+                }
+            }
+            Ok(rows)
+        }
+    }
+    input.deserialize_map(Table(PhantomData))
 }

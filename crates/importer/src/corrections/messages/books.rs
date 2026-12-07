@@ -64,9 +64,8 @@ pub(super) fn finish_reply(body: &str, english: &str) -> Result<String> {
         .rfind("\\f\"")
         .context("missing English closing page")?;
     let closing = &english[page..];
-    ensure!(
-        !start.contains(", 326))") && closing.contains(", 326))") && closing.ends_with(END),
-        "unexpected Mizuho closing cue"
+    requirements!("unexpected Mizuho closing cue" =>
+        !start.contains(", 326))"), closing.contains(", 326))"), closing.ends_with(END)
     );
     Ok(format!("{start}{closing}"))
 }

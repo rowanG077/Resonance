@@ -255,14 +255,13 @@ impl CustomizeSettings {
             "invalid audio language ID {:?}",
             self.audio_language
         );
-        ensure!(
-            self.message_speed <= 9
-                && usize::from(self.battle_rank) < crate::options::DIFFICULTIES.len()
-                && usize::from(self.window) < crate::options::WINDOWS.len()
-                && usize::from(self.background) < crate::options::BACKGROUNDS.len()
-                && self.volumes.channels().iter().all(|&v| v <= MAX_VOLUME)
-                && self.resolution.iter().all(|v| (1..=8192).contains(v)),
-            "invalid customization settings"
+        requirements!("invalid customization settings" =>
+            self.message_speed <= 9,
+            usize::from(self.battle_rank) < crate::options::DIFFICULTIES.len(),
+            usize::from(self.window) < crate::options::WINDOWS.len(),
+            usize::from(self.background) < crate::options::BACKGROUNDS.len(),
+            self.volumes.channels().iter().all(|&v| v <= MAX_VOLUME),
+            self.resolution.iter().all(|v| (1..=8192).contains(v))
         );
         Ok(())
     }

@@ -1,11 +1,14 @@
 //! Validate detached random debris using the ordinary particle integrator.
 use super::compare::{EffectKey as Key, effect_key as key};
-use super::{Observation, Trace, Witness, compare::equal, random_inputs::Pin};
+use super::{
+    Observation, Trace, Witness,
+    compare::{axes, near},
+    random_inputs::Pin,
+};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::{FixtureParticle, ParticleGeometry, ParticleTemplate};
-use resonance_content::battle_effect::{
-    EffectOperation, ParticleBirth, ScheduledEvent, ValueRange,
-};
+use resonance_content::battle_effect::{EffectOperation, ParticleBirth, SourceBank, ValueRange};
+use resonance_content::requirements;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -31,7 +34,7 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Validated; 2]>
     let descriptors: Vec<Descriptor> = source.setup.list("effect_ballistic_particles")?;
     let mut result = [BTreeMap::new(), BTreeMap::new()];
     for descriptor in descriptors {
-        let metadata = super::content_evidence::effect_value(descriptor.metadata.effects()?)?;
+        let metadata = descriptor.metadata.effects()?;
         let bank = descriptor.metadata.source_digest()?;
         let raw_bank = descriptor.metadata.source()?;
         if descriptor.scheduler.is_none() {
@@ -43,45 +46,38 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Validated; 2]>
                     .context("debris metadata is not registered")?;
                 super::content_evidence::registered_scene(registration)?;
                 let effects = super::content_evidence::Evidence::parse(&registration["effects"])?;
-                ensure!(
-                    effects.entry == descriptor.metadata.entry,
-                    "debris effect entry differs"
+                requirements!("debris effect entry differs" =>
+                    effects.entry == descriptor.metadata.entry
                 );
                 effects.includes(&descriptor.metadata)?;
                 descriptor.metadata.includes(&effects)?;
             }
         }
-        let declaration = &metadata["actors"][descriptor.member as usize];
-        let template: ParticleTemplate = serde_json::from_value(declaration["template"].clone())?;
-        ensure!(
-            declaration["kind"] == "model_particle"
-                && declaration["binding"]["animation"].is_null()
-                && template.lifetime.is_some_and(|life| life > 1)
-                && !template.origin_motion
-                && !template.fixed_orientation
-                && template.jerk == [0.; 3]
-                && template.state.acceleration[0] == 0.
-                && template.state.acceleration[2] == 0.
-                && template.state.acceleration[1] <= 0.,
-            "unsupported debris declaration"
+        let (template, slot) = super::content_evidence::static_model(&metadata, descriptor.member)?;
+        requirements!("unsupported debris declaration" =>
+            template.lifetime.is_some_and(|life| life > 1), !template.origin_motion,
+            !template.fixed_orientation, template.jerk == [0.; 3],
+            template.state.acceleration[0] == 0., template.state.acceleration[2] == 0.,
+            template.state.acceleration[1] <= 0.
         );
-        let slot = declaration["binding"].uint("slot")?;
-        let events: Vec<ScheduledEvent> =
-            serde_json::from_value(metadata["programs"][descriptor.program as usize].clone())?;
+        let events = metadata
+            .programs
+            .get(descriptor.program as usize)
+            .context("missing debris program")?;
         let mut spawns = Vec::new();
         let mut sequence = Vec::new();
         for event in events {
-            match event.operation {
+            match &event.operation {
                 EffectOperation::Spawn {
                     particle, birth, ..
                 } => {
-                    if u64::from(particle) == descriptor.member {
-                        spawns.push((event.at.max(1), *birth));
+                    if u64::from(*particle) == descriptor.member {
+                        spawns.push((event.at.max(1), &**birth));
                     }
-                    sequence.push(u64::from(particle));
+                    sequence.push(u64::from(*particle));
                 }
                 EffectOperation::SetMotion { spawn, .. } => ensure!(
-                    sequence.get(spawn) != Some(&descriptor.member),
+                    sequence.get(*spawn) != Some(&descriptor.member),
                     "debris receives later scripted motion"
                 ),
                 _ => {}
@@ -99,8 +95,8 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Validated; 2]>
             bank,
             descriptor: &descriptor,
             metadata: &metadata,
-            template: &template,
-            fixed_slot: slot,
+            template,
+            fixed_slot: slot.into(),
             spawns: &spawns,
             program_epoch,
         };
@@ -118,14 +114,13 @@ fn embedded_epoch(
     descriptor: &Descriptor,
     observations: &Pin,
     bank: &[u8],
-    spawns: &[(u32, ParticleBirth)],
+    spawns: &[(u32, &ParticleBirth)],
 ) -> Result<u64> {
     let capture: Value = serde_json::from_slice(
         &serde_json::from_value::<Pin>(source.setup["capture"].clone())?.read_bytes()?,
     )?;
-    ensure!(
-        capture["combined_observations_sha256"] == observations.sha256,
-        "scheduler rows do not belong to the captured source"
+    requirements!("scheduler rows do not belong to the captured source" =>
+        capture["combined_observations_sha256"] == observations.sha256
     );
     let rows: Vec<Value> = serde_json::from_slice(&observations.read_bytes()?)?;
     let owner = source.setup.uint("owner")?;
@@ -147,10 +142,9 @@ fn embedded_epoch(
                 .try_into()?,
         ))
     };
-    ensure!(
-        bank.get(..4) == Some(b"ef1\0".as_slice())
-            && descriptor.program < u64::from(*bank.get(4).context("truncated original bank")?),
-        "invalid original scheduler bank"
+    requirements!("invalid original scheduler bank" =>
+        bank.get(..4) == Some(b"ef1\0".as_slice()),
+        descriptor.program < u64::from(*bank.get(4).context("truncated original bank")?)
     );
     let table = usize::from(word(16)?);
     let root =
@@ -158,8 +152,7 @@ fn embedded_epoch(
     let signature = descriptor.metadata.source_digest()?;
     let parent = source
         .program_starts(owner, signature, descriptor.program)
-        .only()
-        .context("ambiguous embedded program admission")?;
+        .witness("ambiguous embedded program admission")?;
     let parent = parent.uint("clock")?;
     let start = source.frames[0].uint("combat_tick")?;
     let mut epoch = None;
@@ -189,9 +182,8 @@ fn embedded_epoch(
         last = Some(clock - start);
     }
     let epoch = u64::try_from(epoch.context("no independently observed scheduler epoch")?)?;
-    ensure!(
-        last.is_some_and(|last| spawns.iter().all(|(at, _)| epoch + u64::from(*at) <= last)),
-        "scheduler evidence does not cover all particle births"
+    requirements!("scheduler evidence does not cover all particle births" =>
+        last.is_some_and(|last| spawns.iter().all(|(at, _)| epoch + u64::from(*at) <= last))
     );
     Ok(epoch)
 }
@@ -200,10 +192,10 @@ fn embedded_epoch(
 struct DebrisRun<'a> {
     bank: &'a str,
     descriptor: &'a Descriptor,
-    metadata: &'a Value,
+    metadata: &'a SourceBank,
     template: &'a ParticleTemplate,
     fixed_slot: u64,
-    spawns: &'a [(u32, ParticleBirth)],
+    spawns: &'a [(u32, &'a ParticleBirth)],
     program_epoch: Option<u64>,
 }
 
@@ -226,14 +218,12 @@ fn validate_run(
         .collect();
     let parent = parents.first().context("debris has no parent program")?;
     let parent_clock = parent.uint("clock")?;
-    ensure!(
-        parents.iter().all(|p| p["clock"] == parent_clock),
-        "debris parent programs are not simultaneous"
+    requirements!("debris parent programs are not simultaneous" =>
+        parents.iter().all(|p| p["clock"] == parent_clock)
     );
     let emission_clock = program_epoch.unwrap_or(parent_clock);
-    ensure!(
-        parents.len() == 1 || spawns.iter().all(|(_, birth)| birth.angles[1].is_none()),
-        "simultaneous debris parents need independently observed fixed yaw"
+    requirements!("simultaneous debris parents need independently observed fixed yaw" =>
+        parents.len() == 1 || spawns.iter().all(|(_, birth)| birth.angles[1].is_none())
     );
     let start = trace.start_tick()?;
     let parent_frame = trace
@@ -252,14 +242,13 @@ fn validate_run(
         let models = super::compare::effect_models(frame)?;
         for particle in particles {
             if is_debris(particle) && particle["age"].as_u64().is_some_and(|age| age > 0) {
-                ensure!(
-                    !particle["model"].is_null()
-                        && models
-                            .iter()
-                            .filter(|m| is_debris(m) && m["model"] == particle["model"])
-                            .count()
-                            == 1,
-                    "debris particle has no unique visible model"
+                requirements!("debris particle has no unique visible model" =>
+                    !particle["model"].is_null(),
+                    models
+                        .iter()
+                        .filter(|m| is_debris(m) && m["model"] == particle["model"])
+                        .count()
+                        == 1
                 );
             }
         }
@@ -270,48 +259,28 @@ fn validate_run(
             let particle = particles
                 .iter()
                 .filter(|p| is_debris(p) && p["model"] == model["model"])
-                .only()
-                .context("ambiguous debris particle/model binding")?;
+                .witness("ambiguous debris particle/model binding")?;
             lives
                 .entry(key(model)?)
                 .or_default()
                 .push((index, model, particle));
         }
     }
-    ensure!(
-        lives.len() == spawns.len() * parents.len(),
-        "debris birth count differs"
-    );
-    fn canonical_draws(value: &mut Value, draws: &mut BTreeMap<u64, u64>) {
-        match value {
-            Value::Object(fields) => {
-                for (key, value) in fields {
-                    if matches!(key.as_str(), "draw" | "radius_draw" | "angle_draw")
-                        && let Some(original) = value.as_u64()
-                    {
-                        let next = draws.len() as u64;
-                        *value = json!(*draws.entry(original).or_insert(next));
-                    } else {
-                        canonical_draws(value, draws);
-                    }
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    canonical_draws(value, draws);
-                }
-            }
-            _ => {}
-        }
+    requirements!("debris birth count differs" => lives.len() == spawns.len() * parents.len());
+    let mut recipes = Vec::new();
+    for &(at, birth) in spawns {
+        let mut recipe = birth.clone();
+        let mut draws = BTreeMap::new();
+        recipe.map_draws(|id| {
+            let next = draws.len() as i64;
+            Ok(if id < 0 {
+                id
+            } else {
+                *draws.entry(id).or_insert(next)
+            })
+        })?;
+        recipes.push((at, recipe));
     }
-    let recipes: Vec<_> = spawns
-        .iter()
-        .map(|spawn| {
-            let mut recipe = json!(spawn);
-            canonical_draws(&mut recipe, &mut BTreeMap::new());
-            recipe
-        })
-        .collect();
     let mut groups = BTreeMap::<u32, Vec<_>>::new();
     for (key, samples) in lives {
         let observed_heading = if parents.len() == 1 {
@@ -329,18 +298,12 @@ fn validate_run(
             .or_default()
             .push((key, samples));
     }
-    ensure!(
-        groups.len() == parents.len(),
-        "debris parent heading count differs"
-    );
+    requirements!("debris parent heading count differs" => groups.len() == parents.len());
     let mut groups: Vec<_> = groups.into_iter().collect();
     groups.sort_by(|a, b| f32::from_bits(a.0).total_cmp(&f32::from_bits(b.0)));
     for (group_index, (heading_bits, mut lives)) in groups.into_iter().enumerate() {
         let heading = f32::from_bits(heading_bits);
-        ensure!(
-            lives.len() == spawns.len(),
-            "debris parent schedule is incomplete"
-        );
+        requirements!("debris parent schedule is incomplete" => lives.len() == spawns.len());
         lives.sort_by_key(|(key, samples)| (samples[0].0, key.3));
         let mut available = vec![true; spawns.len()];
         let validate_lifetime = |samples: &[(usize, &Value, &Value)],
@@ -348,12 +311,11 @@ fn validate_run(
                                  birth: &ParticleBirth|
          -> Result<Lifetime> {
             let (first, model, particle) = samples[0];
-            ensure!(
+            requirements!("debris schedule or lifetime differs" =>
                 trace.frames[first]["combat_tick"].as_u64()
-                    == Some(start + emission_clock + u64::from(at))
-                    && samples.len() == template.lifetime.unwrap() as usize
-                    && samples.last().unwrap().0 + 1 < trace.frames.len(),
-                "debris schedule or lifetime differs"
+                    == Some(start + emission_clock + u64::from(at)),
+                samples.len() == template.lifetime.unwrap() as usize,
+                samples.last().unwrap().0 + 1 < trace.frames.len()
             );
             let origin: [f32; 3] = serde_json::from_value(particle["origin"].clone())?;
             let state = hydrate_birth(template, birth, particle, model, heading)?;
@@ -366,30 +328,26 @@ fn validate_run(
                 None => fixed_slot,
             };
             ensure!(
-                !metadata["art"]["models"][slot.to_string()].is_null(),
+                metadata.art.as_ref().is_some_and(
+                    |art| u8::try_from(slot).is_ok_and(|slot| art.models.contains_key(&slot))
+                ),
                 "debris mesh is not in the pinned bank"
             );
             let birth_angles = state.angles;
             let mut motion = FixtureParticle::at_first_frame(template.clone(), state, origin)?;
             for (age, (index, model, observed)) in samples.iter().enumerate() {
-                ensure!(
-                    *index == first + age
-                        && observed["age"] == age + 1
-                        && observes!(observed, id = particle["id"], initialized = true)
-                        && observed["owner_bone"].is_null()
-                        && model["attachment"].is_null()
-                        && model["model"]["clip"].is_null()
-                        && model["model"]["frame"].is_null()
-                        && observed.get("model_slot").is_some()
-                            == particle.get("model_slot").is_some()
-                        && observed
-                            .get("model_slot")
-                            .is_none_or(|value| value.as_u64() == Some(slot)),
-                    "debris identity, age, binding or motion changed"
+                requirements!("debris identity, age, binding or motion changed" =>
+                    *index == first + age,
+                    observed["age"] == age + 1,
+                    observes!(observed, id = particle["id"], initialized = true),
+                    observed["owner_bone"].is_null(),
+                    model["attachment"].is_null(), model["model"]["clip"].is_null(),
+                    model["model"]["frame"].is_null(),
+                    observed["model_slot"] == slot
                 );
-                equal(
-                    &json!(origin),
-                    &observed["origin"],
+                axes(
+                    origin.map(f64::from),
+                    observed.read("origin")?,
                     "detached debris origin",
                 )?;
                 check_frame(model, observed, motion.state(), origin, template)?;
@@ -431,9 +389,8 @@ fn validate_run(
                 failure
             );
             let recipe = &recipes[matches[0].0];
-            ensure!(
-                matches.iter().all(|(index, _)| recipes[*index] == *recipe),
-                "debris matches different authored birth recipes"
+            requirements!("debris matches different authored birth recipes" =>
+                matches.iter().all(|(index, _)| recipes[*index] == *recipe)
             );
             let (index, mut life) = matches.remove(0);
             available[index] = false;
@@ -443,10 +400,7 @@ fn validate_run(
                 "duplicate debris normalization"
             );
         }
-        ensure!(
-            available.iter().all(|value| !value),
-            "debris authored birth is missing"
-        );
+        requirements!("debris authored birth is missing" => available.iter().all(|value| !value));
     }
     Ok(())
 }
@@ -459,72 +413,62 @@ fn hydrate_birth(
     heading: f32,
 ) -> Result<resonance_battle::ParticleState> {
     let mut state = template.state.clone();
-    let offset: [f32; 3] = serde_json::from_value(particle["offset"].clone())?;
-    let (angles, scale) = birth_transform(model, particle, birth, template)?;
-    let velocity = if birth.offset.iter().flatten().any(|r| r.min != r.max) {
-        ensure!(
-            birth.velocity_spread.is_none()
-                && birth.velocity.iter().flatten().all(|r| r.min == r.max),
-            "simultaneous random offset and velocity are not independently observed"
-        );
-        let velocity: [f32; 3] = std::array::from_fn(|axis| {
-            birth.velocity[axis].map_or(state.velocity[axis], |r| r.min)
+    let [offsets, velocities, sizes] =
+        [&birth.offset, &birth.velocity, &birth.size].map(|fields| {
+            fields
+                .each_ref()
+                .map(|field| field.as_ref().and_then(|p| p.as_range()))
         });
+    let offset: [f32; 3] = particle.read("offset")?;
+    let angles: [f32; 3] = particle.read("angles")?;
+    let scale = super::observation::scale(super::observation::model_world(model)?.matrix3)
+        .map(|v| v as f32);
+    requirements!("invalid debris birth scale" =>
+        scale.iter().all(|value| value.is_finite() && *value > 0.)
+    );
+    let velocity = if offsets.iter().flatten().any(|r| r.min != r.max) {
+        requirements!("simultaneous random offset and velocity are not independently observed" =>
+            birth.velocity_spread.is_none(),
+            velocities.iter().flatten().all(|r| r.min == r.max)
+        );
+        let velocity: [f32; 3] =
+            std::array::from_fn(|axis| velocities[axis].map_or(state.velocity[axis], |r| r.min));
         let local = rotate(offset, -heading);
         for axis in 0..3 {
             range_check(
                 local[axis] - velocity[axis],
-                birth.offset[axis].unwrap_or(ValueRange::fixed(state.offset[axis])),
+                offsets[axis].unwrap_or(ValueRange::fixed(state.offset[axis])),
             )?;
         }
         rotate(velocity, heading)
     } else {
         let initial = rotate(
-            std::array::from_fn(|axis| birth.offset[axis].map_or(state.offset[axis], |r| r.min)),
+            std::array::from_fn(|axis| offsets[axis].map_or(state.offset[axis], |r| r.min)),
             heading,
         );
         std::array::from_fn(|axis| offset[axis] - initial[axis])
     };
-    validate_birth(birth, template, velocity, angles, scale)?;
-    state.offset = offset;
-    state.velocity = std::array::from_fn(|axis| velocity[axis] + state.acceleration[axis]);
-    state.angles = angles;
-    let ParticleGeometry::Size { value, .. } = &mut state.geometry else {
-        anyhow::bail!("particle does not use size geometry");
-    };
-    *value = scale;
-    Ok(state)
-}
-
-fn validate_birth(
-    birth: &ParticleBirth,
-    template: &ParticleTemplate,
-    velocity: [f32; 3],
-    angles: [f32; 3],
-    scale: [f32; 3],
-) -> Result<()> {
+    let supported_ranges =
+        |ranges: [Option<ValueRange>; 3]| ranges.map(|range| range.map(Into::into));
     let supported = ParticleBirth {
         random_draws: birth.random_draws,
-        offset: birth.offset,
-        velocity: birth.velocity,
+        offset: supported_ranges(offsets),
+        velocity: supported_ranges(velocities),
         angles: birth.angles,
-        size: birth.size,
+        size: supported_ranges(sizes),
         model: birth.model,
         velocity_spread: birth.velocity_spread,
         ..Default::default()
     };
-    ensure!(*birth == supported, "unsupported debris birth modifier");
-    ensure!(
-        birth.velocity[0].is_none()
-            && birth.velocity[2].is_none()
-            && template.state.velocity[0] == 0.
-            && template.state.velocity[2] == 0.,
-        "unsupported directional debris velocity"
-    );
+    requirements! {
+        "unsupported debris birth modifier" => *birth == supported;
+        "unsupported directional debris velocity" =>
+            velocities[0].is_none(), velocities[2].is_none(),
+            template.state.velocity[0] == 0., template.state.velocity[2] == 0.;
+    }
     if let Some(spread) = birth.velocity_spread {
-        ensure!(
-            spread.angles == [90., 0., 0.] && spread.angle_jitter == 360.,
-            "unsupported debris velocity spread"
+        requirements!("unsupported debris velocity spread" =>
+            spread.angles == [90., 0., 0.], spread.angle_jitter == 360.
         );
         range_check(
             velocity[0].hypot(velocity[2]),
@@ -537,18 +481,20 @@ fn validate_birth(
             },
         )?;
     } else {
-        equal(
-            &json!([velocity[0], velocity[2]]),
-            &json!([0., 0.]),
+        axes(
+            [velocity[0], velocity[2]],
+            [0., 0.],
             "deterministic debris horizontal velocity",
         )?;
     }
     range_check(
         velocity[1],
-        birth.velocity[1].unwrap_or(ValueRange::fixed(template.state.velocity[1])),
+        velocities[1].unwrap_or(ValueRange::fixed(template.state.velocity[1])),
     )?;
     let ParticleGeometry::Size {
-        value, velocity, ..
+        value,
+        velocity: growth,
+        ..
     } = template.state.geometry
     else {
         anyhow::bail!("debris lacks scale");
@@ -560,29 +506,31 @@ fn validate_birth(
                 range,
             )?;
         } else if axis != 1 {
-            equal(
-                &json!(wrap(angles[axis] - template.state.angular_velocity[axis])),
-                &json!(wrap(template.state.angles[axis])),
+            near(
+                wrap(angles[axis] - template.state.angular_velocity[axis]),
+                wrap(template.state.angles[axis]),
                 "debris fixed birth angle",
             )?;
         }
         range_check(
-            scale[axis] - velocity[axis],
-            birth.size[axis].unwrap_or(ValueRange::fixed(value[axis])),
+            scale[axis] - growth[axis],
+            sizes[axis].unwrap_or(ValueRange::fixed(value[axis])),
         )?;
         for other in 0..axis {
-            if birth.size[axis]
-                .is_some_and(|range| range.draw.is_some() && birth.size[other] == Some(range))
+            if sizes[axis].is_some_and(|range| range.draw.is_some() && sizes[other] == Some(range))
             {
-                equal(
-                    &json!(scale[axis]),
-                    &json!(scale[other]),
-                    "shared debris size draw",
-                )?;
+                near(scale[axis], scale[other], "shared debris size draw")?;
             }
         }
     }
-    Ok(())
+    state.offset = offset;
+    state.velocity = std::array::from_fn(|axis| velocity[axis] + state.acceleration[axis]);
+    state.angles = angles;
+    let ParticleGeometry::Size { value, .. } = &mut state.geometry else {
+        anyhow::bail!("particle does not use size geometry");
+    };
+    *value = scale;
+    Ok(state)
 }
 
 fn range_check(value: f32, range: ValueRange) -> Result<()> {
@@ -593,9 +541,9 @@ fn range_check(value: f32, range: ValueRange) -> Result<()> {
     } else {
         value.clamp(range.min, range.max)
     };
-    equal(
-        &json!(value),
-        &json!(nearest.clamp(range.min, range.max)),
+    near(
+        value,
+        nearest.clamp(range.min, range.max),
         "authored debris birth range",
     )
 }
@@ -606,51 +554,6 @@ fn rotate([x, y, z]: [f32; 3], heading: f32) -> [f32; 3] {
     let (sin, cos) = heading.to_radians().sin_cos();
     [cos * x + sin * z, y, cos * z - sin * x]
 }
-fn birth_transform(
-    model: &Value,
-    particle: &Value,
-    birth: &ParticleBirth,
-    template: &ParticleTemplate,
-) -> Result<([f32; 3], [f32; 3])> {
-    let world: [f64; 12] = serde_json::from_value(model["model"]["world"].clone())?;
-    let scale: [f32; 3] = std::array::from_fn(|col| {
-        (0..3)
-            .map(|row| world[row * 4 + col].powi(2))
-            .sum::<f64>()
-            .sqrt() as f32
-    });
-    ensure!(
-        scale.iter().all(|value| value.is_finite() && *value > 0.),
-        "invalid debris birth scale"
-    );
-    if let Some(angles) = particle.get("angles") {
-        return Ok((serde_json::from_value(angles.clone())?, scale));
-    }
-    let r: [[f64; 3]; 3] = std::array::from_fn(|row| {
-        std::array::from_fn(|col| world[row * 4 + col] / f64::from(scale[col]))
-    });
-    let angles = [
-        r[2][1].atan2(r[2][2]),
-        (-r[2][0]).atan2(r[0][0].hypot(r[1][0])),
-        r[1][0].atan2(r[0][0]),
-    ]
-    .map(|v| v.to_degrees() as f32);
-    let alternate = [angles[0] + 180., 180. - angles[1], angles[2] + 180.];
-    let angles = [angles, alternate]
-        .into_iter()
-        .map(|a| a.map(wrap))
-        .filter(|angles| {
-            (0..3).filter(|axis| *axis != 1).all(|axis| {
-                let initial = wrap(angles[axis] - template.state.angular_velocity[axis]);
-                let range =
-                    birth.angles[axis].unwrap_or(ValueRange::fixed(template.state.angles[axis]));
-                range_check(initial, range).is_ok()
-            })
-        })
-        .only()
-        .context("debris birth rotation is not uniquely observed")?;
-    Ok((angles, scale))
-}
 fn check_frame(
     model: &Value,
     particle: &Value,
@@ -658,15 +561,17 @@ fn check_frame(
     origin: [f32; 3],
     template: &ParticleTemplate,
 ) -> Result<()> {
-    equal(&json!(state.offset), &particle["offset"], "debris motion")?;
-    if let Some(observed) = particle.get("angles") {
-        let actual: [f32; 3] = serde_json::from_value(observed.clone())?;
-        equal(
-            &json!(state.angles.map(wrap)),
-            &json!(actual.map(wrap)),
-            "debris angular motion",
-        )?;
-    }
+    axes(
+        state.offset.map(f64::from),
+        particle.read("offset")?,
+        "debris motion",
+    )?;
+    let actual: [f32; 3] = particle.read("angles")?;
+    axes(
+        state.angles.map(wrap),
+        actual.map(wrap),
+        "debris angular motion",
+    )?;
     let ParticleGeometry::Size { value: scale, .. } = state.geometry else {
         anyhow::bail!("debris size changed");
     };
@@ -680,10 +585,10 @@ fn check_frame(
     let world =
         bevy::math::Mat4::from_scale_rotation_translation(scale.into(), rotation, position.into())
             .to_cols_array_2d();
-    let expected: [f32; 12] = std::array::from_fn(|index| world[index % 4][index / 4]);
-    equal(
-        &json!(expected),
-        &model["model"]["world"],
+    let expected = super::affine(world);
+    axes(
+        expected.map(f64::from),
+        model["model"].read("world")?,
         "debris transform",
     )
 }

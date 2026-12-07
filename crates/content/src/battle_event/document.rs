@@ -31,21 +31,17 @@ impl crate::resources::Resource for Definition {
         }
         Ok(())
     }
-
-    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
-        self.audio
-            .validate_links(library, &owner.entry_path(), "$[\"audio\"]")
-    }
 }
 
 #[symphonia_script::asset(omit_none, strict)]
 pub struct Actor {
     pub character: Option<crate::characters::Key>,
     pub source: ActorSource,
+    #[asset_schema(as = "Vec<crate::SceneClip>")]
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
-        with = "crate::scene_clips"
+        deserialize_with = "crate::SceneClip::bindings"
     )]
     pub clips: Vec<crate::SceneClip>,
     pub appearance: Option<crate::AppearanceTextures>,
@@ -90,8 +86,11 @@ pub fn capture(
         }
     }
     // Keep explicit selections for inputs computed at runtime.
-    let ids =
-        symphonia_script::scenario::calls::audio_selectors(&scenario.program, &scenario.analysis)?;
+    let ids = symphonia_script::scenario::calls::audio_selectors(
+        &scenario.program,
+        &scenario.analysis,
+        false,
+    )?;
     let bindings = crate::field_audio::document::Bindings::capture(snapshot)?;
     audio.sounds.extend(
         ids.effects
@@ -99,14 +98,21 @@ pub fn capture(
             .filter_map(|id| bindings.sounds.find(id).cloned()),
     );
     audio.streams.extend(
+        // PlayVoice requires an archive. Inline voices use the entire ID.
         ids.voices
             .into_iter()
-            .filter_map(|id| bindings.voices.find(id).cloned()),
+            .filter(|voice| voice.is_some_and(|id| id >= 1 << 16))
+            .chain(symphonia_script::scenario::calls::message_voices(
+                scenario.program.messages(),
+            ))
+            .flatten()
+            .filter_map(|id| bindings.voices.find(id.try_into().ok()?).cloned()),
     );
     audio.music.extend(
         ids.music
             .into_iter()
-            .filter_map(|id| bindings.music.find(id).cloned()),
+            .flatten()
+            .filter_map(|id| bindings.music.find(id.try_into().ok()?).cloned()),
     );
     let settings =
         snapshot.document::<crate::field::settings::Settings>(crate::field::settings::PATH)?;
@@ -121,16 +127,12 @@ pub fn capture(
             party_actors.insert(i32::try_from(resource)?, character.clone());
         }
         let mut parts = match &actor.source {
-            ActorSource::Party { path } => {
-                let mut party = snapshot.capture_resource(path)?;
-                party.take_model_parts()?
-            }
+            ActorSource::Party { path } => snapshot.capture_resource(path)?.parts,
             ActorSource::Model { path, body_parts } => {
                 let mut parts = snapshot.capture_resource(path)?.parts;
                 let count = body_parts.unwrap_or(parts.len());
-                ensure!(
-                    count > 0 && count <= parts.len(),
-                    "invalid event body part count in {path}"
+                requirements!("invalid event body part count in {path}" =>
+                    count > 0, count <= parts.len()
                 );
                 parts.truncate(count);
                 parts.into_iter().map(|part| part.scene).collect()

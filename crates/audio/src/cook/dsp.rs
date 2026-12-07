@@ -31,14 +31,8 @@ pub struct State {
 /// plus one byte per pair of nibbles.
 #[must_use]
 pub fn encoded_size(sample_count: u32) -> usize {
-    let full_frames = sample_count / 14;
-    let remainder = sample_count % 14;
-    (full_frames * 8
-        + if remainder == 0 {
-            0
-        } else {
-            (remainder + 2).div_ceil(2)
-        }) as usize
+    // A header per started frame and one byte per pair of signed nibbles.
+    (sample_count.div_ceil(14) + sample_count.div_ceil(2)) as usize
 }
 
 /// Decode a mono `GameCube` DSP-ADPCM payload.
@@ -96,53 +90,37 @@ pub fn decode_range(
             required,
         });
     }
-    let sample_count = (range.end - range.start) as usize;
-    let mut output = Vec::with_capacity(sample_count);
-    let mut previous = i64::from(state.history[0]);
-    let mut previous_previous = i64::from(state.history[1]);
-    let mut frame_index = (range.start / 14) as usize;
-    let mut frame_offset = frame_index * 8;
-    let mut first_sample = (range.start % 14) as usize;
-    let mut header = state.predictor_scale;
-    while output.len() < sample_count {
+    if range.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut output = Vec::with_capacity(range.len());
+    let mut history = state.history.map(i64::from);
+    // Each frame has one header and at most fourteen samples. The initial
+    // predictor comes from the caller even on a partial-frame loop restart.
+    let first = (range.start / 14) as usize;
+    for (frame, bytes) in payload[..required].chunks(8).enumerate().skip(first) {
+        let header = if frame == first {
+            state.predictor_scale
+        } else {
+            bytes[0]
+        };
         let predictor = header >> 4;
-        if predictor >= 8 {
-            return Err(DspError::Predictor {
-                frame: frame_index,
-                predictor,
-            });
-        }
-        let scale = i32::from(header & 0x0F);
-        let remaining = sample_count - output.len();
-        let frame_samples = remaining.min(14 - first_sample);
-        let coefficient_a = i64::from(coefficients[predictor as usize][0]);
-        let coefficient_b = i64::from(coefficients[predictor as usize][1]);
-        for sample_index in first_sample..first_sample + frame_samples {
-            let packed = payload[frame_offset + 1 + sample_index / 2];
-            let nibble = if sample_index.is_multiple_of(2) {
-                packed >> 4
-            } else {
-                packed & 0x0F
-            };
-            let signed_nibble = if nibble < 8 {
-                i64::from(nibble)
-            } else {
-                i64::from(nibble) - 16
-            };
-            let mut sample = (signed_nibble << scale) << 11;
-            sample += 1024;
-            sample += coefficient_a * previous + coefficient_b * previous_previous;
-            sample >>= 11;
-            sample = sample.clamp(i64::from(i16::MIN), i64::from(i16::MAX));
+        let Some(pair) = coefficients.get(usize::from(predictor)) else {
+            return Err(DspError::Predictor { frame, predictor });
+        };
+        let [a, b] = pair.map(i64::from);
+        let base = frame * 14;
+        let start = (range.start as usize).saturating_sub(base);
+        let end = (range.end as usize - base).min(14);
+        for i in start..end {
+            let packed = bytes[1 + i / 2];
+            // Move the selected nibble to the sign position before shifting back.
+            let nibble = ((packed << (4 * (i % 2))) as i8) >> 4;
+            let delta = i64::from(nibble) << (header & 15);
+            let prediction = (1024 + a * history[0] + b * history[1]) >> 11;
+            let sample = (delta + prediction).clamp(i64::from(i16::MIN), i64::from(i16::MAX));
             output.push(sample as i16);
-            previous_previous = previous;
-            previous = sample;
-        }
-        frame_offset += 8;
-        frame_index += 1;
-        first_sample = 0;
-        if output.len() < sample_count {
-            header = payload[frame_offset];
+            history = [sample, history[0]];
         }
     }
     Ok(output)
@@ -154,38 +132,28 @@ mod tests {
 
     #[test]
     fn decodes_signed_nibbles_and_predictor_state() {
-        let mut frame = [0u8; 8];
-        frame[0] = 0x00;
-        frame[1] = 0x17;
-        frame[2] = 0xF8;
-        let coefficients = [[0i16; 2]; 8];
-        let output = decode(&frame, 4, coefficients, [0, 0]).unwrap();
-        assert_eq!(output, vec![1, 7, -1, -8]);
-
-        frame[0] = 0x01;
-        frame[1] = 0x12;
-        let output = decode(&frame, 2, coefficients, [0, 0]).unwrap();
-        assert_eq!(output, vec![2, 4]);
+        let samples = |header, bytes, count| {
+            let mut frame = [0; 8];
+            frame[..3].copy_from_slice(&[header, bytes, 0xf8]);
+            decode(&frame, count, [[0; 2]; 8], [0; 2]).unwrap()
+        };
+        assert_eq!(samples(0, 0x17, 4), [1, 7, -1, -8]);
+        assert_eq!(samples(1, 0x12, 2), [2, 4]);
     }
 
     #[test]
     fn rejects_short_payload_and_bad_predictor() {
-        assert_eq!(
-            decode(&[], 1, [[0; 2]; 8], [0, 0]),
-            Err(DspError::PayloadShort {
-                actual: 0,
-                required: 2
-            })
-        );
-        let mut frame = [0u8; 8];
-        frame[0] = 0x80;
-        assert_eq!(
-            decode(&frame, 1, [[0; 2]; 8], [0, 0]),
-            Err(DspError::Predictor {
-                frame: 0,
-                predictor: 8
-            })
-        );
+        let first = |bytes: &[u8]| decode(bytes, 1, [[0; 2]; 8], [0; 2]).unwrap_err();
+        let short = DspError::PayloadShort {
+            actual: 0,
+            required: 2,
+        };
+        assert_eq!(first(&[]), short);
+        let bad = DspError::Predictor {
+            frame: 0,
+            predictor: 8,
+        };
+        assert_eq!(first(&[0x80, 0, 0, 0, 0, 0, 0, 0]), bad);
     }
 
     #[test]
@@ -202,48 +170,18 @@ mod tests {
 
     #[test]
     fn partial_frame_loop_restores_history_then_reads_the_next_header() {
-        let payload = [0, 0x01, 0xf0];
-        assert_eq!(
-            decode_range(
-                &payload,
-                1..3,
-                [[1024, 0]; 8],
-                State {
-                    predictor_scale: 0,
-                    history: [100, 0],
-                }
-            )
-            .unwrap(),
-            [51, 25]
-        );
-        let mut payload = [0; 10];
-        payload[7] = 1;
-        payload[8] = 1;
-        payload[9] = 0x77;
-        assert_eq!(
-            decode_range(
-                &payload,
-                13..16,
-                [[0; 2]; 8],
-                State {
-                    predictor_scale: 0,
-                    history: [0; 2],
-                }
-            )
-            .unwrap(),
-            [1, 14, 14]
-        );
-        assert!(
-            decode_range(
-                &payload,
-                std::ops::Range { start: 10, end: 9 },
-                [[0; 2]; 8],
-                State {
-                    predictor_scale: 0,
-                    history: [0; 2],
-                }
-            )
-            .is_err()
-        );
+        let resume = |pcm: &[u8], range, feedback, previous| {
+            let state = State {
+                predictor_scale: 0,
+                history: [previous, 0],
+            };
+            decode_range(pcm, range, [[feedback, 0]; 8], state)
+        };
+        let partial = [0, 0x01, 0xf0];
+        let split = [0, 0, 0, 0, 0, 0, 0, 1, 1, 0x77];
+        assert_eq!(resume(&partial, 1..3, 1024, 100).unwrap(), [51, 25]);
+        assert_eq!(resume(&split, 13..16, 0, 0).unwrap(), [1, 14, 14]);
+        let reversed = std::ops::Range { start: 10, end: 9 };
+        assert!(resume(&split, reversed, 0, 0).is_err());
     }
 }

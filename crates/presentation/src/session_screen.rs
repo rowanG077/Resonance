@@ -18,7 +18,8 @@ pub(crate) struct Title {
 #[derive(Resource)]
 pub(crate) struct GameOver {
     selected: usize,
-    font: BitmapFont,
+    choices: [UiGeometry; 2],
+    #[cfg(test)]
     art: resonance_content::game_over::Art,
     entities: [Entity; 2],
 }
@@ -36,7 +37,7 @@ pub(crate) fn update(world: &mut World) {
     super::credits::retire_cancelled(world);
     let Some(target) = world
         .get_resource::<new_game::Session>()
-        .and_then(|session| session.events().world.screen_request.as_ref())
+        .and_then(|session| session.events.world.screen_request.as_ref())
         .map(|request| request.target)
     else {
         return;
@@ -54,7 +55,7 @@ pub(crate) fn update(world: &mut World) {
     }
 }
 
-fn reset_input(world: &mut World) {
+pub(crate) fn reset_input(world: &mut World) {
     let held = world.resource::<PendingInput>().held;
     world.insert_resource(PendingInput { held, ..default() });
     world
@@ -65,7 +66,7 @@ fn reset_input(world: &mut World) {
 pub(crate) fn cancel_session(world: &mut World) {
     crate::overworld::warm::Candidate::abort(world);
     if let Some(mut session) = world.remove_resource::<new_game::Session>() {
-        session.events_mut().cancel();
+        session.events.cancel();
     }
 }
 fn retire_session(world: &mut World) {
@@ -80,7 +81,7 @@ fn retire_session(world: &mut World) {
     TitleOutput::update(&mut world.resource_mut(), |b| *b = Vec4::X);
     let resident = world.resource::<loading::Resident>();
     resident.active.store(false, Ordering::Release);
-    *resident.files.write().unwrap() = None;
+    resident.files.install(None);
     if let Some(mut controls) = world.get_resource_mut::<crate::testing::Controls>() {
         *controls = default();
         let mut time = world.resource_mut::<Time<Virtual>>();
@@ -139,7 +140,7 @@ pub(crate) fn enter_title(world: &mut World, entry: TitleEntry) -> Result<()> {
         events
     };
     let resident = world.resource::<loading::Resident>();
-    *resident.files.write().unwrap() = files;
+    resident.files.install(files);
     resident.active.store(false, Ordering::Release);
     world.insert_resource(selector);
     world.insert_resource(Menu(session));
@@ -207,8 +208,7 @@ fn show_game_over(world: &mut World) -> Result<()> {
     let resident = world.resource::<loading::Resident>();
     let files = resident
         .files
-        .read()
-        .unwrap()
+        .get()
         .as_deref()
         .context("game-over needs prepared scene resources")?
         .clone();
@@ -228,7 +228,11 @@ fn show_game_over(world: &mut World) -> Result<()> {
     let font = data.font;
     let art = data.art;
     let image = font_image(world, &font.texture)?;
-    let geometry = game_over_text(&font, &art, 0)?;
+    // A session request has two static choices, unlike a battle fade.
+    let choices = [
+        game_over_text(&font, &art, 0)?,
+        game_over_text(&font, &art, 1)?,
+    ];
     let mut surfaces = world.resource_mut::<Assets<Surface>>();
     let [back, letters] =
         [background, image].map(|image| MeshMaterial2d(surfaces.add(Surface::plain(image))));
@@ -241,11 +245,16 @@ fn show_game_over(world: &mut World) -> Result<()> {
         ))
         .id();
     let text = world
-        .spawn((geometry, letters, Transform::from_xyz(0., 0., 19.)))
+        .spawn((
+            choices[0].clone(),
+            letters,
+            Transform::from_xyz(0., 0., 19.),
+        ))
         .id();
     world.insert_resource(GameOver {
         selected: 0,
-        font,
+        choices,
+        #[cfg(test)]
         art,
         entities: [background, text],
     });
@@ -264,15 +273,9 @@ fn advance(world: &mut World) {
     if input.up || input.down {
         let mut game_over = world.resource_mut::<GameOver>();
         game_over.selected ^= 1;
-        match game_over_text(&game_over.font, &game_over.art, game_over.selected) {
-            Ok(geometry) => {
-                let entity = game_over.entities[1];
-                world.entity_mut(entity).insert(geometry);
-            }
-            Err(error) => {
-                crate::diagnostics::fatal(world, "Game over text failed", error);
-            }
-        }
+        let entity = game_over.entities[1];
+        let geometry = game_over.choices[game_over.selected].clone();
+        world.entity_mut(entity).insert(geometry);
     }
     if input.accept {
         let entry = match world.resource::<GameOver>().selected {
@@ -288,109 +291,77 @@ fn advance(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
+    use resonance_content::observe;
     use std::sync::Arc;
 
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; runs with edited game-over text and no output devices"]
     fn game_over_load_and_quit_restore_the_title_and_release_the_field() -> Result<()> {
-        use resonance_content::{
-            diagnostics::Diagnostics,
-            game_over::{Art, document},
-            library::Library,
-            session,
-        };
-        let root = crate::test_support::installed_assets()?;
-        let mut edited = Library::open(&root, &[])?
-            .document::<Art>(document::PATH)?
-            .clone();
-        let layer = tempfile::tempdir()?;
-        resonance_content::library::init_mod(layer.path())?;
-        let path = layer.path().join(document::PATH);
-        fs::create_dir_all(path.parent().unwrap())?;
+        use crate::loading::Resident;
+        use resonance_content::game_over::{Art, document};
+        let install = crate::test_support::Install::new()?;
+        let mut edited = install.base.document::<Art>(document::PATH)?.clone();
+        let layer = crate::test_support::Overlay::new()?;
         edited.caption = "Try again?".into();
         edited.choices = ["Load a save".into(), "Back to title".into()];
-        fs::write(path, serde_json::to_vec_pretty(&edited)?)?;
-        let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
-        let mut snapshot = library.snapshot();
-        let (title, _) = resonance_content::startup::capture(&mut snapshot, false, &|| false)?;
-        let title_art = title.artwork;
-        resonance_content::preparation::ui(&mut snapshot, &Diagnostics::new(true), &|| false)?;
-        resonance_content::preparation::scripts(&mut snapshot, &|| false)?;
-        let title_files = Arc::new(resonance_content::prepared::Files::from_snapshot(
-            snapshot,
-            || false,
-            Diagnostics::new(true),
-        )?);
+        layer.save(document::PATH, &edited)?;
+        let library = layer.open(&install.root)?;
+        let (files, title_art) =
+            crate::test_support::capture(&library, |snapshot, diagnostics| {
+                let (title, _) = resonance_content::startup::capture(snapshot, false, &|| false)?;
+                resonance_content::preparation::ui(snapshot, diagnostics, &|| false)?;
+                resonance_content::preparation::scripts(snapshot, &|| false)?;
+                Ok(title.artwork)
+            })?;
+        let title_files = Arc::new(files);
         let mut app = App::new();
-        let saves = tempfile::tempdir()?;
         saves::install(
             &mut app,
             &saves::SaveOptions {
-                directory: Some(saves.path().into()),
+                directory: Some(install.path("slots")),
                 ..default()
             },
             false,
         )?;
-        app.add_plugins((
-            MinimalPlugins,
-            AssetPlugin {
-                file_path: root.to_string_lossy().into_owned(),
-                ..default()
-            },
-        ))
-        .init_asset::<Image>()
-        .init_resource::<Assets<Mesh>>()
-        .init_resource::<Assets<Surface>>()
-        .init_resource::<Assets<crate::materials::TitleText>>()
-        .init_resource::<Assets<TitleOutput>>()
-        .init_resource::<crate::loading::Resident>()
-        .init_resource::<crate::field_view::Controls>()
-        .init_resource::<crate::audio::MenuSounds>()
-        .init_resource::<crate::display::Display>()
-        .init_resource::<PendingInput>()
-        .init_resource::<crate::Clock>()
-        .insert_resource(PendingAudio(None))
-        .insert_resource(Title {
-            events: None,
-            audio: None,
-            files: Some(title_files.clone()),
-            menu_scripts: Arc::new(resonance_game::menu::script::Catalog::prepare(
-                &title_files,
-            )?),
-        })
-        .insert_resource(crate::Art {
-            manifest: title_art,
-            images: vec![crate::TitleImage::default(); 17],
-        });
+        fixture::images(&mut app, &install.root)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<Surface>>()
+            .init_resource::<Assets<crate::materials::TitleText>>()
+            .init_resource::<Assets<TitleOutput>>()
+            .init_resource::<crate::loading::Resident>()
+            .init_resource::<crate::field_view::Controls>()
+            .init_resource::<crate::audio::MenuSounds>()
+            .init_resource::<crate::display::Display>()
+            .init_resource::<PendingInput>()
+            .init_resource::<crate::Clock>()
+            .insert_resource(PendingAudio(None))
+            .insert_resource(Title {
+                events: None,
+                audio: None,
+                files: Some(title_files.clone()),
+                menu_scripts: Arc::new(resonance_game::menu::script::Catalog::prepare(
+                    &title_files,
+                )?),
+            })
+            .insert_resource(crate::Art::new(&title_art, vec![default(); 17]));
+        let output = fixture::title_output(&mut app);
         let world = app.world_mut();
-        let output = world
-            .resource_mut::<Assets<TitleOutput>>()
-            .add(TitleOutput {
-                overlay: None,
-                source: Handle::default(),
-                brightness: Vec4::X,
-            });
-        let title = world
-            .spawn((
-                crate::scene::PartRoot,
-                WorldAssetRoot(Handle::default()),
-                Visibility::Inherited,
-            ))
-            .id();
-        let title_mesh = world.spawn((ChildOf(title), Mesh3d::default())).id();
-        let start = &library
-            .document::<session::PartyRules>(session::PARTY_RULES)?
-            .initial
-            .start_field;
-        let opening = Arc::new(new_game::FieldPackage::capture(
-            &library,
-            start,
-            &mut Default::default(),
-            || false,
-            Default::default(),
-        )?);
+        let files = |world: &World| world.resource::<Resident>().files.get();
+        let check_reset = |world: &mut World, change: fn(&mut World) -> Result<()>| -> Result<()> {
+            world.edit_asset(&output).brightness = Vec4::Y;
+            change(world)?;
+            assert_eq!(world.asset(&output).brightness, Vec4::X);
+            Ok(())
+        };
+        let title = world.spawn_node((
+            crate::scene::PartRoot,
+            WorldAssetRoot(Handle::default()),
+            Visibility::Inherited,
+        ));
+        let title_mesh = world.spawn_node((ChildOf(title), Mesh3d::default()));
         for selected in [0, 1] {
-            let session = new_game::Session::load_prepared(opening.clone(), None, None)?;
+            let session = new_game::Session::start(&library, None)?;
             let data =
                 resonance_game::game_over::Assets::from_prepared(session.files().as_ref().clone())?;
             let _prepared = world
@@ -398,82 +369,33 @@ mod tests {
                 .load::<Image>(data.font.texture);
             new_game::activate(world, session);
             assert!(world.get::<Mesh3d>(title_mesh).is_none());
-            world
-                .resource_mut::<Assets<TitleOutput>>()
-                .get_mut(&output)
-                .unwrap()
-                .brightness = Vec4::Y;
             assert_eq!(*world.get::<Visibility>(title).unwrap(), Visibility::Hidden);
-            show_game_over(world)?;
-            assert_eq!(world.resource::<GameOver>().art.caption, edited.caption);
-            assert_eq!(world.resource::<GameOver>().art.choices, edited.choices);
-            assert_eq!(
-                world
-                    .resource::<Assets<TitleOutput>>()
-                    .get(&output)
-                    .unwrap()
-                    .brightness,
-                Vec4::X
+            check_reset(world, show_game_over)?;
+            let over = world.resource::<GameOver>();
+            observe!("game-over screen";
+                over.art.caption => edited.caption;
+                over.art.choices => edited.choices;
+                !world.contains_resource::<new_game::Session>();
+                files(world).is_none();
             );
-            assert!(!world.contains_resource::<new_game::Session>());
-            assert!(
-                world
-                    .resource::<crate::loading::Resident>()
-                    .files
-                    .read()
-                    .unwrap()
-                    .is_none()
-            );
-            let entities = world.resource::<GameOver>().entities;
+            let entities = over.entities;
             world.resource_mut::<GameOver>().selected = selected;
             world.resource_mut::<PendingInput>().pressed.accept = true;
-            world
-                .resource_mut::<Assets<TitleOutput>>()
-                .get_mut(&output)
-                .unwrap()
-                .brightness = Vec4::Y;
-            advance(world);
-            assert_eq!(
-                world
-                    .resource::<Assets<TitleOutput>>()
-                    .get(&output)
-                    .unwrap()
-                    .brightness,
-                Vec4::X
-            );
-            assert!(!world.contains_resource::<GameOver>());
-            assert!(world.contains_resource::<crate::TitleActive>());
-            assert!(world.get::<Mesh3d>(title_mesh).is_some());
-            assert!(Arc::ptr_eq(
-                world
-                    .resource::<crate::loading::Resident>()
-                    .files
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .unwrap(),
-                &title_files,
-            ));
-            assert!(
-                entities
-                    .iter()
-                    .all(|&entity| world.get_entity(entity).is_err())
-            );
-            assert_eq!(
-                *world.get::<Visibility>(title).unwrap(),
-                Visibility::Inherited
-            );
-            assert_eq!(
-                world.contains_resource::<saves::title::TitleMenu>(),
-                selected == 0
-            );
-            assert!(!world.resource::<PendingInput>().pressed.accept);
-            assert_eq!(
-                world
-                    .resource::<saves::title::Selector>()
-                    .ui()
-                    .get("menu::title_state::revealed", 0),
-                1
+            check_reset(world, |world| {
+                advance(world);
+                Ok(())
+            })?;
+            let selector = world.resource::<saves::title::Selector>();
+            observe!(format_args!("title after game-over choice {selected}");
+                !world.contains_resource::<GameOver>();
+                world.contains_resource::<crate::TitleActive>();
+                world.get::<Mesh3d>(title_mesh).is_some();
+                Arc::ptr_eq(&files(world).unwrap(), &title_files);
+                entities.iter().all(|&entity| world.get_entity(entity).is_err());
+                *world.component::<Visibility>(title) => Visibility::Inherited;
+                world.contains_resource::<saves::title::TitleMenu>() => (selected == 0);
+                !world.resource::<PendingInput>().pressed.accept;
+                selector.ui().get("menu::title_state::revealed", 0) => 1;
             );
         }
         Ok(())

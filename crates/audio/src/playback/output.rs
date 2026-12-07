@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{
-            AtomicBool, AtomicU64, AtomicUsize,
+            AtomicU8, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release},
         },
     },
@@ -16,11 +16,14 @@ use std::{
 
 pub const OUTPUT_BLOCK: usize = 256;
 const CAPACITY: usize = 65_536;
-#[derive(Clone, Copy)]
-struct Frame {
-    samples: [f32; 2],
-    position: OutputFrame,
+fn lookahead(period: usize) -> usize {
+    (period * 3).clamp(OUTPUT_BLOCK * 3, CAPACITY / 2)
 }
+
+const RUNNING: u8 = 0;
+const STOP: u8 = 1;
+const SUSPEND: u8 = 2;
+
 // Every callback counter has one lock-free atomic and a matching snapshot
 // value. Queue length and the histogram percentile are computed at readout.
 macro_rules! counters {
@@ -44,7 +47,7 @@ macro_rules! counters {
             pub backend_delay_ns: u64,
         }
         impl Counters {
-            fn snapshot(&self, queue: &ArrayQueue<Frame>, p999_callback_us: u64) -> Diagnostics {
+            fn snapshot(&self, queue: &ArrayQueue<[f32; 2]>, p999_callback_us: u64) -> Diagnostics {
                 Diagnostics {
                     $($before: self.$before.load(Relaxed),)+
                     maximum_callback_frames: self.maximum_callback_frames.load(Relaxed),
@@ -65,13 +68,13 @@ counters! {
 }
 
 pub struct Output {
-    queue: ArrayQueue<Frame>,
+    queue: ArrayQueue<[f32; 2]>,
     pub clock: Arc<Clock>,
     target: AtomicUsize,
     counters: Counters,
     callback_histogram: [AtomicU64; 512],
-    stopped: AtomicBool,
-    retain_state: AtomicBool,
+    played: AtomicU64,
+    request: AtomicU8,
     transport: OnceLock<Arc<super::mixer::Transport>>,
 }
 impl Output {
@@ -79,11 +82,11 @@ impl Output {
         Arc::new(Self {
             queue: ArrayQueue::new(CAPACITY),
             clock,
-            target: AtomicUsize::new((callback_frames * 3).clamp(OUTPUT_BLOCK * 3, CAPACITY / 2)),
+            target: AtomicUsize::new(lookahead(callback_frames)),
             counters: Counters::default(),
             callback_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
-            stopped: AtomicBool::new(false),
-            retain_state: AtomicBool::new(false),
+            played: AtomicU64::new(0),
+            request: AtomicU8::new(RUNNING),
             transport: OnceLock::new(),
         })
     }
@@ -158,46 +161,43 @@ impl Callback {
         let stats = &output.counters;
         stats.maximum_callback_frames.fetch_max(count, Relaxed);
         // React to the actual backend period, rather than assuming its requested size.
-        output
-            .target
-            .store((count * 3).clamp(OUTPUT_BLOCK * 3, CAPACITY / 2), Relaxed);
-        if self.buffering && output.ready() {
-            self.buffering = false;
-        }
-        let mut last = None;
-        for (index, dest) in data.chunks_exact_mut(channels).enumerate() {
-            let sample = if !self.buffering
-                && let Some(frame) = output.queue.pop()
+        output.target.store(lookahead(count), Relaxed);
+        self.buffering = self.buffering && !output.ready();
+
+        // The queue contains only contiguous PCM. Count consumed frames once
+        // per callback; silence after an underrun has no clock position.
+        let mut played = 0u64;
+        for dest in data.chunks_exact_mut(channels) {
+            let [left, right] = if !self.buffering
+                && let Some(samples) = output.queue.pop()
             {
-                last = Some((frame.position.0 + 1, index + 1));
+                played += 1;
                 if self.silent {
                     [0.; 2]
                 } else {
-                    frame.samples.map(|s| s.clamp(-1., 1.))
+                    samples.map(|v| v.clamp(-1., 1.))
                 }
             } else {
-                // Keep this callback's PCM contiguous, then refill the normal
-                // device lookahead before resuming. Silence has no PCM position,
-                // so the audible clock stops when the preceding audio drains.
+                // Wait for a full lookahead before attempting to resume playback.
                 self.buffering = true;
                 [0.; 2]
             };
             if channels == 1 {
-                dest[0] = convert((sample[0] + sample[1]) * 0.5);
+                dest[0] = convert((left + right) * 0.5);
             } else {
-                dest[0] = convert(sample[0]);
-                dest[1] = convert(sample[1]);
-                for channel in &mut dest[2..] {
-                    *channel = convert(0.);
-                }
+                dest[0] = convert(left);
+                dest[1] = convert(right);
+                dest[2..].fill_with(|| convert(0.));
             }
         }
-        let missing = (count - last.map_or(0, |(_, length)| length)) as u64;
-        if let Some((end, length)) = last {
-            let due = now
-                + playback_delay.as_nanos() as u64
-                + length as u64 * 1_000_000_000 / u64::from(output.clock.rate());
-            output.clock.publish(OutputFrame(0), OutputFrame(end), due);
+        let missing = count as u64 - played;
+        let nanos = |frames| frames * 1_000_000_000 / u64::from(output.clock.rate());
+        let delay = playback_delay.as_nanos() as u64;
+        if played > 0 {
+            let end = output.played.fetch_add(played, Relaxed) + played;
+            output
+                .clock
+                .publish(OutputFrame(end), now + delay + nanos(played));
         }
         stats.submitted_frames.fetch_add(count as u64, Relaxed);
         stats.callbacks.fetch_add(1, Relaxed);
@@ -208,10 +208,8 @@ impl Callback {
         let elapsed = output.clock.now_ns().saturating_sub(now);
         stats.maximum_callback_ns.fetch_max(elapsed, Relaxed);
         output.callback_histogram[(elapsed.div_ceil(1000) as usize).min(511)].fetch_add(1, Relaxed);
-        stats
-            .backend_delay_ns
-            .store(playback_delay.as_nanos() as u64, Relaxed);
-        if elapsed > count as u64 * 1_000_000_000 / u64::from(output.clock.rate()) {
+        stats.backend_delay_ns.store(delay, Relaxed);
+        if elapsed > nanos(count as u64) {
             stats.callback_deadline_misses.fetch_add(1, Relaxed);
         }
     }
@@ -271,8 +269,8 @@ impl Suspended {
     fn produce(&mut self, converter: &mut dyn Converter, output: &Output) -> Result<()> {
         let mut input = [[0.; 2]; SOURCE_BLOCK];
         let mut converted = Vec::with_capacity(2048);
-        let mut position = 0;
-        while !output.stopped.load(Acquire) {
+        let mut position = 0u64;
+        while output.request.load(Acquire) == RUNNING {
             if output.ready() {
                 thread::sleep(Duration::from_micros(500));
                 continue;
@@ -286,16 +284,12 @@ impl Suspended {
                 "output converter exceeded block budget"
             );
             for &samples in &converted {
-                let frame = Frame {
-                    samples,
-                    position: OutputFrame(position),
-                };
                 output
                     .queue
-                    .push(frame)
+                    .push(samples)
                     .map_err(|_| anyhow::anyhow!("output ring budget exceeded"))?;
-                position += 1;
             }
+            position += converted.len() as u64;
             output.counters.converted_frames.store(position, Release);
             output
                 .counters
@@ -352,7 +346,7 @@ impl Worker {
                     return None;
                 }
                 // Ordinary teardown destroys all sources on their owner worker.
-                shared.retain_state.load(Acquire).then(|| {
+                (shared.request.load(Acquire) == SUSPEND).then(|| {
                     state.cursor = shared.clock.audible();
                     state
                 })
@@ -366,8 +360,7 @@ impl Worker {
     /// Stop the device before calling this. Reconfiguration never enters its callback.
     pub fn suspend(mut self) -> Result<Suspended> {
         self.output.clock.freeze();
-        self.output.retain_state.store(true, Release);
-        self.output.stopped.store(true, Release);
+        self.output.request.store(SUSPEND, Release);
         let suspended = self
             .thread
             .take()
@@ -384,8 +377,8 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.output.stopped.store(true, Release);
         if let Some(worker) = self.thread.take() {
+            self.output.request.store(STOP, Release);
             let _ = worker.join();
         }
     }

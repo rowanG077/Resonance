@@ -4,11 +4,7 @@ use crate::field_audit::{Applied, Request};
 use crate::native::MeshMaterial3d;
 use crate::sparse_animation::affine::Helper as TransformHelper;
 use crate::{draw_order::DrawOrder, materials::TitleSurface};
-use bevy::{
-    image::{ImageLoaderSettings, ImageSampler},
-    mesh::VertexAttributeValues,
-    prelude::*,
-};
+use bevy::{mesh::VertexAttributeValues, prelude::*};
 use resonance_content::field::ContactShadow;
 use resonance_events::effect::Blend;
 use std::collections::BTreeMap;
@@ -16,8 +12,7 @@ use std::collections::BTreeMap;
 pub(super) struct Artwork {
     pub(super) spec: ContactShadow,
     pub(super) texture: Handle<Image>,
-    mesh: Option<Handle<Mesh>>,
-    material: Option<Handle<TitleSurface>>,
+    binding: Option<(Handle<Mesh>, Handle<TitleSurface>)>,
     instances: BTreeMap<i32, Entity>,
 }
 
@@ -48,13 +43,12 @@ impl Artwork {
     pub(super) fn reuse(&mut self, shared: &Shared) {
         if self.spec == shared.0.spec {
             self.texture = shared.0.texture.clone();
-            self.mesh = shared.0.mesh.clone();
-            self.material = shared.0.material.clone();
+            self.binding.clone_from(&shared.0.binding);
         }
     }
 
     fn prepare(&mut self, meshes: &mut Assets<Mesh>, surfaces: &mut Assets<TitleSurface>) {
-        if self.mesh.is_some() {
+        if self.binding.is_some() {
             return;
         }
         let mut mesh = Mesh::from(Rectangle::from_size(Vec2::splat(self.spec.half_size * 2.)));
@@ -65,30 +59,24 @@ impl Artwork {
                 *uv = std::array::from_fn(|i| uv[i] * self.spec.uv_size[i]);
             }
         }
-        self.mesh = Some(meshes.add(mesh));
-        self.material = Some(surfaces.add(TitleSurface {
+        let surface = TitleSurface {
             field_fog: true,
             tint: Vec4::new(0., 0., 0., f32::from(self.spec.alpha) / 255.),
             blend: Some(Blend::Alpha),
             depth_write: false,
             cull: resonance_content::CullFace::None,
             ..TitleSurface::textured(Some(self.texture.clone()))
-        }));
+        };
+        self.binding = Some((meshes.add(mesh), surfaces.add(surface)));
     }
     pub(super) fn binding(&self) -> Option<(Handle<Mesh>, Handle<TitleSurface>)> {
-        Some((self.mesh.clone()?, self.material.clone()?))
+        self.binding.clone()
     }
     pub(super) fn load(spec: &ContactShadow, server: &AssetServer) -> Self {
         Self {
             spec: spec.clone(),
-            texture: server
-                .load_builder()
-                .with_settings(|s: &mut ImageLoaderSettings| {
-                    s.sampler = ImageSampler::linear();
-                })
-                .load(spec.texture.clone()),
-            mesh: None,
-            material: None,
+            texture: crate::model_asset::linear_image(server, spec.texture.clone(), None),
+            binding: None,
             instances: BTreeMap::new(),
         }
     }
@@ -109,8 +97,7 @@ mod tests {
         let art = || Artwork {
             spec: spec.clone(),
             texture: Handle::default(),
-            mesh: None,
-            material: None,
+            binding: None,
             instances: BTreeMap::new(),
         };
         let mut meshes = Assets::<Mesh>::default();
@@ -194,28 +181,22 @@ pub(super) fn sync(
     }
     let shadows = &mut art.shadows;
     shadows.prepare(&mut meshes, &mut surfaces);
-    let removed: Vec<_> = shadows
-        .instances
-        .keys()
-        .filter(|id| !state.get().events.world.actors.contains_key(id))
-        .copied()
-        .collect();
-    for id in removed {
-        commands
-            .entity(shadows.instances.remove(&id).unwrap())
-            .despawn();
-    }
-    for (&id, actor) in state.get().events.world.field_model_actors() {
+    shadows.instances.retain(|id, &mut entity| {
+        let present = state.events.world.actors.contains_key(id);
+        if !present {
+            commands.entity(entity).despawn();
+        }
+        present
+    });
+    let (mesh, surface) = shadows.binding.as_ref().unwrap();
+    for (&id, actor) in state.events.world.field_model_actors() {
         if !actor.field_model_pose().casts_shadow || shadows.instances.contains_key(&id) {
             continue;
         }
-        let material = surfaces
-            .get(shadows.material.as_ref().unwrap())
-            .unwrap()
-            .clone();
+        let material = surfaces.get(surface).unwrap().clone();
         let entity = commands
             .spawn((
-                Mesh3d(shadows.mesh.as_ref().unwrap().clone()),
+                Mesh3d(mesh.clone()),
                 MeshMaterial3d(surfaces.add(material)),
                 Transform::default(),
                 Visibility::Hidden,
@@ -260,7 +241,7 @@ pub(super) fn pose(
         .iter()
         .filter(|(_, part)| part.part == 0)
         .filter_map(|(root, part)| {
-            let actor = state.get().events.world.field_model_actor(part.actor)?;
+            let actor = state.events.world.field_model_actor(part.actor)?;
             let anchor = helper
                 .compute_global_transform(part.shadow_anchor?)
                 .ok()?
@@ -279,14 +260,14 @@ pub(super) fn pose(
             Some((part.actor, (anchor, ground_point)))
         })
         .collect();
-    let collision = state.get().collision();
+    let collision = state.field().collision();
     // Moving floors belong to the speculative world too. The temporary mesh
     // uses the existing scratch arena and is released before the next consumer.
     let future_collision = prediction
         .as_deref_mut()
         .and_then(|p| p.scratch(|s, _| s.collision()));
     for (mut shadow, mut transform, mut visibility, mut order, material) in &mut transforms.p1() {
-        let Some(actor) = state.get().events.world.field_model_actor(shadow.0) else {
+        let Some(actor) = state.events.world.field_model_actor(shadow.0) else {
             continue;
         };
         let pose = actor.field_model_pose();
@@ -311,7 +292,6 @@ pub(super) fn pose(
         }
         // Overlapping black-alpha quads still round differently when reordered.
         let actor_order = state
-            .get()
             .events
             .world
             .actor_order()
@@ -322,7 +302,7 @@ pub(super) fn pose(
         let anchor = anchors.get(&shadow.0);
         *visibility = Visibility::Hidden;
         if pose.visible()
-            && state.get().events.world.tick >= actor.visible_from
+            && state.events.world.tick >= actor.visible_from
             && pose.casts_shadow
             && let Some((anchor, ground_point)) = anchor
         {
@@ -400,71 +380,36 @@ mod placement_tests {
         }
     }
 
+    /// An offset hip can cross the edge of a floor while the feet remain on it.
+    fn sloped_shadow(collision: &WalkMesh, foot: [f32; 3], hip: [f32; 3]) -> Transform {
+        let mut quad = Transform::default();
+        assert!(place(&mut quad, hip.into(), foot, collision, 2., true));
+        assert_eq!(quad.translation, Vec3::new(hip[0], hip[1], foot[2] + 2.));
+        let normal = Vec3::new(-0.1, 0., 1.).normalize();
+        assert!((quad.rotation * Vec3::Z).abs_diff_eq(normal, 0.00001));
+        quad
+    }
+
     #[test]
     fn attached_shadows_query_world_floor_and_follow_the_boat_without_a_floor() {
-        let collision = WalkMesh::new(&[
-            floor([0., -460., 45.], 0.),
-            floor([1733., 3499., -109.], 0.1),
-        ])
-        .unwrap();
-        // Palmacosta passengers retain Z=45 in boat coordinates, while the
-        // animated boat places their feet at world Z=-109. The shadow's
-        // horizontal anchor is an animated hip node, 85 units above the feet.
-        let mut transform = Transform::default();
-        place(
-            &mut transform,
-            Vec3::new(1743., 3499., -24.),
-            [1733., 3499., -109.],
-            &collision,
-            2.,
-            true,
-        );
-        assert_eq!(transform.translation, Vec3::new(1743., 3499., -107.));
-        let normal = Vec3::new(-0.1, 0., 1.).normalize();
-        assert!((transform.rotation * Vec3::Z).abs_diff_eq(normal, 0.00001));
-
-        // The boat leaves the floor: keep its current world height and last
-        // tilt instead of emitting the original overhead quad at Z=47.
-        let tilt = transform.rotation;
-        place(
-            &mut transform,
-            Vec3::new(2000., 4000., -21.),
-            [2000., 4000., -106.],
-            &collision,
-            2.,
-            false,
-        );
-        assert_eq!(transform.translation, Vec3::new(2000., 4000., -104.));
-        assert_eq!(transform.rotation, tilt);
-        place(
-            &mut transform,
-            Vec3::new(2000., 4000., -21.),
-            [2000., 4000., -106.],
-            &collision,
-            2.,
-            true,
-        );
-        assert_eq!(transform.rotation, Quat::IDENTITY);
+        let foot = [1733., 3499., -109.];
+        let collision = WalkMesh::new(&[floor([0., -460., 45.], 0.), floor(foot, 0.1)]).unwrap();
+        // Boat passengers keep local Z=45. Their hips are 85 above the world feet.
+        let mut quad = sloped_shadow(&collision, foot, [1743., 3499., -24.]);
+        // Leaving the floor retains the tilt until a new actor takes the slot.
+        for (replacement, expected) in [(false, quad.rotation), (true, Quat::IDENTITY)] {
+            let hip = Vec3::new(2000., 4000., -21.);
+            let feet = [2000., 4000., -106.];
+            assert!(!place(&mut quad, hip, feet, &collision, 2., replacement));
+            assert_eq!(quad.translation, Vec3::new(2000., 4000., -104.));
+            assert_eq!(quad.rotation, expected);
+        }
     }
 
     #[test]
     fn ordinary_shadows_keep_the_actor_floor_query_and_animated_horizontal_anchor() {
-        let collision = WalkMesh::new(&[floor([0., 0., 10.], 0.1)]).unwrap();
-        let mut transform = Transform::default();
-        // A walking pose can move the shadow node above or outside the floor.
-        // Its original floor lookup still belongs to the unparented actor.
-        place(
-            &mut transform,
-            Vec3::new(150., 0., 100.),
-            [0., 0., 10.],
-            &collision,
-            2.,
-            true,
-        );
-        assert_eq!(transform.translation, Vec3::new(150., 0., 12.));
-        assert!(
-            (transform.rotation * Vec3::Z)
-                .abs_diff_eq(Vec3::new(-0.1, 0., 1.).normalize(), 0.00001)
-        );
+        let foot = [0., 0., 10.];
+        let collision = WalkMesh::new(&[floor(foot, 0.1)]).unwrap();
+        sloped_shadow(&collision, foot, [150., 0., 100.]);
     }
 }

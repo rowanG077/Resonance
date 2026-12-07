@@ -1,9 +1,12 @@
 use super::tests::{bind_models, defense, participants};
 use super::*;
 use crate::{
-    ActorAvailability, BattleInput, RecoveryKind, Sound,
+    ActorAvailability, RecoveryKind, Sound,
     conditions::{Condition, Conditions},
-    tests::{assert_cue, model_definition, prepare_actors},
+    tests::{
+        assert_cue, cue_values, model_definition, prepare_actors,
+        scenario::Step::{Pause, Tick},
+    },
 };
 
 const CORE: ActorId = ActorId(1);
@@ -17,13 +20,13 @@ fn prepared() -> (PreparedBattle, DefenseSystemDefinition) {
         actor.position = [index as f32 * 100. - 500., 0., 0.];
     }
     let mut definition = defense();
-    definition.core_position = [-400., 0., 0.];
+    definition.core.position = [-400., 0., 0.];
     definition.repair_cycle.self_ticks = 4;
     definition.repair_cycle.repeat_ticks = 2;
     definition.repair_cycle.orbit_ticks = 3;
-    definition.deployment_pose.rate = 0.175;
-    definition.deployment_pose.blend = 4;
-    for arm in &mut definition.arms {
+    definition.deployment.rate = 0.175;
+    definition.deployment.blend = 4;
+    for arm in &mut definition.parts.arms {
         arm.anchor.bone = 0;
     }
     (prepare_actors(participants, 19), definition)
@@ -40,138 +43,179 @@ fn battle() -> Result<Battle> {
     Ok(battle)
 }
 
-fn defeat(battle: &mut Battle, actor: ActorId) {
-    battle.actors[actor.index()].hp = 0;
-    battle.enter_death(actor, &mut Vec::new());
-}
-
-fn visit(battle: &mut Battle) -> Vec<Cue> {
-    let mut cues = Vec::new();
-    battle.advance_defense_system_on_clock(&mut cues, true);
-    cues
-}
-
 fn recovered(cues: &[Cue]) -> Vec<(ActorId, i32)> {
-    cues.iter()
-        .filter_map(|cue| match cue {
-            Cue::Recovered {
-                actor,
-                kind: RecoveryKind::Hp,
-                applied,
-                ..
-            } => Some((*actor, *applied)),
-            _ => None,
-        })
-        .collect()
+    cue_values!(cues, Cue::Recovered { actor, kind: RecoveryKind::Hp, applied, .. }
+        => (*actor, *applied))
+    .collect()
 }
 
-#[test]
-fn independent_orbit_progress_survives_self_repair_and_longer_repeated_delay() -> Result<()> {
-    let mut battle = battle()?;
-    let seed = battle.random.state();
-    defeat(&mut battle, ORBITS[0]);
-    assert!(recovered(&visit(&mut battle)).is_empty());
-    defeat(&mut battle, ORBITS[1]);
-    visit(&mut battle);
-    assert_eq!(battle.defense_system.orbit_ages, [2, 1]);
-    defeat(&mut battle, REPAIR);
-    for _ in 0..3 {
-        assert!(recovered(&visit(&mut battle)).is_empty());
-        assert_eq!(battle.actors[CORE.index()].equipment.stats.defense, 75);
-        assert_eq!(battle.defense_system.orbit_ages, [2, 1]);
-    }
-    let cues = visit(&mut battle);
-    assert_eq!(recovered(&cues), [(REPAIR, 100)]);
-    assert!(
-        matches!(&cues[..2], [Cue::Sound { sound: Sound::Cue(104), priority: 2, .. },
-        Cue::EffectNotice { actor: REPAIR, text, duration: 90 }] if text == "Auto Repair")
-    );
-    let repair = &battle.actors[REPAIR.index()];
-    assert_eq!(repair.availability, ActorAvailability::Active);
-    assert_eq!(repair.reaction.protection.remaining, 120);
-    // The core's update precedes the repair actor's revival in this visit.
-    assert_eq!(battle.actors[CORE.index()].equipment.stats.defense, 75);
-    let cues = visit(&mut battle);
-    assert_eq!(recovered(&cues), [(ORBITS[0], 75)]);
-    assert!(
-        matches!(&cues[..2], [Cue::EffectNotice { actor: REPAIR, text, .. },
-        Cue::Sound { actor: ActorId(7), .. }] if text == "Repair")
-    );
-    assert_eq!(battle.actors[CORE.index()].equipment.stats.defense, 101);
-    assert_eq!(recovered(&visit(&mut battle)), [(ORBITS[1], 75)]);
-    defeat(&mut battle, REPAIR);
-    for _ in 0..5 {
-        assert!(recovered(&visit(&mut battle)).is_empty());
-    }
-    assert_eq!(recovered(&visit(&mut battle)), [(REPAIR, 100)]);
-    assert_eq!(battle.defense_system.repeat_delay, 4);
-    assert_eq!(battle.random.state(), seed);
-    Ok(())
-}
-
-#[test]
-fn authored_parameters_change_repair_health_delay_sound_text_and_defense() -> Result<()> {
-    let (prepared, mut definition) = prepared();
-    definition.repair_cycle.self_ticks = 2;
-    definition.repair_cycle.orbit_ticks = 1;
-    definition.repair_cycle.self_percent = 25;
-    definition.repair_cycle.orbit_percent = 40;
-    definition.repair_cycle.defense_divisor = 3;
-    definition.repair_cycle.defense_multiplier = 2;
-    definition.repair_sound = Sound::Cue(77);
-    definition.repair_sound_priority = 1;
-    definition.messages.automatic = "Changed repair".into();
-    definition.messages.duration = 12;
-    let mut battle = prepared.with_defense_system(definition)?.finish()?;
-    defeat(&mut battle, REPAIR);
-    defeat(&mut battle, ORBITS[0]);
-    visit(&mut battle);
-    assert_eq!(battle.actors[CORE.index()].equipment.stats.defense, 66);
-    let cues = visit(&mut battle);
-    assert_eq!(recovered(&cues), [(REPAIR, 25)]);
-    assert!(
-        matches!(&cues[..2], [Cue::Sound { sound: Sound::Cue(77), priority: 1, .. },
-        Cue::EffectNotice { text, duration: 12, .. }] if text == "Changed repair")
-    );
-    assert_eq!(recovered(&visit(&mut battle)), [(ORBITS[0], 40)]);
-    Ok(())
-}
-
-#[test]
-fn unavailable_repair_divides_defense_before_multiplying_and_restores_initial_value() -> Result<()>
-{
-    for (base, reduced) in [(101, 75), (102, 75), (103, 75), (104, 78)] {
-        let (mut prepared, definition) = prepared();
-        prepared.actors[CORE.index()].equipment.stats.defense = base;
-        let mut battle = prepared.with_defense_system(definition)?.finish()?;
-        defeat(&mut battle, REPAIR);
-        for _ in 0..2 {
-            visit(&mut battle);
-            assert_eq!(battle.actors[CORE.index()].equipment.stats.defense, reduced);
+impl Battle {
+    fn destroy(&mut self, actors: &[ActorId]) {
+        for &id in actors {
+            self.actors[id].hp = 0;
+            self.enter_death(id, &mut vec![]);
         }
-        battle.enter_revival(REPAIR, &mut Vec::new());
-        battle.actors[REPAIR.index()].hp = 100;
-        visit(&mut battle);
-        assert_eq!(battle.actors[CORE.index()].equipment.stats.defense, base);
     }
-    Ok(())
+
+    fn repair_visit(&mut self) -> Vec<Cue> {
+        let mut cues = vec![];
+        self.advance_defense_system_on_clock(&mut cues, true);
+        cues
+    }
+
+    /// The listed revivals occur on the final visit, with no earlier healing.
+    #[track_caller]
+    fn repairs(&mut self, ticks: u32, expected: &[(ActorId, i32)]) -> Vec<Cue> {
+        for tick in 1..ticks {
+            assert!(
+                recovered(&self.repair_visit()).is_empty(),
+                "early repair at {tick}"
+            );
+        }
+        let cues = self.repair_visit();
+        assert_eq!(recovered(&cues), expected, "repair on visit {ticks}");
+        cues
+    }
+}
+
+resonance_content::scenarios! {
+    independent_orbit_progress_survives_self_repair_and_longer_repeated_delay(b = battle()?) {
+        {
+            let seed = b.random.state();
+            b.destroy(&[ORBITS[0]]);
+            b.repairs(1, &[]);
+            b.destroy(&[ORBITS[1]]);
+            b.repair_visit();
+        } => [b.defense_system.orbit_ages => [2, 1]];
+        {
+            b.destroy(&[REPAIR]);
+            for _ in 0..3 {
+                b.repairs(1, &[]);
+                assert_eq!(b.actors[CORE].equipment.stats.defense, 75);
+                assert_eq!(b.defense_system.orbit_ages, [2, 1]);
+            }
+            let cues = b.repairs(1, &[(REPAIR, 100)]);
+            let repair = &b.actors[REPAIR];
+        } => [
+            matches!(&cues[..2], [
+                Cue::Sound { sound: Sound::Cue(104), priority: 2, .. },
+                Cue::EffectNotice { actor: REPAIR, text, duration: 90 },
+            ] if text == "Auto Repair"),
+            repair.availability => ActorAvailability::Active, repair.reaction.protection.remaining => 120,
+            // The core updates before the repair actor's revival in this visit.
+            b.actors[CORE].equipment.stats.defense => 75,
+        ];
+        { let cues = b.repairs(1, &[(ORBITS[0], 75)]); } => [
+            matches!(&cues[..2], [
+                Cue::EffectNotice { actor: REPAIR, text, .. }, Cue::Sound { actor: ActorId(7), .. },
+            ] if text == "Repair"),
+            b.actors[CORE].equipment.stats.defense => 101,
+        ];
+        {
+            b.repairs(1, &[(ORBITS[1], 75)]);
+            b.destroy(&[REPAIR]);
+            b.repairs(6, &[(REPAIR, 100)]);
+        } => [b.defense_system.repeat_delay => 4, b.random.state() => seed];
+    }
+    authored_parameters_change_repair_health_delay_sound_text_and_defense(
+        @owned (setup, mut d) = prepared()
+    ) {
+        {
+            let cycle = &mut d.repair_cycle;
+            cycle.self_ticks = 2;
+            cycle.orbit_ticks = 1;
+            cycle.self_percent = 25;
+            cycle.orbit_percent = 40;
+            cycle.defense_divisor = 3;
+            cycle.defense_multiplier = 2;
+            d.repair_sound = Sound::Cue(77);
+            d.repair_sound_priority = 1;
+            d.messages.automatic = "Changed repair".into();
+            d.messages.duration = 12;
+            let mut b = setup.with_defense_system(d)?.finish()?;
+            b.destroy(&[REPAIR, ORBITS[0]]);
+            b.repair_visit();
+        } => [b.actors[CORE].equipment.stats.defense => 66];
+        { let cues = b.repairs(1, &[(REPAIR, 25)]); } => [
+            matches!(&cues[..2], [
+                Cue::Sound { sound: Sound::Cue(77), priority: 1, .. },
+                Cue::EffectNotice { text, duration: 12, .. },
+            ] if text == "Changed repair"),
+            recovered(&b.repair_visit()) => [(ORBITS[0], 40)],
+        ];
+    }
+    unavailable_repair_divides_defense_before_multiplying_and_restores_initial_value(
+        @owned (mut setup, d) = prepared(); (base, reduced) in [(101, 75), (102, 75), (103, 75), (104, 78)]
+    ) {
+        {
+            setup.actors[CORE].equipment.stats.defense = base;
+            let mut b = setup.with_defense_system(d)?.finish()?;
+            b.destroy(&[REPAIR]);
+            for _ in 0..2 {
+                b.repair_visit();
+                assert_eq!(b.actors[CORE].equipment.stats.defense, reduced);
+            }
+            b.enter_revival(REPAIR, &mut vec![]);
+            b.actors[REPAIR].hp = 100;
+            b.repair_visit();
+        } => [b.actors[CORE].equipment.stats.defense => base];
+    }
+    repair_clocks_pause_with_the_world_and_owner_but_not_core_hit_stop(b = battle()?) {
+        {
+            b.destroy(&[ORBITS[0]]);
+            for _ in 0..5 {
+                b.advance_defense_system_on_clock(&mut vec![], false);
+                assert!(recovered(&b.play(Pause)?.cues).is_empty());
+            }
+        } => [b.defense_system.orbit_ages => [0, 0]];
+        {
+            b.actors[REPAIR].time_stop = 2;
+            b.repair_visit();
+        } => [b.defense_system.orbit_ages => [0, 0]];
+        {
+            b.actors[REPAIR].time_stop = 0;
+            b.actors[REPAIR].hit_stop = 8;
+            b.actors[CORE].hit_stop = 8;
+            b.repairs(2, &[]);
+        } => [recovered(&b.repair_visit()) => [(ORBITS[0], 75)]];
+    }
+    outside_revival_retains_partial_progress_and_recovery_uses_native_caps(b = battle()?) {
+        {
+            let orbit = ORBITS[0];
+            b.destroy(&[orbit]);
+            b.repair_visit();
+            b.enter_revival(orbit, &mut vec![]);
+            b.actors[orbit].hp = 100;
+            for _ in 0..4 {
+                b.repair_visit();
+            }
+        } => [b.defense_system.orbit_ages => [1, 0]];
+        {
+            b.destroy(&[orbit]);
+            b.actors[orbit].equipment.recovery.boost = true;
+            b.actors[orbit].conditions = Conditions::from_intrinsic(Condition::Weak.into());
+            b.repair_visit();
+            let cues = b.repair_visit();
+            assert_cue!(cues, Cue::Recovered {
+                actor: ActorId(7), nominal: 90, applied: 50, floating: true, ..
+            });
+        } => [b.actors[orbit].hp => 50];
+    }
 }
 
 #[test]
 fn core_cleanup_preempts_due_repairs_and_cannot_restart_them() -> Result<()> {
-    let mut battle = battle()?;
-    defeat(&mut battle, REPAIR);
-    defeat(&mut battle, ORBITS[0]);
+    let mut b = battle()?;
+    b.destroy(&[REPAIR, ORBITS[0]]);
     for _ in 0..3 {
-        visit(&mut battle);
+        b.repair_visit();
     }
-    defeat(&mut battle, CORE);
+    b.destroy(&[CORE]);
     for _ in 0..20 {
-        let cues = visit(&mut battle);
-        assert!(recovered(&cues).is_empty());
+        let cues = b.repairs(1, &[]);
         assert_cue!(not cues, Cue::Sound { .. } | Cue::EffectNotice { .. });
         assert!(
-            battle.actors[2..]
+            b.actors[2..]
                 .iter()
                 .all(|actor| actor.hp == 0 && !actor.available())
         );
@@ -180,81 +224,20 @@ fn core_cleanup_preempts_due_repairs_and_cannot_restart_them() -> Result<()> {
 }
 
 #[test]
-fn repair_clocks_pause_with_the_world_and_owner_but_not_core_hit_stop() -> Result<()> {
-    let mut battle = battle()?;
-    defeat(&mut battle, ORBITS[0]);
-    for _ in 0..5 {
-        battle.advance_defense_system_on_clock(&mut Vec::new(), false);
-        let frame = battle.step_paused()?;
-        assert!(recovered(&frame.cues).is_empty());
-    }
-    assert_eq!(battle.defense_system.orbit_ages, [0, 0]);
-    battle.actors[REPAIR.index()].time_stop = 2;
-    visit(&mut battle);
-    assert_eq!(battle.defense_system.orbit_ages, [0, 0]);
-    battle.actors[REPAIR.index()].time_stop = 0;
-    battle.actors[REPAIR.index()].hit_stop = 8;
-    battle.actors[CORE.index()].hit_stop = 8;
-    for _ in 0..2 {
-        assert!(recovered(&visit(&mut battle)).is_empty());
-    }
-    assert_eq!(recovered(&visit(&mut battle)), [(ORBITS[0], 75)]);
-    Ok(())
-}
-
-#[test]
-fn outside_revival_retains_partial_progress_and_recovery_uses_native_caps() -> Result<()> {
-    let mut battle = battle()?;
-    defeat(&mut battle, ORBITS[0]);
-    visit(&mut battle);
-    battle.enter_revival(ORBITS[0], &mut Vec::new());
-    battle.actors[ORBITS[0].index()].hp = 100;
-    for _ in 0..4 {
-        visit(&mut battle);
-    }
-    assert_eq!(battle.defense_system.orbit_ages, [1, 0]);
-    defeat(&mut battle, ORBITS[0]);
-    battle.actors[ORBITS[0].index()].equipment.recovery.boost = true;
-    battle.actors[ORBITS[0].index()].conditions =
-        Conditions::from_intrinsic(Condition::Weak.into());
-    visit(&mut battle);
-    let cues = visit(&mut battle);
-    assert_cue!(
-        cues,
-        Cue::Recovered {
-            actor: ActorId(7),
-            nominal: 90,
-            applied: 50,
-            floating: true,
-            ..
-        }
-    );
-    assert_eq!(battle.actors[ORBITS[0].index()].hp, 50);
-    Ok(())
-}
-
-#[test]
 fn ordinary_updates_replay_repair_and_core_cleanup_deterministically() -> Result<()> {
     let replay = || -> Result<Vec<crate::BattleFrame>> {
-        let mut battle = battle()?;
+        let mut b = battle()?;
         let mut frames = Vec::new();
         for tick in 0..45 {
             match tick {
-                0 => defeat(&mut battle, ORBITS[0]),
-                1 | 15 => defeat(&mut battle, REPAIR),
-                7 => defeat(&mut battle, ORBITS[1]),
-                35 => {
-                    defeat(&mut battle, REPAIR);
-                    defeat(&mut battle, CORE);
-                }
+                0 => b.destroy(&[ORBITS[0]]),
+                1 | 15 => b.destroy(&[REPAIR]),
+                7 => b.destroy(&[ORBITS[1]]),
+                35 => b.destroy(&[REPAIR, CORE]),
                 _ => (),
             }
-            let mut frame = battle.step(BattleInput {
-                paused: (2..5).contains(&tick),
-                ..Default::default()
-            })?;
-            let clock = frame.clock;
-            battle.advance_models(&mut frame, clock, true)?;
+            let step = if (2..5).contains(&tick) { Pause } else { Tick };
+            let frame = b.model_step(step, true)?;
             if tick >= 35 {
                 assert!(
                     frame.actors[2..]
@@ -266,7 +249,7 @@ fn ordinary_updates_replay_repair_and_core_cleanup_deterministically() -> Result
             frames.push(frame);
         }
         assert!(frames.iter().any(|f| !recovered(&f.cues).is_empty()));
-        assert!(!battle.is_diagnostic());
+        assert!(!b.is_diagnostic());
         Ok(frames)
     };
     assert_eq!(replay()?, replay()?);
@@ -276,13 +259,13 @@ fn ordinary_updates_replay_repair_and_core_cleanup_deterministically() -> Result
 #[test]
 fn prepared_roles_reject_duplicates_unbound_orbits_and_invalid_parameters() -> Result<()> {
     let changes: &[fn(&mut DefenseSystemDefinition)] = &[
-        |d| d.orbits[1] = d.orbits[0],
-        |d| d.orbits[0] = d.repair.0,
-        |d| d.orbits[0] = d.arms[0].actor,
-        |d| d.orbits[0] = ActorId(0),
-        |d| d.orbits.clear(),
+        |d| d.parts.orbits[1] = d.parts.orbits[0],
+        |d| d.parts.orbits[0] = d.repair.enemy,
+        |d| d.parts.orbits[0] = d.parts.arms[0].actor,
+        |d| d.parts.orbits[0] = ActorId(0),
+        |d| d.parts.orbits.clear(),
         |d| {
-            d.components.pop();
+            d.parts.components.pop();
         },
         |d| d.repair_cycle.defense_divisor = 0,
         |d| d.messages.deployment.clear(),

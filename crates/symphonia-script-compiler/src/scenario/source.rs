@@ -70,9 +70,9 @@ impl Source {
         while let Some((path, input)) = stack.last_mut() {
             let token = input.next().expect("lexer emits an end token");
             if matches!(token.kind, Kind::End) {
-                if depth != 0 {
-                    return token.at.reject("expected '}' before end of file");
-                }
+                token
+                    .at
+                    .require(depth == 0, "expected '}' before end of file")?;
                 stack.pop();
                 if stack.is_empty() {
                     expanded.push(token);

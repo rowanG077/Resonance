@@ -64,10 +64,7 @@ pub(crate) fn native_bindings() -> Result<NativeBindings<Entry>> {
     let ids = (1..NATIVE_COUNT as u32)
         .map(logical_id)
         .chain(elemental::NAMES.iter().map(|(_, id)| u32::from(id.raw())));
-    NativeBindings::new(
-        ids.map(|id| Ok((id, logical_key(id)?)))
-            .collect::<Result<Vec<_>>>()?,
-    )
+    NativeBindings::new(read_rows(ids, |id| Ok((id, logical_key(id)?)))?)
 }
 
 pub(crate) fn logical_id(native: u32) -> u32 {
@@ -96,42 +93,33 @@ fn captions(
         match id {
             51 => {
                 // Grand Fall launches a projectile with no caption of its own.
-                let descriptor = menu.word(MARTIAL_HANDLERS + 51 * 4)?;
-                ensure!(
-                    half(row, 0)? == 51
-                        && menu.word(descriptor)? == 0x4092a0
+                native!(descriptor = menu.word(MARTIAL_HANDLERS + 51 * 4)? =>
+                    half(row, 0)? == 51 && menu.word(descriptor)? == 0x4092a0
                         && menu.image.matches(0x4092b0, &[0xe8, 0x2b, 0xeb, 1, 0])?
                         && menu.word(0x4092bb)? == 0x4092d0,
-                    "Grand Fall ordinary caption producer changed"
-                );
+                    "Grand Fall ordinary caption producer changed");
             }
             144 => {
                 // Divine Judgment's scene supplies a localized notice title.
-                ensure!(
-                    menu.slot < 6
-                        && half(row, 0)? == 281
-                        && menu.word(SPELL_HANDLERS + 281 * 4)? == 0x8eb8e8
-                        && menu.word(0x8eb8e8)? == 0x40f7c0,
-                    "Divine Judgment notice producer changed"
+                requirements!("Divine Judgment notice producer changed" =>
+                    menu.slot < 6,
+                    half(row, 0)? == 281,
+                    menu.word(SPELL_HANDLERS + 281 * 4)? == 0x8eb8e8,
+                    menu.word(0x8eb8e8)? == 0x40f7c0
                 );
-                let table = menu.directory(0x8eb8d0)?;
-                ensure!(
+                native!(reader menu; table: directory @ 0x8eb8d0 =>
                     table == 0x86ac0c + menu.slot * 4,
-                    "Divine Judgment title language table changed"
-                );
+                        "Divine Judgment title language table changed");
                 name = menu.caption(table, 0)?;
                 ensure!(!name.is_empty(), "Divine Judgment source title is empty");
             }
             248 => {
                 // The hidden Indignation Judgment shares the acquired variant's scene.
-                let alias = &rows[96];
-                ensure!(
-                    half(row, 0)? == 280
-                        && half(alias, 0)? == 297
+                native!(alias = &rows[96] =>
+                    half(row, 0)? == 280 && half(alias, 0)? == 297
                         && menu.word(SPELL_HANDLERS + 280 * 4)? == 0x8eaa48
                         && menu.word(SPELL_HANDLERS + 297 * 4)? == 0x8eaa48,
-                    "Indignation Judgment scene/caption identity changed"
-                );
+                    "Indignation Judgment scene/caption identity changed");
                 name = caption(word(alias, 16)?)?;
                 ensure!(
                     !name.is_empty(),
@@ -185,10 +173,9 @@ pub(crate) fn primary_actions(image: &Image) -> Result<BTreeMap<u16, u16>> {
 
 /// Enemy callbacks and Unison recipes both select the first arte for each action.
 pub(crate) fn primary_artes(image: &Image) -> Result<NativeBindings<Entry>> {
-    let mut keys = Vec::new();
-    for (selector, id) in primary_actions(image)? {
-        keys.push((u32::from(selector), logical_key(id.into())?));
-    }
+    let keys = read_rows(primary_actions(image)?, |(selector, id)| {
+        Ok((u32::from(selector), logical_key(id.into())?))
+    })?;
     NativeBindings::new(keys)
 }
 
@@ -249,30 +236,32 @@ pub(crate) fn casts(
     Ok(casts)
 }
 
+/// A native row can carry several classification bits. The first matching
+/// mask in each independent rule takes priority.
+fn first_flag<T, const N: usize>(flags: u32, rules: [(u32, T); N]) -> Option<T> {
+    rules
+        .into_iter()
+        .find_map(|(mask, value)| (flags & mask != 0).then_some(value))
+}
+
 fn capabilities(flags: u32, ai_target_scope: AiTargetScope) -> TechniqueCapabilities {
+    use ArteFamily::*;
+    use RegalArteFamily::*;
     TechniqueCapabilities {
         ai_target_scope,
         summon: flags & 0x20000000 != 0,
-        family: if flags & 0x20 != 0 {
-            Some(ArteFamily::Finisher)
-        } else if flags & 0x10 != 0 {
-            Some(ArteFamily::Arcane)
-        } else if flags & 8 != 0 {
-            Some(ArteFamily::Advanced)
-        } else if flags & 4 != 0 {
-            Some(ArteFamily::Basic)
-        } else {
-            None
-        },
-        regal_family: if flags & 0x08000000 != 0 {
-            Some(RegalArteFamily::Aerial)
-        } else if flags & 0x04000000 != 0 {
-            Some(RegalArteFamily::AntiAir)
-        } else if flags & 0x02000000 != 0 {
-            Some(RegalArteFamily::Ground)
-        } else {
-            None
-        },
+        family: first_flag(
+            flags,
+            [(0x20, Finisher), (0x10, Arcane), (8, Advanced), (4, Basic)],
+        ),
+        regal_family: first_flag(
+            flags,
+            [
+                (0x08000000, Aerial),
+                (0x04000000, AntiAir),
+                (0x02000000, Ground),
+            ],
+        ),
         spell: flags & 0x80 != 0,
         aerial: flags & 0x40 != 0,
         uses_weapon_reach: flags & 2 == 0,
@@ -375,18 +364,12 @@ fn rules(
             continue;
         }
         let reference = u16::try_from(reference).context("negative learning prerequisite")?;
-        let any_of = if successor_alternatives {
-            let parent = rows
-                .get(usize::from(reference))
-                .context("learning prerequisite outside native technique table")?;
-            references(parent, 0x1a)?
+        let (any_of, minimum_uses) = if successor_alternatives {
+            let parent = lookup!(rows[usize::from(reference)] => "learning prerequisite outside native technique table")?;
+            (references(parent, 0x1a)?, parent_uses)
         } else {
-            vec![source_key(u32::from(reference))?]
-        };
-        let minimum_uses = if successor_alternatives {
-            parent_uses
-        } else {
-            prerequisite_uses(image, id, reference)?
+            let key = source_key(u32::from(reference))?;
+            (vec![key], prerequisite_uses(image, id, reference)?)
         };
         prerequisites.push(LearningPrerequisite {
             any_of,
@@ -431,31 +414,30 @@ fn rules(
                 _ => bail!("unsupported technique AI target scope"),
             },
         ),
-        admission_flash: if flags & 0x80 != 0 {
-            None
-        } else if flags & 0x08000010 != 0 {
-            Some(AdmissionFlash::Arcane)
-        } else if flags & 0x04000008 != 0 {
-            Some(AdmissionFlash::Advanced)
-        } else if flags & 0x02000004 != 0 {
-            Some(AdmissionFlash::Basic)
-        } else {
-            None
-        },
+        admission_flash: first_flag(
+            flags,
+            [
+                (0x80, None),
+                (0x08000010, Some(AdmissionFlash::Arcane)),
+                (0x04000008, Some(AdmissionFlash::Advanced)),
+                (0x02000004, Some(AdmissionFlash::Basic)),
+            ],
+        )
+        .flatten(),
         learn_on_level_up: flags & 0x80000000 != 0,
         casting: Casting {
             fixed_timing: flags & 0x60000020 != 0,
             // Finishers cannot use the shorter incantation.
             fallback_when_idle: flags & 0xa0 == 0x80,
-            effects: if flags & 0x01000000 != 0 {
-                CastingEffects::Angel
-            } else if flags & 0x00400000 != 0 {
-                CastingEffects::Offensive
-            } else if flags & 0x00800000 != 0 {
-                CastingEffects::Healing
-            } else {
-                CastingEffects::Standard
-            },
+            effects: first_flag(
+                flags,
+                [
+                    (0x01000000, CastingEffects::Angel),
+                    (0x00400000, CastingEffects::Offensive),
+                    (0x00800000, CastingEffects::Healing),
+                ],
+            )
+            .unwrap_or(CastingEffects::Standard),
         },
         action_range,
         cast_time_adjustment: half(row, 0x3c)? as i16,
@@ -466,9 +448,8 @@ fn rules(
     for at in (0x1e..0x2a).step_by(2) {
         let alternative = half(row, at)?;
         if alternative != 0 {
-            ensure!(
-                at == 0x1e || !forget_with.is_empty(),
-                "inactive forgetting alternatives for technique {id}"
+            requirements!("inactive forgetting alternatives for technique {id}" =>
+                at == 0x1e || !forget_with.is_empty()
             );
             forget_with.push(source_key(alternative.into())?);
         }
@@ -492,8 +473,8 @@ fn progression(
     // Angel progress gates Ring Whirlwind and Grand Cross. Colette's
     // T/S successors share Ring Whirlwind's nonzero requirement.
     let mut angel_requirements = BTreeMap::from([
-        (u16::from(image.byte(0x432e9d)?), 1),
-        (u16::from(image.byte(0x432ead)?), image.word(0x432eb3)?),
+        (image.small(0x432e9d)?, 1),
+        (image.small(0x432ead)?, image.word(0x432eb3)?),
     ]);
     for list in learning_lists(image)? {
         let (owner, list) = list?;
@@ -510,7 +491,7 @@ fn progression(
                 }
             }
         }
-        let mut ids: Vec<_> = list.iter().map(|&id| logical_id(id.into())).collect();
+        let mut ids = map_rows(list, |&id| logical_id(id.into()));
         for variant in variants.iter().filter(|v| v.allows(owner)) {
             let id = u32::from(variant.id);
             if ids.contains(&u32::from(variant.base)) && !ids.contains(&id) {
@@ -519,7 +500,7 @@ fn progression(
         }
         learning.insert(
             crate::characters::source_key(owner.into())?,
-            ids.into_iter().map(logical_key).collect::<Result<_>>()?,
+            read_rows(ids, logical_key)?,
         );
     }
     Ok((learning, angel_requirements))

@@ -2,26 +2,23 @@
 use crate::approach::ApproachCommand::Directed;
 use crate::{
     ActionExecution::{Attack, LeaveArena},
-    ActionKey, Activity, ActorId, Battle, Control, Cue, Difficulty, PreparedBattle, TargetActor,
-    TargetPolicy,
+    ActionKey, Activity, ActorId, Battle, Control, Cue, Difficulty, PreparedBattle, TargetPolicy,
+    target::TargetPool,
 };
 use ChoiceEligibility::{Eligible, OutOfRange, Unavailable};
 use ChoiceMode::{BackRow, Followup, Opening};
 use anyhow::{Context, Result, ensure};
+use resonance_content::{battle_action::Engagement, requirements};
 
 fn within<T: PartialOrd, U: Into<T>>(value: T, min: Option<U>, max: Option<U>) -> bool {
     min.is_none_or(|v| value >= v.into()) && max.is_none_or(|v| value <= v.into())
 }
 
-pub use resonance_content::battle_action::EnemyRequirements;
+pub use resonance_content::battle_action::{EnemyChoiceId, EnemyRequirements};
 
 /// An entry in the enemy catalogue, independent of its live actor slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnemyId(pub u32);
-
-/// An actor's prepared enemy-choice row, distinct from its executable action.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct EnemyChoiceId(pub usize);
 
 #[derive(Clone, Copy)]
 enum ChoiceMode {
@@ -37,12 +34,6 @@ enum ChoiceEligibility {
     Eligible,
 }
 
-impl std::fmt::Display for EnemyChoiceId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
 /// Finite branch draws for an observed enemy action sequence.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug)]
@@ -54,47 +45,62 @@ pub struct FixtureEnemyChainInput {
     pub selection: Option<u16>,
 }
 
-#[derive(Debug, Clone)]
-pub struct EnemyChoice {
-    pub action: ActionKey,
-    /// Physical artes consume retained movement on their admission visit.
-    pub physical_arte: bool,
-    pub weight: u8,
-    pub chain_group: u8,
-    pub followup_chance: u8,
-    pub requirements: EnemyRequirements<u32>,
-    pub target_policy: Option<TargetPolicy>,
-    pub target_allies: bool,
-    pub return_to_formation: bool,
-    pub returning: Option<crate::MotionBinding>,
-    /// A running return overrides the actor's ordinary walking speed.
-    pub return_speed: Option<f32>,
-    /// Selected-row contact guard chance, including approach and idle visits.
-    pub guard_chance: i8,
-    pub range: [i16; 2],
-    /// Minimum TP for selection. The action can charge a smaller amount.
-    pub tp: u16,
-    pub approach_minimum: f32,
-    pub approach_range: f32,
-    pub approach: Option<crate::ApproachParameters>,
+state_record! {
+    #[derive(Debug, Clone)]
+    pub struct EnemyChoice {
+        /// An ordinary, unconditionally weighted choice with no follow-up.
+        pub fn new(action: ActionKey) -> Self {}
+        pub action: ActionKey = action,
+        /// Physical artes consume retained movement on their admission visit.
+        pub physical_arte: bool,
+        pub weight: u8 = 1,
+        pub chain_group: u8,
+        pub followup_chance: u8,
+        pub requirements: EnemyRequirements<u32>,
+        pub target_policy: Option<TargetPolicy>,
+        pub target_allies: bool,
+        pub return_to_formation: bool,
+        pub returning: Option<crate::MotionBinding>,
+        /// A running return overrides the actor's ordinary walking speed.
+        pub return_speed: Option<f32>,
+        /// Selected-row contact guard chance, including approach and idle visits.
+        pub guard_chance: i8,
+        pub range: [i16; 2],
+        /// Minimum TP for selection. The action can charge a smaller amount.
+        pub tp: u16,
+        pub approach_minimum: f32,
+        pub approach_range: f32 = 120.,
+        pub approach: Option<crate::ApproachParameters>,
+    }
 }
 
-#[derive(Debug, Clone)]
-pub struct EnemyDecisionDefinition {
-    pub enemy_id: EnemyId,
-    pub engagement: resonance_content::battle_action::Engagement,
-    pub strategy: TargetPolicy,
-    pub difficulty: Difficulty,
-    pub choices: Vec<EnemyChoice>,
-    pub disabled_choices: Vec<EnemyChoiceId>,
-    pub back_row: Vec<(EnemyChoiceId, u8)>,
-    pub walk_speed: f32,
-    pub walk_override: Option<resonance_content::battle_action::EnemyWalkOverride>,
-    pub cast_override: Option<resonance_content::battle_action::EnemyCastOverride>,
-    pub behavior: Option<crate::EnemyBehavior>,
-    pub walk_motion: Option<crate::MotionBinding>,
-    pub run_motion: Option<crate::MotionBinding>,
-    pub turn_ticks: u8,
+state_record! {
+    #[derive(Debug, Clone)]
+    pub struct EnemyDecisionDefinition {
+        /// Begin with ordinary engagement and nearest-opponent selection.
+        pub fn new(enemy_id: EnemyId, choices: Vec<EnemyChoice>) -> Self {}
+        pub enemy_id: EnemyId = enemy_id,
+        pub engagement: Engagement = Engagement {
+            nearby: 300.,
+            small_party_limit: 2,
+            normal_capacity: 3,
+            unrestricted_difficulty: 2,
+            unrestricted_capacity: 8,
+            back_row_roll: 100.try_into().unwrap(),
+        },
+        pub strategy: TargetPolicy = TargetPolicy::Nearest,
+        pub difficulty: Difficulty = Difficulty::Normal,
+        pub choices: Vec<EnemyChoice> = choices,
+        pub disabled_choices: Vec<EnemyChoiceId>,
+        pub back_row: Vec<(EnemyChoiceId, u8)>,
+        pub walk_speed: f32 = 2.,
+        pub walk_override: Option<resonance_content::battle_action::EnemyWalkOverride>,
+        pub cast_override: Option<resonance_content::battle_action::EnemyCastOverride>,
+        pub behavior: Option<crate::EnemyBehavior>,
+        pub walk_motion: Option<crate::MotionBinding>,
+        pub run_motion: Option<crate::MotionBinding>,
+        pub turn_ticks: u8 = 8,
+    }
 }
 
 impl EnemyDecisionDefinition {
@@ -154,67 +160,41 @@ impl PreparedBattle {
         self.resources.formation_count = count;
         Ok(self)
     }
+}
 
-    pub(crate) fn validate_actor_enemy_decisions(&self) -> Result<()> {
-        self.validate_enemy_behaviors()?;
-        for (i, setup) in self.resources.actor_setup.iter().enumerate() {
-            let Some(definition) = &setup.enemy_decision else {
-                continue;
-            };
-            let rows = &definition.choices;
-            let valid = |id: EnemyChoiceId| id.0 < rows.len();
-            ensure!(
-                self.actors
-                    .get(i)
-                    .is_some_and(|a| a.control == Control::Enemy),
-                "enemy choice owner is not an enemy"
-            );
-            ensure!(!rows.is_empty(), "empty enemy choice table");
-            ensure!(
-                definition.disabled_choices.iter().copied().all(valid),
-                "disabled enemy choice is out of range"
-            );
-            ensure!(
-                definition.walk_speed.is_finite()
-                    && definition.walk_speed > 0.
-                    && definition.turn_ticks != 0
-                    && definition.walk_override.is_none_or(|value| {
-                        value.hp_percent <= 100 && value.speed.is_finite() && value.speed > 0.
-                    }),
-                "invalid enemy movement parameters"
-            );
-            for row in rows {
-                let action = self
-                    .resources
-                    .actions
-                    .get(row.action)
-                    .context("enemy row action is not prepared")?;
-                let needs = &row.requirements;
-                ensure!(
-                    *needs.difficulty.start() <= 2
-                        && *needs.difficulty.end() <= 2
-                        && needs.hp_percent.is_none_or(|v| v <= 100),
-                    "invalid enemy eligibility conditions"
-                );
-                ensure!(
-                    row.return_speed
-                        .is_none_or(|speed| speed.is_finite() && speed > 0.),
-                    "invalid enemy return speed"
-                );
-                ensure!(
-                    matches!(action.execution, LeaveArena)
-                        || row.approach_minimum.is_finite()
-                            && row.approach_range.is_finite()
-                            && row.approach_minimum >= 0.
-                            && row.approach_range >= 0.,
-                    "invalid enemy approach thresholds"
-                );
-            }
-            ensure!(
-                definition.back_row.iter().all(|&(row, _)| valid(row)),
-                "invalid back-row choice"
-            );
+impl EnemyDecisionDefinition {
+    pub(crate) fn validate(&self, actions: &crate::ActionDefinitions) -> Result<()> {
+        let rows = &self.choices;
+        let valid = |id: EnemyChoiceId| id.0 < rows.len();
+        if let Some(behavior) = &self.behavior {
+            crate::enemy_policy::validate(behavior, rows.len())?;
         }
+        let speed = |v: f32| v.is_finite() && v > 0.;
+        requirements! {
+            "empty enemy choice table" => !rows.is_empty();
+            "disabled enemy choice is out of range" =>
+                self.disabled_choices.iter().copied().all(valid);
+            "invalid enemy movement parameters" =>
+                speed(self.walk_speed), self.turn_ticks != 0,
+                self.walk_override.is_none_or(|v| v.hp_percent <= 100 && speed(v.speed));
+        }
+        for row in rows {
+            let action = actions
+                .get(row.action)
+                .context("enemy row action is not prepared")?;
+            let needs = &row.requirements;
+            requirements! {
+                "invalid enemy eligibility conditions" =>
+                    *needs.difficulty.start() <= 2, *needs.difficulty.end() <= 2,
+                    needs.hp_percent.is_none_or(|v| v <= 100);
+                "invalid enemy return speed" => row.return_speed.is_none_or(speed);
+                "invalid enemy approach thresholds" =>
+                    matches!(action.execution, LeaveArena)
+                        || [row.approach_minimum, row.approach_range]
+                            .iter().all(|&v| v.is_finite() && v >= 0.);
+            }
+        }
+        requirements!("invalid back-row choice" => self.back_row.iter().all(|&(row, _)| valid(row)));
         Ok(())
     }
 }
@@ -233,23 +213,18 @@ impl Battle {
             .iter()
             .find(|row| row.action == request.action)
             .context("requested enemy action has no authored entry")?;
-        let parameters = definition
-            .approach_parameters(row, self.runtime[request.actor.index()].enemy_walk_override);
+        let parameters =
+            definition.approach_parameters(row, self.runtime[request.actor].enemy_walk_override);
         let allied_recipient = definition.targets_allies(row);
-        ensure!(
-            allied_recipient || request.target == combat_target,
-            "hostile action recipient differs from its approach target"
+        requirements!("hostile action recipient differs from its approach target" =>
+            allied_recipient || request.target == combat_target
         );
         let action = Directed(
             request.action,
             parameters,
             allied_recipient.then_some(request.target),
         );
-        let accepted = self.begin_approach(request.actor, combat_target, action)?;
-        if accepted {
-            self.set_decision_target(request.actor, combat_target)?;
-        }
-        Ok(accepted)
+        self.order_approach(request.actor, combat_target, action)
     }
 
     pub(crate) fn enemy_physical_arte(&self, actor: ActorId, action: ActionKey) -> bool {
@@ -262,15 +237,15 @@ impl Battle {
 
     fn enemy_finisher_available(&self, actor: ActorId, row: &EnemyChoice) -> bool {
         !row.requirements.overlimit_finisher
-            || self.actors[actor.index()].overlimit.is_active() && !self.stored_cast_blocked()
+            || self.actors[actor].overlimit.is_active() && !self.stored_cast_blocked()
     }
 
     pub(crate) fn enemy_action_available(&self, actor: ActorId, action: ActionKey) -> bool {
-        let Some(definition) = &self.prepared.actor_setup[actor.index()].enemy_decision else {
+        let Some(definition) = &self.prepared.actor_setup[actor].enemy_decision else {
             return true;
         };
         definition
-            .row_for_action(self.runtime[actor.index()].enemy_choice, action)
+            .row_for_action(self.runtime[actor].enemy_choice, action)
             .is_some_and(|id| self.enemy_finisher_available(actor, &definition.choices[id.0]))
     }
 
@@ -284,14 +259,14 @@ impl Battle {
     }
 
     pub(crate) fn enemy_decision(&self, actor: ActorId) -> Result<&EnemyDecisionDefinition> {
-        self.prepared.actor_setup[actor.index()]
+        self.prepared.actor_setup[actor]
             .enemy_decision
             .as_ref()
             .context("missing enemy choice table")
     }
 
     fn enemy_waiting_rank(&self, owner: ActorId, nearby: f32) -> usize {
-        let actor = &self.actors[owner.index()];
+        let actor = &self.actors[owner];
         let x = actor.position[0];
         if self.actors.iter().any(|a| {
             a.side != actor.side
@@ -301,48 +276,39 @@ impl Battle {
             return 0;
         }
         self.live_side(owner, true)
-            .filter(|&id| self.actors[id.index()].position[0] < x && !self.is_hosted(id))
+            .filter(|&id| self.actors[id].position[0] < x && !self.is_hosted(id))
             .count()
     }
 
     fn live_side(&self, owner: ActorId, allies: bool) -> impl Iterator<Item = ActorId> + '_ {
-        let side = self.actors[owner.index()].side;
-        self.actor_ids().filter(move |id| {
-            let a = &self.actors[id.index()];
+        let side = self.actors[owner].side;
+        self.actor_ids().filter(move |&id| {
+            let a = &self.actors[id];
             (a.side == side) == allies && a.available()
         })
     }
 
     fn enemy_choice_eligibility(
-        &mut self,
-        owner: ActorId,
+        &self,
+        definition: &EnemyDecisionDefinition,
+        pool: TargetPool<'_>,
         index: EnemyChoiceId,
         mode: ChoiceMode,
-        roster: &[TargetActor],
-    ) -> Result<ChoiceEligibility> {
+        random: &mut crate::Random,
+    ) -> ChoiceEligibility {
         use resonance_content::battle_action::EnemyPredicate::*;
-        let i = owner.index();
-        let definition = self.prepared.actor_setup[i]
-            .enemy_decision
-            .as_ref()
-            .context("missing enemy choice table")?;
+        let owner = pool.owner;
         let row = &definition.choices[index.0];
         let needs = &row.requirements;
         // Every probe selects a candidate before testing range or requirements.
         // The winning row selects its recipient separately.
         let strategy = row.target_policy.unwrap_or(definition.strategy);
-        let Some(target) = crate::target::select_target_pool(
-            roster,
-            owner,
-            strategy,
-            row.target_allies,
-            &mut || self.random.next_u16(),
-        )?
+        let Some(target) = pool.select(strategy, row.target_allies, &mut || random.next_u16())
         else {
-            return Ok(Unavailable);
+            return Unavailable;
         };
-        let actor = &self.actors[i];
-        let runtime = &self.runtime[i];
+        let actor = &self.actors[owner];
+        let runtime = &self.runtime[owner];
         // Rear attacks check the slot ordinal. Finishers check the row that spent the gauge.
         let history = match mode {
             BackRow(slot) if !needs.overlimit_finisher => EnemyChoiceId(slot),
@@ -384,17 +350,17 @@ impl Battle {
                 .is_some_and(|max| actor.hp_percent() > i16::from(max))
             || !needs.predicates.iter().all(meets)
         {
-            return Ok(Unavailable);
+            return Unavailable;
         }
 
         // Range uses the truncated body gap to the retained opponent.
         let gap = self.body_gap(owner, runtime.target).trunc();
         let [min, max] = row.range;
-        Ok(if within(gap, Some(min), (max != 0).then_some(max)) {
+        if within(gap, Some(min), (max != 0).then_some(max)) {
             Eligible
         } else {
             OutOfRange
-        })
+        }
     }
 
     fn select_enemy_recipient(
@@ -415,45 +381,46 @@ impl Battle {
             _ => self.decision_target_pool(owner, strategy, row.target_allies)?,
         };
         if let Some(target) = recipient {
-            if self.actors[target.index()].side == self.actors[owner.index()].side {
-                self.runtime[owner.index()].support_target = target;
+            if self.actors[target].side == self.actors[owner].side {
+                self.runtime[owner].support_target = target;
             } else {
-                self.runtime[owner.index()].support_target = owner;
+                self.runtime[owner].support_target = owner;
                 self.set_decision_target(owner, target)?;
             }
-            self.actors[owner.index()].guard.enemy_chance = guard_chance;
+            self.actors[owner].guard.enemy_chance = guard_chance;
         }
         Ok(recipient)
     }
 
     pub(crate) fn choose_enemy_action(&mut self, owner: ActorId) -> Result<Option<EnemyChoiceId>> {
-        if self.target(owner).is_none_or(|target| {
-            self.actors[target.index()].side == self.actors[owner.index()].side
-        }) {
+        if self
+            .target(owner)
+            .is_none_or(|target| self.actors[target].side == self.actors[owner].side)
+        {
             let Some(opponent) = self.decision_target(owner, TargetPolicy::Nearest)? else {
                 return Ok(None);
             };
             self.set_decision_target(owner, opponent)?;
         }
-        let selected = self.choose_enemy_row(owner)?;
-        self.runtime[owner.index()].enemy_choice = selected;
+        let selected = self.sample_decision(|b, r| b.choose_enemy_row(owner, None, None, r))?;
+        self.runtime[owner].enemy_choice = selected;
         if let Some(index) = selected {
             let Some(target) = self.select_enemy_recipient(owner, index, None)? else {
-                self.runtime[owner.index()].enemy_choice = None;
+                self.runtime[owner].enemy_choice = None;
                 return Ok(None);
             };
             let direction = crate::distance::planar_direction(
-                self.actors[target.index()].position,
-                self.actors[owner.index()].position,
-                self.actors[owner.index()].movement.target_direction,
+                self.actors[target].position,
+                self.actors[owner].position,
+                self.actors[owner].movement.target_direction,
             );
-            self.actors[owner.index()].movement.target_direction = direction;
+            self.actors[owner].movement.target_direction = direction;
         }
         Ok(selected)
     }
 
     pub(crate) fn refresh_enemy_choice(&mut self, owner: ActorId) {
-        let runtime = &self.runtime[owner.index()];
+        let runtime = &self.runtime[owner];
         if runtime.task().action().is_some()
             || runtime
                 .enemy_choice
@@ -462,14 +429,13 @@ impl Battle {
             return;
         }
         let approaching = runtime.task().approach().is_some();
-        self.runtime[owner.index()].enemy_choice = None;
+        self.runtime[owner].enemy_choice = None;
         if approaching {
             self.cancel_approach(owner.index());
         }
     }
 
-    fn choose_enemy_row(&mut self, owner: ActorId) -> Result<Option<EnemyChoiceId>> {
-        let definition = self.enemy_decision(owner)?;
+    fn back_row(&self, owner: ActorId, definition: &EnemyDecisionDefinition) -> bool {
         let engagement = &definition.engagement;
         // The party roster still includes incapacitated members.
         let party_count = self
@@ -488,58 +454,69 @@ impl Battle {
             usize::from(engagement.normal_capacity)
         };
         let cap = capacity.saturating_mul(self.prepared.formation_count);
-        let roster = self.target_roster();
-        if self.enemy_waiting_rank(owner, engagement.nearby) >= cap {
+
+        self.enemy_waiting_rank(owner, engagement.nearby) >= cap
+    }
+
+    fn choose_enemy_row(
+        &self,
+        owner: ActorId,
+        next_group: Option<u8>,
+        recorded: Option<(u16, Option<u16>)>,
+        random: &mut crate::Random,
+    ) -> Result<Option<EnemyChoiceId>> {
+        let definition = self.enemy_decision(owner)?;
+        // A reserve with no assigned rear slot does not inspect the roster. A
+        // missed threshold still consumes its draw, before any targeting probe.
+        let rear = if next_group.is_none() && self.back_row(owner, definition) {
             if definition.back_row.is_empty() {
                 return Ok(None);
             }
-            // Rear actions have fixed cumulative thresholds. If a selected
-            // action is unavailable, the next eligible one inherits its roll.
-            let range = engagement.back_row_roll.get();
-            let count = definition.back_row.len();
-            let draw = u64::from(self.random.next_u16() % range);
+            let draw = u64::from(random.next_u16() % definition.engagement.back_row_roll.get());
             let mut end = 0;
-            for slot in 0..count {
-                let (index, weight) = self.enemy_decision(owner)?.back_row[slot];
+            let Some(first) = definition.back_row.iter().position(|&(_, weight)| {
                 end += u64::from(weight);
-                if draw < end
-                    && self.enemy_choice_eligibility(owner, index, BackRow(slot), &roster)?
-                        == Eligible
-                {
-                    return Ok(Some(index));
+                draw < end
+            }) else {
+                return Ok(None);
+            };
+            Some(first)
+        } else {
+            None
+        };
+        let roster = self.target_roster();
+        let pool = TargetPool::new(&roster, owner)?;
+        let mut probe =
+            |index, mode| self.enemy_choice_eligibility(definition, pool, index, mode, random);
+        if let Some(first) = rear {
+            // An unavailable choice passes its roll to the next eligible slot.
+            let mut slots = definition.back_row.iter().enumerate().skip(first);
+            return Ok(slots.find_map(|(slot, &(id, _))| {
+                (probe(id, BackRow(slot)) == Eligible).then_some(id)
+            }));
+        }
+
+        let rows = || {
+            definition
+                .choices
+                .iter()
+                .enumerate()
+                .map(|(i, row)| (EnemyChoiceId(i), row))
+        };
+        if next_group.is_none() {
+            // Priority has its own pass. If it fails, probe every row again.
+            for (id, row) in rows() {
+                if row.requirements.priority && probe(id, Opening) == Eligible {
+                    return Ok(Some(id));
                 }
             }
-            return Ok(None);
         }
-
-        // Priority has its own pass. If it fails, probe every row again.
-        let count = definition.choices.len();
-        for index in (0..count).map(EnemyChoiceId) {
-            if self.enemy_decision(owner)?.choices[index.0]
-                .requirements
-                .priority
-                && self.enemy_choice_eligibility(owner, index, Opening, &roster)? == Eligible
-            {
-                return Ok(Some(index));
-            }
-        }
-        self.weighted_enemy_row(owner, &roster, None, None)
-    }
-
-    /// Group zero starts a chain with opening weights and requirements. Later
-    /// links select uniformly within the next group. Check group membership
-    /// *after* the ordinary targeting probe so each link consumes the same draws.
-    fn weighted_enemy_row(
-        &mut self,
-        owner: ActorId,
-        roster: &[TargetActor],
-        next_group: Option<u8>,
-        recorded: Option<(u16, Option<u16>)>,
-    ) -> Result<Option<EnemyChoiceId>> {
+        // Group zero starts a chain with opening weights and requirements. Later
+        // links draw uniformly. Check membership after targeting, preserving RNG order.
         let group = next_group.filter(|&n| n > 1);
         let mode = if group.is_some() {
             Followup {
-                hit: self.runtime[owner.index()].enemy_effective_hit,
+                hit: self.runtime[owner].enemy_effective_hit,
             }
         } else {
             Opening
@@ -547,22 +524,20 @@ impl Battle {
         let mut candidates = Vec::new();
         let mut fallback = None;
         let mut total = 0;
-        for index in (0..self.enemy_decision(owner)?.choices.len()).map(EnemyChoiceId) {
-            let eligibility = self.enemy_choice_eligibility(owner, index, mode, roster)?;
+        for (index, row) in rows() {
+            let eligibility = probe(index, mode);
             // Basic opening actions may close a gap outside the selection range.
             if next_group.is_none() && index.0 == 0 && eligibility != Unavailable {
                 fallback = Some(index);
             }
-            let row = &self.enemy_decision(owner)?.choices[index.0];
             if eligibility == Eligible && group.is_none_or(|n| row.chain_group == n) {
                 total += group.map_or(u64::from(row.weight), |_| 1);
                 candidates.push((index, total, row.requirements.priority));
             }
         }
         if total == 0 {
-            ensure!(
-                recorded.is_none_or(|input| input.1.is_none()),
-                "selection draw has no eligible chain"
+            requirements!("selection draw has no eligible chain" =>
+                recorded.is_none_or(|input| input.1.is_none())
             );
             return Ok(fallback);
         }
@@ -571,8 +546,8 @@ impl Battle {
             Some((_, draw)) => {
                 u64::from(draw.context("enemy chain selection lacks its observed draw")?)
             }
-            None if next_group.is_none() && total > 1 << 16 => self.random.next_u64(),
-            None => u64::from(self.random.next_u16()),
+            None if next_group.is_none() && total > 1 << 16 => random.next_u64(),
+            None => u64::from(random.next_u16()),
         } % total;
         // Priority also applies when the weighted scan reaches that row.
         Ok(candidates
@@ -582,10 +557,10 @@ impl Battle {
 
     /// Record the admitted row and return its Over Limit cost.
     pub(crate) fn record_enemy_action(&mut self, actor: ActorId, action: ActionKey) -> bool {
-        let Some(definition) = &self.prepared.actor_setup[actor.index()].enemy_decision else {
+        let Some(definition) = &self.prepared.actor_setup[actor].enemy_decision else {
             return false;
         };
-        let runtime = &mut self.runtime[actor.index()];
+        let runtime = &mut self.runtime[actor];
         let selected = definition.row_for_action(runtime.enemy_choice, action);
         runtime.enemy_choice = selected;
         runtime.last_executed_enemy_row = selected;
@@ -603,16 +578,12 @@ impl Battle {
         origin: u32,
         mut inputs: Vec<FixtureEnemyChainInput>,
     ) -> Result<()> {
-        ensure!(
-            self.fixture_enemy_chains.is_none(),
-            "chain inputs already installed"
-        );
+        requirements!("chain inputs already installed" => self.fixture_enemy_chains.is_none());
         let count = self.enemy_decision(actor)?.choices.len();
         let mut previous = 0;
         for input in &mut inputs {
-            ensure!(
-                input.actor == actor && input.row.0 < count && input.clock > previous,
-                "invalid ordered enemy chain input"
+            requirements!("invalid ordered enemy chain input" =>
+                input.actor == actor, input.row.0 < count, input.clock > previous
             );
             previous = input.clock;
             input.clock = input
@@ -620,7 +591,7 @@ impl Battle {
                 .checked_add(origin)
                 .context("chain input clock overflow")?;
         }
-        self.prepared.actor_setup[actor.index()]
+        self.prepared.actor_setup[actor]
             .enemy_decision
             .as_mut()
             .unwrap()
@@ -632,7 +603,7 @@ impl Battle {
 
     #[cfg(feature = "test-support")]
     pub fn fixture_enemy_choice(&self, actor: ActorId) -> Option<EnemyChoiceId> {
-        self.runtime[actor.index()].enemy_choice
+        self.runtime[actor].enemy_choice
     }
 
     #[cfg(feature = "test-support")]
@@ -647,19 +618,16 @@ impl Battle {
             .get(row.0)
             .context("unknown observed enemy row")?
             .action;
-        self.runtime[actor.index()].enemy_choice = Some(row);
+        self.runtime[actor].enemy_choice = Some(row);
         // An independent selection begins a new attack chain, even without travel.
-        self.actors[actor.index()].attack_power = 100;
+        self.actors[actor].attack_power = 100;
         Ok(action)
     }
 
     #[cfg(feature = "test-support")]
     pub fn finish_fixture_enemy_chains(&self) -> Result<()> {
-        ensure!(
-            self.fixture_enemy_chains
-                .as_ref()
-                .is_none_or(|inputs| inputs.is_empty()),
-            "unused enemy chain inputs"
+        requirements!("unused enemy chain inputs" =>
+            self.fixture_enemy_chains.as_ref().is_none_or(|inputs| inputs.is_empty())
         );
         Ok(())
     }
@@ -675,7 +643,7 @@ impl Battle {
             return Ok(false);
         }
         let actor = sequence.actor;
-        if self.actors[actor.index()].control != Control::Enemy
+        if self.actors[actor].control != Control::Enemy
             || self.action_scene_blocks(actor)
             || sequence.at_admission(self.update)
             || sequence
@@ -686,7 +654,7 @@ impl Battle {
         }
         // Each action gets one attempt, including when no successor is eligible.
         sequence.combo = None;
-        let Some(index) = self.runtime[actor.index()].enemy_choice else {
+        let Some(index) = self.runtime[actor].enemy_choice else {
             return Ok(false);
         };
         let row = &self.enemy_decision(actor)?.choices[index.0];
@@ -703,7 +671,8 @@ impl Battle {
                 input.actor == actor
                     && input.row == index
                     && input.clock == self.ledger.combat_ticks,
-                "enemy chain decision differs: expected actor {:?}, row {}, combat tick {}; observed actor {:?}, row {}, combat tick {}",
+                "enemy chain decision differs: expected actor {:?}, row {}, combat tick {}; \
+                 observed actor {:?}, row {}, combat tick {}",
                 input.actor,
                 input.row,
                 input.clock,
@@ -721,24 +690,24 @@ impl Battle {
         let recorded = recorded.map(|input| (input.chance, input.selection));
         let draw = recorded.map_or_else(|| self.random.next_u16(), |input| input.0);
         if draw % 100 >= u16::from(chance) {
-            ensure!(
-                recorded.is_none_or(|input| input.1.is_none()),
-                "unused chain selection draw"
+            requirements!("unused chain selection draw" =>
+                recorded.is_none_or(|input| input.1.is_none())
             );
             return Ok(false);
         }
-        let roster = self.target_roster();
-        let Some(index) = self.weighted_enemy_row(actor, &roster, Some(group), recorded)? else {
+        let Some(index) =
+            self.sample_decision(|b, r| b.choose_enemy_row(actor, Some(group), recorded, r))?
+        else {
             return Ok(false);
         };
         let Some(target) = self.select_enemy_recipient(actor, index, Some(sequence.target))? else {
             return Ok(false);
         };
         let action = self.enemy_decision(actor)?.choices[index.0].action;
-        self.runtime[actor.index()].enemy_choice = Some(index);
+        self.runtime[actor].enemy_choice = Some(index);
         self.start_admitted_action(actor.request(action, target), cues)?;
         if matches!(self.prepared.actions[action].execution, Attack(_)) {
-            self.actors[actor.index()].reduce_chain_power();
+            self.actors[actor].reduce_chain_power();
         }
         cues.push(Cue::Completed { action: id });
         Ok(true)
@@ -750,36 +719,35 @@ impl Battle {
         result: crate::HitResult,
         defeated: bool,
     ) {
-        self.runtime[owner.index()].enemy_effective_hit |=
+        self.runtime[owner].enemy_effective_hit |=
             (result.is_unblocked_damage() && !result.suppresses_reaction()) || defeated;
     }
 
     pub(crate) fn update_enemy_overrides(&mut self, actor: ActorId) {
-        let index = actor.index();
-        let Some(definition) = self.prepared.actor_setup[index].enemy_decision.as_ref() else {
+        let Some(definition) = self.prepared.actor_setup[actor].enemy_decision.as_ref() else {
             return;
         };
         if let Some(rule) = definition.cast_override
-            && self.runtime[index].enemy_cast_base_ticks.is_none()
+            && self.runtime[actor].enemy_cast_base_ticks.is_none()
             && definition.difficulty as u8 >= rule.minimum_difficulty
             && self.live_side(actor, true).count() == usize::from(rule.allies_remaining)
         {
-            self.runtime[index].enemy_cast_base_ticks = Some(rule.base_ticks);
+            self.runtime[actor].enemy_cast_base_ticks = Some(rule.base_ticks);
         }
         let Some(value) = definition.walk_override else {
             return;
         };
-        if self.runtime[index].enemy_walk_override.is_none()
-            && self.actors[index].hp_percent() <= i16::from(value.hp_percent)
+        if self.runtime[actor].enemy_walk_override.is_none()
+            && self.actors[actor].hp_percent() <= i16::from(value.hp_percent)
         {
-            self.runtime[index].enemy_walk_override = Some(value.speed);
+            self.runtime[actor].enemy_walk_override = Some(value.speed);
             let (clip, replacement) = value.motion_alias;
             self.model_requests
                 .push(crate::ModelRequest::MotionAliases {
                     actor,
                     aliases: [(clip, Some(replacement))].into(),
                 });
-            if self.runtime[index].task().approach().is_some() {
+            if self.runtime[actor].task().approach().is_some() {
                 self.movement_pose(
                     actor,
                     definition.walk_motion,
@@ -795,7 +763,7 @@ impl Battle {
         if self.defense_arm_waiting(owner)
             || self.is_hosted(owner)
             || !self.decision_ready(owner)
-            || !self.actors[owner.index()].movement.hover_ready()
+            || !self.actors[owner].movement.hover_ready()
         {
             return Ok(());
         }
@@ -811,7 +779,7 @@ impl Battle {
         if matches!(self.prepared.actions[action].execution, LeaveArena) {
             return self.start_admitted_action(request, cues);
         }
-        let state = &self.runtime[owner.index()];
+        let state = &self.runtime[owner];
         let parameters = definition.approach_parameters(row, state.enemy_walk_override);
         let ally = definition
             .targets_allies(row)

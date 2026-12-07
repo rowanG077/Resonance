@@ -3,55 +3,55 @@ use crate::prelude::*;
 use resonance_content::battle_model::document::PartyKey;
 use symphonia_constants::PartyCharacterId;
 
-pub(crate) fn costume_name(image: &PeImage, character: u8, costume: u8) -> Result<String> {
+pub(crate) fn costume(image: &PeImage, character: u8, costume: u8) -> Result<(&str, String)> {
     let package = source_name(image, character, costume)?;
+    let mut slot = costume;
     for earlier in 0..costume {
         if source_name(image, character, earlier)?.eq_ignore_ascii_case(package) {
-            return costume_name(image, character, earlier);
+            slot = earlier;
+            break;
         }
     }
-    Ok(crate::character_models::costumes()?
+    let variant = crate::character_models::costumes()?
         .get(&character)
-        .and_then(|row| row.get(&costume))
+        .and_then(|row| row.get(&slot))
         .map(|row| row.battle_name().to_owned())
-        .unwrap_or_else(|| format!("costume-{costume}")))
+        .unwrap_or_else(|| format!("costume-{slot}"));
+    Ok((package, variant))
 }
 
 pub(crate) fn source_key(image: &PeImage, character: u8, costume: u8) -> Result<PartyKey> {
     let name = PartyCharacterId::try_from(character)?
         .resource_name()
         .context("unnamed battle character")?;
-    let variant = costume_name(image, character, costume)?;
+    let (_, variant) = self::costume(image, character, costume)?;
+    party_key(name, &variant)
+}
+
+pub(crate) fn party_key(name: &str, variant: &str) -> Result<PartyKey> {
     PartyKey::new(format!("battle/party/{name}/{variant}"))
 }
 
 pub(crate) fn source_name(image: &PeImage, character: u8, costume: u8) -> Result<&str> {
-    ensure!(
-        (1..=9).contains(&character) && costume < 7,
-        "invalid battle costume"
-    );
+    requirements!("invalid battle costume" => (1..=9).contains(&character), costume < 7);
     let index = u32::from(character - 1) * 7 + u32::from(costume);
     image.pointer(0x9191c0 + index * 4)
 }
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let image = source.executable.as_ref();
-    let mut characters = BTreeMap::new();
-    for character in 1..=9u8 {
-        let mut costumes = BTreeMap::new();
-        for costume in 0..7u8 {
+    let characters: BTreeMap<_, _> = read_table(1..=9u8, |character| {
+        let costumes = read_rows(0..7u8, |costume| {
             let package = source_name(image, character, costume)?;
-            ensure!(
-                package.to_ascii_lowercase().ends_with(".pac") && source.contains(package)?,
-                "missing battle costume package {character}:{costume}"
+            requirements!("missing battle costume package {character}:{costume}" =>
+                package.to_ascii_lowercase().ends_with(".pac"), source.contains(package)?
             );
-            let target = source_key(image, character, costume)?;
-            costumes.insert(u32::from(costume), target);
-        }
-        characters.insert(
+            Ok((u32::from(costume), source_key(image, character, costume)?))
+        })?;
+        Ok((
             crate::characters::source_key(character.into())?,
             NativeBindings::new(costumes)?,
-        );
-    }
+        ))
+    })?;
     library.save("bindings/party-models.jsonc", &characters)
 }

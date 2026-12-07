@@ -1,27 +1,16 @@
 //! Cooked musical data. No original bank offsets, bytecode words or pointers.
 use crate::{dls, envelope, music_voice::Controls, sample::Sample};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-pub(crate) fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
-}
-
-pub(crate) fn default_u8<const VALUE: u8>() -> u8 {
-    VALUE
-}
-pub(crate) fn is_u8<const VALUE: u8>(value: &u8) -> bool {
-    *value == VALUE
-}
+use symphonia_script::{asset, schema::is_default};
 
 // Instrument operands use the same external tag convention in editable assets.
 macro_rules! operands {
-    ($($name:ident { $($member:tt)* })*) => {$(
-        #[cfg_attr(test, derive(PartialEq))]
-        #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name { $($member)* }
+    ($($(#[$attr:meta])* $name:ident $variants:tt)*) => {$(
+        $(#[$attr])*
+        #[asset(Copy, PartialEq, Eq, snake_case)]
+        pub enum $name $variants
     )*};
 }
 operands! {
@@ -32,6 +21,14 @@ operands! {
     Comparison { Equal, Less }
     PanAxis { Pan, Surround }
     MessageTarget { Handle(Variable), Macro(u16) }
+    Interpolation { Polyphase, Linear, Direct }
+    ControlTarget {
+        Volume, Pan, SurroundPan, PreAuxiliaryA, PostAuxiliaryA, PreAuxiliaryB, PostAuxiliaryB
+    }
+    #[derive(Default)]
+    TremoloInput { #[default] Midpoint, Zero, Lfo }
+    #[derive(Default)]
+    SweepSlot { #[default] First, Second }
 }
 
 impl Arithmetic {
@@ -47,73 +44,28 @@ impl Arithmetic {
     }
 }
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
+#[asset(Copy, PartialEq, Eq)]
 pub struct Note {
     #[serde(rename = "program")]
     pub macro_id: u16,
-    #[serde(default = "default_u8::<60>", skip_serializing_if = "is_u8::<60>")]
+    #[initial(60)]
     pub key: u8,
-    #[serde(default = "default_u8::<127>", skip_serializing_if = "is_u8::<127>")]
+    #[initial(127)]
     pub velocity: u8,
-    #[serde(default = "default_u8::<64>", skip_serializing_if = "is_u8::<64>")]
+    #[initial(64)]
     pub pan: u8,
-    #[serde(default = "default_u8::<10>", skip_serializing_if = "is_u8::<10>")]
+    #[initial(10)]
     pub priority: u8,
-    #[serde(default = "default_u8::<255>", skip_serializing_if = "is_u8::<255>")]
+    #[initial(255)]
     pub max_voices: u8,
 }
 
 #[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[asset(Copy)]
 #[serde(tag = "kind", content = "parameters", rename_all = "snake_case")]
 pub enum Envelope {
     Ordinary(envelope::Parameters),
     Dls(dls::Definition),
-}
-
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum Interpolation {
-    Polyphase,
-    Linear,
-    Direct,
-}
-
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum ControlTarget {
-    Volume,
-    Pan,
-    SurroundPan,
-    PreAuxiliaryA,
-    PostAuxiliaryA,
-    PreAuxiliaryB,
-    PostAuxiliaryB,
-}
-
-#[derive(
-    Clone,
-    Copy,
-    Debug,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum TremoloInput {
-    #[default]
-    Midpoint,
-    Zero,
-    Lfo,
 }
 
 /// Pitch and selector amounts give the fractional part the sign of the whole.
@@ -134,38 +86,20 @@ impl ControlTarget {
 }
 
 #[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum SweepSlot {
-    #[default]
-    First,
-    Second,
-}
-
-impl SweepSlot {
-    fn is_first(&self) -> bool {
-        matches!(self, Self::First)
-    }
-}
-
-#[cfg_attr(test, derive(PartialEq))]
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[asset(Copy)]
 pub struct VolumeCurve(#[serde(with = "crate::package::array")] pub [u8; 128]);
 
 impl VolumeCurve {
     /// Interpolate a clamped 16.16 input. Authored output may exceed 127.
     pub(crate) fn translate(&self, volume: u32) -> u32 {
-        let index = (volume >> 16) as usize;
-        let current = i32::from(self.0[index]);
-        let next = i32::from(self.0[(index + 1).min(127)]);
-        ((current << 16) + (volume & 65535) as i32 * (next - current)) as u32
+        crate::volume::table_gain(&self.0, volume) as u32
     }
 }
 
 // One definition drives import, serialization, validation and playback. Cooked
 // commands keep public named fields and their serialized order. A field marked
-// `= default` may be omitted and is skipped when writing its default value. The transient operation owns
-// its operands during import; playback borrows large curves from the score.
+// `= default` is omitted at its default value. Import owns the operands.
+// Playback borrows large curves from the score.
 macro_rules! commands {
     (borrow $curve:ident; $(
         $(#[$meta:meta])* $variant:ident $({
@@ -173,7 +107,7 @@ macro_rules! commands {
         })?,
     )*) => {
         #[cfg_attr(test, derive(PartialEq))]
-        #[derive(Clone, Copy, Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
+        #[asset(Copy, omit_none)]
         #[serde(tag = "operation", rename_all = "snake_case")]
         pub enum Command {
             $($(#[$meta])* $variant $({
@@ -196,11 +130,11 @@ macro_rules! commands {
             }
         }
 
-        #[cfg(feature = "cook")]
-        impl From<Op<$curve>> for Command {
-            fn from(operation: Op<$curve>) -> Self {
-                match operation {
-                    $(Op::$variant $(($($field),+))? => Self::$variant $({ $($field),+ })?),*
+        #[cfg(any(test, feature = "cook", feature = "test-support"))]
+        impl Op<$curve> {
+            pub(crate) const fn build(self) -> Command {
+                match self {
+                    $(Op::$variant $(($($field),+))? => Command::$variant $({ $($field),+ })?),*
                 }
             }
         }
@@ -285,14 +219,12 @@ commands! {
     SetVolume {
         factor: u8,
         offset: u8 = default,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         curve: Option<VolumeCurve> as borrowed,
         from_velocity: bool = default,
     },
     FadeVolume {
         factor: u8,
         offset: u8 = default,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         curve: Option<VolumeCurve> as borrowed,
         milliseconds: u16,
         from_silence: bool = default,
@@ -305,8 +237,7 @@ commands! {
     AddAge { value: i16 },
     AgePeriod { milliseconds: u32 },
     PitchSweep {
-        #[serde(default, skip_serializing_if = "SweepSlot::is_first")]
-        slot: SweepSlot,
+        slot: SweepSlot = default,
         step_hz: i16,
         period: u8,
         wait_ms: u16,
@@ -314,14 +245,12 @@ commands! {
     KeyOffTrap { program: u16, instruction: usize },
     ClearKeyOffTrap,
     Wait {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         milliseconds: Option<u16>,
         from_start: bool = default,
         key_off: bool = default,
         sample_end: bool = default,
     },
     BeatWait {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
         ticks: Option<u16>,
         key_off: bool = default,
         sample_end: bool = default,
@@ -355,15 +284,14 @@ pub struct Resources {
 impl Variable {
     fn validate(self) -> Result<()> {
         match self {
-            Self::Local(index) | Self::Global(index) => {
-                ensure!(index < 16, "macro variable index exceeds register bank")
+            Self::Local(16..) | Self::Global(16..) => {
+                bail!("macro variable index exceeds register bank")
             }
-            Self::Controller(Controller::Paired(index)) => {
-                ensure!(index < 32, "paired controller index exceeds bank")
+            Self::Controller(Controller::Paired(32..)) => {
+                bail!("paired controller index exceeds bank")
             }
-            Self::Controller(_) => {}
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     fn validate_write(self) -> Result<()> {
@@ -383,9 +311,9 @@ pub(crate) enum Link {
     Child,
 }
 
-impl Command {
-    pub(crate) fn program_target(&self) -> Option<(u16, usize, Link)> {
-        match self.operation() {
+impl Op<&VolumeCurve> {
+    pub(crate) fn program_target(self) -> Option<(u16, usize, Link)> {
+        match self {
             Op::Jump(id, pc) | Op::KeyOffTrap(id, pc) => Some((id, pc, Link::Jump)),
             Op::RandomBranch(_, id, pc) | Op::MessageTrap(id, pc) => {
                 Some((id, pc, Link::Conditional))
@@ -395,24 +323,20 @@ impl Command {
         }
     }
 
-    fn validate(&self, resources: &Resources, program_length: usize) -> Result<()> {
+    fn validate(self, resources: &Resources, program_length: usize) -> Result<()> {
         if let Some((id, pc, link)) = self.program_target() {
-            let Some(program) = resources.programs.get(&id) else {
-                ensure!(!matches!(link, Link::Jump), "missing instrument program");
-                return Ok(());
-            };
-            ensure!(
-                pc < program.len(),
-                "{}",
-                match link {
+            return match resources.programs.get(&id) {
+                Some(program) if pc < program.len() => Ok(()),
+                Some(_) => bail!(match link {
                     Link::Jump => "instrument jump target is out of bounds",
                     Link::Conditional => "instrument conditional target is out of bounds",
                     Link::Child => "child macro entry is out of bounds",
-                }
-            );
-            return Ok(());
+                }),
+                None if matches!(link, Link::Jump) => bail!("missing instrument program"),
+                None => Ok(()),
+            };
         }
-        match self.operation() {
+        match self {
             Op::SetVariable(destination, _)
             | Op::VoiceHandle(destination, _)
             | Op::ReceiveMessage(destination) => destination.validate_write()?,
@@ -452,25 +376,18 @@ impl Command {
                     "random loop requires a nonzero bound"
                 );
             }
-            Op::Interpolation(_, coefficients) => {
-                ensure!(coefficients < 4, "invalid interpolation coefficients")
-            }
+            Op::Interpolation(_, 4..) => bail!("invalid interpolation coefficients"),
             Op::PitchEnvelope(envelope, sustain, _) => {
                 ensure!(sustain <= 193, "invalid pitch envelope sustain");
                 envelope.validate()?;
             }
-            Op::SetNote(key, ..) => {
-                ensure!(key < 128, "invalid instrument key")
+            Op::SetNote(128.., ..) => bail!("invalid instrument key"),
+            Op::Auxiliary(2.., _) | Op::Auxiliary(_, 128..) => {
+                bail!("invalid instrument auxiliary control")
             }
-            Op::Auxiliary(bus, value) => ensure!(
-                bus < 2 && value < 128,
-                "invalid instrument auxiliary control"
-            ),
-            Op::VolumeControl(value) => {
-                ensure!(value < 16384, "invalid volume selector")
-            }
-            Op::Envelope(Envelope::Ordinary(p)) => {
-                ensure!(p.sustain <= 32767, "invalid ordinary sustain")
+            Op::VolumeControl(16384..) => bail!("invalid volume selector"),
+            Op::Envelope(Envelope::Ordinary(p)) if p.sustain > 32767 => {
+                bail!("invalid ordinary sustain")
             }
             Op::Envelope(Envelope::Dls(p)) => {
                 ensure!(p.sustain <= 193, "invalid DLS logarithmic sustain");
@@ -485,9 +402,7 @@ impl Command {
 impl Resources {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            !self.programs.is_empty()
-                && self.programs.len() <= 65536
-                && self.samples.len() <= 65536,
+            (1..=65536).contains(&self.programs.len()) && self.samples.len() <= 65536,
             "invalid music resource count"
         );
         ensure!(
@@ -496,11 +411,12 @@ impl Resources {
         );
         for (&program_id, program) in &self.programs {
             ensure!(
-                !program.is_empty() && program.len() <= 65536,
+                (1..=65536).contains(&program.len()),
                 "invalid instrument program length"
             );
             for (instruction, command) in program.iter().enumerate() {
-                command.validate(self, program.len()).with_context(|| {
+                let op = command.operation();
+                op.validate(self, program.len()).with_context(|| {
                     format!("instrument {program_id} instruction {instruction}")
                 })?;
             }
@@ -547,38 +463,21 @@ mod envelope_validation_tests {
             attack_velocity_scale: 1_600_000_000,
             decay_key_scale: i32::MIN,
         };
-        for (timing, valid) in [
-            (wide, true),
-            (
-                dls::Timing {
-                    attack_timecents: i32::MAX,
-                    attack_velocity_scale: i32::MAX,
-                    ..wide
-                },
-                false,
-            ),
-            (
-                dls::Timing {
-                    decay_timecents: i32::MAX,
-                    decay_key_scale: i32::MAX,
-                    ..wide
-                },
-                false,
-            ),
-        ] {
+        let mut attack = wide;
+        attack.attack_timecents = i32::MAX;
+        attack.attack_velocity_scale = i32::MAX;
+        let mut decay = wide;
+        decay.decay_timecents = i32::MAX;
+        decay.decay_key_scale = i32::MAX;
+        for (timing, valid) in [(wide, true), (attack, false), (decay, false)] {
             assert!(timing.resolve(0, 0, 0).is_ok());
+            let definition = dls::Definition {
+                timing,
+                sustain: 96,
+            };
             for command in [
-                Command::Envelope {
-                    envelope: Envelope::Dls(dls::Definition {
-                        timing,
-                        sustain: 96,
-                    }),
-                },
-                Command::PitchEnvelope {
-                    envelope: timing,
-                    sustain: 96,
-                    depth_8: 16,
-                },
+                Op::Envelope(Envelope::Dls(definition)).build(),
+                Op::PitchEnvelope(timing, 96, 16).build(),
             ] {
                 let resources = Resources {
                     programs: BTreeMap::from([(7, vec![command])]),
@@ -597,56 +496,71 @@ mod envelope_validation_tests {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum EventKind {
-    Notes {
-        source: VoiceSource,
-        voices: Vec<Note>,
-        /// Arrangement duration. Sound effects end through their macros or release controls.
-        length: u16,
-    },
-    Volume {
-        value: u8,
-    },
-    Pan {
-        value: u8,
-    },
-    Expression {
-        value: u8,
-    },
-    Auxiliary {
-        bus: u8,
-        value: u8,
-    },
-    PitchBend {
-        value: u16,
-    },
-    Modulation {
-        value: u16,
-    },
+// Score events carry a typed control change or a note allocation. Keep the
+// validation and channel write together for each control.
+macro_rules! score_controls {
+    ($controls:ident; $(
+        $kind:ident { $($field:ident: $ty:ty),+ } => $apply:expr, $valid:expr, $error:literal;
+    )+) => {
+        #[derive(Clone, Debug)]
+        pub enum EventKind {
+            Notes {
+                source: VoiceSource,
+                voices: Vec<Note>,
+                /// Arrangement duration. Effects end through macros or release controls.
+                length: u16,
+            },
+            $($kind { $($field: $ty),+ }),+
+        }
+        impl EventKind {
+            pub(crate) fn apply(&self, $controls: &mut Controls) -> Option<(VoiceSource, &[Note], u16)> {
+                match *self {
+                    Self::Notes { source, ref voices, length } => return Some((source, voices, length)),
+                    $(Self::$kind { $($field),+ } => $apply),+
+                }
+                None
+            }
+
+            fn validate(&self, origin: ScoreOrigin, resources: &Resources) -> Result<()> {
+                match *self {
+                    Self::Notes { source, ref voices, .. } => {
+                        ensure!(source.origin() == origin, "note allocation source differs from score origin");
+                        ensure!(voices.len() <= 64, "note exceeds voice budget");
+                        for note in voices {
+                            ensure!(note.valid(), "invalid note controls");
+                            resources.program(note.macro_id)?;
+                        }
+                    }
+                    $(Self::$kind { $($field),+ } => ensure!($valid, $error)),+
+                }
+                Ok(())
+            }
+        }
+    };
 }
 
-impl EventKind {
-    pub(crate) fn apply(&self, controls: &mut Controls) -> Option<(VoiceSource, &[Note], u16)> {
-        match *self {
-            Self::Volume { value } => controls.set_coarse(7, value),
-            Self::Pan { value } => controls.set_coarse(10, value),
-            Self::Expression { value } => controls.set_coarse(11, value),
-            Self::Auxiliary { bus, value } => controls.post[usize::from(bus)] = value,
-            Self::PitchBend { value } => controls.pitch_bend = value,
-            Self::Modulation { value } => controls.paired[1] = value,
-            Self::Notes {
-                source,
-                ref voices,
-                length,
-            } => return Some((source, voices, length)),
-        }
-        None
+score_controls! {
+    channel;
+    Volume { value: u8 } => channel.set_coarse(7, value), value < 128, "invalid channel control";
+    Pan { value: u8 } => channel.set_coarse(10, value), value < 128, "invalid channel control";
+    Expression { value: u8 } => channel.set_coarse(11, value), value < 128, "invalid channel control";
+    Auxiliary { bus: u8, value: u8 } => channel.post[usize::from(bus)] = value,
+        bus < 2 && value < 128, "invalid auxiliary control";
+    PitchBend { value: u16 } => channel.pitch_bend = value,
+        value < 16384, "invalid high-resolution control";
+    Modulation { value: u16 } => channel.paired[1] = value,
+        value < 16384, "invalid high-resolution control";
+}
+
+impl Note {
+    pub(crate) fn valid(self) -> bool {
+        [self.key, self.velocity, self.pan]
+            .into_iter()
+            .all(|v| v < 128)
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Event {
     pub tick: u32,
     pub channel: u8,
@@ -659,8 +573,7 @@ pub struct Tempo {
     pub bpm_1024: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScoreOrigin {
     /// Arrangement events run in newest-sequence-first order.
     Sequence,
@@ -669,8 +582,7 @@ pub enum ScoreOrigin {
 }
 
 /// Allocation limits apply to the authored instrument or sound, across cues.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VoiceSource {
     Sequence {
         group: u16,
@@ -691,7 +603,7 @@ impl VoiceSource {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone)]
 pub struct Score {
     pub origin: ScoreOrigin,
     pub initial_bpm_1024: u32,
@@ -706,6 +618,7 @@ pub struct Score {
 
 impl Score {
     pub fn validate(&self, resources: &Resources) -> Result<()> {
+        let tempo = 1..=1024 * 1000;
         if self.origin == ScoreOrigin::SoundEffect {
             ensure!(
                 self.tempos.is_empty()
@@ -721,16 +634,13 @@ impl Score {
             "invalid musical loop interval"
         );
         ensure!(
-            (1..=1024 * 1000).contains(&self.initial_bpm_1024),
+            tempo.contains(&self.initial_bpm_1024),
             "invalid initial tempo"
         );
         ensure!(
             self.tempos.len() <= 1_000_000
-                && self.tempos.windows(2).all(|w| w[0].tick <= w[1].tick)
-                && self
-                    .tempos
-                    .iter()
-                    .all(|t| (1..=1024 * 1000).contains(&t.bpm_1024)),
+                && self.tempos.is_sorted_by_key(|t| t.tick)
+                && self.tempos.iter().all(|t| tempo.contains(&t.bpm_1024)),
             "invalid tempo stream"
         );
         for control in self.controls {
@@ -741,7 +651,7 @@ impl Score {
             (&self.loop_events, self.loop_start_tick),
         ] {
             ensure!(
-                events.len() <= 1_000_000 && events.windows(2).all(|w| w[0].tick <= w[1].tick),
+                events.len() <= 1_000_000 && events.is_sorted_by_key(|e| e.tick),
                 "invalid score event order"
             );
             for event in events {
@@ -749,33 +659,7 @@ impl Score {
                     event.channel < 16 && (start..=self.end_tick).contains(&event.tick),
                     "invalid score event location"
                 );
-                match &event.kind {
-                    EventKind::Notes { source, voices, .. } => {
-                        ensure!(
-                            source.origin() == self.origin,
-                            "note allocation source differs from score origin"
-                        );
-                        ensure!(voices.len() <= 64, "note exceeds voice budget");
-                        for note in voices {
-                            ensure!(
-                                note.key < 128 && note.velocity < 128 && note.pan < 128,
-                                "invalid note controls"
-                            );
-                            resources.program(note.macro_id)?;
-                        }
-                    }
-                    EventKind::Volume { value }
-                    | EventKind::Pan { value }
-                    | EventKind::Expression { value } => {
-                        ensure!(*value < 128, "invalid channel control")
-                    }
-                    EventKind::Auxiliary { bus, value } => {
-                        ensure!(*bus < 2 && *value < 128, "invalid auxiliary control")
-                    }
-                    EventKind::PitchBend { value } | EventKind::Modulation { value } => {
-                        ensure!(*value < 16384, "invalid high-resolution control")
-                    }
-                }
+                event.kind.validate(self.origin, resources)?;
             }
         }
         Ok(())

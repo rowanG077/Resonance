@@ -100,14 +100,12 @@ pub use cinematics::Presentation;
 
 impl Continent {
     pub fn validate(&self, path: &str) -> Result<()> {
-        ensure!(
-            self.terrain.len() == TILE_COLUMNS * TILE_ROWS,
-            "incomplete world terrain in {path}"
+        requirements!("incomplete world terrain in {path}" =>
+            self.terrain.len() == TILE_COLUMNS * TILE_ROWS
         );
         for (index, tile) in self.terrain.iter().enumerate() {
-            ensure!(
-                TileCoordinate::new(tile.column, tile.row)?.index() == index,
-                "unordered world terrain in {path}"
+            requirements!("unordered world terrain in {path}" =>
+                TileCoordinate::new(tile.column, tile.row)?.index() == index
             );
             for reference in std::iter::once(&tile.base).chain(&tile.alternate) {
                 crate::library::validate_path(reference)?;
@@ -119,11 +117,9 @@ impl Continent {
 
 impl Definition {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.continents.len() == 2
-                && self.continents.contains_key(&World::Sylvarant)
-                && self.continents.contains_key(&World::TetheAlla),
-            "both world continents are required"
+        requirements!("both world continents are required" =>
+            self.continents.len() == 2, self.continents.contains_key(&World::Sylvarant),
+            self.continents.contains_key(&World::TetheAlla)
         );
         for path in [&self.script, &self.movement, &self.encounters]
             .into_iter()
@@ -139,14 +135,8 @@ impl Definition {
 impl crate::resources::Resource for Definition {
     resource_paths!("world", "world");
     fn validate(&self) -> Result<()> {
-        self.validate()
-    }
-    fn validate_links(
-        &self,
-        owner: &crate::resources::Key<Self>,
-        library: &crate::library::Library,
-    ) -> Result<()> {
-        self.audio.validate_links(library, &owner.entry_path())
+        self.validate()?;
+        self.audio.validate_speech()
     }
 }
 
@@ -209,11 +199,9 @@ pub fn capture(
     }
     let package = Package {
         script: definition.script.clone(),
-        movement: Arc::unwrap_or_clone(snapshot.selected_json(&definition.movement, JSON_LIMIT)?),
-        encounters: Arc::unwrap_or_clone(
-            snapshot.selected_json(&definition.encounters, JSON_LIMIT)?,
-        ),
-        landmarks,
+        movement: snapshot.selected_json(&definition.movement, JSON_LIMIT)?,
+        encounters: snapshot.selected_json(&definition.encounters, JSON_LIMIT)?,
+        landmarks: Arc::new(landmarks),
         worlds,
         visuals: Visuals {
             dust: definition.dust.clone(),
@@ -314,11 +302,19 @@ mod tests {
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; loads only the named world markers"]
     fn named_world_marker_mods_share_owners_and_override_one_machine_id() -> Result<()> {
-        use crate::{library::Library, resources::NativeBindings};
-        use std::{fs, path::Path};
-        fn markers(snapshot: &mut Snapshot) -> Result<BTreeMap<u32, Vec<crate::ScenePart>>> {
+        use crate::{
+            library::{
+                Library,
+                tests::{Fixture, installed_root},
+            },
+            resources::NativeBindings,
+        };
+        fn markers(
+            snapshot: &mut Snapshot,
+            shared: bool,
+        ) -> Result<BTreeMap<u32, Vec<crate::ScenePart>>> {
             let bindings: NativeBindings<Model> = snapshot.json(MARKERS, JSON_LIMIT)?;
-            assert_eq!(bindings.target(16)?, bindings.target(272)?);
+            assert_eq!(bindings.target(16)? == bindings.target(272)?, shared);
             let mut models = BTreeMap::new();
             capture_models(
                 snapshot,
@@ -331,73 +327,40 @@ mod tests {
                 .map(|(id, key)| (id, models[key].clone()))
                 .collect())
         }
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let root = Path::new(&root);
-        let modifications = tempfile::tempdir()?;
-        crate::library::init_mod(modifications.path())?;
-        let library = Library::open_paths(root, &[modifications.path().to_owned()])?;
-        let mut retained = library.snapshot();
-        let before = markers(&mut retained)?;
+        let fixture = Fixture::new();
+        let root = installed_root()?;
+        let mods = fixture.packages(["edit"])?;
+        let view = || -> Result<Snapshot> { Ok(Library::open_paths(&root, &mods)?.snapshot()) };
+        let mut retained = view()?;
+        let before = markers(&mut retained, true)?;
         assert_eq!(before.keys().filter(|&&id| id < 256).count(), 17);
         assert_eq!(before.keys().filter(|&&id| id >= 256).count(), 10);
         let key = ModelKey::new("world/models/markers/stone-guidepost")?;
         let mut model: Model = retained.capture_resource(&key)?;
         model.parts[0].translation = [10., 20., 30.];
-        let path = modifications.path().join(key.entry_path());
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, serde_json::to_vec(&model)?)?;
-        let mut shared_view =
-            Library::open_paths(root, &[modifications.path().to_owned()])?.snapshot();
-        let shared = markers(&mut shared_view)?;
+        fixture.publish("edit", &key.entry_path(), &model);
+        let mut shared_view = view()?;
+        let shared = markers(&mut shared_view, true)?;
         assert_eq!(shared[&16][0].translation, [10., 20., 30.]);
         assert_eq!(shared[&272][0].translation, [10., 20., 30.]);
         model.parts[0].translation = [40., 50., 60.];
         let separate = ModelKey::new("world/models/markers/my-guidepost")?;
-        let path = modifications.path().join(separate.entry_path());
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, serde_json::to_vec(&model)?)?;
+        fixture.publish("edit", &separate.entry_path(), &model);
         let bindings: NativeBindings<Model> = shared_view.json(MARKERS, JSON_LIMIT)?;
         let changed_bindings = NativeBindings::new(bindings.iter().map(|(id, key)| {
-            (
-                id,
-                if id == 272 {
-                    separate.clone()
-                } else {
-                    key.clone()
-                },
-            )
+            let target = if id == 272 { &separate } else { key };
+            (id, target.clone())
         }))?;
-        let path = modifications.path().join(MARKERS);
-        fs::create_dir_all(path.parent().unwrap())?;
-        fs::write(path, serde_json::to_vec(&changed_bindings)?)?;
-        let mut changed_view =
-            Library::open_paths(root, &[modifications.path().to_owned()])?.snapshot();
-        let mut models = BTreeMap::new();
-        capture_models(
-            &mut changed_view,
-            &mut models,
-            changed_bindings.iter().map(|(_, key)| key),
-            &|| false,
-        )?;
-        let changed: BTreeMap<_, _> = changed_bindings
-            .iter()
-            .map(|(id, key)| (id, models[key].clone()))
-            .collect();
+        fixture.publish("edit", MARKERS, changed_bindings);
+        let changed = markers(&mut view()?, false)?;
         assert_eq!(changed[&16][0].translation, [10., 20., 30.]);
         assert_eq!(changed[&272][0].translation, [40., 50., 60.]);
         for (&id, original) in &before {
             if id != 16 && id != 272 {
-                assert_eq!(
-                    serde_json::to_value(original)?,
-                    serde_json::to_value(&changed[&id])?
-                );
+                crate::check::same_value(original, &changed[&id])?;
             }
         }
-        assert_eq!(
-            serde_json::to_value(markers(&mut retained)?)?,
-            serde_json::to_value(before)?
-        );
+        crate::check::same_value(markers(&mut retained, true)?, before)?;
         Ok(())
     }
 

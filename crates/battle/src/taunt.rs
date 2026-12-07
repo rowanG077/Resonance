@@ -50,7 +50,7 @@ impl Battle {
         if let Some(control) = self.controller_mut(actor) {
             control.run_ticks = 0;
         }
-        let owner = &mut self.actors[actor.index()];
+        let owner = &mut self.actors[actor];
         owner.guard.active = false;
         if owner.equipment.taunt_guard {
             owner.reaction.protection.armor(TAUNT_DURATION_TICKS);
@@ -69,27 +69,27 @@ impl Battle {
         cues: &mut Vec<Cue>,
     ) -> bool {
         let i = actor.index();
-        let owner = &self.actors[i];
+        let owner = &self.actors[actor];
         let cancel = matches!(owner.control, Manual | SemiAuto)
             && owner.equipment.taunt_cancel
             && input.guard.held;
         if cancel {
             self.enter_player_guard(i);
             self.set_task(i, ActorTask::None);
-            self.leave_locomotion(i);
+            self.leave_locomotion(actor);
         } else if remaining <= 1 {
             if owner.side == crate::Side::Party {
                 self.add_unison_gauge(TAUNT_GAUGE_GAIN, cues);
             }
             self.complete_taunt_recovery(actor, cues);
-            self.actors[i].movement.direction = self.actors[i].facing_direction;
+            self.actors[actor].movement.direction = self.actors[actor].facing_direction;
             self.enter_idle(actor);
             return true;
         } else {
             self.taunt_ticks(actor, remaining - 1);
         }
-        let owner = &mut self.actors[i];
-        if let Some(ticks) = self.prepared.actor_setup[i].turn_ticks() {
+        let owner = &mut self.actors[actor];
+        if let Some(ticks) = self.prepared.actor_setup[actor].turn_ticks() {
             crate::control::face(owner, owner.facing_direction, 180. / f32::from(ticks));
         }
         owner.movement.integrate(&mut owner.position);

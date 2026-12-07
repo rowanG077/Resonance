@@ -226,24 +226,67 @@ fn constrain(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
+    use crate::{display, field_audio, field_view, new_game::Session, saves::title::TitleMenu};
+    use resonance_content::{
+        input::{PhysicalInput, StandardAction},
+        library::Library,
+    };
+    use resonance_game::menu::{Menu, Mode, Page, input_capture::Capture};
 
-    #[test]
-    fn unchanged_graphics_menu_polling_does_not_invalidate_title_predictions() {
-        use crate::{display, field_view, saves::title::TitleMenu};
-        use bevy::ecs::system::RunSystemOnce;
-        use resonance_game::menu::{Mode, Page, input_capture::Capture};
-
+    fn polling_world(source: impl Resource) -> World {
         let mut world = World::new();
-        world.init_resource::<display::InteractiveDisplay>();
+        world.insert_resource(source);
         world.init_resource::<ButtonInput<KeyCode>>();
         world.init_resource::<field_view::Controls>();
-        world.insert_resource(TitleMenu::load(&Default::default()));
+        world.init_resource::<display::InteractiveDisplay>();
         world.insert_resource(Capabilities {
             choices: vec![GraphicsBackend::Automatic, GraphicsBackend::Vulkan],
             active: GraphicsBackend::Vulkan,
             overridden: false,
         });
-        world.run_system_once(constrain).unwrap();
+        world
+    }
+
+    fn game_world(session: Session) -> anyhow::Result<World> {
+        let mut world = polling_world(session);
+        world.init_resource::<crate::loading::Resident>();
+        world.init_resource::<Assets<field_audio::FieldSource>>();
+        assert!(field_audio::prepare_handoff(&mut world)?);
+        Ok(world)
+    }
+
+    fn installed() -> anyhow::Result<Library> {
+        Library::open(&crate::test_support::installed_assets()?, &[])
+    }
+
+    /// Check the same resource version on every pass, including the final one.
+    /// A frame of audio handoff or menu polling must not invalidate prediction.
+    fn poll<S: Resource<Mutability = bevy::ecs::component::Mutable>>(
+        world: &mut World,
+        frames: usize,
+        mut check: impl FnMut(&mut World),
+    ) -> anyhow::Result<()> {
+        let version = world.resource_mut::<S>().last_changed();
+        for _ in 0..frames {
+            world.increment_change_tick();
+            world.run_once(constrain);
+            world.run_once(field_view::gather_controls);
+            world.run_once(display::preview_preferences);
+            if world.contains_resource::<Session>() {
+                assert!(field_audio::prepare_handoff(world)?);
+            }
+            assert_eq!(world.resource_mut::<S>().last_changed(), version);
+            check(world);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_graphics_menu_polling_does_not_invalidate_title_predictions() -> anyhow::Result<()>
+    {
+        let mut world = polling_world(TitleMenu::load(&Default::default()));
+        world.run_once(constrain);
         for page in [
             Page::Slots(Mode::Load),
             Page::Main,
@@ -252,19 +295,12 @@ mod tests {
         ] {
             world.resource_mut::<TitleMenu>().0.start_at(page);
             // Entering Customize initializes the monitor choices once.
-            world.run_system_once(display::preview_preferences).unwrap();
-            let source = world.resource_mut::<TitleMenu>().last_changed();
-            for _ in 0..8 {
-                world.increment_change_tick();
-                world.run_system_once(constrain).unwrap();
-                world.run_system_once(field_view::gather_controls).unwrap();
-                world.run_system_once(display::preview_preferences).unwrap();
-                assert_eq!(world.resource_mut::<TitleMenu>().last_changed(), source);
-            }
+            world.run_once(display::preview_preferences);
+            poll::<TitleMenu>(&mut world, 8, |_| {})?;
         }
         let source = world.resource_mut::<TitleMenu>().last_changed();
         world.resource_mut::<Capabilities>().overridden = true;
-        world.run_system_once(constrain).unwrap();
+        world.run_once(constrain);
         assert_ne!(world.resource_mut::<TitleMenu>().last_changed(), source);
         assert!(world.resource::<TitleMenu>().0.customize.backend_override);
 
@@ -272,28 +308,26 @@ mod tests {
         {
             let mut menu = world.resource_mut::<TitleMenu>();
             menu.0.start_at(Page::Customize);
-            menu.0.drafts_mut().key_capture = Some((
-                resonance_content::input::StandardAction::Confirm,
-                Capture::after_opening([]),
-            ));
+            menu.0.drafts_mut().key_capture =
+                Some((StandardAction::Confirm, Capture::after_opening([])));
         }
         let source = world.resource_mut::<TitleMenu>().last_changed();
         world.increment_change_tick();
         world
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::F10);
-        world.run_system_once(field_view::gather_controls).unwrap();
+        world.run_once(field_view::gather_controls);
         assert_ne!(world.resource_mut::<TitleMenu>().last_changed(), source);
         *world.resource_mut::<ButtonInput<KeyCode>>() = Default::default();
-        world.run_system_once(field_view::gather_controls).unwrap();
+        world.run_once(field_view::gather_controls);
         let menu = &world.resource::<TitleMenu>().0;
         assert!(menu.drafts().key_capture.is_none());
         assert!(
             menu.customize
                 .draft
                 .keymap
-                .get(resonance_content::input::StandardAction::Confirm)
-                .contains(&resonance_content::input::PhysicalInput::Key("F10".into()))
+                .get(StandardAction::Confirm)
+                .contains(&PhysicalInput::Key("F10".into()))
         );
 
         // A pending validation notice must also be delivered without a recorder.
@@ -302,220 +336,118 @@ mod tests {
             .0
             .drafts_mut()
             .binding_error = Some("invalid binding".into());
-        world.run_system_once(field_view::gather_controls).unwrap();
+        world.run_once(field_view::gather_controls);
         assert_eq!(
             world.resource::<TitleMenu>().0.notice.as_deref(),
             Some("invalid binding")
         );
+        Ok(())
     }
 
-    #[test]
-    #[ignore = "requires RESONANCE_TEST_ASSETS; no window or audio device"]
-    fn gameplay_menu_polling_reuses_predictions_until_input_or_simulation_changes()
-    -> anyhow::Result<()> {
-        use crate::{display, field_audio, field_view, new_game};
-        use bevy::ecs::system::RunSystemOnce;
-        use field_view::prediction::{Endpoint, Key, Prediction};
-        use std::{path::PathBuf, sync::Arc};
+    resonance_content::scenarios! { "requires RESONANCE_TEST_ASSETS; no window or audio device";
+        setup {}
+        gameplay_menu_polling_reuses_predictions_until_input_or_simulation_changes {
+            use field_view::prediction::{Endpoint, Key, Prediction};
 
-        let root = PathBuf::from(
-            std::env::var_os("RESONANCE_TEST_ASSETS")
-                .ok_or_else(|| anyhow::anyhow!("set RESONANCE_TEST_ASSETS"))?,
-        );
-        let library = resonance_content::library::Library::open(&root, &[])?;
-        let package = new_game::FieldPackage::capture(
-            &library,
-            &library.native_key(332)?,
-            &mut Default::default(),
-            || false,
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )?;
-        let checkpoint = crate::test_support::field_checkpoint(&package.files)?;
-        let session = new_game::Session::load_prepared(Arc::new(package), Some(checkpoint), None)?;
-        let mut world = World::new();
-        world.insert_resource(session);
-        world.init_resource::<crate::loading::Resident>();
-        world.init_resource::<ButtonInput<KeyCode>>();
-        world.init_resource::<field_view::Controls>();
-        world.init_resource::<display::InteractiveDisplay>();
-        world.init_resource::<Assets<field_audio::FieldSource>>();
-        assert!(field_audio::prepare_handoff(&mut world)?);
-        world.insert_resource(Capabilities {
-            choices: vec![GraphicsBackend::Automatic, GraphicsBackend::Vulkan],
-            active: GraphicsBackend::Vulkan,
-            overridden: false,
-        });
-        let key = |world: &mut World| {
-            Key::Field(
-                world.resource_mut::<new_game::Session>().last_changed(),
-                world.resource::<field_view::Controls>().current(),
-            )
-        };
-        let predict = |world: &mut World, prediction: &mut Prediction| {
-            let key = key(world);
-            let input = world.resource::<field_view::Controls>().current();
-            prediction.predict(key, || {
+            let session = Session::iselia(&installed()?, true)?;
+            let mut world = game_world(session)?;
+            let key = |world: &mut World| {
+                Key::Field(
+                    world.resource_mut::<Session>().last_changed(),
+                    world.resource::<field_view::Controls>().current(),
+                )
+            };
+            let predict = |world: &mut World, prediction: &mut Prediction| {
+                let key = key(world);
+                let input = world.resource::<field_view::Controls>().current();
+                prediction.predict(key, |sources| {
+                    let field = world.resource::<Session>().field();
+                    Ok(field
+                        .predict_next(input, sources)?
+                        .map_or(Endpoint::Hold, Endpoint::Field))
+                });
+            };
+            // A live field has already prepared its scripts before prediction.
+            // Compiling the stock catalogue inside the prediction arena would
+            // measure startup allocations instead of the cost of a menu tick.
+            let mut main = Menu::new(Page::Main, None, false);
+            let content = world.resource::<Session>().menu_resources();
+            main.install_scripts(content.scripts.clone().unwrap())?;
+            main.prime_page()?;
+            for menu in [None, Some(main)] {
+                let open = menu.is_some();
+                world.resource_mut::<Session>().field_mut().menu = menu;
+                *world.resource_mut::<ButtonInput<KeyCode>>() = Default::default();
+                world.run_once(constrain);
+                world.run_once(field_view::gather_controls);
+                let source = key(&mut world);
+                let mut prediction = Prediction::default();
+                prediction.reserve()?;
+                predict(&mut world, &mut prediction);
+                assert_eq!(prediction.counts(), [1, 0], "menu open: {open}");
+                poll::<Session>(&mut world, 60, |world| {
+                    assert_eq!(key(world), source);
+                    prediction.predict(key(world), |_| panic!("polling rebuilt prediction"));
+                })?;
+                assert_eq!(prediction.counts(), [1, 60]);
+
                 world
-                    .resource::<new_game::Session>()
-                    .field()
-                    .predict_next(input)
-                    .map(Endpoint::Field)
-            });
-        };
-        // A live field has already prepared its scripts before prediction.
-        // Compiling the stock catalogue inside the prediction arena would
-        // measure startup allocations instead of the cost of a menu tick.
-        let mut main =
-            resonance_game::menu::Menu::new(resonance_game::menu::Page::Main, None, false);
-        main.install_scripts(
-            world
-                .resource::<new_game::Session>()
-                .field_package()
-                .menu_scripts
-                .clone(),
-        )?;
-        main.prime_page()?;
-        for menu in [None, Some(main)] {
-            let open = menu.is_some();
-            world.resource_mut::<new_game::Session>().field_mut().menu = menu;
-            *world.resource_mut::<ButtonInput<KeyCode>>() = Default::default();
-            world.run_system_once(constrain).unwrap();
-            world.run_system_once(field_view::gather_controls).unwrap();
-            let source = key(&mut world);
-            let mut prediction = Prediction::default();
-            prediction.reserve()?;
-            predict(&mut world, &mut prediction);
-            assert_eq!(prediction.counts(), [1, 0], "menu open: {open}");
-            for _ in 0..60 {
-                world.increment_change_tick();
-                world.run_system_once(constrain).unwrap();
-                world.run_system_once(field_view::gather_controls).unwrap();
-                world.run_system_once(display::preview_preferences).unwrap();
-                assert!(field_audio::prepare_handoff(&mut world)?);
-                assert_eq!(key(&mut world), source);
-                prediction.predict(key(&mut world), || panic!("polling rebuilt prediction"));
+                    .resource_mut::<ButtonInput<KeyCode>>()
+                    .press(KeyCode::ArrowRight);
+                world.run_once(field_view::gather_controls);
+                let input = world.resource::<field_view::Controls>().current();
+                predict(&mut world, &mut prediction);
+                assert_eq!(prediction.counts(), [2, 60]);
+                world.resource_mut::<Session>().field_mut().step(input)?;
+                predict(&mut world, &mut prediction);
+                assert_eq!(prediction.counts(), [3, 60]);
             }
-            assert_eq!(prediction.counts(), [1, 60]);
-
-            world
-                .resource_mut::<ButtonInput<KeyCode>>()
-                .press(KeyCode::ArrowRight);
-            world.run_system_once(field_view::gather_controls).unwrap();
-            let input = world.resource::<field_view::Controls>().current();
-            predict(&mut world, &mut prediction);
-            assert_eq!(prediction.counts(), [2, 60]);
-            world
-                .resource_mut::<new_game::Session>()
-                .field_mut()
-                .step(input)?;
-            predict(&mut world, &mut prediction);
-            assert_eq!(prediction.counts(), [3, 60]);
         }
-        Ok(())
-    }
 
-    #[test]
-    #[ignore = "requires RESONANCE_TEST_ASSETS; no window or audio device"]
-    fn rheairds_menu_polling_preserves_the_world_source_and_committed_state() -> anyhow::Result<()>
-    {
-        use crate::{display, field_audio, field_view, new_game};
-        use bevy::ecs::system::RunSystemOnce;
-        use resonance_content::overworld::{Mount, Position, TravelState, World as Map};
-        use resonance_events::{PersistentState, party::Party};
-        use std::{path::PathBuf, sync::Arc};
-
-        let root = PathBuf::from(
-            std::env::var_os("RESONANCE_TEST_ASSETS")
-                .ok_or_else(|| anyhow::anyhow!("set RESONANCE_TEST_ASSETS"))?,
-        );
-        let library = resonance_content::library::Library::open(&root, &[])?;
-        let package = Arc::new(crate::overworld::Package::capture(
-            &library,
-            &mut Default::default(),
-            || false,
-            Default::default(),
-        )?);
-        let mut persistent = PersistentState {
-            party: Some(Party::new(
-                package.world.resources.session_data.as_ref().unwrap(),
+        rheairds_menu_polling_preserves_the_world_source_and_committed_state {
+            use resonance_content::overworld::{Mount, Position, TravelState, World as Map};
+            let library = installed()?;
+            let package = crate::overworld::Selection::default().capture(
+                &library,
+                &mut Default::default(),
+                || false,
                 Default::default(),
-            )?),
-            ..Default::default()
-        };
-        persistent.party.as_mut().unwrap().formation = (1..=4)
-            .map(|id| {
-                package
-                    .world
-                    .resources
-                    .library
-                    .as_ref()
-                    .unwrap()
-                    .native_key(id)
-            })
-            .collect::<anyhow::Result<_>>()?;
-        persistent
-            .memory
-            .write(0x40, symphonia_script::Width::S32, 14_000_000)?;
-        let state = TravelState {
-            world: Map::Sylvarant,
-            position: Position::from_map([9770., 23500., 0.])?,
-            heading: 0.,
-            camera_yaw: 0.,
-            alternate_perspective: false,
-            map_display: Default::default(),
-            mount: Mount::Rheairds,
-            altitude: 600.,
-        };
-        let session = resonance_game::overworld::Session::enter(
-            package.world.assets(state.world, &persistent)?,
-            state,
-            persistent,
-            Default::default(),
-        )?;
-        let owner = new_game::Session::load_world_prepared(
-            package,
-            resonance_game::Checkpoint::World(session.checkpoint()?),
-            &mut Default::default(),
-            || false,
-        )?;
-        let mut world = World::new();
-        world.insert_resource(owner);
-        world.init_resource::<crate::loading::Resident>();
-        world.init_resource::<ButtonInput<KeyCode>>();
-        world.init_resource::<field_view::Controls>();
-        world.init_resource::<display::InteractiveDisplay>();
-        world.init_resource::<Assets<field_audio::FieldSource>>();
-        world.insert_resource(Capabilities {
-            choices: vec![GraphicsBackend::Automatic, GraphicsBackend::Vulkan],
-            active: GraphicsBackend::Vulkan,
-            overridden: false,
-        });
-        assert!(field_audio::prepare_handoff(&mut world)?);
-        let source = world.resource_mut::<new_game::Session>().last_changed();
-        let checkpoint = |world: &World| -> anyhow::Result<serde_json::Value> {
-            Ok(serde_json::to_value(
-                world
-                    .resource::<new_game::Session>()
-                    .overworld()
-                    .unwrap()
-                    .session
-                    .checkpoint()?,
-            )?)
-        };
-        let before = checkpoint(&world)?;
-        for _ in 0..60 {
-            world.increment_change_tick();
-            world.run_system_once(constrain).unwrap();
-            world.run_system_once(field_view::gather_controls).unwrap();
-            world.run_system_once(display::preview_preferences).unwrap();
-            assert!(field_audio::prepare_handoff(&mut world)?);
-            assert_eq!(
-                world.resource_mut::<new_game::Session>().last_changed(),
-                source
-            );
+            )?;
+            let prepared = &package.world;
+            let mut persistent = crate::new_game::story_progress(&prepared.menu.session, 14_000_000)?;
+            let namespace = prepared.resource_library()?;
+            persistent.party.as_mut().unwrap().formation = (1..=4)
+                .map(|id| namespace.native_key(id))
+                .collect::<anyhow::Result<_>>()?;
+
+            let position = Position::from_map([9770., 23500., 0.])?;
+            let state = TravelState {
+                mount: Mount::Rheairds,
+                altitude: 600.,
+                ..TravelState::standing(Map::Sylvarant, position)
+            };
+            let session = prepared.start(state, persistent, Default::default())?;
+            let owner = Session::load_world_prepared(
+                package,
+                resonance_game::Checkpoint::World(session.checkpoint()?),
+                &mut Default::default(),
+                || false,
+            )?;
+            let mut world = game_world(owner)?;
+            let checkpoint = |world: &World| -> anyhow::Result<serde_json::Value> {
+                Ok(serde_json::to_value(
+                    world
+                        .resource::<Session>()
+                        .overworld()
+                        .unwrap()
+                        .session
+                        .checkpoint()?,
+                )?)
+            };
+            let before = checkpoint(&world)?;
+            poll::<Session>(&mut world, 60, |_| {})?;
+            assert_eq!(checkpoint(&world)?, before);
         }
-        assert_eq!(checkpoint(&world)?, before);
-        Ok(())
     }
 
     #[test]
@@ -580,8 +512,7 @@ mod tests {
             vec![Automatic, Dx12]
         );
         let supported = choices(&[adapter(wgpu::Backend::Vulkan, 1)], &active);
-        assert_eq!(supported.len(), 3);
-        assert!(supported.contains(&Vulkan));
+        resonance_content::observe!(supported.len() => 3, supported.contains(&Vulkan));
     }
 
     #[test]

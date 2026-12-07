@@ -1,9 +1,13 @@
 //! Packed source sound IDs become ordinary shared cue IDs in the cooked code.
 //! Pure expressions are replayed with ordinary calculator operations; no VM
 //! instructions, scratch globals or edition-dependent native handlers are needed.
-use super::arguments;
 use crate::prelude::*;
-use symphonia_script::{NativeCall, Op, Program, scenario};
+use symphonia_script::{
+    NativeCall, Op, Program, scenario,
+    scenario::calls::{self, Arguments, SOUNDS, sound_argument},
+};
+
+pub(crate) use calls::{AudioSelectors as Media, message_voices};
 
 /// Decode once while collecting a scene's audio dependencies.
 pub(crate) struct Script {
@@ -24,120 +28,52 @@ impl Script {
         })
     }
 
-    pub fn known(&self, call: NativeCall) -> Result<scenario::calls::Arguments> {
-        if !self
-            .analysis
-            .instructions
-            .values()
-            .any(|i| i.encoding.mnemonic == "proc" && i.operand == call as i32)
-        {
-            return Ok(BTreeMap::new());
-        }
-        Ok(scenario::calls::analyzed_arguments(
+    pub(super) fn resolved(
+        &self,
+        calls: &[NativeCall],
+        limit: Option<u32>,
+    ) -> Result<Vec<calls::Call>> {
+        Ok(calls::replayable_calls(
+            &self.program,
+            &self.analysis,
+            limit,
+            calls,
+        )?)
+    }
+
+    pub fn known(&self, call: NativeCall) -> Result<Arguments> {
+        Ok(calls::analyzed_arguments(
             &self.program,
             &self.analysis,
             call,
         )?)
     }
 
-    pub fn messages(&self) -> &[symphonia_script::message::Message] {
-        self.program.messages()
+    pub fn media(&self) -> Result<Media> {
+        Ok(calls::audio_selectors(
+            &self.program,
+            &self.analysis,
+            false,
+        )?)
     }
 
-    pub fn arguments(&self, call: NativeCall, position: usize) -> Result<Vec<Option<i32>>> {
-        ensure!(
-            position < call.procedure().arguments.len(),
-            "invalid {call:?} argument {position}"
-        );
-        Ok(self
-            .known(call)?
-            .into_values()
-            .map(|args| args[position])
-            .collect())
-    }
-
-    /// Record explicit selectors. Dynamic calls need the complete set of
-    /// bindings once the caller has collected all scripts in this stage.
-    pub fn effects(&self, selected: &mut BTreeSet<u32>) -> Result<bool> {
-        let mut dynamic = false;
-        for (call, position) in CALLS {
-            for value in self.arguments(call, position)? {
-                match value {
-                    Some(id) if id >= 0 => {
-                        selected.insert(id as u32);
-                    }
-                    Some(_) => (),
-                    None => dynamic = true,
-                }
-            }
-        }
-        Ok(dynamic)
+    pub fn skit_effects(&self, id: u16) -> Result<BTreeSet<u32>> {
+        let audio = calls::audio_selectors(&self.program, &self.analysis, true)?;
+        ensure!(!audio.voices.contains(&None), "dynamic skit voice {id}");
+        Ok(audio.effects)
     }
 }
-
-pub(crate) fn select(
-    values: impl IntoIterator<Item = Option<i32>>,
-    available: &BTreeSet<u32>,
-) -> Result<BTreeSet<u32>> {
-    let mut selected = BTreeSet::new();
-    for value in values {
-        match value {
-            Some(id) if id >= 0 => {
-                ensure!(available.contains(&(id as u32)), "unmapped media ID {id}");
-                selected.insert(id as u32);
-            }
-            Some(_) => (), // Stop/pause/resume sentinels do not select recordings.
-            None => selected.extend(available),
-        }
-    }
-    Ok(selected)
-}
-
-pub(crate) fn message_voices(
-    messages: &[symphonia_script::message::Message],
-) -> impl Iterator<Item = Option<i32>> + '_ {
-    messages
-        .iter()
-        .flat_map(|message| &message.tokens)
-        .filter_map(|token| match token {
-            symphonia_script::message::Token::Control { opcode, expression }
-                if *opcode == symphonia_constants::MessageControl::Voice.raw() =>
-            {
-                Some(expression.constant())
-            }
-            _ => None,
-        })
-}
-
-const CALLS: [(NativeCall, usize); 4] = [
-    (NativeCall::PlaySoundSimple, 0),
-    (NativeCall::PlaySound, 0),
-    (NativeCall::PlayActorSound, 1),
-    (NativeCall::SetActorAmbientSound, 1),
-];
 
 pub(crate) fn normalize(script: &mut Script) -> Result<()> {
     let program = &script.program;
-    let mut known = BTreeMap::new();
-    for (native, position) in CALLS {
-        for (pc, args) in script.known(native)? {
-            known.insert(pc, (position, args[position]));
-        }
-    }
-    if known.is_empty() {
-        return Ok(());
-    }
     let mut replacements = BTreeMap::new();
-    for call in arguments::read(script) {
-        let Some(&(position, constant)) = known.get(&call.pc) else {
-            continue;
-        };
+    for call in script.resolved(&SOUNDS, None)? {
+        let position = sound_argument(call.native);
         let arguments = call.arguments.context("sound arguments cross a branch")?;
-        let argument = arguments[position].pc;
-        let origin = &arguments[position].expression;
+        let argument = &arguments[position];
         let pc = call.pc;
         let mut code = Vec::new();
-        let original = if let Some(value) = constant {
+        let original = if let Some(value) = argument.value {
             let mapped = if value as u16 == u16::MAX {
                 -1
             } else {
@@ -146,19 +82,19 @@ pub(crate) fn normalize(script: &mut Script) -> Result<()> {
             code.extend(literal(mapped));
             // The next literal replaces the expression before anything can
             // reuse it. Keep the original call readable by changing only its ID.
-            if let Some(producer) = arguments[position].literal_pc(program)
+            if let Some(producer) = argument.literal_pc(program)
                 && let Some(next) = arguments[position + 1].literal_pc(program)
-                && program.instruction(argument) == Some((Op::Argument, next))
+                && program.instruction(argument.pc) == Some((Op::Argument, next))
             {
                 declare!(replacements, producer => code, "sound literal has conflicting owners");
                 continue;
             }
             literal(value)
         } else {
-            let origin = origin
+            let original = argument
+                .expression
                 .as_ref()
                 .with_context(|| format!("sound ID at PC {pc:#x} is not a pure expression"))?;
-            let original = &origin.words;
             // The native consumer uses the low unsigned word,
             // even when an S16 script load sign-extends a stream
             // selector. For u = x & FFFF, lower to
@@ -184,14 +120,14 @@ pub(crate) fn normalize(script: &mut Script) -> Result<()> {
         // Later arguments and the caller see the original expression.
         code.extend(original);
         code.push(0x3000);
-        if let Some(previous) = replacements.insert(argument, code.clone()) {
+        if let Some(previous) = replacements.insert(argument.pc, code.clone()) {
             ensure!(previous == code, "sound argument has conflicting owners");
         }
     }
     script.apply(replacements)
 }
 
-fn literal(value: i32) -> Vec<u16> {
+pub(super) fn literal(value: i32) -> Vec<u16> {
     if (-128..=127).contains(&value) {
         vec![u16::from(value as u8)]
     } else if (0..=65535).contains(&value) {
@@ -204,106 +140,54 @@ fn literal(value: i32) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use symphonia_script::Width;
-    use symphonia_script::vm::{Host, Memory, NativeBindings, NativeResult, RunEvent, Vm};
-
-    #[derive(Default)]
-    struct Sounds(Vec<i32>);
-    impl Host for Sounds {
-        const NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
-            .register(
-                NativeCall::PlaySoundSimple as u8,
-                2,
-                false,
-                |host, args, _| {
-                    host.0 = args.to_vec();
-                    Ok(NativeResult::Continue(None))
-                },
-            )
-            .register(NativeCall::PlaySound as u8, 4, false, |host, args, _| {
-                host.0 = args.to_vec();
-                Ok(NativeResult::Continue(None))
-            })
-            .register(
-                NativeCall::PlayActorSound as u8,
-                4,
-                false,
-                |host, args, _| {
-                    host.0 = args.to_vec();
-                    Ok(NativeResult::Continue(None))
-                },
-            )
-            .register(
-                NativeCall::SetActorAmbientSound as u8,
-                4,
-                false,
-                |host, args, _| {
-                    host.0 = args.to_vec();
-                    Ok(NativeResult::Continue(None))
-                },
-            );
-    }
+    use crate::script::trial::*;
 
     #[test]
     fn sounds_preserve_caller_state_and_reused_arguments_without_vm_extensions() -> Result<()> {
-        for (call, position) in CALLS {
+        for (call, position) in [
+            (NativeCall::PlaySoundSimple, 0),
+            (NativeCall::PlaySound, 0),
+            (NativeCall::PlayActorSound, 1),
+            (NativeCall::SetActorAmbientSound, 1),
+        ] {
             let arity = call.procedure().arguments.len();
             for dynamic in [false, true] {
                 for id in [-1, 0xffff, 0, 28, 0x123, 0x8001, -32767, 0x1001c] {
                     let mut code = literal(321);
                     code.extend([0x3000, 0x4000, 0x1200, 0x110]); // Outer argument and value.
-                    let mut expected = Vec::new();
-                    for argument in 0..arity {
-                        if argument == position {
-                            if dynamic {
-                                // Indexed source memory is pure, while still depending on
-                                // the actual event state rather than an importer constant.
-                                code.extend([0x1200, 0x100, 0x1200, 0x108, 0x300f]);
-                            } else {
-                                code.extend(literal(id));
-                            }
-                            code.push(0x3000);
-                        } else if argument < position {
-                            code.extend([42, 0x3000]);
-                        }
-                        // Later parameters deliberately reuse the original expression.
-                        code.push(0x4000);
-                        expected.push(if argument < position { 42 } else { id });
+                    code.extend([42, 0x3000, 0x4000].repeat(position));
+                    if dynamic {
+                        // Pure indexed memory, unknown until the event runs.
+                        code.extend([0x1200, 0x100, 0x1200, 0x108, 0x300f]);
+                    } else {
+                        code.extend(literal(id));
                     }
+                    code.push(0x3000);
+                    // Later parameters deliberately reuse the original expression.
+                    code.extend(std::iter::repeat_n(0x4000, arity - position));
+                    let mut expected = vec![id; arity];
+                    expected[..position].fill(42);
                     expected[position] = if id as u16 == u16::MAX {
                         -1
                     } else {
                         i32::from(crate::audio_effects::id(id as u16)?)
                     };
                     code.extend([0x2000 | call as u16, 0x20ff]);
-                    let mut bytes = [4u16, 0, 0, 0]
-                        .into_iter()
-                        .flat_map(u16::to_be_bytes)
-                        .collect::<Vec<_>>();
-                    bytes.extend(code.into_iter().flat_map(u16::to_be_bytes));
-                    let mut script = Script::read(&bytes)?;
+                    let mut script = Script::read(&fixture(code))?;
                     normalize(&mut script)?;
                     let program = Arc::new(script.program);
-                    let mut vm = Vm::new(program.clone(), program.entry())?;
-                    let mut memory = Memory::default();
-                    for (at, value) in [
+                    let initial = [
                         (0x20, 777),
                         (0x100, 999),
                         (0x104, id),
                         (0x108, 1),
                         (0x110, 1234),
-                    ] {
-                        memory.write(at, Width::S32, value)?;
-                    }
-                    let mut host = Sounds::default();
-                    assert_eq!(
-                        vm.run(&mut host, &mut memory, 1000)?.event,
-                        RunEvent::Halted
-                    );
-                    assert_eq!(host.0, expected, "{call:?}, {id:#x}, dynamic={dynamic}");
-                    assert_eq!((vm.value_depth(), vm.argument_depth()), (1, 1));
-                    assert_eq!(vm.expression(), Some(id));
+                    ];
+                    let result =
+                        execute(&program, memory(&initial)?, 1000, 0, &[(call, &expected)]);
+                    let (_, memory, vm) =
+                        result.with_context(|| format!("{call:?}, {id:#x}, dynamic={dynamic}"))?;
+                    caller(&vm, 1, id);
                     assert_eq!(memory.read(0x20, Width::S32)?, 777);
                     assert_eq!(memory.read(0x104, Width::S32)?, id);
                     assert_eq!(memory.read(0x110, Width::S32)?, 1234);

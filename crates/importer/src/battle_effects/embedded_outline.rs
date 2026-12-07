@@ -189,13 +189,10 @@ pub(super) fn present_with_clips(
     let mut banks = BTreeMap::new();
     for clip in &scene.clips {
         let selected = crate::animation::resolve(library, &clip.motion)?;
-        let bank = match banks.entry(selected.source) {
-            Entry::Occupied(slot) => slot.into_mut(),
-            Entry::Vacant(slot) => {
-                let bytes = authoring::read_document(library, slot.key().as_str())?;
-                slot.insert(Bank::parse(&bytes)?)
-            }
-        };
+        let bank = intern(&mut banks, selected.source, |source| {
+            let bytes = authoring::read_document(library, source.as_str())?;
+            Bank::parse(&bytes)
+        })?;
         let Ok(motion) = bank.world_nodes(selected.clip.as_deref(), &names) else {
             // An unbound or unsupported clip cannot prove shell correspondence.
             return Ok(false);
@@ -215,86 +212,50 @@ mod tests {
 
     #[test]
     fn animated_frames_require_equal_complete_tracks() {
-        let model = model::Model {
-            rig: model::Rig {
-                nodes: (0..2)
-                    .map(|index| model::Node {
-                        binding: index,
-                        name: format!("root-{index}"),
-                        flags: 0x100,
-                        parent: None,
-                        rest: Transform::default(),
-                        visible: true,
-                        camera_facing: false,
-                        global: glam::Mat4::IDENTITY.to_cols_array(),
-                        inverse_bind: glam::Mat4::IDENTITY.to_cols_array(),
-                    })
-                    .collect(),
-                animation_bindings: Default::default(),
-            },
-            meshes: Vec::new(),
-            materials: Default::default(),
+        let mut model = model::Model::default();
+        model.rig.nodes = map_rows(0..2, |i| model::Node::root(i, format!("root-{i}")));
+        let track = |bone, angle| {
+            let mut node = NodeTrack::new(Transform::default());
+            let end = glam::Quat::from_rotation_x(angle).to_array();
+            node.rotation = Some(Channel {
+                interpolation: Interpolation::Linear,
+                times: vec![0., 1.],
+                values: vec![Transform::default().rotation, end],
+            });
+            Track {
+                bone,
+                nodes: vec![node.into()],
+            }
         };
-        let mut node = NodeTrack::new(Transform::default());
-        node.rotation = Some(Channel {
-            interpolation: Interpolation::Linear,
-            times: vec![0., 1.],
-            values: vec![
-                Transform::default().rotation,
-                glam::Quat::from_rotation_x(0.25).to_array(),
-            ],
-        });
-        let mut motion = Motion {
-            duration_frames: 30.,
-            tracks: (0..2)
-                .map(|bone| Track {
-                    bone,
-                    nodes: vec![node.clone().into()],
-                })
-                .collect(),
+        let matching = |tracks| {
+            let motion = Motion {
+                duration_frames: 30.,
+                tracks,
+            };
+            same_frame(&model, &[motion], Some(0), Some(1))
         };
-        assert!(same_frame(&model, &[motion.clone()], Some(0), Some(1)));
-        std::sync::Arc::make_mut(&mut motion.tracks[1].nodes[0])
-            .rotation
-            .as_mut()
-            .unwrap()
-            .values[1] = glam::Quat::from_rotation_x(0.5).to_array();
-        assert!(!same_frame(&model, &[motion.clone()], Some(0), Some(1)));
-        motion.tracks.pop();
-        assert!(!same_frame(&model, &[motion], Some(0), Some(1)));
+        assert!(matching(vec![track(0, 0.25), track(1, 0.25)]));
+        assert!(!matching(vec![track(0, 0.25), track(1, 0.5)]));
+        assert!(!matching(vec![track(0, 0.25)]));
     }
 
     #[test]
     fn black_material_alone_does_not_replace_a_generated_outline() {
         let make_mesh = |black: bool, expanded: bool, reversed: bool| {
+            let scale = if expanded { 1.05 } else { 1. };
             let mut mesh = model::Mesh {
                 node: Some(0),
-                draw_group: 0,
                 flags: 1,
-                material: 0,
-                base_texture: None,
                 name: "surface".into(),
-                positions: vec![[1., 1., 1.], [-1., -1., 1.], [-1., 1., -1.], [1., -1., -1.]],
+                positions: [[1., 1., 1.], [-1., -1., 1.], [-1., 1., -1.], [1., -1., -1.]]
+                    .map(|p| p.map(|x| x * scale))
+                    .to_vec(),
                 normals: vec![[0.; 3]; 4],
                 colors: vec![if black { [0., 0., 0., 1.] } else { [1.; 4] }; 4],
-                texcoords: Vec::new(),
-                joints: None,
-                weights: None,
                 indices: vec![0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2],
+                ..Default::default()
             };
-            if volume(&mesh) < 0. {
-                for triangle in mesh.indices.chunks_exact_mut(3) {
-                    triangle.swap(1, 2);
-                }
-            }
-            if expanded {
-                for p in &mut mesh.positions {
-                    for value in p {
-                        *value *= 1.05;
-                    }
-                }
-            }
-            if reversed {
+            if (volume(&mesh) < 0.) != reversed {
                 for triangle in mesh.indices.chunks_exact_mut(3) {
                     triangle.swap(1, 2);
                 }
@@ -302,15 +263,11 @@ mod tests {
             mesh
         };
         let make_model = |expanded, reversed| model::Model {
-            rig: model::Rig {
-                nodes: Vec::new(),
-                animation_bindings: Default::default(),
-            },
             meshes: vec![
                 make_mesh(true, expanded, reversed),
                 make_mesh(false, false, false),
             ],
-            materials: Default::default(),
+            ..Default::default()
         };
         assert!(present(&make_model(true, true)));
         assert!(!present(&make_model(true, false)));

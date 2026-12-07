@@ -1,8 +1,9 @@
 //! Ordinary encounter entry. The caller supplies the independent battle clock;
 //! preparation never advances the retained field's random stream or VM.
 use super::model::MotionRole;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_battle::{Playback, Random, Side};
+use resonance_content::requirements;
 use resonance_content::{
     animation::Motion,
     battle_profile::{Entry, ProfileBody},
@@ -19,14 +20,11 @@ pub fn initial_playback(
     (hp, max_hp): (i32, i32),
     petrified: bool,
 ) -> Result<Playback> {
-    ensure!(
-        max_hp > 0 && hp >= 0 && hp <= max_hp,
-        "invalid entry actor health"
-    );
-    ensure!(
-        entry.replacement_motion_rate.is_finite() && entry.replacement_motion_rate > 0.,
-        "invalid entry motion rate"
-    );
+    requirements! {
+        "invalid entry actor health" => max_hp > 0, hp >= 0, hp <= max_hp;
+        "invalid entry motion rate" =>
+            entry.replacement_motion_rate.is_finite(), entry.replacement_motion_rate > 0.;
+    }
     let idle = u16::from(if profile.initial_motion_override != 0 {
         profile.initial_motion_override
     } else {
@@ -47,10 +45,7 @@ pub fn initial_playback(
         .get(&clip)
         .context("entry motion is not prepared")?
         .duration_frames;
-    ensure!(
-        duration.is_finite() && duration > 0.,
-        "invalid entry motion duration"
-    );
+    requirements!("invalid entry motion duration" => duration.is_finite(), duration > 0.);
     Ok(Playback {
         clip,
         frame: if hp == 0 {

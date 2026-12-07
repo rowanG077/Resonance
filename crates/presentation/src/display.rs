@@ -15,7 +15,9 @@ use bevy::{
 
 use crate::input::MenuOwner;
 use raw_window_handle::RawDisplayHandle;
-use resonance_content::menu_data::{AntiAliasing, CustomizeSettings, DisplayMode};
+use resonance_content::menu_data::DisplayMode;
+#[cfg(test)]
+use resonance_content::menu_data::{AntiAliasing, CustomizeSettings};
 use resonance_content::{HEIGHT, SCENE_HEIGHT, WIDTH};
 
 #[cfg(test)]
@@ -84,6 +86,16 @@ impl Resolution {
         let (width, height) = (WIDTH as f32, HEIGHT as f32);
         Vec2::new((height * aspect).max(width), (width / aspect).max(height))
     }
+    pub(crate) fn ui_projection(self) -> Projection {
+        let Vec2 {
+            x: width,
+            y: height,
+        } = self.ui_size();
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::Fixed { width, height },
+            ..OrthographicProjection::default_2d()
+        })
+    }
     /// Visible bounds in authored coordinates, including overlay alignment.
     pub(super) fn ui_rect(self) -> [f32; 4] {
         let alignment = super::camera::overlay_alignment().translation;
@@ -132,10 +144,9 @@ pub(super) fn window(size: Resolution) -> Window {
 pub(super) struct InteractiveDisplay {
     applied: Option<(DisplayMode, [u32; 2])>,
     monitor: Option<Entity>,
-    preview: Option<GraphicsPreview>,
     confirmation: Option<(MenuOwner, u64, std::time::Instant)>,
     fullscreen_mode: Option<DisplayMode>,
-    /// Confirmed session override; pending display modes live in `preview`.
+    /// Confirmed session override; pending display modes belong to Customize.
     shortcut_mode: Option<DisplayMode>,
     menu: Option<MenuOwner>,
 }
@@ -144,8 +155,7 @@ pub(super) struct InteractiveDisplay {
 pub(super) fn install(app: &mut App) {
     app.add_systems(
         PreUpdate,
-        (toggle_fullscreen, preview_preferences, apply_preferences)
-            .chain()
+        preview_preferences
             .in_set(crate::input::HostActions)
             .run_if(resource_exists::<InteractiveDisplay>),
     )
@@ -163,98 +173,89 @@ pub(super) fn install(app: &mut App) {
 }
 
 impl InteractiveDisplay {
-    fn enter_customize(
+    fn toggle(&mut self, current: DisplayMode) -> DisplayMode {
+        // Remember the visible variant before cancelling an unconfirmed mode.
+        let next = if current == DisplayMode::Windowed {
+            self.fullscreen_mode.unwrap_or(DisplayMode::Borderless)
+        } else {
+            self.fullscreen_mode = Some(current);
+            DisplayMode::Windowed
+        };
+        self.shortcut_mode = Some(next);
+        next
+    }
+
+    /// Keep a wall clock for the active revision. Pausing, changing game
+    /// speed or running several fixed ticks cannot stretch a preview.
+    fn remaining(&mut self, owner: MenuOwner, revision: u64) -> u8 {
+        use resonance_game::menu::customize::DISPLAY_CONFIRMATION_SECONDS;
+        use std::time::{Duration, Instant};
+        let confirmation = self
+            .confirmation
+            .get_or_insert_with(|| (owner, revision, Instant::now()));
+        if (confirmation.0, confirmation.1) != (owner, revision) {
+            *confirmation = (owner, revision, Instant::now());
+        }
+        Duration::from_secs(DISPLAY_CONFIRMATION_SECONDS.into())
+            .saturating_sub(confirmation.2.elapsed())
+            .as_secs_f64()
+            .ceil() as u8
+    }
+
+    fn preview(
         &mut self,
         owner: MenuOwner,
-        customize: &mut resonance_game::menu::customize::Customize,
+        menu: &mut Mut<resonance_game::menu::Menu>,
+        monitor: Option<&Monitor>,
+        limit: u32,
+        toggle: bool,
     ) {
-        // Customize owns explicit choices and rollback while it is open.
+        // Map without marking. Polling a still menu must not invalidate predictions.
         if self.menu != Some(owner) {
-            customize.display_mode_override = self.shortcut_mode;
+            menu.customize.display_mode_override = self.shortcut_mode;
             self.menu = Some(owner);
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct GraphicsPreview {
-    display_mode: DisplayMode,
-    resolution: [u32; 2],
-    anti_aliasing: AntiAliasing,
-    vsync: bool,
-}
-
-impl GraphicsPreview {
-    fn new(settings: &CustomizeSettings, mode: Option<DisplayMode>) -> Self {
-        Self {
-            display_mode: mode.unwrap_or(settings.display_mode),
-            resolution: settings.resolution,
-            anti_aliasing: settings.anti_aliasing,
-            vsync: settings.vsync,
+        if toggle {
+            // Derive intent first: F1 must exit an unconfirmed fullscreen mode.
+            let mode = self.toggle(menu.customize.display_mode());
+            menu.customize.revert_display_change();
+            menu.customize.display_mode_override = Some(mode);
+            self.confirmation = None;
         }
+        let size = menu.customize.draft.resolution;
+        let (choices, native) = monitor_resolutions(monitor, size, limit);
+        if menu.customize.resolution_choices() != choices
+            || menu.customize.native_resolution() != native
+        {
+            menu.customize.set_resolution_choices(choices, native);
+        }
+        if let Some(preview) = &menu.customize.display_preview {
+            let remaining = self.remaining(owner, preview.revision);
+            let invalid = Resolution::from(size).validate(limit).is_err();
+            if invalid || remaining == 0 {
+                menu.customize.revert_display_change();
+                if invalid {
+                    let labels = menu.customize_data().map_or_else(
+                        |_| &resonance_content::options::engine().labels,
+                        |data| &data.document.labels,
+                    );
+                    menu.notice = labels.get("display_unsupported").cloned();
+                }
+            } else {
+                self.shortcut_mode = preview.previous.mode_override;
+                if remaining != preview.remaining_secs {
+                    menu.customize
+                        .display_preview
+                        .as_mut()
+                        .unwrap()
+                        .remaining_secs = remaining;
+                }
+                return;
+            }
+        }
+        self.confirmation = None;
+        self.shortcut_mode = menu.customize.display_mode_override;
     }
-}
-
-#[derive(bevy::ecs::system::SystemParam)]
-pub(super) struct Preview<'w> {
-    display: ResMut<'w, InteractiveDisplay>,
-    session: Option<ResMut<'w, crate::new_game::Session>>,
-    title: Option<ResMut<'w, crate::saves::title::TitleMenu>>,
-}
-impl<'w> Preview<'w> {
-    // Map without marking: the session and title only change if the menu does.
-    fn active(
-        self,
-    ) -> (
-        ResMut<'w, InteractiveDisplay>,
-        Option<(MenuOwner, Mut<'w, resonance_game::menu::Menu>)>,
-    ) {
-        let menu = crate::input::active_menu(
-            self.session
-                .and_then(|s| s.filter_map_unchanged(crate::new_game::Session::menu_mut)),
-            self.title.map(|t| t.map_unchanged(|title| &mut title.0)),
-        )
-        .filter(|(_, menu)| menu.page() == resonance_game::menu::Page::Customize);
-        (self.display, menu)
-    }
-}
-
-/// The configured fullscreen shortcut changes only this interactive session. The normal display
-/// application path still owns monitor selection, geometry and Wayland fallback.
-pub(super) fn toggle_fullscreen(
-    input: Res<crate::input::HostInput>,
-    preferences: Res<crate::config::Preferences>,
-    preview: Preview,
-) {
-    if !input.pressed(resonance_content::input::StandardAction::Fullscreen) {
-        return;
-    }
-    let (mut display, mut menu) = preview.active();
-    let current = if let Some((owner, menu)) = menu.as_mut() {
-        display.enter_customize(*owner, &mut menu.customize);
-        menu.customize.display_mode()
-    } else {
-        display
-            .shortcut_mode
-            .unwrap_or(preferences.settings.display_mode)
-    };
-    let next = if current == DisplayMode::Windowed {
-        display.fullscreen_mode.unwrap_or(DisplayMode::Borderless)
-    } else {
-        DisplayMode::Windowed
-    };
-    if let Some((_, mut menu)) = menu {
-        // Derive intent before cancelling: F1 must exit a fullscreen preview,
-        // rather than re-enter it after restoring its windowed baseline.
-        menu.customize.revert_display_change();
-        menu.customize.display_mode_override = Some(next);
-        display.confirmation = None;
-    }
-    // Remember the visible variant before cancelling the preview.
-    if current != DisplayMode::Windowed {
-        display.fullscreen_mode = Some(current);
-    }
-    display.shortcut_mode = Some(next);
 }
 
 fn monitor_resolutions(
@@ -276,99 +277,10 @@ fn monitor_resolutions(
     }
     // Match both the renderer's allocation limit and the saved-settings limit.
     choices.retain(|&size| Resolution::from(size).validate(limit.min(8192)).is_ok());
-    (choices, native)
-}
-
-/// Preview accepted graphics choices; dropdown highlights never change the draft.
-/// Preferences stay untouched until Customize exits; abandoned menus fall back to
-/// them with the confirmed session override.
-/// Instant keeps the timeout independent of gameplay speed, pause and fixed ticks.
-pub(super) fn preview_preferences(
-    preview: Preview,
-    device: Option<Res<bevy::render::renderer::RenderDevice>>,
-    windows: Query<Option<&OnMonitor>, With<PrimaryWindow>>,
-    monitors: Query<&Monitor>,
-) {
-    use resonance_game::menu::customize::DisplayPreview;
-    let (mut display, menu) = preview.active();
-    let Some((owner, mut menu)) = menu else {
-        display.preview = None;
-        display.confirmation = None;
-        display.menu = None;
-        return;
-    };
-    if display.menu != Some(owner) {
-        display.enter_customize(owner, &mut menu.customize);
-    }
-    let monitor = windows
-        .single()
-        .ok()
-        .flatten()
-        .and_then(|on_monitor| monitors.get(on_monitor.0).ok());
-    let limit = device
-        .as_ref()
-        .map_or(8192, |device| device.limits().max_texture_dimension_2d);
-    let (mut choices, native) =
-        monitor_resolutions(monitor, menu.customize.draft.resolution, limit);
     choices.sort_unstable();
     choices.dedup();
     let native = native.filter(|size| choices.contains(size));
-    if menu.customize.resolution_choices() != choices
-        || menu.customize.native_resolution() != native
-    {
-        menu.customize.set_resolution_choices(choices, native);
-    }
-    if let Some(DisplayPreview {
-        revision,
-        remaining_secs,
-        ..
-    }) = menu.customize.display_preview
-    {
-        let valid = Resolution::from(menu.customize.draft.resolution).validate(limit);
-        if display
-            .confirmation
-            .as_ref()
-            .is_none_or(|(source, id, _)| *source != owner || *id != revision)
-        {
-            display.confirmation = Some((owner, revision, std::time::Instant::now()));
-        }
-        let remaining = std::time::Duration::from_secs(u64::from(
-            resonance_game::menu::customize::DISPLAY_CONFIRMATION_SECONDS,
-        ))
-        .saturating_sub(display.confirmation.as_ref().unwrap().2.elapsed());
-        if valid.is_err() || remaining.is_zero() {
-            menu.customize.revert_display_change();
-            if valid.is_err() {
-                menu.notice = menu
-                    .customize_data()
-                    .map_or_else(
-                        |_| &resonance_content::options::engine().labels,
-                        |data| &data.document.labels,
-                    )
-                    .get("display_unsupported")
-                    .cloned();
-            }
-            display.confirmation = None;
-        } else {
-            let seconds = remaining.as_secs_f64().ceil() as u8;
-            if seconds != remaining_secs
-                && let Some(DisplayPreview { remaining_secs, .. }) =
-                    &mut menu.customize.display_preview
-            {
-                *remaining_secs = seconds;
-            }
-        }
-    } else {
-        display.confirmation = None;
-    }
-    display.shortcut_mode = match menu.customize.display_preview {
-        Some(DisplayPreview { previous, .. }) => previous.mode_override,
-        None => menu.customize.display_mode_override,
-    };
-    display.preview = Some(GraphicsPreview::new(
-        &menu.customize.draft,
-        menu.customize.display_mode_override,
-    ));
+    (choices, native)
 }
 
 fn mode(
@@ -414,35 +326,73 @@ type PrimaryWindows<'w, 's> = Query<
 
 #[derive(bevy::ecs::system::SystemParam)]
 pub(super) struct DisplayOutput<'w> {
+    preferences: Res<'w, crate::config::Preferences>,
+    aa: ResMut<'w, crate::anti_aliasing::AntiAliasingSettings>,
     display: ResMut<'w, Display>,
     targets: Res<'w, Targets>,
     images: ResMut<'w, Assets<Image>>,
     outputs: ResMut<'w, Assets<crate::materials::TitleOutput>>,
 }
 
-/// Apply the current display preview or committed settings. Keeping handles stable
-/// lets every scene, movie and UI camera retain its target across a size change.
-pub(super) fn apply_preferences(
-    preferences: Res<crate::config::Preferences>,
+/// Shortcuts and the active draft select the settings for this frame.
+/// Apply the selection before fixed ticks, without storing a second preview.
+/// Menu-only callers can prepare monitor choices without a window or renderer.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn preview_preferences(
     mut applied: ResMut<InteractiveDisplay>,
-    mut aa: ResMut<crate::anti_aliasing::AntiAliasingSettings>,
-    DisplayOutput {
-        mut display,
-        targets,
-        mut images,
-        mut outputs,
-    }: DisplayOutput,
+    session: Option<ResMut<crate::new_game::Session>>,
+    title: Option<ResMut<crate::saves::title::TitleMenu>>,
+    input: Option<Res<crate::input::HostInput>>,
+    output: Option<DisplayOutput>,
     mut windows: PrimaryWindows<'_, '_>,
     monitors: Query<&Monitor>,
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
 ) {
-    let Ok((mut window, on_monitor, handle)) = windows.single_mut() else {
+    let window = windows.single_mut().ok();
+    let monitor_entity = window.as_ref().and_then(|(_, on, _)| on.map(|m| m.0));
+    let monitor = monitor_entity.and_then(|id| monitors.get(id).ok().map(|m| (id, m)));
+    let limit = device
+        .as_ref()
+        .map_or(8192, |device| device.limits().max_texture_dimension_2d);
+    let toggle =
+        input.is_some_and(|i| i.pressed(resonance_content::input::StandardAction::Fullscreen));
+    let mut menu = crate::input::active_menu(
+        session.and_then(|s| s.filter_map_unchanged(|session| session.menu_mut())),
+        title.map(|t| t.map_unchanged(|title| &mut title.0)),
+    )
+    .filter(|(_, menu)| menu.page() == resonance_game::menu::Page::Customize);
+    if let Some((owner, menu)) = &mut menu {
+        applied.preview(*owner, menu, monitor.map(|(_, m)| m), limit, toggle);
+    } else {
+        applied.confirmation = None;
+        applied.menu = None;
+        if toggle && let Some(output) = &output {
+            let current = applied
+                .shortcut_mode
+                .unwrap_or(output.preferences.settings.display_mode);
+            applied.toggle(current);
+        }
+    }
+    let (Some((mut window, _, handle)), Some(output)) = (window, output) else {
         return;
     };
-    let monitor_entity = on_monitor.map(|m| m.0);
-    let settings = applied
-        .preview
-        .unwrap_or_else(|| GraphicsPreview::new(&preferences.settings, applied.shortcut_mode));
+    let DisplayOutput {
+        preferences,
+        mut aa,
+        mut display,
+        targets,
+        mut images,
+        mut outputs,
+    } = output;
+    let (settings, selected) = match &menu {
+        Some((_, menu)) => (&menu.customize.draft, menu.customize.display_mode()),
+        None => (
+            &preferences.settings,
+            applied
+                .shortcut_mode
+                .unwrap_or(preferences.settings.display_mode),
+        ),
+    };
     aa.set_if_neq(crate::anti_aliasing::AntiAliasingSettings(
         settings.anti_aliasing,
     ));
@@ -454,9 +404,9 @@ pub(super) fn apply_preferences(
     if window.present_mode != present_mode {
         window.present_mode = present_mode;
     }
-    let desired = (settings.display_mode, settings.resolution);
-    if settings.display_mode != DisplayMode::Windowed {
-        applied.fullscreen_mode = Some(settings.display_mode);
+    let desired = (selected, settings.resolution);
+    if selected != DisplayMode::Windowed {
+        applied.fullscreen_mode = Some(selected);
     }
     // Monitor information can arrive after the first window frame. Re-select
     // the exclusive video mode when it becomes available or the window moves.
@@ -464,17 +414,13 @@ pub(super) fn apply_preferences(
         return;
     }
     let size = Resolution::from(desired.1);
-    let limit = device
-        .as_ref()
-        .map_or(8192, |device| device.limits().max_texture_dimension_2d);
     if let Err(error) = size.validate(limit) {
         error!("Display settings could not be applied: {error:#}");
         applied.applied = Some(desired);
         applied.monitor = monitor_entity;
         return;
     }
-    let monitor = monitor_entity
-        .and_then(|entity| monitors.get(entity).ok().map(|monitor| (entity, monitor)));
+
     // Wayland assigns the output after window creation. Winit panics if exclusive
     // fullscreen is requested before then. Leave the request pending and retry;
     // an explicit monitor also avoids resolving Current again in Winit's system.
@@ -560,6 +506,27 @@ pub(super) struct Targets {
     pub source: Handle<Image>,
     pub output: Option<Handle<Image>>,
 }
+pub(crate) fn layer_camera(
+    target: RenderTarget,
+    layer: usize,
+    order: isize,
+    is_active: bool,
+    clear_color: ClearColorConfig,
+) -> impl Bundle {
+    (
+        Camera2d,
+        Msaa::Off,
+        Camera {
+            order,
+            is_active,
+            clear_color,
+            ..default()
+        },
+        target,
+        RenderLayers::layer(layer),
+    )
+}
+
 impl Targets {
     /// Scene art is combined in encoded color space, then converted once for display.
     pub(super) fn new(images: &mut Assets<Image>, size: Resolution, offscreen: bool) -> Self {
@@ -581,14 +548,28 @@ impl Targets {
         Self { source, output }
     }
 
-    fn projection() -> Projection {
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::Fixed {
-                width: WIDTH as f32,
-                height: HEIGHT as f32,
-            },
-            ..OrthographicProjection::default_2d()
-        })
+    /// Both full-screen startup layers use the same alignment, order and black clear.
+    pub(super) fn intro(
+        &self,
+        commands: &mut Commands,
+        layer: usize,
+        active: bool,
+        quad: impl Bundle,
+        marker: impl Component,
+    ) {
+        commands.spawn((quad, RenderLayers::layer(layer)));
+        commands.spawn((
+            layer_camera(
+                RenderTarget::Image(self.source.clone().into()),
+                layer,
+                -2,
+                active,
+                Color::BLACK.into(),
+            ),
+            Resolution::default().ui_projection(),
+            crate::camera::overlay_alignment(),
+            marker,
+        ));
     }
 
     fn camera(camera: Camera, target: RenderTarget) -> impl Bundle {
@@ -598,7 +579,7 @@ impl Targets {
             Msaa::Off,
             camera,
             target,
-            Self::projection(),
+            Resolution::default().ui_projection(),
         )
     }
 
@@ -709,7 +690,8 @@ pub(super) fn initialize(
         // Offscreen previews have their own authored framing.
         if field_camera
             && let Projection::Custom(p) = &mut *projection
-            && let Some(p) = p.get_mut::<super::camera::TitleProjection>()
+            && let Some(p) = p.get_mut::<super::camera::SceneProjection>()
+            && p.1 == super::camera::Framing::Scene
         {
             p.0.aspect_ratio = desired.aspect();
             if title.is_some() {

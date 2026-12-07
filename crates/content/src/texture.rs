@@ -1,5 +1,5 @@
 //! Sampling metadata shared by physical textures and prepared artwork.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 #[symphonia_script::asset(sparse, Copy, Default, PartialEq)]
 pub struct TextureLod {
@@ -9,7 +9,7 @@ pub struct TextureLod {
     pub edge: bool,
 }
 
-#[symphonia_script::asset(sparse, Default, PartialEq)]
+#[symphonia_script::asset(strict, sparse, Default, PartialEq)]
 pub struct Sampler {
     pub wrap: [crate::TextureWrap; 2],
     pub min_filter: Filter,
@@ -30,11 +30,9 @@ pub enum Filter {
 
 impl Sampler {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            matches!(self.mag_filter, Filter::Nearest | Filter::Linear)
-                && self.lod.bias.is_finite()
-                && self.lod.min <= self.lod.max,
-            "invalid texture sampler"
+        requirements!("invalid texture sampler" =>
+            matches!(self.mag_filter, Filter::Nearest | Filter::Linear),
+            self.lod.bias.is_finite(), self.lod.min <= self.lod.max
         );
         Ok(())
     }
@@ -63,8 +61,4 @@ mod tests {
         assert!(invalid.validate().is_err());
         Ok(())
     }
-
-    // Installed palette and draw coverage lives in physical_scene::tests,
-    // alongside the grouped material reader. Historical JSON pointers no longer
-    // describe the editable files.
 }

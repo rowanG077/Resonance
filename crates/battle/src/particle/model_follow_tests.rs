@@ -6,6 +6,7 @@ use crate::{
     effect::tests::{drawn, model_animation, model_binding, size, timed_particle},
     tests::{effect_model, model_definition, particle_definition, particle_spawn},
 };
+use resonance_content::observe;
 use resonance_content::{
     animation::{Skeleton, pose::Palette},
     battle_effect::{ParticleBirth, PeriodicEffect, ValueRange, declaration::Declaration},
@@ -54,10 +55,7 @@ fn program(
         .into_iter()
         .map(|(at, birth)| particle_spawn(at, member, birth))
         .collect();
-    Arc::new(EffectDefinition {
-        events: Arc::new(events),
-        particles: [(member, Arc::new(particle))].into(),
-    })
+    EffectDefinition::fixture(events, [(member, Arc::new(particle))])
 }
 
 fn bank(
@@ -65,10 +63,10 @@ fn bank(
     members: impl IntoIterator<Item = (u16, Arc<EffectDefinition>)>,
     strict: bool,
 ) -> Result<EffectBank> {
-    EffectBank::new(
+    EffectBank::select(
         BANK,
         models.into_iter().collect(),
-        members.into_iter().collect(),
+        members.into_iter().map(|(id, def)| (id, def, false)),
         &mut |_| Ok(None),
         &Diagnostics::new(strict),
     )
@@ -102,7 +100,8 @@ impl Effects {
             heading: 90.,
             ..request(1, None)
         };
-        self.prepare_particle(Arc::new(particle), &spawn)
+        self.prepare_particle(particle.into(), &spawn, true)?
+            .context("missing model particle")
     }
 
     fn launch(&mut self, particle: ParticleDefinition, origin: [f32; 3]) -> Result<ParticleId> {
@@ -131,49 +130,119 @@ impl Effects {
     }
 }
 
-#[test]
-fn thrown_weapon_uses_current_equipment_and_retains_existing_projectiles() -> Result<()> {
-    let mut effects = effects()?;
-    let program = program(definition(), [(0, ParticleBirth::default())]);
-    let mut bank = bank([], [(1, program)], true)?;
-    bank.bind_weapon_models(
-        0,
-        ActorId(0),
-        crate::WeaponSlot(0),
-        Arc::new(
-            [
-                (ResourceId(100), effect_model(41)?),
-                (ResourceId(200), effect_model(42)?),
-            ]
-            .into(),
-        ),
-    );
-    effects.banks.insert(bank.resource(), Arc::new(bank));
-    let mut frame = frame();
-    let request = request(1, Some(FOLLOW));
-    effects.advance(&frame, true)?;
-    effects.emit_now(&request, &frame, &mut vec![], Emission::Normal)?;
-    assert!(effects.particles.is_empty());
-    frame
-        .weapons
-        .push(crate::WeaponFrame::fixture(ResourceId(100), false));
-    effects.advance(&frame, true)?;
-    let first = effects.follow_shot(definition(), START)?;
-    let weapon = frame.weapons.pop().unwrap();
-    effects.advance(&frame, true)?;
-    effects.emit_now(&request, &frame, &mut vec![], Emission::Normal)?;
-    assert_eq!(effects.particles.len(), 1);
-    frame.weapons.push(weapon);
-    frame.weapons[0].resource = ResourceId(200);
-    effects.advance(&frame, true)?;
-    let second = effects.follow_shot(definition(), START)?;
-    for (id, resource) in [(first, 41), (second, 42)] {
-        assert_eq!(
-            effects.particles[&id].model.as_ref().unwrap().resource(),
-            ResourceId(resource)
+resonance_content::scenarios! {
+    setup { let mut effects = effects()?; }
+
+    thrown_weapon_uses_current_equipment_and_retains_existing_projectiles {
+        let program = program(definition(), [(0, ParticleBirth::default())]);
+        let mut bank = bank([], [(1, program)], true)?;
+        bank.bind_weapon_models(
+            0,
+            ActorId(0),
+            crate::WeaponSlot(0),
+            Arc::new(
+                [
+                    (ResourceId(100), effect_model(41)?),
+                    (ResourceId(200), effect_model(42)?),
+                ]
+                .into(),
+            ),
         );
+        Arc::make_mut(&mut effects.banks).insert(bank.resource(), bank);
+        let mut frame = frame();
+        let request = request(1, Some(FOLLOW));
+        effects.advance(&frame, true)?;
+        effects.emit_now(&request, &frame, &mut vec![], Emission::Normal)?;
+        assert!(effects.particles.is_empty());
+        frame
+            .weapons
+            .push(crate::WeaponFrame::fixture(ResourceId(100), false));
+        effects.advance(&frame, true)?;
+        let first = effects.follow_shot(definition(), START)?;
+        let weapon = frame.weapons.pop().unwrap();
+        effects.advance(&frame, true)?;
+        effects.emit_now(&request, &frame, &mut vec![], Emission::Normal)?;
+        assert_eq!(effects.particles.len(), 1);
+        frame.weapons.push(weapon);
+        frame.weapons[0].resource = ResourceId(200);
+        effects.advance(&frame, true)?;
+        let second = effects.follow_shot(definition(), START)?;
+        for (id, resource) in [(first, 41), (second, 42)] {
+            observe!(effects.particles[&id].model.as_ref().unwrap().resource() => ResourceId(resource));
+        }
     }
-    Ok(())
+
+    motion_trail_samples_launch_and_followed_positions_only_on_live_ticks {
+        let mut frame = effect_frame();
+        let mut trail = particle_definition(1);
+        trail.data.follow_origin = true;
+        trail.data.state.geometry = serde_json::from_str(r#"{"MotionTrail":{"width":3}}"#)?;
+        trail.data.state.geometry_count = 0;
+        assert!(trail.validate().is_err());
+        trail.data.state.geometry_count = 2;
+        trail.data.state.offset = [0., 1., 2.];
+        trail.validate()?;
+        let launch = [2., 4., 7.];
+        let id = effects.follow_shot(trail, launch)?;
+        let samples = |effects: &Effects| {
+            let ParticleGeometry::MotionTrail { points, .. } =
+                &effects.particles[&id].frame.state.geometry
+            else {
+                panic!("expected motion trail")
+            };
+            points.clone()
+        };
+        // At 90 degrees the local forward offset points along world X, even at launch.
+        let shifted = |[x, y, z]: [f32; 3]| [x + 2., y + 1., z];
+        let launch = shifted(launch);
+        let first = shifted(frame.projectiles[0].position);
+        effects.advance(&frame, false)?;
+        assert_eq!(samples(&effects), [first, launch, launch]);
+        frame.projectiles[0].position = [4., 0., 12.];
+        let landed = shifted(frame.projectiles[0].position);
+        effects.advance(&frame, true)?;
+        assert_eq!(samples(&effects), [first, launch, launch]);
+        for expected in [
+            [landed, first, launch],
+            [landed, landed, first],
+            [landed; 3],
+        ] {
+            effects.advance(&frame, false)?;
+            assert_eq!(samples(&effects), expected);
+        }
+        frame.projectiles.clear();
+        effects.advance(&frame, false)?;
+    } => [effects.particles.is_empty()];
+
+    followed_model_uses_origin_delta_and_keeps_rotation_and_orbit_while_stationary {
+        let mut frame = frame();
+        let id = effects.follow_shot(definition(), START)?;
+        let particle = effects.particles.get_mut(&id).unwrap();
+        particle.frame.state.orbit = [2., 3., 4.];
+        particle.orbit_velocity = [10.; 3];
+        assert_eq!(particle.frame.state.angles, [-90., 100., 10.]);
+        frame.projectiles[0].position = [13., 24., 30.];
+        effects.advance_particles(&frame)?;
+        let particle = &effects.particles[&id];
+        assert!((particle.frame.state.angles[0] - 216.8699).abs() < 0.0001);
+        assert!((particle.frame.state.angles[1] - 90.).abs() < 0.0001);
+        assert_eq!(particle.frame.state.angles[2], 10.);
+        assert_eq!(particle.frame.state.orbit, [2., 3., 4.]);
+        assert_eq!(particle.frame.state.offset[1], 25.);
+        let angles = particle.frame.state.angles;
+        effects.advance_particles(&frame)?;
+        assert_eq!(effects.particles[&id].frame.state.angles, angles);
+        let particle = effects.particles.get_mut(&id).unwrap();
+        particle.frame.state.angular_velocity = [0.; 3];
+        particle.follow_orientation = false;
+        for position in [[23., 24., 30.], [23., 34., 30.]] {
+            frame.projectiles[0].position = position;
+            effects.advance_particles(&frame)?;
+            assert_eq!(effects.particles[&id].frame.state.angles, angles);
+        }
+        effects.particles.get_mut(&id).unwrap().follow_orientation = true;
+        effects.advance_particles(&frame)?;
+    } => [effects.particles[&id].frame.state.angles[..2] => [225., 90.]];
 }
 fn frame() -> BattleFrame {
     BattleFrame {
@@ -187,52 +256,6 @@ fn effect_frame() -> BattleFrame {
         projectiles: frame().projectiles,
         ..crate::tests::effect_frame()
     }
-}
-
-#[test]
-fn motion_trail_samples_launch_and_followed_positions_only_on_live_ticks() -> Result<()> {
-    let mut effects = effects()?;
-    let mut frame = effect_frame();
-    let mut trail = particle_definition(1);
-    trail.data.follow_origin = true;
-    trail.data.state.geometry = serde_json::from_str(r#"{"MotionTrail":{"width":3}}"#)?;
-    trail.data.state.geometry_count = 0;
-    assert!(trail.validate().is_err());
-    trail.data.state.geometry_count = 2;
-    trail.data.state.offset = [0., 1., 2.];
-    trail.validate()?;
-    let launch = [2., 4., 7.];
-    let id = effects.follow_shot(trail, launch)?;
-    let samples = |effects: &Effects| {
-        let ParticleGeometry::MotionTrail { points, .. } =
-            &effects.particles[&id].frame.state.geometry
-        else {
-            panic!("expected motion trail")
-        };
-        points.clone()
-    };
-    // At 90 degrees the local forward offset points along world X, even at launch.
-    let shifted = |[x, y, z]: [f32; 3]| [x + 2., y + 1., z];
-    let launch = shifted(launch);
-    let first = shifted(frame.projectiles[0].position);
-    effects.advance(&frame, false)?;
-    assert_eq!(samples(&effects), [first, launch, launch]);
-    frame.projectiles[0].position = [4., 0., 12.];
-    let landed = shifted(frame.projectiles[0].position);
-    effects.advance(&frame, true)?;
-    assert_eq!(samples(&effects), [first, launch, launch]);
-    for expected in [
-        [landed, first, launch],
-        [landed, landed, first],
-        [landed; 3],
-    ] {
-        effects.advance(&frame, false)?;
-        assert_eq!(samples(&effects), expected);
-    }
-    frame.projectiles.clear();
-    effects.advance(&frame, false)?;
-    assert!(effects.particles.is_empty());
-    Ok(())
 }
 
 #[track_caller]
@@ -340,8 +363,7 @@ fn attached_model_keeps_the_complete_joint_matrix_and_expires_with_its_parent() 
     frame.models[0].bones = palette(movement * expected);
     effects.advance_particles_filtered(&frame, true)?;
     let after = &effects.particles[&id];
-    assert_eq!(after.age, before.age);
-    assert_eq!(after.frame.state, before.frame.state);
+    observe!(after.age => before.age, after.frame.state => before.frame.state);
     let previous = before.frame.model.unwrap();
     let held = effects.model_frame(id);
     assert_eq!(held.frame, previous.frame);
@@ -349,46 +371,13 @@ fn attached_model_keeps_the_complete_joint_matrix_and_expires_with_its_parent() 
     Ok(())
 }
 
-#[test]
-fn followed_model_uses_origin_delta_and_keeps_rotation_and_orbit_while_stationary() -> Result<()> {
-    let mut effects = effects()?;
-    let mut frame = frame();
-    let id = effects.follow_shot(definition(), START)?;
-    let particle = effects.particles.get_mut(&id).unwrap();
-    particle.frame.state.orbit = [2., 3., 4.];
-    particle.orbit_velocity = [10.; 3];
-    assert_eq!(particle.frame.state.angles, [-90., 100., 10.]);
-    frame.projectiles[0].position = [13., 24., 30.];
-    effects.advance_particles(&frame)?;
-    let particle = &effects.particles[&id];
-    assert!((particle.frame.state.angles[0] - 216.8699).abs() < 0.0001);
-    assert!((particle.frame.state.angles[1] - 90.).abs() < 0.0001);
-    assert_eq!(particle.frame.state.angles[2], 10.);
-    assert_eq!(particle.frame.state.orbit, [2., 3., 4.]);
-    assert_eq!(particle.frame.state.offset[1], 25.);
-    let angles = particle.frame.state.angles;
-    effects.advance_particles(&frame)?;
-    assert_eq!(effects.particles[&id].frame.state.angles, angles);
-    let particle = effects.particles.get_mut(&id).unwrap();
-    particle.frame.state.angular_velocity = [0.; 3];
-    particle.follow_orientation = false;
-    for position in [[23., 24., 30.], [23., 34., 30.]] {
-        frame.projectiles[0].position = position;
-        effects.advance_particles(&frame)?;
-        assert_eq!(effects.particles[&id].frame.state.angles, angles);
-    }
-    effects.particles.get_mut(&id).unwrap().follow_orientation = true;
-    effects.advance_particles(&frame)?;
-    assert_eq!(effects.particles[&id].frame.state.angles[..2], [225., 90.]);
-    Ok(())
-}
+resonance_content::scenarios! {
+    setup { let mut effects = effects()?; }
 
-#[test]
-fn followed_model_applies_elevation_or_stays_relative_to_the_ground() -> Result<()> {
-    for (ground_relative, elevation, next_height, expected_heights) in
-        [(false, 12., 24., [57., 61.]), (true, 0., 84., [25., 25.])]
-    {
-        let mut effects = effects()?;
+    followed_model_applies_elevation_or_stays_relative_to_the_ground(
+        (ground_relative, elevation, next_height, expected_heights) in
+            [(false, 12., 24., [57., 61.]), (true, 0., 84., [25., 25.])]
+    ) {
         let mut frame = frame();
         let id = effects.follow_shot(definition(), START)?;
         let data = &mut Arc::make_mut(&mut effects.particles.get_mut(&id).unwrap().definition).data;
@@ -402,52 +391,43 @@ fn followed_model_applies_elevation_or_stays_relative_to_the_ground() -> Result<
             frame.projectiles[0].position = position;
             effects.advance_particles(&frame)?;
             let drawn = effects.frames();
-            assert_eq!(drawn.len(), 1);
-            assert_eq!(
-                drawn[0].model.as_ref().unwrap().world[3],
-                [position[0], height, position[2], 1.]
+            observe!(
+                drawn.len() => 1,
+                drawn[0].model.as_ref().unwrap().world[3] => [position[0], height, position[2], 1.],
+                effects.particles[&id].frame.origin => position,
             );
-            assert_eq!(effects.particles[&id].frame.origin, position);
         }
     }
-    Ok(())
-}
 
-#[test]
-fn model_choices_require_all_artwork_and_reuse_the_authored_draw() -> Result<()> {
-    let mut effects = effects()?;
-    let mut models = effects.banks[&BANK].models.clone();
-    // Distinct resource identities make the selected model observable.
-    models.insert(1, effect_model(42)?);
-    let range = drawn(0., 1., 1., 0);
-    let mut particle = definition();
-    particle.member = 0;
-    let birth = ParticleBirth {
-        random_draws: 1,
-        model: Some(range),
-        offset: [Some(range), None, None],
-        ..Default::default()
-    };
-    let definition = program(particle, [(0, birth)]);
-    let incomplete = [(0, models[&0].clone())];
-    assert!(bank(incomplete, [(1, definition.clone())], true).is_err());
-    let bank = bank(models, [(1, definition)], false)?;
-    effects.banks.insert(bank.resource(), Arc::new(bank));
-    let mut frame = effect_frame();
-    frame.cues.push(Cue::Effect(request(1, None)));
-    let mut selected = std::collections::BTreeSet::new();
-    for _ in 0..16 {
-        effects.advance(&frame, false)?;
-        let particle = effects.particles.values().last().unwrap();
-        let choice = particle.frame.state.offset[0] as u32;
-        assert_eq!(
-            particle.model.as_ref().unwrap().resource(),
-            ResourceId(41 + choice)
-        );
-        selected.insert(choice);
-    }
-    assert_eq!(selected, [0, 1].into());
-    Ok(())
+    model_choices_require_all_artwork_and_reuse_the_authored_draw {
+        let mut models = effects.banks[&BANK].models.clone();
+        // Distinct resource identities make the selected model observable.
+        models.insert(1, effect_model(42)?);
+        let range = drawn(0., 1., 1., 0);
+        let mut particle = definition();
+        particle.member = 0;
+        let birth = ParticleBirth {
+            random_draws: 1,
+            model: Some(range),
+            offset: [Some(range.into()), None, None],
+            ..Default::default()
+        };
+        let definition = program(particle, [(0, birth)]);
+        let incomplete = [(0, models[&0].clone())];
+        assert!(bank(incomplete, [(1, definition.clone())], true).is_err());
+        let bank = bank(models, [(1, definition)], false)?;
+        Arc::make_mut(&mut effects.banks).insert(bank.resource(), bank);
+        let mut frame = effect_frame();
+        frame.cues.push(Cue::Effect(request(1, None)));
+        let mut selected = std::collections::BTreeSet::new();
+        for _ in 0..16 {
+            effects.advance(&frame, false)?;
+            let particle = effects.particles.values().last().unwrap();
+            let choice = particle.frame.state.offset[0] as u32;
+            observe!(particle.model.as_ref().unwrap().resource() => ResourceId(41 + choice));
+            selected.insert(choice);
+        }
+    } => [selected => [0, 1].into()];
 }
 
 // Two copies of the looping model are born five ticks apart. Validation
@@ -587,8 +567,7 @@ fn program_model_clip_starts_at_zero_and_loops_without_sharing_playback() -> Res
     assert!(effects.particles.values().all(|p| p.frame.member == 1));
     let next = effects.next_particle;
     effects.advance_ticks(&frame, 16)?;
-    assert_eq!(effects.next_particle, next);
-    assert!(effects.particles.is_empty());
+    observe!(effects.next_particle => next, effects.particles.is_empty());
     for (followed, frames) in [(true, [0., 0.5]), (false, [0.5, 1.])] {
         ordinary.data.follow_origin = followed;
         let ordinary = effects.spawn_at_origin(BANK, ordinary.clone())?;

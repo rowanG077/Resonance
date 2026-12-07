@@ -12,6 +12,7 @@ use bevy::{
     mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes},
     prelude::*,
 };
+use resonance_content::requirements;
 use resonance_content::{SceneMaterial, ScenePart};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -39,6 +40,7 @@ pub(super) fn prepared(scene: &WorldAsset) -> Result<Arc<Data>> {
 #[derive(Default)]
 pub(super) struct Data {
     pub nodes: Vec<Node>,
+    pub draws: Vec<Draw>,
     pub meshes: Vec<Vec<Handle<Mesh>>>,
     pub bones: Vec<usize>,
     pub render: Vec<usize>,
@@ -49,7 +51,6 @@ pub(super) struct Node {
     pub name: Option<Name>,
     pub transform: Transform,
     pub parent: Option<usize>,
-    pub draw: Option<Draw>,
     pub bone: Option<usize>,
     pub suffix: Mat4,
     pub global: Mat4,
@@ -58,6 +59,7 @@ pub(super) struct Node {
     pub particle_origin: bool,
 }
 pub(super) struct Draw {
+    pub node: usize,
     pub mesh: Handle<Mesh>,
     pub slot: MaterialSlot,
     pub skin: Option<Skin>,
@@ -100,6 +102,7 @@ impl Data {
             .collect();
         let mut bones = BTreeMap::new();
         let mut nodes = Vec::with_capacity(sources.len());
+        let mut draws = Vec::new();
         let mut render = std::collections::BTreeSet::new();
         let mut authored = vec![None; sources.len()];
         for (index, (source, &transform)) in sources.into_iter().enumerate() {
@@ -112,14 +115,10 @@ impl Data {
                 camera_facing = value["resonance_camera_facing"] == true;
                 if let Some(b) = value.get("resonance_bone") {
                     let bone = usize::try_from(b.as_u64().context("invalid cooked bone index")?)?;
-                    ensure!(
-                        bone <= usize::from(u16::MAX),
-                        "cooked bone index exceeds native range"
-                    );
-                    ensure!(
-                        bones.insert(bone, index).is_none(),
-                        "duplicate cooked bone index"
-                    );
+                    requirements! {
+                        "cooked bone index exceeds native range" => bone <= usize::from(u16::MAX);
+                        "duplicate cooked bone index" => bones.insert(bone, index).is_none();
+                    }
                     authored[index] = Some(bone);
                 }
             }
@@ -134,8 +133,8 @@ impl Data {
                         .context("model has an unbound parent")
                 })
                 .transpose()?;
-            let draw = match (entity.get::<Mesh3d>(), entity.get::<MaterialSlot>()) {
-                (None, None) => None,
+            match (entity.get::<Mesh3d>(), entity.get::<MaterialSlot>()) {
+                (None, None) => (),
                 (None, Some(_)) => anyhow::bail!("material slot has no mesh"),
                 (Some(_), None) => anyhow::bail!("model mesh has no material slot"),
                 (Some(mesh), Some(&slot)) => {
@@ -156,7 +155,8 @@ impl Data {
                             inverse_bindposes: source.inverse_bindposes.clone(),
                         });
                     }
-                    Some(Draw {
+                    draws.push(Draw {
+                        node: index,
                         mesh: mesh.0.clone(),
                         slot,
                         skin,
@@ -168,7 +168,6 @@ impl Data {
                 name: entity.get::<Name>().cloned(),
                 transform,
                 parent,
-                draw,
                 bone: None,
                 suffix: Mat4::IDENTITY,
                 global: Mat4::IDENTITY,
@@ -197,9 +196,8 @@ impl Data {
                 global = local * global;
                 current = nodes[i].parent;
             }
-            ensure!(
-                global.is_finite() && suffix.is_finite(),
-                "invalid scene transform matrix"
+            requirements!("invalid scene transform matrix" =>
+                global.is_finite(), suffix.is_finite()
             );
             let node = &mut nodes[index];
             node.bone = bone;
@@ -214,7 +212,7 @@ impl Data {
             let children = world.get::<Children>(entity);
             pending.extend(children.into_iter().flat_map(|children| children.iter()));
             let node = &nodes[indices[&entity]];
-            if node.draw.is_none()
+            if world.get::<Mesh3d>(entity).is_none()
                 && node.parent.is_some()
                 && !children.is_some_and(|children| {
                     children
@@ -228,6 +226,7 @@ impl Data {
         }
         Ok(Self {
             nodes,
+            draws,
             meshes,
             bones: bones.into_values().collect(),
             render: render.into_iter().collect(),
@@ -333,35 +332,150 @@ pub(super) fn install(app: &mut App) {
 #[cfg(test)]
 mod tests;
 
+/// A model keeps the GLB and the source images selected at admission. Actor
+/// materials index by authored texture, so unused palette slots remain empty.
+#[derive(Clone, Default)]
+pub(super) struct Source {
+    pub gltf: Handle<bevy::gltf::Gltf>,
+    pub textures: Vec<Option<Handle<Image>>>,
+}
+
+pub(super) fn linear_image(
+    server: &AssetServer,
+    path: impl Into<AssetPath<'static>>,
+    loads: Option<&crate::loading::LoadTasks>,
+) -> Handle<Image> {
+    use bevy::image::{ImageLoaderSettings, ImageSampler};
+    server
+        .load_builder()
+        .with_guard(loads.map(crate::loading::LoadTasks::ticket))
+        .with_settings(|s: &mut ImageLoaderSettings| s.sampler = ImageSampler::linear())
+        .load(path.into())
+}
+
+pub(super) fn asset_ready(server: &AssetServer, id: bevy::asset::UntypedAssetId) -> Result<bool> {
+    use bevy::asset::{DependencyLoadState, LoadState, RecursiveDependencyLoadState as Recursive};
+    match server.get_load_states(id) {
+        Some((LoadState::Failed(error), _, _)) => {
+            anyhow::bail!("asset {:?} failed to load: {error}", server.get_path(id))
+        }
+        Some((_, _, Recursive::Failed(error))) => {
+            anyhow::bail!("asset {:?} dependency failed: {error}", server.get_path(id))
+        }
+        Some((LoadState::Loaded, DependencyLoadState::Loaded, Recursive::Loaded)) => Ok(true),
+        _ => Ok(false),
+    }
+}
+
+impl Source {
+    pub fn load(
+        spec: &ScenePart,
+        server: &AssetServer,
+        loads: Option<&crate::loading::LoadTasks>,
+        path: impl Fn(&str) -> AssetPath<'static>,
+        full_palette: bool,
+    ) -> Self {
+        let ticket = || loads.map(crate::loading::LoadTasks::ticket);
+        let gltf = server
+            .load_builder()
+            .with_guard(ticket())
+            .load(path(&spec.mesh));
+        let mut textures = vec![None; spec.textures.len()];
+        if full_palette {
+            // Battle material switches and preview overrides can select slots
+            // unused by the initial mesh. Keep those images available too.
+            for (slot, name) in textures.iter_mut().zip(&spec.textures) {
+                *slot = Some(linear_image(server, path(name), loads));
+            }
+        } else {
+            for (_, binding) in spec.materials.iter().flat_map(SceneMaterial::stages) {
+                let i = binding.texture;
+                textures[i].get_or_insert_with(|| {
+                    server
+                        .load_builder()
+                        .with_guard(ticket())
+                        .load(path(&spec.textures[i]))
+                });
+            }
+        }
+        Self { gltf, textures }
+    }
+
+    pub fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
+        self.textures.iter().flatten()
+    }
+
+    /// Geometry, skeleton and sampled textures become available together.
+    /// Preloading retains the views even when the script hides every instance.
+    pub fn bind(
+        &self,
+        spec: &ScenePart,
+        scene: &Handle<WorldAsset>,
+        asset: &WorldAsset,
+        images: &mut Assets<Image>,
+        cache: &mut super::scene::SampledImages,
+    ) -> Result<Plan> {
+        let layout = prepared(asset)?;
+        ensure!(
+            layout.meshes.len() == spec.materials.len(),
+            "model material recipe differs: {}",
+            spec.mesh
+        );
+        let mut views = Vec::with_capacity(spec.materials.len());
+        for material in &spec.materials {
+            let mut slot = [None, None];
+            for (i, binding) in material.stages() {
+                let source = self
+                    .textures
+                    .get(binding.texture)
+                    .and_then(Option::as_ref)
+                    .with_context(|| format!("missing model texture {}", binding.texture))?;
+                slot[i] = Some(cache.sample(images, source, binding));
+            }
+            views.push(slot);
+        }
+        Ok(Plan {
+            layout,
+            scene: scene.clone(),
+            views,
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Plan {
+    pub layout: Arc<Data>,
+    scene: Handle<WorldAsset>,
+    views: Vec<[Option<Handle<Image>>; 2]>,
+}
+
+impl Plan {
+    /// Primitives sharing one slot use the same material, even if they have
+    /// different visibility or skinning. Apply mutable draw policy last.
+    pub fn surfaces<'a>(
+        &'a self,
+        spec: &'a ScenePart,
+    ) -> impl Iterator<Item = (usize, &'a SceneMaterial, TitleSurface)> + 'a {
+        spec.materials
+            .iter()
+            .zip(&self.views)
+            .enumerate()
+            .map(move |(i, (material, views))| {
+                (
+                    i,
+                    material,
+                    TitleSurface::model(spec, material, views.clone()),
+                )
+            })
+    }
+}
+
 pub(super) struct Part {
     pub(super) spec: ScenePart,
     pub(super) has_eye_material: bool,
-    // Retain all scenes, meshes and skins for the field's lifetime.
-    // Resolve labeled assets only after this canonical model load finishes.
-    pub(super) gltf: Handle<bevy::gltf::Gltf>,
-    pub layout: Option<Arc<Data>>,
-    pub(super) scene: Handle<WorldAsset>,
+    pub(super) source: Source,
+    pub plan: Option<Plan>,
     pub(super) motions: Vec<Arc<resonance_content::animation::Motion>>,
-    /// Only referenced textures need to be resident. Index by the authored
-    /// texture number, independently of how many materials share each image.
-    pub(super) textures: Vec<Option<Handle<Image>>>,
-    pub(super) views: Vec<[Option<Handle<Image>>; 2]>,
-}
-
-pub(super) fn sample_views(
-    material: &SceneMaterial,
-    images: &mut Assets<Image>,
-    cache: &mut super::scene::SampledImages,
-    mut texture: impl FnMut(usize) -> Result<Handle<Image>>,
-) -> Result<[Option<Handle<Image>>; 2]> {
-    let mut views = [None, None];
-    for (view, binding) in views.iter_mut().zip([&material.color, &material.multiply]) {
-        if let Some(binding) = binding {
-            let source = texture(binding.texture)?;
-            *view = super::scene::sampled_image(Some((source, binding.clone())), images, cache);
-        }
-    }
-    Ok(views)
 }
 
 /// Resolution owns sampler views alongside their source model. Every consumer
@@ -377,16 +491,7 @@ pub(super) struct ModelAssets<'w> {
 impl Part {
     #[cfg(test)]
     pub(crate) fn fixture(spec: ScenePart) -> Self {
-        Self {
-            spec,
-            has_eye_material: false,
-            gltf: default(),
-            scene: default(),
-            layout: None,
-            textures: vec![],
-            views: vec![],
-            motions: vec![],
-        }
+        Self::new(spec, default())
     }
 
     pub(super) fn group(
@@ -415,36 +520,21 @@ impl Part {
         loads: &super::loading::LoadTasks,
         path: impl Fn(&str) -> AssetPath<'static>,
     ) -> Self {
-        let gltf = server
-            .load_builder()
-            .with_guard(loads.ticket())
-            .load(path(&spec.mesh));
-        let mut textures = vec![None; spec.textures.len()];
-        for binding in spec
-            .materials
-            .iter()
-            .flat_map(|m| m.color.iter().chain(&m.multiply))
-        {
-            textures[binding.texture].get_or_insert_with(|| {
-                server
-                    .load_builder()
-                    .with_guard(loads.ticket())
-                    .load(path(&spec.textures[binding.texture]))
-            });
-        }
+        let source = Source::load(&spec, server, Some(loads), path, false);
+        Self::new(spec, source)
+    }
+
+    pub(super) fn new(spec: ScenePart, source: Source) -> Self {
         let has_eye_material = spec
             .appearance
             .as_ref()
             .and_then(|a| a.eyes)
-            .is_some_and(|eyes| textures.get(eyes).is_some_and(Option::is_some));
+            .is_some_and(|eyes| source.textures.get(eyes).is_some_and(Option::is_some));
         Self {
-            gltf,
-            layout: None,
-            scene: Handle::default(),
+            source,
+            plan: None,
             // The CPU preparation has already selected and bound each named clip.
             motions: spec.prepared_motion_snapshot().unwrap_or_default(),
-            textures,
-            views: Vec::new(),
             has_eye_material,
             spec,
         }
@@ -452,70 +542,40 @@ impl Part {
 
     pub(super) fn resolve(&mut self, assets: &mut ModelAssets) -> Result<bool> {
         profile_span!("model resolution");
-        let ModelAssets {
-            server,
-            gltfs,
-            scenes,
-            images,
-            sampled,
-        } = assets;
-        if let Some(error) = self.load_error(server) {
-            anyhow::bail!("{error}");
+        let server = &assets.server;
+        let ready = asset_ready(server, self.source.gltf.id().untyped())
+            .with_context(|| self.spec.mesh.clone())?;
+        for image in self.source.images() {
+            asset_ready(server, image.id().untyped()).with_context(|| self.spec.mesh.clone())?;
         }
         ensure!(
             self.motions.len() == self.spec.clips.len(),
             "model is missing prepared animation clips: {}",
             self.spec.mesh
         );
-        if !server.is_loaded_with_dependencies(self.gltf.id())
-            || !self
-                .textures
-                .iter()
-                .flatten()
-                .all(|h| images.contains(h.id()))
-        {
+        if !ready || !self.source.images().all(|h| assets.images.contains(h.id())) {
             return Ok(false);
         }
-        if self.layout.is_none() {
-            let gltf = gltfs.get(&self.gltf).context("loaded model missing")?;
-            self.scene = gltf.scenes.first().context("model has no scene")?.clone();
-            if !server.is_loaded_with_dependencies(self.scene.id()) {
+        if self.plan.is_none() {
+            let gltf = assets
+                .gltfs
+                .get(&self.source.gltf)
+                .context("loaded model missing")?;
+            let scene = gltf.scenes.first().context("model has no scene")?;
+            if !asset_ready(server, scene.id().untyped())? {
                 return Ok(false);
             }
-            let layout = prepared(scenes.get(&self.scene).context("loaded scene missing")?)?;
-            ensure!(
-                layout.meshes.len() == self.spec.materials.len(),
-                "model material recipe differs: {}",
-                self.spec.mesh
-            );
-            layout.check_bones(self.spec.bone_names.len())?;
-            // A prefetched view remains alive until the field is ready.
-            // SampledImages reuses it by source and sampler, even across parts.
-            self.views = self
-                .spec
-                .materials
-                .iter()
-                .map(|material| {
-                    sample_views(material, images, sampled, |i| {
-                        self.textures[i].clone().context("missing model texture")
-                    })
-                })
-                .collect::<Result<_>>()?;
-            self.layout = Some(layout);
+            let plan = self.source.bind(
+                &self.spec,
+                scene,
+                assets.scenes.get(scene).context("loaded scene missing")?,
+                &mut assets.images,
+                &mut assets.sampled,
+            )?;
+            plan.layout.check_bones(self.spec.bone_names.len())?;
+            self.plan = Some(plan);
         }
         Ok(true)
-    }
-
-    fn load_error(&self, server: &AssetServer) -> Option<String> {
-        std::iter::once(self.gltf.id().untyped())
-            .chain(self.textures.iter().flatten().map(|h| h.id().untyped()))
-            .find_map(|id| match server.get_load_states(id) {
-                Some((bevy::asset::LoadState::Failed(error), _, _))
-                | Some((_, _, bevy::asset::RecursiveDependencyLoadState::Failed(error))) => {
-                    Some(format!("{}: {error}", self.spec.mesh))
-                }
-                _ => None,
-            })
     }
 
     pub(super) fn spawn(&self, commands: &mut Commands, bundle: impl Bundle) -> (Entity, Instance) {
@@ -524,11 +584,14 @@ impl Part {
     }
 
     pub(super) fn instantiate(&self, commands: &mut Commands, root: Entity) -> Instance {
-        let data = self
-            .layout
+        let plan = self.resolved();
+        instantiate(commands, root, plan.scene.clone(), plan.layout.clone())
+    }
+
+    pub fn resolved(&self) -> &Plan {
+        self.plan
             .as_ref()
-            .expect("model must resolve before spawning");
-        instantiate(commands, root, self.scene.clone(), data.clone())
+            .expect("model must resolve before binding")
     }
 
     pub(super) fn pose_chains(&self, clip: Option<usize>) -> &[String] {
@@ -557,7 +620,12 @@ impl Part {
     }
 
     pub(super) fn sampled_images(&self) -> impl Iterator<Item = AssetId<Image>> {
-        self.views.iter().flatten().flatten().map(Handle::id)
+        self.resolved()
+            .views
+            .iter()
+            .flatten()
+            .flatten()
+            .map(Handle::id)
     }
 
     /// One handle per authored material. Mesh primitives sharing that slot
@@ -566,18 +634,9 @@ impl Part {
         &self,
         mut prepare: impl FnMut(usize, &SceneMaterial, TitleSurface) -> Handle<M>,
     ) -> Vec<Handle<M>> {
-        self.spec
-            .materials
-            .iter()
-            .zip(&self.views)
-            .enumerate()
-            .map(|(i, (spec, views))| {
-                prepare(
-                    i,
-                    spec,
-                    TitleSurface::model(&self.spec, spec, views.clone()),
-                )
-            })
+        self.resolved()
+            .surfaces(&self.spec)
+            .map(|(i, material, base)| prepare(i, material, base))
             .collect()
     }
     pub(super) fn field_materials(
@@ -607,10 +666,9 @@ impl Instance {
     /// Slot bounds were checked at capture and the material count at resolution.
     pub fn draws(&self) -> impl Iterator<Item = (usize, Entity, usize)> {
         self.data
-            .nodes
+            .draws
             .iter()
-            .enumerate()
-            .filter_map(|(i, node)| Some((i, self.nodes[i], node.draw.as_ref()?.slot.0)))
+            .map(|draw| (draw.node, self.nodes[draw.node], draw.slot.0))
     }
 
     pub fn bind_materials<M: Asset>(

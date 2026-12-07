@@ -54,15 +54,16 @@ pub(super) fn present(
     let (motors, enabled) = owner
         .as_ref()
         .and_then(|owner| {
-            let super::Phase::Scene(scene) = &owner.phase else {
-                return None;
-            };
+            let scene = owner.scene()?;
             (scene.state == super::SceneState::Active
                 && scene.failure.is_none()
                 && scene.completed.is_none())
             .then_some((
-                scene.sim.feedback.motors(scene.feedback_paused()),
-                scene.settings.rumble,
+                scene
+                    .sim
+                    .feedback
+                    .motors(scene.frame.clock.feedback_paused()),
+                scene.hud.settings.rumble,
             ))
         })
         .unwrap_or(([false; 4], false));
@@ -79,6 +80,7 @@ pub(super) fn present(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
     #[test]
     fn binary_delivery_uses_input_slots_stops_reassignment_and_never_drives_file_capture() {
         let mut world = World::new();
@@ -134,12 +136,11 @@ mod tests {
             .insert_resource(crate::display::OutputStage::Scanout)
             .add_message::<GamepadRumbleRequest>()
             .add_systems(Update, present);
-        let pad = app.world_mut().spawn(Gamepad::default()).id();
-        app.world_mut().resource_mut::<State>().devices[3] = Some(pad);
+        let pad = app.spawn_node(Gamepad::default());
+        app.edit_resource::<State>().devices[3] = Some(pad);
         app.update();
         let requests: Vec<_> = app
-            .world_mut()
-            .resource_mut::<Messages<GamepadRumbleRequest>>()
+            .edit_resource::<Messages<GamepadRumbleRequest>>()
             .drain()
             .collect();
         assert!(
@@ -148,11 +149,9 @@ mod tests {
         app.world_mut()
             .insert_resource(crate::display::OutputStage::Framebuffer);
         app.update();
-        assert!(
-            app.world()
-                .resource::<Messages<GamepadRumbleRequest>>()
-                .is_empty()
+        resonance_content::observe!(
+            app.read_resource::<Messages<GamepadRumbleRequest>>().is_empty(),
+            app.read_resource::<State>().devices => [None; 4],
         );
-        assert_eq!(app.world().resource::<State>().devices, [None; 4]);
     }
 }

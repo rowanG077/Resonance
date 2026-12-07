@@ -1,5 +1,6 @@
 //! The event VM is shared, but each scene drives different services to completion.
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use symphonia_script::vm::{NativeValue, Vm};
 use symphonia_script::{
     Op, Program,
@@ -37,9 +38,8 @@ impl Scene {
             .iter()
             .find(|function| function.name == task)
             .with_context(|| format!("event entry {task} was not found"))?;
-        ensure!(
-            function.public && function.is_task && function.results == 0,
-            "event entry {task} must be a public task without a return value"
+        requirements!("event entry {task} must be a public task without a return value" =>
+            function.public, function.is_task, function.results == 0
         );
         // A shared module can contain helpers for other scenes. Follow both
         // branches, including calls and spawned children, from this entry only.
@@ -120,13 +120,12 @@ pub(crate) fn check_field_entry(
 
 pub(crate) fn check_landmark_task(program: &Program, task: &str) -> Result<()> {
     let function = Scene::Landmark.task(program, task)?;
-    ensure!(
+    requirements!("landmark task {task} must take a world::Location and an i32 direction" =>
         function.parameter_layout
-            == ValueLayout::Sequence(vec![
-                ValueLayout::Scalar(Type::Asset("game::world::Location")),
-                ValueLayout::Scalar(Type::I32),
-            ]),
-        "landmark task {task} must take a world::Location and an i32 direction"
+        == ValueLayout::Sequence(vec![
+            ValueLayout::Scalar(Type::Asset("game::world::Location")),
+            ValueLayout::Scalar(Type::I32),
+        ])
     );
     Ok(())
 }

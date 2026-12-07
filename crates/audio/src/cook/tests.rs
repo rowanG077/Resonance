@@ -19,6 +19,25 @@ pub(super) fn test_bank<'a>(pool: &'a [u8], samples: &'a [u8]) -> Result<Bank<'a
     Bank::from_sections([&DESCRIPTOR, pool, samples, &[]])
 }
 
+pub(super) fn big_endian(words: impl IntoIterator<Item = u32>) -> Vec<u8> {
+    words.into_iter().flat_map(u32::to_be_bytes).collect()
+}
+
+pub(super) fn sound_notes(
+    bank: &Bank<'_>,
+    id: u16,
+    limits: Option<(u8, u8)>,
+) -> Result<Vec<crate::data::Note>> {
+    let sound = bank.sound(id)?;
+    let (priority, max_voices) = limits.unwrap_or((sound.priority, sound.max_voices));
+    let page = Page {
+        object: sound.object,
+        priority,
+        max_voices,
+    };
+    super::instrument::resolve(bank, page, sound.key, sound.volume, sound.pan)
+}
+
 pub(super) type Instruction = (u32, u32);
 pub(super) fn macro_pool(programs: &[(u16, &[Instruction])]) -> Vec<u8> {
     let mut words = vec![16, 0, 0, 0]; // Only the macro list has a head.
@@ -27,7 +46,7 @@ pub(super) fn macro_pool(programs: &[(u16, &[Instruction])]) -> Vec<u8> {
         words.extend(code.iter().flat_map(|&(a, b)| [a, b]));
     }
     words.push(u32::MAX);
-    words.into_iter().flat_map(u32::to_be_bytes).collect()
+    big_endian(words)
 }
 
 /// Send a root through both the bank reader and dependency resolver.

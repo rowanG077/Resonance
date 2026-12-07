@@ -1,7 +1,11 @@
 //! Editable field files. Original IDs belong to mappings and actor bindings;
 //! prepared gameplay objects are assembled from the current named resources.
 use super::*;
-use crate::{ScenePart, library::validate_path};
+use crate::{
+    ScenePart,
+    animation::{MotionRef, NamedMotion},
+    library::validate_path,
+};
 use anyhow::{Context, Result, ensure};
 use serde::de::DeserializeOwned;
 use std::collections::BTreeSet;
@@ -11,10 +15,9 @@ mod actors;
 mod common;
 pub mod script;
 pub use actors::{
-    ANIMATION_BINDINGS, ANIMATIONS, Actor, Actors, AnimationBinding, AnimationJoint,
-    AnimationMappings, AnimationTarget, JOINT_MAPPINGS, MODEL_GROUPS, MODELS, ModelBinding,
-    ModelGroup, ModelMappings, ResourceSelection, STANDALONE_MODELS, SharedAnimationBinding,
-    SharedBankBindings,
+    ANIMATIONS, Actor, Actors, AnimationBank, AnimationBinding, AnimationJoint, AnimationMappings,
+    AnimationTarget, JOINT_MAPPINGS, JointSelection, MODEL_GROUPS, MODELS, ModelBinding,
+    ModelGroup, ModelMappings, ResourceSelection, model_selector,
 };
 pub use common::Common;
 
@@ -83,14 +86,10 @@ pub enum EntryWhen {
 
 impl EntryTask {
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.module.split("::").all(crate::script_identifier),
-            "invalid field entry module"
-        );
-        ensure!(
-            crate::script_identifier(&self.task),
-            "invalid field entry task"
-        );
+        requirements! {
+            "invalid field entry module" => self.module.split("::").all(crate::script_identifier);
+            "invalid field entry task" => crate::script_identifier(&self.task);
+        }
         Ok(())
     }
 }
@@ -133,18 +132,18 @@ impl crate::resources::Resource for Definition {
                 "field interaction requires an actor"
             );
             for &actor in &binding.actors {
-                ensure!(
-                    (0..=i32::from(i16::MAX)).contains(&actor),
-                    "invalid interaction actor {actor}"
-                );
-                ensure!(actors.insert(actor), "duplicate interaction actor {actor}");
+                requirements! {
+                    "invalid interaction actor {actor}" =>
+                        (0..=i32::from(i16::MAX)).contains(&actor);
+                    "duplicate interaction actor {actor}" => actors.insert(actor);
+                }
             }
         }
         Ok(())
     }
 
-    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
-        self.audio.validate_links(library, &owner.entry_path())?;
+    fn validate_links(&self, _owner: &Key, library: &crate::library::Library) -> Result<()> {
+        self.audio.validate_speech()?;
         if let Some(entry) = &self.entry {
             for (index, argument) in entry.arguments.iter().enumerate() {
                 if let Some(asset) = argument.asset_ref() {
@@ -196,8 +195,8 @@ impl Definition {
             for texture in part
                 .materials
                 .iter()
-                .flat_map(|material| material.color.iter().chain(&material.multiply))
-                .filter_map(|binding| part.textures.get(binding.texture))
+                .flat_map(crate::SceneMaterial::stages)
+                .filter_map(|(_, binding)| part.textures.get(binding.texture))
             {
                 ensure!(!cancelled(), "field preparation cancelled");
                 snapshot.read(texture, 64 * 1024 * 1024)?;
@@ -207,13 +206,7 @@ impl Definition {
         captured(snapshot, &mut field)?;
         use crate::media::Reader as _;
         let mut read = snapshot.reader(&cancelled);
-        prepare_clips(
-            field.all_parts_mut(),
-            &mut read,
-            None,
-            common,
-            &mut Motions::new(),
-        )?;
+        prepare_clips(field.all_parts_mut(), &mut read, |_| true, common)?;
         field.validate().with_context(|| format!("field {key}"))?;
         for resource in self.references().chain(field.references()) {
             read.read(resource)
@@ -286,13 +279,7 @@ impl Definition {
         mut read: impl crate::media::Reader,
     ) -> Result<FieldAssets> {
         let mut field = self.assemble_documents(key, namespace, &mut read, None)?;
-        prepare_clips(
-            field.all_parts_mut(),
-            &mut read,
-            None,
-            None,
-            &mut Motions::new(),
-        )?;
+        prepare_clips(field.all_parts_mut(), &mut read, |_| true, None)?;
         field.validate().with_context(|| format!("field {key}"))?;
         Ok(field)
     }
@@ -308,7 +295,7 @@ impl Definition {
         common: Option<&Common>,
     ) -> Result<FieldAssets> {
         self.validate()?;
-        let mut scene: Scene = json(&mut read, &self.scene)?;
+        let mut scene = Arc::unwrap_or_clone(json::<Scene>(&mut read, &self.scene)?);
         let mut doors = Vec::new();
         for part in &mut scene.parts {
             let mesh = read.read(&part.mesh)?;
@@ -322,7 +309,7 @@ impl Definition {
                 .with_context(|| format!("decode {path}"))?,
             None => Collision::default(),
         };
-        let bindings: Actors = json(&mut read, &self.actors)?;
+        let bindings = json::<Actors>(&mut read, &self.actors)?;
         let dynamic_resources = bindings.dynamic_resources;
         let local_resources = bindings.local_resources.clone();
         let (actors, model_bindings) = bindings
@@ -332,7 +319,7 @@ impl Definition {
         let shared = namespace.document::<settings::Settings>(&scene.effects)?;
         let particles = shared.resolve_particles(scene.particles);
         let save_point = shared.resolve_save_point(scene.save_point, &model_bindings)?;
-        let field = FieldAssets {
+        Ok(FieldAssets {
             joint_mappings: {
                 read.read(JOINT_MAPPINGS)?;
                 namespace.document_arc(JOINT_MAPPINGS)?
@@ -374,25 +361,18 @@ impl Definition {
             blink: scene.blink.unwrap_or_else(|| shared.blink.clone()),
             particles,
             overlays: scene.overlays,
-            save_point_tutorial: save_point.tutorial.0,
-            save_point_unlock: save_point.unlock.0,
-            save_point_no_gem: save_point.no_gem.0,
-        };
-        Ok(field)
+            save_point,
+        })
     }
 }
-
-type Motions =
-    BTreeMap<crate::animation::MotionRef, (Arc<[u8]>, Arc<crate::animation::NamedMotion>)>;
 
 fn prepare_clips<'a>(
     parts: impl Iterator<Item = &'a mut ScenePart>,
     read: &mut impl crate::media::Reader,
-    bank: Option<u32>,
+    selected: impl Fn(Option<u32>) -> bool,
     common: Option<&Common>,
-    motions: &mut Motions,
 ) -> Result<()> {
-    use crate::{BoundMotion, MotionInput, MotionSource, MotionSources, animation::MotionRef};
+    use crate::BoundMotion;
     use std::collections::btree_map::Entry;
     // Reads remain on the snapshot thread. Every target borrows its output
     // slot directly, so workers share only immutable bytes, joints and bones.
@@ -401,17 +381,23 @@ fn prepare_clips<'a>(
         joints: &'a crate::JointMap,
         output: &'a mut Option<BoundMotion>,
     }
-    #[derive(Default)]
     struct Bank<'a> {
         bytes: Arc<[u8]>,
         clips: BTreeMap<MotionRef, Vec<Target<'a>>>,
     }
     let parts: Vec<_> = parts.collect();
-    let mut outputs: Vec<_> = parts.iter().map(|part| part.retained_motions()).collect();
+    let mut outputs: Vec<_> = parts
+        .iter()
+        .map(|part| {
+            part.retained_clips()
+                .map(|clip| clip.cloned())
+                .collect::<Vec<_>>()
+        })
+        .collect();
     let mut jobs = BTreeMap::new();
     for (model, slots) in parts.iter().zip(&mut outputs) {
         for (clip, output) in model.clips.iter().zip(slots) {
-            if bank.is_some_and(|bank| clip.animation_resource != Some(bank)) {
+            if !selected(clip.animation_resource) {
                 continue;
             }
             let reference = read.resolve(&clip.motion)?.motion()?;
@@ -432,41 +418,24 @@ fn prepare_clips<'a>(
 
     // One bank per job, up to four workers. A clip is decoded once even
     // when it is bound to different models or selected through aliases.
-    let decoded = crate::library::ordered(
+    crate::library::ordered(
         jobs.into_values(),
         (8, 4, 1),
         "animation preparation worker panicked",
         |job| {
-            let mut sources = MotionSources::new();
-            let mut clips = Vec::new();
+            let mut decode = common::decoder(&job.bytes, common);
             for (reference, targets) in job.clips {
-                let named = match motions.get(&reference) {
-                    Some((bytes, named)) if crate::same_bytes(bytes, &job.bytes) => named.clone(),
-                    _ => match common {
-                        Some(common) => common.decode(&reference, &job.bytes, &mut sources)?,
-                        None => MotionSource::capture(&mut sources, &reference, &job.bytes)?
-                            .named(&reference)?,
-                    },
-                };
-                let input = Arc::new(MotionInput {
-                    reference,
-                    bytes: job.bytes.clone(),
-                    _source: common.map(|_| named.clone()),
-                });
+                let (input, named) = decode(reference)?;
                 for target in targets {
                     let motion = named
                         .bind_shared(target.bones, target.joints)
                         .with_context(|| format!("decode field motion {:?}", input.reference))?;
                     *target.output = Some((input.clone(), motion));
                 }
-                if common.is_none() {
-                    clips.push((input.reference.clone(), (input.bytes.clone(), named)));
-                }
             }
-            Ok(clips)
+            Ok(())
         },
     )?;
-    motions.extend(decoded.into_iter().flatten());
     for (part, prepared) in parts.into_iter().zip(outputs) {
         part.retain_motions(prepared);
     }
@@ -514,7 +483,7 @@ pub struct Model {
     pub native_resource: Option<u32>,
     /// Service roles select an actual motion declared on this model's primary part.
     pub service_motions: BTreeMap<ServiceMotion, ServiceMotionBinding>,
-    #[serde(flatten, with = "crate::model_parts")]
+    #[required]
     pub parts: Vec<ScenePart>,
     #[asset_schema(as = "Option<crate::media::links::MeshFile>")]
     pub collision: Option<String>,
@@ -569,14 +538,9 @@ impl Model {
                 format!("$[\"service_motions\"][{}]", serde_json::to_string(role)?),
                 (|| -> Result<()> {
                     crate::animation::validate_reference(&binding.motion)?;
-                    ensure!(
-                        self.parts.first().is_some_and(|part| part
-                            .clips
-                            .iter()
-                            .filter(|clip| binding.matches(clip))
-                            .count()
-                            == 1),
-                        "service motion must select one primary clip: {binding:?}"
+                    let primary = self.parts.first().into_iter().flat_map(|part| &part.clips);
+                    requirements!("service motion must select one primary clip: {binding:?}" =>
+                        primary.filter(|clip| binding.matches(clip)).take(2).count() == 1
                     );
                     Ok(())
                 })(),
@@ -589,7 +553,11 @@ impl Model {
 #[cfg(test)]
 mod visibility_tests;
 
-fn json<T: DeserializeOwned>(read: &mut impl crate::media::Reader, path: &str) -> Result<T> {
+fn json<T: DeserializeOwned + Clone + Send + Sync + 'static>(
+    read: &mut impl crate::media::Reader,
+    path: &str,
+) -> Result<Arc<T>> {
     validate_path(path)?;
-    crate::library::decode(&read.read(path)?).with_context(|| format!("decode {path}"))
+    let bytes = read.read(path)?;
+    crate::library::decode_selected(read, path, &bytes).with_context(|| format!("decode {path}"))
 }

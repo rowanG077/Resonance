@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::observe;
 
 #[test]
 fn cornered_healer_casts_after_retreat_times_out() -> Result<()> {
@@ -13,10 +14,9 @@ fn cornered_healer_casts_after_retreat_times_out() -> Result<()> {
     prepared.actors[3].position = [500., 0., 0.];
     prepared.actors[4].availability = ActorAvailability::Absent;
     let mut battle = prepared.finish()?;
-    step_idle(&mut battle, 30)?;
-    assert_eq!(battle.activity(AI), Activity::Approaching);
-    assert_eq!(battle.actors[2].position[0], 850.);
-    step_idle(&mut battle, 60)?;
+    battle.play(Wait(30))?;
+    observe!(battle.activity(AI) => Activity::Approaching, battle.actors[2].position[0] => 850.);
+    battle.play(Wait(60))?;
     assert_eq!(battle.actors[2].hp, 40);
     Ok(())
 }
@@ -73,11 +73,10 @@ fn post_action_formation_destination_remains_anchored_when_an_actor_occupies_it(
     battle.actors[0].movement.steering.home = [-600., 0., -300.];
     battle.actors[2].movement.steering.home_offset = [600., 0., 300.];
     battle.actors[2].position = [250., 0., 0.];
-    assert!(battle.begin_recovery_return(AI)?);
-    assert_eq!(battle.actors[2].movement.steering.home, [0.; 3]);
-    assert!(matches!(
-        battle.runtime[2].task(),
-        crate::state::ActorTask::Returning(_)
-    ));
+    observe!(
+        battle.begin_recovery_return(AI)?,
+        battle.actors[2].movement.steering.home => [0.; 3],
+        matches!(battle.runtime[2].task(), crate::state::ActorTask::Returning(_)),
+    );
     Ok(())
 }

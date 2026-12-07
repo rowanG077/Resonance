@@ -5,7 +5,6 @@
 mod auxiliary;
 mod bank_reset;
 mod catalog;
-mod constant;
 mod decode;
 mod domains;
 mod encode;
@@ -16,10 +15,7 @@ mod source;
 pub use auxiliary::{decompile_utf8_messages, write_message_parts};
 pub use catalog::Definitions;
 pub(crate) use decode::wrap_calls;
-pub use decode::{
-    Decompilation, IdentityUse, MessageIdentityUse, decompile, decompile_utf8_with_context,
-    decompile_with_context,
-};
+pub use decode::{Decompilation, IdentityUse, MessageIdentityUse, decompile};
 pub(crate) use encode::validate_messages;
 pub use encode::{compile, compile_program};
 pub use source::Source;
@@ -32,10 +28,17 @@ use symphonia_script::scenario::{Analysis, Instruction};
 const PREFIX_PRECEDENCE: u8 = 13;
 const POSTFIX_PRECEDENCE: u8 = 14;
 
+// All labels are lifting barriers. A task also starts an independent flow of execution.
+type Labels = BTreeMap<usize, Label>;
+struct Label {
+    name: String,
+    task: bool,
+}
+
 /// A lifted sequence can start at a label but cannot cross a gap or enter another label.
 fn straight_line<'a>(
     analysis: &'a Analysis,
-    labels: &'a BTreeMap<usize, String>,
+    labels: &'a Labels,
     start: u32,
 ) -> impl Iterator<Item = &'a Instruction> {
     let mut next = start;

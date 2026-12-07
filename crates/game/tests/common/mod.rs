@@ -1,49 +1,25 @@
-//! Utilities shared by independent integration test binaries.
+//! Shared game fixtures. Every target runs the same menu, scene and battle drivers.
 #![allow(dead_code)] // Each binary exercises a different subset of the fixtures.
-use resonance_battle::{
-    ActionId, ActionKey, ActionRequest, ActorId, Battle, BattleFrame, BattleInput,
-};
+#[macro_use]
+mod steps;
+pub mod action;
+pub mod battle;
+pub mod field_menu;
+pub mod scene;
+pub mod tech;
 use resonance_content::{
     library::Library,
     prepared::Files,
     resources::{Key, Resource},
     session::SessionData,
+    skit::{SkitCatalog, document as skits},
 };
-use resonance_events::{SavedProgress, party::Party};
-use resonance_game::{
-    Checkpoint,
-    field::FieldCheckpoint,
-    menu::{Menu, Page, Resources, script::Catalog},
-};
+use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, party::Party};
+use resonance_game::menu::{Menu, Page, Resources, script::Catalog};
 use serde::de::DeserializeOwned;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-pub fn request(actor: ActorId, action: ActionKey, target: ActorId) -> BattleInput {
-    ActionRequest {
-        actor,
-        action,
-        target,
-    }
-    .into()
-}
-
-pub fn begin_action(
-    battle: &mut Battle,
-    actor: ActorId,
-    action: ActionKey,
-    target: ActorId,
-) -> anyhow::Result<(ActionId, BattleFrame)> {
-    use anyhow::Context;
-    let frame = battle.step(request(actor, action, target))?;
-    let handle = frame
-        .actions
-        .iter()
-        .find(|(id, owner, _)| *owner == actor && battle.action_definition(*id) == Some(action))
-        .with_context(|| format!("{action:?} did not start for {actor:?}"))?
-        .0;
-    Ok((handle, frame))
-}
+use symphonia_script::{NativeCall, Program};
 
 pub fn asset_root() -> PathBuf {
     std::env::var_os("RESONANCE_TEST_ASSETS")
@@ -53,12 +29,19 @@ pub fn asset_root() -> PathBuf {
         })
 }
 
-pub fn library() -> Library {
-    // Admit metadata once per test binary.
-    static LIBRARY: std::sync::OnceLock<Library> = std::sync::OnceLock::new();
+/// All installed gameplay fixtures share this immutable index. Lazy reads,
+/// diagnostics and layered edits still belong to the individual capture.
+pub fn try_library() -> anyhow::Result<Library> {
+    static LIBRARY: std::sync::OnceLock<anyhow::Result<Library>> = std::sync::OnceLock::new();
     LIBRARY
-        .get_or_init(|| Library::open(&asset_root(), &[]).unwrap())
-        .clone()
+        .get_or_init(|| Library::open(&asset_root(), &[]))
+        .as_ref()
+        .cloned()
+        .map_err(|error| anyhow::anyhow!("{error:#}"))
+}
+
+pub fn library() -> Library {
+    try_library().unwrap()
 }
 
 pub fn mod_library(name: &str, root: &Path) -> anyhow::Result<Library> {
@@ -85,62 +68,21 @@ pub fn existing_save(original: &SessionData, edited: &SessionData) -> anyhow::Re
     Ok(saved)
 }
 
-pub fn starting_gems(
-    level: u8,
-    skills: [resonance_content::ex_skills::Key; 2],
-) -> [(u8, resonance_content::characters::Gem); 2] {
-    let [first, second] = skills;
-    [(1, first), (2, second)].map(|(slot, skill)| {
-        (
-            slot,
-            resonance_content::characters::Gem {
-                level,
-                skill: Some(skill),
-            },
-        )
+pub const STORY_OFFSET: u16 = 0x40;
+
+pub fn story_memory(story: i32) -> anyhow::Result<symphonia_script::vm::Memory> {
+    let mut memory = symphonia_script::vm::Memory::default();
+    memory.write(STORY_OFFSET, symphonia_script::Width::S32, story)?;
+    Ok(memory)
+}
+
+/// A fresh story checkpoint independent of the field or world entry being tested.
+pub fn progress(party: Party, story: i32) -> anyhow::Result<resonance_events::PersistentState> {
+    Ok(resonance_events::PersistentState {
+        memory: story_memory(story)?,
+        party: Some(party),
+        ..Default::default()
     })
-}
-
-pub fn menu_party(resources: &Resources, count: usize) -> anyhow::Result<Party> {
-    let mut party = Party::new(&resources.session, Default::default())?;
-    party.formation = party
-        .members
-        .iter()
-        .take(count)
-        .map(|m| m.character.clone())
-        .collect();
-    Ok(party)
-}
-
-pub fn opening_menu(resources: Arc<Resources>, page: Page, progress: SavedProgress) -> Menu {
-    let checkpoint = Checkpoint::Field(FieldCheckpoint {
-        allow_incomplete_scripts: false,
-        new_game_plus: false,
-        field: resources.session.initial.start_field.clone(),
-        position: [0.; 3],
-        heading: 0.,
-        camera: None,
-        played_ticks: 0,
-        progress,
-    });
-    let mut menu = Menu::new(page, Some(checkpoint), true);
-    menu.resources = Some(resources);
-    menu.begin_opening();
-    menu
-}
-
-/// Read current files through the admitted library namespace.
-fn read(paths: &[&str]) -> Vec<Arc<[u8]>> {
-    let library = library();
-    let mut snapshot = library.snapshot();
-    paths
-        .iter()
-        .map(|path| {
-            snapshot
-                .read(path, resonance_content::preparation::ASSET_LIMIT)
-                .unwrap_or_else(|error| panic!("{path}: {error:#}"))
-        })
-        .collect()
 }
 
 /// Publish a complete edited resource through the ordinary filesystem interface.
@@ -155,17 +97,34 @@ pub fn write_mod(root: &Path, path: &str, document: &impl serde::Serialize) -> a
 // Some integration targets use only captured current documents.
 pub fn cooked<T: DeserializeOwned>(path: impl AsRef<Path>) -> T {
     let path = path.as_ref().to_str().unwrap();
-    serde_json::from_slice(&read(&[path])[0]).unwrap_or_else(|error| panic!("{path}: {error}"))
+    let library = library();
+    let bytes = library
+        .snapshot()
+        .read(path, resonance_content::preparation::ASSET_LIMIT)
+        .unwrap_or_else(|error| panic!("{path}: {error:#}"));
+    serde_json::from_slice(&bytes).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
+
+fn read_field(library: &Library, id: u32) -> anyhow::Result<resonance_content::field::FieldAssets> {
+    let key = library.native_key::<resonance_content::field::document::Definition>(id)?;
+    Ok(
+        resonance_content::field::document::capture_scene(&mut library.snapshot(), &key, || false)?
+            .1,
+    )
 }
 
 pub fn field(id: u32) -> resonance_content::field::FieldAssets {
-    let library = library();
-    let key = library
-        .native_key::<resonance_content::field::document::Definition>(id)
-        .unwrap();
-    resonance_content::field::document::capture_scene(&mut library.snapshot(), &key, || false)
-        .unwrap()
-        .1
+    read_field(&library(), id).unwrap()
+}
+
+pub fn required_root() -> anyhow::Result<PathBuf> {
+    std::env::var_os("RESONANCE_TEST_ASSETS")
+        .map(PathBuf::from)
+        .ok_or_else(|| anyhow::anyhow!("set RESONANCE_TEST_ASSETS"))
+}
+
+pub fn required_field(id: u32) -> anyhow::Result<resonance_content::field::FieldAssets> {
+    read_field(&Library::open(&required_root()?, &[])?, id)
 }
 
 pub fn captured(
@@ -182,19 +141,22 @@ pub fn scene_files(field: &resonance_content::field::document::Key) -> Arc<Files
         .into()
 }
 
-pub fn technique(
-    library: &Library,
-    key: &resonance_content::arte::document::Key,
-) -> anyhow::Result<resonance_battle::TechniqueId> {
-    let catalogue = library.catalogue::<resonance_content::arte::document::Entry>()?;
-    Ok(resonance_battle::TechniqueId(
-        catalogue.resolve(key)?.try_into()?,
-    ))
-}
-
 pub fn skits() -> resonance_content::skit::SkitCatalog {
     let library = library();
     resonance_content::skit::document::capture(&mut library.snapshot(), &|| false).unwrap()
+}
+
+pub fn capture_skit(
+    key: &skits::Key,
+) -> anyhow::Result<(Arc<SkitCatalog>, Arc<symphonia_script::Program>, Files)> {
+    let mut snapshot = library().snapshot();
+    let (selected, program) = skits::capture_scenario(&mut snapshot, key, &|| false)?;
+    let files = Files::capture_snapshot(
+        &snapshot,
+        || false,
+        resonance_content::diagnostics::Diagnostics::new(true),
+    )?;
+    Ok((Arc::new(selected), program, files))
 }
 
 pub fn gameplay(library: &Library, strict: bool) -> anyhow::Result<Files> {
@@ -215,12 +177,17 @@ pub fn temporary_mod() -> anyhow::Result<tempfile::TempDir> {
 /// Publish menu files for synthetic fixtures without an installed game.
 pub fn published_menus() -> anyhow::Result<tempfile::TempDir> {
     let layer = temporary_mod()?;
+    publish_menus(layer.path())?;
+    Ok(layer)
+}
+
+pub fn publish_menus(root: &Path) -> anyhow::Result<()> {
     for (path, source) in resonance_script_content::menu_files() {
-        let target = layer.path().join(path);
+        let target = root.join(path);
         std::fs::create_dir_all(target.parent().unwrap())?;
         std::fs::write(target, source)?;
     }
-    Ok(layer)
+    Ok(())
 }
 
 /// Use the menu rules prepared by the session from these exact captured files.
@@ -233,14 +200,8 @@ pub fn menu_resources_with_catalog(
     files: Files,
     scripts: Arc<Catalog>,
 ) -> anyhow::Result<Arc<Resources>> {
-    use anyhow::Context;
-    let session = Arc::new(SessionData::load(&files)?);
     Ok(Arc::new(Resources {
-        data: session
-            .rules
-            .clone()
-            .context("missing session menu rules")?,
-        session,
+        session: Arc::new(SessionData::load(&files)?),
         files: Arc::new(files),
         scripts: Some(scripts),
     }))
@@ -253,7 +214,7 @@ pub fn menu() -> resonance_content::menu_data::MenuData {
 
 pub fn checkpoint_camera() -> resonance_events::camera::CameraSettings {
     let mut rig = resonance_events::camera::CameraRig::default();
-    *rig.current_mut() = resonance_events::camera::EntryCamera::following(1).camera;
+    *rig.current_mut() = resonance_events::camera::FieldCamera::following(1);
     rig.settings(1).unwrap()
 }
 
@@ -267,16 +228,31 @@ pub fn session() -> SessionData {
     SessionData::load(&files).unwrap()
 }
 
+// All scene fixtures use the event suite’s native ABI and record layout.
+#[path = "../../../resonance-events/tests/common/bytecode.rs"]
+pub mod bytecode;
+pub use bytecode::{decode as decode_program, native};
+
+pub fn empty_program() -> Arc<Program> {
+    decode_program(bytecode::scenario(&[0x20ff], &[])).unwrap()
+}
+
 /// Main bytecode terminates immediately before the fixture's idle event 42.
-pub fn native_program(main: &[u16]) -> anyhow::Result<Arc<symphonia_script::Program>> {
-    let event_pc = u16::try_from(main.len() + 1)?;
-    let bytes = [10, 0, 0, 1, 0, 2, 0, 42, 0, event_pc]
-        .into_iter()
-        .chain(main.iter().copied())
-        .chain([0x20ff, 0x20ff])
-        .flat_map(u16::to_be_bytes)
-        .collect::<Vec<_>>();
-    Ok(Arc::new(symphonia_script::Program::decode(&bytes)?))
+pub fn native_program(main: &[u16]) -> anyhow::Result<Arc<Program>> {
+    u16::try_from(main.len() + 1)?;
+    let mut body = main.to_vec();
+    body.push(0x20ff);
+    Ok(decode_program(bytecode::scenario(
+        &body,
+        &[(2, 42, &[0x20ff])],
+    ))?)
+}
+
+/// The caller marks its first resumed tick with flag 511.
+pub fn scripted_request(words: &mut Vec<u16>, command: NativeCall, args: &[i32]) {
+    native(words, command, args);
+    words.push(0x3000);
+    native(words, NativeCall::SetEventBit, &[511]);
 }
 
 /// Enter the native merchant service and retain its real event continuation.
@@ -285,14 +261,22 @@ pub fn merchant_request(
     selector: u16,
     party: Party,
 ) -> anyhow::Result<resonance_events::EventRuntime> {
-    use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
-    let program = native_program(&[
-        0x0200, selector, 0, 0x3000, 0x4000, 0x2067, 0x3000, 0x0200, 511, 0, 0x3000, 0x4000, 0x2068,
-    ])?;
+    let mut code = Vec::new();
+    scripted_request(&mut code, NativeCall::OpenMenu, &[selector.into()]);
     let mut world = GameWorld::default();
     world.party = Some(party);
+    menu_events(resources, native_program(&code)?, world, [0x20, 0x24, 0x28])
+}
+
+/// A real event caller sees the exact rules and namespace of the menu it opened.
+pub fn menu_events(
+    resources: &Resources,
+    program: Arc<Program>,
+    world: GameWorld,
+    addresses: impl IntoIterator<Item = u16>,
+) -> anyhow::Result<EventRuntime> {
     let mut memory = symphonia_script::vm::Memory::default();
-    for address in [0x20, 0x24, 0x28] {
+    for address in addresses {
         memory.write(address, symphonia_script::Width::S32, 31)?;
     }
     EventRuntime::with_state(
@@ -300,7 +284,6 @@ pub fn merchant_request(
         Arc::new(ResourceLibrary {
             library: resources.files.library().cloned(),
             session_data: Some(resources.session.clone()),
-            menu_data: Some(resources.data.clone()),
             ..Default::default()
         }),
         world,

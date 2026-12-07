@@ -61,93 +61,74 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::input::{
+        AxisDirection::*,
+        Keymap,
+        PhysicalInput::Axis,
+        fixture::{key, pad},
+    };
+
+    /// Each row is a complete held set. A recording only finishes after every
+    /// component is released. Check both the recorded keys and their order.
+    fn record(
+        mut recorder: Capture,
+        frames: &[&[PhysicalInput]],
+        expected: &[PhysicalInput],
+    ) -> InputChord {
+        for (i, frame) in frames.iter().enumerate() {
+            let held = frame.iter().cloned().collect();
+            assert!(
+                recorder.sample(&held).is_none(),
+                "early release at frame {i}: {held:?}"
+            );
+        }
+        let chord = recorder
+            .sample(&BTreeSet::new())
+            .expect("finished recording");
+        assert_eq!(chord.0, expected);
+        chord
+    }
+
     #[test]
     fn releasing_a_button_does_not_replace_a_larger_raw_chord_with_aliased_directions() {
-        use resonance_content::input::AxisDirection;
-        let button = PhysicalInput::Button("East".into());
-        let left = PhysicalInput::Axis(AxisDirection::LeftLeft);
-        let right = PhysicalInput::Axis(AxisDirection::LeftRight);
-        let mut capture = Capture::chord([]);
-        capture.sample(&BTreeSet::new());
-        capture.sample(&[button.clone(), left.clone(), right.clone()].into());
-        capture.sample(&[left.clone(), right.clone()].into());
-        let chord = capture.sample(&BTreeSet::new()).unwrap();
-        assert_eq!(chord.0, [button, left, right]);
+        let held = [pad("East"), Axis(LeftLeft), Axis(LeftRight)];
+        record(Capture::chord([]), &[&[], &held, &held[1..]], &held);
     }
     #[test]
     fn standard_keymap_capture_retains_signed_stick_directions() {
-        use resonance_content::input::AxisDirection;
-        let left = PhysicalInput::Axis(AxisDirection::LeftLeft);
-        let mut capture = Capture::after_opening([]);
-        capture.sample(&BTreeSet::new());
-        capture.sample(&[left.clone()].into());
-        assert_eq!(capture.sample(&BTreeSet::new()).unwrap().0, [left]);
+        let held = [Axis(LeftLeft)];
+        record(Capture::after_opening([]), &[&[], &held], &held);
     }
     #[test]
     fn opener_is_ignored_and_chords_finish_only_after_all_components_release() {
-        let opener = PhysicalInput::Key("Enter".into());
-        let a = PhysicalInput::Button("Other(9)".into());
-        let b = PhysicalInput::Axis(resonance_content::input::AxisDirection::RightUp);
-        let mut capture = Capture::default();
-        assert!(capture.sample(&[opener].into()).is_none());
-        assert!(capture.sample(&BTreeSet::new()).is_none());
-        assert!(capture.sample(&[a.clone()].into()).is_none());
-        assert!(capture.sample(&[a.clone(), b.clone()].into()).is_none());
-        assert!(capture.sample(&[b.clone()].into()).is_none());
-        let chord = capture.sample(&BTreeSet::new()).unwrap();
-        assert_eq!(chord.0.into_iter().collect::<BTreeSet<_>>(), [a, b].into());
+        let held = [pad("Other(9)"), Axis(RightUp)];
+        record(
+            Capture::default(),
+            &[&[key("Enter")], &[], &held[..1], &held, &held[1..]],
+            &held,
+        );
     }
     #[test]
     fn rolling_inputs_record_the_last_largest_chord_that_was_actually_held() {
-        let mut capture = Capture::default();
-        let key = |name: &str| PhysicalInput::Key(name.into());
-        capture.sample(&BTreeSet::new());
-        capture.sample(&[key("KeyA"), key("KeyB")].into());
-        capture.sample(&[key("KeyB")].into());
-        capture.sample(&[key("KeyB"), key("KeyC")].into());
-        let chord = capture.sample(&BTreeSet::new()).unwrap();
-        assert_eq!(chord.0, [key("KeyB"), key("KeyC")]);
+        let keys = ["KeyA", "KeyB", "KeyC"].map(key);
+        record(
+            Capture::default(),
+            &[&[], &keys[..2], &keys[1..2], &keys[1..]],
+            &keys[1..],
+        );
     }
-
     #[test]
     fn held_modifiers_are_kept_after_releasing_the_opener() {
-        let enter = PhysicalInput::Key("Enter".into());
-        let shift = PhysicalInput::Key("ShiftLeft".into());
-        let key = PhysicalInput::Key("KeyA".into());
-        let mut capture = Capture::after_opening([enter.clone()]);
-        capture.sample(&[enter, shift.clone()].into());
-        capture.sample(&[shift.clone()].into());
-        capture.sample(&[shift.clone(), key.clone()].into());
-        capture.sample(&[shift.clone()].into());
-        assert_eq!(
-            capture
-                .sample(&BTreeSet::new())
-                .unwrap()
-                .0
-                .into_iter()
-                .collect::<BTreeSet<_>>(),
-            [shift, key].into()
-        );
+        let capture = Capture::after_opening([key("Enter")]);
+        let held = [key("KeyA"), key("ShiftLeft")];
+        let opener = [key("Enter"), key("ShiftLeft")];
+        record(capture, &[&opener, &held[1..], &held, &held[1..]], &held);
     }
-
     #[test]
     fn the_opener_can_be_part_of_a_combo_without_releasing_it_first() {
-        use resonance_content::input::{AxisDirection, Keymap};
-        let confirm = PhysicalInput::Button("South".into());
-        let direction = PhysicalInput::Axis(AxisDirection::LeftRight);
-        let mut capture = Capture::chord([confirm.clone()]);
-        assert!(capture.sample(&[confirm.clone()].into()).is_none());
-        assert!(
-            capture
-                .sample(&[confirm.clone(), direction.clone()].into())
-                .is_none()
-        );
-        assert!(capture.sample(&[confirm.clone()].into()).is_none());
-        let chord = capture.sample(&BTreeSet::new()).unwrap();
-        assert_eq!(
-            chord.0.iter().cloned().collect::<BTreeSet<_>>(),
-            [confirm, direction].into()
-        );
+        let capture = Capture::chord([pad("South")]);
+        let held = [pad("South"), Axis(LeftRight)];
+        let chord = record(capture, &[&held[..1], &held, &held[..1]], &held);
         chord.validate(&Keymap::default()).unwrap();
     }
 }

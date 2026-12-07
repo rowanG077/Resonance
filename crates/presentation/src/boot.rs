@@ -42,55 +42,17 @@ pub(super) struct BootCamera;
 #[derive(Component)]
 pub(super) struct LogoQuad;
 
-pub(super) fn setup(
-    commands: &mut Commands,
-    server: &AssetServer,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<TitleText>,
-    boot: &mut Playback,
-    source: Handle<Image>,
-) {
-    let Some(logos) = &boot.logos else {
-        return;
-    };
-    if !logos.active() {
-        return;
+impl Playback {
+    pub fn load(&mut self, server: &AssetServer) -> Option<Handle<Image>> {
+        let logos = self.logos.as_ref().filter(|logos| logos.active())?;
+        self.images = logos
+            .sequence()
+            .0
+            .iter()
+            .map(|logo| server.load(logo.image.clone()))
+            .collect();
+        Some(self.images[0].clone())
     }
-    boot.images = logos
-        .sequence()
-        .0
-        .iter()
-        .map(|logo| server.load(logo.image.clone()))
-        .collect();
-    commands.spawn((
-        Mesh2d(meshes.add(Rectangle::new(1., 1.))),
-        MeshMaterial2d(materials.add(TitleText {
-            source: boot.images[0].clone(),
-            opacity_pulse: Vec4::ZERO,
-        })),
-        LogoQuad,
-        RenderLayers::layer(4),
-    ));
-    commands.spawn((
-        Camera2d,
-        Msaa::Off,
-        BootCamera,
-        RenderLayers::layer(4),
-        Camera {
-            order: -2,
-            clear_color: ClearColorConfig::Custom(Color::BLACK),
-            ..default()
-        },
-        camera::overlay_alignment(),
-        RenderTarget::Image(source.into()),
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::Fixed {
-                width: WIDTH as f32,
-                height: HEIGHT as f32,
-            },
-            ..OrthographicProjection::default_2d()
-        }),
-    ));
 }
 
 pub(super) fn advance(
@@ -167,9 +129,9 @@ pub(super) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
     use bevy::{
         asset::RenderAssetUsages,
-        ecs::system::RunSystemOnce,
         render::render_resource::{Extent3d, TextureDimension},
     };
 
@@ -180,20 +142,17 @@ mod tests {
             .init_resource::<Assets<TitleText>>()
             .init_resource::<PendingInput>()
             .init_resource::<timing::Ready>();
-        let image = app
-            .world_mut()
-            .resource_mut::<Assets<Image>>()
-            .add(Image::new_fill(
-                Extent3d {
-                    width: 7,
-                    height: 5,
-                    depth_or_array_layers: 1,
-                },
-                TextureDimension::D2,
-                &[255; 4],
-                TextureFormat::Rgba8Unorm,
-                RenderAssetUsages::default(),
-            ));
+        let image = app.add_asset(Image::new_fill(
+            Extent3d {
+                width: 7,
+                height: 5,
+                depth_or_array_layers: 1,
+            },
+            TextureDimension::D2,
+            &[255; 4],
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::default(),
+        ));
         let sequence = serde_json::from_value(serde_json::json!([
             {"image":"custom.ktx2","size":[7,5],"fade_out_at":4,"fade_ticks":2,"background":[255,0,0]}]))?;
         let mut playback = Playback::from_assets(Some(sequence))?;
@@ -201,54 +160,43 @@ mod tests {
         playback.images.push(image.clone());
         playback.logos.as_mut().unwrap().step(false);
         app.insert_resource(playback);
-        let material = app
-            .world_mut()
-            .resource_mut::<Assets<TitleText>>()
-            .add(TitleText {
-                source: Handle::default(),
-                opacity_pulse: Vec4::ZERO,
-            });
-        let quad = app
-            .world_mut()
-            .spawn((
-                LogoQuad,
-                MeshMaterial2d(material.clone()),
-                Transform::default(),
-            ))
-            .id();
-        let camera = app.world_mut().spawn((BootCamera, Camera::default())).id();
-        app.world_mut().run_system_once(update).unwrap();
+        let material = app.add_asset(TitleText {
+            source: Handle::default(),
+            opacity_pulse: Vec4::ZERO,
+        });
+        let quad = app.spawn_node((
+            LogoQuad,
+            MeshMaterial2d(material.clone()),
+            Transform::default(),
+        ));
+        let camera = app.spawn_node((BootCamera, Camera::default()));
+        app.run_once(update);
         assert_eq!(
-            app.world().get::<Transform>(quad).unwrap().scale,
+            app.component::<Transform>(quad).scale,
             Vec3::new(6., 4., 1.)
         );
-        let drawn = app
-            .world()
-            .resource::<Assets<TitleText>>()
-            .get(&material)
-            .unwrap();
+        let drawn = app.asset(&material);
         assert_eq!(drawn.source, image);
         assert_eq!(drawn.opacity_pulse.x, 1.);
         assert_eq!(drawn.opacity_pulse.x + drawn.opacity_pulse.y, 128. / 255.);
-        let camera_value = app.world().get::<Camera>(camera).unwrap();
+        let camera_value = app.component::<Camera>(camera);
         assert!(camera_value.is_active);
         let ClearColorConfig::Custom(background) = camera_value.clear_color else {
             panic!("logo did not set its authored background");
         };
         assert_eq!(background, Color::linear_rgb(128. / 255., 0., 0.));
         for _ in 0..5 {
-            app.world_mut()
-                .resource_mut::<Playback>()
+            app.edit_resource::<Playback>()
                 .logos
                 .as_mut()
                 .unwrap()
                 .step(false);
         }
-        app.world_mut().run_system_once(update).unwrap();
-        assert!(!app.world().get::<Camera>(camera).unwrap().is_active);
+        app.run_once(update);
+        assert!(!app.component::<Camera>(camera).is_active);
         app.insert_resource(Playback::from_assets(Some(BootAssets::default()))?);
-        app.world_mut().run_system_once(update).unwrap();
-        assert!(!app.world().get::<Camera>(camera).unwrap().is_active);
+        app.run_once(update);
+        assert!(!app.component::<Camera>(camera).is_active);
         Ok(())
     }
 }

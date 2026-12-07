@@ -8,7 +8,7 @@ pub(crate) fn publish(
     mut roots: Query<(&mut Instance, &mut Visibility)>,
     mut visibility: Query<&mut Visibility, Without<Instance>>,
 ) {
-    let world = &state.get().events.world;
+    let world = &state.events.world;
     let layers: Vec<_> = roots.iter().map(|(root, _)| root).collect();
     let mut selected = BTreeMap::new();
     for (owner, part) in &actors {
@@ -41,9 +41,9 @@ pub(crate) fn publish(
         let visible = visibility
             .get(owner)
             .is_ok_and(|v| *v != Visibility::Hidden)
-            && part.geometry.iter().any(|(_, entity)| {
+            && part.geometry.iter().any(|draw| {
                 visibility
-                    .get(*entity)
+                    .get(draw.entity)
                     .is_ok_and(|v| *v != Visibility::Hidden)
             });
         selected.insert(owner, (next, visible));
@@ -53,8 +53,8 @@ pub(crate) fn publish(
             .iter()
             .filter(|(_, source)| source.actor == part.actor && source.pass == part.pass)
         {
-            for &(_, mesh) in &source.geometry {
-                if let Ok(mut visible) = visibility.get_mut(mesh) {
+            for draw in &source.geometry {
+                if let Ok(mut visible) = visibility.get_mut(draw.entity) {
                     *visible = Visibility::Hidden;
                 }
             }

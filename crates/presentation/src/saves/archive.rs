@@ -1,6 +1,9 @@
 //! Real player slots exercise the same checkpoint and party restoration as Continue.
 use super::*;
-use crate::menu_fixture;
+use crate::{
+    menu_fixture,
+    test_support::{load_save, observe},
+};
 use resonance_content::{characters, library::Library, session::SessionData};
 use serde_json::json;
 use symphonia_constants::PartyCharacterId;
@@ -55,7 +58,7 @@ fn load_save_archive() -> Result<()> {
     let resident = loading::Resident::default();
     let data = if let Some(root) = &installed {
         let library = Library::open(root, &[])?;
-        *resident.files.write().unwrap() = Some(menu_fixture::files(&library)?);
+        resident.files.install(menu_fixture::files(&library)?);
         resident.save_data(root)?
     } else {
         fixture()?.into()
@@ -75,27 +78,24 @@ fn load_save_archive() -> Result<()> {
             anyhow::bail!("{} is unavailable from Continue", id.as_str())
         };
         // The archived checkpoints predate screenshot capture.
-        assert!(screenshot.is_none(), "{id:?}");
         let saved = save.state;
-        assert_eq!(party.formation, saved.progress().party.formation, "{id:?}");
-        assert_eq!(played_ticks, saved.played_ticks(), "{id:?}");
+        observe!(id.as_str();
+            screenshot.is_none();
+            party.formation => saved.progress().party.formation;
+            played_ticks => saved.played_ticks();
+        );
 
         if let Some(root) = &installed {
-            let task = loading::Pending::start(root.clone(), Some(bytes), None, &resident)?;
-            let session = crate::test_support::await_preparation(&task)
+            let session = load_save(root, &resident, &bytes)
                 .with_context(|| format!("loading scene for {}", id.as_str()))?;
-            assert_eq!(session.play_time().total(), played_ticks, "{id:?}");
+            observe!(id.as_str(); session.play_time.total() => played_ticks;);
             match saved {
                 SceneCheckpoint::Field(field) => {
-                    assert_eq!(session.field_key(), Some(&field.field), "{id:?}");
+                    observe!(id.as_str(); session.field_key() => Some(&field.field);)
                 }
                 SceneCheckpoint::World(world) => {
                     let scene = session.overworld().context("expected world map")?;
-                    assert_eq!(
-                        scene.session.travel.state().world,
-                        world.state()?.world,
-                        "{id:?}"
-                    );
+                    observe!(id.as_str(); scene.session.travel.state().world => world.state()?.world;);
                 }
             }
         }

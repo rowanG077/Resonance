@@ -1,5 +1,5 @@
 //! A ring of inward rays followed by an expanding ring and an outward spray.
-use super::{normalized, rotated};
+use super::{ParticleRandom, normalized, rotated};
 use crate::{
     effect::{RING_SPRITE, STREAK_SPRITE, SpriteOrientation},
     world::random,
@@ -15,7 +15,7 @@ parameters! {
     }
 }
 impl Burst {
-    pub fn emit(&self, visit: super::Visit<'_>, phase: &mut u8) {
+    pub fn emit(&self, visit: super::Visit<'_, '_>, phase: &mut u8) {
         let super::Visit { src, rng, out } = visit;
         const RAYS: usize = 500;
         const INWARD_ORBS: usize = 100;
@@ -30,15 +30,15 @@ impl Burst {
                     p.rgba[3] = (if ray { 50 } else { 100 } + random(rng) % 50) as u8;
                     if ray {
                         p.recipe = STREAK_SPRITE;
-                        let height = (5 + random(rng) % 5) as f32;
-                        p.size = [(100 + random(rng) % 100) as f32, height];
+                        let height = 5. + rng.sample(5);
+                        p.size = [100. + rng.sample(100), height];
                         p.orientation = SpriteOrientation::World;
                         p.anchor = VerticalAnchor::Bottom;
                     } else {
-                        p.size = [(25 + random(rng) % 50) as f32; 2];
+                        p.size = [25. + rng.sample(50); 2];
                     }
-                    let angle = (random(rng) % 360) as f32;
-                    let distance = self.radius + super::stream::spread(rng, self.spread) as f32;
+                    let angle = rng.sample(360);
+                    let distance = self.radius + rng.spread(self.spread) as f32;
                     let offset = rotated([distance, 0., 0.], axis, angle);
                     p.position = std::array::from_fn(|i| src.center[i] + offset[i]);
                     p.velocity = normalized(offset).map(|v| -v * INWARD_SPEED);
@@ -64,10 +64,10 @@ impl Burst {
                     let mut p = src.particle((61 + random(rng) % 4) as u16, 301);
                     p.rgba[3] = (100 + random(rng) % 50) as u8;
                     p.fade = crate::effect::Fade::Linear(0.);
-                    p.size = [(15 + random(rng) % 50) as f32; 2];
-                    let speed = (10 + random(rng) % 10) as f32;
-                    let yaw = (random(rng) % 360) as f32;
-                    let tilt = 35. - (random(rng) % 70) as f32;
+                    p.size = [15. + rng.sample(50); 2];
+                    let speed = 10. + rng.sample(10);
+                    let yaw = rng.sample(360);
+                    let tilt = 35. - rng.sample(70);
                     p.velocity = rotated(
                         rotated([speed, 0., 0.], [0., 0., 1.], yaw),
                         [0., 1., 0.],

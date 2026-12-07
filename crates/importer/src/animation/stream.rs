@@ -6,14 +6,11 @@ pub(super) fn read(bytes: &[u8]) -> Result<Curve> {
     let mode = format & 15;
     let scalar = (format >> 4) & 15;
     let clock = (format >> 8) & 15;
-    let dimensions = (format >> 12) as usize;
-    ensure!(
+    native!(dimensions = (format >> 12) as usize =>
         (1..=4).contains(&dimensions) && scalar <= 1,
-        "unsupported Steam animation vector format {format:#x}"
-    );
-    ensure!(
-        matches!((mode, clock), (3, 0) | (0 | 2 | 8 | 9, 1..=4)),
-        "unsupported Steam curve encoding {format:#x}"
+        "unsupported Steam animation vector format {format:#x}");
+    requirements!("unsupported Steam curve encoding {format:#x}" =>
+        matches!((mode, clock), (3, 0) | (0 | 2 | 8 | 9, 1..=4))
     );
     let normalized = scalar == 1;
     if mode == 3 {
@@ -38,9 +35,8 @@ pub(super) fn read(bytes: &[u8]) -> Result<Curve> {
         4 => Ok(i as f32),
         _ => unreachable!(),
     })?;
-    ensure!(
-        times[0] == 0. && times.windows(2).all(|t| t[0] < t[1]),
-        "invalid Steam key timeline"
+    requirements!("invalid Steam key timeline" =>
+        times[0] == 0., times.windows(2).all(|t| t[0] < t[1])
     );
     source.align()?;
     let values = if mode < 3 {
@@ -54,9 +50,8 @@ pub(super) fn read(bytes: &[u8]) -> Result<Curve> {
         source.at,
         bytes.len()
     );
-    ensure!(
-        values.iter().flatten().all(|v| v.is_finite()),
-        "invalid decoded Steam curve value"
+    requirements!("invalid decoded Steam curve value" =>
+        values.iter().flatten().all(|v| v.is_finite())
     );
     Ok(Curve {
         dimensions,

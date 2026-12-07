@@ -14,10 +14,7 @@ fn editor_object_order_names_and_transforms_keep_explicit_collision_properties()
         .collect();
     let bytes = encode(&groups)?;
     let restored = decode(&bytes)?;
-    assert_eq!(
-        serde_json::to_value(&restored)?,
-        serde_json::to_value(&groups)?
-    );
+    crate::check::same_value(&restored, &groups)?;
     let glb = gltf::binary::Glb::from_slice(&bytes)?;
     let mut document: Value = serde_json::from_slice(&glb.json)?;
     document["scenes"][0]["nodes"] = json!([1, 0]);

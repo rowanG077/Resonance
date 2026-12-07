@@ -362,8 +362,7 @@ pub struct Decoder {
     pixel_aspect_ratio: f64,
     last_frame_time: f64,
     frames_decoded: u64,
-    width: usize,
-    height: usize,
+    dimensions: [usize; 2],
     mb_width: usize,
     mb_size: i32,
     start_code: i32,
@@ -421,8 +420,8 @@ impl Decoder {
     #[must_use]
     pub fn sequence(&self) -> Option<Sequence> {
         self.frame_rate.map(|frame_rate| Sequence {
-            width: self.width,
-            height: self.height,
+            width: self.dimensions[0],
+            height: self.dimensions[1],
             frame_rate,
             pixel_aspect_ratio: self.pixel_aspect_ratio,
         })
@@ -506,35 +505,32 @@ impl Decoder {
             return Ok(DecodeStatus::NeedMoreData);
         }
         loop {
-            if self.start_code != START_PICTURE {
-                if !self.buffer.has_picture() {
-                    if !self.buffer.finished {
-                        return Ok(DecodeStatus::NeedMoreData);
-                    }
-                    // Flush the last reference frame at end of stream.
-                    return Ok(if core::mem::take(&mut self.has_reference_frame) {
-                        self.publish(BACKWARD)
-                    } else {
-                        DecodeStatus::EndOfStream
-                    });
+            if self.start_code != START_PICTURE && !self.buffer.has_picture() {
+                if !self.buffer.finished {
+                    return Ok(DecodeStatus::NeedMoreData);
                 }
-                // All intervening user data is complete, even for split inputs.
-                while self.start_code != START_PICTURE {
-                    match self.start_code {
-                        START_SEQUENCE => self.decode_sequence_header()?,
-                        START_USER_DATA => {
-                            if let Some(bits) = dc_precision(self.buffer.remaining()) {
-                                self.dc_precision = bits;
-                            }
-                        }
-                        _ => {}
+                // Flush the last reference frame at end of stream.
+                return Ok(if core::mem::take(&mut self.has_reference_frame) {
+                    self.publish(BACKWARD)
+                } else {
+                    DecodeStatus::EndOfStream
+                });
+            }
+            // All intervening user data is complete, even for split inputs.
+            while self.start_code != START_PICTURE {
+                match self.start_code {
+                    START_SEQUENCE => self.decode_sequence_header()?,
+                    START_USER_DATA => {
+                        self.dc_precision =
+                            dc_precision(self.buffer.remaining()).unwrap_or(self.dc_precision);
                     }
-                    self.start_code = self.buffer.next_start_code();
-                    if self.start_code == -1 {
-                        return Err(self.invalid(DecodeError::InvalidSequence(
-                            SequenceError::TruncatedHeader,
-                        )));
-                    }
+                    _ => {}
+                }
+                self.start_code = self.buffer.next_start_code();
+                if self.start_code == -1 {
+                    return Err(
+                        self.invalid(DecodeError::InvalidSequence(SequenceError::TruncatedHeader))
+                    );
                 }
             }
 
@@ -572,11 +568,10 @@ impl Decoder {
         // by the 64-byte intra matrix when the first flag is set.
         let bytes = self.buffer.remaining();
         let mut size = 8;
-        if bytes.get(7).is_some_and(|b| b & 2 != 0) {
-            size += 64;
-        }
-        if bytes.get(size - 1).is_some_and(|b| b & 1 != 0) {
-            size += 64;
+        for mask in [2, 1] {
+            if bytes.get(size - 1).is_some_and(|b| b & mask != 0) {
+                size += 64;
+            }
         }
         if bytes.len() < size {
             return if self.frame_rate.is_some() || self.buffer.finished {
@@ -586,16 +581,16 @@ impl Decoder {
             };
         }
 
-        let previous = self.sequence();
+        let previous = self.frame_rate.map(|rate| (self.dimensions, rate));
         self.start_code = -1;
         self.dc_precision = 0;
-        self.width = self.buffer.read(12) as usize;
-        self.height = self.buffer.read(12) as usize;
-        if self.width == 0
-            || self.height == 0
-            || self.width > MAX_DIMENSION
-            || self.height > MAX_DIMENSION
-            || self.width.saturating_mul(self.height) > MAX_PIXELS
+        self.dimensions = core::array::from_fn(|_| self.buffer.read(12) as usize);
+        let [width, height] = self.dimensions;
+        if !self
+            .dimensions
+            .iter()
+            .all(|n| (1..=MAX_DIMENSION).contains(n))
+            || width.saturating_mul(height) > MAX_PIXELS
         {
             return Err(SequenceError::InvalidDimensions);
         }
@@ -628,20 +623,18 @@ impl Decoder {
         // Steam can change the quantization matrices at every GOP. Retain
         // the preceding reference pictures across these repeated headers.
         if let Some(previous) = previous {
-            if previous.width != self.width
-                || previous.height != self.height
-                || previous.frame_rate != frame_rate
-            {
-                return Err(SequenceError::FormatChange);
-            }
-            return Ok(());
+            return if previous == (self.dimensions, frame_rate) {
+                Ok(())
+            } else {
+                Err(SequenceError::FormatChange)
+            };
         }
         if self.buffer.failed {
             return Err(SequenceError::TruncatedHeader);
         }
-        self.mb_width = self.width.div_ceil(16);
-        self.mb_size = (self.mb_width * self.height.div_ceil(16)) as i32;
-        self.frames = core::array::from_fn(|_| Frame::new(self.width, self.height));
+        self.mb_width = width.div_ceil(16);
+        self.mb_size = (self.mb_width * height.div_ceil(16)) as i32;
+        self.frames = core::array::from_fn(|_| Frame::new(width, height));
         Ok(())
     }
 
@@ -823,12 +816,12 @@ impl Decoder {
         if intra {
             // DC coefficient prediction.
             let plane_index = block.saturating_sub(3);
-            let tables = [
-                DCT_SIZE_LUMINANCE,
-                DCT_SIZE_CHROMINANCE,
-                DCT_SIZE_CHROMINANCE,
-            ];
-            let size = self.buffer.read_vlc(tables[plane_index]);
+            let table = if plane_index == 0 {
+                DCT_SIZE_LUMINANCE
+            } else {
+                DCT_SIZE_CHROMINANCE
+            };
+            let size = self.buffer.read_vlc(table);
             let predictor = &mut self.dc_predictor[plane_index];
             if size > 0 {
                 let bits = self.buffer.read(size as usize) as i32;
@@ -869,15 +862,15 @@ impl Decoder {
                 return self.picture_error(PictureError::CoefficientRunOverflow);
             }
 
-            let de_zig_zagged = ZIG_ZAG[n];
+            let index = ZIG_ZAG[n];
             n += 1;
 
             // Dequantize the magnitude so signed coefficients round symmetrically.
             let magnitude = 2 * level.abs() + i32::from(!intra);
-            let scaled = magnitude * self.quantizer_scale * quant_matrix[de_zig_zagged] as i32 / 16;
+            let scaled = magnitude * self.quantizer_scale * quant_matrix[index] as i32 / 16;
             let level = (((scaled - 1) | 1) * level.signum()).clamp(-2048, 2047);
 
-            data[de_zig_zagged] = level * PREMULTIPLIER_MATRIX[de_zig_zagged];
+            data[index] = level * PREMULTIPLIER_MATRIX[index];
         }
 
         if n == 1 {

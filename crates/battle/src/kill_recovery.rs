@@ -1,17 +1,11 @@
-use crate::{ActorId, Battle, Cue, RecoveryKind};
+use crate::{ActorId, Battle, Cue, conditions::Condition::*};
 
 impl Battle {
     pub(crate) fn recover_after_kill(&mut self, owner: ActorId, cues: &mut Vec<Cue>) {
-        use crate::conditions::Condition;
-        let actor = &mut self.actors[owner.index()];
+        let actor = &mut self.actors[owner];
         let conditions = actor.conditions.effective();
-        for (condition, kind, percent) in [
-            (Condition::KillHpRecovery, RecoveryKind::Hp, 10),
-            (Condition::KillTpRecovery, RecoveryKind::Tp, 5),
-        ] {
-            if conditions.contains(condition) {
-                cues.push(actor.recover_percent(owner, kind, percent, false));
-            }
-        }
+        let hp = conditions.contains(KillHpRecovery).then_some(10);
+        let tp = conditions.contains(KillTpRecovery).then_some(5);
+        actor.recover_percentages(owner, [hp, tp], false, cues);
     }
 }

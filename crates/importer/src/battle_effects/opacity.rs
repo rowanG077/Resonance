@@ -5,7 +5,7 @@ use resonance_content::battle_effect::{
 };
 
 pub(crate) fn bind(bank: &mut Definition) -> Result<()> {
-    for declaration in &mut bank.templates {
+    for declaration in &mut bank.actors {
         let Declaration::Particle { visual, .. } = declaration else {
             continue;
         };
@@ -16,7 +16,7 @@ pub(crate) fn bind(bank: &mut Definition) -> Result<()> {
             bail!("scene sampler has no opacity atlas");
         };
         let textures = bank
-            .artwork
+            .art
             .as_mut()
             .context("scene sampler has no artwork")?
             .textures
@@ -29,9 +29,8 @@ pub(crate) fn bind(bank: &mut Definition) -> Result<()> {
             // of its scene color; sharing these bytes does not apply alpha twice.
             textures.push(textures[0].clone());
         }
-        ensure!(
-            textures.len() == 2,
-            "scene sampler needs one color and one opacity binding"
+        requirements!("scene sampler needs one color and one opacity binding" =>
+            textures.len() == 2
         );
         *dual = true;
     }
@@ -57,38 +56,35 @@ mod tests {
         if let Declaration::Particle { visual, .. } = &mut ordinary {
             visual.scene_sample = None;
         }
-        let texture = EffectTexture {
-            images: vec![
-                UiTexture {
-                    path: "mask.ktx2".into(),
-                    width: 4,
-                    height: 4,
-                }
-                .into(),
-            ],
-            sampler: Default::default(),
-            palette_sets: vec![vec![None; 256], vec![Some(0); 256]],
+        use resonance_content::battle_effect::Palette;
+        let mask = UiTexture {
+            path: "mask.ktx2".into(),
+            width: 4,
+            height: 4,
         };
-        let mut bank = Definition {
+        let texture = EffectTexture {
+            images: vec![mask.into()],
+            sampler: Default::default(),
+            palette_sets: vec![Palette::Choices(Vec::new()), Palette::Constant(0)],
+        };
+        let mut bank: Definition = Definition {
             programs: Vec::new(),
             template_names: vec!["sampler".into(), "ordinary".into()],
-            templates: vec![sampler, ordinary.clone()],
-            artwork: Some(Artwork {
+            document: None,
+            actors: vec![sampler, ordinary.clone()],
+            art: Some(Artwork {
                 textures: BTreeMap::from([(0, vec![texture.clone()]), (6, vec![texture.clone()])]),
                 models: Default::default(),
             }),
         };
-        let uv = bank.templates[0].template()?.state.uv;
+        let uv = bank.actors[0].template()?.state.uv;
         bind(&mut bank)?;
         bind(&mut bank)?;
-        assert!(bank.templates[0].particle_visual()?.texture.dual());
-        assert_eq!(bank.templates[0].template()?.state.uv, uv);
-        assert_eq!(bank.templates[1], ordinary);
-        let art = bank.artwork.context("missing artwork")?;
-        assert_eq!(art.textures[&0].len(), 2);
-        assert_eq!(art.textures[&0][0], texture);
-        assert_eq!(art.textures[&0][1], texture);
-        assert_eq!(art.textures[&6].len(), 1);
+        assert!(bank.actors[0].particle_visual()?.texture.dual());
+        assert_eq!(bank.actors[0].template()?.state.uv, uv);
+        assert_eq!(bank.actors[1], ordinary);
+        let art = bank.art.context("missing artwork")?;
+        observe!(art.textures[&0] => [texture.clone(), texture], art.textures[&6].len() => 1);
         Ok(())
     }
 }

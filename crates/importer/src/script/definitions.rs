@@ -218,8 +218,13 @@ impl Scripts {
         bytes: &[u8],
         context: scenario::Context,
     ) -> Result<(String, Vec<u8>)> {
-        let source = scenario::decompile_utf8_with_context(bytes, &self.definitions, context)
-            .with_context(|| format!("decompile original scenario {owner}"))?;
+        let source = scenario::decompile(
+            bytes,
+            &self.definitions,
+            context,
+            symphonia_script::message::TextEncoding::Utf8,
+        )
+        .with_context(|| format!("decompile original scenario {owner}"))?;
         let path = format!("{owner}/scenario.sym");
         resonance_content::validate_asset_path(&path)?;
         Ok((path, source.source.into_bytes()))
@@ -278,10 +283,9 @@ mod tests {
         let installed = Library::open_paths(base.path(), &[layer.path().to_owned()])?;
         let screens = installed.catalogue::<Screen>()?;
         let main = Key::new("menus/main")?;
-        assert_eq!(screens.get(&main)?.module, "menu::main");
-        assert_eq!(
-            screens.get(&main)?.paint.as_deref(),
-            Some("menu::paint::main")
+        observe!(
+            screens.get(&main)?.module => "menu::main",
+            screens.get(&main)?.paint.as_deref() => Some("menu::paint::main"),
         );
         let modules =
             resonance_content::preparation::scripts(&mut installed.snapshot(), &|| false)?;

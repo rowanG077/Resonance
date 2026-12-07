@@ -1,5 +1,6 @@
 //! Original media selectors are resolved before a scene-scoped request is published.
 use super::{DONE, NativeHost, NativeValue, Reply, require};
+use crate::ScriptResult;
 use crate::{AudioCommand, MusicCommand, MusicMode, NamedAudioCommand};
 use resonance_content::{
     movie, music,
@@ -33,8 +34,8 @@ impl NativeHost<'_> {
         // Named movies and other selectors always play their requested recording.
         if original == Some(0)
             && let Some(party) = &mut self.world.party
-            && let Some(alternate) = movie::alternate_opening(self.resources.namespace()?)
-                .map_err(|error| error.to_string())?
+            && let Some(alternate) =
+                movie::alternate_opening(self.resources.namespace()?).script()?
         {
             if party.use_second_opening {
                 key = self.resources.native_key("movie", alternate)?;
@@ -138,7 +139,7 @@ impl NativeHost<'_> {
                 NativeValue::Scalar(id) => id == i32::from(jingle),
                 NativeValue::Asset(_) => h.resources.namespace()?
                     .native_asset_if_bound("music", jingle.into())
-                    .map_err(|e| e.to_string())?
+                    .script()?
                     .is_some_and(|theme| theme.key == music.as_str()),
             };
             let mode = if is_jingle { MusicMode::Jingle } else { MusicMode::Background };
@@ -203,21 +204,14 @@ impl NativeHost<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::bytecode::{decode, scenario, script};
     use crate::{AudioCommand, EventRuntime, GameWorld, party};
-    use symphonia_script::{NativeCall, Program};
+    use symphonia_script::NativeCall::SetAudioFade;
 
     #[test]
     fn field_music_fades_follow_the_event_voiceover_setting() -> anyhow::Result<()> {
-        let mut words = vec![4, 0, 0, 0];
-        for (selector, volume) in [(1, 35), (0, 60)] {
-            for argument in [selector, volume, 8] {
-                words.extend([argument, 0x3000, 0x4000]);
-            }
-            words.push(0x2000 | NativeCall::SetAudioFade as u16);
-        }
-        words.push(0x20ff);
-        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
-        let program = std::sync::Arc::new(Program::decode(&bytes)?);
+        let fades = script(&[(SetAudioFade, &[1, 35, 8]), (SetAudioFade, &[0, 60, 8])]);
+        let program = decode(scenario(&fades, &[]))?;
         for (voiceover, expected) in [(true, &[35, 60][..]), (false, &[60][..])] {
             let mut party = party::Party::new(&party::tests::data(), Default::default())?;
             party.settings.preferences.event_voiceover = voiceover;
@@ -231,19 +225,18 @@ mod tests {
                 world,
                 Default::default(),
             )?;
-            let volumes: Vec<_> = events
-                .world
-                .audio_commands
-                .iter()
-                .map(|command| match command {
-                    AudioCommand::MusicVolume {
-                        volume,
-                        duration_ticks: 8,
-                    } => *volume,
-                    _ => panic!("unexpected field audio command {command:?}"),
-                })
-                .collect();
-            assert_eq!(volumes, expected);
+            let commands = &events.world.audio_commands;
+            assert_eq!(commands.len(), expected.len());
+            for (command, volume) in commands.iter().zip(expected) {
+                let AudioCommand::MusicVolume {
+                    volume: actual,
+                    duration_ticks,
+                } = command
+                else {
+                    panic!("unexpected field audio command {command:?}")
+                };
+                assert_eq!((*actual, *duration_ticks), (*volume, 8));
+            }
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! Shared melee and Pinion handlers dispatch by action member, independent of
 //! the catalogue row or the character executing the attack.
-use super::{Attack, Callback, projectile_hit, schedule};
+use super::{Attack, Callback, HitRules, projectile_hit, schedule};
 use crate::prelude::*;
 use resonance_content::{
     battle_conditions::{Duration, RecoveryKind},
@@ -9,17 +9,16 @@ use resonance_content::{
 };
 
 pub(super) fn attach(
-    image: &PeImage,
-    member: u16,
-    bytes: &[u8],
+    script: &Callback<'_>,
+    rules: HitRules<'_>,
     projectiles: &[u8],
     attack: &mut Attack,
 ) -> Result<()> {
-    let script = Callback::read(image, member)?;
+    let image = script.image;
+    let member = script.member;
     let code = script.code;
-    let rules = le::section(bytes, 0, "missing seal hit rules")?;
     let mut release = |age| {
-        attack.launches.push(Launch {
+        attack.callbacks.launches.push(Launch {
             at: age,
             secondary: false,
             heading: 0.,
@@ -36,6 +35,7 @@ pub(super) fn attach(
         let row =
             crate::le::chunk::<400>(projectiles, shot.offset).context("missing seal projectile")?;
         attack
+            .callbacks
             .callback_hits
             .insert(shot.hit, projectile_hit(rules, shot.hit, row)?);
         release(shot.age);
@@ -44,14 +44,14 @@ pub(super) fn attach(
             member: u16::try_from(shot.offset / 400)?,
         })
     };
-    attack.seal = Some(match member {
+    attack.callbacks.seal = Some(match member {
         63..=71 => {
             let projectile = pinion
                 .then(|| projectile(&script.launches()?[0]))
                 .transpose()?;
-            stat(image, &script, projectile)?
+            stat(script, projectile)?
         }
-        72 | 73 => drain(&script)?,
+        72 | 73 => drain(script)?,
         77 => Seal::RecoveryDown {
             effects: [
                 script.initializer[0x42].into(),
@@ -68,13 +68,12 @@ pub(super) fn attach(
                 bail!("missing Cyclone Seal launches")
             };
             let sizes = [Size::Small, Size::Medium, Size::Large, Size::Huge];
+            let size = usize::from(code[0x32]);
             Seal::Cyclone {
                 marker: script.initializer[0x72].into(),
                 capture: CycloneCapture {
                     radius: image.double_as_float(word(code, 0x63)?)?,
-                    resisted_from: *sizes
-                        .get(usize::from(code[0x32]))
-                        .context("unknown Cyclone size")?,
+                    resisted_from: *lookup!(sizes[size] => "unknown Cyclone size")?,
                 },
                 projectiles: [projectile(opening)?, projectile(finisher)?],
                 effects: [code[0x102].into(), code[0x17a].into()],
@@ -85,16 +84,12 @@ pub(super) fn attach(
     Ok(())
 }
 
-fn stat(
-    image: &PeImage,
-    script: &Callback<'_>,
-    pinion: Option<CallbackProjectile>,
-) -> Result<Seal> {
+fn stat(script: &Callback<'_>, pinion: Option<CallbackProjectile>) -> Result<Seal> {
     let code = script.code;
     // Melee and projectile contacts share the final status effect.
     // Read its stat, magnitude and timers from that shared definition.
     let apply = (script.address + 0x134).wrapping_add(word(code, 0x130)?);
-    let helper = image.slice(apply, 0xa0)?;
+    let helper = script.image.slice(apply, 0xa0)?;
     let call = schedule::calls(helper, apply, 0x43d350)
         .next()
         .context("missing seal status helper")?;

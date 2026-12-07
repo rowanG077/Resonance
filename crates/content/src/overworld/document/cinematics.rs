@@ -5,7 +5,6 @@ use crate::{
     overworld::{Cinematic, CinematicDialogue, CinematicPresentation, Mount, World},
     preparation::ASSET_LIMIT,
     resources::{Key as ResourceKey, Resource},
-    sound::{self, Role},
 };
 use anyhow::{Result, ensure};
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,10 +15,12 @@ pub type Key = ResourceKey<Presentation>;
 pub struct Presentation {
     pub world: World,
     pub return_state: Option<crate::overworld::TravelState>,
+    #[asset_schema(as = "CinematicPresentation<crate::sound::EffectKey>")]
     pub presentation: CinematicPresentation,
     #[asset_schema(as = "crate::media::links::CameraFile")]
     pub camera: String,
     pub actors: BTreeMap<u8, ModelKey>,
+    #[asset_schema(as = "Vec<CinematicDialogue<crate::sound::RecordedKey>>")]
     pub dialogue: Vec<CinematicDialogue>,
     #[serde(default = "visible_sky")]
     pub sky: bool,
@@ -49,34 +50,18 @@ impl Resource for Presentation {
     fn validate(&self) -> Result<()> {
         if let Some(state) = &self.return_state {
             state.validate_shape()?;
-            ensure!(
-                state.world == self.world,
-                "cinematic return state belongs to another world"
+            requirements!("cinematic return state belongs to another world" =>
+                state.world == self.world
             );
         }
         crate::library::validate_path(&self.camera)?;
         self.presentation.validate_tracks()?;
-        ensure!(
-            !self.actors.is_empty() && self.actors.keys().all(|id| (1..=9).contains(id)),
-            "invalid cinematic actor slots"
-        );
-        ensure!(
-            self.camera_shake.is_none_or(|tick| tick <= 36000),
-            "invalid cinematic shake start"
-        );
-        ensure!(
-            self.dialogue.windows(2).all(|p| p[0].tick < p[1].tick),
-            "unordered cinematic dialogue"
-        );
-        for line in &self.dialogue {
-            ensure!(
-                (1..=36000).contains(&line.tick)
-                    && (1..=255).contains(&line.duration)
-                    && !line.text.is_empty()
-                    && line.text.len() <= 512,
-                "invalid cinematic dialogue"
-            );
+        requirements! {
+            "invalid cinematic actor slots" =>
+                !self.actors.is_empty(), self.actors.keys().all(|id| (1..=9).contains(id));
+            "invalid cinematic shake start" => self.camera_shake.is_none_or(|tick| tick <= 36000);
         }
+        CinematicDialogue::validate_all(&self.dialogue, 36000.)?;
         for effect in &self.completion.effects {
             if let CompletionEffect::SetGlobal { index, .. } = effect {
                 ensure!(
@@ -88,50 +73,7 @@ impl Resource for Presentation {
         Ok(())
     }
 
-    fn validate_links(&self, owner: &Key, library: &Library) -> Result<()> {
-        let actions = self
-            .presentation
-            .initial_audio
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                (
-                    format!("$[\"presentation\"][\"initial_audio\"][{i}][\"sound\"]"),
-                    a,
-                )
-            })
-            .chain(self.presentation.audio.iter().enumerate().map(|(i, e)| {
-                (
-                    format!("$[\"presentation\"][\"audio\"][{i}][\"action\"][\"sound\"]"),
-                    &e.action,
-                )
-            }))
-            .chain(
-                self.presentation
-                    .end_audio
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| {
-                        (
-                            format!("$[\"presentation\"][\"end_audio\"][{i}][\"sound\"]"),
-                            a,
-                        )
-                    }),
-            );
-        for (path, action) in actions {
-            if let Some(key) = action.sound() {
-                sound::require_role_at(library, &owner.entry_path(), &path, key, Role::Effect)?;
-            }
-        }
-        for (index, line) in self.dialogue.iter().enumerate() {
-            sound::require_role_at(
-                library,
-                &owner.entry_path(),
-                &format!("$[\"dialogue\"][{index}][\"voice\"]"),
-                &line.voice,
-                Role::RecordedVoice,
-            )?;
-        }
+    fn validate_links(&self, _owner: &Key, library: &Library) -> Result<()> {
         let cinematics = library.catalogue::<Self>()?;
         let mut seen = BTreeSet::new();
         let mut next = self.completion.next.as_ref();
@@ -151,11 +93,10 @@ pub fn capture(
     let mut scenes = BTreeMap::new();
     let mut next = Some(key.clone());
     while let Some(key) = next {
-        ensure!(!cancelled(), "cinematic preparation cancelled");
-        ensure!(
-            !scenes.contains_key(&key),
-            "cyclic cinematic continuation at {key}"
-        );
+        requirements! {
+            "cinematic preparation cancelled" => !cancelled();
+            "cyclic cinematic continuation at {key}" => !scenes.contains_key(&key);
+        }
         let definition: Presentation = snapshot.capture_resource(&key)?;
         definition.validate()?;
         let actors = definition

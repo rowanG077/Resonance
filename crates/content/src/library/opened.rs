@@ -62,10 +62,7 @@ impl Opened {
     pub(super) fn read(self, limit: usize) -> Result<Arc<[u8]>> {
         match self {
             Self::Bytes(bytes) => {
-                ensure!(
-                    bytes.len() <= limit,
-                    "content resource exceeds {limit} bytes"
-                );
+                requirements!("content resource exceeds {limit} bytes" => bytes.len() <= limit);
                 Ok(bytes)
             }
             Self::File {
@@ -78,19 +75,13 @@ impl Opened {
     }
 
     pub(super) fn read_bounded(reader: impl Read, length: u64, limit: usize) -> Result<Arc<[u8]>> {
-        ensure!(
-            length <= limit as u64,
-            "content resource exceeds {limit} bytes"
-        );
+        requirements!("content resource exceeds {limit} bytes" => length <= limit as u64);
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(length as usize)?;
         reader
             .take((limit as u64).saturating_add(1))
             .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= limit,
-            "content resource grew beyond {limit} bytes"
-        );
+        requirements!("content resource grew beyond {limit} bytes" => bytes.len() <= limit);
         Ok(bytes.into())
     }
 

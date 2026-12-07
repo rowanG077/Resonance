@@ -29,23 +29,19 @@ fn item_list(image: &PeImage, address: u32) -> Result<Vec<items::Key>> {
     }
     ensure!(address != 0, "null cooking item list");
     let count = (image.half(address)? as i16).max(0) as usize;
-    image
-        .rows::<2>(address + 2, count)?
-        .iter()
-        .map(|row| crate::items::source_key(u32::from(u16::from_le_bytes(*row))))
-        .collect()
+    read_rows(image.rows::<2>(address + 2, count)?, |row| {
+        crate::items::source_key(u32::from(u16::from_le_bytes(*row)))
+    })
 }
 
 fn ingredients(bytes: &[u8]) -> Result<Vec<u16>> {
     let count = usize::from(half(bytes, 0)?);
-    Ok(
+    Ok(map_rows(
         lookup!(bytes[2..2 + count * 2] => "recipe ingredient count exceeds fixed slots")?
             .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|row| u16::from_le_bytes(*row))
-            .collect(),
-    )
+            .0,
+        |row| u16::from_le_bytes(*row),
+    ))
 }
 
 // Find the shortest ordered list covering all three mastery grades. A repeated
@@ -133,19 +129,15 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
     for (id, row) in rows.iter().enumerate() {
         let required = read_table(ingredients(&row[8..16])?, |value| ingredient(value, 0, 8))?;
         // Effects are fixed per recipe, recovery and ingredients depend on the cook and mastery.
-        let mask = word(row, 20)?;
-        ensure!(
-            mask & !0xfff == 0,
-            "unsupported cooking effect bits {mask:#x}"
-        );
+        native!(le row; mask: u32 @ 20 =>
+            mask & !0xfff == 0, "unsupported cooking effect bits {mask:#x}");
         let mut cooks = BTreeMap::new();
         for (member, cook) in row[16..].as_chunks::<76>().0.iter().enumerate() {
             let mut recovery = [0; 3];
             let mut lists = [Vec::new(), Vec::new(), Vec::new()];
             for (index, grade) in cook[4..].as_chunks::<24>().0.iter().enumerate() {
-                ensure!(
-                    word(grade, 0)? == mask,
-                    "recipe has differing effects between cooks or mastery grades"
+                requirements!("recipe has differing effects between cooks or mastery grades" =>
+                    word(grade, 0)? == mask
                 );
                 recovery[index] = (half(grade, 4)? as i16).try_into()?;
                 lists[index] = ingredients(&grade[6..])?;

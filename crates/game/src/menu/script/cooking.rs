@@ -105,8 +105,7 @@ impl Host<'_> {
 }
 
 menu_reads! {
-    cooking::selected() => |h| {
-        let (menu, cache) = h.cached_service(Service::Cooking)?;
+    cooking::selected() => |(menu, cache) = cached_service(Service::Cooking)| {
         let party = &menu.progress().ok_or("no cooking checkpoint")?.party;
         let rows = cache.cooking.rows(menu);
         let chef = index_of(&party.formation, &party.cooking.chef);
@@ -139,8 +138,7 @@ menu_reads! {
         success: Bool = meal.success, ingredients = meal.ingredients.len() as i32,
         effect_count = meal.effects.len() as i32, effects: [EFFECT; MealEffect::ALL.len()],
     };
-    cooking::recipe(row, chef_slot) => |h, t| {
-        let (menu, cache) = h.cached_service(Service::Cooking)?;
+    cooking::recipe(row, chef_slot) => |(menu, cache) = cached_service(Service::Cooking), t| {
         let key = cache.cooking.recipe(menu, row)?;
         let party = menu.party();
         if !party.cooking.knows(key) {
@@ -148,7 +146,7 @@ menu_reads! {
             return values(missing);
         }
         let resources = menu.resources.as_ref().ok_or("missing cooking data")?;
-        let data = &resources.data;
+        let data = &resources.session.rules;
         let recipe = data.cooking.recipes.get(key).ok_or("recipe is not prepared")?;
         let (stars, grade, extras) = chef(party, key, recipe, chef_slot)?;
         let text = data.cooking_text().and_then(|c| c.recipe(key)).script()?;
@@ -164,9 +162,9 @@ menu_reads! {
         required = required as i32,
         ingredients = (required + extras.len()) as i32,
     };
-    cooking::ingredient(source: [SOURCE], index: usize) => |h, t| {
-        let (menu, cache) = h.cached_service(Service::Cooking)?;
-        let data = &menu.resources.as_ref().ok_or("missing cooking data")?.data;
+    cooking::ingredient(source: [SOURCE], index: usize) =>
+        |(menu, cache) = cached_service(Service::Cooking), t| {
+        let data = &menu.resources.as_ref().ok_or("missing cooking data")?.session.rules;
         let party = menu.party();
         // A meal records the actual items consumed, including substitutions for groups.
         let ingredient = if source[0] == 1 {
@@ -215,16 +213,14 @@ menu_reads! {
 }
 
 menu_api! {
-    cooking::set_chef(chef_slot: usize) -> Bool => |h| {
-        let menu = h.edit_cooking()?;
+    cooking::set_chef(chef_slot: usize) -> Bool => |menu = edit_cooking()| {
         let party = menu.party_mut();
         let Some(chef) = party.formation.get(chef_slot) else { return scalar(false) };
         party.cooking.chef.clone_from(chef);
         menu.party_changed = true;
         true
     };
-    cooking::set_recipe(row: usize) -> Bool => |h| {
-        let menu = h.edit_cooking()?;
+    cooking::set_recipe(row: usize) -> Bool => |menu = edit_cooking()| {
         let Some(recipe) = menu.cooking_recipes().into_iter().nth(row) else { return scalar(false) };
         let party = menu.party_mut();
         reject!(!party.cooking.knows(&recipe));
@@ -232,10 +228,9 @@ menu_api! {
         menu.party_changed = true;
         true
     };
-    cooking::cook() -> OUTCOME => |h| {
-        let menu = h.edit_cooking()?;
+    cooking::cook() -> OUTCOME => |menu = edit_cooking()| {
         let progress = menu.checkpoint.as_mut().unwrap().progress_mut();
-        let data = &menu.resources.as_ref().unwrap().data;
+        let data = &menu.resources.as_ref().unwrap().session.rules;
         match progress.cook(data) {
             // The receipt records the ingredients actually consumed and the resulting effects.
             Ok(meal) => {

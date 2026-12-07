@@ -1,7 +1,11 @@
 //! Bounded converter pixels and KTX dimensions; authored mip levels stay intact.
+use crate::ktx2::{BC7, Format, RGBA, profile};
 use anyhow::{Context, Result, ensure};
 use image::{ImageDecoder, ImageEncoder};
-use std::io::{Cursor, Read};
+use std::{
+    borrow::Cow,
+    io::{Cursor, Read},
+};
 
 pub mod dds;
 
@@ -18,6 +22,17 @@ pub struct Pixels {
     pub rgba: Vec<u8>,
 }
 impl Pixels {
+    pub(crate) fn new(width: u32, height: u32, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            rgba,
+        }
+    }
+    pub(crate) fn size(&self) -> [u32; 2] {
+        [self.width, self.height]
+    }
+
     pub fn validate(&self) -> Result<()> {
         let bytes = byte_count(self.width, self.height)?;
         ensure!(
@@ -30,7 +45,7 @@ impl Pixels {
     /// any existing pixel. The padding is transparent and continues the edge
     /// colors, so filtering at the original edge meets no unrelated color.
     pub fn pad_to_blocks(&mut self) {
-        let [w, h] = [self.width, self.height];
+        let [w, h] = self.size();
         *self = self.remap(w.next_multiple_of(4), h.next_multiple_of(4), |x, y| {
             (x.min(w - 1), y.min(h - 1), x >= w || y >= h)
         });
@@ -53,11 +68,7 @@ impl Pixels {
                 }
             }
         }
-        Self {
-            width,
-            height,
-            rgba,
-        }
+        Self::new(width, height, rgba)
     }
 
     pub fn png(&self) -> Result<Vec<u8>> {
@@ -82,12 +93,12 @@ pub fn console_wrapped(levels: &[Pixels], axes: [bool; 2]) -> Vec<Pixels> {
     let Some(first) = levels.first() else {
         return Vec::new();
     };
-    let period = [first.width, first.height].map(u32::next_power_of_two);
+    let period = first.size().map(u32::next_power_of_two);
     levels
         .iter()
         .enumerate()
         .map(|(level, source)| {
-            let size = [source.width, source.height];
+            let size = source.size();
             let [width, height] = [0, 1].map(|i| {
                 if axes[i] {
                     (period[i] >> level).max(1)
@@ -99,6 +110,10 @@ pub fn console_wrapped(levels: &[Pixels], axes: [bool; 2]) -> Vec<Pixels> {
             source.remap(width, height, |x, y| (x & mx, y & my, false))
         })
         .collect()
+}
+
+pub(crate) fn payloads(levels: &[Pixels]) -> Vec<&[u8]> {
+    levels.iter().map(|p| p.rgba.as_slice()).collect()
 }
 
 /// Identity of the complete source artwork, including dimensions and every mip.
@@ -151,11 +166,7 @@ pub fn png(bytes: &[u8]) -> Result<Pixels> {
     let rgba = image::DynamicImage::from_decoder(decoder)?
         .into_rgba8()
         .into_raw();
-    Ok(Pixels {
-        width,
-        height,
-        rgba,
-    })
+    Ok(Pixels::new(width, height, rgba))
 }
 
 /// Check the complete decoded allocation before creating or expanding pixel buffers.
@@ -167,11 +178,8 @@ pub fn validate_mip_layout(width: u32, height: u32, count: usize) -> Result<()> 
     );
     let total: u64 = (0..count)
         .map(|i| {
-            mip(width, height, i)
-                .map(u64::from)
-                .into_iter()
-                .product::<u64>()
-                * 4
+            let [w, h] = mip(width, height, i);
+            u64::from(w) * u64::from(h) * 4
         })
         .sum();
     ensure!(
@@ -188,7 +196,7 @@ pub fn validate_levels(levels: &[Pixels]) -> Result<()> {
         level.validate()?;
         let [w, h] = mip(first.width, first.height, index);
         ensure!(
-            [level.width, level.height] == [w, h],
+            level.size() == [w, h],
             "mip {index} dimensions must be {w}×{h}"
         );
     }
@@ -208,17 +216,17 @@ pub fn dimensions(bytes: &[u8]) -> Result<[u32; 2]> {
 
 /// Sprite sheets are split into independently sampled images after decoding.
 pub fn sheet_dimensions(bytes: &[u8]) -> Result<[u32; 2]> {
+    Ok(sheet(bytes)?.0)
+}
+
+fn sheet(bytes: &[u8]) -> Result<([u32; 2], Format)> {
     let size = dimensions(bytes)?;
     let header = ktx2::Reader::new(bytes)?.header();
-    ensure!(
-        header.level_count == 1
-            && matches!(
-                header.format,
-                Some(ktx2::Format::R8G8B8A8_UNORM | ktx2::Format::R8G8B8A8_SRGB)
-            ),
-        "sprite sheets require a single RGBA8 level"
-    );
-    Ok(size)
+    let format = header
+        .format
+        .filter(|f| header.level_count == 1 && RGBA.contains(f))
+        .context("sprite sheets require a single RGBA8 level")?;
+    Ok((size, format))
 }
 
 /// Check a pixel rectangle in left, top, width, height order.
@@ -251,30 +259,39 @@ pub fn rgba_region(size: [u32; 2], rgba: &[u8], region: [u32; 4]) -> Result<Vec<
 
 /// Write a standalone page with the original sheet's transfer and RGBA bytes.
 pub fn extract_page(bytes: &[u8], region: [u32; 4]) -> Result<Vec<u8>> {
-    let size = sheet_dimensions(bytes)?;
+    let (size, format) = sheet(bytes)?;
     validate_region(size, region)?;
-    let srgb = ktx2::Reader::new(bytes)?.header().format == Some(ktx2::Format::R8G8B8A8_SRGB);
     let pixels = rgba_region(size, &ktx2(bytes)?[0].rgba, region)?;
-    let page = crate::ktx2::encode_rgba8(region[2], region[3], &pixels)?;
-    Ok(crate::ktx2::with_transfer(page, srgb)?)
+    Ok(crate::ktx2::encode(
+        region[2],
+        region[3],
+        &[&pixels],
+        format,
+        crate::ktx2::ZSTD,
+    )?)
 }
 
 /// Recover RGBA pixels from lossless images or GPU blocks, including all mips.
 pub fn ktx2(bytes: &[u8]) -> Result<Vec<Pixels>> {
-    use ktx2::Format;
+    Ok(decoded(bytes)?.0)
+}
+
+/// Retain the original transfer when encoding a non-BC7 adapter's fallback.
+pub(crate) fn decoded(bytes: &[u8]) -> Result<(Vec<Pixels>, Format)> {
     let reader = ktx2::Reader::new(bytes)?;
     let header = reader.header();
     let format = header
         .format
         .context("texture requires a native pixel format")?;
-    let bc7 = crate::gpu::is_bc7(format);
+    const EXPECTED: &str = "expected converter RGBA8 or BC7 KTX2 profile";
+    let (storage, transfer) = profile(Some(format)).context(EXPECTED)?;
+    let codec = (storage == BC7).then_some(Codec::BC7);
     ensure!(
-        (matches!(format, Format::R8G8B8A8_UNORM | Format::R8G8B8A8_SRGB) || bc7)
-            && header.type_size == 1
+        header.type_size == 1
             && header.pixel_depth == 0
             && header.layer_count == 0
             && header.face_count == 1,
-        "expected converter RGBA8 or BC7 KTX2 profile"
+        EXPECTED
     );
     byte_count(header.pixel_width, header.pixel_height)?;
     let basic = ktx2::dfd::Basic::from_format(format)?.0;
@@ -309,39 +326,26 @@ pub fn ktx2(bytes: &[u8]) -> Result<Vec<Pixels>> {
     for (index, level) in reader.levels().enumerate() {
         let [width, height] = mip(header.pixel_width, header.pixel_height, index);
         let size = byte_count(width, height)?;
-        let stored_size = if bc7 {
-            (width.div_ceil(4) * height.div_ceil(4)) as usize * crate::gpu::BLOCK_BYTES
-        } else {
-            size
-        };
+        let stored_size = codec.map_or(size, |c| c.size(width, height));
         total += size;
         ensure!(
             total <= MAX_BYTES && level.uncompressed_byte_length == stored_size as u64,
             "invalid converter mip length"
         );
-        let rgba = level_bytes(level.data, header.supercompression_scheme, stored_size)?;
-        let rgba = if bc7 {
-            decode_blocks(width, height, &rgba, crate::gpu::BLOCK_BYTES, bcdec_rs::bc7)?
-        } else {
-            rgba
-        };
-        levels.push(Pixels {
-            width,
-            height,
-            rgba,
-        });
+        let data = level_bytes(level.data, header.supercompression_scheme, stored_size)?;
+        levels.push(decode_level(width, height, data, codec)?);
     }
     validate_levels(&levels)?;
-    Ok(levels)
+    Ok((levels, RGBA[transfer]))
 }
 
 fn level_bytes(
     data: &[u8],
     scheme: Option<ktx2::SupercompressionScheme>,
     size: usize,
-) -> Result<Vec<u8>> {
+) -> Result<Cow<'_, [u8]>> {
     let bytes = match scheme {
-        None => data.to_vec(),
+        None => Cow::Borrowed(data),
         Some(ktx2::SupercompressionScheme::Zstandard) => {
             let mut decoder = ruzstd::decoding::StreamingDecoder::new(data)?;
             let mut bytes = Vec::new();
@@ -352,7 +356,7 @@ fn level_bytes(
                 decoder.into_inner().is_empty(),
                 "trailing converter compressed data"
             );
-            bytes
+            Cow::Owned(bytes)
         }
         _ => anyhow::bail!("unsupported converter texture compression"),
     };
@@ -362,16 +366,27 @@ fn level_bytes(
 
 // All supported block codecs decode into one RGBA 4×4 tile. Only the
 // in-bounds portion of an edge tile belongs to the authored mip.
-fn decode_blocks(
+#[derive(Clone, Copy)]
+struct Codec(usize, fn(&[u8], &mut [u8], usize));
+impl Codec {
+    const BC7: Self = Self(crate::ktx2::BLOCK_BYTES, bcdec_rs::bc7);
+    fn size(self, width: u32, height: u32) -> usize {
+        (width.div_ceil(4) * height.div_ceil(4)) as usize * self.0
+    }
+}
+
+fn decode_level(
     width: u32,
     height: u32,
-    bytes: &[u8],
-    stride: usize,
-    decode: fn(&[u8], &mut [u8], usize),
-) -> Result<Vec<u8>> {
+    bytes: Cow<'_, [u8]>,
+    codec: Option<Codec>,
+) -> Result<Pixels> {
+    let Some(codec @ Codec(stride, decode)) = codec else {
+        return Ok(Pixels::new(width, height, bytes.into_owned()));
+    };
     let columns = width.div_ceil(4);
     ensure!(
-        bytes.len() == (columns * height.div_ceil(4)) as usize * stride,
+        bytes.len() == codec.size(width, height),
         "invalid GPU block payload"
     );
     let mut pixels = vec![0; (width * height * 4) as usize];
@@ -387,5 +402,5 @@ fn decode_blocks(
             pixels[to..to + length].copy_from_slice(&decoded[from..from + length]);
         }
     }
-    Ok(pixels)
+    Ok(Pixels::new(width, height, pixels))
 }

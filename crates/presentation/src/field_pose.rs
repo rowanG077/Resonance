@@ -15,59 +15,6 @@ pub(super) fn has_relative_translation(actor: &resonance_events::Actor) -> bool 
     })
 }
 
-#[allow(clippy::too_many_arguments)] // Bevy injects the independent scene queries and pose resources.
-pub(super) fn bones(
-    state: State,
-    actors: Query<(&ActorPart, Option<&super::field_animation::Rig>)>,
-    names: Query<&Name>,
-    mut nodes: Query<&mut Transform>,
-    mut affine: ResMut<Locals>,
-    mut applied: ResMut<Applied>,
-) {
-    for (part, rig) in &actors {
-        let Some(actor) = state.get().events.world.field_model_actor(part.actor) else {
-            continue;
-        };
-        if !part.prepared {
-            for &slot in actor.appearance.bone_adjustments.keys() {
-                applied.loading(Request::Bone(part.actor, part.part, slot));
-            }
-            continue;
-        }
-        if has_relative_translation(actor)
-            && let Some(rig) = rig
-        {
-            for bone in (0..).map_while(|i| rig.bone_at(i)) {
-                affine.translation_boundary(bone);
-            }
-        }
-        for (&slot, adjustment) in &actor.appearance.bone_adjustments {
-            let entity = match &adjustment.bone {
-                resonance_events::BoneTarget::Index(index) => {
-                    rig.and_then(|rig| rig.bone_at(*index))
-                }
-                resonance_events::BoneTarget::Name(bone) => {
-                    rig.and_then(|rig| rig.bone(bone, &names).ok().flatten())
-                }
-            };
-            if let Some(entity) = entity
-                && let Ok(mut transform) = nodes.get_mut(entity)
-            {
-                adjust_bone(
-                    entity,
-                    &mut transform,
-                    &mut affine,
-                    adjustment,
-                    rig.and_then(|rig| rig.bind_scale(entity))
-                        .expect("resolved rig bone"),
-                    state.get().events.tick(),
-                );
-                applied.ack(Request::Bone(part.actor, part.part, slot));
-            }
-        }
-    }
-}
-
 /// A model and its outline keep their material handles for the instance's lifetime.
 #[derive(Default)]
 pub(super) struct Winding(Option<(bool, bool)>);
@@ -122,7 +69,7 @@ pub(super) fn finish_models(
         })
         .collect();
     let mut poses = Vec::new();
-    let scene = &state.get().events.world;
+    let scene = &state.events.world;
     for (entity, mut part, rig) in &mut actors {
         let part = &mut *part;
         if part.disabled || !part.prepared {
@@ -347,7 +294,7 @@ pub(super) fn attachments(
     mut applied: ResMut<Applied>,
 ) {
     let parents = actors.roots(
-        &state.get().events.world,
+        &state.events.world,
         &transforms.p0(),
         |root, part, frame| {
             let request = Request::Attachment(part.actor, part.part);

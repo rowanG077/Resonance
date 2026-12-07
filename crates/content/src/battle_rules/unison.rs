@@ -69,10 +69,7 @@ impl Unison {
 
     pub fn validate(&self) -> Result<()> {
         self.host.validate()?;
-        ensure!(
-            self.combinations.len() <= u8::MAX as usize,
-            "too many Unison recipes"
-        );
+        requirements!("too many Unison recipes" => self.combinations.len() <= u8::MAX as usize);
         for (owner, member) in &self.members {
             ensure!(
                 member.contact_ticks > 0,
@@ -102,18 +99,15 @@ impl Unison {
         let actions = library.catalogue::<action::Definition>()?;
         for (owner, member) in &self.members {
             let action = actions.get(&member.opener)?;
-            ensure!(
+            requirements!("Unison member {owner} requires an opener, normal or martial action" =>
                 matches!(
                     action.execution,
                     Action::Martial(_) | Action::Normal { .. } | Action::Opener { .. }
-                ),
-                "Unison member {owner} requires an opener, normal or martial action"
+                )
             );
         }
         for (index, row) in self.combinations.iter().enumerate() {
-            let scene = library
-                .catalogue::<crate::battle_scene::document::Definition>()?
-                .get(&row.scene)?;
+            let scene = library.entry(&row.scene)?;
             for (role_index, role) in row.execution.roles.iter().enumerate() {
                 let path =
                     format!(r#"$["combinations"][{index}]["execution"]["roles"][{role_index}]"#);

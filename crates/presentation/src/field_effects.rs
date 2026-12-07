@@ -12,7 +12,7 @@ use anyhow::Result;
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::NoFrustumCulling,
-    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
+    image::ImageLoaderSettings,
     mesh::{Indices, PrimitiveTopology},
     prelude::*,
 };
@@ -20,7 +20,10 @@ use resonance_content::{
     effect::{EmotePlacement, FieldEffects, RefractionRecipe, VerticalAnchor},
     field::{AmbientEmission, FieldAssets, HeatHaze},
 };
-use resonance_events::effect::{Blend, RotationOrder, SpriteOrientation};
+use resonance_events::{
+    GameWorld,
+    effect::{BillboardEffect, Blend, RotationOrder, SpriteOrientation},
+};
 use std::{collections::BTreeMap, sync::Arc};
 
 const EMOTES: usize = 0;
@@ -28,7 +31,11 @@ const STATUS: usize = 1;
 
 // Blend mode, then whether field fog is enabled.
 type SpriteMaterials = [[usize; 2]; 3];
-type Bindings = BTreeMap<(String, Blend, bool), usize>;
+#[derive(Clone)]
+struct Sprite {
+    image: usize,
+    layers: [[Option<usize>; 2]; 3],
+}
 
 /// Scene defaults stay shared. Language changes and field overrides fork only
 /// the binding table, leaving the underlying textures and materials resident.
@@ -36,13 +43,19 @@ type Bindings = BTreeMap<(String, Blend, bool), usize>;
 pub(super) struct Sprites {
     textures: Vec<Handle<Image>>,
     materials: Vec<Handle<TitleSurface>>,
-    bindings: Bindings,
+    bindings: BTreeMap<String, Sprite>,
 }
 impl Sprites {
     fn new(spec: &FieldEffects, server: &AssetServer, surfaces: &mut Assets<TitleSurface>) -> Self {
         let textures = vec![
-            load_image(server, &spec.emote_texture, false),
-            load_image(server, &spec.status_texture, true),
+            image(server, &spec.emote_texture),
+            // AssetServer shares the first sampler by path. Match the UI atlas.
+            server
+                .load_builder()
+                .with_settings(|s: &mut ImageLoaderSettings| {
+                    s.sampler = crate::field_ui::ui_sampler([true; 2], true)
+                })
+                .load(spec.status_texture.clone()),
         ];
         let materials = textures
             .iter()
@@ -74,14 +87,25 @@ impl Sprites {
         blend: Blend,
         field_fog: bool,
     ) -> usize {
-        let key = (path.to_owned(), blend, field_fog);
-        if let Some(&index) = bank.bindings.get(&key) {
+        let (mode, fog) = (blend as usize, usize::from(field_fog));
+        if let Some(index) = bank
+            .bindings
+            .get(path)
+            .and_then(|sprite| sprite.layers[mode][fog])
+        {
             return index;
         }
         let bank = Arc::make_mut(bank);
+        let sprite = bank.bindings.entry(path.to_owned()).or_insert_with(|| {
+            bank.textures.push(image(server, path));
+            Sprite {
+                image: bank.textures.len() - 1,
+                layers: default(),
+            }
+        });
         let index = bank.materials.len();
-        let color = load_image(server, path, false);
-        bank.textures.push(color.clone());
+        sprite.layers[mode][fog] = Some(index);
+        let color = bank.textures[sprite.image].clone();
         bank.materials.push(surfaces.add(TitleSurface {
             field_fog,
             blend: Some(blend),
@@ -90,7 +114,6 @@ impl Sprites {
             cull: resonance_content::CullFace::None,
             ..TitleSurface::textured(Some(color))
         }));
-        bank.bindings.insert(key, index);
         index
     }
 
@@ -169,7 +192,13 @@ impl Shared {
         let mut spec = settings.effects.clone();
         merge_particles(&mut spec, &settings.particles)?;
         Ok(Self(Artwork::build(
-            spec, None, server, meshes, surfaces, files, None,
+            Arc::new(spec),
+            None,
+            server,
+            meshes,
+            surfaces,
+            files,
+            None,
         )?))
     }
 
@@ -186,6 +215,20 @@ impl Shared {
     ) -> impl Iterator<Item = (Handle<Mesh>, Handle<TitleSurface>)> + '_ {
         self.0.prepared_bindings()
     }
+}
+
+/// Bind the complete palette once, including map-specific and named sprites.
+/// Gameplay, validation and the live renderer retain the same snapshot.
+pub(crate) fn prepare(
+    field: &FieldAssets,
+    files: &resonance_content::prepared::Files,
+) -> Result<Arc<FieldEffects>> {
+    let settings =
+        files.document_arc::<resonance_content::field::settings::Settings>(&field.effects)?;
+    let mut spec = settings.effects.clone();
+    merge_particles(&mut spec, &field.particles)?;
+    spec.include_particles(files)?;
+    Ok(Arc::new(spec))
 }
 
 fn merge_particles(
@@ -210,21 +253,70 @@ fn merge_particles(
 #[derive(Component)]
 pub(super) struct EffectDraw;
 
-struct Draw {
-    entity: Entity,
+/// One reusable draw per simultaneous run, independent of the number of
+/// materials registered for the scene. The world uses fixed slots for weather.
+pub(super) struct ParticleDraw {
+    pub entity: Entity,
     mesh: Handle<Mesh>,
-    order: DrawOrder,
     visible: bool,
+}
+impl ParticleDraw {
+    pub fn spawn(
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        batch: Mesh,
+        bundle: impl Bundle,
+    ) -> Self {
+        let mesh = meshes.add(batch);
+        let entity = commands
+            .spawn((
+                Mesh3d(mesh.clone()),
+                NoFrustumCulling,
+                Visibility::Inherited,
+                Transform::default(),
+                bundle,
+            ))
+            .id();
+        Self {
+            entity,
+            mesh,
+            visible: true,
+        }
+    }
+
+    pub fn replace(
+        &mut self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        batch: Mesh,
+        bundle: impl Bundle,
+    ) {
+        *meshes.get_mut(&self.mesh).unwrap() = batch;
+        // Reinsertion marks a changed mesh and restores a dormant scene's draw.
+        commands.entity(self.entity).insert((
+            Mesh3d(self.mesh.clone()),
+            Visibility::Inherited,
+            bundle,
+        ));
+        self.visible = true;
+    }
+
+    pub fn hide(&mut self, commands: &mut Commands) {
+        if self.visible {
+            commands.entity(self.entity).insert(Visibility::Hidden);
+            self.visible = false;
+        }
+    }
 }
 
 #[derive(Resource)]
 pub(super) struct Artwork {
     drawn: std::collections::BTreeSet<Request>,
     drawn_tick: Option<u32>,
-    spec: FieldEffects,
+    spec: Arc<FieldEffects>,
     sprites: Arc<Sprites>,
     warm_mesh: Handle<Mesh>,
-    draws: Vec<Vec<Draw>>,
+    draws: Vec<ParticleDraw>,
     sprite_materials: BTreeMap<u16, SpriteMaterials>,
     overlay_materials: BTreeMap<u32, Vec<Option<SpriteMaterials>>>,
     pub(super) flashback_mask: Handle<Image>,
@@ -237,7 +329,7 @@ impl Artwork {
         self.drawn_tick == Some(tick) && self.drawn.contains(request)
     }
     pub(super) fn diagnostic(&self, world: &resonance_events::GameWorld) -> serde_json::Value {
-        let mut effects = world.billboards.iter().collect::<Vec<_>>();
+        let mut effects = world.effects.billboards.iter().collect::<Vec<_>>();
         effects.sort_unstable_by_key(|(_, effect)| effect.draw_order);
         let mut previous_blend = Blend::Additive;
         let billboards = effects
@@ -294,25 +386,25 @@ impl Artwork {
         self.spec.mouth_cycle[age as usize % self.spec.mouth_cycle.len()]
     }
     pub fn load(
-        field: &FieldAssets,
+        package: &crate::new_game::FieldPackage,
         server: &AssetServer,
         meshes: &mut Assets<Mesh>,
         surfaces: &mut Assets<TitleSurface>,
-        files: &resonance_content::prepared::Files,
         shared: Option<&Shared>,
     ) -> Result<Self> {
-        files.read(&field.effects)?;
-        let mut spec = files
-            .document::<resonance_content::field::settings::Settings>(&field.effects)?
-            .effects
-            .clone();
-        merge_particles(&mut spec, &field.particles)?;
-        spec.include_particles(files)?;
-        Self::build(spec, Some(field), server, meshes, surfaces, files, shared)
+        Self::build(
+            package.effects.clone(),
+            Some(&package.assets),
+            server,
+            meshes,
+            surfaces,
+            &package.menu.files,
+            shared,
+        )
     }
 
     fn build(
-        spec: FieldEffects,
+        spec: Arc<FieldEffects>,
         field: Option<&FieldAssets>,
         server: &AssetServer,
         meshes: &mut Assets<Mesh>,
@@ -382,28 +474,21 @@ impl Artwork {
             &spec.refraction.sprite.texture,
             &spec.air_refraction.texture,
         ]
-        .map(|path| load_image(server, path, false));
+        .map(|path| image(server, path));
         let heat_haze = field
             .and_then(|field| field.environment.heat_haze.as_ref())
             .map(|recipe| {
-                let image = load_image(server, &recipe.sprite.texture, false);
+                let image = image(server, &recipe.sprite.texture);
                 Arc::make_mut(&mut sprites).textures.push(image.clone());
                 (recipe.clone(), image)
             });
-        let warm = Quad::new(
-            Vec3::ZERO,
-            Quat::IDENTITY,
-            [1.; 2],
-            [0., 0., 1., 1.],
-            [1.; 4],
-            VerticalAnchor::Center,
-        );
+        let warm = Quad::white(Vec3::ZERO, [1.; 2], VerticalAnchor::Center);
         let flashback_mask = if let Some(base) =
             base.filter(|base| base.spec.flashback_mask == spec.flashback_mask)
         {
             base.flashback_mask.clone()
         } else {
-            load_image(server, &spec.flashback_mask, false)
+            image(server, &spec.flashback_mask)
         };
         Ok(Self {
             drawn: Default::default(),
@@ -425,7 +510,7 @@ impl Artwork {
     }
     pub fn despawn(&mut self, world: &mut World) {
         self.ambient.reset();
-        for draw in self.draws.drain(..).flatten() {
+        for draw in self.draws.drain(..) {
             world.despawn(draw.entity);
         }
     }
@@ -438,22 +523,8 @@ impl Artwork {
     }
 }
 
-fn load_image(server: &AssetServer, path: &str, nearest: bool) -> Handle<Image> {
-    server
-        .load_builder()
-        .with_settings(move |s: &mut ImageLoaderSettings| {
-            // AssetServer shares the first load's settings by path. Match the UI atlas.
-            s.sampler = if nearest {
-                ImageSampler::Descriptor(ImageSamplerDescriptor {
-                    address_mode_u: ImageAddressMode::Repeat,
-                    address_mode_v: ImageAddressMode::Repeat,
-                    ..ImageSamplerDescriptor::nearest()
-                })
-            } else {
-                ImageSampler::linear()
-            };
-        })
-        .load(path.to_owned())
+fn image(server: &AssetServer, path: &str) -> Handle<Image> {
+    crate::model_asset::linear_image(server, path.to_owned(), None)
 }
 
 pub(super) struct Quad {
@@ -464,37 +535,95 @@ pub(super) struct Quad {
     color: [f32; 4],
 }
 
+/// Merge ordered emitter buffers without assigning new identities when a
+/// particle dies. A missing endpoint fades in or out over one update.
+pub(super) fn merge_pairs<'a, T>(
+    from: &'a [T],
+    to: &'a [T],
+    compare: impl Fn(&T, &T) -> std::cmp::Ordering,
+) -> impl Iterator<Item = (Option<&'a T>, Option<&'a T>)> {
+    use std::cmp::Ordering::*;
+    let (mut a, mut b) = (from.iter().peekable(), to.iter().peekable());
+    std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) => Some(match compare(x, y) {
+            Equal => (a.next(), b.next()),
+            Less => (a.next(), None),
+            Greater => (None, b.next()),
+        }),
+        (Some(_), None) => Some((a.next(), None)),
+        (None, Some(_)) => Some((None, b.next())),
+        _ => None,
+    })
+}
+
+/// A particle is identified by its birth and artwork, not just its recycled ID.
+/// Endpoints retain their own clocks and brightness for interpolation.
+type Billboard<'a> = (&'a BillboardEffect, u32, f32);
 pub(super) struct ParticlePair<'a> {
-    pub id: i32,
-    pub current: Option<&'a resonance_events::effect::BillboardEffect>,
-    pub next: Option<&'a resonance_events::effect::BillboardEffect>,
+    id: i32,
+    current: Option<Billboard<'a>>,
+    next: Option<Billboard<'a>>,
+    alpha: f32,
+}
+impl ParticlePair<'_> {
+    fn active(&self) -> Billboard<'_> {
+        self.current.or(self.next).unwrap()
+    }
+    pub(super) fn sample(
+        &self,
+        uv: [f32; 4],
+        shade: impl Fn(&BillboardEffect, u32, f32) -> (Quat, [f32; 4]),
+    ) -> Quad {
+        let endpoint = |(particle, tick, brightness): Billboard| {
+            let (rotation, color) = shade(particle, tick, brightness);
+            Quad::new(
+                Vec3::from_array(particle.position),
+                rotation,
+                particle.size,
+                uv,
+                color,
+                particle.anchor,
+            )
+        };
+        Quad::between(
+            self.current.map(endpoint),
+            self.next.map(endpoint),
+            self.alpha,
+        )
+    }
 }
 pub(super) fn particle_pairs<'a>(
-    current: &'a BTreeMap<i32, resonance_events::effect::BillboardEffect>,
-    next: Option<&'a BTreeMap<i32, resonance_events::effect::BillboardEffect>>,
+    live: &'a GameWorld,
+    future: Option<(&'a GameWorld, f32)>,
 ) -> impl Iterator<Item = ParticlePair<'a>> {
-    let matches = |a: &resonance_events::effect::BillboardEffect,
-                   b: &resonance_events::effect::BillboardEffect| {
-        (a.born, a.recipe, a.texture, a.uv) == (b.born, b.recipe, b.texture, b.uv)
-    };
-    current
-        .iter()
-        .map(move |(&id, p)| ParticlePair {
-            id,
-            current: Some(p),
-            next: next.and_then(|n| n.get(&id)).filter(|n| matches(p, n)),
+    let identity = |p: &BillboardEffect| (p.born, p.recipe, p.texture, p.uv);
+    let current = &live.effects.billboards;
+    let alpha = future.map_or(0., |(_, a)| a);
+    let brightness = live.brightness();
+    let next_brightness = future.map_or(1., |(w, _)| w.brightness());
+    let continuing = current.iter().map(move |(&id, p)| ParticlePair {
+        id,
+        current: Some((p, live.tick, brightness)),
+        next: future.and_then(|(w, _)| {
+            let next = w.effects.billboards.get(&id)?;
+            (identity(next) == identity(p)).then_some((next, w.tick, next_brightness))
+        }),
+        alpha,
+    });
+    let births = future.into_iter().flat_map(move |(world, alpha)| {
+        world.effects.billboards.iter().filter_map(move |(&id, p)| {
+            current
+                .get(&id)
+                .is_none_or(|c| identity(c) != identity(p))
+                .then_some(ParticlePair {
+                    id,
+                    current: None,
+                    next: Some((p, world.tick, next_brightness)),
+                    alpha,
+                })
         })
-        .chain(
-            next.into_iter()
-                .flat_map(|n| n.iter())
-                .filter_map(move |(&id, p)| {
-                    (!current.get(&id).is_some_and(|c| matches(c, p))).then_some(ParticlePair {
-                        id,
-                        current: None,
-                        next: Some(p),
-                    })
-                }),
-        )
+    });
+    continuing.chain(births)
 }
 impl Quad {
     /// Interpolate rotation separately from the quantized endpoint dimensions.
@@ -543,6 +672,16 @@ impl Quad {
             color,
         }
     }
+    fn white(center: Vec3, size: [f32; 2], anchor: VerticalAnchor) -> Self {
+        Self::new(
+            center,
+            Quat::IDENTITY,
+            size,
+            [0., 0., 1., 1.],
+            [1.; 4],
+            anchor,
+        )
+    }
     fn place_emote(&mut self, frames: &[EmotePlacement]) {
         if let Some(frame) = frames.iter().find(|frame| frame.uv == self.uv) {
             let [left, top, right, bottom] = frame.rect;
@@ -573,26 +712,73 @@ impl Quad {
             && (self.extents.y + self.extents.z).abs() > 1.
     }
     pub(super) fn mesh<'a>(quads: impl IntoIterator<Item = &'a Self>) -> Mesh {
-        let mut positions = Vec::new();
-        let mut uv = Vec::new();
-        let mut colors = Vec::new();
-        let mut indices = Vec::new();
+        let mut batch = ParticleMesh::default();
         for quad in quads {
-            let base = positions.len() as u32;
-            positions.extend(quad.positions());
-            let [left, top, right, bottom] = quad.uv;
-            uv.extend([[left, top], [right, top], [right, bottom], [left, bottom]]);
-            colors.extend([quad.color; 4]);
-            indices.extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+            batch.quad(quad.positions(), quad.uv, quad.color);
         }
+        batch.mesh()
+    }
+}
+
+/// Events, weather and travel effects share vertex layout and winding.
+/// Indices retain authored draw order without repeating a fan's center and
+/// rim positions for every triangle.
+#[derive(Default)]
+pub(super) struct ParticleMesh {
+    positions: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    uv: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+impl ParticleMesh {
+    pub(super) fn is_empty(&self) -> bool {
+        self.positions.is_empty()
+    }
+
+    pub(super) fn quad(
+        &mut self,
+        positions: [[f32; 3]; 4],
+        [left, top, right, bottom]: [f32; 4],
+        color: [f32; 4],
+    ) {
+        let base = self.positions.len() as u32;
+        self.positions.extend(positions);
+        self.uv
+            .extend([[left, top], [right, top], [right, bottom], [left, bottom]]);
+        self.colors.extend([color; 4]);
+        self.indices
+            .extend([base, base + 2, base + 1, base, base + 3, base + 2]);
+    }
+
+    pub(super) fn fan(
+        &mut self,
+        center: Vec3,
+        mut color: [f32; 4],
+        edge_alpha: f32,
+        rim: impl Fn(u32) -> Vec3,
+    ) {
+        let base = self.positions.len() as u32;
+        self.positions.push(center.to_array());
+        self.uv.extend([[0.; 2]; 9]);
+        self.colors.push(color);
+        color[3] = edge_alpha;
+        for i in 0..8 {
+            self.positions.push(rim(i).to_array());
+            self.colors.push(color);
+            self.indices
+                .extend([base, base + 1 + i, base + 1 + (i + 1) % 8]);
+        }
+    }
+
+    pub(super) fn mesh(self) -> Mesh {
         Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
         )
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-        .with_inserted_indices(Indices::U32(indices))
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uv)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+        .with_inserted_indices(Indices::U32(self.indices))
     }
 }
 
@@ -637,17 +823,17 @@ pub(super) fn render(
     helper: TransformHelper,
     mut applied: ResMut<Applied>,
 ) {
-    if state.live.as_ref().is_some_and(|s| !s.ready_for_field) {
+    if !state.ready_for_field {
         return;
     }
-    let world = &state.get().events.world;
+    let world = &state.events.world;
     art.drawn.clear();
     art.drawn_tick = Some(world.tick);
     if world.field_camera.is_none() {
         return;
     }
     if art.textures.iter().any(|h| !images.contains(h)) {
-        for &id in world.billboards.keys() {
+        for &id in world.effects.billboards.keys() {
             applied.loading(Request::Billboard(id));
         }
         for &id in world.emotes.keys() {
@@ -701,23 +887,11 @@ pub(super) fn render(
         camera.rotation,
         &mut quads,
     );
-    let mut particles: Vec<_> =
-        particle_pairs(&world.billboards, future.map(|(w, _)| &w.billboards)).collect();
-    particles.sort_unstable_by_key(|p| {
-        (
-            p.current.or(p.next).unwrap().draw_order,
-            p.current.is_none(),
-            p.id,
-        )
-    });
+    let mut particles: Vec<_> = particle_pairs(world, future).collect();
+    particles.sort_unstable_by_key(|p| (p.active().0.draw_order, p.current.is_none(), p.id));
     let mut previous_blend = Blend::Additive;
     for pair in particles {
-        let effect = pair.current.or(pair.next).unwrap();
-        let tick = if pair.current.is_some() {
-            world.tick
-        } else {
-            future.unwrap().0.tick
-        };
+        let (effect, tick, _) = pair.active();
         if tick < effect.born {
             continue;
         }
@@ -741,23 +915,13 @@ pub(super) fn render(
             )
         };
         let layer = materials[mode as usize][usize::from(effect.field_fog)];
-        let endpoint = |p: &resonance_events::effect::BillboardEffect, tick, brightness| {
-            let rgb = p.rgba.map(|v| f32::from(v) * 4. / 255. * brightness);
-            Quad::new(
-                Vec3::from_array(p.position),
-                effect_rotation(p.orientation, p.rotation, p.rotation_order, camera.rotation),
-                p.size,
-                effect.uv.unwrap_or(uv),
-                [rgb[0], rgb[1], rgb[2], p.alpha(tick).clamp(0., 255.) / 255.],
-                p.anchor,
-            )
-        };
-        let current = pair.current.map(|p| endpoint(p, world.tick, brightness));
-        let next = pair.next.map(|p| {
-            let (w, _) = future.unwrap();
-            endpoint(p, w.tick, w.brightness())
+        let quad = pair.sample(effect.uv.unwrap_or(uv), |p, tick, brightness| {
+            let rotation =
+                effect_rotation(p.orientation, p.rotation, p.rotation_order, camera.rotation);
+            let mut color = p.rgba.map(|v| f32::from(v) * 4. / 255. * brightness);
+            color[3] = p.alpha(tick).clamp(0., 255.) / 255.;
+            (rotation, color)
         });
-        let quad = Quad::between(current, next, future.map_or(0., |(_, a)| a));
         if quad.visible() && pair.current.is_some() {
             art.drawn.insert(Request::Billboard(pair.id));
         }
@@ -892,58 +1056,33 @@ fn sync_draws(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &[Handle<TitleSurface>],
-    draws: &mut Vec<Vec<Draw>>,
+    draws: &mut Vec<ParticleDraw>,
     quads: &[(Layer, usize, Quad)],
 ) {
-    // field_warm prepares every binding offscreen. Live draws only need meshes
-    // for actual effects; rewriting placeholder meshes would upload all unused
-    // material variants every frame, even in fields without any particles.
-    draws.resize_with(materials.len(), Vec::new);
-    // Only adjacent, compatible draws may merge; translucent overlap is ordered.
-    let mut used = vec![0; materials.len()];
-    for (order, run) in quads.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)).enumerate() {
+    // Only adjacent, compatible draws may merge. Keep the pool in submission
+    // order so changing a texture reuses a mesh without allocating another run.
+    let mut used = 0;
+    for run in quads.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         let (pass, layer, _) = run[0];
-        let order = DrawOrder(pass, order, 0);
+        let bundle = (
+            DrawOrder(pass, used, 0),
+            MeshMaterial3d(materials[layer].clone()),
+        );
         let mesh = Quad::mesh(run.iter().map(|(_, _, quad)| quad));
-        if let Some(draw) = draws[layer].get_mut(used[layer]) {
-            *meshes.get_mut(&draw.mesh).unwrap() = mesh;
-            // The mesh asset changed in place; reinserting it marks the draw.
-            let mut entity = commands.entity(draw.entity);
-            entity.insert(Mesh3d(draw.mesh.clone()));
-            if !draw.visible || draw.order != order {
-                entity.insert((Visibility::Inherited, order));
-                draw.visible = true;
-                draw.order = order;
-            }
+        if let Some(draw) = draws.get_mut(used) {
+            draw.replace(commands, meshes, mesh, bundle);
         } else {
-            let mesh = meshes.add(mesh);
-            let entity = commands
-                .spawn((
-                    Transform::default(),
-                    NoFrustumCulling,
-                    EffectDraw,
-                    Mesh3d(mesh.clone()),
-                    MeshMaterial3d(materials[layer].clone()),
-                    Visibility::Inherited,
-                    order,
-                ))
-                .id();
-            draws[layer].push(Draw {
-                entity,
+            draws.push(ParticleDraw::spawn(
+                commands,
+                meshes,
                 mesh,
-                order,
-                visible: true,
-            });
+                (EffectDraw, bundle),
+            ));
         }
-        used[layer] += 1;
+        used += 1;
     }
-    for (draws, used) in draws.iter_mut().zip(used) {
-        for draw in draws.iter_mut().skip(used) {
-            if draw.visible {
-                commands.entity(draw.entity).insert(Visibility::Hidden);
-                draw.visible = false;
-            }
-        }
+    for draw in &mut draws[used..] {
+        draw.hide(commands);
     }
 }
 
@@ -977,129 +1116,92 @@ fn anchor_position(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
 
     #[test]
     fn default_effect_bindings_are_reused_without_retaining_field_overrides_or_draws() -> Result<()>
     {
-        let root = tempfile::tempdir()?;
-        std::fs::create_dir(root.path().join("effects"))?;
-        std::fs::write(
-            root.path().join("effects/default.ktx2"),
+        let root = crate::test_support::Overlay::empty()?;
+        root.write(
+            "effects/default.ktx2",
             resonance_formats::ktx2::encode_levels(1, 1, &[&[255; 4]])?,
         )?;
-        let mut app = App::new();
-        app.add_plugins((
-            MinimalPlugins,
-            AssetPlugin {
-                file_path: root.path().to_string_lossy().into_owned(),
-                ..default()
-            },
-            bevy::image::ImagePlugin::default(),
-        ));
+        let mut app = crate::test_support::image_app(&root.path());
         app.finish();
         app.cleanup();
-        let server = app.world().resource::<AssetServer>().clone();
+        let server = app.read_resource::<AssetServer>().clone();
         let settings = resonance_content::field::settings::test_fixture();
         let mut meshes = Assets::<Mesh>::default();
         let mut surfaces = Assets::<TitleSurface>::default();
         let files = resonance_content::prepared::Files::default();
         let shared = Shared::new(&settings, &server, &mut meshes, &mut surfaces, &files)?;
         let counts = (meshes.len(), surfaces.len());
-        let mut first = Artwork::build(
-            settings.effects.clone(),
-            None,
-            &server,
-            &mut meshes,
-            &mut surfaces,
-            &files,
-            Some(&shared),
-        )?;
-        let second = Artwork::build(
-            settings.effects.clone(),
-            None,
-            &server,
-            &mut meshes,
-            &mut surfaces,
-            &files,
-            Some(&shared),
-        )?;
-        assert_eq!(
-            (meshes.len(), surfaces.len()),
-            counts,
-            "field reentry allocated default GPU bindings again"
-        );
-        assert_eq!(first.warm_mesh.id(), shared.0.warm_mesh.id());
-        assert_eq!(first.materials, shared.0.materials);
-        assert_eq!(second.materials, shared.0.materials);
-
+        let build = |spec, meshes: &mut _, surfaces: &mut _| {
+            Artwork::build(
+                Arc::new(spec),
+                None,
+                &server,
+                meshes,
+                surfaces,
+                &files,
+                Some(&shared),
+            )
+        };
+        let mut first = build(settings.effects.clone(), &mut meshes, &mut surfaces)?;
+        let second = build(settings.effects.clone(), &mut meshes, &mut surfaces)?;
+        resonance_content::observe! {"field reentry";
+            (meshes.len(),surfaces.len()) => counts, "allocated default GPU bindings again";
+            first.warm_mesh.id() => shared.0.warm_mesh.id();
+            first.materials => shared.0.materials;
+            second.materials => shared.0.materials;
+        }
         let mut overridden = settings.effects.clone();
         overridden.sprites.get_mut(&0).unwrap().texture = "effects/override.ktx2".into();
-        let local = Artwork::build(
-            overridden,
-            None,
-            &server,
-            &mut meshes,
-            &mut surfaces,
-            &files,
-            Some(&shared),
-        )?;
-        let key = ("effects/override.ktx2".into(), Blend::Alpha, false);
-        assert!(local.bindings.contains_key(&key));
-        assert!(
-            !shared.0.bindings.contains_key(&key),
-            "a local variant enlarged the startup inventory"
-        );
-        assert_eq!(shared.0.materials.len(), counts.1);
-        first.draws.push(vec![Draw {
-            entity: app.world_mut().spawn_empty().id(),
+        let local = build(overridden, &mut meshes, &mut surfaces)?;
+        let binding = |bank: &Sprites| {
+            bank.bindings
+                .get("effects/override.ktx2")
+                .and_then(|s| s.layers[Blend::Alpha as usize][0])
+        };
+        resonance_content::observe! {"local sprite override";
+            binding(&local).is_some();
+            binding(&shared.0).is_none(),"a local variant enlarged the startup inventory";
+            shared.0.materials.len() => counts.1;
+        }
+        first.draws.push(ParticleDraw {
+            entity: app.spawn_node(()),
             mesh: meshes.add(Mesh::from(Rectangle::new(1., 1.))),
-            order: DrawOrder(Layer::Effects, 0, 0),
             visible: true,
-        }]);
-        first.spec.palette[0] = [0; 4];
-        assert!(second.draws.is_empty() && shared.0.draws.is_empty());
-        assert_eq!(second.spec.palette[0], [255; 4]);
-        assert_eq!(shared.0.spec.palette[0], [255; 4]);
+        });
+        Arc::make_mut(&mut first.spec).palette[0] = [0; 4];
+        for untouched in [&second, &shared.0] {
+            assert!(untouched.draws.is_empty());
+            assert_eq!(untouched.spec.palette[0], [255; 4]);
+        }
         Ok(())
     }
 
     #[test]
     fn rotating_quads_keep_quantized_dimensions_and_anchor_offsets() {
-        for anchor in [
-            VerticalAnchor::Center,
-            VerticalAnchor::Bottom,
-            VerticalAnchor::Top,
+        for (anchor, expected_height, [left, right]) in [
+            (VerticalAnchor::Center, 50., [0, 2]),
+            (VerticalAnchor::Bottom, 51., [2, 3]),
+            (VerticalAnchor::Top, 51., [0, 1]),
         ] {
             for degrees in [6_f32, 90., 180.] {
                 for alpha in [0., 0.25, 0.5, 0.75, 1.] {
-                    let quad = |rotation| {
-                        Quad::new(
-                            Vec3::new(10., 20., 30.),
-                            rotation,
-                            [101., 51.],
-                            [0., 0., 1., 1.],
-                            [1.; 4],
-                            anchor,
-                        )
-                    };
-                    let a = quad(Quat::IDENTITY);
-                    let mut b = quad(Quat::from_rotation_z(degrees.to_radians()));
-                    b.uv = [0.5, 0., 1., 1.];
-                    let expected_height = if matches!(anchor, VerticalAnchor::Center) {
-                        50.
-                    } else {
-                        51.
+                    let a = Quad::white(Vec3::new(10., 20., 30.), [101., 51.], anchor);
+                    let b = Quad {
+                        rotation: Quat::from_rotation_z(degrees.to_radians()),
+                        uv: [0.5, 0., 1., 1.],
+                        ..a
                     };
                     let result = Quad::between(Some(a), Some(b), alpha);
                     assert_eq!(result.uv, [0., 0., 1., 1.]);
                     let vertices = result.positions().map(Vec3::from_array);
                     assert!((vertices[0].distance(vertices[1]) - 100.).abs() < 0.0001);
                     assert!((vertices[0].distance(vertices[3]) - expected_height).abs() < 0.0001);
-                    let anchored = match anchor {
-                        VerticalAnchor::Center => (vertices[0] + vertices[2]) * 0.5,
-                        VerticalAnchor::Bottom => (vertices[2] + vertices[3]) * 0.5,
-                        VerticalAnchor::Top => (vertices[0] + vertices[1]) * 0.5,
-                    };
+                    let anchored = (vertices[left] + vertices[right]) * 0.5;
                     assert!(anchored.abs_diff_eq(result.center, 0.0001));
                 }
             }
@@ -1113,22 +1215,15 @@ mod tests {
         let mut actor = resonance_events::Actor::empty([-464., 933., -87.]);
         actor.visible = false;
         actor.interaction_anchor = true;
-        let fallback = [0., 0., 128.];
-        assert_eq!(
-            locator_anchor_position(&actor, actor.position, fallback),
-            Some(Vec3::new(-464., 933., 41.))
-        );
+        let anchor = |actor: &resonance_events::Actor| {
+            locator_anchor_position(actor, actor.position, [0., 0., 128.])
+        };
+        assert_eq!(anchor(&actor), Some(Vec3::new(-464., 933., 41.)));
         actor.resource = Some(0);
-        assert_eq!(
-            locator_anchor_position(&actor, actor.position, fallback),
-            None
-        );
+        assert_eq!(anchor(&actor), None);
         actor.resource = None;
         actor.interaction_anchor = false;
-        assert_eq!(
-            locator_anchor_position(&actor, actor.position, fallback),
-            None
-        );
+        assert_eq!(anchor(&actor), None);
     }
 
     #[test]
@@ -1145,14 +1240,7 @@ mod tests {
             (
                 Layer::Effects,
                 layer,
-                Quad::new(
-                    Vec3::new(x, 0., 0.),
-                    Quat::IDENTITY,
-                    [16.; 2],
-                    [0., 0., 1., 1.],
-                    [1.; 4],
-                    VerticalAnchor::Center,
-                ),
+                Quad::white(Vec3::X * x, [16.; 2], VerticalAnchor::Center),
             )
         };
         let mut update = |app: &mut App, quads: &[_]| {
@@ -1168,13 +1256,12 @@ mod tests {
                 });
             app.world_mut().flush();
             app.update();
-            app.world_mut()
-                .resource_mut::<Messages<AssetEvent<Mesh>>>()
+            app.edit_resource::<Messages<AssetEvent<Mesh>>>()
                 .drain()
                 .collect::<Vec<_>>()
         };
         assert!(update(&mut app, &[]).is_empty());
-        assert!(app.world().resource::<Assets<Mesh>>().is_empty());
+        assert!(app.read_resource::<Assets<Mesh>>().is_empty());
         update(&mut app, &[quad(1, 0.), quad(0, 10.), quad(1, 20.)]);
         let mut query = app
             .world_mut()
@@ -1195,33 +1282,25 @@ mod tests {
                 "inactive meshes must not be uploaded"
             );
             for (_, entity, mesh, _) in &original {
-                assert_eq!(
-                    app.world().get::<Visibility>(*entity),
-                    Some(&Visibility::Hidden)
-                );
-                assert_eq!(
-                    app.world()
-                        .resource::<Assets<Mesh>>()
-                        .get(mesh)
-                        .unwrap()
-                        .count_vertices(),
-                    4
-                );
+                let mesh = app.asset(mesh);
+                resonance_content::observe! {format_args!("hidden effect {entity:?}");
+                    *app.component::<Visibility>(*entity) => Visibility::Hidden;
+                    mesh.count_vertices() => 4;
+                }
             }
         }
         update(
             &mut app,
             &[quad(1, 30.), quad(1, 40.), quad(0, 50.), quad(1, 60.)],
         );
-        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 3);
+        assert_eq!(app.read_resource::<Assets<Mesh>>().len(), 3);
         for (order, entity, mesh, _) in &original {
-            assert_eq!(
-                app.world().get::<Visibility>(*entity),
-                Some(&Visibility::Inherited)
-            );
-            assert_eq!(app.world().get::<Mesh3d>(*entity).unwrap().0, *mesh);
-            assert_eq!(app.world().get::<DrawOrder>(*entity).unwrap().1, *order);
-            let mesh = app.world().resource::<Assets<Mesh>>().get(mesh).unwrap();
+            resonance_content::observe! {format_args!("resumed effect {entity:?}");
+                *app.component::<Visibility>(*entity) => Visibility::Inherited;
+                app.component::<Mesh3d>(*entity).0 => *mesh;
+                app.component::<DrawOrder>(*entity).1 => *order;
+            }
+            let mesh = app.asset(mesh);
             assert_eq!(mesh.count_vertices(), if *order == 0 { 8 } else { 4 });
             let bevy::mesh::VertexAttributeValues::Float32x3(positions) =
                 mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap()
@@ -1234,22 +1313,20 @@ mod tests {
 
     #[test]
     fn rotation_order_changes_the_bolt_axis_before_camera_orientation() {
-        let axis = |order, orientation, camera| {
-            effect_rotation(orientation, [90.; 3], order, camera) * Vec3::Y
-        };
-        assert!(
-            axis(RotationOrder::Zyx, SpriteOrientation::World, Quat::IDENTITY)
-                .abs_diff_eq(Vec3::Y, 0.0001)
-        );
-        assert!(
-            axis(RotationOrder::Yxz, SpriteOrientation::World, Quat::IDENTITY)
-                .abs_diff_eq(Vec3::Z, 0.0001)
-        );
+        use RotationOrder::{Yxz, Zyx};
+        use SpriteOrientation::{Camera, World};
         let camera = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
-        assert!(
-            axis(RotationOrder::Yxz, SpriteOrientation::Camera, camera)
-                .abs_diff_eq(Vec3::NEG_Y, 0.0001)
-        );
+        for (order, orientation, view, expected) in [
+            (Zyx, World, Quat::IDENTITY, Vec3::Y),
+            (Yxz, World, Quat::IDENTITY, Vec3::Z),
+            (Yxz, Camera, camera, Vec3::NEG_Y),
+        ] {
+            let axis = effect_rotation(orientation, [90.; 3], order, view) * Vec3::Y;
+            assert!(
+                axis.abs_diff_eq(expected, 0.0001),
+                "{order:?} {orientation:?}"
+            );
+        }
         // Welgaia spins a vortex on the floor with RotationY and SpinY.
         let floor = effect_rotation(
             SpriteOrientation::WorldYUp,
@@ -1262,54 +1339,46 @@ mod tests {
 
     #[test]
     fn anchors_follow_the_presented_head_or_actor_origin_and_propagate_transform_errors() {
-        use bevy::ecs::system::RunSystemOnce;
         let mut world = World::new();
-        let root = world.spawn(Transform::from_xyz(900., 800., 700.)).id();
+        let root = world.spawn_node(Transform::from_xyz(900., 800., 700.));
         let mut node = |name, position| {
-            world
-                .spawn((
-                    Name::new(name),
-                    Transform::from_translation(position),
-                    ChildOf(root),
-                ))
-                .id()
+            world.spawn_node((
+                Name::new(name),
+                Transform::from_translation(position),
+                ChildOf(root),
+            ))
         };
         let _geometry = node("head", Vec3::splat(999.));
         let prefix = node("Bone_atama_extra", Vec3::splat(1.));
         let wrong_case = node("bone_atama", Vec3::splat(2.));
         let head_a = node("head", Vec3::splat(3.));
         let head_b = node("head", Vec3::new(7., 8., 9.));
-        let broken = world.spawn((Name::new("head"), ChildOf(root))).id();
-        let unlabeled = world.spawn(Transform::IDENTITY).id();
+        let broken = world.spawn_node((Name::new("head"), ChildOf(root)));
+        let unlabeled = world.spawn_node(Transform::IDENTITY);
         let mut sample = |nodes: &[Entity], offset| {
             let rig = Rig::new(nodes.iter().map(|&e| (e, Transform::IDENTITY)).collect());
             let mut actor = resonance_events::Actor::new(1, [10., 20., 30.]);
             actor.sample_field_model(false);
             actor.position = [40., 50., 60.];
-            world
-                .run_system_once(move |names: Query<&Name>, helper: TransformHelper| {
-                    anchor_position(
-                        &rig,
-                        "head",
-                        offset,
-                        actor.field_model_pose().position,
-                        &names,
-                        &helper,
-                    )
-                })
-                .unwrap()
+            world.run_once(move |names: Query<&Name>, helper: TransformHelper| {
+                anchor_position(
+                    &rig,
+                    "head",
+                    offset,
+                    actor.field_model_pose().position,
+                    &names,
+                    &helper,
+                )
+            })
         };
-        assert_eq!(
-            sample(&[prefix, head_b, head_a], [0., 0., 128.]),
-            Some(Vec3::new(907., 808., 709.))
-        );
-        assert_eq!(
-            sample(&[prefix, wrong_case], [0., 0., 128.]),
-            Some(Vec3::new(10., 20., 158.))
-        );
-        assert_eq!(sample(&[], [0.; 3]), Some(Vec3::new(10., 20., 30.)));
-        assert_eq!(sample(&[broken], [0., 0., 128.]), None);
-        assert_eq!(sample(&[unlabeled], [0., 0., 128.]), None);
+        let offset = [0., 0., 128.];
+        resonance_content::observe! {"head anchor";
+            sample(&[prefix,head_b,head_a],offset) => Some(Vec3::new(907.,808.,709.));
+            sample(&[prefix,wrong_case],offset) => Some(Vec3::new(10.,20.,158.));
+            sample(&[],[0.;3]) => Some(Vec3::new(10.,20.,30.));
+            sample(&[broken],offset) => None;
+            sample(&[unlabeled],offset) => None;
+        }
     }
 
     #[test]
@@ -1335,14 +1404,8 @@ mod tests {
             (Kind::ColorBurst, 9),
         ] {
             for sprite in sprites(kind, tick, 0) {
-                let mut quad = Quad::new(
-                    Vec3::ZERO,
-                    Quat::IDENTITY,
-                    sprite.size,
-                    sprite.uv,
-                    [1.; 4],
-                    sprite.vertical_anchor,
-                );
+                let mut quad = Quad::white(Vec3::ZERO, sprite.size, sprite.vertical_anchor);
+                quad.uv = sprite.uv;
                 if !quad.visible() {
                     continue;
                 }
@@ -1386,22 +1449,13 @@ mod tests {
             (VerticalAnchor::Bottom, [3., 3., 0., 0.]),
             (VerticalAnchor::Top, [0., 0., -3., -3.]),
         ] {
-            let quad = Quad::new(
-                Vec3::ZERO,
-                Quat::IDENTITY,
-                [3.; 2],
-                [0.; 4],
-                [1.; 4],
-                anchor,
-            );
-            assert_eq!(
-                quad.positions().iter().map(|p| p[1]).collect::<Vec<_>>(),
-                expected
-            );
-            assert_eq!(
-                quad.positions().iter().map(|p| p[0]).collect::<Vec<_>>(),
-                [-1., 1., 1., -1.]
-            );
+            let mut quad = Quad::white(Vec3::ZERO, [3.; 2], anchor);
+            quad.uv = [0.; 4];
+            let positions = quad.positions();
+            resonance_content::observe! {format_args!("odd anchor {anchor:?}");
+                positions.map(|p| p[1]) => expected;
+                positions.map(|p| p[0]) => [-1.,1.,1.,-1.];
+            }
         }
     }
 }

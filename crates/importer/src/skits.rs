@@ -3,7 +3,7 @@ use crate::prelude::*;
 use crate::script;
 use crate::skit_assets;
 use resonance_content::skit::{SkitTrigger, document};
-use symphonia_script::{NativeCall, scenario};
+use symphonia_script::scenario;
 
 mod conditions;
 mod selector;
@@ -50,27 +50,22 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     for (first, rows, count, filenames, slots) in TABLES {
         for index in 0..count {
             let row = image.slice(rows + index as u32 * 24, 24)?;
-            let id = half(row, 0)?;
-            ensure!(
+            native!(le row; id: u16 @ 0 =>
                 id == first + index as u16 && half(row, 2)? == 0 && row[17..20] == [0; 3],
-                "invalid skit declaration {id}"
-            );
+                    "invalid skit declaration {id}");
             let range = [word(row, 4)? as i32, word(row, 8)? as i32];
             let enabled = range != [-1; 2];
-            ensure!(
-                half(row, 12)? & !0x3fe == 0 && matches!(row[16], 0 | 255),
-                "invalid skit selector {id}"
+            requirements!("invalid skit selector {id}" =>
+                half(row, 12)? & !0x3fe == 0, matches!(row[16], 0 | 255)
             );
             let required = enabled || preview_order.contains(&id);
             if index >= slots {
                 ensure!(!required, "required skit {id} has no filename");
                 continue;
             }
-            let filename = image.pointer(filenames + index as u32 * 4)?;
-            ensure!(
-                filename.to_ascii_lowercase().ends_with(".skp"),
-                "invalid skit filename {filename}"
-            );
+            native!(pe image; filename: pointer @ filenames + index as u32 * 4 =>
+                extension(filename, "skp"),
+                    "invalid skit filename {filename}");
             if !source.contains(filename)? {
                 ensure!(!required, "required skit {id} is missing: {filename}");
                 continue;
@@ -122,10 +117,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             |source| read(source, filename, id),
         )
         .with_context(|| format!("skit {id}: {filename}"))?;
-        for voice in script.arguments(NativeCall::PlayVoice, 0)? {
-            ensure!(voice.is_some(), "dynamic skit voice {id}");
-        }
-        script.effects(&mut effects)?;
+        effects.extend(script.skit_effects(id)?);
         library.publish(
             key,
             &document::Definition {
@@ -138,7 +130,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                     .position(|&v| v == id)
                     .map(|v| v as i32),
                 notification,
-                media: document::Media::default(),
+                speed: 1.,
             },
         )?;
     }
@@ -159,12 +151,10 @@ fn read(source: &Source, filename: &str, id: u16) -> Result<(Vec<u8>, script::Te
         // Preserve every PC and the executed body, and admit only the
         // observed code (the digest excludes localized message text).
         let canonical = script::normalize(&program, encoding)?;
-        let header = scenario::parse_header(&canonical)?;
-        ensure!(
+        native!(header = scenario::parse_header(&canonical)? =>
             script::code_digest(&canonical[..header.auxiliary_offset()])
                 == "059d0566ce1f6bafc31383806d7e43c7736e34a6df5a1dbbe6b79876d79dbd77",
-            "changed skit 615 control flow"
-        );
+            "changed skit 615 control flow");
         let at = header.code_base() + 0x111 * 2 + 2;
         program[at..at + 2].copy_from_slice(&0x124u16.to_le_bytes());
     }
@@ -172,22 +162,15 @@ fn read(source: &Source, filename: &str, id: u16) -> Result<(Vec<u8>, script::Te
 }
 
 fn member(bytes: &[u8]) -> Result<&[u8]> {
-    ensure!(
-        word(bytes, 0)? == 2 && word(bytes, 4)? == 64,
-        "unsupported skit package directory"
+    requirements!("unsupported skit package directory" =>
+        word(bytes, 0)? == 2, word(bytes, 4)? == 64
     );
-    let end = word(bytes, 8)? as usize;
-    ensure!(
-        end >= 64 && end.is_multiple_of(64),
-        "invalid skit member boundary"
-    );
-    let tail = lookup!(bytes[end..] => "skit member exceeds package")?;
-    ensure!(
-        tail.len() == 64
-            && tail[..8] == [1, 0, 0, 0, 0, 0, 0, 0]
+    native!(le bytes; end: offset @ 8 =>
+        end >= 64 && end.is_multiple_of(64), "invalid skit member boundary");
+    native!(tail = lookup!(bytes[end..] => "skit member exceeds package")? =>
+        tail.len() == 64 && tail[..8] == [1, 0, 0, 0, 0, 0, 0, 0]
             && tail[8..].iter().all(|byte| *byte == 0xfe),
-        "invalid skit resource directory"
-    );
+        "invalid skit resource directory");
     lookup!(bytes[64..end] => "truncated skit program")
 }
 
@@ -199,10 +182,7 @@ fn preview_order(image: &PeImage) -> Result<Vec<u16>> {
         if id == u16::MAX {
             return Ok(order);
         }
-        ensure!(
-            (1..=860).contains(&id) && seen.insert(id),
-            "invalid skit replay ID {id}"
-        );
+        requirements!("invalid skit replay ID {id}" => (1..=860).contains(&id), seen.insert(id));
         order.push(id);
     }
     bail!("unterminated skit preview order")
@@ -210,19 +190,14 @@ fn preview_order(image: &PeImage) -> Result<Vec<u16>> {
 
 fn skip_disabled(image: &PeImage) -> Result<BTreeSet<u16>> {
     let bytes = image.slice(0x55a02b, 84)?;
-    let mut ids = BTreeSet::new();
-    for at in (0..72).step_by(8) {
-        ensure!(
-            bytes[at..at + 2] == [0x81, 0xff],
-            "changed skit skip comparison"
-        );
+    read_table((0..72).step_by(8), |at| {
+        requirements!("changed skit skip comparison" => bytes[at..at + 2] == [0x81, 0xff]);
         let branch = if at == 64 {
             [0x75, 4]
         } else {
             [0x74, (64 - at) as u8]
         };
         ensure!(bytes[at + 6..at + 8] == branch, "changed skit skip branch");
-        ids.insert(u16::try_from(word(bytes, at + 2)?)?);
-    }
-    Ok(ids)
+        Ok(u16::try_from(word(bytes, at + 2)?)?)
+    })
 }

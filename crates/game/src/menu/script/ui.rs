@@ -2,7 +2,9 @@
 //! of these values. Cloning a frame keeps a stable snapshot for prediction,
 //! interpolation and redraw, even while the next update is running.
 use super::*;
+use catalog::Link;
 use std::collections::BTreeMap;
+use symphonia_script::stdlib::TextStore;
 
 // Only the compiler names a slot. Scope is part of the declaration,
 // so a write cannot promote a visit variable into a session preference.
@@ -165,87 +167,73 @@ impl Host<'_> {
     }
 }
 
-// A painter can outlive its controller. Keep the catalogue shared and
-// capture only the enabled bits, including for a Main header under a child.
-#[derive(Clone)]
-pub(super) struct PaintContext {
-    pub values: ContextValues,
-    pub access: Option<Page>,
-    catalog: Arc<Catalog>,
-    current: Key,
-    enabled: Arc<[bool]>,
-    root_enabled: Arc<[bool]>,
-}
-
-impl Catalog {
-    pub(super) fn links(&self, parent: &str) -> &[Key] {
-        self.entries.get(parent).map_or(&[], Vec::as_slice)
-    }
-
-    pub(super) fn link_key(&self, parent: &str, index: i32) -> Reply<&Key> {
-        self.links(parent)
-            .get(index as usize)
+impl Link {
+    pub(super) fn find(rows: &[Link], index: i32) -> Reply<&Link> {
+        rows.get(index as usize)
             .ok_or_else(|| "invalid menu entry".into())
     }
 
-    pub(super) fn link_info(
-        &self,
-        parent: &str,
-        index: i32,
-        texts: &mut symphonia_script::stdlib::TextStore,
-        enabled: impl FnOnce(&Key) -> bool,
-    ) -> Reply {
-        let key = self.link_key(parent, index)?;
-        let entry = &self.screens[key].entries[parent];
-        let (label, translated) = self.label(entry);
+    pub(super) fn info(&self, enabled: bool, texts: &mut TextStore) -> Reply {
+        let label = self.translation.as_ref().unwrap_or(&self.entry.label);
         Ok(NativeResult::TypedValues(vec![
-            resonance_events::ResourceLibrary::asset(key),
-            NativeValue::Scalar(enabled(key).into()),
-            NativeValue::Scalar(entry.pick_character.into()),
-            NativeValue::Scalar(entry.overlay.into()),
-            NativeValue::Scalar(texts.insert(label.to_owned())?),
-            NativeValue::Scalar(translated.into()),
+            resonance_events::ResourceLibrary::asset(&self.key),
+            NativeValue::Scalar(enabled.into()),
+            NativeValue::Scalar(self.entry.pick_character.into()),
+            NativeValue::Scalar(self.entry.overlay.into()),
+            NativeValue::Scalar(texts.insert(label)?),
+            NativeValue::Scalar(self.translation.is_some().into()),
         ]))
     }
 }
 
+// A paint frame may outlive its controller. Keep just the two visible command
+// lists and their enabled bits, including the Main header under a child.
+#[derive(Clone, Default)]
+struct Commands {
+    links: Arc<[Link]>,
+    enabled: Arc<[bool]>,
+}
+
+#[derive(Clone)]
+pub(super) struct PaintContext {
+    pub values: ContextValues,
+    pub access: Option<Page>,
+    current: Commands,
+    root: Commands,
+}
+
 impl PaintContext {
     pub(super) fn capture(h: &Host<'_>) -> Self {
-        let enabled = |parent: &str| -> Arc<[bool]> {
-            h.catalog
-                .links(parent)
-                .iter()
-                .map(|key| h.menu.link_enabled(key, parent == Page::Main.screen()))
-                .collect()
+        let main = Page::Main.screen();
+        let capture = |parent: &str| {
+            let Some(links) = h.catalog.commands.get(parent) else {
+                return Commands::default();
+            };
+            Commands {
+                links: links.clone(),
+                enabled: links
+                    .iter()
+                    .map(|link| h.menu.link_enabled(link, parent == main))
+                    .collect(),
+            }
         };
-        let root_enabled = enabled(Page::Main.screen());
+        let root = capture(main);
         Self {
             values: h.context_values(),
             access: h.access,
-            catalog: h.catalog.clone(),
-            current: h.key.clone(),
-            enabled: if h.key.as_str() == Page::Main.screen() {
-                root_enabled.clone()
+            current: if h.key.as_str() == main {
+                root.clone()
             } else {
-                enabled(h.key.as_str())
+                capture(h.key.as_str())
             },
-            root_enabled,
+            root,
         }
     }
 
-    pub(super) fn link(
-        &self,
-        root: bool,
-        index: i32,
-        texts: &mut symphonia_script::stdlib::TextStore,
-    ) -> Reply {
-        let (parent, enabled) = if root {
-            (Page::Main.screen(), &self.root_enabled)
-        } else {
-            (self.current.as_str(), &self.enabled)
-        };
-        self.catalog
-            .link_info(parent, index, texts, |_| enabled[index as usize])
+    pub(super) fn link(&self, root: bool, index: i32, texts: &mut TextStore) -> Reply {
+        let commands = if root { &self.root } else { &self.current };
+        let link = Link::find(&commands.links, index)?;
+        link.info(commands.enabled[index as usize], texts)
     }
 }
 
@@ -256,8 +244,7 @@ menu_reads! {
 }
 
 menu_api! {
-    ui::dismiss() => |h| {
-        h.require_writable()?;
+    ui::dismiss() => |h = writable()| {
         h.menu.notice = None;
     };
     ui::capabilities() => |h| {} -> Capabilities {
@@ -279,13 +266,12 @@ menu_api! {
     page::default_keymap(enabled: Bool) => |h| {
         h.frame.default_keymap = enabled;
     };
-    page::defer_repeat() => |h| {
-        h.require_update()?;
+    page::defer_repeat() => |h = updating()| {
         h.menu.scripts.defer_repeat = true;
     };
     page::leave() => |h| {
         h.require_plain_screen()?;
-        h.require_update()?;
+        h.updating()?;
         if matches!(h.access, Some(Page::Slots(_))) {
             h.menu.slot_consent = None;
         }

@@ -79,43 +79,29 @@ fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
         })
         .collect();
     assert_eq!(prose, "Traveler: Apple Gel x5");
-    assert!(matches!(
-        resolved.tokens[5],
-        TextToken::Control {
-            opcode: 3,
-            value: 2
-        }
-    ));
-    assert!(matches!(
-        resolved.tokens[6],
-        TextToken::Control {
-            opcode: 9,
-            value: 1179693
-        }
-    ));
     let edited = resolve(edit, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
     assert!(matches!(&edited.tokens[0], TextToken::Text { text } if text == "Traveler"));
-    assert!(matches!(
-        edited.tokens[1],
-        TextToken::Control {
-            opcode: 3,
-            value: 4
-        }
-    ));
-    assert!(matches!(
-        edited.tokens[2],
-        TextToken::Control {
-            opcode: 9,
-            value: -1
-        }
-    ));
-    assert!(matches!(
-        resolved.tokens[6],
-        TextToken::Control { value: 1179693, .. }
-    ));
+    let controls = |tokens: &[TextToken], color, voice| {
+        assert_eq!(
+            tokens[0],
+            TextToken::Control {
+                opcode: 3,
+                value: color
+            }
+        );
+        assert_eq!(
+            tokens[1],
+            TextToken::Control {
+                opcode: 9,
+                value: voice
+            }
+        );
+    };
+    controls(&resolved.tokens[5..], 2, 1179693);
+    controls(&edited.tokens[1..], 4, -1);
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TextToken {
     Text { text: String },
     Control { opcode: u8, value: i32 },
@@ -123,6 +109,13 @@ pub enum TextToken {
 #[derive(Debug, Clone)]
 pub struct ResolvedMessage {
     pub tokens: Vec<TextToken>,
+}
+impl From<String> for ResolvedMessage {
+    fn from(text: String) -> Self {
+        Self {
+            tokens: vec![TextToken::Text { text }],
+        }
+    }
 }
 impl ResolvedMessage {
     pub fn from_spans(spans: &[resonance_content::font::TextSpan]) -> Self {
@@ -159,23 +152,44 @@ impl crate::GameWorld {
             return Err("invalid question line range".into());
         }
         let (slot, notice) = self.open_notice(body, 0)?;
-        let choice = self.operations.begin()?;
-        self.choices.insert(
-            slot,
-            Choice {
-                operation: choice.clone(),
-                selection: Selection::Lines(LineSelection {
-                    script_offset: 0,
-                    first_line,
-                    last_line,
-                    selected_line: first_line,
-                }),
-                cancel_allowed: true,
-                confirmation: ChoiceConfirmation::Accept,
-                timeout_ticks: None,
+        let lines = LineSelection {
+            script_offset: 0,
+            first_line,
+            last_line,
+            selected_line: first_line,
+        };
+        Ok((notice, self.prompt(slot, Selection::Lines(lines), 0, 0)?))
+    }
+
+    pub(crate) fn prompt(
+        &mut self,
+        slot: u8,
+        selection: Selection,
+        flags: i32,
+        timeout: u16,
+    ) -> Result<Operation, String> {
+        let operation = self.operations.begin()?;
+        let choice = Choice {
+            operation: operation.clone(),
+            selection,
+            cancel_allowed: flags & choice_flags::DISABLE_CANCEL == 0,
+            confirmation: if flags & choice_flags::SHOULDER_CONFIRM != 0 {
+                ChoiceConfirmation::AcceptOrShoulder
+            } else {
+                ChoiceConfirmation::Accept
             },
-        );
-        Ok((notice, choice))
+            timeout_ticks: (timeout != 0).then_some(timeout),
+        };
+        if let Some(old) = self.choices.insert(slot, choice) {
+            old.operation.cancel();
+        }
+        Ok(operation)
+    }
+
+    pub(crate) fn cancel_choice(&mut self, slot: u8) {
+        if let Some(choice) = self.choices.remove(&slot) {
+            choice.operation.cancel();
+        }
     }
 
     /// Open a centered notice using the same renderer and cancellation lifetime
@@ -198,9 +212,7 @@ impl crate::GameWorld {
             })
             .ok_or("all dialogue slots are occupied")?;
         let operation = self.operations.begin()?;
-        if let Some(choice) = self.choices.remove(&slot) {
-            choice.operation.cancel();
-        }
+        self.cancel_choice(slot);
         self.dialogue.insert(
             slot,
             Dialogue {
@@ -420,10 +432,11 @@ pub(crate) mod choice_flags {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub enum ChoiceExit {
-    Confirm,
-    Cancel,
-    Timeout,
+    Confirm = 0,
+    Cancel = 1,
+    Timeout = 2,
 }
 
 impl TryFrom<u32> for ChoiceExit {
@@ -445,11 +458,7 @@ impl Choice {
         }
         // The completion position carries the reason to the native adapter.
         // The result itself remains a normal deferred VM value.
-        self.operation.advance(match reason {
-            ChoiceExit::Confirm => 0,
-            ChoiceExit::Cancel => 1,
-            ChoiceExit::Timeout => 2,
-        })?;
+        self.operation.advance(reason as u32)?;
         self.operation.complete(Some(self.selection.value()))
     }
 }

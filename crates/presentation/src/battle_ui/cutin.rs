@@ -39,11 +39,8 @@ impl Artwork {
             required,
         });
         let mut layer = HudLayer::texture(image.clone(), texture, Depth::Cutin);
-        layer.bind(
-            &image,
-            materials,
-            &self.windows.resident().unwrap_or_default(),
-        );
+        let resident = self.windows.resident().unwrap_or_default();
+        layer.bind(&image, materials, &resident.0.lock().unwrap());
         self.cutin.layers.insert(portrait, layer);
     }
 

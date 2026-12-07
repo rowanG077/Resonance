@@ -1,26 +1,14 @@
 //! Validated orders and localized preset names for field and battle rosters.
-use super::*;
-use crate::menu::strategy::{Page as StrategyPage, replace_cell};
+use super::{read::Read, *};
+use crate::menu::strategy::replace_cell;
 use resonance_content::menu_data::{MenuData, STRATEGY_NAME_CHARACTERS};
 use resonance_events::party::Party;
 
 const MAX_CHOICES: usize = 9;
-impl Host<'_> {
-    pub(super) fn strategy_page(&self) -> Reply<StrategyPage<'_>> {
-        self.require_service(Service::Strategy)?;
-        let party = self.menu.party();
-        reject!(
-            !(1..=8).contains(&party.formation.len())
-                || party.formation.iter().any(|id| party.member(id).is_none()),
-            "invalid Strategy formation"
-        );
-        Ok(self.menu.strategy_page())
-    }
-}
 
 fn commit(h: &mut Host<'_>, edit: impl FnOnce(&mut Party, &MenuData) -> Reply<bool>) -> Reply<()> {
     let menu = h.stage_service(Service::Strategy)?;
-    let data = menu.resources.as_ref().unwrap().data.clone();
+    let data = menu.resources.as_ref().unwrap().session.rules.clone();
     menu.party_changed |= edit(menu.party_mut(), &data)?;
     Ok(())
 }
@@ -47,22 +35,21 @@ menu_reads! {
         second: TEXT = option.description.get(1).map_or(Ok(-1), |line| t.insert(line))?,
     };
     strategy::presets() -> array(&TEXT, 3) => |h, t| {
-        let page = h.strategy()?;
+        let page = h.roster(Service::Strategy)?;
         indexed::<3, _>(|i| {
-            t.insert(page.party.preset_name(page.data, i, h.font()).script()?)
+            t.insert(page.party.preset_name(page.data(), i, h.font()).script()?)
         })?
     };
     strategy::keyboard() => |h, t| {
-        let page = h.strategy()?;
-        let text = page.data.strategy_text().script()?;
-        let name = h.font().map_or_else(|| page.draft_name.into(), |font| font.player_text(page.draft_name));
+        let page = h.roster(Service::Strategy)?;
+        let text = page.data().strategy_text().script()?;
+        let name = h.font().map_or_else(|| page.draft_name().into(), |font| font.player_text(page.draft_name()));
     } -> Keyboard {
         buffer: TEXT = t.insert(name)?,
         keys: TEXT = t.insert(text.keyboard().script()?)?,
         commands: [TEXT; 9] = map_array(text.keys().script()?.each_ref(), |key| t.insert(key))?,
     };
-    strategy::choices(position: usize, group: usize, preset) => |h| {
-        let page = h.strategy()?;
+    strategy::choices(position: usize, group: usize, preset) => |page = roster(Service::Strategy)| {
         let available = page.options(position, group).script()?;
         let current = page.order(position, group, target(preset)?).script()?;
         // Rows are filtered by character. Keep the corresponding rule IDs for
@@ -81,11 +68,10 @@ menu_reads! {
         count = count as i32, selected = selected as i32, current,
         ids: [I32; MAX_CHOICES],
     };
-    strategy::lane(position: usize, preset) -> I32 => |h| {
-        let page = h.strategy()?;
+    strategy::lane(position: usize, preset) -> I32 => |page = roster(Service::Strategy)| {
         let order = page.order(position, 2, target(preset)?).script()?;
         let id = &page.party.formation[position];
-        let rules = &page.data.strategy;
+        let rules = &page.data().strategy;
         reject!(
             usize::from(order) > rules.positions.len()
             || (order == 0 && !rules.default_positions.contains_key(id)),
@@ -97,7 +83,7 @@ menu_reads! {
 
 menu_api! {
     strategy::apply(position: usize, group: usize, preset, row: usize) => |h| {
-        let page = h.strategy_page()?;
+        let page = h.roster(Service::Strategy)?;
         let target = target(preset)?;
         let option = page.option_id(position, group, row).script()?;
         commit(h, |party, data| {
@@ -107,7 +93,7 @@ menu_api! {
         })?;
     };
     strategy::reset(preset) => |h| {
-        h.strategy_page()?;
+        h.roster(Service::Strategy)?;
         let index = self::preset(preset)?;
         commit(h, |party, data| {
             let Some(presets) = &mut party.strategy_presets else {
@@ -121,20 +107,18 @@ menu_api! {
             Ok(changed)
         })?;
     };
-    strategy::load_name(preset) -> I32 => |h| {
-        h.require_edit()?;
-        let page = h.strategy_page()?;
+    strategy::load_name(preset) -> I32 => |h = editing()| {
+        let page = h.roster(Service::Strategy)?;
         let index = self::preset(preset)?;
-        let name = page.party.preset_name(page.data, index, None).script()?.into_owned();
+        let name = page.party.preset_name(page.data(), index, None).script()?.into_owned();
         reject!(!valid_name(&name), "invalid Strategy preset name");
         let length = name.chars().count();
         h.menu.drafts_mut().strategy_name = name;
         length as i32
     };
-    strategy::replace(position: usize, key, limit: usize) -> I32 => |h| {
-        h.require_edit()?;
-        h.strategy_page()?;
-        let data = &h.menu.resources.as_ref().unwrap().data;
+    strategy::replace(position: usize, key, limit: usize) -> I32 => |h = editing()| {
+        h.roster(Service::Strategy)?;
+        let data = &h.menu.resources.as_ref().unwrap().session.rules;
         let name = &mut h.menu.scripts.drafts_mut().strategy_name;
         reject!(
             limit > STRATEGY_NAME_CHARACTERS || position >= limit || position > name.chars().count(),
@@ -156,7 +140,7 @@ menu_api! {
         name.chars().count() as i32
     };
     strategy::save_name(preset) -> Bool => |h| {
-        h.strategy_page()?;
+        h.roster(Service::Strategy)?;
         let index = self::preset(preset)?;
         let name = h.menu.drafts().strategy_name.clone();
         if name.is_empty() || !valid_name(&name) {

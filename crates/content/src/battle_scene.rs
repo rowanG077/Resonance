@@ -62,21 +62,17 @@ impl<W> Scene<W> {
             }
         }
         for (index, recovery) in self.recovery.iter().enumerate() {
-            ensure!(
-                recovery.scene_origin() == self.recovery[0].scene_origin()
-                    && recovery.aid_response == self.recovery[0].aid_response,
-                "recovery schedules must share an origin and aid_response"
-            );
-            ensure!(
-                !recovery.benefits.is_empty(),
-                "recovery needs at least one benefit"
-            );
+            requirements! {
+                "recovery schedules must share an origin and aid_response" =>
+                    recovery.scene_origin() == self.recovery[0].scene_origin(),
+                    recovery.aid_response == self.recovery[0].aid_response;
+                "recovery needs at least one benefit" => !recovery.benefits.is_empty();
+            }
             for (i, benefit) in recovery.benefits.iter().enumerate() {
                 benefit.validate_at(format!(r#"$["recovery"][{index}]["benefits"][{i}]"#))?;
             }
-            ensure!(
-                !recovery.ticks.is_empty() && recovery.duration > 0,
-                "empty recovery schedule"
+            requirements!("empty recovery schedule" =>
+                !recovery.ticks.is_empty(), recovery.duration > 0
             );
         }
         if let Some(camera) = self.camera {
@@ -111,10 +107,9 @@ pub struct SpellReservation {
 
 impl SpellReservation {
     pub fn validate(self, lifetime: u16) -> Result<()> {
-        ensure!(
-            (1..=lifetime).contains(&self.party_protection)
-                && (1..lifetime).contains(&self.release_at),
-            "invalid spell protection or admission timing"
+        requirements!("invalid spell protection or admission timing" =>
+            (1..=lifetime).contains(&self.party_protection),
+            (1..lifetime).contains(&self.release_at)
         );
         Ok(())
     }
@@ -128,16 +123,14 @@ pub struct EffectPath {
 
 impl EffectPath {
     pub fn validate(&self, duration: u16) -> Result<()> {
-        ensure!(
-            self.member > 0
-                && !self.positions.is_empty()
-                && self.positions.len() <= usize::from(duration) + 1
-                && self
-                    .positions
-                    .iter()
-                    .flatten()
-                    .all(|value| value.is_finite()),
-            "invalid scene effect path"
+        requirements!("invalid scene effect path" =>
+            self.member > 0, !self.positions.is_empty(),
+            self.positions.len() <= usize::from(duration) + 1,
+            self
+                .positions
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
         );
         Ok(())
     }
@@ -179,12 +172,10 @@ pub struct CameraBounds {
 
 impl CameraBounds {
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.minimum_distance.is_finite()
-                && self.minimum_distance >= 0.
-                && self.minimum_elevation.is_finite()
-                && (0. ..90.).contains(&self.minimum_elevation),
-            "invalid scene camera bounds"
+        requirements!("invalid scene camera bounds" =>
+            self.minimum_distance.is_finite(), self.minimum_distance >= 0.,
+            self.minimum_elevation.is_finite(),
+            (0. ..90.).contains(&self.minimum_elevation)
         );
         Ok(())
     }

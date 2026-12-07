@@ -100,22 +100,15 @@ pub(crate) fn cook(
     let image = source.executable.as_ref();
     let mut speech_bases = BTreeMap::new();
     let muted = muted_slots(image)?;
-    let directory = image.rows::<12>(0x8adc78, 18)?;
-    ensure!(
-        directory[17] == [0; 12],
-        "missing speech directory terminator"
-    );
+    native!(directory = image.rows::<12>(0x8adc78, 18)? =>
+        directory[17] == [0; 12], "missing speech directory terminator");
     for (slot, row) in directory[..17].iter().enumerate() {
-        let base = word(row, 4)?;
-        ensure!(base != 0 && base & 0xffff == 0, "invalid speech group");
+        native!(le row; base: u32 @ 4 => base != 0 && base & 0xffff == 0, "invalid speech group");
         declare!(speech_bases, u32::from(half(row, 8)?) => (base, muted.contains(&slot)),
             "duplicate speech bank");
     }
-    let songs = image.rows::<8>(0x8ad188, 115)?;
-    ensure!(
-        half(&songs[114], 0)? == 0xffff,
-        "missing music directory terminator"
-    );
+    native!(songs = image.rows::<8>(0x8ad188, 115)? =>
+        half(&songs[114], 0)? == 0xffff, "missing music directory terminator");
     let mut music_ids = BTreeSet::new();
     for row in &songs[..114] {
         let id = half(row, 0)?;
@@ -137,8 +130,7 @@ pub(crate) fn cook(
     for row in image.rows::<8>(0x8acf98, 20)? {
         let name = image.text(word(row, 0)?)?;
         crate::source::validate_name(name)?;
-        let resource = word(row, 4)?;
-        ensure!(resources.insert(resource), "duplicate stream bank");
+        native!(le row; resource: u32 @ 4 => resources.insert(resource), "duplicate stream bank");
         let owner = name
             .strip_suffix(".AWB")
             .context("invalid stream bank")?
@@ -184,11 +176,8 @@ pub(crate) fn cook(
             continue;
         }
         let speech = speech_bases.get(&resource).copied();
-        let base = speech.map(|(base, _)| base);
-        ensure!(
-            base.is_some() || resource == 130,
-            "unbound speech bank {resource}"
-        );
+        native!(base = speech.map(|(base, _)| base) =>
+            base.is_some() || resource == 130, "unbound speech bank {resource}");
         let (mut original, entries) = open(&raw.join(name))?;
         let (mut dub, japanese) = open(&raw.join("VOICE_JP").join(name))?;
         ensure!(
@@ -199,12 +188,11 @@ pub(crate) fn cook(
             "different speech rows for {name}"
         );
         if matches!(resource, 120 | 130) {
-            ensure!(
+            requirements!("unordered battle stream IDs" =>
                 entries
                     .iter()
                     .enumerate()
-                    .all(|(id, entry)| usize::from(entry.id) == id),
-                "unordered battle stream IDs"
+                    .all(|(id, entry)| usize::from(entry.id) == id)
             );
             if resource == 120 {
                 battle_count = Some(entries.len());
@@ -319,9 +307,8 @@ fn ossa_reply(library: &Path) -> Result<Vec<u8>> {
     let mut mix: Vec<_> = raine.into_iter().map(i32::from).collect();
     for id in [130, 129] {
         let (other, samples) = decode(id)?;
-        ensure!(
-            other.channels == clock.channels && other.sample_rate == clock.sample_rate,
-            "incompatible Japanese Ossa Trail voice {id}"
+        requirements!("incompatible Japanese Ossa Trail voice {id}" =>
+            other.channels == clock.channels, other.sample_rate == clock.sample_rate
         );
         mix.resize(mix.len().max(samples.len()), 0);
         for (sum, sample) in mix.iter_mut().zip(samples) {
@@ -331,10 +318,7 @@ fn ossa_reply(library: &Path) -> Result<Vec<u8>> {
     // Apply one gain to the full reply only if the sum would clip.
     let peak = mix.iter().fold(i32::from(i16::MAX), |p, s| p.max(s.abs()));
     let gain = f64::from(i16::MAX) / f64::from(peak);
-    let samples: Vec<_> = mix
-        .into_iter()
-        .map(|s| (f64::from(s) * gain).round() as i16)
-        .collect();
+    let samples: Vec<_> = map_rows(mix, |s| (f64::from(s) * gain).round() as i16);
     resonance_formats::flac::encode(clock.channels, clock.sample_rate, &samples, None)
 }
 
@@ -406,11 +390,8 @@ pub(crate) fn voice(
 /// the opening, by 325 ms) to the nearest sample of the last picture's end.
 pub(crate) fn soundtrack(bytes: &[u8], path: &Path, pictures: u64) -> Result<()> {
     let adx = Adx::parse(bytes)?;
-    let clock = adx.clock;
-    ensure!(
-        clock.channels == 2 && clock.sample_rate == 48_000,
-        "expected 48 kHz stereo movie audio"
-    );
+    native!(clock = adx.clock =>
+        clock.channels == 2 && clock.sample_rate == 48_000, "expected 48 kHz stereo movie audio");
     let frames = (pictures * 1001 * u64::from(clock.sample_rate) + 15_000) / 30_000;
     let mut pcm = adx.decode()?;
     pcm.resize(usize::try_from(frames * 2)?, 0);
@@ -452,9 +433,8 @@ mod tests {
             assert_eq!(repeat, Some(1..3));
             fs::write(&path, flac)?;
             let music = resonance_audio::recording::Prepared::new(fs::File::open(&path)?)?;
-            assert_eq!(
-                (music.frames(), music.sample_rate(), music.repeat()),
-                (3, 32000, Some(1..3))
+            observe!(
+                (music.frames(), music.sample_rate(), music.repeat()) => (3, 32000, Some(1..3)),
             );
             let mut player = music.start(32000)?;
             let expected = [1., 2., 3., 2., 3.];

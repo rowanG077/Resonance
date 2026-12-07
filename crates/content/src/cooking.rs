@@ -1,6 +1,6 @@
 //! Recipes and ingredient groups keep their own filesystem resource identities.
 use crate::{diagnostics::Diagnostics, menu_data as runtime};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -90,11 +90,10 @@ impl Ingredient {
         Ok(match self {
             Self::Item(key) => (runtime::Ingredient::Item(key.clone()), 0, 8),
             Self::Selection(rule) => {
-                ensure!(
-                    matches!(rule.from_mastery, 0 | 3 | 6)
-                        && matches!(rule.through_mastery, 2 | 5 | 8)
-                        && rule.from_mastery <= rule.through_mastery,
-                    "ingredient mastery bounds must cover complete grades"
+                requirements!("ingredient mastery bounds must cover complete grades" =>
+                    matches!(rule.from_mastery, 0 | 3 | 6),
+                    matches!(rule.through_mastery, 2 | 5 | 8),
+                    rule.from_mastery <= rule.through_mastery
                 );
                 let ingredient = match (&rule.item, &rule.any) {
                     (Some(key), None) => runtime::Ingredient::Item(key.clone()),
@@ -115,9 +114,8 @@ pub fn prepare(files: &crate::prepared::Files) -> Result<runtime::CookingData> {
             .iter()
             .map(|ingredient| {
                 let (ingredient, from, through) = ingredient.prepare()?;
-                ensure!(
-                    from == 0 && through == 8,
-                    "required ingredients cannot depend on mastery"
+                requirements!("required ingredients cannot depend on mastery" =>
+                    from == 0, through == 8
                 );
                 Ok(ingredient)
             })
@@ -202,10 +200,7 @@ pub fn captions(
         .map(|(key, recipe)| {
             Ok((
                 key.clone(),
-                diagnostics.attempt(
-                    &format!("recipe caption {key}"),
-                    serde_json::from_value(recipe.text.clone()).map_err(Into::into),
-                )?,
+                diagnostics.decode(&format!("recipe caption {key}"), recipe.text.clone())?,
             ))
         })
         .collect::<Result<_>>()?;

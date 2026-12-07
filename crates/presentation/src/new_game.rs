@@ -3,6 +3,7 @@ mod fields;
 mod media;
 mod transitions;
 pub(crate) use media::PreparedSkit;
+use resonance_content::requirements;
 use transitions::finish_world_candidate;
 pub(super) use transitions::transition;
 #[cfg(test)]
@@ -24,14 +25,39 @@ use resonance_content::{
 };
 use resonance_content::{field::FieldAssets, prepared::Files};
 use resonance_events::{
-    EventRuntime,
+    PersistentState,
     party::{Party, Settings},
 };
+use resonance_game::clock::PlayTime;
 use resonance_game::field::{FieldCheckpoint, FieldEntry, FieldSession};
-use resonance_game::{clock::PlayTime, menu::Menu};
 #[cfg(test)]
 use std::collections::BTreeSet;
 use std::{path::Path, sync::Arc};
+
+/// New Game, scene preparation and probes start with the same party defaults.
+pub(crate) fn initial_progress(
+    data: &SessionData,
+    preferences: Option<CustomizeSettings>,
+) -> Result<PersistentState> {
+    let settings = Settings {
+        preferences: preferences.unwrap_or_default(),
+        ..default()
+    };
+    Ok(PersistentState {
+        party: Some(Party::new(data, settings)?),
+        ..default()
+    })
+}
+
+pub(crate) fn story_progress(data: &SessionData, story: i32) -> Result<PersistentState> {
+    let mut progress = initial_progress(data, None)?;
+    progress.memory.write(
+        symphonia_script::scenario::known_global_address(symphonia_constants::GlobalId::Story),
+        symphonia_script::Width::S32,
+        story,
+    )?;
+    Ok(progress)
+}
 
 #[derive(Resource)]
 pub(super) struct Request(pub Option<Vec<u8>>);
@@ -48,7 +74,7 @@ pub(super) struct Session {
     pub scene: Scene,
     pub allow_incomplete_scripts: bool,
     /// Actual publication state, retained for load validation before normal updates.
-    pub restored_checkpoint: Option<FieldCheckpoint>,
+    pub restored_checkpoint: Option<Arc<FieldCheckpoint>>,
     pub ready_for_field: bool,
     pub audio: Option<Arc<Bank>>,
     audio_bank: Arc<Bank>,
@@ -63,7 +89,9 @@ pub(super) struct Session {
 
 pub(super) enum Scene {
     Field(Box<FieldScene>),
-    World(Box<overworld::Scene>, Arc<overworld::Package>),
+    /// The scene owns the prepared world. Keep its original audio alongside
+    /// it, independently of any augmented or temporarily selected bank.
+    World(Box<overworld::Scene>, Arc<Bank>),
 }
 
 /// A field can still exist after removing a mod but have different collision
@@ -97,29 +125,36 @@ macro_rules! scene_access {
             }
         })+
     };
-    ($(
-        fn $name:ident($($receiver:tt)+) -> $ty:ty = |$scene:ident| $body:expr;
-    )+) => {
-        $(pub(super) fn $name($($receiver)+) -> $ty {
-            match $($receiver)+.scene {
-                Scene::Field($scene) => $body,
-                Scene::World($scene, _) => $body,
-            }
-        })+
-    };
+}
+
+impl std::ops::Deref for Session {
+    type Target = resonance_game::Live;
+    fn deref(&self) -> &Self::Target {
+        match &self.scene {
+            Scene::Field(field) => &field.session.live,
+            Scene::World(world, _) => &world.session.live,
+        }
+    }
+}
+impl std::ops::DerefMut for Session {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match &mut self.scene {
+            Scene::Field(field) => &mut field.session.live,
+            Scene::World(world, _) => &mut world.session.live,
+        }
+    }
 }
 
 impl Session {
-    scene_access! {
-        fn menu(&self) -> Option<&Menu> = |scene| scene.session.menu.as_ref();
-        fn menu_mut(&mut self) -> Option<&mut Menu> = |scene| scene.session.menu.as_mut();
-        fn events(&self) -> &EventRuntime = |scene| &scene.session.events;
-        fn events_mut(&mut self) -> &mut EventRuntime = |scene| &mut scene.session.events;
-        fn play_time(&self) -> PlayTime = |scene| scene.session.play_time;
-        fn advance_play_time(&mut self) -> () = |scene| scene.session.play_time.advance();
-        fn files(&self) -> Arc<Files> = |scene| scene.package.files.clone();
-        fn pending_skit(&self) -> Option<&resonance_events::skit::Request> = |s| s.session.pending_skit();
-        fn skit_active(&self) -> bool = |scene| scene.session.active_skit.is_some();
+    pub(super) fn menu_resources(&self) -> &Arc<resonance_game::menu::Resources> {
+        match &self.scene {
+            Scene::Field(field) => &field.package.menu,
+            Scene::World(world, _) => &world.package.menu,
+        }
+    }
+
+    pub(super) fn files(&self) -> Arc<Files> {
+        self.menu_resources().files.clone()
     }
 
     /// A superseded media request cancels its worker before another starts.
@@ -157,18 +192,30 @@ impl Session {
     #[cfg(test)]
     pub(super) fn load(root: &Path) -> Result<Self> {
         let library = Library::open(root, &[])?;
-        Self::start(&library)
+        Self::start(&library, None)
+    }
+
+    /// Synchronous, isolated session for the capture and save tools.
+    pub(crate) fn start(library: &Library, saved: Option<&FieldCheckpoint>) -> Result<Self> {
+        Self::capture_start(
+            library,
+            saved,
+            None,
+            &mut Cache::default(),
+            default(),
+            || false,
+        )
     }
 
     pub(super) fn capture_start(
         library: &Library,
-        saved: Option<FieldCheckpoint>,
+        saved: Option<&FieldCheckpoint>,
         preferences: Option<CustomizeSettings>,
         cache: &mut Cache,
         diagnostics: Diagnostics,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Self> {
-        let (field, assets, party) = match &saved {
+        let (field, assets, party) = match saved {
             Some(checkpoint) => (
                 &checkpoint.field,
                 checkpoint.progress.assets()?.cloned().collect(),
@@ -191,7 +238,7 @@ impl Session {
             cache,
             cancelled,
             diagnostics,
-            &mut |_, _| Ok(()),
+            |_, _, _| Ok(()),
             FieldState {
                 assets: &assets,
                 party,
@@ -202,39 +249,24 @@ impl Session {
 
     pub(super) fn load_prepared(
         initial: Arc<FieldPackage>,
-        saved: Option<FieldCheckpoint>,
+        saved: Option<&FieldCheckpoint>,
         initial_preferences: Option<CustomizeSettings>,
     ) -> Result<Self> {
-        ensure!(
-            saved.is_none() || initial_preferences.is_none(),
-            "initial preferences require a fresh New Game"
+        requirements!("initial preferences require a fresh New Game" =>
+            saved.is_none() || initial_preferences.is_none()
         );
         if let Some(preferences) = &initial_preferences {
             preferences.validate()?;
         }
-        let data = &initial.data;
-        let field = saved
-            .as_ref()
-            .map_or(&data.initial.start_field, |saved| &saved.field);
-        ensure!(
-            &initial.assets.key == field,
-            "prepared field differs from session start"
-        );
-        let (field, restored_checkpoint) = if let Some(checkpoint) = &saved {
-            initial.restore(checkpoint, initial.files.catalogue()?.clone())?
+        let data = &initial.menu.session;
+        let field = saved.map_or(&data.initial.start_field, |saved| &saved.field);
+        requirements!("prepared field differs from session start" => &initial.assets.key == field);
+        let (field, restored_checkpoint) = if let Some(checkpoint) = saved {
+            initial.restore(checkpoint, initial.menu.files.catalogue()?.clone())?
         } else {
             let entry = FieldEntry {
-                persistent: resonance_events::PersistentState {
-                    party: Some(Party::new(
-                        data,
-                        Settings {
-                            preferences: initial_preferences.unwrap_or_default(),
-                            ..Default::default()
-                        },
-                    )?),
-                    ..Default::default()
-                },
-                available_fields: initial.files.catalogue()?.clone(),
+                persistent: initial_progress(data, initial_preferences)?,
+                available_fields: initial.menu.files.catalogue()?.clone(),
                 position: data.initial.start_position,
                 heading: data.initial.start_heading,
                 idle_animation: data.initial.start_idle.clone(),
@@ -244,14 +276,15 @@ impl Session {
             initial.queue_entry(&mut field, resonance_game::field::EntryKind::Arrival);
             (field, None)
         };
-        let mut session = Self::new(Scene::Field(Box::new(FieldScene {
-            session: field,
-            package: initial,
-        })));
-        session.restored_checkpoint = restored_checkpoint;
+        let mut session = Self::from_field(field, initial);
+        session.restored_checkpoint = restored_checkpoint.map(Arc::new);
         // A clear save keeps its preferences and lets the Grade Shop decide play time.
         session.opening_sequence = saved.is_none();
         Ok(session)
+    }
+
+    pub(super) fn from_field(session: FieldSession, package: Arc<FieldPackage>) -> Self {
+        Self::new(Scene::Field(Box::new(FieldScene { session, package })))
     }
 
     fn new(scene: Scene) -> Self {
@@ -260,7 +293,7 @@ impl Session {
                 field.package.audio.clone(),
                 field.session.allow_incomplete_scripts,
             ),
-            Scene::World(_, package) => (package.audio.clone(), false),
+            Scene::World(_, audio) => (audio.clone(), false),
         };
         Self {
             ready_for_field: matches!(scene, Scene::Field(_)),
@@ -295,8 +328,10 @@ impl Session {
             Scene::World(scene, _) => Some(scene), None;
         pub(super) fn overworld_mut(&mut self) -> Option<&mut overworld::Scene> =
             Scene::World(scene, _) => Some(scene), None;
-        fn world_package(&self) -> Option<&Arc<overworld::Package>> =
-            Scene::World(_, package) => Some(package), None;
+        fn world_package(&self) -> Option<overworld::Package> =
+            Scene::World(scene, audio) => Some(overworld::Package {
+                world: scene.package.clone(), audio: audio.clone()
+            }), None;
     }
 
     pub(super) fn is_field(&self) -> bool {
@@ -307,13 +342,22 @@ impl Session {
         &self.field_package().assets
     }
 
-    pub(super) fn install_field_assets(&mut self, assets: FieldAssets, files: Arc<Files>) {
+    pub(super) fn install_field_assets(
+        &mut self,
+        request: &resonance_events::ResourceRequest,
+        resources: resonance_events::ResourceLibrary,
+        assets: FieldAssets,
+        files: Arc<Files>,
+    ) -> Result<()> {
         let Scene::Field(field) = &mut self.scene else {
             unreachable!("dynamic resources require a field");
         };
+        let resources = field.session.events.install_resource(request, resources)?;
         let package = Arc::make_mut(&mut field.package);
+        package.resources = resources;
         package.assets = assets;
-        package.files = files;
+        Arc::make_mut(&mut package.menu).files = files;
+        Ok(())
     }
 
     pub(super) fn scene_name(&self) -> &str {
@@ -321,17 +365,14 @@ impl Session {
     }
 
     pub(super) fn load_world_prepared(
-        package: Arc<overworld::Package>,
+        package: overworld::Package,
         saved: resonance_game::Checkpoint,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
         let world = &package.world;
         let game = match saved {
-            resonance_game::Checkpoint::World(saved) => saved
-                .restore(&world.resources, |map, persistent| {
-                    world.assets(map, persistent)
-                })?,
+            resonance_game::Checkpoint::World(saved) => saved.restore(world)?,
             resonance_game::Checkpoint::Field(field) => {
                 resonance_game::overworld::Session::recover_field(field, world)?
             }
@@ -346,13 +387,13 @@ impl Session {
     }
 
     fn world_session(entry: media::WorldEntry) -> Result<Self> {
-        let package = entry.package;
-        let scene = overworld::Scene::new(entry.session, package.world.clone())?;
-        Ok(Self::new(Scene::World(Box::new(scene), package)))
+        let overworld::Package { world, audio } = entry.package;
+        let scene = overworld::Scene::new(entry.session, world)?;
+        Ok(Self::new(Scene::World(Box::new(scene), audio)))
     }
 
     pub(super) fn replace_loaded(&mut self, candidate: Self) {
-        self.events_mut().cancel();
+        self.events.cancel();
         *self = candidate;
     }
 
@@ -367,25 +408,17 @@ impl Session {
             field.play_time = Default::default();
             field.events.world.played_ticks = 0;
         }
-        self.replace_loaded(Self::new(Scene::Field(Box::new(FieldScene {
-            session: field,
-            package,
-        }))));
+        self.replace_loaded(Self::from_field(field, package));
     }
 
     pub(super) fn data(&self) -> &Arc<SessionData> {
-        self.events()
-            .resources()
-            .session_data
-            .as_ref()
-            .expect("active scene has prepared session definitions")
+        &self.menu_resources().session
     }
 
-    fn prepare_world(&self, package: Arc<overworld::Package>) -> Result<media::WorldEntry> {
-        use resonance_game::overworld::Session as Travel;
+    fn prepare_world(&self, package: overworld::Package) -> Result<media::WorldEntry> {
         let world = &package.world;
-        let persistent = self.events().persistent_state()?;
-        let transition = self.events().world.world_transition.as_ref();
+        let persistent = self.events.persistent_state()?;
+        let transition = self.events.world.world_transition.as_ref();
         let mut session = if let Some(scene) = self.overworld()
             && let Some(destination) = scene.session.world_destination()
         {
@@ -397,26 +430,9 @@ impl Session {
             let play_time = if self.opening_sequence {
                 Default::default()
             } else {
-                self.play_time()
+                self.play_time
             };
-            if let resonance_events::WorldTarget::Cinematic { key, .. } = &request.target {
-                let definition = world
-                    .definition
-                    .visuals
-                    .cinematics
-                    .get(key)
-                    .context("world cinematic is not prepared")?
-                    .clone();
-                Travel::play_cinematic(world, request, Arc::new(definition), persistent, play_time)?
-            } else {
-                let destination = overworld::destination(&request.target, &persistent, world)?;
-                Travel::return_from_field(
-                    world.assets(destination, &persistent)?,
-                    request,
-                    persistent,
-                    play_time,
-                )?
-            }
+            world.enter(&request.target, persistent, play_time)?
         };
         if self.opening_sequence {
             session.play_time = Default::default();
@@ -430,7 +446,7 @@ impl Session {
     }
 
     #[cfg(test)]
-    fn change_world(&mut self, package: Arc<overworld::Package>) -> Result<()> {
+    fn change_world(&mut self, package: overworld::Package) -> Result<()> {
         let entry = self
             .prepare_world(package)?
             .capture(&mut Default::default(), || false)?;
@@ -472,12 +488,10 @@ pub(super) fn initialize_checkpoint(
     for _ in 0..120 {
         let had_control = field.checkpoint().is_ok();
         let world = &field.events.world;
-        ensure!(
-            !world.blocked_by_movie()
-                && world.dialogue.values().all(|d| !d.operation.is_pending())
-                && world.choices.values().all(|c| !c.operation.is_pending())
-                && world.field_transition.is_none(),
-            "saved progression restarts a foreground event"
+        requirements!("saved progression restarts a foreground event" =>
+            !world.blocked_by_movie(), world.dialogue.values().all(|d| !d.operation.is_pending()),
+            world.choices.values().all(|c| !c.operation.is_pending()),
+            world.field_transition.is_none()
         );
         // Input release follows actor updates. A complete ordinary pose update
         // may also queue a touch handler; let it retire before accepting the load.
@@ -499,29 +513,8 @@ pub(super) fn initialize_checkpoint(
     // saved progress. Its writes and random draws are construction-only. Keep
     // the event clock advancing so waits and effect timestamps stay coherent,
     // then publish the captured progress before ordinary gameplay resumes.
-    field
-        .events
-        .restore_script_globals(&checkpoint.progress, data)?;
-    let persistent = checkpoint.progress.clone().into_state(data)?;
-    let party = persistent.party.context("saved party is missing")?;
+    field.events.restore_progress(&checkpoint.progress, data)?;
     let world = &mut field.events.world;
-    ensure!(
-        world
-            .actors
-            .get(&world.controlled_actor)
-            .and_then(|actor| actor.character.as_ref())
-            == party.field_leader.as_ref(),
-        "saved field setup changed its controlled actor"
-    );
-    world.party = Some(party);
-    world
-        .event_flags
-        .clone_from(&checkpoint.progress.event_flags);
-    world.event_records = persistent.event_records;
-    world.random_state = checkpoint.progress.random_state;
-    world
-        .gameplay_random
-        .clone_from(&checkpoint.progress.gameplay_random);
     let player = world
         .actors
         .get_mut(&world.controlled_actor)
@@ -539,16 +532,7 @@ pub(super) fn initialize_checkpoint(
         .as_mut()
         .context("saved field has no camera")?
         .snap_follow_view(&world.actors);
-    // Preparing the scene must not consume the saved gameplay clocks.
-    let travel = &mut world
-        .party
-        .as_mut()
-        .context("saved field has no party")?
-        .travel;
-    let saved = &checkpoint.progress.party.travel;
-    travel.field_ticks = saved.field_ticks;
-    travel.field_countdown = saved.field_countdown;
-    travel.ring_timer = saved.ring_timer;
+    // restore_progress also reinstates the saved party's travel clocks.
     field.play_time = PlayTime::resume(checkpoint.played_ticks);
     Ok(())
 }
@@ -573,12 +557,7 @@ pub(super) fn enter(world: &mut World) {
             .get_resource::<InitialPreferences>()
             .filter(|_| checkpoint.is_none())
             .map(|p| p.0.clone());
-        match Pending::start(
-            world.resource::<RunOptions>().assets.clone(),
-            checkpoint,
-            preferences,
-            world.resource::<Resident>(),
-        ) {
+        match Pending::request(world, checkpoint, preferences) {
             Ok(pending) => world.insert_resource(pending),
             Err(error) => {
                 entry_failed(world, "New Game preparation", error);
@@ -637,7 +616,7 @@ pub(super) fn activate(world: &mut World, mut session: Session) {
     saves::title::retire(world);
     super::session_screen::retire(world);
     let resident = world.resource::<Resident>();
-    *resident.files.write().unwrap() = Some(session.files());
+    resident.files.install(session.files());
     resident
         .active
         .store(false, std::sync::atomic::Ordering::Release);
@@ -682,7 +661,7 @@ pub(super) fn skip_test_battles(options: Res<RunOptions>, session: Option<ResMut
                 field.session.allow_incomplete_scripts = true;
             }
         }
-        if let Err(error) = session.events_mut().skip_battle_as_victory() {
+        if let Err(error) = session.events.skip_battle_as_victory() {
             error!("Could not finish test battle: {error}");
         }
     }
@@ -697,11 +676,11 @@ pub(super) fn advance(
     mut exit: crate::diagnostics::Fatal,
 ) {
     let Some(session) = &mut session else { return };
-    if movie.active || !session.is_field() || session.events().world.screen_request.is_some() {
+    if movie.active || !session.is_field() || session.events.world.screen_request.is_some() {
         return;
     }
     if let Err(error) = session.advance_movie(&mut movie, &mut images) {
-        session.events_mut().cancel();
+        session.events.cancel();
         exit.fail("field movie", error);
     }
 }
@@ -712,7 +691,7 @@ impl Session {
         movie: &mut movie::Playback,
         images: &mut Assets<Image>,
     ) -> Result<()> {
-        let current = &self.events().world.movie;
+        let current = &self.events.world.movie;
         let Some(request) = current
             .as_ref()
             .filter(|r| r.operation.is_pending())
@@ -737,17 +716,14 @@ impl Session {
         let Some(prepared) = prepared.filter(|_| request.operation.is_pending()) else {
             return Ok(());
         };
-        ensure!(
-            prepared.key == request.key,
-            "prepared movie differs from its request"
-        );
+        requirements!("prepared movie differs from its request" => prepared.key == request.key);
         movie.start_script_movie(
             request.original,
             prepared,
             request.operation.clone(),
             images,
         )?;
-        let world = &mut self.events_mut().world;
+        let world = &mut self.events.world;
         world.voice = None;
         world
             .audio_commands

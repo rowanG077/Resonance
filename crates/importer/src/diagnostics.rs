@@ -10,14 +10,12 @@ use std::fs;
 /// Preserve native declaration indices, including unsupported unused entries.
 pub fn inspect_effect_templates(bytes: &[u8]) -> Result<serde_json::Value> {
     let bank = NativeBank::read(bytes)?;
-    let declarations = (0..bank.actors.len() / 352)
-        .map(|index| {
-            bank.simple_particle(index as u8)
-                .unwrap_or_else(|error| Declaration::Unsupported {
-                    reason: error.to_string(),
-                })
-        })
-        .collect::<Vec<_>>();
+    let declarations = map_rows(0..bank.actor_count(), |index| {
+        bank.simple_particle(index as u8)
+            .unwrap_or_else(|error| Declaration::Unsupported {
+                reason: error.to_string(),
+            })
+    });
     let mut graph = symphonia_script::schema::Graph::default();
     let schema = graph.register::<Vec<Declaration>>();
     graph
@@ -35,10 +33,7 @@ pub fn bind_fixture_motion(
     costume: u8,
     output: &Path,
 ) -> Result<serde_json::Value> {
-    ensure!(
-        (1..=9).contains(&character) && costume < 5,
-        "invalid fixture costume"
-    );
+    requirements!("invalid fixture costume" => (1..=9).contains(&character), costume < 5);
     let root = if output::checked(&extracted.join("sys/main.dol"))?.is_file() {
         extracted.parent().context("extracted disc has no parent")?
     } else {
@@ -57,9 +52,8 @@ pub fn bind_fixture_motion(
         .context("fixture party body absent")?;
     let party = output::read(&body_path)?;
     let body = native_archive::member(&party, 0, 2)?.context("missing party body")?;
-    let glb = world_gpl::geometry(body)?;
-    let bindings = world_gpl::animation_bindings(body)?;
-    let encoded = world_motion::encode_bound(&native, &glb, &bindings)?;
+    let model = world_gpl::geometry(body)?;
+    let encoded = world_motion::encode_bound(&native, &model.glb, &model.bindings)?;
     let motion = Motion::decode(&encoded)?;
     ensure!(!motion.tracks.is_empty(), "fixture motion binds no tracks");
     let duration = (0..usize::from(dol::u16(&native, 12)?)).try_fold(0f32, |end, index| {

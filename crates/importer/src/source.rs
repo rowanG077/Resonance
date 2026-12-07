@@ -10,6 +10,13 @@ use symphonia_script::message::TextEncoding;
 
 const ARCHIVES: &str = "P12E/Data/TOS_Server/Archive/Release";
 
+/// Archive lookups are case-insensitive. Compare only the final suffix,
+/// without allocating a lower-case copy of a package member.
+pub(crate) fn extension(name: &str, suffix: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case(suffix))
+}
+
 pub(crate) fn scenario_encoding(name: &str) -> TextEncoding {
     // The untranslated skit debugger retains its original Japanese code page.
     if name.eq_ignore_ascii_case("FC_C004.skp") {
@@ -88,9 +95,8 @@ impl Source {
         let executable = fs::read(root.join("TOS.exe")).context("Steam input needs TOS.exe")?;
         let executable = PeImage::parse(executable).context("read Steam executable")?;
         if root.join("steam_appid.txt").try_exists()? {
-            ensure!(
-                fs::read_to_string(root.join("steam_appid.txt"))?.trim() == "372360",
-                "expected Steam app 372360"
+            requirements!("expected Steam app 372360" =>
+                fs::read_to_string(root.join("steam_appid.txt"))?.trim() == "372360"
             );
         }
         let archives = read_rows(Language::ALL, |language| {
@@ -150,6 +156,12 @@ impl Source {
 
     pub fn package(&self, name: &str) -> Result<Resident> {
         Resident::parse(self.require(name)?)
+    }
+
+    pub fn actor_package(&self, name: &str) -> Result<Option<Resident>> {
+        (!extension(name, "tomdlb_d"))
+            .then(|| self.package(name))
+            .transpose()
     }
 
     pub fn battle(&self) -> Result<&Resident> {
@@ -218,10 +230,7 @@ impl Source {
     }
 
     pub fn scenario(&self, name: &str) -> Result<(Vec<u8>, TextEncoding)> {
-        ensure!(
-            name.to_ascii_lowercase().ends_with(".bin"),
-            "scenario needs a .bin reference"
-        );
+        ensure!(extension(name, "bin"), "scenario needs a .bin reference");
         if let Some(resource) = self.read_encoded(&format!("{name}_"))? {
             return Ok(resource);
         }
@@ -236,15 +245,11 @@ impl Source {
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty()
-            && name.len() <= 255
-            && name != "."
-            && name != ".."
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')),
-        "invalid Steam resource name {name:?}"
+    requirements!("invalid Steam resource name {name:?}" =>
+        !name.is_empty(), name.len() <= 255, name != ".", name != "..",
+        name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
     );
     Ok(())
 }

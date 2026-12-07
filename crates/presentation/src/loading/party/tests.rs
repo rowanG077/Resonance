@@ -4,9 +4,8 @@ use serde_json::json;
 
 use crate::menu_fixture;
 use menu_fixture::{character, item};
-fn costume(owner: u8, variant: u8) -> resonance_content::costumes::Key {
-    resonance_content::costumes::Key::new(format!("costumes/test-{owner}-alternate-{variant}"))
-        .unwrap()
+fn costume(owner: u8, variant: u8) -> costumes::Key {
+    costumes::Key::new(format!("costumes/test-{owner}-alternate-{variant}")).unwrap()
 }
 fn party() -> Result<(Party, SessionData)> {
     let (_root, library) = menu_fixture::library_with(|root| {
@@ -55,12 +54,9 @@ fn only_equipped_visual_items_and_selected_costumes_are_retained() -> Result<()>
     party.members[1].equipment[0] = Some(item(4));
     party.members[5].equipment[5] = Some(item(2));
     party.items.insert(item(5), 1); // Owning an item does not warm it.
+    let all = |party: &Party| selected(party, &data, party.members.iter().map(|m| &m.character));
     assert_eq!(
-        selected(
-            &party,
-            &data,
-            party.members.iter().map(|member| &member.character)
-        )?,
+        all(&party)?,
         [
             Key::Costume(character(1), costume(1, 1)),
             Key::Costume(character(7), costume(7, 3)),
@@ -81,11 +77,7 @@ fn only_equipped_visual_items_and_selected_costumes_are_retained() -> Result<()>
     );
     party.members[0].costume = costume(1, 2);
     party.members[0].equipment[0] = Some(item(5));
-    let next = selected(
-        &party,
-        &data,
-        party.members.iter().map(|member| &member.character),
-    )?;
+    let next = all(&party)?;
     assert!(!next.contains(&Key::Costume(character(1), costume(1, 1))));
     assert!(next.contains(&Key::Equipment(item(1)))); // Reserve members still equip it.
     assert!(next.contains(&Key::Costume(character(1), costume(1, 2))));
@@ -99,11 +91,7 @@ fn only_equipped_visual_items_and_selected_costumes_are_retained() -> Result<()>
             *equipment = None;
         }
     }
-    let next = selected(
-        &party,
-        &data,
-        party.members.iter().map(|member| &member.character),
-    )?;
+    let next = all(&party)?;
     assert!(!next.contains(&Key::Equipment(item(1))));
     assert!(next.contains(&Key::Equipment(item(5))));
     Ok(())
@@ -121,9 +109,10 @@ fn admission_preserves_the_in_flight_job_and_reports_only_required_failures() ->
         pending: Some((key.clone(), Pending::Cpu(task))),
         ..Default::default()
     };
-    state
-        .failed
-        .insert(Key::Equipment(item(99)), "unused broken equipment".into());
+    state.finished.insert(
+        Key::Equipment(item(99)),
+        Err("unused broken equipment".into()),
+    );
     let required = BTreeSet::from([key.clone()]);
     for _ in 0..3 {
         assert!(!state.ready(&required)?);
@@ -133,9 +122,9 @@ fn admission_preserves_the_in_flight_job_and_reports_only_required_failures() ->
     }
     assert!(state.ready(&BTreeSet::new())?);
     // A required failure cannot hide behind an earlier still-pending costume.
-    state.failed.insert(
+    state.finished.insert(
         Key::Equipment(item(1)),
-        "selected shield failed to upload".into(),
+        Err("selected shield failed to upload".into()),
     );
     let error = state
         .ready(&[key.clone(), Key::Equipment(item(1))].into())

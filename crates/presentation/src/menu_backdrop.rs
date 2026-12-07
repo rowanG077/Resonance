@@ -20,6 +20,12 @@ pub(crate) struct Material {
     enabled: bool,
     cover: Vec4,
 }
+pub(super) fn linear_target(pixels: UVec2) -> Image {
+    let mut image = Image::new_target_texture(pixels.x, pixels.y, TextureFormat::Bgra8Unorm, None);
+    image.sampler = ImageSampler::linear();
+    image
+}
+
 impl Material {
     pub(super) fn visible(image: Handle<Image>) -> Self {
         Self {
@@ -138,7 +144,8 @@ pub(super) fn install(app: &mut App) {
 #[allow(clippy::too_many_arguments)] // Retained images, drawing resources and field ownership.
 fn sync(
     mut commands: Commands,
-    state: State,
+    state: Option<State>,
+    capture: Option<Res<crate::field_view::Checkpoint>>,
     targets: Option<Res<Targets>>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -154,11 +161,8 @@ fn sync(
     let transform = Transform::from_xyz(0., 0., 90.).with_scale(display.0.ui_size().extend(1.));
     let backdrop = backdrop.get_or_insert_with(|| {
         let source = images.get(&targets.source).expect("retained field output");
-        let size = source.texture_descriptor.size;
-        let mut target_image =
-            Image::new_target_texture(size.width, size.height, TextureFormat::Bgra8Unorm, None);
+        let mut target_image = linear_target(source.size());
         target_image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-        target_image.sampler = ImageSampler::linear();
         let target = images.add(target_image);
         let material = materials.add(Material {
             image: target.clone(),
@@ -189,7 +193,7 @@ fn sync(
     if !previous || !backdrop.capture.ready() {
         backdrop.capture.fit_source(&targets.source, &mut images);
     }
-    let live = state.live.as_ref();
+    let live = state.as_ref().filter(|_| capture.is_none());
     let field = live.filter(|s| s.is_field()).map(|s| s.field());
     let identity = field.map(|f| (f.field.clone(), f.events.tick()));
     // Closing has one fully transparent pose before field simulation resumes.
@@ -222,6 +226,7 @@ fn sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
 
     #[test]
     fn field_backdrop_follows_render_size_changes_before_the_next_capture() {
@@ -231,15 +236,12 @@ mod tests {
             .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<Material>>()
             .add_systems(Update, sync);
-        let source =
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .add(Image::new_target_texture(
-                    640,
-                    448,
-                    TextureFormat::Bgra8Unorm,
-                    None,
-                ));
+        let source = app.add_asset(Image::new_target_texture(
+            640,
+            448,
+            TextureFormat::Bgra8Unorm,
+            None,
+        ));
         app.insert_resource(Targets {
             source: source.clone(),
             output: None,
@@ -247,31 +249,19 @@ mod tests {
         app.update();
         for resolution in ["1920x1080", "640x480"] {
             let size: crate::Resolution = resolution.parse().unwrap();
-            app.world_mut()
-                .resource_mut::<super::super::display::Display>()
-                .0 = size;
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .get_mut(&source)
-                .unwrap()
-                .resize(Extent3d {
-                    width: size.width,
-                    height: size.scene_height(),
-                    depth_or_array_layers: 1,
-                });
+            app.edit_resource::<super::super::display::Display>().0 = size;
+            app.edit_asset(&source).resize(Extent3d {
+                width: size.width,
+                height: size.scene_height(),
+                depth_or_array_layers: 1,
+            });
             app.update();
             let world = app.world_mut();
             let mut quads =
                 world.query_filtered::<(&MeshMaterial2d<Material>, &Transform), With<Quad>>();
             let (material, transform) = quads.single(world).unwrap();
-            let material = world
-                .resource::<Assets<Material>>()
-                .get(&material.0)
-                .unwrap();
-            let target = world
-                .resource::<Assets<Image>>()
-                .get(&material.image)
-                .unwrap();
+            let material = world.asset(&material.0);
+            let target = world.asset(&material.image);
             assert_eq!(
                 target.size(),
                 UVec2::new(size.width, size.scene_height()),

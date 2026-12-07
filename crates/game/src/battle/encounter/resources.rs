@@ -3,7 +3,7 @@ use crate::battle::{self, ActionResources, EffectResource, model::ModelSource};
 use anyhow::{Context, Result};
 use resonance_battle::{
     ArteScene, CastReleasePose, CastingDefinition, ModelDefinition, PreparedSpell, Sound,
-    SpellCutin, TechniqueId,
+    SpellCutin,
 };
 use resonance_content::{
     action::{self, Release},
@@ -12,7 +12,7 @@ use resonance_content::{
         document::{Entry, Key as ArteKey},
     },
     battle_effect,
-    battle_scene::{SpellRecipe, document::Key as SceneKey},
+    battle_scene::SpellRecipe,
     prepared::Files,
 };
 use std::{
@@ -44,10 +44,12 @@ impl<'a> Arte<'a> {
     }
 }
 
-pub(super) type SceneBanks<K = ArteScene> =
-    BTreeMap<K, super::EncounterScene<Option<EffectResource>>>;
+/// Multiple named actions and scenes may reference the same physical
+/// bank. Keep the model bindings shared until a member is requested.
+pub(in crate::battle) type SharedBank = Arc<EffectResource>;
+type ArteScenes = BTreeMap<ArteScene, super::EncounterScene<Option<SharedBank>>>;
 
-fn spell_recipe(scenes: &SceneBanks, id: u16) -> Option<&SpellRecipe> {
+fn spell_recipe(scenes: &ArteScenes, id: u16) -> Option<&SpellRecipe> {
     scenes
         .get(&ArteScene::Spell(id))?
         .choreography
@@ -58,45 +60,47 @@ fn spell_recipe(scenes: &SceneBanks, id: u16) -> Option<&SpellRecipe> {
 /// A thrown weapon belongs to its local skill bank when one was selected.
 /// Otherwise the actor uses the resident techniques bank.
 pub(super) fn weapon_bank<'a>(
-    scenes: &'a SceneBanks,
+    scenes: &'a ArteScenes,
     techniques: &'a EffectResource,
     skill: Option<u16>,
 ) -> Option<&'a EffectResource> {
     match skill {
-        Some(id) => scenes.get(&ArteScene::Skill(id))?.bank.as_ref(),
+        Some(id) => scenes.get(&ArteScene::Skill(id))?.bank.as_deref(),
         None => Some(techniques),
     }
 }
 
 pub(crate) struct Resources<'a> {
     pub files: &'a Files,
-    pub menus: Option<&'a resonance_content::menu_data::MenuData>,
-    pub enemies: &'a [super::EnemyResource],
-    pub catalogue: &'a Catalogue,
-    pub recoil: &'a battle::recoil::Parameters,
-    pub projectiles: &'a resonance_content::battle_projectile::Table,
-    pub item_policies: Arc<BTreeMap<u16, resonance_battle::item::Policy>>,
-    pub tints: Option<&'a battle_effect::Tints>,
+    pub encounter: Option<&'a super::Assets>,
+    pub rules: &'a resonance_content::battle_rules::Captured,
+    pub item_policies: resonance_battle::item::Policies,
     pub voices: &'a battle::voice::Resolver<'a>,
     pub common: EffectResource,
-    pub techniques: EffectResource,
-    pub authored_effects: BTreeMap<action::EffectKey, EffectResource>,
+    pub techniques: SharedBank,
+    pub(in crate::battle) scenes: super::assets::SceneBanks<SharedBank>,
     pub(in crate::battle) actions: &'a SelectedActions,
-    pub authored_motions: &'a battle::authored::MotionBindings,
-    pub unison_scenes: SceneBanks<SceneKey>,
-    pub enemy_effects: BTreeMap<u8, EffectResource>,
-    pub arte_scenes: SceneBanks,
+    pub authored_motions: battle::authored::MotionBindings,
+    pub enemy_effects: Vec<EffectResource>,
     pub definitions: battle::ActionDefinitions,
     pub prepared: ActionResources,
-    pub feedback: &'a mut battle::feedback::Feedback,
+    pub feedback: battle::feedback::Feedback,
     pub spells: BTreeMap<u16, Arc<PreparedSpell>>,
     pub sound: &'a mut dyn FnMut(Sound) -> Result<Option<Sound>>,
 }
 
 impl Resources<'_> {
+    pub(in crate::battle) fn voice(
+        &mut self,
+        actor: &ModelSource,
+        key: Option<&resonance_content::sound::Key>,
+    ) -> Result<Option<Sound>> {
+        self.voices.absolute_keyed(actor, key, &mut self.sound)
+    }
+
     pub(super) fn prepare(&mut self) -> Result<()> {
         self.prepared.effect(self.common.clone())?;
-        for bank in std::iter::once(&self.techniques).chain(self.enemy_effects.values()) {
+        for bank in std::iter::once(self.techniques.as_ref()).chain(&self.enemy_effects) {
             if !bank.members.is_empty() {
                 self.prepared.effect(bank.clone())?;
             }
@@ -105,62 +109,10 @@ impl Resources<'_> {
     }
 
     pub fn arte_handle(&self, key: &ArteKey) -> Result<u16> {
-        Ok(u16::try_from(self.catalogue.entries().resolve(key)?)?)
+        Ok(u16::try_from(
+            self.rules.techniques.entries().resolve(key)?,
+        )?)
     }
-    /// Check every authored link, including the ones locked behind a higher level.
-    pub(super) fn form_links(
-        &self,
-        actor: &resonance_events::party::Member,
-        techniques: &BTreeMap<u16, battle::ActionKey>,
-    ) -> Result<Vec<resonance_battle::MartialFinisher>> {
-        use resonance_battle::{MartialFinisher, MartialTrigger};
-        let mut links = Vec::new();
-        let Some(form) = actor.battle_form() else {
-            return Ok(links);
-        };
-        let handle = |key| self.arte_handle(key).map(TechniqueId);
-        let action = |id: &u16| techniques.get(id).copied();
-        for link in &form.overlimit_links {
-            use battle::ActionExecution::Attack;
-            let finisher = &link.finisher;
-            let Some(output) = action(&self.arte_handle(finisher)?)
-                .filter(|&key| matches!(self.definitions[key].execution, Attack(_)))
-            else {
-                anyhow::bail!("battle form finisher {finisher} must be a martial action")
-            };
-            let mut after = Vec::new();
-            for key in &link.after {
-                let id = handle(key)?;
-                let valid = action(&id.0).is_some_and(|key| {
-                    matches!(
-                        &self.definitions[key].execution,Attack(attack) if attack.chain_at.is_some()
-                    )
-                });
-                anyhow::ensure!(
-                    valid,
-                    "battle form follow-up source {key} must be a martial action with chain_at"
-                );
-                after.push(id);
-            }
-            if actor.level >= link.minimum_level {
-                let trigger = if after.is_empty() {
-                    MartialTrigger::Replace(link.replace.iter().map(handle).collect::<Result<_>>()?)
-                } else {
-                    MartialTrigger::FollowUp {
-                        after,
-                        hold_attack: link.hold_attack,
-                    }
-                };
-                links.push(MartialFinisher {
-                    trigger,
-                    output,
-                    learn_on_victory: None,
-                });
-            }
-        }
-        Ok(links)
-    }
-
     /// Both detached previews and live rosters bind one resolved arte at a time.
     pub(super) fn prepare_technique(
         &mut self,
@@ -263,23 +215,28 @@ impl Resources<'_> {
             self.definitions
                 .insert(battle::ActionDefinition::attack(attack, cost))
         };
-        if !special_guard
-            && let Some(flash) =
-                battle::contact_feedback::admission(self.tints, entry.rules.admission_flash)
-        {
-            self.feedback.admission_flashes.insert(action, flash);
-        }
-        let ring = match entry.rules.admission_flash {
+        let admission = entry.rules.admission_flash;
+        let ring = match admission {
             Some(AdmissionFlash::Advanced) => Some(CommonEffect::AdvancedAdmission),
             Some(AdmissionFlash::Arcane) => Some(CommonEffect::ArcaneAdmission),
             _ => None,
         };
-        if let Some(member) = ring
-            && self.common.bank.is_some()
-        {
-            let ring = self.common_effect(member)?;
-            self.feedback.admission_rings.insert(action, ring);
-        }
+        let ring = ring
+            .filter(|_| self.common.bank.is_some())
+            .map(|member| self.common_effect(member))
+            .transpose()?;
+        let flash = admission.filter(|_| !special_guard).and_then(|kind| {
+            let colors = &self.feedback.tints.as_ref()?.admission_colors;
+            let [r, g, b, _] = match kind {
+                AdmissionFlash::Basic => colors.basic,
+                AdmissionFlash::Advanced => colors.advanced,
+                AdmissionFlash::Arcane => colors.arcane,
+            };
+            Some([r, g, b])
+        });
+        let feedback = self.feedback.register(action, arte.id);
+        feedback.flash = flash;
+        feedback.ring = ring;
         Ok(Some(action))
     }
 
@@ -292,7 +249,7 @@ impl Resources<'_> {
         let arte = arte.entry;
         let mut bindings = battle::stored_spells::SpellResources {
             files: self.files,
-            recoil: self.recoil,
+            recoil: &self.rules.recoil,
             common: &self.common,
             techniques: &self.techniques,
             effects: &mut self.prepared,
@@ -303,22 +260,24 @@ impl Resources<'_> {
                 self.timeline_release(spell, arte.rules.capabilities.target)?
             }
             Release::Resident { spell } => {
-                battle::resident_spells::prepare(self.projectiles, spell, &mut bindings)?
+                battle::resident_spells::prepare(&self.rules.projectiles, spell, &mut bindings)?
             }
             Release::Support { spell } => battle::support_spells::prepare(
                 spell,
                 &arte.rules,
-                self.tints,
+                self.feedback.tints.as_deref(),
                 bindings.techniques,
                 bindings.common,
                 bindings.effects,
             )?,
             Release::Scene { scene } => {
                 let scene = self
-                    .arte_scenes
+                    .scenes
+                    .artes
                     .get(&ArteScene::Spell(technique))
                     .with_context(|| format!("missing spell scene {scene} for arte {technique}"))?
-                    .map_bank(|bank| bank.clone().context("spell scene needs an effect bank"))?;
+                    .clone()
+                    .try_map(|bank| bank.context("spell scene needs an effect bank"))?;
                 if let Some(SpellRecipe::Summon(recipe)) = &scene.choreography.spell_recipe {
                     battle::summons::prepare(recipe, &scene, self.voices, &mut bindings)?
                 } else {
@@ -353,7 +312,10 @@ impl Resources<'_> {
         enemy_voice: Option<Sound>,
     ) -> Result<battle::ActionKey> {
         let feedback = if let Some(arte) = arte {
-            Some(self.casting_feedback(source, arte, &mut cast, enemy_voice)?)
+            Some((
+                arte.id,
+                self.casting_feedback(source, arte, &mut cast, enemy_voice)?,
+            ))
         } else {
             cast.threat = battle::enemy::projectile_threat(cast.aim, &cast.release);
             None
@@ -363,8 +325,8 @@ impl Resources<'_> {
             tp_cost,
             execution: battle::ActionExecution::Casting(Arc::new(cast)),
         });
-        if let Some(feedback) = feedback {
-            self.feedback.casting.insert(key, feedback);
+        if let Some((id, feedback)) = feedback {
+            self.feedback.register(key, id).cast = Some(Box::new(feedback));
         }
         Ok(key)
     }
@@ -398,7 +360,6 @@ impl Resources<'_> {
         let [chant_effect, release] = rule.casting.effects.members();
         let opening = (transition_ticks > 0).then(|| rule.casting.effects.opening_member());
         Ok(battle::feedback::CastingFeedback {
-            catalogue: TechniqueId(arte.id),
             deferred_notice: cast
                 .release
                 .cutin
@@ -430,7 +391,9 @@ impl Resources<'_> {
     }
 
     pub(in crate::battle) fn element_tint(&self, element: u8) -> battle_effect::EffectTint {
-        self.tints
+        self.feedback
+            .tints
+            .as_deref()
             .and_then(|tints| tints.effect(usize::from(element)))
             .unwrap_or_default()
     }
@@ -448,12 +411,12 @@ impl Resources<'_> {
         use resonance_content::battle_scene::{EnemyPortrait, PatternPolicy};
         let technique = arte.id;
         let mut spell = self.spell(arte, release)?;
-        let recipe = spell_recipe(&self.arte_scenes, technique);
+        let recipe = spell_recipe(&self.scenes.artes, technique);
         if let Some((model, empty)) = motion
             && let Some(SpellRecipe::FixedPattern(pattern)) = recipe
             && let PatternPolicy::CasterPose { gesture, .. } = &pattern.policy
             && !empty.contains(&gesture.clip)
-            && let resonance_battle::SpellPolicy::CasterPose { pose, .. } =
+            && let resonance_battle::SpellPolicy::CasterPose { gesture: pose, .. } =
                 &mut Arc::make_mut(&mut spell).policy
         {
             *pose = Some(
@@ -469,7 +432,13 @@ impl Resources<'_> {
         let (enemy_image, speaks) = match source {
             ModelSource::Party(_) if !self.voices.transformed(source) => (None, true),
             ModelSource::Enemy(index) => {
-                let enemy = &self.enemies[usize::from(*index)].key;
+                let enemy = &self
+                    .encounter
+                    .context("missing enemy roster")?
+                    .enemies
+                    .resources[usize::from(*index)]
+                .resource
+                .key;
                 let image = cutin
                     .enemy_portrait
                     .as_ref()
@@ -501,9 +470,9 @@ impl Resources<'_> {
             return Ok(spell);
         }
         for (tick, key) in &cutin.voices {
-            if let Some(line) =
-                self.voices
-                    .absolute_keyed(source.clone(), Some(key), &mut self.sound)?
+            if let Some(line) = self
+                .voices
+                .absolute_keyed(source, Some(key), &mut self.sound)?
             {
                 Arc::make_mut(&mut spell).voices.push((start + tick, line));
             }
@@ -532,7 +501,7 @@ impl Resources<'_> {
                 prepared,
             );
         }
-        let profile = self.voices.profile(source.clone())?;
+        let profile = self.voices.profile(source)?;
         let body_motion = !profile.traits.body_motion_disabled;
         let scene_motion = body_motion || matches!(source, ModelSource::Party(_));
         let motion = model
@@ -547,7 +516,8 @@ impl Resources<'_> {
             ..CastingDefinition::new(rule.capabilities.target, spell)
         };
 
-        if let Some(SpellRecipe::FixedPattern(pattern)) = spell_recipe(&self.arte_scenes, arte.id) {
+        if let Some(SpellRecipe::FixedPattern(pattern)) = spell_recipe(&self.scenes.artes, arte.id)
+        {
             cast.hide_primary_weapons =
                 pattern.hide_primary_weapons && cast.release.transition_ticks > 0;
         }
@@ -602,7 +572,7 @@ fn anticipated_cast_pose(
         && model.reactions.cast.is_some()
     {
         const RELEASE_START_UPDATES: f32 = 4.;
-        let pose = poses.release();
+        let pose = poses.release;
         anyhow::ensure!(
             pose.rate.is_finite() && pose.rate > 0.,
             "casting release rate must be positive"
@@ -611,14 +581,11 @@ fn anticipated_cast_pose(
             .action_pose(pose)
             .context("casting release pose is not prepared")?;
         release.start = RELEASE_START_UPDATES * pose.rate;
-        Some(release)
+        Some(CastReleasePose::gesture(release, poses.release_loop_start))
     } else {
         None
     };
-    Ok(CastReleasePose::Anticipated {
-        release,
-        release_loop_start: poses.release_loop_start,
-    })
+    Ok(CastReleasePose::Anticipated(release))
 }
 
 /// Both actor kinds use the same opening-to-release schedule for stored spells.
@@ -629,11 +596,10 @@ fn stored_cast_pose(
     transition_ticks: u16,
 ) -> Result<CastReleasePose> {
     // Empty poses retain ownership so the current animation keeps advancing.
-    if null_motions.contains(&poses.opening_clip) && null_motions.contains(&poses.release_clip) {
+    if null_motions.contains(&poses.opening.clip) && null_motions.contains(&poses.release.clip) {
         return Ok(CastReleasePose::Scene {
             opening: None,
             release: None,
-            release_loop_start: 0.,
             at: 0,
         });
     }
@@ -642,11 +608,11 @@ fn stored_cast_pose(
             .action_pose(pose)
             .context("stored spell pose is not prepared")
     };
-    let opening = (!null_motions.contains(&poses.opening_clip))
-        .then(|| bind(poses.opening()))
+    let opening = (!null_motions.contains(&poses.opening.clip))
+        .then(|| bind(poses.opening))
         .transpose()?;
-    let release = bind(poses.release())?;
-    let duration = model.motions[&release.motion.clip].duration_frames;
+    let release = bind(poses.release)?;
+    let duration = model.motions[&release.clip.clip].duration_frames;
     anyhow::ensure!(
         poses.release_loop_start.is_finite()
             && (0.0..=duration).contains(&poses.release_loop_start),
@@ -654,9 +620,8 @@ fn stored_cast_pose(
     );
     let release_ticks = (duration / release.rate) as u16 + u16::from(release.blend);
     Ok(CastReleasePose::Scene {
-        opening,
-        release: Some(release),
-        release_loop_start: poses.release_loop_start,
+        opening: opening.map(|pose| CastReleasePose::gesture(pose, 0.)),
+        release: Some(CastReleasePose::gesture(release, poses.release_loop_start)),
         at: transition_ticks.saturating_sub(release_ticks),
     })
 }

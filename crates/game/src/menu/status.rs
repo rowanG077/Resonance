@@ -20,10 +20,8 @@ impl Menu {
     fn default_costume(&self, member: &Member) -> Option<&resonance_content::costumes::Key> {
         let resources = self.resources.as_ref()?;
         let owner = &member.character;
-        let default = &resources.session.characters.get(owner)?.costume;
-        let Some(namespace) = &resources.session.namespace else {
-            return Some(default);
-        };
+        let default = &resources.session.characters.get(owner)?.initial.costume;
+        let namespace = &resources.session.namespace;
         let role = namespace
             .catalogue::<resonance_content::characters::Entry>()
             .ok()?
@@ -59,7 +57,7 @@ impl Menu {
         member: &Member,
         costumes: bool,
     ) -> (Vec<Choice>, Option<Choice>) {
-        let titles = self.resources.as_ref().map(|r| &r.data.titles);
+        let titles = self.resources.as_ref().map(|r| &r.session.rules.titles);
         let ordered = match titles {
             Some(data) => member.ordered_titles(data),
             None => member.titles.iter().collect(),
@@ -104,7 +102,7 @@ impl Menu {
             let costume = match choice {
                 Choice::Default => self.default_costume(self.member())?.clone(),
                 Choice::Title(key) => {
-                    let titles = &self.resources.as_ref()?.data.titles;
+                    let titles = &self.resources.as_ref()?.session.rules.titles;
                     titles.get(key)?.costume.clone()?
                 }
             };

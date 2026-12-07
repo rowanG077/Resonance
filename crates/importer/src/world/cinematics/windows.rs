@@ -4,10 +4,9 @@ use super::*;
 pub(super) fn read(image: &pe::Image) -> Result<Vec<(u32, u32)>> {
     // Each scene selects a three-row bank of burst windows and a
     // four-row bank of pulse windows.
-    ensure!(
-        image.matches(0x4b0028, &[0x8d, 0x9c, 0xdd, 0x34, 0xff, 0xff, 0xff])?
-            && image.matches(0x4b0081, &[0xc1, 0xe7, 0x05])?,
-        "unknown cinematic atlas bank selection"
+    requirements!("unknown cinematic atlas bank selection" =>
+        image.matches(0x4b0028, &[0x8d, 0x9c, 0xdd, 0x34, 0xff, 0xff, 0xff])?,
+        image.matches(0x4b0081, &[0xc1, 0xe7, 0x05])?
     );
     let words = decode(image.slice(0x4afee5, (0x4b0022 - 0x4afee5) as usize)?)?;
     Ok(words
@@ -53,9 +52,8 @@ fn decode(code: &[u8]) -> Result<Vec<u32>> {
                         prefix,
                     )
                 };
-                ensure!(
-                    (-0xd0..=-0x2c).contains(&displacement) && (displacement + 0xd0) % 4 == 0,
-                    "window store exceeds its array"
+                requirements!("window store exceeds its array" =>
+                    (-0xd0..=-0x2c).contains(&displacement), (displacement + 0xd0) % 4 == 0
                 );
                 declare!(rows, displacement => value, "duplicate window store");
                 size

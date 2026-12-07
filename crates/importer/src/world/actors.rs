@@ -2,19 +2,16 @@
 use super::*;
 use crate::{
     animation::{Animation, Clips},
-    model,
+    field_models::Models,
+    output::clip,
+    world_actors::{owners, source_key},
 };
-use crate::{
-    authoring,
-    output::{clip, resource},
-    world_actors::{OWNERS, source_key},
-};
-use resonance_content::{
-    AppearanceTextures, animation::Skeleton, field::document::Model as FieldModel,
-};
-use symphonia_constants::WorldActorId;
+use resonance_content::AppearanceTextures;
+use symphonia_constants::WorldActorId::*;
 
-pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result<()> {
+pub(super) fn cook(models: &Models) -> Result<()> {
+    let (source, library) = (models.source, models.library);
+    let image = source.executable.as_ref();
     let common = source.package(image.text(0x86ff64)?)?;
     ensure!(common.len() == 21, "unexpected world actor directory");
     let mounts = source.package(common.name(20, "missing mount motion bank")?)?;
@@ -24,20 +21,9 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
     for id in 1..=9u16 {
         let key = source_key(id)?;
         let owner = key.as_str();
-        let path = crate::character_models::source_key(u8::try_from(id)?, 0)?.entry_path();
-        let mut model: FieldModel = library.load(&path)?;
-        let native = source.package(crate::character_models::field_package(
-            image,
-            u32::from(id),
-            0,
-        )?)?;
-        let native =
-            model::Rig::read(&source.require(native.name(0, "party world actor has no body")?)?)?;
-        let body = model
-            .parts
-            .first()
-            .context("party world actor has empty shared model")?;
-        let skeleton = Skeleton::from_glb(&authoring::read_document(library, &body.mesh)?)?;
+        let model = models.target(&models.party[&u32::from(id)])?;
+        let mut parts = model.document.parts.clone();
+        let (_, native, skeleton) = &model.body;
         let bank = source.package(image.text(0x870990 + u32::from(id - 1) * 12)?)?;
         let mut selected = Vec::new();
         for (slot, &index) in indices.iter().enumerate() {
@@ -45,19 +31,16 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
                 selected.push((slot as u16, u16::try_from(4 + index * 4)?));
             }
         }
-        let mut mount_clips = Vec::new();
         let mut clips = Clips::new(format!("{owner}/motions"));
-        for slot in 0..2 {
-            let name = mounts.name(
-                (usize::from(id) - 1) * 2 + slot,
-                "missing party mount motion",
-            )?;
-            let animation = Animation::read(&source.require(name)?)?.bind(&native, &skeleton)?;
-            let path = clips.push(&format!("motion-{}", slot + 4), &animation, &skeleton)?;
-            mount_clips.push(clip(path, (slot + 4) as u16, None));
-        }
+        let start = (usize::from(id) - 1) * 2;
+        let mount_clips = read_rows(0..2, |slot| {
+            let name = mounts.name(start + slot, "missing party mount motion")?;
+            let motion = Animation::read(&source.require(name)?)?.bind(native, skeleton)?;
+            let path = clips.push(&format!("motion-{}", slot + 4), &motion, skeleton)?;
+            Ok(clip(path, (slot + 4) as u16, None))
+        })?;
         clips.write(library)?;
-        for part in &mut model.parts {
+        for part in &mut parts {
             let shared = std::mem::take(&mut part.clips);
             for &(slot, shared_slot) in &selected {
                 let mut clip = shared
@@ -73,20 +56,11 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
                 part.clips.push(clip);
             }
             part.clips.extend(mount_clips.iter().cloned());
-            part.autoplay = false;
         }
-        resource(
-            library,
-            &key,
-            &document::Model {
-                parts: model.parts,
-                rider: Some(source_key(id + 203)?),
-                marker_presentation: Default::default(),
-            },
-        )?;
+        publish_model(library, &key, parts, Some(source_key(id + 203)?), None)?;
         mappings.insert(u32::from(id), key);
     }
-    for (slot, actor) in OWNERS {
+    for (slot, actor) in owners() {
         let key = source_key(actor.raw())?;
         let owner = key.as_str();
         let package_name = common.name(slot, "missing world actor package")?;
@@ -94,30 +68,23 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
         let motions = motions(&package, &indices)?;
         let body = package.name(0, "world actor has no body")?;
         // The Rheaird's second member is its expanded, untextured outline.
-        let mut parts = if slot <= 3 {
-            preview_model::cook(
-                source,
-                library,
-                [body, package.reference(1)?.unwrap_or("")],
-                owner,
-                &motions,
-            )?
-            .0
-            .parts
-            .into_iter()
-            .map(|part| part.scene)
-            .collect::<Vec<_>>()
+        let parts = if slot <= 3 {
+            source
+                .model(library, owner)
+                .preview([body, package.reference(1)?.unwrap_or("")], &motions)?
+                .0
+                .parts
+                .into_iter()
+                .map(|part| part.scene)
+                .collect::<Vec<_>>()
         } else {
-            let (mut part, native) =
-                preview_model::part(source, library, body, owner, "body", &motions)?;
+            let (mut part, native, _) =
+                source.model(library, owner).part(body, "body", &motions)?;
             // These seated bodies have no atlas tags. The crystal strips have
             // a transparent fourth frame, unlike Presea's opaque weapon strip.
             if matches!(
                 actor,
-                WorldActorId::RheairdRiderLloyd
-                    | WorldActorId::RheairdRiderColette
-                    | WorldActorId::RheairdRiderGenis
-                    | WorldActorId::RheairdRiderKratos
+                RheairdRiderLloyd | RheairdRiderColette | RheairdRiderGenis | RheairdRiderKratos
             ) {
                 let costume = native
                     .materials
@@ -126,26 +93,13 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
                     .position(|texture| texture.size == [32, 128] && texture.alpha[0])
                     .with_context(|| format!("{owner} missing crystal atlas"))?;
                 part.appearance = Some(AppearanceTextures {
-                    eyes: None,
-                    mouth: None,
-                    variant: None,
                     costume: Some(costume),
+                    ..Default::default()
                 });
             }
             vec![part]
         };
-        for part in &mut parts {
-            part.autoplay = !part.clips.is_empty();
-        }
-        resource(
-            library,
-            &key,
-            &document::Model {
-                parts,
-                rider: None,
-                marker_presentation: Default::default(),
-            },
-        )?;
+        publish_model(library, &key, parts, None, None)?;
         mappings.insert(u32::from(actor.raw()), key);
     }
     library.save(document::ACTORS, &NativeBindings::new(mappings)?)?;

@@ -43,12 +43,9 @@ impl Disc {
         let disc = DiscReader::new(&path, &DiscOptions::default())
             .with_context(|| format!("open disc image {}", path.display()))?;
         let header = disc.header();
-        ensure!(
-            header.is_gamecube()
-                && header.game_id_str() == "GQSEAF"
-                && header.disc_version == 0
-                && header.disc_num <= 1,
-            "expected GameCube GQSEAF revision 0"
+        requirements!("expected GameCube GQSEAF revision 0" =>
+            header.is_gamecube(), header.game_id_str() == "GQSEAF", header.disc_version == 0,
+            header.disc_num <= 1
         );
         let mut partition =
             disc.open_partition_kind(PartitionKind::Data, &PartitionOptions::default())?;
@@ -73,10 +70,7 @@ impl Disc {
 
     fn read_limited(&mut self, name: &str, max_bytes: u64) -> Result<Vec<u8>> {
         let mut file = self.file(name)?;
-        ensure!(
-            file.len() <= max_bytes,
-            "oversized GameCube resource {name}"
-        );
+        requirements!("oversized GameCube resource {name}" => file.len() <= max_bytes);
         let mut data = Vec::new();
         file.read_to_end(&mut data)?;
         Ok(data)

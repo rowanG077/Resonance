@@ -1,12 +1,7 @@
-use super::test_support::{Scenario, fixture_with_effect};
-use crate::{
-    battle::command::{Command, Input, View},
-    menu::{MenuAction, Page, script::test_controller},
-};
-use anyhow::{Context, Result};
-use resonance_battle::{BattlePhase, Control, item::Effect};
+use super::{test_support::*, *};
+use crate::menu::script::test_controller;
+use resonance_battle::item::Effect;
 use resonance_events::input::Button;
-use std::sync::Arc;
 
 fn select_tech(from: &str, to: &str) -> Result<Scenario> {
     let mut f = fixture_with_effect(Effect::Scan, u8::MAX, |_, _| Ok(()))?;
@@ -27,15 +22,14 @@ fn assert_resumed(mut f: Scenario, failed: bool) -> Result<()> {
     } else {
         assert!(error.is_none());
     }
-    assert_eq!(f.view(), View::Strip);
-    assert_eq!(f.battle.phase(), BattlePhase::Combat);
-    assert!(f.candidate.editor_frame().is_none());
-    assert!(f.candidate.menu_party.is_none());
-    assert_eq!(
-        f.candidate.persistent_party().settings.battle_controls,
-        f.field.settings.battle_controls
+    observe!("return to strip";
+        f.view() => View::Strip;
+        f.battle.phase() => BattlePhase::Combat;
+        f.candidate.editor_frame().is_none();
+        f.candidate.menu_party.is_none();
+        f.party().settings.battle_controls => f.field.settings.battle_controls;
+        f.battle.actors()[0].control => Control::Manual;
     );
-    assert_eq!(f.battle.actors()[0].control, Control::Manual);
 
     // Continue through the script, close the strip and resume live combat.
     f.command(Input::step(1))?;
@@ -48,7 +42,7 @@ fn assert_resumed(mut f: Scenario, failed: bool) -> Result<()> {
         assert_eq!(strip.value("menu::tech::visited"), Some(1));
     }
     f.command(Input::cancel())?;
-    assert!(f.lifecycle.command_frame().is_none());
+    assert!(f.lifecycle.commands().frame().is_none());
     let before = f.battle.ledger().elapsed_ticks;
     f.command(Input::default())?;
     assert_eq!(f.battle.ledger().elapsed_ticks, before + 1);

@@ -1,6 +1,6 @@
 //! Original fatal-defeat artwork and text; behavior belongs to the game controller.
 use crate::font::UiTexture;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 pub mod document;
 #[symphonia_script::asset(strict)]
@@ -8,7 +8,6 @@ pub struct Art {
     pub background: UiTexture,
     pub font: String,
     pub caption: String,
-    #[serde(with = "crate::ui_art::game_over_choices")]
     pub choices: [String; 2],
 }
 impl Art {
@@ -20,14 +19,12 @@ impl Art {
     pub fn validate(&self) -> Result<()> {
         self.background.validate()?;
         crate::validate_asset_path(&self.font)?;
-        ensure!(
-            self.background.width == 640 && self.background.height == 480,
-            "invalid game-over background size"
+        requirements!("invalid game-over background size" =>
+            self.background.width == 640, self.background.height == 480
         );
         for text in std::iter::once(&self.caption).chain(&self.choices) {
-            ensure!(
-                text.len() <= 1024 && text.chars().all(|c| !c.is_control()),
-                "invalid game-over text"
+            requirements!("invalid game-over text" =>
+                text.len() <= 1024, text.chars().all(|c| !c.is_control())
             );
         }
         Ok(())

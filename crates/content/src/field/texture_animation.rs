@@ -76,10 +76,7 @@ impl FieldTextureAnimation {
             interval, phase, ..
         } = self.clock
         {
-            ensure!(
-                interval > 0 && phase < interval,
-                "invalid texture clock pulse"
-            );
+            requirements!("invalid texture clock pulse" => interval > 0, phase < interval);
         }
         for target in [&self.actor, &self.texture].into_iter().chain(shared) {
             ensure!(
@@ -93,12 +90,11 @@ impl FieldTextureAnimation {
             {
                 ensure!(*setting <= 7, "invalid texture control slot");
             }
-            ensure!(
+            requirements!("effect clock cannot be reset by a texture control" =>
                 !matches!(
                     self.clock,
                     TextureClock::Effect | TextureClock::UnconditionalEffect
-                ),
-                "effect clock cannot be reset by a texture control"
+                )
             );
         }
         match &self.motion {
@@ -108,18 +104,13 @@ impl FieldTextureAnimation {
                 wave,
                 restart_ticks,
             } => {
-                ensure!(
-                    *restart_ticks != Some(0),
-                    "invalid texture restart interval"
-                );
-                ensure!(
-                    velocity.iter().all(|v| v.is_finite()),
-                    "invalid texture velocity"
-                );
+                requirements! {
+                    "invalid texture restart interval" => *restart_ticks != Some(0);
+                    "invalid texture velocity" => velocity.iter().all(|v| v.is_finite());
+                }
                 if let Some(wave) = wave {
-                    ensure!(
-                        wave.degrees_per_tick.is_finite() && wave.amplitude.is_finite(),
-                        "invalid texture wave"
+                    requirements!("invalid texture wave" =>
+                        wave.degrees_per_tick.is_finite(), wave.amplitude.is_finite()
                     );
                 }
             }
@@ -350,94 +341,87 @@ mod tests {
         }
     }
 
-    #[test]
-    fn finish_control_holds_the_final_frame_until_reset() {
-        let mut track = scroll(1, TextureClock::Field);
-        track.control = Some(TextureControl::FinishWhen {
-            setting: 0,
-            tick: 3,
-        });
-        track.motion = TextureMotion::Sampled {
-            animation: crate::TextureAnimation {
-                interpolation: crate::TextureInterpolation::Step,
-                texture: (),
-                delay_ticks: 0,
-                loop_start: 3,
-                offsets: vec![[0., 0.], [0., 0.25], [0., 0.5], [0., 0.75]],
-            },
-        };
-        let mut state = TextureAnimationState::default();
-        for (setting, expected) in [(0, 0.25), (1, 0.75), (0, 0.75)] {
-            state.advance(&track, true, 0, 0, &[(0, setting)].into(), |_| true);
-            assert_eq!(state.offset[1], expected);
-        }
-        state.reset(&track, 0);
-        assert_eq!(state.offset, [0., 0.]);
-        track.control = Some(TextureControl::ClearWhenDisabled);
-        state.advance(&track, true, 0, 0, &BTreeMap::new(), |_| true);
-        assert_eq!(state.offset, [0., 0.25]);
-        state.advance(&track, false, 0, 0, &BTreeMap::new(), |_| true);
-        assert_eq!(state.offset, [0., 0.]);
-        state.advance(&track, true, 0, 0, &BTreeMap::new(), |_| true);
-        assert_eq!(state.offset, [0., 0.5]);
-    }
+    crate::scenarios! {
+        setup { let mut track = scroll(1, TextureClock::Field); }
 
-    #[test]
-    fn authored_scroll_keeps_its_velocity_and_wraps_only_on_restart() {
-        let mut track = scroll(1, TextureClock::Field);
-        track.motion = TextureMotion::Scroll {
-            velocity: [0.9, 0.02],
-            wave: None,
-            restart_ticks: Some(101),
-        };
-        let state = |tick| {
+        finish_control_holds_the_final_frame_until_reset {
+            track.control = Some(TextureControl::FinishWhen {
+                setting: 0,
+                tick: 3,
+            });
+            track.motion = TextureMotion::Sampled {
+                animation: crate::check::stepped((), 3, crate::TextureSequence::sampled(
+                    [0., 0.25, 0.5, 0.75].map(|y| [0.,y]).into()
+                )?),
+            };
             let mut state = TextureAnimationState::default();
-            state.advance(&track, true, tick, 0, &BTreeMap::new(), |_| true);
-            state
-        };
-        let sample = |tick| state(tick).render_offset(&track.motion, Some((&state(tick + 1), 0.5)));
-        assert_eq!(sample(0), [0.45, 0.01]);
-        assert!((sample(101)[1] - 2.02).abs() < 0.00001);
-    }
-
-    #[test]
-    fn unconditional_effect_wave_uses_effect_time_while_disabled() {
-        let mut track = scroll(1, TextureClock::UnconditionalEffect);
-        track.motion = TextureMotion::Scroll {
-            velocity: [0.; 2],
-            wave: Some(FieldTextureWave {
-                degrees_per_tick: 90.,
-                amplitude: 0.25,
-                horizontal: true,
-            }),
-            restart_ticks: None,
-        };
-        let mut state = TextureAnimationState::default();
-        state.advance(&track, false, 0, 1, &BTreeMap::new(), |_| false);
-        assert_eq!(state.offset, [0.25, 0.]);
-        state.reset(&track, 0);
-        assert_eq!(state.offset, [0.25, 0.]);
-    }
-
-    #[test]
-    fn effect_pulses_reset_the_local_counter_without_changing_global_phase() {
-        let track = scroll(
-            1,
-            TextureClock::EffectPulse {
-                interval: 2,
-                phase: 1,
-                unconditional: true,
-            },
-        );
-        let mut state = TextureAnimationState::default();
-        for tick in 1..=4 {
-            state.advance(&track, false, 0, tick, &BTreeMap::new(), |_| false);
+            for (setting, expected) in [(0, 0.25), (1, 0.75), (0, 0.75)] {
+                state.advance(&track, true, 0, 0, &[(0, setting)].into(), |_| true);
+                assert_eq!(state.offset[1], expected);
+            }
+            state.reset(&track, 0);
+            assert_eq!(state.offset, [0., 0.]);
+            track.control = Some(TextureControl::ClearWhenDisabled);
+            for (enabled,y) in [(true,0.25), (false,0.), (true,0.5)] {
+                state.advance(&track, enabled, 0, 0, &BTreeMap::new(), |_| true);
+                assert_eq!(state.offset, [0., y], "enabled {enabled}");
+            }
         }
-        assert_eq!(state.offset, [0.5, 0.]);
-        state.reset(&track, 4);
-        state.advance(&track, false, 0, 6, &BTreeMap::new(), |_| false);
-        assert_eq!(state.offset, [0., 0.]);
-        state.advance(&track, false, 0, 7, &BTreeMap::new(), |_| false);
-        assert_eq!(state.offset, [0.25, 0.]);
+
+        authored_scroll_keeps_its_velocity_and_wraps_only_on_restart {
+            track.motion = TextureMotion::Scroll {
+                velocity: [0.9, 0.02],
+                wave: None,
+                restart_ticks: Some(101),
+            };
+            let state = |tick| {
+                let mut state = TextureAnimationState::default();
+                state.advance(&track, true, tick, 0, &BTreeMap::new(), |_| true);
+                state
+            };
+            let sample = |tick| state(tick).render_offset(&track.motion, Some((&state(tick + 1), 0.5)));
+        } => [
+            sample(0) => [0.45, 0.01],
+            (sample(101)[1] - 2.02).abs() < 0.00001,
+        ];
+    }
+
+    crate::scenarios! {
+        setup { let mut state = TextureAnimationState::default(); }
+
+        unconditional_effect_wave_uses_effect_time_while_disabled {
+            let mut track = scroll(1, TextureClock::UnconditionalEffect);
+            track.motion = TextureMotion::Scroll {
+                velocity: [0.; 2],
+                wave: Some(FieldTextureWave {
+                    degrees_per_tick: 90.,
+                    amplitude: 0.25,
+                    horizontal: true,
+                }),
+                restart_ticks: None,
+            };
+            state.advance(&track, false, 0, 1, &BTreeMap::new(), |_| false);
+            assert_eq!(state.offset, [0.25, 0.]);
+            state.reset(&track, 0);
+        } => [state.offset => [0.25, 0.]];
+
+        effect_pulses_reset_the_local_counter_without_changing_global_phase {
+            let track = scroll(
+                1,
+                TextureClock::EffectPulse {
+                    interval: 2,
+                    phase: 1,
+                    unconditional: true,
+                },
+            );
+            for tick in 1..=4 {
+                state.advance(&track, false, 0, tick, &BTreeMap::new(), |_| false);
+            }
+            assert_eq!(state.offset, [0.5, 0.]);
+            state.reset(&track, 4);
+            state.advance(&track, false, 0, 6, &BTreeMap::new(), |_| false);
+            assert_eq!(state.offset, [0., 0.]);
+            state.advance(&track, false, 0, 7, &BTreeMap::new(), |_| false);
+        } => [state.offset => [0.25, 0.]];
     }
 }

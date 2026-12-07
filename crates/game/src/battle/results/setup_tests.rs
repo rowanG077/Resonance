@@ -1,43 +1,39 @@
-use super::test_support::{
-    Scenario, native_item_with_id, native_key, prepared_fixture_with_party, technique, use_on_self,
-};
-use super::*;
-use resonance_content::menu_data::ex_effect as ex;
+use super::{test_support::*, *};
 use resonance_events::party::StatBuff;
 
 #[test]
 #[ignore = "requires prepared battle assets; CPU only"]
 fn startup_normalizes_formation_identities_and_preserves_reserve_and_absent_members() -> Result<()>
 {
-    let fixture =
-        prepared_fixture_with_party(&[9, 2, 1, 3, 4, 5], 2, &[], |party, session, menus| {
-            for member in &mut party.members {
-                member.queued_buffs.insert(StatBuff::DefenseUp);
-            }
-            party.members[0].equipment[0] = Some(native_key(session, 136)?);
-            let genis = &mut party.members[2];
-            let owner = native_key::<CharacterEntry>(session, 3)?;
-            let skill = menus.ex_skills.characters[&owner].levels[2]
-                .iter()
-                .find(|key| {
-                    menus.ex_skills.skills[*key]
-                        .effects
-                        .contains(&ex::ADDITIONAL_COMBO)
-                })
-                .context("Genis level3 additional-combo skill is missing")?;
-            genis.ex_skills[0] = Some(skill.clone());
-            genis.ex_gems[0] = 3;
-            genis.technique_balance = -99;
-            Ok(())
-        })?;
+    let mut installed = Installed::new(&[9, 2, 1, 3, 4, 5], 2, &[])?;
+    let party = &mut installed.party;
+    let session = &installed.source.session;
+    let menus = &installed.source.session.rules;
+    for member in &mut party.members {
+        member.queued_buffs.insert(StatBuff::DefenseUp);
+    }
+    party.members[0].equipment[0] = Some(native_key(session, 136)?);
+    let genis = &mut party.members[2];
+    let owner = native_key::<CharacterEntry>(session, 3)?;
+    let skill = menus.ex_skills.characters[&owner].levels[2]
+        .iter()
+        .find(|key| {
+            menus.ex_skills.skills[*key]
+                .effects
+                .contains(&ex::ADDITIONAL_COMBO)
+        })
+        .context("Genis level3 additional-combo skill is missing")?;
+    genis.ex_skills[0] = Some(skill.clone());
+    genis.ex_gems[0] = 3;
+    genis.technique_balance = -99;
+    let fixture = installed.start()?;
     assert!(fixture.candidate.party.battles.lloyd_non_wooden_blade_used);
     assert!(!fixture.field.battles.lloyd_non_wooden_blade_used);
     let genis = fixture.candidate.actor_for(3)?;
-    assert_eq!(fixture.field.members[2].technique_balance, -99);
-    assert_eq!(fixture.candidate.party.members[2].technique_balance, -100);
-    assert_eq!(
-        fixture.actor(genis).equipment.contact.technique_balance,
-        -100
+    observe!("pre-battle balances";
+        fixture.field.members[2].technique_balance => -99;
+        fixture.candidate.party.members[2].technique_balance => -100;
+        fixture.actor(genis).equipment.contact.technique_balance => -100;
     );
     for (index, member) in fixture.candidate.party.members.iter().enumerate() {
         assert_eq!(
@@ -66,27 +62,21 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
     use resonance_content::diagnostics::Diagnostics;
     const UNSUPPORTED: &str = "test unsupported native victory capability";
     let load = |paranoid| -> Result<super::test_support::LoadedFixture> {
-        let mut fixture = super::test_support::load_fixture(
-            &[1],
-            2,
-            &[],
-            Diagnostics::new(paranoid),
-            |_, _, _, _, _| Ok(()),
-        )?;
+        let mut fixture = Installed::open(&[1], 2, &[], Diagnostics::new(paranoid))?.capture()?;
         fixture.inputs.victory.groups.clear();
         Ok(fixture)
     };
     for paranoid in [false, true] {
-        let healthy = load(paranoid)?.prepare(2500)?;
+        let healthy = load(paranoid)?.prepare()?;
         assert!(!healthy.candidate.setup.performances.is_empty());
         let mut fixture = load(paranoid)?;
-        let owner = native_key::<CharacterEntry>(&fixture.session, 1)?;
+        let owner = native_key::<CharacterEntry>(&fixture.source.session, 1)?;
         for row in &mut fixture.inputs.victory.ordinary {
             if row.character == owner {
                 row.unsupported_reason = Some(UNSUPPORTED.into());
             }
         }
-        let unsupported = fixture.prepare(2500);
+        let unsupported = fixture.prepare();
         if paranoid {
             let error = unsupported
                 .err()
@@ -119,7 +109,7 @@ fn declared_unsupported_victory_poses_keep_postures_but_missing_selected_media_i
             fixture.inputs.files.remove(path);
         }
         let error = fixture
-            .prepare(2500)
+            .prepare()
             .err()
             .context("missing selected victory unexpectedly prepared")?;
         let error = format!("{error:#}");
@@ -140,19 +130,20 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
     use resonance_battle::{Control, Side};
     const REGAL: usize = 7;
     const HEALER: u32 = 192;
-    let mut fixture = prepared_fixture_with_party(&[8], 2, &[(8, 176)], |party, session, _| {
-        party
-            .raise_level(session, REGAL, 38, None, || 7)
-            .map_err(anyhow::Error::msg)?;
-        let member = &mut party.members[REGAL];
-        let arte = native_key::<ArteEntry>(session, 176)?;
-        member.techniques = [arte.clone()].into();
-        member.set_active_shortcuts([Some(arte), None, None, None]);
-        member.experience = session.experience[39] - 1;
-        member.hp /= 2;
-        party.settings.battle_controls = [0; 4];
-        Ok(())
-    })?;
+    let mut installed = Installed::new(&[8], 2, &[(8, 176)])?;
+    let party = &mut installed.party;
+    let session = &installed.source.session;
+    party
+        .raise_level(session, REGAL, 38, None, || 7)
+        .map_err(anyhow::Error::msg)?;
+    let member = &mut party.members[REGAL];
+    let arte = native_key::<ArteEntry>(session, 176)?;
+    member.techniques = [arte.clone()].into();
+    member.set_active_shortcuts([Some(arte), None, None, None]);
+    member.experience = session.experience[39] - 1;
+    member.hp /= 2;
+    party.settings.battle_controls = [0; 4];
+    let mut fixture = installed.start()?;
     let session = &fixture.candidate.session;
     let healer = native_key::<ArteEntry>(session, HEALER)?;
     let healer_id = technique(session, HEALER)?;
@@ -198,14 +189,13 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
             result_updates += 1;
             let regal = &pending.party.members[REGAL];
             let current = (pending.party.gald, regal.experience);
-            assert_eq!(*awards.get_or_insert(current), current);
-            assert_eq!(pending.party.battles.total, before_battles + 1);
-            assert_eq!(regal.level, 39);
-            assert!(regal.techniques.contains(&healer));
-            assert!(regal.active_shortcuts().contains(&Some(healer.clone())));
-            assert_eq!(
-                fixture.battle.technique_is_current(actor, healer_id),
-                Some(false)
+            observe!("fixed advancement";
+                *awards.get_or_insert(current) => current;
+                pending.party.battles.total => before_battles + 1;
+                regal.level => 39;
+                regal.techniques.contains(&healer);
+                regal.active_shortcuts().contains(&Some(healer.clone()));
+                fixture.battle.technique_is_current(actor, healer_id) => Some(false);
             );
         }
         if frame.outcome.is_some() {
@@ -219,16 +209,12 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
     assert!(fixture.candidate.pending_results().unwrap().accepted);
     let session = fixture.candidate.session.clone();
     let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
-    assert_eq!(completed.result, BattleResult::Victory);
-    assert_eq!(
-        (
-            completed.party.gald,
-            completed.party.members[REGAL].experience
-        ),
-        awards.unwrap()
+    observe!("completed rewards";
+        completed.result => BattleResult::Victory;
+        (completed.party.gald, completed.party.members[REGAL].experience) => awards.unwrap();
+        completed.party.battles.total => before_battles + 1;
+        completed.party.items[&item] => before_items - 1;
     );
-    assert_eq!(completed.party.battles.total, before_battles + 1);
-    assert_eq!(completed.party.items[&item], before_items - 1);
     let techniques = completed.party.members[REGAL].techniques.clone();
     let shortcuts = completed.party.members[REGAL].active_shortcuts();
     let saved = super::test_support::commit_once(fixture.field, &session, completed)?;
@@ -242,10 +228,9 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
         .iter()
         .map(id)
         .collect::<Result<std::collections::BTreeSet<_>>>()?;
-    assert_eq!(next.battle.current_techniques(actor), Some(&expected));
-    assert_eq!(
-        next.candidate.party.members[REGAL].active_shortcuts(),
-        shortcuts
+    observe!("reloaded techniques";
+        next.battle.current_techniques(actor) => Some(&expected);
+        next.candidate.party.members[REGAL].active_shortcuts() => shortcuts;
     );
     for key in shortcuts.iter().flatten() {
         assert_eq!(
@@ -261,7 +246,7 @@ fn victory_commits_item_rewards_and_learned_techniques_once() -> Result<()> {
 fn scripted_reserve_battle_restores_field_settings_and_resumes_with_the_outcome() -> Result<()> {
     use crate::menu_fixture::character;
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
-    use symphonia_script::{Program, Width};
+    use symphonia_script::Width;
 
     let mut modules = resonance_script_content::modules();
     modules.insert(
@@ -305,21 +290,19 @@ fn scripted_reserve_battle_restores_field_settings_and_resumes_with_the_outcome(
         library: Some(test_support::native_library().clone()),
         ..Default::default()
     };
-    let idle = Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff])?;
     let mut runtime = EventRuntime::with_state(
-        Arc::new(idle),
+        crate::common::empty_program(),
         Arc::new(resources),
         world,
         Default::default(),
     )?;
     let unchanged = |world: &GameWorld| {
         let party = world.party.as_ref().unwrap();
-        assert_eq!(party.formation, initial.formation);
-        assert_eq!(party.field_leader, initial.field_leader);
-        assert_eq!(party.battle_rules, initial.battle_rules);
-        assert_eq!(
-            party.settings.battle_controls,
-            initial.settings.battle_controls
+        observe!("retained formation";
+            party.formation => initial.formation;
+            party.field_leader => initial.field_leader;
+            party.battle_rules => initial.battle_rules;
+            party.settings.battle_controls => initial.settings.battle_controls;
         );
     };
     runtime.start_authored(program.clone(), "bridge::run", &[])?;
@@ -349,13 +332,12 @@ fn scripted_reserve_battle_restores_field_settings_and_resumes_with_the_outcome(
     runtime.step()?;
     unchanged(&runtime.world);
     let party = runtime.world.party.as_ref().unwrap();
-    assert_eq!(party.gald, initial.gald + 10);
-    assert_eq!(
-        party.members[index].hp,
-        party.members[index].maximum_vitals()[0]
+    observe!("field return";
+        party.gald => initial.gald + 10;
+        party.members[index].hp => party.members[index].maximum_vitals()[0];
+        party.travel.named_flags.contains("test/tried");
+        runtime.memory().read(0x24, Width::S32).unwrap() => 0;
     );
-    assert!(party.travel.named_flags.contains("test/tried"));
-    assert_eq!(runtime.memory().read(0x24, Width::S32).unwrap(), 0);
 
     let task = runtime.start_authored(program.clone(), "bridge::run", &[])?;
     runtime.step()?;

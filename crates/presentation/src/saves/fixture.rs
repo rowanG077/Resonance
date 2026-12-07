@@ -8,27 +8,32 @@ pub fn prepare_checkpoint_fixture(
     output: &Path,
 ) -> Result<()> {
     ensure!(!output.exists(), "checkpoint fixture already exists");
-    let session = new_game::Session::capture_start(
-        library,
-        Some(checkpoint),
-        None,
-        &mut Default::default(),
-        Default::default(),
-        || false,
-    )?;
+    let bytes = field(library, checkpoint)?;
+    fs::File::create_new(output)?.write_all(&bytes)?;
+    Ok(())
+}
+
+pub(crate) fn field(
+    library: &resonance_content::library::Library,
+    checkpoint: FieldCheckpoint,
+) -> Result<Vec<u8>> {
+    let session = new_game::Session::start(library, Some(&checkpoint))?;
     let state = session.field().checkpoint()?;
+    let location = format!("Field {}", state.field);
+    encode(
+        "Oracle checkpoint",
+        &location,
+        SceneCheckpoint::Field(state),
+    )
+}
+
+pub(crate) fn encode(label: &str, location: &str, state: SceneCheckpoint) -> Result<Vec<u8>> {
     let header = Header {
         version: resonance_formats::save::VERSION,
-        label: "Oracle checkpoint".into(),
-        location: format!("Field {}", state.field),
-        played_ticks: state.played_ticks,
+        label: label.into(),
+        location: location.into(),
+        played_ticks: state.played_ticks(),
         saved_unix_seconds: 0,
     };
-    let bytes = resonance_formats::save::encode(&header, &SceneCheckpoint::Field(state))?;
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)?
-        .write_all(&bytes)?;
-    Ok(())
+    resonance_formats::save::encode(&header, &state)
 }

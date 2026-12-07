@@ -16,11 +16,9 @@ pub struct BlinkCycle {
 }
 impl BlinkCycle {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.frames.is_empty()
-                && self.frames.len() <= 1024
-                && self.frames.iter().all(|frame| *frame < 16),
-            "invalid eye blink animation"
+        requirements!("invalid eye blink animation" =>
+            !self.frames.is_empty(), self.frames.len() <= 1024,
+            self.frames.iter().all(|frame| *frame < 16)
         );
         Ok(())
     }
@@ -45,19 +43,16 @@ pub struct FlutterRecipe<Image = String> {
 impl<Image: AsRef<str>> FlutterRecipe<Image> {
     pub fn validate(&self) -> Result<()> {
         crate::validate_asset_path(self.texture.as_ref())?;
-        ensure!(
+        requirements!("invalid fluttering particle recipe" =>
             self.uv
                 .iter()
-                .all(|v| v.is_finite() && (0. ..=1.).contains(v))
-                && self.uv[0] < self.uv[2]
-                && self.uv[1] < self.uv[3]
-                && self.aspect_ratio.is_finite()
-                && self.aspect_ratio > 0.
-                && (1..=256).contains(&self.palette.len())
-                && [self.fall_speed, self.fall_variation, self.spin]
-                    .iter()
-                    .all(|v| v.is_finite()),
-            "invalid fluttering particle recipe"
+                .all(|v| v.is_finite() && (0. ..=1.).contains(v)),
+            self.uv[0] < self.uv[2], self.uv[1] < self.uv[3], self.aspect_ratio.is_finite(),
+            self.aspect_ratio > 0.,
+            (1..=256).contains(&self.palette.len()),
+            [self.fall_speed, self.fall_variation, self.spin]
+                .iter()
+                .all(|v| v.is_finite())
         );
         Ok(())
     }
@@ -118,11 +113,10 @@ impl crate::resources::Resource for Particle {
 
     fn validate(&self) -> Result<()> {
         self.sprite.validate()?;
-        ensure!(
+        requirements!("invalid particle motion" =>
             [self.gravity, self.spin, self.growth]
                 .into_iter()
-                .all(f32::is_finite),
-            "invalid particle motion"
+                .all(f32::is_finite)
         );
         Ok(())
     }
@@ -190,9 +184,10 @@ impl<Image: AsRef<str>> SpriteRecipe<Image> {
 
     pub fn validate(&self) -> Result<()> {
         crate::validate_asset_path(self.texture.as_ref())?;
-        ensure!(
-            self.frames.len() <= 126
-                && self.frames.iter().all(|frame| {
+        requirements! {
+            "invalid sprite animation" =>
+                self.frames.len() <= 126,
+                self.frames.iter().all(|frame| {
                     frame.ticks > 0
                         && frame.uv[0] < frame.uv[2]
                         && frame.uv[1] < frame.uv[3]
@@ -200,17 +195,13 @@ impl<Image: AsRef<str>> SpriteRecipe<Image> {
                             .uv
                             .iter()
                             .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
-                }),
-            "invalid sprite animation"
-        );
-        ensure!(
-            self.uv
-                .iter()
-                .all(|v| v.is_finite() && (0. ..=1.).contains(v))
-                && self.uv[0] < self.uv[2]
-                && self.uv[1] < self.uv[3],
-            "invalid effect UVs"
-        );
+                });
+            "invalid effect UVs" =>
+                self.uv
+                    .iter()
+                    .all(|v| v.is_finite() && (0. ..=1.).contains(v)),
+                self.uv[0] < self.uv[2], self.uv[1] < self.uv[3];
+        }
         Ok(())
     }
 }
@@ -260,26 +251,20 @@ impl<Image: AsRef<str>> FieldEffects<Image> {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.sprites.len() <= 256
-                && sprite::all().all(|id| self.sprites.contains_key(&id))
-                && self.palette.len() == FIELD_PALETTE_COLORS,
-            "invalid field effects"
-        );
-        ensure!(
-            self.rising_light_destination.iter().all(|v| v.is_finite()),
-            "invalid light destination"
-        );
+        requirements! {
+            "invalid field effects" =>
+                self.sprites.len() <= 256,
+                sprite::all().all(|id| self.sprites.contains_key(&id)),
+                self.palette.len() == FIELD_PALETTE_COLORS;
+            "invalid light destination" =>
+                self.rising_light_destination.iter().all(|v| v.is_finite());
+        }
         crate::validate_asset_path(self.emote_texture.as_ref())?;
         for frame in &self.emote_placements {
-            ensure!(
-                frame.uv.iter().all(|v| (0.0..=1.0).contains(v))
-                    && frame.uv[0] < frame.uv[2]
-                    && frame.uv[1] < frame.uv[3]
-                    && frame.rect.iter().all(|v| v.is_finite())
-                    && frame.rect[0] < frame.rect[2]
-                    && frame.rect[1] < frame.rect[3],
-                "invalid emote atlas placement"
+            requirements!("invalid emote atlas placement" =>
+                frame.uv.iter().all(|v| (0.0..=1.0).contains(v)), frame.uv[0] < frame.uv[2],
+                frame.uv[1] < frame.uv[3], frame.rect.iter().all(|v| v.is_finite()),
+                frame.rect[0] < frame.rect[2], frame.rect[1] < frame.rect[3]
             );
         }
         crate::validate_asset_path(self.status_texture.as_ref())?;
@@ -291,19 +276,16 @@ impl<Image: AsRef<str>> FieldEffects<Image> {
         {
             sprite.validate()?;
         }
-        ensure!(
-            self.refraction
-                .displacement
-                .iter()
-                .all(|v| v.is_finite() && v.abs() <= 256.),
-            "invalid refraction displacement"
-        );
-        ensure!(
-            !self.mouth_cycle.is_empty()
-                && self.mouth_cycle.len() <= 1024
-                && self.mouth_cycle.iter().all(|f| *f < 8),
-            "invalid mouth animation"
-        );
+        requirements! {
+            "invalid refraction displacement" =>
+                self.refraction
+                    .displacement
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= 256.);
+            "invalid mouth animation" =>
+                !self.mouth_cycle.is_empty(), self.mouth_cycle.len() <= 1024,
+                self.mouth_cycle.iter().all(|f| *f < 8);
+        }
         Ok(())
     }
 }

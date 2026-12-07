@@ -19,10 +19,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let mut art = layout::read(&source.executable, &mut atlas, library)?;
     atlas.commands(library, &mut art.commands)?;
     let portraits = source.package(&portraits)?;
-    ensure!(
-        portraits.len() == art.portraits.len(),
-        "battle portrait count changed"
-    );
+    requirements!("battle portrait count changed" => portraits.len() == art.portraits.len());
     for (index, name) in NATIVE_PARTY_NAMES.iter().enumerate() {
         let pixels = ui_images::read(source, portraits.name(index, "missing battle portrait")?)?;
         let pixels = portrait_expressions(&pixels)?;
@@ -135,89 +132,58 @@ fn captions(menu: &Menu<'_>) -> Result<Captions> {
         "%s   +%2d,%d%d" => ",",
         _ => bail!("unsupported battle result grade format"),
     };
-    Ok(Captions {
-        voice_subtitles: voice_subtitles(menu)?,
-        formation_default: hud(0)?,
-        formation_reverse: hud(1)?,
-        reserve: hud(4)?,
-        target: hud(6)?,
-        unknown_enemy: menu.caption(menu.directory(crate::monsters::CATEGORY_NAMES)?, 0)?,
-        cancel_orders: hud(7)?,
-        acquired_skill: text(0x7e4db0 + language * 8)?,
-        acquired_spell: text(0x7e4db4 + language * 8)?,
-        stole: text(0x7d28b0 + language * 20)?.trim_end().into(),
-        stolen_gald: text(0x7d28ac + language * 20)?,
-        compound_attack: text(0x7bdb5c + language * 8)?,
-        damage: hud(10)?,
-        hits: hud(11)?,
-        technical_smash: hud(14)?,
-        manual: control(0)?,
-        semi_auto: control(1)?,
-        auto: control(2)?,
-        tp: text(0x7dafcc + language * 8)?,
-        no_damage: smash(1)?,
-        aerial: smash(3)?,
-        summon: smash(4)?,
-        high_speed: smash(5)?,
-        consecutive: smash(6)?,
-        counter: smash(7)?,
-        skill: smash(8)?,
-        over_limit: pair(0x7e4c10 + language * 40)?,
-        guard_break: status(0)?,
-        status_effect: status(1)?,
-        level_up: status(5)?,
-        item_effect: status(6)?,
-        ex_skill: status(7)?,
-        status_down: status(10)?,
-        status_cancel: pair(0x7e4c1c + language * 40)?,
-        new_ex_skill: status(11)?,
-        magic_effect: status(12)?,
-        ability_failed: pair(0x7a5810 + language * 12)?,
-        revival_effect: pair(0x869f74 + language * 8)?,
-        drain_hp: announcement(-22)?,
-        drain_tp: announcement(-20)?,
-        recover_down: announcement(-18)?,
-        attack_up: announcement(0)?,
-        defense_up: announcement(6)?,
-        speed_up: announcement(21)?,
-        accuracy_up: announcement(27)?,
-        status_set: announcement(30)?,
-        magic_attack_up: announcement(33)?,
-        magic_defense_up: announcement(39)?,
-        status_up: announcement(42)?,
-        // The original English summon labels use shorter stat names.
-        summon_accuracy_up: announcement(27)?,
-        summon_magic_up: announcement(33)?,
-        max_hp: result(0)?,
-        max_tp: result(1)?,
-        bonus_experience: result(2)?,
-        bonus_gald: result(3)?,
-        learned_technique: result(4)?,
-        earned_title: result(5)?,
-        compound_ex: result(6)?,
-        cook_prompt: result(7)?,
-        experience: result(8)?,
-        bonus: result(10)?,
-        maximum_combo,
-        gald: result(15)?,
-        time: result(17)?,
-        grade: result(19)?,
-        decimal_separator: decimal_separator.into(),
-        items_found: result(22)?,
-        cooking: result(23)?,
-        info: result(25)?,
-        cooked: result(26)?,
-        cooking_failed: result(27)?,
-    })
+    let voice_subtitles = voice_subtitles(menu)?;
+    let unknown = |index| menu.caption(menu.directory(crate::monsters::CATEGORY_NAMES)?, index);
+    let stolen = |at| -> Result<_> { Ok(text(at)?.trim_end().to_owned()) };
+    Ok(crate::battle_party_native::columns! { Captions {
+        read hud => { formation_default: 0, formation_reverse: 1, reserve: 4, target: 6 };
+        read unknown => { unknown_enemy: 0 };
+        read hud => { cancel_orders: 7 };
+        read text => {
+            acquired_skill: 0x7e4db0 + language * 8, acquired_spell: 0x7e4db4 + language * 8,
+        };
+        read stolen => { stole: 0x7d28b0 + language * 20 };
+        read text => {
+            stolen_gald: 0x7d28ac + language * 20, compound_attack: 0x7bdb5c + language * 8,
+        };
+        read hud => { damage: 10, hits: 11, technical_smash: 14 };
+        read control => { manual: 0, semi_auto: 1, auto: 2 };
+        read text => { tp: 0x7dafcc + language * 8 };
+        read smash => {
+            no_damage: 1, aerial: 3, summon: 4, high_speed: 5, consecutive: 6, counter: 7, skill: 8,
+        };
+        read pair => { over_limit: 0x7e4c10 + language * 40 };
+        read status => {
+            guard_break: 0, status_effect: 1, level_up: 5, item_effect: 6, ex_skill: 7,
+            status_down: 10,
+        };
+        read pair => { status_cancel: 0x7e4c1c + language * 40 };
+        read status => { new_ex_skill: 11, magic_effect: 12 };
+        read pair => {
+            ability_failed: 0x7a5810 + language * 12, revival_effect: 0x869f74 + language * 8,
+        };
+        read announcement => {
+            drain_hp: -22, drain_tp: -20, recover_down: -18, attack_up: 0, defense_up: 6,
+            speed_up: 21, accuracy_up: 27, status_set: 30, magic_attack_up: 33,
+            magic_defense_up: 39, status_up: 42,
+            // The original English summon labels use shorter stat names.
+            summon_accuracy_up: 27, summon_magic_up: 33,
+        };
+        read result => {
+            max_hp: 0, max_tp: 1, bonus_experience: 2, bonus_gald: 3, learned_technique: 4,
+            earned_title: 5, compound_ex: 6, cook_prompt: 7, experience: 8, bonus: 10,
+            gald: 15, time: 17, grade: 19, items_found: 22, cooking: 23, info: 25,
+            cooked: 26, cooking_failed: 27,
+        };
+    } with {
+        voice_subtitles, maximum_combo, decimal_separator: decimal_separator.into(),
+    } })
 }
 
 /// Rows select expressions. The second column is a grayscale copy of the
 /// first; the shared HUD already applies petrification when drawing.
 fn portrait_expressions(sheet: &RgbaImage) -> Result<RgbaImage> {
-    ensure!(
-        sheet.dimensions() == (256, 512),
-        "unexpected battle portrait sheet"
-    );
+    requirements!("unexpected battle portrait sheet" => sheet.dimensions() == (256, 512));
     Ok(imageops::crop_imm(sheet, 0, 0, 128, 512).to_image())
 }
 

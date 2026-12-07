@@ -85,32 +85,32 @@ fn inventory<'a>(host: &'a Host<'_>) -> Reply<&'a Menu> {
 }
 
 fn field_action(menu: &Menu, id: u16, transforming: bool) -> Reply<(bool, i32, Use, i32)> {
-    let crate::menu::Resources { data, session, .. } = menu.resources.as_deref().unwrap();
+    let data = menu.data();
     let key = item_key(data, id.into())?;
     let item = &data.items[key];
-    let rules = &session.items;
     let action = match item.field_use {
-        Some(ItemUse::Recover { party: true, .. }) => {
-            if menu.party().can_use_group_item(data, key) {
-                Use::Group
-            } else {
-                Use::None
-            }
+        Some(ItemUse::Recover { party: true, .. })
+            if menu.party().can_use_group_item(data, key) =>
+        {
+            Use::Group
         }
+        Some(ItemUse::Recover { party: true, .. }) => Use::None,
         Some(ItemUse::Transform) => Use::Transform,
-        Some(ItemUse::EncounterRate { rate: 1 }) => Use::HolyAura,
+        Some(ItemUse::EncounterRate {
+            aura: resonance_content::items::EncounterAura::Holy,
+        }) => Use::HolyAura,
         Some(ItemUse::EncounterRate { .. }) => Use::DarkAura,
         Some(_) => Use::Single,
-        None if rules.get(key).and_then(|r| r.equipment_kind).is_some() => Use::Equipment,
+        None if item.equipment_kind().is_some() => Use::Equipment,
         None => Use::None,
     };
     // The target may be at its stack limit. The party rechecks on confirmation.
     let result = if transforming {
         let result = item.transforms_to.as_ref();
         let key = result.ok_or("invalid transformation source")?;
-        let rule = rules.get(key).ok_or("unknown transformation result")?;
+        let rule = data.items.get(key).ok_or("unknown transformation result")?;
         let party = menu.party();
-        if party.items.get(key).copied().unwrap_or(0) >= party.item_limit(rule) {
+        if party.item_count(key) >= party.item_limit(rule) {
             -1
         } else {
             data.item_ui_handle(key).script()?.into()
@@ -158,11 +158,11 @@ fn destination(
 ) -> Reply<Option<Page>> {
     h.require_page(h.menu.page() == Page::Items)?;
     inventory(h)?;
-    h.require_update()?;
+    h.updating()?;
     let menu = &mut h.menu;
     let resources = menu.resources.as_ref().unwrap();
-    let key = item_key(&resources.data, id)?;
-    let view = resources.data.items[key]
+    let key = item_key(&resources.session.rules, id)?;
+    let view = resources.session.rules.items[key]
         .view
         .filter(|&view| {
             requested.is_none_or(|tag| tag == link(view)) && menu.party().items.contains_key(key)
@@ -180,13 +180,49 @@ fn destination(
     })
 }
 
-fn transaction(
-    host: &mut Host<'_>,
-    apply: impl FnOnce(&mut Menu) -> Reply<Option<ServiceCue>>,
-) -> Reply {
+// All three orders re-resolve the submitted handles against the current
+// checkpoint. No order keeps a borrow of a row after the list changes.
+enum Order {
+    Apply(i32, usize),
+    Discard(i32),
+    Transform(i32, i32),
+}
+use Order::*;
+
+impl Order {
+    fn apply(self, menu: &mut Menu) -> Reply<Option<ServiceCue>> {
+        let resources = menu.resources.as_ref().unwrap();
+        let (data, session) = (&resources.session.rules, &resources.session);
+        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        let changed = match self {
+            Transform(bottle, ingredient) => {
+                let (bottle, id) = (handle(bottle)?, handle(ingredient)?);
+                let bottle = data.item_ui_key(bottle).ok_or("unknown bottle")?;
+                let key = data.item_ui_key(id).ok_or("unknown ingredient")?;
+                party.transform_item(session, bottle, key)?
+            }
+            Discard(id) => {
+                let key = item_key(data, id)?;
+                data.items[key].price != 0
+                    && party.items.contains_key(key)
+                    && party.change_item(session, key, -1)?
+            }
+            Apply(id, index) => {
+                let id = handle(id)?;
+                let owner = party.formation.get(index).ok_or("invalid item target")?;
+                let target = party.member_index(owner)?;
+                let key = data.item_ui_key(id).ok_or("unknown inventory item")?;
+                return party.use_item(session, key, target);
+            }
+        };
+        Ok(changed.then_some(ServiceCue::Confirm))
+    }
+}
+
+fn transaction(host: &mut Host<'_>, order: Order) -> Reply {
     inventory(host)?;
     let menu = host.stage_service(Service::Items)?;
-    let cue = match apply(menu) {
+    let cue = match order.apply(menu) {
         Ok(Some(cue)) => {
             menu.party_changed = true;
             cue
@@ -206,7 +242,7 @@ fn check_text(
     context: &str,
     check: impl FnOnce(&MenuData) -> anyhow::Result<()>,
 ) -> Reply {
-    host.require_writable()?;
+    host.writable()?;
     let data = inventory(host)?.data();
     if let Err(error) = check(data) {
         host.menu.report_failure(context, error);
@@ -238,8 +274,7 @@ menu_reads! {
         color = *color,
     };
     // The battle inventory has a catalogue even without a field session or party.
-    items::info(item_id) => |h, t| {
-        let data = h.text_data()?;
+    items::info(item_id) => |data = text_data(), t| {
         let id = handle(item_id)?;
         let category = data.item_ui(id).ok_or("unknown item UI handle")?.category;
         let text = data.item_ui_text(id).script()?;
@@ -255,8 +290,8 @@ menu_reads! {
         let data = h.data()?;
         let key = item_key(data, item_id)?;
         let session = h.session()?;
-        let rule = session.items.get(key).ok_or("missing equipment rules")?;
-        let kind = rule.equipment_kind;
+        let item = &data.items[key];
+        let kind = item.equipment_kind();
         let (allowed, wearing, slot, replaced) = if let Some(kind) = kind
             && let Some(member) = resolve_wearer(h, wearer)?
         {
@@ -264,13 +299,12 @@ menu_reads! {
             let wearing = member.equipment.iter().flatten().any(|k| k == key)
                 || member.narikiri_doll.as_ref() == Some(key);
             let replaced = optional_id(data, member.equipped(slot))?;
-            (rule.allowed_characters.contains(&member.character), wearing, slot as i32, replaced)
+            (item.characters.contains(&member.character), wearing, slot as i32, replaced)
         } else {
             (false, false, -1, 0)
         };
         // A grid compares the same weapon against the whole formation. Only
         // distinct slash/thrust values ever need a scan of the form catalogue.
-        let item = &data.items[key];
         let mut split = item.category == ItemCategory::DualBlades;
         if !split && kind.is_some() && equipment::has_distinct_thrust(item) {
             split = battle_forms.unwrap_or_else(|| equipment::has_battle_forms(session));
@@ -297,12 +331,12 @@ menu_reads! {
         Ok(NativeResult::Resource(resonance_events::ResourceLibrary::asset(item_key(h.text_data()?, item_id)?)))
     };
     items::id(item: gameplay::ITEM) -> I32 => values |h| {
-        let key = h.game_key::<resonance_content::items::Entry>(item)?;
+        let key = game_key::<resonance_content::items::Entry>(item)?;
         h.text_data()?.item_ui_handle(&key).script()?
     };
     items::owned(item_id) -> I32 => |h| {
         let key = item_key(h.data()?, item_id)?;
-        h.party()?.items.get(key).copied().unwrap_or(0)
+        h.party()?.item_count(key)
     };
 }
 
@@ -313,16 +347,17 @@ menu_api! {
     items::open(item_id, target_slot: usize) => |h| {
         let page = destination(h, item_id, target_slot, None)?
             .ok_or("item page unavailable")?;
-        h.navigate(Transition::Show(Key::new(page.screen()).unwrap(), Some(page)))?;
+        let key = Key::new(page.screen()).unwrap();
+        h.navigate(Transition::Visit(key, Entry::Subview(Some(page)), None))?;
     };
     items::apply(item_id, target_slot: usize) -> I32 => |h| {
-        transaction(h, |menu| menu.apply_item(handle(item_id)?, target_slot))
+        transaction(h, Apply(item_id, target_slot))
     };
     items::discard(item_id) -> I32 => |h| {
-        transaction(h, |menu| menu.discard_item(handle(item_id)?))
+        transaction(h, Discard(item_id))
     };
     items::transform(bottle_id, ingredient_id) -> I32 => |h| {
-        transaction(h, |menu| menu.transform_item(handle(bottle_id)?, handle(ingredient_id)?))
+        transaction(h, Transform(bottle_id,ingredient_id))
     };
     items::check_notice(caption: [paint::CAPTION], item_id) -> Bool => values |h| {
         reject!(caption[0].as_scalar()? != 0, "item notices require a caption key");
@@ -345,8 +380,8 @@ menu_api! {
     items::check_prompt(prompt: PROMPT) -> Bool => |h| {
         check_text(h, "Item prompt unavailable", |data| {
             match prompt {
-                0 => data.item_group_prompt()?,
-                1 => data.item_bottle_count()?,
+                0 => { data.item_group_prompt()?; }
+                1 => { data.item_bottle_count()?; }
                 _ => anyhow::bail!("unknown item prompt"),
             };
             Ok(())
@@ -376,45 +411,44 @@ mod tests {
             }
             if update(ui::action()) {"#,
         )?;
-        let (session, mut data, mut party) = fixture();
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         data.items[&item(2)].price = 10;
         party.items.insert(item(2), 2);
         party.recent_items = vec![item(2)];
-        let mut menu = field_menu(Page::Items, (session, data, party), Some(Arc::new(scripts)));
+        let mut menu = field_menu(Page::Items, (session, party), Some(Arc::new(scripts)));
         menu.prime_page()?;
-        assert_eq!(
-            menu.step(Default::default()),
-            Some(ServiceCue::Confirm.raw())
+        observe!("inventory confirmation";
+            menu.step(Default::default()) => Some(ServiceCue::Confirm.raw());
+            !menu.party().items.contains_key(&item(2));
         );
-        assert!(!menu.party().items.contains_key(&item(2)));
         Ok(())
     }
 
     #[test]
     fn transactions_recheck_ownership_price_and_transformation_rules() {
-        let (session, mut data, mut party) = fixture();
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         data.items[&item(2)].price = 10;
         data.items[&item(3)].field_use = Some(ItemUse::Transform);
         data.items[&item(4)].transforms_to = Some(item(5));
         party.items = (2..=5).map(|id| (item(id), 1)).collect();
         let [weapon, bottle, ingredient] =
-            [2, 3, 4].map(|id| data.item_ui_handle(&item(id)).unwrap());
-        let mut menu = field_menu(Page::Items, (session, data, party), None);
+            [2, 3, 4].map(|id| i32::from(data.item_ui_handle(&item(id)).unwrap()));
+        let mut menu = field_menu(Page::Items, (session, party), None);
         let before = menu.party().items.clone();
-        assert_eq!(menu.discard_item(bottle).unwrap(), None);
-        assert!(menu.apply_item(weapon, usize::MAX).is_err());
-        assert_eq!(menu.transform_item(weapon, ingredient).unwrap(), None);
-        assert_eq!(menu.transform_item(bottle, weapon).unwrap(), None);
-        assert_eq!(menu.party().items, before);
-
-        assert_eq!(
-            menu.discard_item(weapon).unwrap(),
-            Some(ServiceCue::Confirm)
+        run_steps!(|order: Order| order.apply(&mut menu).unwrap();
+            [Discard(bottle) => None];
+            [] Apply(weapon, usize::MAX).apply(&mut menu).is_err();
+            [Transform(weapon, ingredient) => None, Transform(bottle, weapon) => None]
+                menu.party().items => before;
+            [Discard(weapon) => Some(ServiceCue::Confirm)];
+            [Discard(weapon) => None, Apply(weapon, 0) => None];
         );
-        assert_eq!(menu.discard_item(weapon).unwrap(), None);
-        assert_eq!(menu.apply_item(weapon, 0).unwrap(), None);
         menu.party_mut().items.remove(&item(3));
-        assert_eq!(menu.transform_item(bottle, ingredient).unwrap(), None);
-        assert!(menu.party().items.contains_key(&item(4)));
+        observe!("invalid transform";
+            Transform(bottle, ingredient).apply(&mut menu).unwrap() => None;
+            menu.party().items.contains_key(&item(4));
+        );
     }
 }

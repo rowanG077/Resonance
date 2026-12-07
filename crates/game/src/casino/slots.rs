@@ -57,60 +57,37 @@ pub enum SlotPhase {
     Payout,
 }
 
-#[derive(Clone, Debug)]
-pub struct Slots {
-    pub phase: SlotPhase,
-    pub age: u16,
-    pub unit: u32,
-    pub bet: u32,
-    pub lines: usize,
-    pub stopped: usize,
-    pub wins: [u32; 5],
-    pub payout: u32,
-    pub winning_line: Option<usize>,
-    machine: usize,
-    strips: [Strip; 3],
-    angle: [u16; 3],
-    speed: [u16; 3],
-    target: [usize; 3],
-    stop_after: u16,
-    jackpots: [u32; 2],
-    bonus: u8,
-    bonus_spins: u8,
-    special: bool,
-}
-
-impl Slots {
-    pub(super) fn new(unit: u32) -> Self {
-        let machine = match unit {
+resonance_events::scene_state! {
+    #[derive(Clone, Debug)]
+    pub struct Slots {
+        pub phase: SlotPhase = Bet,
+        pub age: u16,
+        pub unit: u32 = unit,
+        pub bet: u32,
+        pub lines: usize,
+        pub stopped: usize = 3,
+        pub wins: [u32; 5],
+        pub payout: u32,
+        pub winning_line: Option<usize>,
+        machine: usize = match unit {
             1 => 0,
             10 => 1,
             100 => 2,
             _ => unreachable!("unknown Altamira machine"),
-        };
-        Self {
-            phase: Bet,
-            age: 0,
-            unit,
-            bet: 0,
-            lines: 0,
-            stopped: 3,
-            wins: [0; 5],
-            payout: 0,
-            winning_line: None,
-            machine,
-            strips: STRIPS[machine],
-            angle: [0; 3],
-            speed: [0; 3],
-            target: [0; 3],
-            stop_after: 0,
-            jackpots: [0; 2],
-            bonus: 0,
-            bonus_spins: 0,
-            special: false,
-        }
+        },
+        angle: [u16; 3],
+        speed: [u16; 3],
+        target: [usize; 3],
+        stop_after: u16,
+        jackpots: [u32; 2],
+        /// Jackpot index and boosted spins remaining, only while the boost is live.
+        bonus: Option<(usize, u8)>,
+        special: Option<[Strip; 3]>,
     }
+    pub(super) fn new(unit: u32) -> Self;
+}
 
+impl Slots {
     /// Test prizes in descending order, ending with any gel in the first
     /// position. Missing all eight prizes gives a blank spin.
     fn draw_prize(&mut self, leader: PartyCharacterId, random: &mut Random) -> usize {
@@ -119,10 +96,10 @@ impl Slots {
             [402, 356, 128, 64, 32, 24, 16, 10],
             [489, 401, 128, 64, 64, 48, 32, 32],
         ][self.machine];
-        if self.bonus_spins > 0 {
+        if let Some((bonus, _)) = self.bonus {
             let boosted = [[128, 256, 64], [80, 128, 48]];
-            odds[..2].fill(boosted[self.bonus as usize][self.machine]);
-            if self.bonus == 1 && self.machine == 0 {
+            odds[..2].fill(boosted[bonus][self.machine]);
+            if bonus == 1 && self.machine == 0 {
                 odds[2] = 64;
             }
         }
@@ -139,35 +116,34 @@ impl Slots {
                 random.next_u32() % 8192 < 8192 / divisor as u32
             })
             .unwrap_or(8);
-        self.special = false;
+        self.special = None;
         if prize < 2 {
             self.jackpots[prize] += 1;
-            if self.bonus_spins == 0 {
-                self.bonus = prize as u8;
-                self.bonus_spins = if prize == 0 { 50 } else { 20 };
-                self.special =
-                    random.next_u32().is_multiple_of(32) || self.jackpots[0] == self.jackpots[1];
+            if self.bonus.is_none() {
+                self.bonus = Some((prize, [50, 20][prize]));
+                if random.next_u32().is_multiple_of(32) || self.jackpots[0] == self.jackpots[1] {
+                    // The alternate jackpot strips contain either all BARs/sevens
+                    // or two jackpot symbols for every gel.
+                    self.special = Some(std::array::from_fn(|_| {
+                        let mut strip = [prize as u8; 21];
+                        if random.next_u32() % 3 != 1 {
+                            for symbol in strip.iter_mut().skip(1).step_by(3) {
+                                *symbol = GEL;
+                            }
+                        }
+                        strip
+                    }));
+                }
             }
         }
-        self.bonus_spins = self.bonus_spins.saturating_sub(1);
+        self.bonus = self
+            .bonus
+            .and_then(|(id, spins)| (spins > 1).then_some((id, spins - 1)));
         prize
     }
 
     fn spin(&mut self, leader: PartyCharacterId, random: &mut Random) -> Cue {
         let prize = self.draw_prize(leader, random);
-        self.strips = STRIPS[self.machine];
-        if self.special {
-            // The alternate jackpot strips contain either all BARs/sevens
-            // or two jackpot symbols for every gel.
-            for strip in &mut self.strips {
-                strip.fill(prize as u8);
-                if random.next_u32() % 3 != 1 {
-                    for i in (1..21).step_by(3) {
-                        strip[i] = GEL;
-                    }
-                }
-            }
-        }
         let line = if prize == 8 {
             0
         } else {
@@ -209,10 +185,10 @@ impl Slots {
                 (self.angle[column] as f32 + fraction * self.speed[column] as f32) * 21. / 65536.;
             (21 - position.floor() as usize % 21, position.fract())
         };
-        let strip = if self.special && self.phase == Spin && self.age < 16 {
+        let strip = if self.phase == Spin && self.age < 16 {
             &STRIPS[self.machine][column]
         } else {
-            &self.strips[column]
+            self.strip(column)
         };
         (
             std::array::from_fn(|i| ART[strip[(center + 19 + i) % 21] as usize]),
@@ -235,31 +211,31 @@ impl Slots {
         let column = self.stopped;
         let target = 0u16.wrapping_sub(self.target[column] as u16 * 0xc30);
         let distance = self.angle[column].wrapping_sub(target) as i16;
-        let stopped = self.age >= self.stop_after && distance.unsigned_abs() <= 0x200;
-        if stopped {
-            self.speed[column] = 0;
-            self.angle[column] = target;
-            self.stopped += 1;
-            self.stop_after = (self.age + 15).max((self.stopped as u16 + 1) * 45);
+        if self.age < self.stop_after || distance.unsigned_abs() > 0x200 {
+            return match self.age {
+                15 => Some(Cue::Roll),
+                16 if self.special.is_some() => Some(Cue::BonusSpin),
+                _ => None,
+            };
         }
+        self.speed[column] = 0;
+        self.angle[column] = target;
+        self.stopped += 1;
+        self.stop_after = (self.age + 15).max((self.stopped as u16 + 1) * 45);
         if self.stopped == 3 {
             self.age = 0;
             self.phase = Payout;
             self.score();
         }
-        if stopped {
-            Some(Cue::Reel)
-        } else if self.age == 15 {
-            Some(Cue::Roll)
-        } else if self.age == 16 && self.special {
-            Some(Cue::BonusSpin)
-        } else {
-            None
-        }
+        Some(Cue::Reel)
+    }
+
+    fn strip(&self, column: usize) -> &Strip {
+        &self.special.as_ref().unwrap_or(&STRIPS[self.machine])[column]
     }
 
     fn symbol(&self, column: usize, center: usize, row: usize) -> u8 {
-        self.strips[column][(center + row + 20) % 21]
+        self.strip(column)[(center + row + 20) % 21]
     }
 
     fn score(&mut self) {

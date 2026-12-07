@@ -1,161 +1,154 @@
 //! Readable original-VM source, matching binary export and lossless assembly.
-use crate::{Error, io_error};
+use crate::{SourceTree, reject_symlinks};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use std::{
     fs,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
-use symphonia_script::scenario::{self, BINARY_LIMIT};
-use symphonia_script_compiler::scenario::Source;
+use symphonia_script::{
+    message::TextEncoding,
+    scenario::{self, BINARY_LIMIT},
+};
+use symphonia_script_compiler::scenario::{Context, Definitions, Source, decompile};
 
-pub(crate) const USAGE: &str = "symphonia-script scenario decompile INPUT.ssb OUTPUT.sym [--assets ROOT] [--utf8]\n       symphonia-script scenario compile INPUT.sym OUTPUT.ssb [--assets ROOT] [--messages FILE]\n       symphonia-script scenario disassemble INPUT.ssb OUTPUT.ssasm\n       symphonia-script scenario assemble INPUT.ssasm OUTPUT.ssb";
 const SOURCE_LIMIT: usize = 64 * 1024 * 1024;
 
-fn usage() -> Error {
-    Error::Usage(format!("usage: {USAGE}"))
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Operation {
+    Disassemble,
+    Assemble,
+    Decompile,
+    Compile,
 }
 
-pub(crate) fn run(
-    args: impl Iterator<Item = String>,
-    output: &mut impl Write,
-) -> Result<(), Error> {
-    let args = args.collect::<Vec<_>>();
-    let [command, input, target, options @ ..] = args.as_slice() else {
-        return Err(usage());
-    };
-    let mut assets = None;
-    let mut messages = None;
-    let mut utf8 = false;
-    let mut options = options.iter();
-    while let Some(flag) = options.next() {
-        match flag.as_str() {
-            "--assets" if assets.is_none() => {
-                assets = Some(options.next().ok_or_else(usage)?);
-            }
-            "--messages" if command == "compile" && messages.is_none() => {
-                messages = Some(Path::new(options.next().ok_or_else(usage)?));
-            }
-            "--utf8" if command == "decompile" && !utf8 => utf8 = true,
-            _ => return Err(usage()),
-        }
-    }
-    let input = Path::new(input);
-    let target = Path::new(target);
-    crate::source::reject_symlinks(target)?;
-    let (input_extension, output_extension, limit) = match command.as_str() {
-        "disassemble" => ("ssb", "ssasm", BINARY_LIMIT),
-        "assemble" => ("ssasm", "ssb", SOURCE_LIMIT),
-        "decompile" => ("ssb", "sym", BINARY_LIMIT),
-        "compile" => ("sym", "ssb", SOURCE_LIMIT),
-        _ => return Err(usage()),
-    };
-    if !input
-        .extension()
-        .is_some_and(|extension| extension == input_extension)
-        || !target
-            .extension()
-            .is_some_and(|extension| extension == output_extension)
-    {
-        return Err(Error::Usage(format!(
-            "expected .{input_extension} input and .{output_extension} output\nusage: {USAGE}"
-        )));
-    }
-    let invalid = |message: String| Error::Scenario {
-        path: input.into(),
-        message,
-    };
-    let (encoded, diagnostics) = if command == "decompile" || command == "compile" {
-        use symphonia_script_compiler::scenario::Definitions;
-        let definitions = match assets {
-            Some(root) => Definitions::from_sources(&crate::SourceTree::load(
-                Path::new(root).join("scripts"),
-            )?),
-            None => Definitions::from_sources(&resonance_script_content::modules()),
-        }?;
-        let encoded = if command == "decompile" {
-            let bytes = read_input(input, limit)?;
-            let context = assets
-                .and_then(|root| {
-                    let root = fs::canonicalize(root).ok()?;
-                    let input = fs::canonicalize(input).ok()?;
-                    input
-                        .strip_prefix(root)
-                        .ok()
-                        .map(symphonia_script_compiler::scenario::Context::from_path)
-                })
-                .unwrap_or_else(|| symphonia_script_compiler::scenario::Context::from_path(input));
-            let decompile = if utf8 {
-                symphonia_script_compiler::scenario::decompile_utf8_with_context
-            } else {
-                symphonia_script_compiler::scenario::decompile_with_context
-            };
-            decompile(&bytes, &definitions, context)?
-                .source
-                .into_bytes()
-        } else {
-            read_scenario(input, assets.map(Path::new), messages)?.compile(&definitions)?
+#[derive(clap::Args)]
+pub struct Scenario {
+    operation: Operation,
+    input: PathBuf,
+    target: PathBuf,
+    #[arg(long)]
+    assets: Option<PathBuf>,
+    /// Translation table for compile.
+    #[arg(long)]
+    messages: Option<PathBuf>,
+    /// Decode UTF-8 text during decompile.
+    #[arg(long)]
+    utf8: bool,
+}
+
+impl Scenario {
+    pub fn run(&self) -> Result<()> {
+        use Operation::*;
+        let input = &self.input;
+        let target = &self.target;
+        let assets = self.assets.as_deref();
+        ensure!(
+            !self.utf8 || self.operation == Decompile,
+            "--utf8 requires decompile"
+        );
+        ensure!(
+            self.messages.is_none() || self.operation == Compile,
+            "--messages requires compile"
+        );
+        reject_symlinks(target)?;
+        let (from, to) = match self.operation {
+            Disassemble => ("ssb", "ssasm"),
+            Assemble => ("ssasm", "ssb"),
+            Decompile => ("ssb", "sym"),
+            Compile => ("sym", "ssb"),
         };
-        (encoded, Vec::new())
-    } else if command == "disassemble" {
-        let bytes = read_input(input, limit)?;
-        let (listing, analysis) =
-            scenario::disassemble(&bytes).map_err(|error| invalid(error.to_string()))?;
-        if listing.len() > SOURCE_LIMIT {
-            return Err(invalid("assembly exceeds source size limit".into()));
+        ensure!(
+            input.extension() == Some(from.as_ref()) && target.extension() == Some(to.as_ref()),
+            "expected .{from} input and .{to} output"
+        );
+        let definitions = || match assets {
+            Some(root) => Ok::<_, anyhow::Error>(Definitions::from_sources(&SourceTree::load(
+                root.join("scripts"),
+            )?)?),
+            None => Ok(Definitions::from_sources(
+                &resonance_script_content::modules(),
+            )?),
+        };
+        let mut diagnostics = Vec::new();
+        let path = || format!("scenario {}", input.display());
+        let encoded = match self.operation {
+            Compile => {
+                read_scenario(input, assets, self.messages.as_deref())?
+                    .compile(&definitions()?)?
+                    .0
+            }
+            Decompile => {
+                let bytes = read_input(input, BINARY_LIMIT)?;
+                let context = assets
+                    .and_then(|root| {
+                        let root = fs::canonicalize(root).ok()?;
+                        let input = fs::canonicalize(input).ok()?;
+                        input.strip_prefix(root).ok().map(Context::from_path)
+                    })
+                    .unwrap_or_else(|| Context::from_path(input));
+                let encoding = if self.utf8 {
+                    TextEncoding::Utf8
+                } else {
+                    TextEncoding::ShiftJis
+                };
+                decompile(&bytes, &definitions()?, context, encoding)?
+                    .source
+                    .into_bytes()
+            }
+            Disassemble => {
+                let bytes = read_input(input, BINARY_LIMIT)?;
+                let (listing, analysis) = scenario::disassemble(&bytes).with_context(path)?;
+                ensure!(
+                    listing.len() <= SOURCE_LIMIT,
+                    "{}: assembly exceeds source size limit",
+                    input.display()
+                );
+                ensure!(
+                    scenario::assemble(&listing).with_context(path)? == bytes,
+                    "{}: disassembly did not preserve every input byte",
+                    input.display()
+                );
+                diagnostics = analysis.diagnostics;
+                listing.into_bytes()
+            }
+            Assemble => {
+                let bytes = read_input(input, SOURCE_LIMIT)?;
+                let source = std::str::from_utf8(&bytes).with_context(path)?;
+                let encoded = scenario::assemble(source).with_context(path)?;
+                // Check the VM admission contract before replacing a runnable file.
+                diagnostics = scenario::Analysis::decode(&encoded)
+                    .with_context(path)?
+                    .diagnostics;
+                encoded
+            }
+        };
+        let limit = if to == "ssb" {
+            BINARY_LIMIT
+        } else {
+            SOURCE_LIMIT
+        };
+        ensure!(
+            encoded.len() <= limit,
+            "{}: output exceeds {limit} bytes",
+            input.display()
+        );
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).with_context(|| parent.display().to_string())?;
+        let path = || target.display().to_string();
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).with_context(path)?;
+        temporary.write_all(&encoded).with_context(path)?;
+        temporary.as_file().sync_all().with_context(path)?;
+        temporary.persist(target).with_context(path)?;
+        println!("Wrote {} ({} bytes)", target.display(), encoded.len());
+        for d in diagnostics {
+            println!("{:?}: {}: {}", d.severity, d.code, d.message);
         }
-        let restored = scenario::assemble(&listing).map_err(|error| invalid(error.to_string()))?;
-        if restored != bytes {
-            return Err(invalid(
-                "disassembly did not preserve every input byte".into(),
-            ));
-        }
-        (listing.into_bytes(), analysis.diagnostics)
-    } else {
-        let bytes = read_input(input, limit)?;
-        let source = std::str::from_utf8(&bytes).map_err(|error| invalid(error.to_string()))?;
-        let encoded = scenario::assemble(source).map_err(|error| invalid(error.to_string()))?;
-        if encoded.len() > BINARY_LIMIT {
-            return Err(invalid("assembled scenario exceeds 4 MiB".into()));
-        }
-        // Use the actual VM admission contract before replacing a runnable file.
-        let analysis =
-            scenario::Analysis::decode(&encoded).map_err(|error| invalid(error.to_string()))?;
-        (encoded, analysis.diagnostics)
-    };
-    let output_limit = if output_extension == "ssb" {
-        BINARY_LIMIT
-    } else {
-        SOURCE_LIMIT
-    };
-    if encoded.len() > output_limit {
-        return Err(invalid(format!("output exceeds {output_limit} bytes")));
+        Ok(())
     }
-    let parent = target
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(io_error(parent))?;
-    let write_error = io_error(target);
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(&write_error)?;
-    temporary.write_all(&encoded).map_err(&write_error)?;
-    temporary.as_file().sync_all().map_err(&write_error)?;
-    temporary
-        .persist(target)
-        .map_err(|error| write_error(error.error))?;
-    writeln!(
-        output,
-        "Wrote {} ({} bytes)",
-        target.display(),
-        encoded.len()
-    )?;
-    for diagnostic in diagnostics {
-        writeln!(
-            output,
-            "{:?}: {}: {}",
-            diagnostic.severity, diagnostic.code, diagnostic.message
-        )?;
-    }
-    Ok(())
 }
 
 /// The entry and its included parts share one table. Its marker can be in any part.
@@ -163,34 +156,23 @@ pub fn read_scenario(
     input: &Path,
     assets: Option<&Path>,
     mut messages: Option<&Path>,
-) -> Result<Source, Error> {
+) -> Result<Source> {
     let bytes = read_part(input, assets, &mut messages)?;
-    let text = std::str::from_utf8(&bytes).map_err(|e| Error::Scenario {
-        path: input.into(),
-        message: e.to_string(),
-    })?;
+    let text = std::str::from_utf8(&bytes).with_context(|| input.display().to_string())?;
     let source = Source::load(&input.display().to_string(), text, |part| {
         read_part(Path::new(part), assets, &mut messages)
     })?;
-    if messages.is_some() {
-        return Err(Error::Scenario {
-            path: input.into(),
-            message: "--messages requires a localized scenario".into(),
-        });
-    }
+    ensure!(
+        messages.is_none(),
+        "{}: --messages requires a localized scenario",
+        input.display()
+    );
     Ok(source)
 }
 
-fn read_part(
-    input: &Path,
-    assets: Option<&Path>,
-    messages: &mut Option<&Path>,
-) -> Result<Vec<u8>, Error> {
+fn read_part(input: &Path, assets: Option<&Path>, messages: &mut Option<&Path>) -> Result<Vec<u8>> {
     let mut source = read_input(input, SOURCE_LIMIT)?;
-    let invalid = |message: &str| Error::Scenario {
-        path: input.into(),
-        message: message.into(),
-    };
+    let invalid = |message: &str| anyhow!("scenario {}: {message}", input.display());
     let Some(separator) = symphonia_script_compiler::message_separator(&source) else {
         return Ok(source);
     };
@@ -200,7 +182,7 @@ fn read_part(
         let root = assets.ok_or_else(|| {
             invalid("localized scenario requires --assets ROOT or --messages FILE")
         })?;
-        crate::source::reject_symlinks(root)?;
+        reject_symlinks(root)?;
         let path = fs::canonicalize(input)?;
         let relative = path
             .strip_prefix(fs::canonicalize(root)?)
@@ -212,28 +194,44 @@ fn read_part(
     let remaining = SOURCE_LIMIT
         .checked_sub(source.len() + separator.len())
         .ok_or_else(|| invalid("localized scenario exceeds source size limit"))?;
-    let bytes = read_input(&table, remaining)?;
-    symphonia_script_compiler::validate_messages(
-        &table.display().to_string(),
-        std::str::from_utf8(&bytes).map_err(|_| invalid("scenario messages are not UTF-8"))?,
-    )?;
+    let messages = read_messages(&table, Some((remaining, input)))?;
     source.extend_from_slice(separator.as_bytes());
-    source.extend(bytes);
+    source.extend_from_slice(messages.as_bytes());
     Ok(source)
 }
 
-fn read_input(input: &Path, limit: usize) -> Result<Vec<u8>, Error> {
-    crate::source::reject_symlinks(input)?;
+/// A translation has exactly one wire format, whether loaded by the editor
+/// or during scenario export. A binary export also bounds the joined source.
+pub(super) fn read_messages(table: &Path, scenario: Option<(usize, &Path)>) -> Result<String> {
+    let limit = scenario.map_or(usize::MAX, |(limit, _)| limit);
+    let text = String::from_utf8(read_input(table, limit)?).with_context(|| match scenario {
+        Some((_, entry)) => format!(
+            "scenario {}: scenario messages are not UTF-8",
+            entry.display()
+        ),
+        None => table.display().to_string(),
+    })?;
+    symphonia_script_compiler::validate_messages(&table.display().to_string(), &text)?;
+    Ok(text)
+}
+
+fn read_input(input: &Path, limit: usize) -> Result<Vec<u8>> {
+    reject_symlinks(input)?;
+    let path = || input.display().to_string();
+    ensure!(
+        fs::symlink_metadata(input).with_context(path)?.is_file(),
+        "source path is not a regular file: {}",
+        input.display()
+    );
     let mut bytes = Vec::new();
-    let file = fs::File::open(input).map_err(io_error(input))?;
-    file.take(limit as u64 + 1)
+    let file = fs::File::open(input).with_context(path)?;
+    file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)
-        .map_err(io_error(input))?;
-    if bytes.len() > limit {
-        return Err(Error::Scenario {
-            path: input.into(),
-            message: format!("input exceeds {limit} bytes"),
-        });
-    }
+        .with_context(path)?;
+    ensure!(
+        bytes.len() <= limit,
+        "{}: input exceeds {limit} bytes",
+        input.display()
+    );
     Ok(bytes)
 }

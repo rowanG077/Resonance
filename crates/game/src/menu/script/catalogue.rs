@@ -23,13 +23,11 @@ fn entry(h: &mut impl read::Read, row: i32) -> Reply<(&PreviewId, Record<'_>)> {
     let ids = match page {
         Page::Monsters => cache.catalogue.get_or_insert_with(|| {
             menu.monster_entries()
-                .into_iter()
                 .map(|(key, _, _)| PreviewId::Monster(key.clone()))
                 .collect()
         }),
         Page::Figurines => cache.catalogue.get_or_insert_with(|| {
             menu.figurine_entries()
-                .into_iter()
                 .map(|(key, _)| PreviewId::Figurine(key.clone()))
                 .collect()
         }),
@@ -39,7 +37,7 @@ fn entry(h: &mut impl read::Read, row: i32) -> Reply<(&PreviewId, Record<'_>)> {
     let record = match id {
         PreviewId::Monster(key) => {
             let resources = menu.resources.as_ref().ok_or("missing catalogue data")?;
-            let data = &resources.data;
+            let data = &resources.session.rules;
             let book = data.monsters().script()?;
             Record::Monster(data, &book.records[key], &menu.party().monsters[key])
         }
@@ -60,7 +58,7 @@ menu_reads! {
         let (count, total) = match menu.page() {
             Page::Monsters => (
                 menu.seen_monsters().count(),
-                menu.resources.as_ref().and_then(|r| r.data.presentation.monsters.as_ref())
+                menu.resources.as_ref().and_then(|r| r.session.rules.presentation.monsters.as_ref())
                     .map_or(0, |book| book.records.len()),
             ),
             Page::Figurines => (

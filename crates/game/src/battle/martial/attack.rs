@@ -39,7 +39,7 @@ impl Technique<'_> {
             Ok(entry_choice(variants, tp_cost, condition))
         } else if let Some(steal) = track.steal.take() {
             self.prepare_steal(resources, tp_cost, track, steal)
-        } else if let Some(mut landing) = track.landing.take() {
+        } else if let Some(mut landing) = track.callbacks.landing.take() {
             if let Some(&slot) = self.motions.get(&landing.pose.clip) {
                 landing.pose.clip = slot;
             }

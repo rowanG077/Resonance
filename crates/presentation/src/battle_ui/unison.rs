@@ -3,6 +3,9 @@ use super::*;
 use resonance_battle::{
     ActionKey, ActorAvailability, ActorId, UnisonFrame, UnisonPhase, UnisonRecipeId,
 };
+use resonance_content::battle_unison::Catalogue;
+use resonance_game::battle::feedback::Feedback;
+use std::sync::Arc;
 
 const BUTTONS: [[f32; 2]; 4] = [[528., 320.], [488., 340.], [568., 312.], [512., 288.]];
 const FACE_OFFSETS: [[f32; 2]; 4] = [[16., 16.], [-16., 16.], [16., -16.], [-16., -16.]];
@@ -19,7 +22,6 @@ enum RowKey {
 struct Row {
     key: RowKey,
     name: String,
-    actors: Vec<ActorId>,
     age: u16,
 }
 
@@ -28,7 +30,17 @@ pub(super) struct State {
     generation: Option<u64>,
     phase: Option<UnisonPhase>,
     rows: Vec<Row>,
-    combination_names: BTreeMap<UnisonRecipeId, String>,
+    catalogue: Option<Arc<Catalogue>>,
+}
+
+impl State {
+    fn combination_name(&self, id: UnisonRecipeId) -> Result<String> {
+        self.catalogue
+            .as_ref()
+            .and_then(|c| c.combinations.get(usize::from(id.0).checked_sub(1)?))
+            .map(|c| c.name.clone())
+            .context("Unison combination name is not prepared")
+    }
 }
 
 fn rows_visible(frame: &UnisonFrame) -> bool {
@@ -51,27 +63,34 @@ pub(super) fn layers(palette: &mut Palette, notices: &[HudLayer]) -> Vec<HudLaye
 }
 
 impl Artwork {
-    pub fn configure_unison_names(
-        &mut self,
-        catalogue: &resonance_content::battle_unison::Catalogue,
-    ) -> Result<()> {
+    pub fn configure_unison_names(&mut self, catalogue: &Arc<Catalogue>) -> Result<()> {
         for combination in &catalogue.combinations {
             self.font.validate_text(&combination.name)?;
         }
-        self.unison.combination_names = catalogue
-            .combinations
-            .iter()
-            .enumerate()
-            .map(|(index, row)| Ok((UnisonRecipeId(u8::try_from(index + 1)?), row.name.clone())))
-            .collect::<Result<_>>()?;
+        u8::try_from(catalogue.combinations.len())?;
+        self.unison.catalogue = Some(catalogue.clone());
         Ok(())
+    }
+
+    /// Resolve captions only when displayed, including newly learned artes and enemy spells.
+    pub(crate) fn action_name(&self, feedback: &Feedback, action: ActionKey) -> Result<String> {
+        let id = feedback
+            .actions
+            .get(&action)
+            .with_context(|| format!("action {action} has no prepared notice text"))?
+            .catalogue;
+        let key = self
+            .session
+            .catalogue::<resonance_content::arte::document::Entry>()?
+            .key(id.index())?;
+        Ok(self.session.rules.technique_text(key)?.name.clone())
     }
 
     /// Keep row animation on completed updates, independent of the controller's phase clock.
     pub fn advance_unison(
         &mut self,
         frame: &BattleFrame,
-        action_names: &BTreeMap<ActionKey, String>,
+        feedback: &Feedback,
         paused: bool,
     ) -> Result<()> {
         let battle = frame;
@@ -93,14 +112,9 @@ impl Artwork {
                     UnisonPhase::CombinationPose => {
                         Some((self.art.captions.compound_attack.clone(), 60))
                     }
-                    UnisonPhase::Combined => Some((
-                        self.unison
-                            .combination_names
-                            .get(&combination.id)
-                            .context("Unison combination name is not prepared")?
-                            .clone(),
-                        180,
-                    )),
+                    UnisonPhase::Combined => {
+                        Some((self.unison.combination_name(combination.id)?, 180))
+                    }
                     _ => None,
                 };
                 if let Some((name, duration)) = notice {
@@ -113,7 +127,7 @@ impl Artwork {
                 }
             }
         }
-        let expected = frame
+        let mut expected = frame
             .selected_actions
             .iter()
             .map(|&(actor, action)| RowKey::Arte(actor, action))
@@ -122,55 +136,41 @@ impl Artwork {
                     .combination
                     .as_ref()
                     .map(|row| RowKey::Combined(row.id, row.actors)),
-            )
-            .collect::<Vec<_>>();
+            );
         ensure!(
-            self.unison.rows.len() <= expected.len()
-                && self
-                    .unison
-                    .rows
-                    .iter()
-                    .zip(&expected)
-                    .all(|(row, key)| &row.key == key),
+            self.unison
+                .rows
+                .iter()
+                .all(|row| expected.next() == Some(row.key)),
             "Unison changed an accepted selection"
         );
         for row in &mut self.unison.rows {
             row.age = row.age.saturating_add(u16::from(!paused));
         }
-        for key in expected.into_iter().skip(self.unison.rows.len()) {
-            let (name, actors) = match key {
-                RowKey::Arte(actor, action) => (
-                    action_names
-                        .get(&action)
-                        .context("Unison arte name is not prepared")?,
-                    vec![actor],
-                ),
-                RowKey::Combined(id, actors) => (
-                    self.unison
-                        .combination_names
-                        .get(&id)
-                        .context("Unison combination name is not prepared")?,
-                    actors.to_vec(),
-                ),
+        for key in expected {
+            let name = match key {
+                RowKey::Arte(_, action) => self
+                    .action_name(feedback, action)
+                    .context("Unison arte name is not prepared")?,
+                RowKey::Combined(id, _) => self.unison.combination_name(id)?,
             };
-            self.font.validate_text(name)?;
-            self.unison.rows.push(Row {
-                key,
-                name: name.clone(),
-                actors,
-                age: 0,
-            });
+            self.font.validate_text(&name)?;
+            self.unison.rows.push(Row { key, name, age: 0 });
         }
         Ok(())
     }
 
     pub(super) fn render_unison_attack(
         &mut self,
-        frame: &BattleFrame,
-        party: PartyHudInput<'_>,
-        time: HudTime,
+        input: HudInput,
         commands: &mut Commands,
     ) -> Result<()> {
+        let HudInput {
+            frame,
+            time,
+            characters,
+            ..
+        } = input;
         let mut batches = layers::begin(&mut self.ui.unison);
         if let Some(unison) = frame.unison.as_ref().filter(|frame| rows_visible(frame)) {
             if unison.phase == UnisonPhase::Selecting {
@@ -198,7 +198,7 @@ impl Artwork {
                         .actors
                         .iter()
                         .filter(|actor| actor.side == Side::Party)
-                        .zip(party.characters)
+                        .zip(characters)
                         .find(|(actor, _)| actor.control_slot.index() == slot)
                     {
                         let [dx, dy] = FACE_OFFSETS[slot];
@@ -238,13 +238,16 @@ impl Artwork {
                     .sum::<f32>();
                 let x = right_edge + (60. - (f32::from(row.age) + time.feedback) * 24.).max(-width);
                 label(&mut batches[TEXT], &self.font, &row.name, [x, y])?;
+                let actors: &[ActorId] = match &row.key {
+                    RowKey::Arte(actor, _) => std::slice::from_ref(actor),
+                    RowKey::Combined(_, actors) => actors,
+                };
                 let left = row_faces(
                     &mut batches,
-                    &row.actors,
+                    actors,
                     |index| {
                         self.character_role(
-                            party
-                                .characters
+                            characters
                                 .get(index)
                                 .context("Unison row actor is outside party")?,
                         )
@@ -261,7 +264,7 @@ impl Artwork {
                     },
                     [x, y],
                 )?;
-                let right = x + width + (row.actors.len() + 1) as f32 * 32.;
+                let right = x + width + (actors.len() + 1) as f32 * 32.;
                 batches[1].backdrop(
                     [left, y + 16., right, y + 28.],
                     self.art.combo.bar_colors[1],
@@ -334,10 +337,11 @@ fn label(batch: &mut Batch, font: &BitmapFont, name: &str, [x, y]: [f32; 2]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::fixtures::actor_id;
 
     #[test]
     fn unison_faces_use_their_complete_atlas_cells_and_reserve_their_width() -> Result<()> {
-        let actors = [ActorId::from_index(1)?, ActorId::from_index(0)?];
+        let actors = [actor_id(1), actor_id(0)];
         for pair in [
             [
                 (Character::Presea, 256., 296., -44., -4.),
@@ -361,10 +365,10 @@ mod tests {
             for (character, u0, u1, x0, x1) in pair {
                 let batch = &batches[FACES + character.index()];
                 // The foreground quad follows the shadow.
-                assert_eq!(batch.uv[4], [u0, 104.]);
-                assert_eq!(batch.uv[6], [u1, 136.]);
-                assert_eq!(batch.positions[4], [x0, 4., 0.]);
-                assert_eq!(batch.positions[6], [x1, -28., 0.]);
+                assert_eq!(batch[1].uv[0], [u0, 104.]);
+                assert_eq!(batch[1].uv[2], [u1, 136.]);
+                assert_eq!(batch[1].positions[0], [x0, 4., 0.]);
+                assert_eq!(batch[1].positions[2], [x1, -28., 0.]);
             }
         }
         Ok(())

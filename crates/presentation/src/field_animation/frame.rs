@@ -33,53 +33,36 @@ impl Frame {
         }
     }
 
-    fn set(&mut self, channel: u8, rest: Transform) {
-        let mut value = match self.pose {
-            Pose::Trs(value) => value,
-            Pose::Affine(_) => {
-                self.flags = 0;
-                Transform::IDENTITY
+    pub fn mix(self, mut to: Self, rest: Transform, weight: f32) -> Self {
+        // A matrix exposes no component channels. When switching to TRS,
+        // interpolate just the new channels from rest. Switching to a matrix
+        // seeds only previously active channels omitted by *all* controllers.
+        let (from, target, channels, mut value) = match (self.pose, to.pose) {
+            (Pose::Trs(_), Pose::Trs(_)) => {
+                to.pose = self.pose.mix(to.pose, weight);
+                return to;
             }
+            (Pose::Affine(_), Pose::Trs(value)) => (rest, value, to.authored, value),
+            (Pose::Trs(from), Pose::Affine(_)) => {
+                let channels = self.flags & TRS & !to.authored;
+                if channels == 0 {
+                    return to;
+                }
+                to.flags = channels;
+                (from, rest, channels, Transform::IDENTITY)
+            }
+            (Pose::Affine(_), Pose::Affine(_)) => return to,
         };
-        match channel {
-            SCALE => value.scale = rest.scale,
-            QUATERNION => value.rotation = rest.rotation,
-            TRANSLATION => value.translation = rest.translation,
-            _ => unreachable!(),
+        if channels & SCALE != 0 {
+            value.scale = from.scale.lerp(target.scale, weight);
         }
-        self.flags |= channel;
-        self.pose = value.into();
-    }
-
-    pub fn mix(mut self, mut to: Self, rest: Transform, weight: f32) -> Self {
-        if matches!((self.pose, to.pose), (Pose::Trs(_), Pose::Trs(_))) {
-            to.pose = self.pose.mix(to.pose, weight);
-            return to;
+        if channels & TRANSLATION != 0 {
+            value.translation = from.translation.lerp(target.translation, weight);
         }
-        // A matrix has no individual TRS channels. Seed only the channels that
-        // participate in this transition; several controllers may have sampled
-        // this joint, so authored presence cannot be inferred from its last pose.
-        for channel in [SCALE, TRANSLATION, QUATERNION] {
-            if self.flags & channel != 0 && to.authored & channel == 0 {
-                to.set(channel, rest);
-            }
-            if to.authored & channel != 0 && self.flags & channel == 0 {
-                self.set(channel, rest);
-            }
+        if channels & QUATERNION != 0 {
+            value.rotation = from.rotation.slerp(target.rotation, weight);
         }
-        if let (Pose::Trs(from), Pose::Trs(mut value)) = (self.pose, to.pose) {
-            let shared = self.flags & to.flags;
-            if shared & SCALE != 0 {
-                value.scale = from.scale.lerp(value.scale, weight);
-            }
-            if shared & TRANSLATION != 0 {
-                value.translation = from.translation.lerp(value.translation, weight);
-            }
-            if shared & QUATERNION != 0 {
-                value.rotation = from.rotation.slerp(value.rotation, weight);
-            }
-            to.pose = value.into();
-        }
+        to.pose = value.into();
         to
     }
 }

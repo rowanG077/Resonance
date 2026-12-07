@@ -1,7 +1,10 @@
 //! Predict authored skeletons and one secondary-physics update in scratch memory.
 //! Committed blend sources and solver velocities never receive rendered poses.
 use super::*;
-use crate::sparse_animation::affine::{Helper, PoseEndpoint, PosePair, PoseSpace, apply_poses};
+use crate::field_view::Art;
+use crate::sparse_animation::affine::{
+    Helper, PoseEndpoint, PosePair, PoseSpace, ProjectedPose, apply_poses,
+};
 use std::collections::BTreeMap;
 
 impl Rig {
@@ -13,19 +16,11 @@ impl Rig {
         world: &resonance_events::GameWorld,
         echo: Option<&resonance_events::WingEcho>,
         camera: Option<Quat>,
-    ) -> (BTreeMap<Entity, Pose>, Locals, Vec<String>) {
+    ) -> ProjectedPose {
         let mut sample = Sample::default();
-        let mut roots = Vec::new();
-        self.sample_pose(part, model, actor, world, echo, &mut sample, |clip| {
-            if actor
-                .field_model_animation()
-                .is_some_and(|a| std::ptr::eq(a, clip.animation))
-            {
-                roots.extend_from_slice(clip.roots);
-            }
-        });
-        let mut locals = BTreeMap::new();
-        let mut adjustments = Locals::default();
+        self.sample_pose(part, model, actor, world, echo, &mut sample, |_| {});
+        let mut projected = ProjectedPose::default();
+        let adjustments = &mut projected.adjustments;
         let translated = crate::field_pose::has_relative_translation(actor);
         for (i, &(entity, rest)) in self.bones.iter().enumerate() {
             let mut transform = rest;
@@ -49,16 +44,18 @@ impl Rig {
                     crate::field_pose::adjust_bone(
                         entity,
                         &mut transform,
-                        &mut adjustments,
+                        adjustments,
                         adjustment,
                         rest.scale,
                         world.tick,
                     );
                 }
             }
-            locals.insert(entity, adjustments.get(entity, transform));
+            projected
+                .locals
+                .insert(entity, adjustments.get(entity, transform));
         }
-        (locals, adjustments, roots)
+        projected
     }
 }
 
@@ -80,20 +77,13 @@ pub(crate) fn prepare(
     if prediction.field().is_none() || prediction.poses().is_some() {
         return;
     }
-    let camera = state
-        .get()
-        .events
-        .world
-        .field_camera
-        .as_ref()
-        .map(|current| {
-            crate::field_view::camera_transform(prediction.camera(current).unwrap_or(current))
-                .rotation
-        });
+    let camera = state.events.world.field_camera.as_ref().map(|current| {
+        crate::field_view::camera_transform(prediction.camera(current).unwrap_or(current)).rotation
+    });
     let result = prediction.scratch(|next, _| {
         let mut output = Vec::new();
         let world = &next.events.world;
-        let current_world = &state.get().events.world;
+        let current_world = &state.events.world;
         let endpoints = |part: &ActorPart| {
             let current = current_world.field_model_actor(part.actor)?;
             let actor = world.field_model_actor(part.actor)?;
@@ -131,7 +121,7 @@ pub(crate) fn prepare(
                     };
                     let placed = parents.get(&owner).copied().unwrap_or_else(|| root.into());
                     if let Some(rig) = rig.filter(|_| !current.animation_culled) {
-                        let (locals, adjustments, _) = samples.entry(owner).or_insert_with(|| {
+                        let pose = samples.entry(owner).or_insert_with(|| {
                             rig.next_pose(
                                 part,
                                 &art.models[&part.resource][part.part],
@@ -141,10 +131,8 @@ pub(crate) fn prepare(
                                 camera,
                             )
                         });
-                        locals.insert(owner, placed);
-                        helper
-                            .predicted_global(bone, locals, adjustments, &BTreeMap::new(), None)
-                            .ok()
+                        pose.locals.insert(owner, placed);
+                        helper.predicted_global(bone, pose, None).ok()
                     } else {
                         helper
                             .global_with(bone, &BTreeMap::from([(owner, placed)]), None)
@@ -174,33 +162,25 @@ pub(crate) fn prepare(
             if model.spec.outline_color.is_some() {
                 continue;
             }
-            let (mut locals, adjustments, animated_roots) = samples
+            let mut pose = samples
                 .remove(&root)
                 .unwrap_or_else(|| rig.next_pose(part, model, actor, world, echo, camera));
-            locals.insert(root, target_root.into());
-            let mut dynamics = BTreeMap::new();
-            let mut driven = BTreeMap::new();
-            if let Some(secondary) = secondary
-                && let Some(pose) = secondary.predict(
-                    actor,
-                    world,
-                    target_root.scale,
+            pose.locals.insert(root, target_root.into());
+            if let Some(rig) = secondary
+                && let Some(solved) = pose.predict(
+                    &helper,
+                    rig,
+                    world.tick,
+                    Some((actor, world)),
                     frames.get(&root).copied(),
-                    &animated_roots,
-                    crate::secondary_motion::predicted(&helper, &locals, &adjustments),
+                    model.pose_chains(part.primary_clip(actor, model)),
                 )
             {
-                pose.bind(secondary, &mut dynamics, &mut driven);
+                pose.bind(rig, &solved);
             }
             output.extend(
                 helper
-                    .pose_endpoints(
-                        rig.bones.iter().map(|&(entity, _)| entity),
-                        &locals,
-                        &adjustments,
-                        &dynamics,
-                        &driven,
-                    )
+                    .pose_endpoints(rig.bones.iter().map(|&(entity, _)| entity), &pose)
                     .filter_map(Result::ok),
             );
         }
@@ -238,23 +218,12 @@ mod tests {
     #[test]
     #[ignore = "requires locally cooked Steam Tower of Salvation; no devices"]
     fn tower_scenery_slots_preserve_earlier_motion_until_cleared() -> anyhow::Result<()> {
-        use resonance_content::{
-            animation::Skeleton,
-            field::{SCENERY_RESOURCE_BASE, document},
-            library::Library,
-        };
-        let root = std::path::PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
-        let library = Library::open(&root, &[])?;
-        let key = library.native_key::<document::Definition>(180)?;
-        let (_, assets) = document::capture_scene(&mut library.snapshot(), &key, || false)?;
-        let spec = assets.parts.iter().find(|p| p.resource == 0).unwrap();
-        let skeleton = Skeleton::from_glb(&std::fs::read(root.join(&spec.mesh))?)?;
+        use resonance_content::field::SCENERY_RESOURCE_BASE;
+        let (spec, skeleton) = crate::field_test::scenery(180, |part| part.resource == 0)?;
         let joint = usize::from(skeleton.bone("_15").unwrap());
         let mut rig = continuity_tests::rig(&skeleton);
-        let model = Part {
-            motions: spec.prepared_motion_snapshot().unwrap(),
-            ..Part::fixture(spec.clone())
-        };
+        let model = Part::fixture(spec.clone());
+        assert_eq!(model.motions.len(), spec.clips.len());
         let mut actor = resonance_events::Actor::new(SCENERY_RESOURCE_BASE, [0.; 3]);
         let part = ActorPart::new(0, &actor, 0, 0, vec![]);
         let mut world = resonance_events::GameWorld::default();
@@ -272,11 +241,11 @@ mod tests {
                 actor.scenery_animations.insert(slot as i8, animation);
                 -3500.
             };
-            let (predicted, _, _) = rig.next_pose(&part, &model, &actor, &world, None, None);
+            let predicted = rig.next_pose(&part, &model, &actor, &world, None, None);
             rig.sample_pose(&part, &model, &actor, &world, None, &mut output, |_| {});
             rig.presented.clone_from(&output.poses);
             let pose = rig.presented[joint].pose;
-            assert_eq!(pose, predicted[&rig.bones[joint].0]);
+            assert_eq!(pose, predicted.locals[&rig.bones[joint].0]);
             assert!((pose.global().translation().z - expected).abs() < 0.001);
         }
         Ok(())
@@ -284,15 +253,7 @@ mod tests {
 
     #[test]
     fn expiring_wing_echo_keeps_its_snapshot_when_the_slots_shift() {
-        let bytes: Vec<_> = [4u16, 0, 0, 0, 0x20ff]
-            .into_iter()
-            .flat_map(u16::to_be_bytes)
-            .collect();
-        let mut events = resonance_events::EventRuntime::new(
-            std::sync::Arc::new(symphonia_script::Program::decode(&bytes).unwrap()),
-            Default::default(),
-        )
-        .unwrap();
+        let mut events = crate::test_support::empty_events();
         let mut actor = resonance_events::Actor::new(10, [0.; 3]);
         actor.set_wings(resonance_events::WingStyle::Echo);
         events.world.insert_actor(90026, actor);

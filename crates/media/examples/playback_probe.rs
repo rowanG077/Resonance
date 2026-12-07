@@ -57,9 +57,9 @@ fn main() -> Result<()> {
         let started = Instant::now();
         while !remaining().is_zero() {
             stream.check()?;
-            stream.advance_video(&mut frames, lookahead, None)?;
+            stream.video.advance_video(&mut frames, lookahead, None)?;
             if (pcm.finished() || pcm.buffered() >= u64::from(SOURCE_RATE) / 2)
-                && (stream.video_complete() || frames.len() >= lookahead)
+                && (stream.video.video_complete() || frames.len() >= lookahead)
             {
                 break;
             }
@@ -89,7 +89,10 @@ fn main() -> Result<()> {
             previous = Some(position);
             let ended = handle.empty();
             let due = if ended { Duration::MAX } else { position };
-            if let Some(frame) = stream.advance_video(&mut frames, lookahead, Some(due))? {
+            if let Some(frame) = stream
+                .video
+                .advance_video(&mut frames, lookahead, Some(due))?
+            {
                 skipped += frame.index - next;
                 next = frame.index + 1;
                 selected += 1;

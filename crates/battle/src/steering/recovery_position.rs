@@ -19,8 +19,8 @@ pub(super) fn clear_position(
     let cell = |position: [f32; 3]| {
         [position[0], position[2]].map(|value| (value / POSITION_CELL_SIZE) as i16)
     };
-    let origin = cell(actors[owner.index()].position);
-    let target = cell(actors[target.index()].position);
+    let origin = cell(actors[owner].position);
+    let target = cell(actors[target].position);
     let limit = (ARENA_RADIUS / POSITION_CELL_SIZE) as i16;
     for radius in 1..=limit + 1 {
         let span = (radius + 1) as u16;
@@ -60,7 +60,7 @@ pub(super) fn clear_position(
 /// Prefer the requested position, then the nearest clear side of an obstructing body.
 /// Returning None leaves the actor in place when the neighborhood is fully occupied.
 pub(super) fn select(actors: &[Actor], owner: ActorId, preferred: [f32; 3]) -> Option<[f32; 3]> {
-    let actor = &actors[owner.index()];
+    let actor = &actors[owner];
     let radius = (ARENA_RADIUS - actor.body_radius() - BODY_SPACING).max(0.);
     let clamp = |point| clamp_arena(point, radius);
     let obstacles: Vec<_> = actors

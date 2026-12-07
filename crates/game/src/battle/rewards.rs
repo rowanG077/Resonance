@@ -3,15 +3,12 @@
 use super::results::ResultNotice;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::ActorAvailability;
+use resonance_content::requirements;
+use resonance_content::{characters::Key as CharacterKey, items::Key as ItemKey};
 use resonance_content::{
-    arte::Catalogue,
     grade::Benefit,
-    menu_data::Title,
     monster::{BonusDrop, BonusDrops, Monster},
     session::{MAX_EXPERIENCE, MAX_GALD, SessionData},
-};
-use resonance_content::{
-    characters::Key as CharacterKey, items::Key as ItemKey, titles::Key as TitleKey,
 };
 use resonance_events::{GameplayRandom, party::Party};
 use std::collections::BTreeMap;
@@ -104,7 +101,7 @@ pub enum MaximumVital {
 }
 
 pub struct RewardInput<'a> {
-    pub enemies: &'a [EnemyReward],
+    pub enemies: Vec<&'a EnemyReward>,
     pub formation_drops: &'a [BonusDrops],
     pub formation_count: usize,
     pub maximum_combo: u16,
@@ -113,13 +110,28 @@ pub struct RewardInput<'a> {
     pub modifiers: RewardModifiers,
 }
 
+impl<'a> RewardInput<'a> {
+    /// Keep a roster of references in combat order. Both ordinary rolls and
+    /// bonus rolls see the same eligibility snapshot without copying drops.
+    pub fn new(enemies: impl IntoIterator<Item = &'a EnemyReward>) -> Self {
+        Self {
+            enemies: enemies.into_iter().collect(),
+            formation_drops: &[],
+            formation_count: 1,
+            maximum_combo: 0,
+            technical_smash_bonus: 0,
+            level_difference: 0,
+            modifiers: Default::default(),
+        }
+    }
+}
+
 /// A complete reward transaction. Publish the party and random state together.
 pub struct Awarded {
     pub party: Party,
     pub random: GameplayRandom,
     pub rewards: Rewards,
-    pub advancement: Vec<Advancement>,
-    /// Actual capped growth, then each Happiness recipient’s EXP and Gald.
+    /// Capped growth, Happiness EXP/Gald, learned techniques and levels in display order.
     pub notices: Vec<ResultNotice>,
 }
 
@@ -127,8 +139,6 @@ pub struct Awarded {
 pub fn award(
     party: Party,
     session: &SessionData,
-    techniques: &Catalogue,
-    titles: &BTreeMap<TitleKey, Title>,
     input: RewardInput<'_>,
     mut random: GameplayRandom,
 ) -> Result<Awarded> {
@@ -157,21 +167,33 @@ pub fn award(
         party,
         random,
         rewards,
-        advancement: Vec::new(),
         notices: Vec::new(),
     };
-    awarded.apply(session, techniques, titles, &input)?;
+    let mut recipients = Vec::with_capacity(awarded.party.formation.len());
+    for (slot, key) in awarded.party.formation.iter().enumerate() {
+        let index = awarded
+            .party
+            .member_index(key)
+            .map_err(anyhow::Error::msg)?;
+        let bonus = input
+            .modifiers
+            .members
+            .get(key)
+            .filter(|_| slot < resonance_battle::PARTY_CAPACITY)
+            .copied()
+            .unwrap_or_default();
+        recipients.push((index, bonus));
+    }
+    // Preserve native draw order. Reward rolls precede all character rolls,
+    // and optional bonus drops can never change level-up draws.
+    awarded.distribute(
+        session,
+        &recipients,
+        input.modifiers.happiness_recipient_luck,
+    )?;
+    awarded.advance(session, &recipients)?;
+    awarded.collect(session, &input)?;
     Ok(awarded)
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Advancement {
-    /// Persistent character identity, independent of its battle slot.
-    pub character: CharacterKey,
-    pub levels: u8,
-    pub techniques: Vec<resonance_content::arte::document::Key>,
-    /// Last learned technique for each gained level.
-    pub notices: Vec<resonance_content::arte::document::Key>,
 }
 
 /// Each extra formation adds 50%; two halves represent an ordinary battle.
@@ -272,14 +294,12 @@ impl Rewards {
                 .zip(enemy.drop_chances)
                 .all(|(item, chance)| item.is_none() || chance <= 100)
         };
-        ensure!(
-            (-8..=8).contains(&level_difference)
-                && input.technical_smash_bonus <= 100
-                && input.enemies.iter().all(valid),
-            "invalid victory reward inputs"
+        requirements!("invalid victory reward inputs" =>
+            (-8..=8).contains(&level_difference),
+            input.technical_smash_bonus <= 100, input.enemies.iter().copied().all(valid)
         );
         let mut reward = Self::default();
-        for enemy in input.enemies {
+        for &enemy in &input.enemies {
             let drops = enemy.drops.iter().enumerate().filter_map(|(slot, item)| {
                 let chance = enemy.drop_chances[slot];
                 let row = BonusDrop {
@@ -326,10 +346,7 @@ impl Rewards {
         } else if modifiers.gald_one_and_a_half {
             gald += gald >> 1;
         }
-        ensure!(
-            gald <= u64::from(u32::MAX),
-            "Gald reward multiplier overflow"
-        );
+        requirements!("Gald reward multiplier overflow" => gald <= u64::from(u32::MAX));
         if modifiers.gald_finder
             && gald < u64::from(MAX_GALD)
             && gald * u64::from(GALD_FINDER_PERCENT_RANGE - 1) / 100 != 0
@@ -344,34 +361,29 @@ impl Rewards {
     }
 }
 
+type Recipient = (usize, MemberBonuses);
+
 impl Awarded {
-    fn apply(
+    fn distribute(
         &mut self,
         session: &SessionData,
-        techniques: &Catalogue,
-        titles: &BTreeMap<TitleKey, Title>,
-        input: &RewardInput<'_>,
+        recipients: &[Recipient],
+        happiness_luck: Option<u16>,
     ) -> Result<()> {
         let Self {
             party,
             rewards,
             random,
             notices,
-            advancement,
         } = self;
-        let modifiers = &input.modifiers;
-        let mut formation = Vec::with_capacity(party.formation.len());
-        for key in &party.formation {
-            formation.push(party.member_index(key).map_err(anyhow::Error::msg)?);
-        }
         let experience = rewards.experience.saturating_add(rewards.combo_experience);
         // Roll all growth first, then Happiness, then advancement, always in
         // formation order. Skipped and guaranteed effects consume no draws.
-        for &index in formation.iter().take(4) {
-            let member = &mut party.members[index];
-            let Some(bonus) = modifiers.members.get(&member.character) else {
+        for &(index, bonus) in recipients {
+            if !bonus.vital_growth.contains(&true) {
                 continue;
-            };
+            }
+            let member = &mut party.members[index];
             if experience == 0
                 || member.level >= session.max_level()
                 || member.hp == 0
@@ -405,17 +417,12 @@ impl Awarded {
             }
         }
         party.add_gald(i32::try_from(rewards.gald).context("victory gald exceeds session range")?);
-        for (slot, &index) in formation.iter().enumerate() {
+        for &(index, bonus) in recipients {
             let member = &mut party.members[index];
             if member.hp == 0 || member.ailments.petrified {
                 continue;
             }
             let key = &member.character;
-            let bonus = if slot < 4 {
-                modifiers.members.get(key).copied().unwrap_or_default()
-            } else {
-                MemberBonuses::default()
-            };
             let extra = |percent: u8| u64::from(rewards.experience) * u64::from(percent) / 100;
             let total = u64::from(member.experience)
                 + u64::from(experience)
@@ -423,7 +430,7 @@ impl Awarded {
                 + extra(bonus.skill_percent);
             member.experience = total.min(u64::from(MAX_EXPERIENCE)) as u32;
             if bonus.happiness
-                && let Some(luck) = modifiers.happiness_recipient_luck
+                && let Some(luck) = happiness_luck
             {
                 let mut roll = |amount: u32, room| {
                     let extra = amount / 20;
@@ -459,7 +466,19 @@ impl Awarded {
                 }
             }
         }
-        for (slot, &index) in formation.iter().enumerate() {
+        Ok(())
+    }
+
+    fn advance(&mut self, session: &SessionData, recipients: &[Recipient]) -> Result<()> {
+        let Self {
+            party,
+            random,
+            notices,
+            ..
+        } = self;
+        // The last arte learned at each level is announced before any level markers.
+        let mut levels = Vec::new();
+        for (slot, &(index, _)) in recipients.iter().enumerate() {
             let member = &party.members[index];
             let before = member.level;
             if before >= session.max_level()
@@ -467,7 +486,9 @@ impl Awarded {
             {
                 continue;
             }
-            let growth = titles
+            let growth = session
+                .rules
+                .titles
                 .get(&member.title)
                 .context("missing reward title growth")?
                 .growth;
@@ -478,29 +499,45 @@ impl Awarded {
                     0,
                     growth,
                     |id| {
-                        if slot >= 4 {
+                        if slot >= resonance_battle::PARTY_CAPACITY {
                             Ok(true)
                         } else {
-                            techniques
-                                .definition(id)
-                                .map(|row| row.learn_on_level_up)
+                            session
+                                .catalogue::<resonance_content::arte::document::Entry>()
+                                .and_then(|entries| entries.get(id))
+                                .with_context(|| format!("missing arte {id}"))
+                                .map(|row| row.rules.learn_on_level_up)
                                 .map_err(|error| error.to_string())
                         }
                     },
                     || random.next_u32(),
                 )
                 .map_err(anyhow::Error::msg)?;
-            let levels = party.members[index].level - before;
-            if levels != 0 || !learned.techniques.is_empty() {
-                advancement.push(Advancement {
-                    character: party.members[index].character.clone(),
-                    levels,
-                    techniques: learned.techniques,
-                    notices: learned.notices,
+            let member = &party.members[index];
+            for technique in learned.notices {
+                notices.push(ResultNotice::Technique {
+                    character: member.character.clone(),
+                    technique,
+                });
+            }
+            if member.level != before {
+                levels.push(ResultNotice::Level {
+                    character: member.character.clone(),
+                    level: member.level,
                 });
             }
         }
-        // Keep the original drop, growth and skill draws independent of additions.
+        notices.extend(levels);
+        Ok(())
+    }
+
+    fn collect(&mut self, session: &SessionData, input: &RewardInput<'_>) -> Result<()> {
+        let Self {
+            party,
+            rewards,
+            random,
+            ..
+        } = self;
         let groups = input
             .enemies
             .iter()
@@ -517,6 +554,7 @@ impl Awarded {
         for award in &mut rewards.items {
             let previous = party.items.get(&award.item).copied().unwrap_or_default();
             let definition = session
+                .rules
                 .items
                 .get(&award.item)
                 .with_context(|| format!("missing awarded item {}", award.item))?;
@@ -560,9 +598,7 @@ pub fn recover_tp_for_actor(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::battle::results::test_support::{
-        effect, key, native_session, native_techniques, reward_session,
-    };
+    use crate::battle::fixtures::{effect, key, native_session, reward_session};
 
     struct Fixture {
         session: SessionData,
@@ -571,15 +607,7 @@ pub(super) mod tests {
     impl Fixture {
         #[track_caller]
         fn award(&self, party: Party, input: RewardInput<'_>, seed: u64) -> Awarded {
-            super::award(
-                party,
-                &self.session,
-                native_techniques(),
-                &native_session().rules.as_ref().unwrap().titles,
-                input,
-                GameplayRandom::new(seed),
-            )
-            .unwrap()
+            super::award(party, &self.session, input, GameplayRandom::new(seed)).unwrap()
         }
     }
 
@@ -601,18 +629,6 @@ pub(super) mod tests {
         party.formation = (1..=5).map(key).collect();
         party.members[1].hp = 0;
         party.members[2].ailments.petrified = true;
-    }
-
-    fn input(enemies: &[EnemyReward]) -> RewardInput<'_> {
-        RewardInput {
-            enemies,
-            formation_drops: &[],
-            formation_count: 1,
-            maximum_combo: 0,
-            technical_smash_bonus: 0,
-            level_difference: 0,
-            modifiers: Default::default(),
-        }
     }
 
     fn enemy(experience: u32, gald: u32) -> EnemyReward {
@@ -643,7 +659,7 @@ pub(super) mod tests {
         ] {
             let mut party = party.clone();
             party.new_game_plus.benefits = benefit.into_iter().collect();
-            let mut request = input(&enemies);
+            let mut request = RewardInput::new(&enemies);
             request.formation_count = formations;
             request.modifiers.floor_experience_double = floor_double;
             request.maximum_combo = 9;
@@ -666,7 +682,7 @@ pub(super) mod tests {
     fn excluded_enemies_award_nothing_and_consume_no_reward_randomness() {
         let (f, party) = fixture();
         let random = GameplayRandom::new(1);
-        let awarded = f.award(party.clone(), input(&[]), 1);
+        let awarded = f.award(party.clone(), RewardInput::new(&[]), 1);
         assert_eq!((awarded.rewards.experience, awarded.rewards.gald), (0, 0));
         assert!(awarded.rewards.items.is_empty());
         assert_eq!(awarded.party.gald, party.gald);
@@ -674,16 +690,39 @@ pub(super) mod tests {
         assert_eq!(awarded.random, random);
     }
 
+    fn with_drop(experience: u32, gald: u32, chance: u8) -> EnemyReward {
+        EnemyReward {
+            drops: [Some(key(1)), None],
+            drop_chances: [chance, 0],
+            ..enemy(experience, gald)
+        }
+    }
+
+    /// The reference stream consumes one roll per uncertain slot.
+    #[track_caller]
+    fn check_rolls(request: RewardInput<'_>, experience: u32, gald: u32, chance: u32) {
+        let mut random = GameplayRandom::new(1);
+        let mut expected = random;
+        let reward = Rewards::calculate(&request, &mut random).unwrap();
+        let drops = request
+            .enemies
+            .iter()
+            .filter(|_| chance == 100 || expected.next_u32() % 100 < chance)
+            .count();
+        observe!(format_args!("{} formations, chance {chance}", request.formation_count);
+            reward.experience => experience;
+            reward.gald => gald;
+            reward.combo_experience => experience / 5;
+            reward.items.len() => usize::from(drops > 0);
+            reward.items.first().map_or(0, |row| usize::from(row.count)) => drops;
+            reward.items.first().map_or(0, |row| row.discoveries.len()) => drops;
+            random => expected;
+        );
+    }
+
     #[test]
     fn combined_rosters_scale_experience_gald_and_drop_chances() {
-        let mut enemies = vec![
-            EnemyReward {
-                drops: [Some(key(1)), None],
-                drop_chances: [50, 0],
-                ..enemy(5, 7)
-            };
-            18
-        ];
+        let mut enemies = vec![with_drop(5, 7, 50); 18];
         enemies[0].experience += 1;
         enemies[0].gald += 1;
         for (formation_count, experience, gald, chance) in [
@@ -692,33 +731,19 @@ pub(super) mod tests {
             (3, 182, 254, 100),
             (4, 227, 317, 100),
         ] {
-            let mut request = input(&enemies);
+            let mut request = RewardInput::new(&enemies);
             request.formation_count = formation_count;
             request.maximum_combo = 20;
             request.modifiers.gald_double = true;
-            let mut random = GameplayRandom::new(1);
-            let reward = Rewards::calculate(&request, &mut random).unwrap();
-            assert_eq!((reward.experience, reward.gald), (experience, gald * 2));
-            assert_eq!(reward.combo_experience, experience / 5);
-            let mut expected_random = GameplayRandom::new(1);
-            let drops = (0..enemies.len())
-                .filter(|_| chance == 100 || expected_random.next_u32() % 100 < chance)
-                .count();
-            assert_eq!(usize::from(reward.items[0].count), drops);
-            assert_eq!(reward.items[0].discoveries.len(), drops);
-            assert_eq!(random, expected_random);
+            check_rolls(request, experience, gald * 2, chance);
         }
     }
 
     #[test]
     fn floor_rewards_compose_with_combined_encounters_equipment_and_combo() {
-        let enemies = [EnemyReward {
-            drops: [Some(key(1)), None],
-            drop_chances: [20, 0],
-            ..enemy(91, 127)
-        }];
+        let enemies = [with_drop(91, 127, 20)];
         for (formations, experience, gald, chance) in [(2, 244, 762, 82), (3, 326, 1016, 100)] {
-            let mut request = input(&enemies);
+            let mut request = RewardInput::new(&enemies);
             request.formation_count = formations;
             request.level_difference = 3;
             request.maximum_combo = 20;
@@ -726,14 +751,7 @@ pub(super) mod tests {
             request.modifiers.floor_gald_double = true;
             request.modifiers.gald_double = true;
             request.modifiers.item_drop_bonus = 25 + 10;
-            let mut random = GameplayRandom::new(1);
-            let reward = Rewards::calculate(&request, &mut random).unwrap();
-            assert_eq!((reward.experience, reward.gald), (experience, gald));
-            assert_eq!(reward.combo_experience, experience / 5);
-            let mut expected_random = GameplayRandom::new(1);
-            let dropped = chance == 100 || expected_random.next_u32() % 100 < chance;
-            assert_eq!(!reward.items.is_empty(), dropped);
-            assert_eq!(random, expected_random);
+            check_rolls(request, experience, gald, chance);
         }
     }
 
@@ -760,12 +778,8 @@ pub(super) mod tests {
     fn technical_smash_finder_and_happiness_raise_drop_chances() {
         let (f, party) = fixture();
         for bonus in 0..3 {
-            let enemies = [EnemyReward {
-                drops: [Some(key(1)), None],
-                drop_chances: [if bonus == 0 { 50 } else { 90 }, 0],
-                ..enemy(0, 0)
-            }];
-            let mut request = input(&enemies);
+            let enemies = [with_drop(0, 0, if bonus == 0 { 50 } else { 90 })];
+            let mut request = RewardInput::new(&enemies);
             match bonus {
                 0 => request.technical_smash_bonus = 100,
                 1 => request.modifiers.item_drop_bonus = 10,
@@ -783,7 +797,7 @@ pub(super) mod tests {
         f.session.experience = vec![0, 0, 1000, 3000];
         unavailable_members_and_reserve(&mut party);
         let enemies = [enemy(19, 101)];
-        let mut request = input(&enemies);
+        let mut request = RewardInput::new(&enemies);
         request.maximum_combo = 40;
         for id in 1..=9 {
             let bonus = request.modifiers.members.entry(key(id)).or_default();
@@ -793,14 +807,13 @@ pub(super) mod tests {
         request.modifiers.gald_double = true;
         request.modifiers.gald_one_and_a_half = true;
         let awarded = f.award(party, request, 1);
-        assert_eq!(awarded.rewards.gald, 202);
-        assert_eq!(awarded.rewards.combo_experience, 7);
-        assert_eq!(experience(&awarded.party), [44, 8, 8, 55, 34, 8, 8, 8, 8]);
-        assert!(awarded.advancement.is_empty());
-        assert_eq!(experience_bonus_percent(false, true, i32::MAX, i32::MAX), 0);
-        assert_eq!(
-            experience_bonus_percent(false, true, i32::MAX / 2, i32::MAX),
-            10
+        observe!("EXP and Gald multipliers";
+            awarded.rewards.gald => 202;
+            awarded.rewards.combo_experience => 7;
+            experience(&awarded.party) => [44, 8, 8, 55, 34, 8, 8, 8, 8];
+            awarded.notices.is_empty();
+            experience_bonus_percent(false, true, i32::MAX, i32::MAX) => 0;
+            experience_bonus_percent(false, true, i32::MAX / 2, i32::MAX) => 10;
         );
         for (hp, expected) in [(1, 15), (249, 15), (250, 10), (500, 5), (750, 0), (1000, 0)] {
             assert_eq!(experience_bonus_percent(false, true, hp, 1000), expected);
@@ -815,7 +828,7 @@ pub(super) mod tests {
         party.formation = vec![key(1)];
         for (level_difference, experience, combo) in [(3, 98, 8), (8, 54, 4)] {
             let enemies = [enemy(109, 101)];
-            let mut request = input(&enemies);
+            let mut request = RewardInput::new(&enemies);
             request.maximum_combo = 9;
             request.level_difference = level_difference;
             request.modifiers.gald_one_and_a_half = true;
@@ -828,7 +841,7 @@ pub(super) mod tests {
             assert!((151..=179).contains(&awarded.rewards.gald));
         }
         let enemies = [enemy(0, 60_000_000)];
-        let mut request = input(&enemies);
+        let mut request = RewardInput::new(&enemies);
         request.modifiers.gald_double = true;
         request.modifiers.gald_finder = true;
         let awarded = f.award(party, request, 3);
@@ -842,13 +855,14 @@ pub(super) mod tests {
         // Future and already learned active techniques need no catalogue row.
         let active = f.session.characters.get_mut(&key(1)).unwrap();
         active.allowed_techniques.extend([key(300), key(301)]);
-        active.level_techniques.insert(3, vec![key(300)]);
-        active.level_techniques.get_mut(&2).unwrap().push(key(301));
+        f.session
+            .automatic_levels
+            .extend([(key(300), 3), (key(301), 2)]);
         party.members[0].techniques.insert(key(301));
         // Reserve learning uses session level data without battle learning policy.
         let reserve = f.session.characters.get_mut(&key(5)).unwrap();
         reserve.allowed_techniques.push(key(302));
-        reserve.level_techniques.get_mut(&2).unwrap().push(key(302));
+        f.session.automatic_levels.insert(key(302), 2);
         for member in &mut party.members {
             member.hp = 73;
             member.tp = 12;
@@ -867,7 +881,7 @@ pub(super) mod tests {
             drops: [Some(key(1)), Some(key(1))],
             ..enemies[0].clone()
         }];
-        let partial = f.award(near_limit, input(&doubled), 1);
+        let partial = f.award(near_limit, RewardInput::new(&doubled), 1);
         let [drop] = partial.rewards.items.as_slice() else {
             panic!("identical drops should share one award")
         };
@@ -875,40 +889,36 @@ pub(super) mod tests {
             (drop.count, drop.overflow, partial.party.items[&key(1)]),
             (2, true, 20)
         );
-        let awarded = f.award(party, input(&enemies), 1);
-        assert_eq!(
-            awarded
-                .rewards
-                .items
-                .iter()
-                .map(|award| award.overflow)
-                .collect::<Vec<_>>(),
-            [true, false]
-        );
-        assert_eq!(awarded.party.items[&key(1)], 20);
-        assert_eq!(awarded.party.items[&key(50)], 1);
-        assert_eq!(awarded.party.monsters[&key(36)].drops, [true, true]);
-        assert!(!awarded.party.monsters[&key(36)].scanned);
-        assert_eq!(
-            awarded.party.members[0].active_shortcuts(),
-            [Some(key(1)), None, None, None]
+        let awarded = f.award(party, RewardInput::new(&enemies), 1);
+        let overflow: Vec<_> = awarded
+            .rewards
+            .items
+            .iter()
+            .map(|award| award.overflow)
+            .collect();
+        observe!("inventory and shortcuts";
+            overflow => [true, false];
+            awarded.party.items[&key(1)] => 20;
+            awarded.party.items[&key(50)] => 1;
+            awarded.party.monsters[&key(36)].drops => [true, true];
+            !awarded.party.monsters[&key(36)].scanned;
+            awarded.party.members[0].active_shortcuts() => [Some(key(1)), None, None, None];
         );
         assert_eq!(
             awarded.party.members[4].active_shortcuts(),
             [Some(key(2)), Some(key(1)), Some(key(302)), None]
         );
-        assert!(!awarded.party.members[0].techniques.contains(&key(300)));
-        assert!(awarded.party.members[0].techniques.contains(&key(301)));
-        assert_eq!(
-            (awarded.party.members[0].hp, awarded.party.members[0].tp),
-            (73, 12)
+        observe!("learned skill and vitals";
+            !awarded.party.members[0].techniques.contains(&key(300));
+            awarded.party.members[0].techniques.contains(&key(301));
+            (awarded.party.members[0].hp, awarded.party.members[0].tp) => (73, 12);
         );
+        let levels: Vec<_> = resonance_content::matching_values!(
+            awarded.notices, ResultNotice::Level { character, .. } => character.clone()
+        )
+        .collect();
         assert_eq!(
-            awarded
-                .advancement
-                .iter()
-                .map(|row| row.character.clone())
-                .collect::<Vec<_>>(),
+            levels,
             [1, 4, 5].map(key::<resonance_content::characters::Entry>)
         );
     }
@@ -925,7 +935,7 @@ pub(super) mod tests {
         ] {
             f.session.experience = curve;
             party.members[0].level = level;
-            let mut request = input(&enemies);
+            let mut request = RewardInput::new(&enemies);
             request
                 .modifiers
                 .members
@@ -933,7 +943,10 @@ pub(super) mod tests {
                 .or_default()
                 .vital_growth = [true; 2];
             let awarded = f.award(party.clone(), request, 1);
-            assert!(awarded.notices.is_empty());
+            assert!(awarded.notices.iter().all(|notice| matches!(
+                notice,
+                ResultNotice::Level { .. } | ResultNotice::Technique { .. }
+            )));
             assert_eq!(awarded.party.members[0].level, expected);
         }
     }
@@ -945,7 +958,7 @@ pub(super) mod tests {
         // Give every member the same Happiness board. The award still needs
         // to exclude unavailable characters and reserves.
         let happiness = effect(ex_effect::HAPPINESS);
-        let mut rules = native_session().rules.clone().unwrap();
+        let mut rules = native_session().rules.clone();
         let data = &mut std::sync::Arc::make_mut(&mut rules).ex_skills;
         let row = data.skills.get_mut(&happiness).unwrap();
         row.activation = ExActivation::BattleEnd;
@@ -954,7 +967,7 @@ pub(super) mod tests {
             board.levels = std::array::from_fn(|_| std::array::from_fn(|_| happiness.clone()));
             board.compounds.clear();
         }
-        f.session.rules = Some(rules);
+        f.session.rules = rules;
         party.bind_rules(&f.session);
         f.session.experience = vec![0, 0, 100, 300];
         party.members[0].base_stats[..2].copy_from_slice(&[9990, 995]);
@@ -963,7 +976,7 @@ pub(super) mod tests {
             member.ex_skills[0] = Some(happiness.clone());
         }
         let enemies = [enemy(100, 200)];
-        let mut request = input(&enemies);
+        let mut request = RewardInput::new(&enemies);
         for id in 1..=9 {
             let bonus = request.modifiers.members.entry(key(id)).or_default();
             bonus.vital_growth = [true; 2];
@@ -972,37 +985,29 @@ pub(super) mod tests {
         request.modifiers.happiness_recipient_luck = Some(u16::MAX);
         let awarded = f.award(party, request, 1);
         use ResultNotice::{HappinessExperience, HappinessGald, MaximumVital as Growth};
-        assert_eq!(
-            awarded.notices,
-            [
-                Growth {
+        let mut bonuses = awarded.notices.into_iter().filter(|n| {
+            !matches!(
+                n,
+                ResultNotice::Level { .. } | ResultNotice::Technique { .. }
+            )
+        });
+        for (vital, amount) in [(MaximumVital::Hp, 9), (MaximumVital::Tp, 4)] {
+            assert_eq!(
+                bonuses.next(),
+                Some(Growth {
                     character: key(1),
-                    vital: MaximumVital::Hp,
-                    amount: 9
-                },
-                Growth {
-                    character: key(1),
-                    vital: MaximumVital::Tp,
-                    amount: 4
-                },
-                HappinessExperience {
-                    character: key(1),
-                    amount: 5
-                },
-                HappinessGald {
-                    character: key(1),
-                    amount: 10
-                },
-                HappinessExperience {
-                    character: key(4),
-                    amount: 5
-                },
-                HappinessGald {
-                    character: key(4),
-                    amount: 10
-                },
-            ]
-        );
+                    vital,
+                    amount
+                })
+            );
+        }
+        for character in [key(1), key(4)] {
+            observe!("eligible Happiness recipient";
+                bonuses.next() => Some(HappinessExperience { character: character.clone(), amount: 5 });
+                bonuses.next() => Some(HappinessGald { character, amount: 10 });
+            );
+        }
+        assert!(bonuses.next().is_none());
         assert_eq!(awarded.party.gald, 220);
         assert_eq!(awarded.party.members[4].experience, 108);
     }

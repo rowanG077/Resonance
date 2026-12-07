@@ -22,6 +22,17 @@ fn radial_dead_zone(stick: Vec2) -> Vec2 {
     stick * (((length - STICK_DEAD_ZONE) / (1. - STICK_DEAD_ZONE)).min(1.) / length)
 }
 
+/// Keep the signed value for hysteresis. Physical bindings select one sign.
+pub(crate) fn stick_axes(
+    pad: &Gamepad,
+    filter: fn(Vec2) -> Vec2,
+) -> impl Iterator<Item = (AxisDirection, f32)> {
+    let [left, right] = [pad.left_stick(), pad.right_stick()].map(filter);
+    AxisDirection::pairs()
+        .zip([left.x, left.y, right.x, right.y])
+        .map(|([negative, positive], value)| (if value < 0. { negative } else { positive }, value))
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct PhysicalState {
     values: BTreeMap<PhysicalInput, f32>,
@@ -46,6 +57,16 @@ impl PhysicalState {
             PhysicalInput::Key,
         )
     }
+    pub fn devices<'a>(
+        keys: &ButtonInput<KeyCode>,
+        pads: impl IntoIterator<Item = &'a Gamepad>,
+    ) -> Self {
+        let mut state = Self::keyboard(keys);
+        for pad in pads {
+            state.merge(&Self::gamepad(pad));
+        }
+        state
+    }
     pub fn gamepad(pad: &Gamepad) -> Self {
         let mut state = Self::digital(
             pad.get_pressed(),
@@ -56,25 +77,10 @@ impl PhysicalState {
         state
     }
     fn merge_sticks(&mut self, pad: &Gamepad, filter: fn(Vec2) -> Vec2, axis_dead_zone: f32) {
-        use AxisDirection::*;
-        for (stick, [negative_x, positive_x, negative_y, positive_y]) in [
-            (pad.left_stick(), [LeftLeft, LeftRight, LeftDown, LeftUp]),
-            (
-                pad.right_stick(),
-                [RightLeft, RightRight, RightDown, RightUp],
-            ),
-        ] {
-            let stick = filter(stick);
-            for (axis, value) in [
-                (negative_x, -stick.x),
-                (positive_x, stick.x),
-                (negative_y, -stick.y),
-                (positive_y, stick.y),
-            ] {
-                if value > axis_dead_zone {
-                    let entry = self.values.entry(PhysicalInput::Axis(axis)).or_default();
-                    *entry = entry.max(value);
-                }
+        for (axis, value) in stick_axes(pad, filter) {
+            if value.abs() > axis_dead_zone {
+                let entry = self.values.entry(PhysicalInput::Axis(axis)).or_default();
+                *entry = entry.max(value.abs());
             }
         }
     }
@@ -102,34 +108,35 @@ impl PhysicalState {
     ) -> BTreeSet<PhysicalInput> {
         // Moderate tilts count, but each stick contributes only its strongest
         // direction. Vertical wins ties, giving bindings four cardinal directions.
-        let mut inputs: BTreeSet<_> = self
+        use resonance_content::input::DirectionSource;
+        let mut chosen = [None; DirectionSource::ALL.len()];
+        let mut inputs = BTreeSet::new();
+        for input in self
             .values
-            .iter()
-            .filter(|(input, value)| matches!(input, PhysicalInput::Axis(_)) || **value > 0.65)
-            .map(|(input, _)| input)
+            .keys()
             .chain(&self.pressed)
-            .filter(|input| include(input))
-            .cloned()
-            .collect();
-        let strength = |key: &PhysicalInput| self.values.get(key).copied().unwrap_or(0.);
-        for source in resonance_content::input::DirectionSource::ALL {
-            let slot = |key: &PhysicalInput| {
-                keymap
-                    .direction(key)
-                    .filter(|d| d.source == source)
-                    .map(|d| d.slot)
-            };
-            let strongest = inputs
-                .iter()
-                .filter_map(|input| Some((input, slot(input)?)))
-                .max_by(|(a, x), (b, y)| {
-                    strength(a)
-                        .total_cmp(&strength(b))
-                        .then_with(|| x.vertical().cmp(&y.vertical()))
-                })
-                .map(|(input, _)| input.clone());
-            inputs.retain(|input| slot(input).is_none() || Some(input) == strongest.as_ref());
+            .filter(|key| include(key))
+        {
+            let value = self.values.get(input).copied().unwrap_or_default();
+            if !matches!(input, PhysicalInput::Axis(_))
+                && value <= 0.65
+                && !self.pressed.contains(input)
+            {
+                continue;
+            }
+            if let Some(direction) = keymap.direction(input) {
+                // Key order breaks exact ties, including when a release and
+                // another digital edge occur in the same render.
+                let best = &mut chosen[direction.source as usize];
+                let candidate = (value, direction.slot.vertical(), input);
+                if best.is_none_or(|current| candidate > current) {
+                    *best = Some(candidate);
+                }
+            } else {
+                inputs.insert(input.clone());
+            }
         }
+        inputs.extend(chosen.into_iter().flatten().map(|(_, _, key)| key.clone()));
         inputs
     }
     /// A release and a fresh digital press may arrive in the same render.
@@ -343,41 +350,60 @@ impl HostDevices<'_, '_> {
     }
 }
 
+/// Host shortcuts and controller prompts resolve the same visible menu,
+/// battle party and preferences, including unsaved edits.
+#[derive(SystemParam)]
+pub(crate) struct BindingSources<'w> {
+    session: Option<Res<'w, crate::new_game::Session>>,
+    title: Option<Res<'w, crate::saves::title::TitleMenu>>,
+    preferences: Option<Res<'w, crate::config::Preferences>>,
+    battle: Option<Res<'w, crate::battle::Owner>>,
+}
+impl BindingSources<'_> {
+    fn menu(&self) -> Option<&resonance_game::menu::Menu> {
+        active_menu(
+            self.session.as_ref().and_then(|s| s.menu()),
+            self.title.as_ref().map(|t| &t.0),
+        )
+        .map(|(_, menu)| menu)
+    }
+    pub(crate) fn active(&self) -> (&Keymap, Option<&resonance_events::party::Party>) {
+        let party = self
+            .battle
+            .as_deref()
+            .and_then(crate::battle::Owner::prompt_party)
+            .or_else(|| self.session.as_ref()?.events.world.party.as_ref());
+        (
+            active_keymap(self.menu(), party, self.preferences.as_deref()),
+            party,
+        )
+    }
+}
+
 fn gather_host_input(
     mut devices: HostDevices,
-    session: Option<Res<crate::new_game::Session>>,
-    title: Option<Res<crate::saves::title::TitleMenu>>,
-    preferences: Option<Res<crate::config::Preferences>>,
-    battle: Option<Res<crate::battle::Owner>>,
+    sources: BindingSources,
     mut input: ResMut<HostInput>,
 ) {
     // Consume device edges even while recording so held inputs cannot leak on exit.
     let physical = devices.sample();
     input.actions.clear();
     input.slow_motion = false;
-    if battle
+    if sources
+        .battle
         .as_ref()
-        .is_some_and(|battle| battle.capturing_arte_binding())
+        .is_some_and(|b| b.capturing_arte_binding())
+        || sources
+            .menu()
+            .is_some_and(|m| m.default_keymap() || m.needs_physical_capture())
     {
         return;
     }
-    let menu = active_menu(
-        session.as_deref().and_then(crate::new_game::Session::menu),
-        title.as_ref().map(|title| &title.0),
-    )
-    .map(|(_, menu)| menu);
-    if menu.is_some_and(|menu| menu.default_keymap() || menu.needs_physical_capture()) {
-        return;
-    }
-    let party = battle
-        .as_deref()
-        .and_then(crate::battle::Owner::prompt_party)
-        .or_else(|| session.as_ref()?.events().world.party.as_ref());
-    let map = active_keymap(menu, party, preferences.as_deref());
+    let (map, party) = sources.active();
     input.actions.extend(
         StandardAction::HOST
             .into_iter()
-            .filter(|&action| physical.edge(&map, action)),
+            .filter(|&action| physical.edge(map, action)),
     );
     let shortcut = physical
         .pressed
@@ -422,17 +448,15 @@ fn selected_settings<'a>(
 
 /// Navigation and prompt eligibility must resolve the same map, including the
 /// title's unsaved draft and the keymap editor's fixed escape/navigation keys.
-pub(crate) fn active_keymap(
-    menu: Option<&resonance_game::menu::Menu>,
-    party: Option<&resonance_events::party::Party>,
-    preferences: Option<&crate::config::Preferences>,
-) -> Keymap {
-    if menu.is_some_and(|menu| menu.default_keymap()) {
-        return Keymap::default();
-    }
+pub(crate) fn active_keymap<'a>(
+    menu: Option<&'a resonance_game::menu::Menu>,
+    party: Option<&'a resonance_events::party::Party>,
+    preferences: Option<&'a crate::config::Preferences>,
+) -> &'a Keymap {
+    static DEFAULT: std::sync::LazyLock<Keymap> = std::sync::LazyLock::new(Keymap::default);
     selected_settings(menu, party, preferences)
-        .map(|s| s.keymap.clone())
-        .unwrap_or_default()
+        .filter(|_| !menu.is_some_and(|menu| menu.default_keymap()))
+        .map_or_else(|| &*DEFAULT, |settings| &settings.keymap)
 }
 
 pub(crate) fn settings(
@@ -440,8 +464,8 @@ pub(crate) fn settings(
     preferences: Option<&crate::config::Preferences>,
 ) -> resonance_content::menu_data::CustomizeSettings {
     selected_settings(
-        session.and_then(crate::new_game::Session::menu),
-        session.and_then(|s| s.events().world.party.as_ref()),
+        session.and_then(|session| session.menu()),
+        session.and_then(|s| s.events.world.party.as_ref()),
         preferences,
     )
     .cloned()
@@ -509,10 +533,7 @@ pub(crate) fn resolve_arte_bindings<'a, 'i, B: IntoIterator<Item = &'a ArteBindi
         .into_iter()
         .flatten()
     {
-        use ArteAction::{MoveDown, MoveHorizontal, MoveUp};
-        if matches!(action, MoveUp | MoveDown | MoveHorizontal)
-            || active_keys(action).any(|key| !blocked(key))
-        {
+        if action.movement() || active_keys(action).any(|key| !blocked(key)) {
             held.insert(PhysicalInput::Action(action));
         }
     }
@@ -634,12 +655,133 @@ pub(crate) struct ArteMatch<'a> {
     inputs: BTreeSet<PhysicalInput>,
 }
 
+/// Physical frames shared by prompt, recording, host and battle checks.
+#[cfg(test)]
+pub(crate) mod fixture {
+    use super::*;
+    use resonance_content::input::InputChord;
+    use resonance_content::menu_data::CustomizeSettings;
+    use resonance_game::menu::Menu;
+
+    #[derive(Debug, Clone, Copy)]
+    pub enum Change {
+        Press(KeyCode),
+        Release(KeyCode),
+        Button(GamepadButton),
+        Lift(GamepadButton),
+        Tilt(GamepadAxis, f32),
+    }
+
+    /// Keep held buttons and analogue positions across frames. Clear only the
+    /// edge flags, as Bevy does before it receives the next set of events.
+    #[derive(Default)]
+    pub struct Devices {
+        pub keys: ButtonInput<KeyCode>,
+        pub pad: Gamepad,
+    }
+    impl Devices {
+        pub fn sample(&mut self, changes: impl IntoIterator<Item = Change>) -> PhysicalState {
+            use Change::{Button, Lift, Press, Release, Tilt};
+            self.keys.clear();
+            self.pad.digital_mut().clear();
+            for change in changes {
+                match change {
+                    Press(key) => self.keys.press(key),
+                    Release(key) => self.keys.release(key),
+                    Button(button) => self.pad.digital_mut().press(button),
+                    Lift(button) => self.pad.digital_mut().release(button),
+                    Tilt(axis, value) => {
+                        self.pad.analog_mut().set(axis, value);
+                    }
+                }
+            }
+            PhysicalState::devices(&self.keys, [&self.pad])
+        }
+    }
+
+    pub fn actor(slot: resonance_battle::ControllerPort, control: Control) -> Actor {
+        let mut actor = crate::test_support::actor(Side::Party, 100, 20);
+        actor.control = control;
+        actor.control_slot = slot;
+        actor
+    }
+
+    pub fn binding(name: impl std::fmt::Display, chord: InputChord) -> ArteBinding {
+        ArteBinding {
+            caster: None,
+            technique: resonance_content::arte::document::Key::new(format!("battle/artes/{name}"))
+                .unwrap(),
+            chord,
+        }
+    }
+
+    pub fn customize_menu(settings: CustomizeSettings) -> Menu {
+        let data =
+            resonance_content::test_support::options(resonance_content::options::DIFFICULTIES);
+        let mut menu = Menu::title_customize(settings, data).unwrap();
+        menu.ui.set_instance("menu::customize_state::fade", 0);
+        menu
+    }
+
+    pub fn host(window: Window) -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins(bevy::input::InputPlugin)
+            .init_resource::<crate::config::Preferences>();
+        let window = app.world_mut().spawn((window, PrimaryWindow)).id();
+        install(&mut app);
+        (app, window)
+    }
+
+    pub fn event(window: Entity, key_code: KeyCode, state: ButtonState) -> KeyboardInput {
+        KeyboardInput {
+            key_code,
+            state,
+            window,
+            logical_key: bevy::input::keyboard::Key::Character("test".into()),
+            text: None,
+            repeat: false,
+        }
+    }
+
+    pub fn key(app: &mut App, window: Entity, code: KeyCode, state: ButtonState, repeat: bool) {
+        app.world_mut().write_message(KeyboardInput {
+            repeat,
+            ..event(window, code, state)
+        });
+        app.update();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Preferences;
+    use crate::saves::title::TitleMenu;
+    use crate::test_support::TestApp;
+    use AxisDirection::*;
+    use StandardAction::{Fullscreen, Pause, SpeedToggle};
+    use fixture::{
+        Change::{Button, Lift, Press, Tilt},
+        Devices, actor, binding,
+    };
     use resonance_battle::ControllerPort;
-    use resonance_content::input::InputChord;
-
+    use resonance_content::{
+        input::{
+            PhysicalInput::Axis,
+            fixture::{chord, key, pad},
+        },
+        observe,
+    };
+    const CARDINAL: [(GamepadAxis, AxisDirection, f32); 8] = [
+        (GamepadAxis::LeftStickX, LeftLeft, -1.),
+        (GamepadAxis::LeftStickX, LeftRight, 1.),
+        (GamepadAxis::LeftStickY, LeftDown, -1.),
+        (GamepadAxis::LeftStickY, LeftUp, 1.),
+        (GamepadAxis::RightStickX, RightLeft, -1.),
+        (GamepadAxis::RightStickX, RightRight, 1.),
+        (GamepadAxis::RightStickY, RightDown, -1.),
+        (GamepadAxis::RightStickY, RightUp, 1.),
+    ];
     fn arte(id: u16) -> resonance_content::arte::document::Key {
         resonance_content::arte::document::Key::new(format!("battle/artes/input-test-{id}"))
             .unwrap()
@@ -647,97 +789,59 @@ mod tests {
 
     #[test]
     fn title_menu_owns_bindings_and_edits_until_it_closes() {
+        use resonance_content::menu_data::DisplayMode::Borderless;
         use resonance_game::menu::{Menu, Page};
-        let mut session = Menu::new(Page::Customize, None, false);
-        let mut title = Menu::new(Page::Customize, None, false);
-        session
-            .customize
-            .draft
-            .keymap
-            .assign(StandardAction::Fullscreen, PhysicalInput::Key("F2".into()));
-        title
-            .customize
-            .draft
-            .keymap
-            .assign(StandardAction::Fullscreen, PhysicalInput::Key("F10".into()));
-        let (owner, menu) = active_menu(Some(&session), Some(&title)).unwrap();
-        assert_eq!(owner, MenuOwner::Title);
-        let map = active_keymap(Some(menu), None, None);
-        assert_eq!(
-            map.get(StandardAction::Fullscreen),
-            &[PhysicalInput::Key("F10".into())]
-        );
-        active_menu(Some(&mut session), Some(&mut title))
-            .unwrap()
-            .1
-            .customize
-            .display_mode_override = Some(resonance_content::menu_data::DisplayMode::Borderless);
+        let menu = |shortcut| {
+            let mut menu = Menu::new(Page::Customize, None, false);
+            menu.customize
+                .draft
+                .keymap
+                .assign(Fullscreen, key(shortcut));
+            menu
+        };
+        let mut session = menu("F2");
+        let mut title = menu("F10");
+        let check = |title: &Menu, session: &Menu, expected, name| {
+            let (owner, active) = active_menu(Some(session), Some(title)).unwrap();
+            let map = active_keymap(Some(active), None, None);
+            resonance_content::observe!(owner => expected, map.get(Fullscreen) => &[key(name)]);
+        };
+        check(&title, &session, MenuOwner::Title, "F10");
+        let (_, editor) = active_menu(Some(&mut session), Some(&mut title)).unwrap();
+        editor.customize.display_mode_override = Some(Borderless);
         assert!(session.customize.display_mode_override.is_none());
-        assert_eq!(
-            title.customize.display_mode_override,
-            Some(resonance_content::menu_data::DisplayMode::Borderless)
-        );
-
-        // A load menu still owns the screen over a retained Customize page.
+        assert_eq!(title.customize.display_mode_override, Some(Borderless));
         title.start_at(Page::Slots(resonance_game::menu::Mode::Load));
-        assert_eq!(
-            active_menu(Some(&session), Some(&title)).unwrap().0,
-            MenuOwner::Title
-        );
+        let (owner, _) = active_menu(Some(&session), Some(&title)).unwrap();
+        assert_eq!(owner, MenuOwner::Title);
         title.closed = true;
-        let (owner, menu) = active_menu(Some(&session), Some(&title)).unwrap();
-        assert_eq!(owner, MenuOwner::Session);
-        assert_eq!(
-            active_keymap(Some(menu), None, None).get(StandardAction::Fullscreen),
-            &[PhysicalInput::Key("F2".into())]
-        );
+        check(&title, &session, MenuOwner::Session, "F2");
     }
 
     #[test]
     fn host_shortcuts_sample_primary_nonrepeat_keys_controller_buttons_and_axes_once() {
-        use bevy::input::gamepad::{
-            RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent,
-        };
+        use bevy::input::gamepad::{RawGamepadButtonChangedEvent, RawGamepadEvent};
         #[derive(Resource, Default)]
         struct Edges([usize; 4]);
-        let mut app = App::new();
-        app.add_plugins(bevy::input::InputPlugin)
-            .init_resource::<crate::config::Preferences>()
-            .init_resource::<Edges>()
-            .add_systems(Update, |input: Res<HostInput>, mut edges: ResMut<Edges>| {
-                for (index, action) in [
-                    StandardAction::Fullscreen,
-                    StandardAction::Pause,
-                    StandardAction::SpeedToggle,
-                ]
-                .into_iter()
-                .enumerate()
-                {
+        let (mut app, window) = fixture::host(default());
+        app.init_resource::<Edges>().add_systems(
+            Update,
+            |input: Res<HostInput>, mut edges: ResMut<Edges>| {
+                for (index, action) in [Fullscreen, Pause, SpeedToggle].into_iter().enumerate() {
                     edges.0[index] += usize::from(input.pressed(action));
                 }
                 edges.0[3] += usize::from(input.slow_motion);
-            });
-        install(&mut app);
-        let window = app
-            .world_mut()
-            .spawn((Window::default(), PrimaryWindow))
-            .id();
+            },
+        );
+
         let other = app.world_mut().spawn_empty().id();
-        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        let pad = app.spawn_node(Gamepad::default());
         {
-            let mut preferences = app.world_mut().resource_mut::<crate::config::Preferences>();
-            preferences
-                .settings
-                .keymap
-                .assign(StandardAction::Fullscreen, PhysicalInput::Key("F2".into()));
-            preferences.settings.keymap.assign(
-                StandardAction::Pause,
-                PhysicalInput::Button("Other(9)".into()),
-            );
-            preferences.settings.keymap.assign(
-                StandardAction::SpeedToggle,
-                PhysicalInput::Axis(AxisDirection::RightRight),
-            );
+            let mut preferences = app.edit_resource::<Preferences>();
+            let keymap = &mut preferences.settings.keymap;
+            keymap.assign(Fullscreen, key("F2"));
+            keymap.assign(Pause, PhysicalInput::Button("Other(9)".into()));
+            keymap.assign(SpeedToggle, PhysicalInput::Axis(RightRight));
         }
         for key_code in [KeyCode::F2, KeyCode::F10] {
             for (target, state, repeat) in [
@@ -747,15 +851,7 @@ mod tests {
                 (window, ButtonState::Released, false),
                 (other, ButtonState::Pressed, false),
             ] {
-                app.world_mut().write_message(KeyboardInput {
-                    key_code,
-                    logical_key: bevy::input::keyboard::Key::Character("test".into()),
-                    state,
-                    text: None,
-                    repeat,
-                    window: target,
-                });
-                app.update();
+                fixture::key(&mut app, target, key_code, state, repeat);
             }
         }
         app.world_mut()
@@ -767,19 +863,21 @@ mod tests {
         app.update();
         app.update();
         for value in [0.9, 0.9, 0., 0.9] {
-            app.world_mut()
-                .write_message(RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(
-                    pad,
-                    GamepadAxis::RightStickX,
-                    value,
-                )));
-            app.update();
+            update_gamepad_axes(&mut app, &[(pad, GamepadAxis::RightStickX, value)]);
         }
-        assert_eq!(app.world().resource::<Edges>().0, [1, 1, 2, 1]);
+        assert_eq!(app.read_resource::<Edges>().0, [1, 1, 2, 1]);
 
         // The inspection key follows recorder ownership, and a player binding
         // takes precedence after recording ends.
-        use crate::saves::title::TitleMenu;
+
+        let inspect = |app: &mut App, state| {
+            app.world_mut().write_message(KeyboardInput {
+                logical_key: bevy::input::keyboard::Key::F10,
+                ..fixture::event(window, KeyCode::F10, state)
+            });
+            app.update();
+            assert!(!app.read_resource::<HostInput>().slow_motion);
+        };
         use resonance_game::menu::{Page, input_capture::Capture};
         for page in [Page::Customize, Page::Tech] {
             let mut menu = TitleMenu::load(&Default::default());
@@ -805,50 +903,25 @@ mod tests {
                 ButtonState::Pressed,
                 ButtonState::Released,
             ] {
-                app.world_mut().write_message(KeyboardInput {
-                    key_code: KeyCode::F10,
-                    logical_key: bevy::input::keyboard::Key::F10,
-                    state,
-                    text: None,
-                    repeat: false,
-                    window,
-                });
-                app.update();
-                assert!(!app.world().resource::<HostInput>().slow_motion);
+                inspect(&mut app, state);
             }
         }
         app.world_mut().remove_resource::<TitleMenu>();
-        app.world_mut()
-            .resource_mut::<crate::config::Preferences>()
+        app.edit_resource::<Preferences>()
             .settings
             .keymap
-            .assign(StandardAction::Fullscreen, PhysicalInput::Key("F10".into()));
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::F10,
-            logical_key: bevy::input::keyboard::Key::F10,
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window,
-        });
-        app.update();
-        let input = app.world().resource::<HostInput>();
-        assert!(input.pressed(StandardAction::Fullscreen));
-        assert!(!input.slow_motion);
+            .assign(Fullscreen, key("F10"));
+        inspect(&mut app, ButtonState::Pressed);
+        assert!(app.read_resource::<HostInput>().pressed(Fullscreen));
     }
 
     fn host_axis_app(direction: AxisDirection) -> (App, Entity) {
-        let mut app = App::new();
-        app.add_plugins(bevy::input::InputPlugin)
-            .init_resource::<crate::config::Preferences>();
-        install(&mut app);
-        app.world_mut().spawn((Window::default(), PrimaryWindow));
-        app.world_mut()
-            .resource_mut::<crate::config::Preferences>()
+        let (mut app, _) = fixture::host(default());
+        app.edit_resource::<Preferences>()
             .settings
             .keymap
-            .assign(StandardAction::Pause, PhysicalInput::Axis(direction));
-        let pad = app.world_mut().spawn(Gamepad::default()).id();
+            .assign(Pause, PhysicalInput::Axis(direction));
+        let pad = app.spawn_node(Gamepad::default());
         (app, pad)
     }
 
@@ -865,160 +938,115 @@ mod tests {
 
     fn pause_axis_frame(app: &mut App, changes: &[(Entity, GamepadAxis, f32)]) -> bool {
         update_gamepad_axes(app, changes);
-        app.world()
-            .resource::<HostInput>()
-            .pressed(StandardAction::Pause)
+        app.read_resource::<HostInput>().pressed(Pause)
     }
 
     #[test]
     fn host_axis_shortcuts_require_release_before_repeating() {
-        use AxisDirection::*;
-        for (axis, direction, sign) in [
-            (GamepadAxis::LeftStickX, LeftLeft, -1.),
-            (GamepadAxis::LeftStickX, LeftRight, 1.),
-            (GamepadAxis::LeftStickY, LeftDown, -1.),
-            (GamepadAxis::LeftStickY, LeftUp, 1.),
-            (GamepadAxis::RightStickX, RightLeft, -1.),
-            (GamepadAxis::RightStickX, RightRight, 1.),
-            (GamepadAxis::RightStickY, RightDown, -1.),
-            (GamepadAxis::RightStickY, RightUp, 1.),
-        ] {
+        for (axis, direction, sign) in CARDINAL {
             let (mut app, pad) = host_axis_app(direction);
-            for (value, pressed) in [
-                (0.9, true),
-                (0.71, false),
-                (0.73, false),
-                (0.71, false),
-                (0.73, false),
-                (0.55, false), // Still tilted: stay latched even well below the press threshold.
-                (0.9, false),
-                (0.4, false), // Release enough to rearm without requiring exact zero.
-                (0.71, false),
-                (0.9, true),
-                (0., false),
-                (0.9, true),
-            ] {
-                assert_eq!(
-                    pause_axis_frame(&mut app, &[(pad, axis, value * sign)]),
-                    pressed,
-                    "{direction:?} at {value}"
-                );
-            }
+            // 0.55 is still latched, while 0.4 rearms without requiring exact zero.
+            let tilts = [
+                0.9, 0.71, 0.73, 0.71, 0.73, 0.55, 0.9, 0.4, 0.71, 0.9, 0., 0.9,
+            ];
+            let edges = tilts.map(|value| pause_axis_frame(&mut app, &[(pad, axis, value * sign)]));
+            let presses: Vec<_> = edges
+                .iter()
+                .enumerate()
+                .filter_map(|(i, down)| down.then_some(i))
+                .collect();
+            assert_eq!(presses, [0, 9, 11], "{direction:?} on {tilts:?}");
         }
     }
 
     #[test]
     fn host_axis_shortcuts_keep_controllers_independent() {
-        let (mut app, a) = host_axis_app(AxisDirection::RightRight);
-        let b = app.world_mut().spawn(Gamepad::default()).id();
-        let axis = GamepadAxis::RightStickX;
-        assert!(pause_axis_frame(&mut app, &[(a, axis, 0.9)]));
-        assert!(pause_axis_frame(&mut app, &[(b, axis, 0.9)]));
-        assert!(!pause_axis_frame(&mut app, &[]));
-        for pad in [b, a] {
-            assert!(!pause_axis_frame(&mut app, &[(pad, axis, 0.)]));
-            assert!(pause_axis_frame(&mut app, &[(pad, axis, 0.9)]));
+        let (mut app, a) = host_axis_app(RightRight);
+        let b = app.spawn_node(Gamepad::default());
+        let mut frame = |pads: &[Entity], value| {
+            let changes: Vec<_> = pads
+                .iter()
+                .map(|&pad| (pad, GamepadAxis::RightStickX, value))
+                .collect();
+            pause_axis_frame(&mut app, &changes)
+        };
+        // A held tilt never rearms another pad. Simultaneous presses still
+        // resolve to one host action in this frame.
+        for (pads, value, expected) in [
+            (&[a][..], 0.9, true),
+            (&[b], 0.9, true),
+            (&[], 0., false),
+            (&[b], 0., false),
+            (&[b], 0.9, true),
+            (&[a], 0., false),
+            (&[a], 0.9, true),
+            (&[a, b], 0., false),
+            (&[a, b], 0.9, true),
+            (&[], 0., false),
+        ] {
+            assert_eq!(frame(pads, value), expected, "{pads:?} at {value}");
         }
-        assert!(!pause_axis_frame(&mut app, &[(a, axis, 0.), (b, axis, 0.)]));
-        // Simultaneous presses still resolve to one host action in this frame.
-        assert!(pause_axis_frame(
-            &mut app,
-            &[(a, axis, 0.9), (b, axis, 0.9)]
-        ));
-        assert!(!pause_axis_frame(&mut app, &[]));
     }
 
-    #[test]
-    fn host_axis_shortcuts_consume_tilts_while_controls_owns_input() {
-        use resonance_game::menu::Menu;
-        let (mut app, pad) = host_axis_app(AxisDirection::RightRight);
-        let settings = app
-            .world()
-            .resource::<crate::config::Preferences>()
-            .settings
-            .clone();
-        let mut menu = Menu::title_customize(
-            settings,
-            resonance_content::test_support::options(resonance_content::options::DIFFICULTIES),
-        )
-        .unwrap();
-        menu.ui.set_instance("menu::customize_state::fade", 0);
-        menu.ui.set_instance("menu::customize_state::panel", 6);
-        menu.prime_page().unwrap();
-        assert!(menu.default_keymap());
-        app.insert_resource(crate::saves::title::TitleMenu(menu));
-        let axis = GamepadAxis::RightStickX;
-        assert!(!pause_axis_frame(&mut app, &[(pad, axis, 0.9)]));
-        {
-            let mut title = app
-                .world_mut()
-                .resource_mut::<crate::saves::title::TitleMenu>();
-            title.0.ui.set_instance("menu::customize_state::panel", 0);
-            title.0.step(default());
-            assert!(!title.0.default_keymap());
+    resonance_content::scenarios! {
+        setup {
+            let (mut app, pad) = host_axis_app(RightRight);
+            let tilt = |app:&mut App,value| pause_axis_frame(app,&[(pad,GamepadAxis::RightStickX,value)]);
         }
-        for value in [0.71, 0.73, 0.9, 0.] {
-            assert!(!pause_axis_frame(&mut app, &[(pad, axis, value)]));
-        }
-        assert!(pause_axis_frame(&mut app, &[(pad, axis, 0.9)]));
-    }
 
-    #[test]
-    fn host_axis_shortcuts_forget_disconnected_controllers() {
-        let (mut app, pad) = host_axis_app(AxisDirection::RightRight);
-        let axis = GamepadAxis::RightStickX;
-        assert!(pause_axis_frame(&mut app, &[(pad, axis, 0.9)]));
-        app.world_mut().entity_mut(pad).remove::<Gamepad>();
-        assert!(!pause_axis_frame(&mut app, &[]));
-        app.world_mut().entity_mut(pad).insert(Gamepad::default());
-        assert!(pause_axis_frame(&mut app, &[(pad, axis, 0.9)]));
+        host_axis_shortcuts_consume_tilts_while_controls_owns_input {
+            let mut menu = fixture::customize_menu(app.read_resource::<Preferences>().settings.clone());
+            menu.ui.set_instance("menu::customize_state::panel", 6);
+            menu.prime_page().unwrap();
+            assert!(menu.default_keymap());
+            app.insert_resource(TitleMenu(menu));
+            assert!(!tilt(&mut app,0.9));
+            {
+                let mut title = app.edit_resource::<TitleMenu>();
+                title.0.ui.set_instance("menu::customize_state::panel", 0);
+                title.0.step(default());
+                assert!(!title.0.default_keymap());
+            }
+            for value in [0.71, 0.73, 0.9, 0.] {
+                assert!(!tilt(&mut app,value));
+            }
+        } => [tilt(&mut app,0.9)];
+
+        host_axis_shortcuts_forget_disconnected_controllers {
+            assert!(tilt(&mut app,0.9));
+            app.world_mut().entity_mut(pad).remove::<Gamepad>();
+            assert!(!pause_axis_frame(&mut app, &[]));
+            app.world_mut().entity_mut(pad).insert(Gamepad::default());
+        } => [tilt(&mut app,0.9)];
     }
 
     #[test]
     fn digital_directions_use_vertical_priority_and_follow_remapped_movement() {
+        use GamepadButton::{DPadRight, DPadUp};
+        use KeyCode::{ArrowRight, ArrowUp, KeyL, KeyW};
+        use StandardAction::{MoveRight, MoveUp, OrderRight, OrderUp};
         let mut map = Keymap::default();
-        map.assign(StandardAction::MoveRight, PhysicalInput::Key("KeyL".into()));
-        let mut keys = ButtonInput::default();
-        for (horizontal, vertical) in [
-            (KeyCode::ArrowRight, KeyCode::ArrowUp),
-            (KeyCode::KeyL, KeyCode::KeyW),
+        map.assign(MoveRight, key("KeyL"));
+        for (pair, expected, action) in [
+            ([Press(ArrowRight), Press(ArrowUp)], key("ArrowUp"), MoveUp),
+            ([Press(KeyL), Press(KeyW)], key("KeyW"), MoveUp),
+            ([Button(DPadRight), Button(DPadUp)], pad("DPadUp"), OrderUp),
         ] {
-            keys.reset_all();
-            keys.press(horizontal);
-            keys.press(vertical);
-            let state = PhysicalState::keyboard(&keys);
-            assert_eq!(
-                state.capture_inputs(&map),
-                [PhysicalInput::Key(format!("{vertical:?}"))].into()
-            );
-            assert!(state.down(&map, StandardAction::MoveUp));
+            let state = Devices::default().sample(pair);
+            assert_eq!(state.capture_inputs(&map), [expected].into());
+            assert!(state.down(&map, action));
+            if action == OrderUp {
+                assert!(state.down(&map, OrderRight));
+            }
         }
-        let mut pad = Gamepad::default();
-        pad.digital_mut().press(GamepadButton::DPadRight);
-        pad.digital_mut().press(GamepadButton::DPadUp);
-        let state = PhysicalState::gamepad(&pad);
-        assert_eq!(
-            state.capture_inputs(&map),
-            [PhysicalInput::Button("DPadUp".into())].into()
-        );
-        assert!(state.down(&map, StandardAction::OrderRight));
-        assert!(state.down(&map, StandardAction::OrderUp));
     }
 
     #[test]
     fn each_stick_contributes_one_cardinal_binding_direction() {
-        use AxisDirection::*;
         let map = Keymap::default();
-        for (axes, directions) in [
-            (
-                [GamepadAxis::LeftStickX, GamepadAxis::LeftStickY],
-                [LeftLeft, LeftRight, LeftDown, LeftUp],
-            ),
-            (
-                [GamepadAxis::RightStickX, GamepadAxis::RightStickY],
-                [RightLeft, RightRight, RightDown, RightUp],
-            ),
-        ] {
+        use GamepadAxis::*;
+        let axes = [(LeftStickX, LeftStickY), (RightStickX, RightStickY)];
+        for ((horizontal, vertical), directions) in axes.into_iter().zip(AxisDirection::STICKS) {
             for (x, y, direction) in [
                 (0.9, 0.8, directions[1]),
                 (-0.9, 0.8, directions[0]),
@@ -1028,16 +1056,10 @@ mod tests {
                 (-0.8, -0.8, directions[2]),
                 (0.3, 0.4, directions[3]),
             ] {
-                let mut pad = Gamepad::default();
-                pad.analog_mut().set(axes[0], x);
-                pad.analog_mut().set(axes[1], y);
-                let mut state = PhysicalState::gamepad(&pad);
+                let mut state = Devices::default().sample([Tilt(horizontal, x), Tilt(vertical, y)]);
                 state.track_edges(&mut BTreeSet::new());
-                assert_eq!(
-                    state.capture_inputs(&map),
-                    [PhysicalInput::Axis(direction)].into()
-                );
-                let movement = if axes[0] == GamepadAxis::LeftStickX {
+                assert_eq!(state.capture_inputs(&map), [Axis(direction)].into());
+                let movement = if horizontal == LeftStickX {
                     state.movement(&map)
                 } else {
                     state.camera(&map)
@@ -1053,7 +1075,7 @@ mod tests {
         let map = Keymap::default();
         let mut app = App::new();
         app.add_plugins(bevy::input::InputPlugin);
-        let entity = app.world_mut().spawn(Gamepad::default()).id();
+        let entity = app.spawn_node(Gamepad::default());
         for (x, y, expected) in [
             (0.95, -0.165, [0.95, -0.165]),
             (0.95, 0., [0.95, 0.]),
@@ -1069,7 +1091,7 @@ mod tests {
                 &mut app,
                 &[(entity, LeftStickX, x), (entity, LeftStickY, y)],
             );
-            let pad = app.world().get::<Gamepad>(entity).unwrap();
+            let pad = app.component::<Gamepad>(entity);
             let movement = PhysicalState::gamepad(pad).flight_movement(&map, [pad]);
             assert_eq!(movement.to_array(), expected, "stick ({x}, {y})");
         }
@@ -1097,94 +1119,59 @@ mod tests {
 
     #[test]
     fn moderate_stick_tilts_record_and_resolve_combos_with_every_standard_button() {
-        use AxisDirection::*;
         use resonance_game::menu::input_capture::Capture;
         let map = Keymap::default();
-        let mut actor = crate::test_support::actor(Side::Party, 100, 20);
-        actor.control = Control::Manual;
-        actor.control_slot = ControllerPort::One;
-        for (axis, value, direction) in [
-            (GamepadAxis::LeftStickX, -0.35, LeftLeft),
-            (GamepadAxis::LeftStickX, 0.35, LeftRight),
-            (GamepadAxis::LeftStickY, -0.35, LeftDown),
-            (GamepadAxis::LeftStickY, 0.35, LeftUp),
-            (GamepadAxis::RightStickX, -0.35, RightLeft),
-            (GamepadAxis::RightStickX, 0.35, RightRight),
-            (GamepadAxis::RightStickY, -0.35, RightDown),
-            (GamepadAxis::RightStickY, 0.35, RightUp),
-        ] {
+        use GamepadButton::*;
+        let actor = actor(ControllerPort::One, Control::Manual);
+        for (axis, direction, sign) in CARDINAL {
+            let value = 0.35 * sign;
             for button in [
-                GamepadButton::South,
-                GamepadButton::East,
-                GamepadButton::West,
-                GamepadButton::North,
-                GamepadButton::LeftTrigger,
-                GamepadButton::RightTrigger,
-                GamepadButton::Z,
-                GamepadButton::Start,
+                South,
+                East,
+                West,
+                North,
+                LeftTrigger,
+                RightTrigger,
+                Z,
+                Start,
             ] {
-                let mut pad = Gamepad::default();
-                pad.analog_mut().set(axis, value);
-                pad.digital_mut().press(GamepadButton::South);
+                let mut devices = Devices::default();
                 let mut capture = Capture::chord(map.get(StandardAction::Confirm).iter().cloned());
-                let sample = |pad: &Gamepad| PhysicalState::gamepad(pad).capture_inputs(&map);
-                assert!(capture.sample(&sample(&pad)).is_none());
-                pad.digital_mut().release(GamepadButton::South);
-                pad.digital_mut().clear();
-                // The direction stays tilted while the opener is released.
-                assert!(capture.sample(&sample(&pad)).is_none());
-                pad.digital_mut().press(button);
-                let physical = PhysicalState::gamepad(&pad);
-                assert!(capture.sample(&physical.capture_inputs(&map)).is_none());
-                pad.digital_mut().release(button);
-                pad.digital_mut().clear();
-                assert!(capture.sample(&sample(&pad)).is_none());
-                pad.analog_mut().set(axis, 0.);
-                let chord = capture.sample(&sample(&pad)).unwrap();
+                let mut sample =
+                    |state: &PhysicalState| capture.sample(&state.capture_inputs(&map));
+                // The direction stays tilted as the opener is released and
+                // remains tilted after releasing the chosen button.
+                let open = devices.sample([Tilt(axis, value), Button(South)]);
+                assert!(sample(&open).is_none());
+                assert!(sample(&devices.sample([Lift(South)])).is_none());
+                let physical = devices.sample([Button(button)]);
+                assert!(sample(&physical).is_none());
+                assert!(sample(&devices.sample([Lift(button)])).is_none());
+                let chord = sample(&devices.sample([Tilt(axis, 0.)])).unwrap();
+                let actual = chord.0.iter().cloned().collect::<BTreeSet<_>>();
                 assert_eq!(
-                    chord.0.iter().cloned().collect::<BTreeSet<_>>(),
-                    [
-                        PhysicalInput::Axis(direction),
-                        PhysicalInput::Button(format!("{button:?}"))
-                    ]
-                    .into()
+                    actual,
+                    [Axis(direction), pad(&format!("{button:?}"))].into()
                 );
                 chord.validate(&map).unwrap();
-                let binding = [ArteBinding {
-                    caster: None,
-                    technique: arte(66),
-                    chord,
-                }];
+                let binding = [binding("input-test-66", chord)];
                 let resolution = resolve_chords(0, &physical, &actor, &binding);
                 assert_eq!(resolution.selected.unwrap().binding.technique, arte(66));
             }
         }
-        assert!(
-            InputChord(vec![PhysicalInput::Button("South".into())])
-                .validate(&map)
-                .is_err()
-        );
+        assert!(chord([pad("South")]).validate(&map).is_err());
     }
+
     #[test]
     fn most_specific_chord_belongs_to_the_player_on_its_port() {
-        let mut manual = crate::test_support::actor(Side::Party, 100, 20);
-        manual.control = Control::Manual;
-        manual.control_slot = ControllerPort::Three;
+        let manual = actor(ControllerPort::Three, Control::Manual);
         let mut auto = manual.clone();
         auto.control = Control::Auto;
-        let cancel = PhysicalInput::Button("East".into());
-        let axis = PhysicalInput::Axis(AxisDirection::LeftRight);
+        let cancel = pad("East");
+        let axis = Axis(LeftRight);
         let bindings = [
-            ArteBinding {
-                caster: None,
-                technique: arte(1),
-                chord: InputChord(vec![cancel.clone()]),
-            },
-            ArteBinding {
-                caster: None,
-                technique: arte(35),
-                chord: InputChord(vec![cancel.clone(), axis.clone()]),
-            },
+            binding("input-test-1", chord([cancel.clone()])),
+            binding("input-test-35", chord([cancel.clone(), axis.clone()])),
         ];
         let physical = PhysicalState {
             pressed: [cancel.clone(), axis].into(),
@@ -1193,9 +1180,11 @@ mod tests {
         let sample = |port, actor| resolve_chords(port, &physical, actor, &bindings);
         assert!(sample(0, &manual).selected.is_none());
         let resolution = sample(2, &manual);
-        assert_eq!(resolution.selected.unwrap().binding.technique, arte(35));
-        assert_eq!(resolution.active.len(), 2);
-        assert_eq!(resolution.consumed, physical.pressed);
+        observe!("more specific two-key chord";
+            resolution.selected.unwrap().binding.technique => arte(35);
+            resolution.active.len() => 2;
+            resolution.consumed => physical.pressed;
+        );
         for port in [0, 2] {
             let ignored = sample(port, &auto);
             assert!(ignored.selected.is_none());

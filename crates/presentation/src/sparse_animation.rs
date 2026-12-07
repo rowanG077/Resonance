@@ -1,8 +1,9 @@
 //! Shared authored curves: loaded once, evaluated at the requested clip time.
 pub(crate) mod affine;
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
 use resonance_content::animation::{FRAME_HZ, Motion, Transform as PoseTransform};
+use resonance_content::requirements;
 
 /// Indexed model bindings retain separate transforms for body, outline and instances.
 #[derive(Default)]
@@ -35,9 +36,8 @@ impl<K: PartialEq> Clip<K> {
             return Ok(false);
         }
         let [from, to] = endpoints();
-        ensure!(
-            [from.1, to.1].into_iter().all(|t| t.is_finite() && t >= 0.),
-            "invalid animation endpoint time"
+        requirements!("invalid animation endpoint time" =>
+            [from.1, to.1].into_iter().all(|t| t.is_finite() && t >= 0.)
         );
         self.key = None;
         self.pairs.clear();
@@ -89,6 +89,41 @@ impl<K: PartialEq> Clip<K> {
 }
 
 impl Binding {
+    #[cfg(test)]
+    pub(crate) fn spawn(
+        world: &mut World,
+        parent: Entity,
+        skeleton: &resonance_content::animation::Skeleton,
+        extras: Option<&serde_json::Value>,
+    ) -> Self {
+        let bones: Vec<_> = skeleton
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, bone)| {
+                let bind = bone.bind;
+                let rest = Transform {
+                    translation: Vec3::from_array(bind.translation),
+                    rotation: Quat::from_array(bind.rotation),
+                    scale: Vec3::from_array(bind.scale),
+                };
+                let mut node = world.spawn(rest);
+                if let Some(model) = extras {
+                    node.insert(bevy::gltf::GltfExtras {
+                        value: model["nodes"][i]["extras"].to_string(),
+                    });
+                }
+                (node.id(), rest)
+            })
+            .collect();
+        for (bone, &(entity, _)) in skeleton.bones.iter().zip(&bones) {
+            world.entity_mut(entity).insert(ChildOf(
+                bone.parent.map_or(parent, |i| bones[usize::from(i)].0),
+            ));
+        }
+        Self(bones)
+    }
+
     pub fn clip<K>(self) -> Clip<K> {
         Clip {
             binding: self,
@@ -116,10 +151,7 @@ impl Binding {
         frame: f32,
         mut write: impl FnMut(usize, affine::Pose),
     ) -> Result<()> {
-        ensure!(
-            frame.is_finite() && frame >= 0.,
-            "invalid animation sample time"
-        );
+        requirements!("invalid animation sample time" => frame.is_finite(), frame >= 0.);
         for track in &motion.tracks {
             let index = usize::from(track.bone);
             let &(_, rest) = self
@@ -145,19 +177,13 @@ pub(super) fn sample_track(
         rotation: rest.rotation.to_array(),
         scale: rest.scale.to_array(),
     };
-    use resonance_content::animation::pose::LocalPose;
-    let pose = if track.is_affine() {
-        LocalPose::Affine(track.sample_matrix(frame, bind)?)
-    } else {
-        LocalPose::Trs(track.sample(frame, bind)?)
-    };
-    Ok(pose.into())
+    Ok(track.sample_pose(frame, bind)?.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::ecs::system::RunSystemOnce;
+    use crate::test_support::TestApp;
 
     #[test]
     fn joint_twist_uses_the_bind_axes_without_moving_its_origin() {
@@ -226,8 +252,6 @@ mod tests {
             tracks: vec![Track {
                 bone: 0,
                 nodes: vec![std::sync::Arc::new(NodeTrack {
-                    visibility: None,
-                    bind: Default::default(),
                     translation: Some(Channel {
                         interpolation: Interpolation::CubicSpline,
                         times: vec![0.0, 0.066_666_67],
@@ -240,21 +264,13 @@ mod tests {
                             [0.0, 0.0, 0.0],
                         ],
                     }),
-                    rotation: None,
-                    scale: None,
+                    ..NodeTrack::new(default())
                 })],
             }],
         };
         motion.validate_bones(1).unwrap();
-        assert_eq!(
-            motion.tracks[0].nodes[0]
-                .translation
-                .as_ref()
-                .unwrap()
-                .times
-                .len(),
-            2
-        );
+        let translation = motion.tracks[0].nodes[0].translation.as_ref().unwrap();
+        assert_eq!(translation.times.len(), 2);
         let expected = motion.tracks[0]
             .sample(0.125, PoseTransform::default())
             .unwrap();
@@ -263,20 +279,16 @@ mod tests {
             .spawn(Transform::from_xyz(99., 99., 99.).with_scale(Vec3::splat(5.)))
             .id();
         let mut clip = Binding(vec![(bone, Transform::IDENTITY)]).clip();
-        world
-            .run_system_once(move |mut nodes: Query<&mut Transform>| {
-                clip.sample((), || [(&motion, 0.125 / FRAME_HZ); 2])
-                    .unwrap();
-                clip.apply(0., &mut nodes, &mut affine::Locals::default());
-            })
-            .unwrap();
+        world.run_once(move |mut nodes: Query<&mut Transform>| {
+            clip.sample((), || [(&motion, 0.125 / FRAME_HZ); 2])
+                .unwrap();
+            clip.apply(0., &mut nodes, &mut affine::Locals::default());
+        });
         let actual = world.get::<Transform>(bone).unwrap();
-        assert!(
-            actual
-                .translation
-                .abs_diff_eq(Vec3::from_array(expected.translation), 0.000001)
-        );
-        assert_eq!(actual.scale, Vec3::ONE);
-        assert_eq!(actual.rotation, Quat::IDENTITY);
+        resonance_content::observe! {"fractional animation";
+            actual.translation.abs_diff_eq(Vec3::from_array(expected.translation), 0.000001);
+            actual.scale => Vec3::ONE;
+            actual.rotation => Quat::IDENTITY;
+        }
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::observe;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, path::Path};
@@ -60,18 +61,15 @@ fn current_scene_evidence_verifies_documents_and_original_byte_ranges() -> Resul
             "files":effects,"media":media,"source":bank_source},
     });
     let (scene, effects) = registered_scene(&registration)?;
-    assert_eq!(scene.duration, 120);
-    assert!(effects.programs.is_empty());
+    observe!(scene.duration => 120, effects.programs.is_empty());
     let image = &effects.art.unwrap().textures[&6][0].images[0];
-    assert_eq!(image.path, "sprites#rain");
-    assert_eq!(image.region, Some([1, 2, 128, 128]));
+    observe!(image.path => "sprites#rain", image.region => Some([1, 2, 128, 128]));
     let evidence = Evidence::parse(&registration["scene"])?;
-    assert_eq!(
-        evidence.read(&image.path)?.as_ref(),
-        crate::input_icons::test_image()
+    observe!(
+        evidence.read(&image.path)?.as_ref() => crate::input_icons::test_image(),
+        evidence.read(sheet).is_err(),
+        serde_json::to_value(&scene)?.get("source_sha256").is_none(),
     );
-    assert!(evidence.read(sheet).is_err());
-    assert!(serde_json::to_value(&scene)?.get("source_sha256").is_none());
 
     registration["effects_range"][0] = json!(5);
     assert!(registered_scene(&registration).is_err());
@@ -163,16 +161,12 @@ fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
         "version": 1, "entry": entry, "files": files, "media": media, "source": source
     }))?;
     let (actual, _) = evidence.enemy(0)?;
-    assert_eq!(
-        serde_json::to_value(&actual.rules)?,
-        serde_json::to_value(&expected.definition)?
+    observe!(
+        serde_json::to_value(&actual.rules)? => serde_json::to_value(&expected.definition)?,
+        actual.actions.len() => expected.actions.len(),
     );
-    assert_eq!(actual.actions.len(), expected.actions.len());
     for (key, action) in expected.actions.iter() {
-        assert_eq!(
-            serde_json::to_value(actual.actions.get(key)?)?,
-            serde_json::to_value(action)?
-        );
+        observe!(serde_json::to_value(actual.actions.get(key)?)? => serde_json::to_value(action)?);
     }
     for (index, row) in expected.definition.actions.rows.iter().enumerate() {
         let track = row
@@ -182,10 +176,7 @@ fn enemy_evidence_retains_named_rules_and_selected_actions() -> Result<()> {
             .map(|key| expected.actions.get(key))
             .transpose()?
             .and_then(action::Definition::enemy);
-        assert_eq!(
-            serde_json::to_value(actual.track(index)?)?,
-            serde_json::to_value(track)?
-        );
+        observe!(serde_json::to_value(actual.track(index)?)? => serde_json::to_value(track)?);
     }
     assert!(
         actual

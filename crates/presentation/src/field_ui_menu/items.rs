@@ -22,7 +22,7 @@ mod tests {
 
     #[test]
     fn inventory_columns_fade_and_scroll() -> Result<()> {
-        let (_, data, _) = crate::menu_fixture::fixture();
+        let (session, _) = crate::menu_fixture::fixture();
         let paint = |from: (usize, i8), to: (usize, i8), row, fade, count| -> Result<_> {
             let rows = rows(count);
             let mut ui = UiState::default();
@@ -36,9 +36,8 @@ mod tests {
             next.retain("menu::items_state::battle_first", to.0 as i32);
             next.set_instance("menu::items_state::scroll", to.1.into());
             let run = |current: &UiState, other: &UiState, reverse| {
-                let mut probe = Probe::inventory(&rows, other, reverse);
-                probe.battle_data = Some(&data);
-                probe.run(current, Page::Items)
+                let battle = Owner::Battle(BattlePage::Items(&rows, &session.rules));
+                Probe::interpolating(battle, other, reverse).run(current, Page::Items)
             };
             let list = run(&ui, &next, false)?;
             assert_eq!(
@@ -77,24 +76,25 @@ mod tests {
 
     #[test]
     fn target_panel_keeps_the_inventory_cursor_and_marks_every_group_member() -> Result<()> {
-        let (mut session, data, mut party) = crate::menu_fixture::fixture();
+        let (mut session, mut party) = crate::menu_fixture::fixture();
         // This panel is targeting a consumable, with no equipment preview.
-        let key = data.item_ui_key(3).unwrap();
-        std::sync::Arc::make_mut(&mut session)
-            .items
-            .get_mut(key)
-            .unwrap()
-            .equipment_kind = None;
+        let key = session.rules.item_ui_key(3).unwrap().clone();
+        crate::menu_fixture::rules_mut(&mut session).items[&key].category =
+            symphonia_constants::ItemCategory::Gel;
         party.formation.truncate(5);
-        let menu = crate::menu_fixture::field_menu(Page::Items, session, data, party);
-        let rows = rows(1);
+        party.items = [(key.clone(), 1)].into();
+        let category = session.rules.items[&key]
+            .inventory_category()
+            .context("test consumable category")?;
+
+        let menu = crate::menu_fixture::field_menu(Page::Items, session, party);
         let paint = |ui: &UiState| -> Result<_> {
             let other = UiState::default();
-            let mut probe = Probe::inventory(&rows, &other, false);
-            probe.menu = Some(&menu);
+            let probe = Probe::interpolating(Owner::Menu(&menu), &other, false);
             Ok(probe.run(ui, Page::Items)?.cursors)
         };
         let mut ui = UiState::default();
+        ui.set("menu::items_state::category", category as i32);
         ui.set("menu::items_state::focus", 2);
         ui.set_instance("menu::items_state::target", 4);
         ui.set_instance("menu::items_state::target_opacity", 255);

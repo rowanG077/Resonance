@@ -1,5 +1,6 @@
 use super::*;
 use resonance_content::battle_effect::ParticleBirth;
+use resonance_content::requirements;
 use std::collections::BTreeSet;
 
 /// Observed random inputs and allocation identity for one authored emission.
@@ -52,9 +53,8 @@ impl Births {
             })
             .context("extra recorded effect birth")?;
         let input = self.pending.swap_remove(index);
-        ensure!(
-            input.first_draw == first_draw && &input.birth == birth,
-            "recorded effect birth identity or authored distribution differs"
+        requirements!("recorded effect birth identity or authored distribution differs" =>
+            input.first_draw == first_draw, &input.birth == birth
         );
         Ok(Some(input))
     }
@@ -82,15 +82,11 @@ impl Effects {
     pub fn fixture_birth_inputs(&mut self, inputs: Vec<FixtureEffectBirth>) -> Result<()> {
         self.finish_fixture_birth_inputs()?;
         for input in &inputs {
-            ensure!(
-                input.model_ordinal.is_none_or(|ordinal| ordinal > 0)
-                    && input.heading.is_none_or(f32::is_finite)
-                    && input.samples.len() == input.birth.random_draws as usize
-                    && input
-                        .samples
-                        .iter()
-                        .all(|value| value.is_finite() && (0. ..1.).contains(value)),
-                "invalid recorded effect samples"
+            requirements!("invalid recorded effect samples" =>
+                input.model_ordinal.is_none_or(|ordinal| ordinal > 0),
+                input.heading.is_none_or(f32::is_finite),
+                input.samples.len() == input.birth.random_draws as usize,
+                input.samples.iter().all(|value| value.is_finite() && (0. ..1.).contains(value))
             );
         }
         self.recorded_births.pending = inputs;

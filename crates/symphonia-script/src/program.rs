@@ -23,6 +23,21 @@ impl Width {
             Self::S32 => 4,
         }
     }
+    /// Indexed event addresses count signed elements, not bytes.
+    pub(crate) fn indexed(self, base: u16, index: i32) -> Option<u16> {
+        u16::try_from(i64::from(base) + i64::from(index) * self.bytes() as i64).ok()
+    }
+}
+
+/// Authored l-values share one address mode for reads and writes. Indexed
+/// accesses consume a scaled offset from the stack. Paths use saved keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Local,
+    State,
+    LocalAt(u16),
+    StateAt(u16),
+    Path(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,14 +56,8 @@ pub enum Op {
     AuthoredNative(u16),
     CallScreen { opcode: u16, interface: u16 },
     End,
-    LoadState(u16),
-    StoreState(u16),
-    LoadStateIndexed { base: u16, len: u16 },
-    StoreStateIndexed { base: u16, len: u16 },
-    LoadLocal(u16),
-    StoreLocal(u16),
-    LoadLocalIndexed { base: u16, len: u16 },
-    StoreLocalIndexed { base: u16, len: u16 },
+    Read(Place, u16),
+    Write(Place, u16),
     Pop,
     ArgumentValues(u16),
     BranchFalseStack(u32),
@@ -158,19 +167,11 @@ impl Program {
 
     /// Decode a runtime program and retain the same instruction analysis for source tools.
     pub fn decode_with_analysis(bytes: &[u8]) -> Link<(Self, scenario::Analysis)> {
-        Self::link_scenario(bytes, Vec::new(), &[])
+        Self::link_scenario_with_encoding(bytes, Vec::new(), &[], TextEncoding::ShiftJis)
     }
 
     /// Relocate asset operands before sharing the instruction graph with the VM
     /// and dependency analysis. An index is local to this program, never a selector.
-    pub fn link_scenario(
-        bytes: &[u8],
-        assets: Vec<authored::AssetDeclaration>,
-        offsets: &[usize],
-    ) -> Link<(Self, scenario::Analysis)> {
-        Self::link_scenario_with_encoding(bytes, assets, offsets, TextEncoding::ShiftJis)
-    }
-
     /// Resolve a source table's encoding once, while linking its dialogue and assets.
     pub fn link_scenario_with_encoding(
         bytes: &[u8],
@@ -489,6 +490,14 @@ impl authored::Module {
                 Asset(index) if index as usize >= self.assets.len() => {
                     "authored asset references a missing declaration"
                 }
+                Read(Place::Path(path), local) | Write(Place::Path(path), local)
+                    if !self
+                        .managed
+                        .as_ref()
+                        .is_some_and(|module| module.valid_path(local, path)) =>
+                {
+                    "managed instruction references missing metadata"
+                }
                 Managed(_) if self.managed.is_none() => "managed instruction lacks its type graph",
                 Managed(op) if !self.managed.as_ref().unwrap().accepts(op) => {
                     "managed instruction references missing metadata"
@@ -504,10 +513,12 @@ impl authored::Module {
                 SpawnFunction(index) if !self.functions[usize::from(index)].is_task => {
                     "spawn targets a synchronous function"
                 }
-                LoadState(index) | StoreState(index) if usize::from(index) >= self.states.len() => {
+                Read(Place::State, index) | Write(Place::State, index)
+                    if usize::from(index) >= self.states.len() =>
+                {
                     "state instruction targets missing declaration"
                 }
-                LoadStateIndexed { base, len } | StoreStateIndexed { base, len }
+                Read(Place::StateAt(len), base) | Write(Place::StateAt(len), base)
                     if len == 0 || usize::from(base) + usize::from(len) > self.states.len() =>
                 {
                     "invalid indexed state range"

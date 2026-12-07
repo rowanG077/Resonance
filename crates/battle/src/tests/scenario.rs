@@ -14,16 +14,12 @@ pub(crate) fn formation(
     radius: Option<f32>,
     rows: impl IntoIterator<Item = (Side, Control, [f32; 2])>,
 ) -> PreparedBattle {
-    let actors = rows
-        .into_iter()
-        .map(|(side, control, [x, z])| {
-            let mut actor = super::actor(side);
-            actor.control = control;
-            actor.position = [x, 0., z];
-            actor.body.collider = radius.map(crate::Collider::sphere);
-            actor
-        })
-        .collect();
+    let actors = rows.into_iter().map(|(side, control, [x, z])| {
+        let mut actor = super::actor(side).at([x, 0., z]);
+        actor.control = control;
+        actor.body.collider = radius.map(crate::Collider::sphere);
+        actor
+    });
     super::prepare_actors(actors, seed)
 }
 
@@ -60,12 +56,82 @@ pub(crate) enum Step {
     Pause,
     Start(u8, usize, u8),
     Interrupt(ActionId),
-    Input(BattleInput),
     /// Observe the last frame of this many gameplay visits. For assertions
     /// on every visit, supply a row per visit with repeat_n or map.
     Wait(u32),
     /// Repeat the exact sample, including pressed and released edges.
     Hold(BattleInput, u32),
+}
+
+impl<I: Into<BattleInput>> From<I> for Step {
+    fn from(sample: I) -> Self {
+        Self::Hold(sample.into(), 1)
+    }
+}
+
+// Use commands! for a sequence whose observations differ between stages.
+// A stage can arrange the battle, play commands in order, and inspect the
+// last frame. Bound names stay in scope for later stages.
+//
+//     case(b[OWNER] = fixture()?) {
+//         Start(0, 0, 1) -> first => [first.actions.len() => 1];
+//         Pause, Wait(2) [live] -> frame[published] => [published.hp => live.hp];
+//         { let id = first.actions[0].0; } Interrupt(id) => [b.action_age(id) => None];
+//     }
+//
+// The actor selector is optional for cases that only inspect whole frames.
+// [live] borrows the current actor, while frame[published] keeps a snapshot.
+macro_rules! commands {
+    ($(
+        $case:ident($b:ident $([$id:expr])? = $setup:expr $(; $row:pat in $rows:expr)?) {
+            $(
+                $({$($arrange:tt)*})? $($command:ident $(($($args:tt)*))?),*
+                $([$actor:pat])? $(-> $frame:ident $([$published:pat])?)? => [$($checks:tt)+];
+            )+
+        }
+    )+) => {
+        resonance_content::scenarios! {
+            $($case(($b, _actor_id) = ($setup, ($($id)?)) $(; $row in $rows)?) {
+                $({
+                    $($($arrange)*)?
+                    let _visit = {
+                        $($b.play($command $(($($args)*))?).map_err(|error| {
+                            error.context(concat!(stringify!($case), " playing ",
+                                stringify!($command $(($($args)*))?)))
+                        })?);*
+                    };
+                    $(let $actor = &$b.actors[*_actor_id];)?
+                    $(let $frame = _visit; $(let $published = &$frame.actors[*_actor_id];)?)?
+                } => [$($checks)+];)+
+            })+
+        }
+    };
+}
+
+pub(crate) use commands;
+
+impl Step {
+    /// Expand a hold into independent visits, including the original input
+    /// on the final tick. A single tick need not clone any input vectors.
+    fn inputs(self) -> Result<impl ExactSizeIterator<Item = BattleInput>> {
+        use Step::*;
+        let mut input = BattleInput::default();
+        let mut ticks = 1;
+        match self {
+            Tick => {}
+            Pause => input.paused = true,
+            Start(actor, action, target) => {
+                input
+                    .actions
+                    .push(action_request(actor, ActionKey(action), target))
+            }
+            Interrupt(action) => input.interrupt.push(action),
+            Wait(n) => ticks = n,
+            Hold(sample, n) => (input, ticks) = (sample, n),
+        }
+        ensure!(ticks > 0, "a step must produce a frame");
+        Ok(std::iter::repeat_n(input, ticks as usize))
+    }
 }
 
 impl Battle {
@@ -89,43 +155,27 @@ impl Battle {
         self.drive_until(limit, |_, _| BattleInput::default(), observed)
     }
 
-    pub(crate) fn step_paused(&mut self) -> Result<BattleFrame> {
-        self.step(BattleInput {
-            paused: true,
-            ..Default::default()
-        })
-    }
-
-    pub(crate) fn step_interrupt(&mut self, action: ActionId) -> Result<BattleFrame> {
-        self.step(BattleInput {
-            interrupt: vec![action],
-            ..Default::default()
-        })
-    }
-
-    pub(crate) fn play(&mut self, step: Step) -> Result<BattleFrame> {
-        use Step::*;
-        match step {
-            Tick => self.idle(),
-            Pause => self.step_paused(),
-            Start(actor, action, target) => {
-                self.step(action_request(actor, ActionKey(action), target).into())
-            }
-            Interrupt(action) => self.step_interrupt(action),
-            Input(input) => self.step(input),
-            Wait(n) => {
-                ensure!(n > 0, "a wait must produce a frame");
-                step_idle(self, n - 1)?;
-                self.idle()
-            }
-            Hold(input, n) => {
-                ensure!(n > 0, "a hold must produce a frame");
-                for _ in 1..n {
-                    self.step(input.clone())?;
-                }
-                self.step(input)
+    /// Observe every publication, including intermediate frames of a Hold or
+    /// Wait. This is the one place timed commands turn into simulation visits.
+    pub(crate) fn visit(
+        &mut self,
+        steps: impl IntoIterator<Item = impl Into<Step>>,
+        mut observe: impl FnMut(&Battle, BattleFrame),
+    ) -> Result<()> {
+        for step in steps {
+            for input in step.into().inputs()? {
+                let frame = self.step(input)?;
+                observe(self, frame);
             }
         }
+        Ok(())
+    }
+
+    /// Keep only the final publication of a nonempty command.
+    pub(crate) fn play(&mut self, step: impl Into<Step>) -> Result<BattleFrame> {
+        let mut last = None;
+        self.visit([step], |_, frame| last = Some(frame))?;
+        last.context("a command must produce a frame")
     }
 
     /// Run one visit per input until a state transition occurs. Compute the
@@ -149,29 +199,54 @@ impl Battle {
         )
     }
 
+    /// Return the number of visits through the first matching activity.
+    #[track_caller]
+    pub(crate) fn until_activity(
+        &mut self,
+        actor: ActorId,
+        expected: crate::Activity,
+        limit: usize,
+    ) -> Result<usize> {
+        let mut visits = 0;
+        self.idle_until(limit, |battle, _| {
+            visits += 1;
+            battle.activity(actor) == expected
+        })
+        .with_context(|| format!("{actor:?} did not reach {expected:?}"))?;
+        Ok(visits)
+    }
+
     /// Keep the action key observed on the start visit. The sequence may be
     /// over by the end of the trace, especially when an attack is interrupted.
     pub(crate) fn starts_during(
         &mut self,
         owner: ActorId,
-        inputs: impl IntoIterator<Item = BattleInput>,
+        steps: impl IntoIterator<Item = impl Into<Step>>,
     ) -> Result<Vec<(ActionId, Option<ActionKey>)>> {
         let mut starts = Vec::new();
-        for input in inputs {
-            let frame = self.step(input)?;
+        self.visit(steps, |battle, frame| {
             starts.extend(
                 frame
                     .started_actions(owner)
-                    .map(|id| (id, self.action_definition(id))),
+                    .map(|id| (id, battle.action_definition(id))),
             );
-        }
+        })?;
         Ok(starts)
     }
 
-    #[track_caller]
-    pub(crate) fn trace<O: Debug + PartialEq>(
+    pub(crate) fn record(
         &mut self,
-        rows: impl IntoIterator<Item = (Step, O)>,
+        steps: impl IntoIterator<Item = impl Into<Step>>,
+    ) -> Result<Vec<Cue>> {
+        let mut cues = Vec::new();
+        self.visit(steps, |_, frame| cues.extend(frame.cues))?;
+        Ok(cues)
+    }
+
+    #[track_caller]
+    pub(crate) fn trace<I: Clone + Debug + Into<Step>, O: Debug + PartialEq>(
+        &mut self,
+        rows: impl IntoIterator<Item = (I, O)>,
         mut observe: impl FnMut(&Battle, &BattleFrame) -> O,
     ) -> Result<()> {
         check_steps(self, rows, |battle, step| {
@@ -181,13 +256,13 @@ impl Battle {
     }
 
     #[track_caller]
-    pub(crate) fn trace_actor<O: Debug + PartialEq>(
+    pub(crate) fn trace_actor<I: Clone + Debug + Into<Step>, O: Debug + PartialEq>(
         &mut self,
         actor: ActorId,
-        rows: impl IntoIterator<Item = (Step, O)>,
+        rows: impl IntoIterator<Item = (I, O)>,
         mut observe: impl FnMut(&ActorFrame) -> O,
     ) -> Result<()> {
-        self.trace(rows, |_, frame| observe(&frame.actors[actor.index()]))
+        self.trace(rows, |_, frame| observe(&frame.actors[actor]))
     }
 
     #[track_caller]
@@ -216,18 +291,30 @@ impl BattleFrame {
         })
     }
 
+    #[track_caller]
+    pub(crate) fn first_start(&self, owner: ActorId) -> ActionId {
+        self.started_actions(owner)
+            .next()
+            .unwrap_or_else(|| panic!("no action start for {owner:?} in {:?}", self.cues))
+    }
+
+    pub(crate) fn first_projectile(&self, source: ActionId) -> Option<crate::ProjectileId> {
+        super::cue_values!(self.cues, Cue::ProjectileStarted { projectile, action, .. }
+            if *action == source => *projectile)
+        .next()
+    }
+
+    #[track_caller]
+    pub(crate) fn first_hit(&self, target: ActorId) -> &HitResult {
+        self.hits_on(target)
+            .next()
+            .unwrap_or_else(|| panic!("no hit on {target:?} in {:?}", self.cues))
+    }
+
     pub(crate) fn hits_on(&self, target: ActorId) -> impl Iterator<Item = &HitResult> {
         self.cues.iter().filter_map(move |cue| match cue {
             Cue::Hit { actor, result, .. } if *actor == target => Some(result),
             _ => None,
         })
     }
-}
-
-/// Advance a fixture when only the resulting state is relevant to its assertions.
-pub(crate) fn step_idle(battle: &mut Battle, ticks: u32) -> Result<()> {
-    for _ in 0..ticks {
-        battle.idle()?;
-    }
-    Ok(())
 }

@@ -8,15 +8,22 @@ pub(super) fn can_bind_arte(data: &SessionData, learned: &BTreeSet<ArteKey>, id:
     learned.contains(id)
         || data
             .rules
-            .iter()
-            .flat_map(|rules| rules.items.values())
+            .items
+            .values()
             .filter_map(|item| item.properties.battle_form.as_ref())
             .any(|form| form.artes.contains(id) && !form.hidden.contains(id))
 }
 
 impl Member {
     pub fn battle_form(&self) -> Option<&resonance_content::menu_data::BattleForm> {
-        self.form_in(&self.rules.as_ref()?.items)
+        let key = self.narikiri_doll.as_ref()?;
+        self.rules
+            .as_ref()?
+            .items
+            .get(key)?
+            .properties
+            .battle_form
+            .as_ref()
     }
 
     pub fn special_guard(&self) -> Option<&ArteKey> {
@@ -24,17 +31,6 @@ impl Member {
             Some(form) => Some(&form.guard),
             None => self.rules.as_ref()?.special_guards.get(&self.character),
         }
-    }
-
-    pub(super) fn form_in<'a>(
-        &self,
-        items: &'a resonance_content::menu_data::MenuItems,
-    ) -> Option<&'a resonance_content::menu_data::BattleForm> {
-        items
-            .get(self.narikiri_doll.as_ref()?)?
-            .properties
-            .battle_form
-            .as_ref()
     }
 
     /// Variants become selectable after learning. Linked finishers stay hidden.
@@ -79,17 +75,17 @@ impl Member {
 
     pub(super) fn acquire_level_techniques(
         &mut self,
-        definition: &resonance_content::session::CharacterDefinition,
+        data: &SessionData,
         can_learn: impl Fn(&ArteKey) -> Result<bool, String>,
     ) -> Result<Vec<ArteKey>, String> {
         let mut learned = Vec::new();
-        // Catalogue order determines acquisition notices and empty shortcuts.
-        for technique in &definition.allowed_techniques {
+        // Owner order determines acquisition notices and empty shortcuts.
+        for technique in &data.characters[&self.character].allowed_techniques {
             if !self.techniques.contains(technique)
-                && definition
-                    .level_techniques
-                    .range(..=self.level)
-                    .any(|(_, ids)| ids.contains(technique))
+                && data
+                    .automatic_levels
+                    .get(technique)
+                    .is_some_and(|&level| level <= self.level)
                 && can_learn(technique)?
             {
                 self.techniques.insert(technique.clone());
@@ -341,7 +337,7 @@ mod binding_tests {
     #[test]
     fn one_combo_per_arte_replaces_roundtrips_and_is_cleared_when_forgotten() -> Result<(), String>
     {
-        let (data, _, mut party) = fixture();
+        let (data, mut party) = fixture();
         party.members[0].techniques.insert(arte(10));
         let map = party.settings.preferences.keymap.clone();
         let other = |n| PhysicalInput::Button(format!("Other({n})"));
@@ -396,7 +392,7 @@ mod binding_tests {
 
     #[test]
     fn recording_and_replacement_are_local_to_the_owner_and_caster() -> Result<(), String> {
-        let (data, _, mut party) = fixture();
+        let (data, mut party) = fixture();
         let chord = keys(["Enter", "KeyW"]);
         let reverse = keys(["KeyW", "Enter"]);
         let other = keys(["F11"]);
@@ -436,7 +432,7 @@ mod binding_tests {
     #[test]
     fn either_horizontal_sign_claims_the_same_arte_slot() -> Result<(), String> {
         use PhysicalInput::{Axis, Button};
-        let (_, _, mut party) = fixture();
+        let (_, mut party) = fixture();
         party.members[0].techniques.extend([arte(10), arte(11)]);
         let chord = |axis| InputChord(vec![Button("East".into()), Axis(axis)]);
         party.assign_arte_binding(0, arte(10), chord(LeftLeft))?;
@@ -444,11 +440,9 @@ mod binding_tests {
         assert_eq!(party.members[0].arte_bindings[0].chord, expected);
         let right = chord(LeftRight);
         let previous = party.arte_binding_target(0, &right).unwrap();
-        assert_eq!(previous.technique, arte(10));
-        assert!(
-            party
-                .assign_arte_binding(0, arte(11), right.clone())
-                .is_err()
+        resonance_content::observe!(
+            previous.technique => arte(10),
+            party.assign_arte_binding(0, arte(11), right.clone()).is_err(),
         );
         party.record_arte_binding(0, target(1, 11), right, Some(previous))?;
         assert_eq!(party.members[0].arte_bindings.len(), 1);
@@ -459,7 +453,7 @@ mod binding_tests {
     #[test]
     fn saved_recordings_require_distinct_targets_and_chords_per_owner() {
         use resonance_content::input::ArteBinding;
-        let (data, _, mut party) = fixture();
+        let (data, mut party) = fixture();
         for m in &mut party.members[..2] {
             m.techniques.insert(arte(10));
         }

@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 /// A bounded continuous range, or evenly spaced choices when `step` is positive.
@@ -28,18 +28,20 @@ impl ValueRange {
         }
     }
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.min.is_finite()
-                && self.max.is_finite()
-                && self.min <= self.max
-                && (self.max - self.min).is_finite()
-                && self.step.is_finite()
-                && self.step >= 0.
-                && (self.step == 0. || ((self.max - self.min) / self.step).is_finite()),
-            "invalid particle range"
+        requirements!("invalid particle range" =>
+            self.min.is_finite(), self.max.is_finite(), self.min <= self.max,
+            (self.max - self.min).is_finite(),
+            self.step.is_finite(), self.step >= 0.,
+            (self.step == 0. || ((self.max - self.min) / self.step).is_finite())
         );
         Ok(())
     }
+    /// All byte-valued choices that may need a palette page. Include
+    /// intermediate pages even when the sampling step skips over them.
+    pub fn selectors(self) -> std::ops::RangeInclusive<u8> {
+        self.min.round() as u8..=self.max.round() as u8
+    }
+
     /// On a validated range, both endpoints and every possible step must
     /// be whole numbers. A fixed endpoint never uses the step.
     pub(super) fn is_integer_choice(self, maximum: f32) -> bool {

@@ -16,7 +16,7 @@ fn assist(actor: ActorId, technique: TechniqueId) -> BattleInput {
 #[track_caller]
 fn expect_insufficient_tp(battle: &Battle, frame: &crate::BattleFrame) {
     assert_eq!(frame.cues, [REJECTED]);
-    assert_eq!(frame.actors[ALLY.index()].tp, 0);
+    assert_eq!(frame.actors[ALLY].tp, 0);
     assert!(battle.pending_technique(ALLY).is_none());
 }
 
@@ -56,24 +56,18 @@ fn party_fixture(controls: &[Control], enemies: usize) -> Result<Battle> {
 fn unaffordable_assist_warns_on_the_recipient_once_per_press() -> Result<()> {
     for mode in [Manual, SemiAuto] {
         let mut battle = party_fixture(&[mode, Auto], 1)?;
-        battle.actors[ALLY.index()].tp = 0;
+        battle.actors[ALLY].tp = 0;
         let press = assist(ALLY, TechniqueId(1));
         let first = battle.step(press.clone())?;
         expect_insufficient_tp(&battle, &first);
-        assert_eq!(
-            battle.ledger.achievements[PLAYER.index()].assist_commands,
-            0
-        );
+        assert_eq!(battle.ledger.achievements[PLAYER].assist_commands, 0);
         let held = battle.step(ControlInput::neutral(PLAYER).into())?;
         assert!(!held.cues.contains(&REJECTED));
-        battle.actors[ALLY.index()].tp = 5;
+        battle.actors[ALLY].tp = 5;
         let admitted = battle.step(press)?;
         assert!(admitted.cues.contains(&QUEUED));
         assert!(!admitted.cues.contains(&REJECTED));
-        assert_eq!(
-            battle.ledger.achievements[PLAYER.index()].assist_commands,
-            1
-        );
+        assert_eq!(battle.ledger.achievements[PLAYER].assist_commands, 1);
     }
     Ok(())
 }
@@ -91,7 +85,7 @@ fn stale_assist_cannot_command_another_player_or_an_unavailable_arte() -> Result
         let frame = battle.step(assist(recipient, technique))?;
         let queued = Cue::TechniqueQueued { actor: recipient };
         assert!(!frame.cues.contains(&queued));
-        assert_eq!(battle.ledger.achievements[owner.index()].assist_commands, 0);
+        assert_eq!(battle.ledger.achievements[owner].assist_commands, 0);
     }
     Ok(())
 }
@@ -101,13 +95,13 @@ fn assist_callout_precedes_the_recipients_projectile_kill_in_the_same_update() -
     let mut battle = party_fixture(&[Manual, Auto], 3)?;
     let recipient = ALLY;
     let victim = ActorId(2);
-    battle.actors[victim.index()].hp = 1;
+    battle.actors[victim].hp = 1;
     battle.emit(
         Arc::new(crate::tests::contact_projectile(false, false)),
         crate::ActionId(99),
         recipient,
         victim,
-        battle.actors[victim.index()].position,
+        battle.actors[victim].position,
     )?;
     let birth = battle.idle()?;
     assert!(!birth.projectiles[0].contact_active);
@@ -121,103 +115,94 @@ fn assist_callout_precedes_the_recipients_projectile_kill_in_the_same_update() -
     Ok(())
 }
 
-#[test]
-fn assigned_ally_arte_reports_insufficient_tp_without_queueing() -> Result<()> {
-    let mut battle = fixture()?;
-    let mut input = ControlInput::neutral(ALLY);
-    input.assigned_arte = Some(TechniqueId(1));
-    battle.actors[ALLY.index()].tp = 0;
-    battle.actors[ALLY.index()].conditions =
-        crate::tests::base_condition(crate::conditions::Condition::Curse);
-    let unavailable = battle.step(input.into())?;
-    assert!(unavailable.cues.is_empty());
-    assert!(battle.pending_technique(ALLY).is_none());
-    battle.actors[ALLY.index()].conditions = Default::default();
-    let rejected = battle.step(input.into())?;
-    expect_insufficient_tp(&battle, &rejected);
-    battle.actors[ALLY.index()].tp = 5;
-    assert!(battle.step(input.into())?.cues.contains(&QUEUED));
-    Ok(())
-}
-
-#[test]
-fn party_reorder_reframes_the_paused_camera_without_interrupting_combat() -> Result<()> {
-    let mut battle = fixture()?;
-    battle.actors[1].position[2] = 400.;
-    assert!(battle.start_actor_command(action_request(0, ActionKey(0), 2), &mut vec![],)?);
-    let action = *battle.runtime[0].task().action().unwrap().0;
-    let opening = battle.snapshot().camera.unwrap();
-    battle.frame_command_menu()?;
-    let before = battle.snapshot();
-    let previous = before.camera.unwrap();
-    assert_ne!(previous.eye, opening.eye);
-    let age = battle.action_age(action);
-    let random = battle.random_state();
-    battle.reorder_party(&[ActorId(1), PLAYER])?;
-    assert_eq!(battle.actors[0].control, Auto);
-    assert_eq!(battle.actors[0].control_slot, ControllerPort::Two);
-    assert_eq!(battle.actors[1].control, Manual);
-    assert_eq!(battle.actors[1].control_slot, ControllerPort::One);
-    assert_eq!(
-        battle.camera.as_ref().unwrap().definition.leader,
-        ActorId(1)
-    );
-    assert_eq!(battle.snapshot().camera, Some(previous));
-    battle.frame_command_menu()?;
-    let moving = battle.snapshot().camera.unwrap();
-    for _ in 0..90 {
-        battle.frame_command_menu()?;
+scenarios! {
+    assigned_ally_arte_reports_insufficient_tp_without_queueing(b = fixture()?) {
+        {
+            let mut input = ControlInput::neutral(ALLY);
+            input.assigned_arte = Some(TechniqueId(1));
+            b.actors[ALLY].tp = 0;
+            b.actors[ALLY].conditions =
+                crate::tests::base_condition(crate::conditions::Condition::Curse);
+            let unavailable = b.step(input.into())?;
+        } => [unavailable.cues.is_empty(), b.pending_technique(ALLY).is_none()];
+        {
+            b.actors[ALLY].conditions = Default::default();
+            let rejected = b.step(input.into())?;
+            expect_insufficient_tp(b, &rejected);
+            b.actors[ALLY].tp = 5;
+        } => [b.step(input.into())?.cues.contains(&QUEUED)];
     }
-    let settled = battle.snapshot().camera.unwrap();
-    assert!(settled.focus[0] < moving.focus[0] && moving.focus[0] < previous.focus[0]);
-    assert_eq!(settled.focus, [-50., 120., 200.]);
-    assert_eq!(settled.yaw, previous.yaw);
-    assert!(settled.radius > previous.radius);
-    assert_ne!(settled.eye, moving.eye);
-    assert_eq!(battle.snapshot().targets, before.targets);
-    assert_eq!(battle.action_age(action), age);
-    assert_eq!(battle.random_state(), random);
-    for (after, before) in battle.actors.iter().zip(&before.actors) {
-        assert_eq!(after.position, before.position);
-        assert_eq!(after.hp, before.hp);
-        assert_eq!(after.tp, before.tp);
+    party_reorder_reframes_the_paused_camera_without_interrupting_combat(b = fixture()?) {
+        { b.actors[1].position[2] = 400.; } =>
+            [b.start_actor_command(action_request(0, ActionKey(0), 2), &mut vec![])?];
+        {
+            let action = *b.actor_sequence(ActorId(0)).unwrap().0;
+            let opening = b.snapshot().camera.unwrap();
+            b.frame_command_menu()?;
+            let before = b.snapshot();
+            let previous = before.camera.unwrap();
+            assert_ne!(previous.eye, opening.eye);
+            let age = b.action_age(action);
+            let random = b.random_state();
+            b.reorder_party(&[ActorId(1), PLAYER])?;
+        } => [
+            b.actors[0].control => Auto, b.actors[0].control_slot => ControllerPort::Two,
+            b.actors[1].control => Manual, b.actors[1].control_slot => ControllerPort::One,
+            b.camera.as_ref().unwrap().definition.leader => ActorId(1),
+            b.snapshot().camera => Some(previous),
+        ];
+        {
+            b.frame_command_menu()?;
+            let moving = b.snapshot().camera.unwrap();
+            for _ in 0..90 {
+                b.frame_command_menu()?;
+            }
+            let settled = b.snapshot().camera.unwrap();
+        } => [
+            settled.focus[0] < moving.focus[0] && moving.focus[0] < previous.focus[0],
+            settled.focus => [-50., 120., 200.], settled.yaw => previous.yaw,
+            settled.radius > previous.radius, settled.eye != moving.eye,
+            b.snapshot().targets => before.targets, b.action_age(action) => age,
+            b.random_state() => random,
+        ];
+        {
+            for (after, before) in b.actors.iter().zip(&before.actors) {
+                assert_eq!(after.position, before.position);
+                assert_eq!(after.hp, before.hp);
+                assert_eq!(after.tp, before.tp);
+            }
+            for (slot, id) in [ActorId(1), PLAYER].into_iter().enumerate() {
+                assert_eq!(
+                    b.actors[id].movement.steering.home_offset,
+                    before.actors[slot].movement.steering.home_offset
+                );
+            }
+        } => [b.actors[1].movement.steering.home => b.actors[1].position];
+        {
+            b.actors[1].position = [300., 0., 100.];
+            b.remember_idle_home(1);
+            b.remember_idle_home(0);
+        } => [b.formation_home(PLAYER)? => [100., 0., 100.]];
     }
-    for (slot, id) in [ActorId(1), PLAYER].into_iter().enumerate() {
-        assert_eq!(
-            battle.actors[id.index()].movement.steering.home_offset,
-            before.actors[slot].movement.steering.home_offset
-        );
+    party_reorder_keeps_multiplayer_leadership_and_escape_in_slot_order(
+        b = party_fixture(&[SemiAuto, Manual, Auto], 1)?; automatic in [false, true]
+    ) {
+        { b.reorder_party(&[ActorId(2), ActorId(1), PLAYER])?; } => [
+            b.actors[1].control_slot => ControllerPort::Two, b.actors[1].control => Manual,
+            b.suppress_recoil(ActorId(1), ActorId(3), 1000.),
+        ];
+        {
+            if automatic {
+                b.set_control_mode(ActorId(1), Auto)?;
+                b.set_control_mode(ActorId(2), Auto)?;
+                assert!(!b.suppress_recoil(ActorId(1), ActorId(3), 1000.));
+            }
+        } => [b.preferred_party_leader() => Some(ActorId(2))];
+        {
+            b.recognize_escape(false)?;
+            b.enter_escape();
+        } => [b.ledger().ordinary_escape => Some(ActorId(2))];
     }
-    assert_eq!(
-        battle.actors[1].movement.steering.home,
-        battle.actors[1].position
-    );
-    battle.actors[1].position = [300., 0., 100.];
-    battle.remember_idle_home(1);
-    battle.remember_idle_home(0);
-    assert_eq!(battle.formation_home(PLAYER)?, [100., 0., 100.]);
-    Ok(())
-}
-
-#[test]
-fn party_reorder_keeps_multiplayer_leadership_and_escape_in_slot_order() -> Result<()> {
-    for automatic in [false, true] {
-        let mut battle = party_fixture(&[SemiAuto, Manual, Auto], 1)?;
-        battle.reorder_party(&[ActorId(2), ActorId(1), PLAYER])?;
-        assert_eq!(battle.actors[1].control_slot, ControllerPort::Two);
-        assert_eq!(battle.actors[1].control, Manual);
-        assert!(battle.suppress_recoil(ActorId(1), ActorId(3), 1000.));
-        if automatic {
-            battle.set_control_mode(ActorId(1), Auto)?;
-            battle.set_control_mode(ActorId(2), Auto)?;
-            assert!(!battle.suppress_recoil(ActorId(1), ActorId(3), 1000.));
-        }
-        assert_eq!(battle.preferred_party_leader(), Some(ActorId(2)));
-        battle.recognize_escape(false)?;
-        battle.enter_escape();
-        assert_eq!(battle.ledger().ordinary_escape, Some(ActorId(2)));
-    }
-    Ok(())
 }
 
 #[test]
@@ -242,27 +227,26 @@ fn party_reorder_grade_follows_current_slots() -> Result<()> {
         );
         battle.retire_combat()?;
         battle.ledger.elapsed_ticks = 901;
-        let conditions = order.map(|id| battle.actors[id.index()].conditions.effective());
+        let conditions = order.map(|id| battle.actors[id].conditions.effective());
         assert_eq!(battle.finalize_grade(&conditions, &[], 0)?, result_grade);
     }
     Ok(())
 }
 
-#[test]
-fn invalid_party_reorder_leaves_ownership_unchanged() -> Result<()> {
-    let mut battle = fixture()?;
-    let before = battle.actors.clone();
-    for order in [
-        vec![],
-        vec![PLAYER],
-        vec![ActorId(1), ActorId(1)],
-        vec![ActorId(2), PLAYER],
-    ] {
-        assert!(battle.reorder_party(&order).is_err());
-        assert_eq!(battle.actors, before);
+scenarios! {
+    invalid_party_reorder_leaves_ownership_unchanged(b = fixture()?) {
+        {
+            let before = b.actors.clone();
+            for order in [
+                vec![],
+                vec![PLAYER],
+                vec![ActorId(1), ActorId(1)],
+                vec![ActorId(2), PLAYER],
+            ] {
+                assert!(b.reorder_party(&order).is_err());
+                assert_eq!(b.actors, before);
+            }
+            b.prepared.actor_setup[0].companion = None;
+        } => [b.reorder_party(&[ActorId(1), PLAYER]).is_err(), b.actors => before];
     }
-    battle.prepared.actor_setup[0].companion = None;
-    assert!(battle.reorder_party(&[ActorId(1), PLAYER]).is_err());
-    assert_eq!(battle.actors, before);
-    Ok(())
 }

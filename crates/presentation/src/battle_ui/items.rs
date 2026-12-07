@@ -1,7 +1,6 @@
 //! Shared inventory and authored enemy inspection from immutable battle snapshots.
 use super::*;
 use resonance_battle::{ActorId, Affinity, Cue};
-use resonance_game::battle::command::{Frame, View};
 
 const SCAN_HOLD: u32 = 240;
 const SCAN_SLIDE: u32 = 15;
@@ -43,26 +42,11 @@ pub(super) fn layers(art: &Art, palette: &mut Palette) -> Vec<HudLayer> {
     definitions
 }
 
-fn inspection_target(frame: &BattleFrame, command: Option<&Frame>) -> Option<ActorId> {
-    if frame.recognized_result.is_some() {
-        return None;
-    }
-    match command.map(|command| &command.view) {
-        Some(View::Enemy { target }) => Some(*target),
-        Some(View::TechTarget { target }) => *target,
-        Some(_) => None,
-        None => frame
-            .target_selector
-            .and_then(|owner| frame.targets.get(owner.index()).copied().flatten()),
-    }
-}
-
 fn inspection_line(batch: &mut Batch, from: [f32; 2], to: [f32; 2], color: [u8; 4]) {
     let delta = Vec2::from_array(to) - Vec2::from_array(from);
     let normal = Vec2::new(-delta.y, delta.x).normalize_or_zero() * 1.5;
-    let start = batch.positions.len();
-    batch.quad([0.; 4], [0.5; 4], hud_color(color));
-    for (position, point) in batch.positions[start..].iter_mut().zip([
+    let line = batch.quad([0.; 4], [0.5; 4], hud_color(color));
+    for (position, point) in line.positions.iter_mut().zip([
         Vec2::from_array(from) - normal,
         Vec2::from_array(to) - normal,
         Vec2::from_array(to) + normal,
@@ -74,25 +58,22 @@ fn inspection_line(batch: &mut Batch, from: [f32; 2], to: [f32; 2], color: [u8; 
 
 /// Selection uses a callout beside the actor; the timed item receipt is a separate panel.
 fn draw_inspection(
-    frame: &BattleFrame,
+    input: HudInput,
     target: ActorId,
     anchor: [f32; 3],
-    (presentation_tick, fraction): (u64, f32),
+    presentation_tick: u64,
     font: &BitmapFont,
     batches: &mut [Batch; SCAN_LAYERS],
 ) -> Result<()> {
+    let frame = input.frame;
     let actor = frame
         .actors
         .get(target.index())
         .context("inspection target is not in battle frame")?;
-    let Some(camera) = crate::battle::ScreenProjection::new(frame).filter(|_| {
-        actor.available()
-            && actor.hp > 0
-            && !frame
-                .models
-                .iter()
-                .any(|model| model.actor == target && !model.visible)
-    }) else {
+    let Some(camera) = input
+        .projection
+        .filter(|_| input.marker_visible(target.index()))
+    else {
         return Ok(());
     };
     let Some([x, y]) = camera.point(anchor) else {
@@ -102,7 +83,7 @@ fn draw_inspection(
     let ground = [actor.position[0], 0., actor.position[2]];
     let ground_x = camera.point(ground).map_or(x, |[x, _]| x);
     let direction = if ground_x <= 400. { 1. } else { -1. };
-    let phase = ((presentation_tick % 90) as f32 + fraction) * 4.;
+    let phase = ((presentation_tick % 90) as f32 + input.time.visit) * 4.;
     let color = [
         (128. + 95. * phase.to_radians().sin()) as u8,
         (128. + 95. * phase.to_radians().cos()) as u8,
@@ -184,14 +165,6 @@ fn scan_rect(scan: Scan, actor: &resonance_battle::ActorFrame, fraction: f32) ->
 }
 
 impl Artwork {
-    pub fn inspection_target(
-        &self,
-        frame: &BattleFrame,
-        command: Option<&Frame>,
-    ) -> Option<ActorId> {
-        inspection_target(frame, command)
-    }
-
     pub(super) fn advance_scan(&mut self, frame: &BattleFrame, elapsed: u32) {
         if frame.recognized_result.is_some() {
             self.scan = None;
@@ -299,12 +272,16 @@ impl Artwork {
 
     pub(super) fn render_scan(
         &mut self,
-        frame: &BattleFrame,
-        command: Option<&Frame>,
+        input: HudInput,
         inspection: Option<(ActorId, [f32; 3])>,
-        time: HudTime,
         commands: &mut Commands,
     ) -> Result<()> {
+        let HudInput {
+            frame,
+            command,
+            time,
+            ..
+        } = input;
         let scan = if frame.recognized_result.is_some() || command.is_some() {
             None
         } else {
@@ -320,10 +297,10 @@ impl Artwork {
         let mut batches = self.draw_scan(frame, scan, time.feedback)?;
         if let Some((target, anchor)) = inspection {
             draw_inspection(
-                frame,
+                input,
                 target,
                 anchor,
-                (self.numbers.presentation_tick, time.visit),
+                self.numbers.presentation_tick,
                 &self.art.font,
                 &mut batches,
             )?;
@@ -335,12 +312,23 @@ impl Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::fixtures::actor_id;
+    use resonance_content::observe;
+    use resonance_game::battle::command::{Frame, View};
+
+    fn inspection_target(frame: &BattleFrame, command: Option<&Frame>) -> Option<ActorId> {
+        HudInput {
+            command,
+            ..HudInput::new(frame)
+        }
+        .inspection_target()
+    }
 
     #[test]
     fn inspection_tracks_manual_and_command_targets_and_dismisses() -> Result<()> {
-        let owner = ActorId::from_index(0)?;
-        let first = ActorId::from_index(1)?;
-        let second = ActorId::from_index(2)?;
+        let owner = actor_id(0);
+        let first = actor_id(1);
+        let second = actor_id(2);
         let mut frame = fixtures::frame(1, 0);
         frame.targets = vec![Some(first), None, None];
         assert_eq!(inspection_target(&frame, None), None);
@@ -348,16 +336,16 @@ mod tests {
         assert_eq!(inspection_target(&frame, None), Some(first));
         frame.targets[0] = Some(second);
         assert_eq!(inspection_target(&frame, None), Some(second));
-        let mut command = Frame {
-            actor: owner,
-            enabled: 0xff,
-            controller: resonance_battle::ControllerPort::One,
-            connected: [true, false, false, false],
-            view: View::Enemy { target: first },
-            escape_requested: false,
+        let mut command = fixtures::strip_state();
+        command.view = View::Enemy {
+            target: first,
+            draft: resonance_game::battle::command::Draft {
+                user: owner,
+                item: 1,
+            },
         };
         assert_eq!(inspection_target(&frame, Some(&command)), Some(first));
-        command.view = View::TechTarget { target: None };
+        command.view = fixtures::tech_target(owner);
         assert_eq!(inspection_target(&frame, Some(&command)), None);
         command.view = View::Strip;
         assert_eq!(inspection_target(&frame, Some(&command)), None);
@@ -373,48 +361,37 @@ mod tests {
     #[ignore = "requires the battle font; CPU target inspection drawing only"]
     fn scanned_target_adds_floating_vitals_without_an_elemental_panel() -> Result<()> {
         let font = fixtures::battle_font()?;
-        let target = ActorId::from_index(0)?;
+        let target = actor_id(0);
         let mut frame = fixtures::frame(1, 0);
         let draw = |frame: &BattleFrame| -> Result<[Batch; SCAN_LAYERS]> {
             let mut batches = std::array::from_fn(|_| Batch::default());
             draw_inspection(
-                frame,
+                HudInput::new(frame),
                 target,
                 frame.actors[0].target_center(),
-                (0, 0.),
+                0,
                 &font,
                 &mut batches,
             )?;
             Ok(batches)
         };
         let unscanned = draw(&frame)?;
-        assert_eq!(
-            unscanned[INSPECTION_GLYPHS].positions.len(),
-            8,
-            "two target chevrons"
-        );
-        assert_eq!(unscanned[INSPECTION_LINES].positions.len(), 16);
-        frame
-            .scanned_enemies
-            .insert(resonance_battle::ActorId::from_index(0).unwrap());
+        assert_eq!(unscanned[INSPECTION_GLYPHS].len(), 2, "two target chevrons");
+        assert_eq!(unscanned[INSPECTION_LINES].len(), 4);
+        frame.scanned_enemies.insert(actor_id(0));
         let scanned = draw(&frame)?;
-        assert!(
-            scanned[INSPECTION_GLYPHS].positions.len() > 8,
-            "revealed HP and TP"
-        );
-        assert_eq!(scanned[INSPECTION_LINES].positions.len(), 24);
-        assert!(fixtures::blank(&scanned[..INSPECTION_LINES]));
-        assert_eq!(
-            scanned[INSPECTION_GLYPHS].positions[..8],
-            unscanned[INSPECTION_GLYPHS].positions
+        observe!("scanning preserves the chevrons";
+            scanned[INSPECTION_GLYPHS].len() > 2, "revealed HP and TP";
+            scanned[INSPECTION_LINES].len() => 6;
+            fixtures::blank(&scanned[..INSPECTION_LINES]);
+            scanned[INSPECTION_GLYPHS].positions()[..8] => unscanned[INSPECTION_GLYPHS].positions();
         );
         frame.actors[0].hp -= 1;
         let damaged = draw(&frame)?;
-        assert!(
-            damaged[INSPECTION_GLYPHS] != scanned[INSPECTION_GLYPHS],
-            "vitals stay live"
+        observe!("taking damage";
+            damaged[INSPECTION_GLYPHS] != scanned[INSPECTION_GLYPHS], "vitals stay live";
+            damaged[INSPECTION_LINES] == scanned[INSPECTION_LINES];
         );
-        assert!(damaged[INSPECTION_LINES] == scanned[INSPECTION_LINES]);
         frame.actors[0].position[0] += 10.;
         assert!(
             draw(&frame)? != damaged,

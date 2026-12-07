@@ -1,7 +1,5 @@
 //! Audio delivery never waits for the presentation thread to drain video.
-use crate::{
-    AudioChunk, MovieDecoder, MovieEvent, Mpeg1, Track, VideoFrame, decoder, output::Resampler,
-};
+use crate::{AudioChunk, MovieDecoder, Mpeg1, Track, VideoFrame, decoder, output::Resampler};
 use anyhow::{Result, ensure};
 use resonance_audio::playback::{Converter, Pcm, SOURCE_BLOCK};
 use std::{
@@ -20,7 +18,13 @@ struct Shared {
     error: OnceLock<String>,
 }
 impl Shared {
-    fn feed(&self, decoder: Track<AudioChunk>, input_rate: u32, output_rate: u32) -> Result<()> {
+    fn feed(
+        &self,
+        decoder: Track<AudioChunk>,
+        mut prepared: VecDeque<AudioChunk>,
+        input_rate: u32,
+        output_rate: u32,
+    ) -> Result<()> {
         let mut resampler = (input_rate != output_rate)
             .then(|| Resampler::between(input_rate, output_rate))
             .transpose()?;
@@ -43,7 +47,11 @@ impl Shared {
             Ok(())
         };
         while !self.cancelled.load(Ordering::Acquire) {
-            if let Some(chunk) = decoder.try_next()? {
+            let chunk = match prepared.pop_front() {
+                Some(chunk) => Some(chunk),
+                None => decoder.try_next()?,
+            };
+            if let Some(chunk) = chunk {
                 ensure!(chunk.start_frame == decoded, "discontinuous movie audio");
                 decoded += chunk.samples.len() as u64 / 2;
                 let Some(resampler) = &mut resampler else {
@@ -75,19 +83,12 @@ impl Shared {
 }
 pub struct MovieStream {
     shared: Arc<Shared>,
-    video: VideoStream,
+    pub video: VideoStream,
 }
 impl MovieStream {
     /// Deliver both prepared and newly decoded audio at the requested output rate.
-    pub fn start(decoder: MovieDecoder, prepared: VecDeque<MovieEvent>, rate: u32) -> Result<Self> {
+    pub fn start(decoder: MovieDecoder, prepared: VecDeque<AudioChunk>, rate: u32) -> Result<Self> {
         ensure!(rate > 0, "invalid movie output rate");
-        for event in prepared {
-            match event {
-                MovieEvent::Audio(chunk) => decoder.audio.queue().prepared.push_back(chunk),
-                MovieEvent::Video(frame) => decoder.video.track.queue().prepared.push_back(frame),
-                MovieEvent::End => anyhow::bail!("movie ended during preparation"),
-            }
-        }
         let shared = Arc::new(Shared {
             audio: Arc::new(Pcm::new(rate)),
             cancelled: AtomicBool::new(false),
@@ -97,7 +98,9 @@ impl MovieStream {
         thread::Builder::new()
             .name("resonance-movie-feed".into())
             .spawn(move || {
-                if let Err(error) = state.feed(decoder.audio, decoder.format.sample_rate, rate) {
+                if let Err(error) =
+                    state.feed(decoder.audio, prepared, decoder.format.sample_rate, rate)
+                {
                     let _ = state.error.set(format!("{error:#}"));
                 }
             })?;
@@ -109,24 +112,8 @@ impl MovieStream {
     pub fn audio(&self) -> Arc<Pcm> {
         self.shared.audio.clone()
     }
-    /// Return the newest due picture and keep up to `lookahead` future pictures.
-    /// Use `None` to prebuffer and `Duration::MAX` to drain after audio ends.
-    pub fn advance_video(
-        &self,
-        frames: &mut VecDeque<VideoFrame>,
-        lookahead: usize,
-        position: Option<Duration>,
-    ) -> Result<Option<VideoFrame>> {
-        self.video.advance_video(frames, lookahead, position)
-    }
-    pub fn try_video(&self) -> Result<Option<VideoFrame>> {
-        self.video.track.try_next()
-    }
     pub fn complete(&self) -> bool {
-        self.shared.audio.finished() && self.video_complete()
-    }
-    pub fn video_complete(&self) -> bool {
-        self.video.video_complete()
+        self.shared.audio.finished() && self.video.video_complete()
     }
     /// Offline consumers can outrun decoding after loading or GPU stalls. Wait
     /// before pulling PCM; live mixer and device callbacks must never call this.
@@ -199,6 +186,11 @@ impl VideoStream {
         Ok(Self { track })
     }
 
+    pub fn try_video(&self) -> Result<Option<VideoFrame>> {
+        self.track.try_next()
+    }
+    /// Return the newest due picture and keep up to `lookahead` future pictures.
+    /// Use `None` to prebuffer and `Duration::MAX` to drain after audio ends.
     pub fn advance_video(
         &self,
         frames: &mut VecDeque<VideoFrame>,

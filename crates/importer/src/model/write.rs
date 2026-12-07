@@ -6,197 +6,194 @@ use resonance_content::animation::{Skeleton, Transform};
 use resonance_content::{CullFace, SceneMaterial, ScenePart, TextureBinding};
 use std::path::Path;
 
-pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-    name: &str,
-    owner: &str,
-    label: &str,
-) -> Result<(ScenePart, Model, Skeleton)> {
-    cook_on_rig(source, library, name, owner, label, None)
+/// Every layer of a model publishes its textures, meshes, clips and optional
+/// outline under one owner. Equipment can bind the shell to the primary pose.
+#[derive(Clone, Copy)]
+pub(crate) struct Writer<'a> {
+    pub source: &'a Source,
+    pub library: &'a Path,
+    pub owner: &'a str,
+    rig: Option<&'a Skeleton>,
 }
 
-/// Synchronized equipment layers keep their own geometry but consume the
-/// primary layer's indexed pose. Native outline labels can differ.
-pub(crate) fn cook_on_rig(
-    source: &Source,
-    library: &Path,
-    name: &str,
-    owner: &str,
-    label: &str,
-    rig: Option<&Skeleton>,
-) -> Result<(ScenePart, Model, Skeleton)> {
-    cook_with_textures(source, library, name, owner, label, rig, |index, bytes| {
-        let path = format!("{owner}/textures/{label}-texture-{index}.ktx2");
-        library.save_bytes(&path, &bytes)?;
-        Ok(path)
-    })
-}
-
-pub(crate) fn cook_with_textures(
-    source: &Source,
-    library: &Path,
-    name: &str,
-    owner: &str,
-    label: &str,
-    rig: Option<&Skeleton>,
-    mut write_texture: impl FnMut(usize, Vec<u8>) -> Result<String>,
-) -> Result<(ScenePart, Model, Skeleton)> {
-    let mut model = Model::read(source, name)?;
-    // Asgard Ranch's switch was renamed in the port. Its field script still
-    // addresses the original label. Its binding ID also drives the motion.
-    if name.eq_ignore_ascii_case("fac_d07_OBJ000.TOMDLB_D")
-        && !model
-            .rig
-            .nodes
-            .iter()
-            .any(|n| n.name.eq_ignore_ascii_case("switch"))
-    {
-        let switch = model
-            .rig
-            .nodes
-            .iter_mut()
-            .find(|n| n.name == "SWITCH1")
-            .context("Asgard Ranch scenery is missing its switch")?;
-        switch.name = "switch".into();
+impl Source {
+    pub fn model<'a>(&'a self, library: &'a Path, owner: &'a str) -> Writer<'a> {
+        Writer {
+            source: self,
+            library,
+            owner,
+            rig: None,
+        }
     }
-    if let Some(rig) = rig {
-        let original = Skeleton::from_gltf_nodes(&model.gltf_nodes()?.nodes)?;
-        ensure!(
-            original.bones.len() == rig.bones.len(),
-            "outline rig node count differs"
-        );
-        for ((node, bone), target) in model
-            .rig
-            .nodes
-            .iter_mut()
-            .zip(&original.bones)
-            .zip(&rig.bones)
+}
+
+impl<'a> Writer<'a> {
+    pub fn on_rig(self, rig: Option<&'a Skeleton>) -> Self {
+        Self { rig, ..self }
+    }
+
+    pub fn cook(self, name: &str, label: &str) -> Result<(ScenePart, Model, Skeleton)> {
+        let owner = self.owner;
+        self.with_textures(name, label, |index, bytes| {
+            let path = format!("{owner}/textures/{label}-texture-{index}.ktx2");
+            self.library.save_bytes(&path, &bytes)?;
+            Ok(path)
+        })
+    }
+
+    pub fn with_textures(
+        self,
+        name: &str,
+        label: &str,
+        mut write_texture: impl FnMut(usize, Vec<u8>) -> Result<String>,
+    ) -> Result<(ScenePart, Model, Skeleton)> {
+        let Writer {
+            source,
+            library,
+            owner,
+            rig,
+        } = self;
+        let mut model = Model::read(source, name)?;
+        // Asgard Ranch's switch was renamed in the port. Its field script still
+        // addresses the original label. Its binding ID also drives the motion.
+        if name.eq_ignore_ascii_case("fac_d07_OBJ000.TOMDLB_D")
+            && !model
+                .rig
+                .nodes
+                .iter()
+                .any(|n| n.name.eq_ignore_ascii_case("switch"))
         {
-            // Body and outline exporters round rest transforms independently.
-            // Check indexed topology and pose before adopting the body labels.
-            let components =
-                |t: Transform| t.translation.into_iter().chain(t.rotation).chain(t.scale);
-            let close = components(bone.bind)
-                .zip(components(target.bind))
-                .all(|(a, b)| (a - b).abs() <= 0.0001 * a.abs().max(b.abs()).max(1.));
-            ensure!(
-                bone.parent == target.parent
-                    && bone.parent_transform == target.parent_transform
-                    && close,
-                "outline rig transform differs at {}",
-                bone.name
-            );
-            node.name = target.name.clone();
+            let switch = model
+                .rig
+                .nodes
+                .iter_mut()
+                .find(|n| n.name == "SWITCH1")
+                .context("Asgard Ranch scenery is missing its switch")?;
+            switch.name = "switch".into();
         }
-    }
-    let mut textures = Vec::new();
-    for index in 0..model.materials.textures.len() {
-        let native = &model.materials.textures[index];
-        let descriptor =
-            texture::Descriptor::read(&source.require(&format!("{}.totexb_d", native.name))?)?;
-        let mut image = descriptor.decode(&source.require(&descriptor.payload)?)?;
-        separate_channels(&model.materials, index, &mut image);
-        let native = &mut model.materials.textures[index];
-        native.size = [descriptor.width, descriptor.height];
-        for pixel in image.levels[0].rgba.chunks_exact(4) {
-            native.alpha[usize::from(pixel[3])] = true;
+        if let Some(rig) = rig {
+            native!(original = Skeleton::from_gltf_nodes(&model.gltf_nodes()?.nodes)? =>
+            original.bones.len() == rig.bones.len(), "outline rig node count differs");
+            for ((node, bone), target) in model
+                .rig
+                .nodes
+                .iter_mut()
+                .zip(&original.bones)
+                .zip(&rig.bones)
+            {
+                // Body and outline exporters round rest transforms independently.
+                // Check indexed topology and pose before adopting the body labels.
+                let components =
+                    |t: Transform| t.translation.into_iter().chain(t.rotation).chain(t.scale);
+                let close = components(bone.bind)
+                    .zip(components(target.bind))
+                    .all(|(a, b)| (a - b).abs() <= 0.0001 * a.abs().max(b.abs()).max(1.));
+                ensure!(
+                    bone.parent == target.parent
+                        && bone.parent_transform == target.parent_transform
+                        && close,
+                    "outline rig transform differs at {}",
+                    bone.name
+                );
+                node.name = target.name.clone();
+            }
         }
-        textures.push(write_texture(index, image.ktx2()?)?);
-    }
-    let scenery = owner.starts_with("fields/") && label.starts_with("part-");
-    texture_stages::combine(&mut model, scenery);
-    // The port triangulates the silhouettes of ethereal wings as single-sided
-    // sheets. The feathered field attachments must be visible from either side.
-    let wing_rig = model.rig.nodes.first().is_some_and(|node| {
-        matches!(
-            node.name.to_ascii_uppercase().as_str(),
-            "HANE00" | "HANE00_L" | "HANE00_R"
-        )
-    });
-    let mut materials = Vec::new();
-    for mesh in model.meshes.iter().filter(|m| !m.indices.is_empty()) {
-        let native = &model.materials.records[usize::from(mesh.material)];
-        let mut blend = native.blended || mesh.colors.iter().any(|c| c[3] < 1.);
-        let mut partial = native.opacity < 1.;
-        let mut bindings = [None, None];
-        for (stage, index) in native.draw_textures(mesh).enumerate() {
-            let texture = model
-                .materials
-                .textures
-                .get(index)
-                .context("missing material image")?;
-            ensure!(
-                stage < bindings.len() && stage < mesh.texcoords.len(),
-                "model {} requires unsupported texture stages",
-                native.name
-            );
-            let translucent = texture.alpha[1..255].contains(&true);
-            blend |= translucent || texture.alpha[0];
-            partial |= translucent;
-            bindings[stage] = Some(TextureBinding {
-                texture: index,
-                wrap_u: texture.wrap[0],
-                wrap_v: texture.wrap[1],
-                nearest_min: false,
-                nearest_mag: false,
-                mipmapped: false,
-                scale: TextureBinding::unscaled(),
+        let mut textures = Vec::new();
+        for index in 0..model.materials.textures.len() {
+            let native = &model.materials.textures[index];
+            let descriptor =
+                texture::Descriptor::read(&source.require(&format!("{}.totexb_d", native.name))?)?;
+            let mut image = descriptor.decode(&source.require(&descriptor.payload)?)?;
+            separate_channels(&model.materials, index, &mut image);
+            let native = &mut model.materials.textures[index];
+            native.size = [descriptor.width, descriptor.height];
+            for pixel in image.levels[0].rgba.chunks_exact(4) {
+                native.alpha[usize::from(pixel[3])] = true;
+            }
+            textures.push(write_texture(index, image.ktx2()?)?);
+        }
+        let scenery = owner.starts_with("fields/") && label.starts_with("part-");
+        texture_stages::combine(&mut model, scenery);
+        // The port triangulates the silhouettes of ethereal wings as single-sided
+        // sheets. The feathered field attachments must be visible from either side.
+        let wing_rig = model.rig.nodes.first().is_some_and(|node| {
+            matches!(
+                node.name.to_ascii_uppercase().as_str(),
+                "HANE00" | "HANE00_L" | "HANE00_R"
+            )
+        });
+        let mut materials = Vec::new();
+        for (mesh, native) in model.draws() {
+            let mut blend = native.blended || mesh.colors.iter().any(|c| c[3] < 1.);
+            let mut partial = native.opacity < 1.;
+            let mut bindings = [None, None];
+            for (stage, index) in native.draw_textures(mesh).enumerate() {
+                let texture = model
+                    .materials
+                    .textures
+                    .get(index)
+                    .context("missing material image")?;
+                ensure!(
+                    stage < bindings.len() && stage < mesh.texcoords.len(),
+                    "model {} requires unsupported texture stages",
+                    native.name
+                );
+                let translucent = texture.alpha[1..255].contains(&true);
+                blend |= translucent || texture.alpha[0];
+                partial |= translucent;
+                bindings[stage] = Some(TextureBinding {
+                    texture: index,
+                    wrap_u: texture.wrap[0],
+                    wrap_v: texture.wrap[1],
+                    nearest_min: false,
+                    nearest_mag: false,
+                    mipmapped: false,
+                    scale: TextureBinding::unscaled(),
+                });
+            }
+            let [color, multiply] = bindings;
+            let wing = wing_rig && color.is_some() && multiply.is_none();
+            materials.push(SceneMaterial {
+                image: Default::default(),
+                color,
+                multiply,
+                vertex_color: true,
+                additive_light: false,
+                blend,
+                additive: native.additive,
+                alpha_cutoff: 1,
+                depth_write: native.variation_flags & 0x1000 != 0 && !partial,
+                cull: if native.variation_flags & 0x4000 == 0 && !wing {
+                    CullFace::Back
+                } else {
+                    CullFace::None
+                },
+                draw_order: materials.len() as u32,
             });
         }
-        let [color, multiply] = bindings;
-        let wing = wing_rig && color.is_some() && multiply.is_none();
-        materials.push(SceneMaterial {
-            image: Default::default(),
-            color,
-            multiply,
-            vertex_color: true,
-            additive_light: false,
-            blend,
-            additive: native.additive,
-            alpha_cutoff: 1,
-            depth_write: native.variation_flags & 0x1000 != 0 && !partial,
-            cull: if native.variation_flags & 0x4000 == 0 && !wing {
-                CullFace::Back
-            } else {
-                CullFace::None
-            },
-            draw_order: materials.len() as u32,
-        });
+        let path = format!("{owner}/meshes/{label}.glb");
+        let bytes = model.glb(&model.materials.tints())?;
+        let skeleton = Skeleton::from_glb(&bytes)?;
+        skeleton.bind_pose()?;
+        library.save_bytes(&path, &bytes)?;
+        let mut part = ScenePart {
+            mesh: path,
+            textures,
+            materials,
+            secondary_motion: crate::character_dynamics::bind_actor(&model.rig, &skeleton, &bytes)?,
+            ..Default::default()
+        };
+        if model
+            .materials
+            .records
+            .iter()
+            .any(|material| material.uses_character_technique())
+        {
+            model.order_by_group(&mut part);
+        }
+        part.prepare_bones(&bytes)?;
+        Ok((part, model, skeleton))
     }
-    let path = format!("{owner}/meshes/{label}.glb");
-    let bytes = model.glb(&model.materials.tints())?;
-    let skeleton = Skeleton::from_glb(&bytes)?;
-    skeleton.bind_pose()?;
-    library.save_bytes(&path, &bytes)?;
-    let mut part = ScenePart {
-        resource: 0,
-        mesh: path,
-        textures,
-        materials,
-        appearance: None,
-        translation: [0.; 3],
-        clips: Vec::new(),
-        prepared_motions: None,
-        prepared_geometry: None,
-        autoplay: false,
-        reset_pose: false,
-        texture_animations: Vec::new(),
-        bone_names: Vec::new(),
-        material_nodes: Vec::new(),
-        outline_color: None,
-        secondary_motion: crate::character_dynamics::bind_actor(&model.rig, &skeleton, &bytes)?,
-    };
-    if model
-        .materials
-        .records
-        .iter()
-        .any(|material| material.uses_character_technique())
-    {
-        model.order_by_group(&mut part);
-    }
-    part.prepare_bones(&bytes)?;
-    Ok((part, model, skeleton))
 }
 
 /// The shared renderer multiplies both stages. Fill only channels unused
@@ -253,15 +250,11 @@ pub(super) fn bind_parameters(
 ) -> Result<()> {
     let stem = name.rsplit_once('.').context("model has no extension")?.0;
     let bytes = source.require(&format!("{stem}.mxd"))?;
-    let input = Reader(&bytes);
-    ensure!(
-        input.slice(0, 4)? == b"MXD " && input.word(4)? == 100,
-        "unsupported material parameters"
-    );
+    native!(input = Reader(&bytes) =>
+        input.slice(0, 4)? == b"MXD " && input.word(4)? == 100, "unsupported material parameters");
     let [mut at, count] = input.words(8)?.map(|v| v as usize);
-    ensure!(
-        at >= 16 && count <= bytes.len().saturating_sub(at) / 16,
-        "invalid material chunk directory"
+    requirements!("invalid material chunk directory" =>
+        at >= 16, count <= bytes.len().saturating_sub(at) / 16
     );
     let mut entries = None;
     for _ in 0..count {
@@ -269,14 +262,10 @@ pub(super) fn bind_parameters(
         ensure!(length >= 16, "invalid material chunk length");
         let chunk = Reader(input.slice(at, length)?);
         if chunk.slice(0, 4)? == b"CTAM" {
-            ensure!(
-                entries.is_none() && chunk.word(8)? == 100,
-                "duplicate material chunk"
-            );
+            requirements!("duplicate material chunk" => entries.is_none(), chunk.word(8)? == 100);
             let [start, count] = chunk.words(16)?.map(|v| v as usize);
-            ensure!(
-                start >= 32 && count <= length.saturating_sub(start) / 16,
-                "invalid material directory"
+            requirements!("invalid material directory" =>
+                start >= 32, count <= length.saturating_sub(start) / 16
             );
             chunk.slice(start, count * 16)?;
             let mut values = Vec::new();
@@ -287,15 +276,9 @@ pub(super) fn bind_parameters(
                     values.push(None);
                     continue;
                 }
-                ensure!(
-                    chunk.word(row)? == 3 && size == 192,
-                    "unsupported material entry"
-                );
-                let offset = chunk.word(row + 8)? as usize;
-                ensure!(
-                    offset >= start + count * 16,
-                    "material data overlaps directory"
-                );
+                requirements!("unsupported material entry" => chunk.word(row)? == 3, size == 192);
+                native!(reader chunk; offset: offset @ row + 8 =>
+                    offset >= start + count * 16, "material data overlaps directory");
                 let data = Reader(chunk.slice(offset, 192)?);
                 // Validate opacity even for unreferenced parameter entries.
                 let [opacity] = data.floats(0x40)?;

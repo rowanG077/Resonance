@@ -7,8 +7,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     const BANK: &str = "world/sylvarant/terrain";
     let mut members = media::read_bank(assets, BANK)?;
     let mut pages = BTreeSet::new();
-    let mut tiles = Vec::new();
-    for &Tile(row, column, alternate, slots) in TILES {
+    let tiles = read_rows(TILES, |&Tile(row, column, alternate, slots)| {
         let suffix = if alternate { "a" } else { "" };
         let tile = source.read(&format!("FIELD/{row:x}{column:x}{suffix}.dat"))?;
         let prefix = if alternate { "alternate-" } else { "" };
@@ -17,16 +16,14 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
         for &(gc, steam) in slots {
             let key = format!("{cell}-{prefix}part-0-slot-{steam}");
             let entry = lookup!(members[&key] => "missing {BANK}#{key}")?;
-            ensure!(
-                entry.source.as_str().ends_with(".ktx2")
-                    && entry.region().is_none()
-                    && pages.insert(entry.source.clone()),
-                "expected a distinct whole texture for {BANK}#{key}"
+            requirements!("expected a distinct whole texture for {BANK}#{key}" =>
+                entry.source.as_str().ends_with(".ktx2"), entry.region().is_none(),
+                pages.insert(entry.source.clone())
             );
             upgrades.push((gc, entry.source.as_str()));
         }
-        tiles.push((tile, upgrades));
-    }
+        Ok((tile, upgrades))
+    })?;
     parallel::for_each(&tiles, |_, (tile, upgrades)| {
         let model = native_archive::member(tile, 0, 5)?.context("missing terrain surface")?;
         let tpl = world_texture::model_palette(model)?;
@@ -51,15 +48,12 @@ pub(super) fn upgrade_texture(
     index: usize,
 ) -> Result<()> {
     let top = world_texture::tpl_base_image(tpl, index)?;
-    let levels = texture::ktx2(&output::read(&assets.join(path))?)?;
-    ensure!(
+    native!(levels = texture::ktx2(&output::read(&assets.join(path))?)? =>
         top.width == 2 * levels[0].width && top.height == 2 * levels[0].height,
-        "unexpected texture dimensions for {path}"
-    );
-    let pixels = std::iter::once(&top)
-        .chain(&levels)
-        .map(|level| level.rgba.as_slice())
-        .collect::<Vec<_>>();
+        "unexpected texture dimensions for {path}");
+    let pixels = map_rows(std::iter::once(&top).chain(&levels), |level| {
+        level.rgba.as_slice()
+    });
     let bytes = ktx2::encode_levels(top.width, top.height, &pixels)?;
     output.save_bytes(path, &bytes)
 }

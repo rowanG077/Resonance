@@ -17,50 +17,31 @@ pub(crate) enum Fade {
     Proportional,
 }
 
-#[derive(Debug, Clone)]
-pub struct ModelParticle {
-    pub(crate) operation: Option<crate::Operation>,
-    pub resource: u32,
-    pub position: [f32; 3],
-    pub rotation: [f32; 3],
-    pub orientation: crate::effect::SpriteOrientation,
-    pub scale: [f32; 3],
-    pub rgba: [u8; 4],
-    pub blend: Blend,
-    pub born: u32,
+// Native model particles scale the vector by speed / length. Normalizing
+// the vector first, as sprites do, changes single-precision trajectories.
+fn model_delta(velocity: [f32; 3], speed: f32, normalized: bool) -> [f32; 3] {
+    if !normalized {
+        return velocity;
+    }
+    let length = crate::effect::emission::length(velocity);
+    let factor = if length > 0. { speed / length } else { 0. };
+    velocity.map(|axis| axis * factor)
+}
+crate::effect::particle! {
+ModelParticle(pub(crate), World, [0.; 3], 0, model_delta) {
+    pub resource: u32 = resource,
+    pub scale: [f32; 3] = [1.; 3],
+    pub rgba: [u8; 4] = [NEUTRAL_TINT, NEUTRAL_TINT, NEUTRAL_TINT, 255],
+    pub blend: Blend = Blend::Alpha,
     remaining: Option<u32>,
-    velocity: [f32; 3],
-    angular_velocity: [f32; 3],
     scale_delta: [f32; 3],
-    normalize_velocity: bool,
-    speed: f32,
     gravity: f32,
-    fade: Fade,
+    fade: Fade = Fade::Tail,
     alpha_delta: i32,
 }
+pub fn new(resource: u32) -> Self;
+}
 impl ModelParticle {
-    pub fn new(resource: u32) -> Self {
-        Self {
-            operation: None,
-            resource,
-            position: [0.; 3],
-            rotation: [0.; 3],
-            orientation: crate::effect::SpriteOrientation::World,
-            scale: [1.; 3],
-            rgba: [NEUTRAL_TINT, NEUTRAL_TINT, NEUTRAL_TINT, 255],
-            blend: Blend::Alpha,
-            born: 0,
-            remaining: None,
-            velocity: [0.; 3],
-            angular_velocity: [0.; 3],
-            scale_delta: [0.; 3],
-            normalize_velocity: false,
-            speed: 0.,
-            gravity: 0.,
-            fade: Fade::Tail,
-            alpha_delta: 0,
-        }
-    }
     pub(crate) fn afterimage(resource: u32, position: [f32; 3], heading: f32) -> Self {
         Self {
             position,
@@ -136,65 +117,27 @@ impl ModelParticle {
         if let Some(ticks) = &mut self.remaining {
             *ticks -= 1;
         }
-        let factor = if self.normalize_velocity {
-            let length = self.velocity.iter().map(|v| v * v).sum::<f32>().sqrt();
-            if length > 0. { self.speed / length } else { 0. }
-        } else {
-            1.
-        };
-        for axis in 0..3 {
-            self.position[axis] += self.velocity[axis] * factor;
-            self.rotation[axis] += self.angular_velocity[axis];
-            self.scale[axis] += self.scale_delta[axis];
+        self.advance_motion();
+        for (axis, change) in self.scale.iter_mut().zip(self.scale_delta) {
+            *axis += change;
         }
         self.velocity[2] += self.gravity;
         self.scale.iter().all(|scale| *scale >= 0.)
     }
-}
 
-/// Validate commands before queuing them. Keep their native selector so
-/// component, unit and destination are defined together at assignment.
-#[derive(Debug, Clone)]
-pub(crate) struct Property(Key, i32);
-
-impl Property {
-    fn decode(property: i32, value: i32) -> Result<Option<Self>, String> {
-        let key = Key::try_from(property)
-            .map_err(|_| format!("unsupported model-particle property {property}"))?;
-        match key {
-            // Particle shading uses its explicit tint; this flag does not change it.
-            Key::Shading => return Ok(None),
-            Key::Blend => {
-                Blend::try_from(value)?;
-            }
-            _ => {}
-        }
-        Ok(Some(Self(key, value)))
-    }
-
-    pub(crate) fn apply(self, p: &mut ModelParticle) {
-        use Key::*;
-        let Self(key, value) = self;
+    pub(crate) fn edit(&mut self, key: Key, value: i32) {
         let axis = |first: Key| (key.raw() - first.raw()) as usize;
         let scaled = value as f32 / PERCENT;
-        match key {
-            PositionX | PositionY | PositionZ => p.position[axis(PositionX)] = value as f32,
-            VelocityX | VelocityY | VelocityZ => p.velocity[axis(VelocityX)] = value as f32,
-            VelocityXPercent | VelocityYPercent | VelocityZPercent => {
-                p.velocity[axis(VelocityXPercent)] = scaled
-            }
-            RotationX | RotationY | RotationZ => p.rotation[axis(RotationX)] = scaled,
-            SpinX | SpinY | SpinZ => p.angular_velocity[axis(SpinX)] = scaled,
-            ScaleX | ScaleY | ScaleZ => p.scale[axis(ScaleX)] = scaled,
-            GrowthX | GrowthY | GrowthZ => p.scale_delta[axis(GrowthX)] = scaled,
-            Red | Green | Blue | Alpha => p.rgba[axis(Red)] = value as u8,
-            Speed => p.speed = scaled,
-            Motion => p.normalize_velocity = value & 1 != 0,
-            Blend => p.blend = crate::effect::Blend::ALL[(value & 3) as usize],
-            Lifetime => p.remaining = native_lifetime(value),
+        crate::effect::property::move_particle!(self, key: Key, value, Motion,
+            PositionX | PositionY | PositionZ => self.position[axis(PositionX)] = value as f32,
+            ScaleX | ScaleY | ScaleZ => self.scale[axis(ScaleX)] = scaled,
+            GrowthX | GrowthY | GrowthZ => self.scale_delta[axis(GrowthX)] = scaled,
+            Red | Green | Blue | Alpha => self.rgba[axis(Red)] = value as u8,
+            Blend => self.blend = crate::effect::Blend::ALL[(value & 3) as usize],
+            Lifetime => self.remaining = native_lifetime(value),
             GravityAndFade => {
-                p.gravity = (f32::from(value & 4 != 0) - f32::from(value & 1 != 0)) * GRAVITY;
-                p.fade = if value & 8 != 0 {
+                self.gravity = (f32::from(value & 4 != 0) - f32::from(value & 1 != 0)) * GRAVITY;
+                self.fade = if value & 8 != 0 {
                     Fade::Proportional
                 } else if value & 2 != 0 {
                     Fade::Linear
@@ -203,28 +146,10 @@ impl Property {
                 };
             }
             Shading => {}
-        }
+        );
     }
 }
-impl crate::GameWorld {
-    pub(crate) fn set_model_particle_property(
-        &mut self,
-        handle: i32,
-        property: i32,
-        value: i32,
-    ) -> Result<(), String> {
-        if let Some(particle) = self.model_particles.get(&handle)
-            && let Some(change) = Property::decode(property, value)?
-        {
-            self.queue_effect_change(
-                handle,
-                particle.born,
-                crate::effect::property::Change::Model(change),
-            );
-        }
-        Ok(())
-    }
-
+impl crate::effect::Pool {
     pub(crate) fn emit_model_particle(
         &mut self,
         mut particle: ModelParticle,
@@ -238,69 +163,50 @@ impl crate::GameWorld {
         self.model_particles.insert(handle, particle);
         Ok(handle)
     }
-    pub(crate) fn step_model_particles(&mut self) {
+    pub(crate) fn step_model_particles(&mut self, tick: u32) {
         self.model_particles
-            .retain(|_, particle| particle.step(self.tick));
+            .retain(|_, particle| particle.step(tick));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bytecode::{decode, scenario, script};
-    use crate::{Actor, EventRuntime, GameWorld, ResourceKind, ResourceLibrary};
-    use std::sync::Arc;
-    use symphonia_script::NativeCall::*;
+    use crate::scene::{Timeline, checkpoints, scene};
+    use crate::{Actor, EventRuntime, ResourceKind};
 
     #[test]
     fn native_lifetime_setter_retires_live_particles_and_keeps_other_owners() {
         let infinite = i32::from(i16::MAX);
         let particle = |lifetime| [9, lifetime, 10, 20, 30, 0, 0, 0, 100, 255, 0];
-        let calls = script(&[
-            (CreateModelParticle, &particle(infinite)),
-            (CreateModelParticle, &particle(4)),
-            (CreateModelParticle, &particle(infinite)),
-            (YieldCommand, &[0, 2]),
-            (SetModelParticleProperty, &[1, 450, 2]),
-            (SetModelParticleProperty, &[2, 450, infinite]),
-            (YieldCommand, &[0, 8]),
-            (SetModelParticleProperty, &[2, 450, 0]),
-        ]);
-        let program = decode(scenario(&calls, &[])).unwrap();
-        let mut world = GameWorld::default();
-        world.insert_actor(1, Actor::new(9, [99.; 3]));
-        let mut events = EventRuntime::with_state(
-            program,
-            Arc::new(ResourceLibrary {
-                bindings: [(9, (ResourceKind::Model, 9))].into(),
-                ..Default::default()
-            }),
-            world,
-            Default::default(),
-        )
-        .unwrap();
-        events.step().unwrap();
-        assert_eq!(events.world.model_particles.len(), 3);
-        assert_eq!(events.world.model_particles[&1].position, [10., 20., 30.]);
-        for _ in 0..6 {
-            events.step().unwrap();
+        let mut events = scene! {
+            spawn: 1 => Actor::new(9, [99.; 3]);
+            assets: bindings = [(9, (ResourceKind::Model, 9))].into();
+            main: repeat(life in [infinite, 4, infinite]; CreateModelParticle(..particle(life))),
+                YieldCommand(0, 2),
+                SetModelParticleProperty(1, 450, 2), SetModelParticleProperty(2, 450, infinite),
+                YieldCommand(0, 8), SetModelParticleProperty(2, 450, 0);
+            registry: &[];
+        };
+        let live = |e: &EventRuntime| {
+            let pool = &e.world.effects;
+            pool.model_particles.keys().copied().collect::<Vec<_>>()
+        };
+        checkpoints! { events;
+            after(1): events.world.effects.model_particles.len() => 3,
+                events.world.effects.model_particles[&1].position => [10., 20., 30.];
+            // The second particle outlives its original four-tick lifetime.
+            after(6): live(&events) => [2, 3];
+            // Explicit lifetime zero retires it independently of the third.
+            after(6): live(&events) => [3],
+                events.world.effects.model_particles[&3].position => [10., 20., 30.],
+                events.actor(1).position => [99.; 3];
         }
-        assert!(!events.world.model_particles.contains_key(&1));
-        assert!(events.world.model_particles.contains_key(&2)); // Outlives original finite4.
-        assert!(events.world.model_particles.contains_key(&3));
-        for _ in 0..6 {
-            events.step().unwrap();
-        }
-        assert!(!events.world.model_particles.contains_key(&2)); // Explicit lifetime0 cleanup.
-        assert_eq!(events.world.model_particles.len(), 1);
-        assert_eq!(events.world.model_particles[&3].position, [10., 20., 30.]);
-        assert_eq!(events.world.actors[&1].position, [99.; 3]);
-        assert!(Property::decode(451, 0).is_err());
-        let mut negative = ModelParticle::new(9);
-        Property::decode(450, -1)
-            .unwrap()
-            .unwrap()
-            .apply(&mut negative);
-        assert!(!negative.step(1));
+        let mut pool = crate::effect::Pool::default();
+        let handle = pool.emit_model_particle(ModelParticle::new(9), 0).unwrap();
+        assert!(pool.set_particle_property(0, true, handle, 451, 0).is_err());
+        pool.set_particle_property(0, true, handle, 450, -1)
+            .unwrap();
+        assert!(!pool.model_particles.get_mut(&handle).unwrap().step(1));
     }
 }

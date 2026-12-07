@@ -11,11 +11,11 @@ fn page<'a>(bank: &'a Definition, name: &str) -> Result<&'a EffectImage> {
         .iter()
         .position(|key| key == name)
         .with_context(|| format!("missing particle {name}"))?;
-    let particle = &bank.templates[index];
+    let particle = &bank.actors[index];
     let texture = particle.particle_visual()?.texture;
     let slot = texture.slot().context("missing particle texture")?;
     let atlas = bank
-        .artwork
+        .art
         .as_ref()
         .and_then(|art| art.textures.get(&slot)?.first())
         .context("missing spell artwork")?;
@@ -25,16 +25,10 @@ fn page<'a>(bank: &'a Definition, name: &str) -> Result<&'a EffectImage> {
 }
 
 pub(super) fn cook(source: &Source, output: &Path) -> Result<()> {
-    let fairy = ui_images::read(source, "BTLmagic_079_pic000_pic000.totexb_d")?;
-    ensure!(
-        fairy.dimensions() == (256, 256),
-        "unexpected Fairy Circle sheet"
-    );
-    let crystals = ui_images::read(source, "BTLmagic_044_pic000_pic000.totexb_d")?;
-    ensure!(
-        crystals.dimensions() == (256, 288),
-        "unexpected Anti-Magic sheet"
-    );
+    native!(fairy = ui_images::read(source, "BTLmagic_079_pic000_pic000.totexb_d")? =>
+        fairy.dimensions() == (256, 256), "unexpected Fairy Circle sheet");
+    native!(crystals = ui_images::read(source, "BTLmagic_044_pic000_pic000.totexb_d")? =>
+        crystals.dimensions() == (256, 288), "unexpected Anti-Magic sheet");
     // Include each sprite's one-pixel filtering border.
     let flash = crop_imm(&fairy, 0, 128, 128, 128).to_image();
     let burst = starburst(source, flash.clone())?;
@@ -98,11 +92,8 @@ pub(super) fn cook(source: &Source, output: &Path) -> Result<()> {
 // attacks use the same emitter. Take the hue from that flash and recover
 // the narrower rays from a second Steam sheet with the original silhouette.
 fn starburst(source: &Source, mut flash: RgbaImage) -> Result<RgbaImage> {
-    let rays = ui_images::read(source, "be16_pic002_pic000.totexb_d")?;
-    ensure!(
-        rays.dimensions() == (512, 272),
-        "unexpected starburst sheet"
-    );
+    native!(rays = ui_images::read(source, "be16_pic002_pic000.totexb_d")? =>
+        rays.dimensions() == (512, 272), "unexpected starburst sheet");
     for (x, y, pixel) in flash.enumerate_pixels_mut() {
         // The coverage ramp starts at 48 and wraps in the bright core.
         // Approximate that small region with a smooth falloff from center.

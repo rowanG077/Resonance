@@ -1,8 +1,11 @@
 //! Stealing keeps authored contacts and exchanges its tail on acquisition.
 use super::{PreparedAttack, Technique, authored::Continuation};
 use crate::battle::encounter::resources::Resources;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use resonance_battle::{AttackEvent, StealDefinition};
+#[cfg(test)]
+use resonance_content::battle_action::Command as Op;
+use resonance_content::requirements;
 use resonance_content::{
     action::{TechniqueEvent, TechniqueTrack as Attack},
     battle_martial::Steal,
@@ -26,20 +29,16 @@ impl Technique<'_> {
         tail.events = recipe.success_events;
         let mut success = self.prepare_track(resources, &mut tail, Some(branch))?;
         let end = definition.end_at.min(success.end_at);
-        ensure!(
-            recipe.attempt_at <= end,
-            "steal attempt starts after the final tick {end}"
+        requirements!("steal attempt starts after the final tick {end}" =>
+            recipe.attempt_at <= end
         );
         // A success rate change can move presentation cues relative to the main track.
         self.append_callbacks(resources, &mut timeline, &mut definition.events)?;
         let mut pending = Vec::new();
         self.append_callbacks(resources, &mut tail, &mut pending)?;
         if let Some(bonus) = recipe.bonus {
-            ensure!(
-                bonus.at <= end,
-                "steal bonus starts after the final tick {end}"
-            );
-            let mut row = resources.projectiles.member(bonus.member)?.clone();
+            requirements!("steal bonus starts after the final tick {end}" => bonus.at <= end);
+            let mut row = resources.rules.projectiles.member(bonus.member)?.clone();
             row.bindings.birth_effect.member = bonus.effect;
             row.bindings.spawn_offset = bonus.offset;
             row.velocity[2] = bonus.forward_speed;
@@ -58,16 +57,8 @@ impl Technique<'_> {
         append_remaining(&mut success, pending, recipe.attempt_at);
         super::default_notice(&mut definition.events);
         let source = self.performer.source;
-        let success_voice = resources.voices.absolute_keyed(
-            source.clone(),
-            recipe.success_voice.as_ref(),
-            &mut resources.sound,
-        )?;
-        let failure_voice = resources.voices.absolute_keyed(
-            source.clone(),
-            recipe.failure_voice.as_ref(),
-            &mut resources.sound,
-        )?;
+        let success_voice = resources.voice(source, recipe.success_voice.as_ref())?;
+        let failure_voice = resources.voice(source, recipe.failure_voice.as_ref())?;
         definition.events.push((
             recipe.attempt_at,
             AttackEvent::Steal(Arc::new(StealDefinition {
@@ -114,8 +105,8 @@ mod tests {
         };
         let mut success = PreparedAttack::new(136);
         success.events = vec![
-            (64, AttackEvent::ReactionArmor(60)),
-            (83, AttackEvent::FaceTarget),
+            (64, AttackEvent::Command(Op::ReactionArmor(60))),
+            (83, AttackEvent::Command(Op::FaceTarget)),
         ];
         append_remaining(
             &mut success,
@@ -131,10 +122,10 @@ mod tests {
         assert!(matches!(
             success.events.as_slice(),
             [
-                (64, AttackEvent::ReactionArmor(60)),
+                (64, AttackEvent::Command(Op::ReactionArmor(60))),
                 (65, AttackEvent::StealBonus { .. }),
                 (72, AttackEvent::Projectile(_)),
-                (83, AttackEvent::FaceTarget),
+                (83, AttackEvent::Command(Op::FaceTarget)),
             ]
         ));
     }

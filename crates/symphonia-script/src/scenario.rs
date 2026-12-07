@@ -14,7 +14,8 @@ use crate::{
     Op, Width,
     semantics::{NativeProcedure, calculator},
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use Severity::{Error as Invalid, Warning};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -57,12 +58,6 @@ pub enum Error {
     MissingCodeBase,
     #[error(".code_base does not match the first serialized header word (0x{actual:04X})")]
     CodeBaseMismatch { actual: u16 },
-    #[error("slice 0x{offset:X}:0x{end:X} exceeds input size 0x{length:X}")]
-    SliceOutOfRange {
-        offset: usize,
-        end: usize,
-        length: usize,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +81,13 @@ impl Header {
     #[must_use]
     pub const fn code_base(self) -> usize {
         self.code_base_words as usize * 2
+    }
+
+    /// Map a word PC to its resource byte offset, including registry overlays.
+    #[must_use]
+    pub const fn offset(self, pc: u32) -> usize {
+        self.code_base()
+            .saturating_add((pc as usize).saturating_mul(2))
     }
 
     #[must_use]
@@ -120,19 +122,15 @@ pub struct Diagnostic {
     pub offset: Option<usize>,
 }
 
-impl Diagnostic {
-    fn error(code: &'static str, message: impl Into<String>, offset: Option<usize>) -> Self {
-        Self {
-            severity: Severity::Error,
-            code,
-            message: message.into(),
-            offset,
-        }
-    }
-
-    fn warning(code: &'static str, message: impl Into<String>, offset: Option<usize>) -> Self {
-        Self {
-            severity: Severity::Warning,
+impl Severity {
+    fn at(
+        self,
+        code: &'static str,
+        message: impl Into<String>,
+        offset: Option<usize>,
+    ) -> Diagnostic {
+        Diagnostic {
+            severity: self,
             code,
             message: message.into(),
             offset,
@@ -212,54 +210,43 @@ impl Instruction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct BasicBlock {
-    pub start_pc: u32,
-    pub end_pc: u32,
-    pub instruction_pcs: Vec<u32>,
+/// Each leader owns one straight-line run of borrowed instructions. All
+/// analysis passes consume the decoded operations in the same order.
+pub type Blocks<'a> = BTreeMap<u32, BasicBlock<'a>>;
+
+#[derive(Default)]
+pub struct BasicBlock<'a> {
+    pub instructions: Vec<&'a Instruction>,
     pub successors: Vec<u32>,
 }
 
-impl BasicBlock {
-    /// A fact survives a join only if every reachable predecessor proves it.
-    /// Task entries always start with unknown memory. Byte proofs and word
-    /// snapshots use the same fixed point, never carrying a stack across edges.
+impl<'a> BasicBlock<'a> {
+    /// Transfer functions are conservative. Once a path loses a fact, a
+    /// later path cannot prove it for every predecessor. Intersect incoming
+    /// states directly, visiting a block again only when facts were lost.
     pub fn memory_entries<T: Clone + Eq>(
-        blocks: &BTreeMap<u32, &Self>,
+        blocks: &Blocks<'a>,
         roots: &BTreeSet<u32>,
         mut transfer: impl FnMut(&Self, BTreeMap<u16, T>) -> BTreeMap<u16, T>,
     ) -> BTreeMap<u32, BTreeMap<u16, T>> {
-        let mut parents = BTreeMap::<u32, Vec<u32>>::new();
-        for block in blocks.values() {
-            for &target in &block.successors {
-                parents.entry(target).or_default().push(block.start_pc);
-            }
-        }
-        let mut entries = BTreeMap::new();
-        let mut outgoing = BTreeMap::<u32, BTreeMap<u16, T>>::new();
         let mut pending = roots.clone();
+        let mut entries: BTreeMap<_, _> = roots.iter().map(|&pc| (pc, BTreeMap::new())).collect();
         while let Some(pc) = pending.pop_first() {
-            let Some(&block) = blocks.get(&pc) else {
+            let Some(block) = blocks.get(&pc) else {
                 continue;
             };
-            let mut input = BTreeMap::new();
-            if !roots.contains(&pc) {
-                let mut sources = parents[&pc]
-                    .iter()
-                    .filter_map(|source| outgoing.get(source));
-                input = sources.next().unwrap().clone();
-                for previous in sources {
-                    input.retain(|address, fact| previous.get(address) == Some(fact));
+            let output = transfer(block, entries[&pc].clone());
+            for &next in &block.successors {
+                if let Some(input) = entries.get_mut(&next) {
+                    let before = input.len();
+                    input.retain(|address, value| output.get(address) == Some(value));
+                    if input.len() == before {
+                        continue;
+                    }
+                } else {
+                    entries.insert(next, output.clone());
                 }
-            }
-            if entries.get(&pc) == Some(&input) {
-                continue;
-            }
-            entries.insert(pc, input.clone());
-            let output = transfer(block, input);
-            if outgoing.get(&pc) != Some(&output) {
-                outgoing.insert(pc, output);
-                pending.extend(&block.successors);
+                pending.insert(next);
             }
         }
         entries
@@ -370,112 +357,46 @@ impl Analysis {
             .any(|item| item.severity == Severity::Error)
     }
 
-    #[must_use]
-    pub fn basic_blocks(&self) -> Vec<BasicBlock> {
+    pub fn basic_blocks(&self) -> Blocks<'_> {
         self.basic_blocks_with_starts([])
     }
 
-    /// Additional block starts let source analysis retain disabled code as
-    /// separate regions without adding any executable task or event.
-    pub fn basic_blocks_with_starts(
-        &self,
-        starts: impl IntoIterator<Item = u32>,
-    ) -> Vec<BasicBlock> {
-        let mut leaders: BTreeSet<_> = self
+    /// Additional starts keep disabled source regions without introducing
+    /// an executable task or event.
+    pub fn basic_blocks_with_starts(&self, starts: impl IntoIterator<Item = u32>) -> Blocks<'_> {
+        let targets = self
+            .instructions
+            .values()
+            .filter(|i| i.encoding.control != Control::Fallthrough)
+            .flat_map(Instruction::successors);
+        let leaders: BTreeSet<_> = self
             .roots
             .iter()
             .copied()
             .chain(starts)
+            .chain(targets)
             .filter(|pc| self.instructions.contains_key(pc))
             .collect();
-        for instruction in self.instructions.values() {
-            if instruction.encoding.control != Control::Fallthrough {
-                leaders.extend(
-                    instruction
-                        .successors()
-                        .filter(|pc| self.instructions.contains_key(pc)),
-                );
+        let mut blocks = Blocks::new();
+        let mut active = None;
+        for i in self.instructions.values() {
+            if leaders.contains(&i.pc) {
+                active = Some(blocks.entry(i.pc).or_default());
             }
-        }
-
-        let mut blocks = Vec::with_capacity(leaders.len());
-        let mut leaders = leaders.into_iter().peekable();
-        while let Some(start_pc) = leaders.next() {
-            let mut instruction_pcs = Vec::new();
-            let mut end_pc = start_pc;
-            for (&pc, instruction) in self.instructions.range(start_pc..) {
-                if end_pc != pc || leaders.peek() == Some(&pc) {
-                    break;
-                }
-                instruction_pcs.push(pc);
-                end_pc = instruction.end_pc();
-                if instruction.encoding.control != Control::Fallthrough {
-                    break;
-                }
-            }
-            let terminal =
-                &self.instructions[instruction_pcs.last().expect("validated block start")];
-            let successors = if terminal.encoding.control != Control::Fallthrough
-                || self.instructions.contains_key(&end_pc)
-            {
-                terminal.successors().collect()
-            } else {
-                Vec::new()
+            let Some(block) = active.as_deref_mut() else {
+                continue;
             };
-            blocks.push(BasicBlock {
-                start_pc,
-                end_pc,
-                instruction_pcs,
-                successors,
-            });
+            block.instructions.push(i);
+            let end = i.end_pc();
+            if i.encoding.control != Control::Fallthrough || leaders.contains(&end) {
+                block.successors.extend(i.successors());
+                active = None;
+            } else if !self.instructions.contains_key(&end) {
+                active = None;
+            }
         }
         blocks
     }
-
-    #[must_use]
-    pub fn summary(&self) -> AnalysisSummary<'_> {
-        AnalysisSummary {
-            size: self.data.len(),
-            header: HeaderSummary {
-                code_base_words: self.header.code_base_words,
-                code_base: self.header.code_base(),
-                default_pc: self.header.default_pc,
-                auxiliary_words: self.header.auxiliary_words,
-                auxiliary_offset: self.header.auxiliary_offset(),
-                registry_count: self.header.registry_count,
-            },
-            active_records: self
-                .records
-                .iter()
-                .filter(|record| record.active())
-                .collect(),
-            roots: self.roots.iter().copied().collect(),
-            instruction_count: self.instructions.len(),
-            cfg: self.basic_blocks(),
-            diagnostics: &self.diagnostics,
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct HeaderSummary {
-    code_base_words: u16,
-    code_base: usize,
-    default_pc: u16,
-    auxiliary_words: u16,
-    auxiliary_offset: usize,
-    registry_count: u16,
-}
-
-#[derive(Debug, Serialize)]
-pub struct AnalysisSummary<'a> {
-    size: usize,
-    header: HeaderSummary,
-    active_records: Vec<&'a RegistryRecord>,
-    roots: Vec<u32>,
-    instruction_count: usize,
-    cfg: Vec<BasicBlock>,
-    diagnostics: &'a [Diagnostic],
 }
 
 fn be_u16(data: &[u8], offset: usize) -> Option<u16> {
@@ -506,7 +427,7 @@ fn parse_records(data: &[u8], header: Header) -> (Vec<RegistryRecord>, Vec<Diagn
     for index in 0..usize::from(header.registry_count) {
         let offset = 8 + index * 12;
         if offset + 12 > data.len() {
-            diagnostics.push(Diagnostic::error(
+            diagnostics.push(Invalid.at(
                 "truncated-registry",
                 format!("registry record {index} extends beyond the blob"),
                 Some(offset),
@@ -642,35 +563,30 @@ impl Encoding {
     }
     /// Emit the canonical wire encoding after checking its operand width/sign.
     pub fn write(&self, number: i64, line: usize, output: &mut Vec<u8>) -> Result<(), Error> {
-        let value = if let Some((bits, signed_value)) = self.operand.domain() {
-            let limit = 1_i64 << (bits - u32::from(signed_value));
-            let minimum = if signed_value { -limit } else { 0 };
+        use Operand::*;
+        if let Some((bits, signed)) = self.operand.domain() {
+            let limit = 1_i64 << (bits - u32::from(signed));
+            let minimum = if signed { -limit } else { 0 };
             if !(minimum..limit).contains(&number) {
+                let sign = if signed { "signed " } else { "" };
                 return Err(source_error(
                     line,
-                    format!(
-                        "value {number} does not fit {}{bits} bits",
-                        if signed_value { "signed " } else { "" }
-                    ),
+                    format!("value {number} does not fit {sign}{bits} bits"),
                 ));
             }
-            (i128::from(number) & ((1_i128 << bits) - 1)) as u64
-        } else {
-            0
-        };
+        }
+        let mut word = |value: u16| output.extend(value.to_be_bytes());
         match self.operand {
-            Operand::Raw8 => output.push(value as u8),
-            Operand::Raw16 => output.extend_from_slice(&(value as u16).to_be_bytes()),
-            Operand::None => output.extend_from_slice(&self.word.to_be_bytes()),
-            Operand::I8 | Operand::U8 => {
-                output.extend_from_slice(&(self.word | value as u16).to_be_bytes());
-            }
-            Operand::I16 | Operand::U16 | Operand::I32 => {
-                output.extend_from_slice(&self.word.to_be_bytes());
-                output.extend_from_slice(&(value as u16).to_be_bytes());
-                if matches!(self.operand, Operand::I32) {
+            Raw8 => output.push(number as u8),
+            Raw16 => word(number as u16),
+            None => word(self.word),
+            I8 | U8 => word(self.word | u16::from(number as u8)),
+            I16 | U16 | I32 => {
+                word(self.word);
+                word(number as u16);
+                if self.operand == I32 {
                     // Native 32-bit immediates store their low word first.
-                    output.extend_from_slice(&((value >> 16) as u16).to_be_bytes());
+                    word((number >> 16) as u16);
                 }
             }
         }
@@ -684,7 +600,7 @@ fn decode_instruction(
     pc: u32,
     code_end: usize,
 ) -> (Instruction, Option<Diagnostic>) {
-    let offset = header.code_base().saturating_add(pc as usize * 2);
+    let offset = header.offset(pc);
     let at = Some(offset);
     let instruction = |encoding, operand| Instruction {
         pc,
@@ -696,7 +612,7 @@ fn decode_instruction(
         let message = format!("PC 0x{pc:X} has no complete word");
         return (
             instruction(&MISSING_WORD, 0),
-            Some(Diagnostic::error("truncated-word", message, at)),
+            Some(Invalid.at("truncated-word", message, at)),
         );
     };
     let raw = || instruction(&RAW_WORD, i32::from(word));
@@ -711,15 +627,12 @@ fn decode_instruction(
             _ => ("unknown-group", "", "uses unknown instruction group"),
         };
         let message = format!("{kind}word 0x{word:04X} {reason}");
-        return (raw(), Some(Diagnostic::warning(code, message, at)));
+        return (raw(), Some(Warning.at(code, message, at)));
     };
     if offset + encoding.size() > code_end {
         let index = (code_end - offset - 2) / 2;
         let message = format!("instruction at PC 0x{pc:X} lacks operand word {index}");
-        return (
-            raw(),
-            Some(Diagnostic::error("truncated-operand", message, at)),
-        );
+        return (raw(), Some(Invalid.at("truncated-operand", message, at)));
     }
     // The wire stores the low half of a 32-bit immediate first.
     let following = |at| be_u16(data, offset + at).expect("bounded by code view");
@@ -734,12 +647,12 @@ fn decode_instruction(
     };
     let decoded = instruction(encoding, operand);
     let warning = match decoded.executable() {
-        Op::Native(op) if NativeProcedure::get(op).is_none() => Some(Diagnostic::warning(
+        Op::Native(op) if NativeProcedure::get(op).is_none() => Some(Warning.at(
             "unknown-procedure",
             format!("procedure 0x{op:02X} is absent from the GQSEAF registry"),
             at,
         )),
-        Op::Calculate(op) if calculator(op).is_none() => Some(Diagnostic::warning(
+        Op::Calculate(op) if calculator(op).is_none() => Some(Warning.at(
             "unknown-calculator",
             format!("calculator opcode 0x{op:02X} is not supported"),
             at,
@@ -816,66 +729,46 @@ fn analyze_code(
         roots,
         diagnostics,
     };
-    if header.code_base() > data.len() {
-        analysis.diagnostics.push(Diagnostic::error(
-            "code-base-out-of-range",
-            format!(
-                "code base 0x{:X} exceeds blob size 0x{:X}",
-                header.code_base(),
-                data.len()
-            ),
-            Some(0),
-        ));
+    let base = header.code_base();
+    let auxiliary = header.auxiliary_offset();
+    let size = data.len();
+    let diagnostics = &mut analysis.diagnostics;
+    if base > size {
+        let message = format!("code base 0x{base:X} exceeds blob size 0x{size:X}");
+        diagnostics.push(Invalid.at("code-base-out-of-range", message, Some(0)));
         return analysis;
     }
-    if header.auxiliary_offset() > data.len() {
-        analysis.diagnostics.push(Diagnostic::warning(
-            "auxiliary-out-of-range",
-            format!(
-                "auxiliary offset 0x{:X} exceeds blob size",
-                header.auxiliary_offset()
-            ),
-            Some(4),
-        ));
+    if auxiliary > size {
+        let message = format!("auxiliary offset 0x{auxiliary:X} exceeds blob size");
+        diagnostics.push(Warning.at("auxiliary-out-of-range", message, Some(4)));
     }
-    let code_end = analysis.code_end();
-    let pc_valid = |pc: u32| {
-        header
-            .code_base()
-            .checked_add(pc as usize * 2)
-            .is_some_and(|offset| offset >= header.code_base() && offset + 2 <= code_end)
-    };
-    for &root in &analysis.roots {
-        if !pc_valid(root) {
-            analysis.diagnostics.push(Diagnostic::error(
-                "entry-out-of-range",
-                format!("entry PC 0x{root:X} lies outside the code view"),
-                None,
-            ));
+    let code_end = header.code_end(size);
+    let pc_valid = |pc: u32| (pc as usize) < code_end.saturating_sub(base) / 2;
+    let mut work = Vec::new();
+    for &pc in &analysis.roots {
+        if pc_valid(pc) {
+            work.push((pc, Some(0)));
+        } else {
+            let message = format!("entry PC 0x{pc:X} lies outside the code view");
+            diagnostics.push(Invalid.at("entry-out-of-range", message, None));
         }
     }
-    // Check stack depth while decoding in depth-first order. Publish stack
-    // warnings after structural diagnostics, as in the original verifier.
-    let mut work: Vec<_> = analysis
-        .roots
-        .iter()
-        .filter(|&&pc| pc_valid(pc))
-        .map(|&pc| (pc, Some(0)))
-        .collect();
+    // Depth-first decode publishes stack warnings after structural diagnostics.
+    // Once a merge disagrees its depth is unknown, preventing duplicate warnings.
     let mut depths = HashMap::<u32, Option<i32>>::new();
-    let mut merges = HashSet::new();
     let mut warnings = Vec::new();
     let instructions = Arc::get_mut(&mut analysis.instructions).expect("new instruction map");
     while let Some((pc, depth)) = work.pop() {
-        if let Some(&previous) = depths.get(&pc) {
-            if let (Some(previous), Some(depth)) = (previous, depth)
+        let at = Some(header.offset(pc));
+        if let Some(known) = depths.get_mut(&pc) {
+            if let (Some(previous), Some(depth)) = (*known, depth)
                 && previous != depth
-                && merges.insert(pc)
             {
-                warnings.push(Diagnostic::warning(
+                *known = None;
+                warnings.push(Warning.at(
                     "stack-merge",
                     format!("PC 0x{pc:X} is reached with stack depths {previous} and {depth}"),
-                    Some(instructions[&pc].offset),
+                    at,
                 ));
             }
             continue;
@@ -885,19 +778,19 @@ fn analyze_code(
             .next_back()
             .filter(|(_, i)| i.end_pc() > pc)
         {
-            analysis.diagnostics.push(Diagnostic::warning(
+            diagnostics.push(Warning.at(
                 "overlapping-entry",
                 format!("PC 0x{pc:X} enters operand data owned by PC 0x{owner:X}"),
-                Some(header.code_base() + pc as usize * 2),
+                at,
             ));
             continue;
         }
         let (decoded, decoded_diagnostics) = decode_instruction(data, header, pc, code_end);
         if let Some((owner, _)) = instructions.range(pc..decoded.end_pc()).next() {
-            analysis.diagnostics.push(Diagnostic::warning(
+            diagnostics.push(Warning.at(
                 "overlapping-instruction",
                 format!("instruction at PC 0x{pc:X} overlaps instruction at PC 0x{owner:X}"),
-                Some(decoded.offset),
+                at,
             ));
             continue;
         }
@@ -905,10 +798,10 @@ fn analyze_code(
         let depth = depth.and_then(|depth| {
             let (required, delta) = stack_effect(&decoded)?;
             if depth < required {
-                warnings.push(Diagnostic::warning(
+                warnings.push(Warning.at(
                     "stack-underflow",
                     format!("PC 0x{pc:X} requires {required} value(s), depth is {depth}"),
-                    Some(decoded.offset),
+                    at,
                 ));
                 None
             } else {
@@ -923,69 +816,51 @@ fn analyze_code(
             if pc_valid(successor) {
                 work.push((successor, depth));
             } else {
-                analysis.diagnostics.push(Diagnostic::error(
+                diagnostics.push(Invalid.at(
                     "target-out-of-range",
                     format!("PC 0x{pc:X} targets out-of-range PC 0x{successor:X}"),
-                    Some(decoded.offset),
+                    at,
                 ));
             }
         }
-        analysis.diagnostics.extend(decoded_diagnostics);
+        diagnostics.extend(decoded_diagnostics);
         instructions.insert(pc, decoded);
     }
-    analysis.diagnostics.extend(warnings);
+    diagnostics.extend(warnings);
     analysis
-}
-
-fn format_number(value: i64, bits: u32, signed_value: bool) -> String {
-    if signed_value && value < 0 {
-        return value.to_string();
-    }
-    let mask = (1_i128 << bits) - 1;
-    format!(
-        "0x{:0width$X}",
-        i128::from(value) & mask,
-        width = bits as usize / 4
-    )
 }
 
 fn format_instruction(instruction: &Instruction, analysis: &Analysis) -> String {
     let encoding = instruction.encoding;
+    let mnemonic = encoding.mnemonic;
     let Some((bits, signed)) = encoding.operand.domain() else {
-        return encoding.mnemonic.to_owned();
+        return mnemonic.into();
     };
-    let value = i64::from(instruction.operand);
-    let operand = if instruction.target().is_some()
-        && analysis.labels.contains(&(value as u32))
-        && analysis.instructions.contains_key(&(value as u32))
+    let value = instruction.operand;
+    if let Some(pc) = instruction.target()
+        && analysis.labels.contains(&pc)
+        && analysis.instructions.contains_key(&pc)
     {
-        format!("L_{:04X}", value as u32)
+        format!("{mnemonic} L_{pc:04X}")
+    } else if signed && value < 0 {
+        format!("{mnemonic} {value}")
     } else {
-        format_number(value, bits, signed)
-    };
-    format!("{} {operand}", encoding.mnemonic)
+        format!("{mnemonic} 0x{value:0width$X}", width = bits as usize / 4)
+    }
 }
 
 pub fn disassemble(data: &[u8]) -> Result<(String, Analysis), Error> {
     let analysis = analyze(data)?;
     let header = analysis.header;
-    let mut output = String::new();
-    writeln!(output, ".scenario").unwrap();
-    writeln!(
-        output,
-        ".code_base {}",
-        format_number(i64::from(header.code_base_words), 16, false)
-    )
-    .unwrap();
-    writeln!(
-        output,
-        "; header: code_base=0x{:X}, default_pc=0x{:X}, auxiliary=0x{:X}, registry_scan={}",
-        header.code_base(),
-        header.default_pc,
-        header.auxiliary_offset(),
-        header.registry_count
-    )
-    .unwrap();
+    let words = header.code_base_words;
+    let base = header.code_base();
+    let entry = header.default_pc;
+    let auxiliary = header.auxiliary_offset();
+    let count = header.registry_count;
+    let mut output = format!(
+        ".scenario\n.code_base 0x{words:04X}\n\
+        ; header: code_base=0x{base:X}, default_pc=0x{entry:X}, auxiliary=0x{auxiliary:X}, registry_scan={count}\n"
+    );
     for record in analysis.records.iter().filter(|record| record.active()) {
         writeln!(
             output,
@@ -1009,21 +884,14 @@ pub fn disassemble(data: &[u8]) -> Result<(String, Analysis), Error> {
                 .join(" ");
             writeln!(output, "    {rendered:<28} ; +0x{offset:06X}  {raw_words}").unwrap();
             offset += item.encoding.size();
-        } else if let Some(word) = be_u16(data, offset) {
-            writeln!(
-                output,
-                "    .word 0x{word:04X}             ; +0x{offset:06X}"
-            )
-            .unwrap();
-            offset += 2;
         } else {
-            writeln!(
-                output,
-                "    .byte 0x{:02X}             ; +0x{offset:06X}",
-                data[offset]
-            )
-            .unwrap();
-            offset += 1;
+            let (directive, width) = if let Some(word) = be_u16(data, offset) {
+                (format!(".word 0x{word:04X}"), 2)
+            } else {
+                (format!(".byte 0x{:02X}", data[offset]), 1)
+            };
+            writeln!(output, "    {directive}             ; +0x{offset:06X}").unwrap();
+            offset += width;
         }
     }
     Ok((output, analysis))
@@ -1037,41 +905,25 @@ fn source_error(line: usize, message: impl Into<String>) -> Error {
 }
 
 fn parse_int(token: &str, line: usize) -> Result<i64, Error> {
-    let (negative, unsigned) = token
-        .strip_prefix('-')
-        .map_or((false, token), |rest| (true, rest));
-    let parsed = if let Some(hex) = unsigned
-        .strip_prefix("0x")
-        .or_else(|| unsigned.strip_prefix("0X"))
-    {
-        i64::from_str_radix(hex, 16)
-    } else if let Some(octal) = unsigned
-        .strip_prefix("0o")
-        .or_else(|| unsigned.strip_prefix("0O"))
-    {
-        i64::from_str_radix(octal, 8)
-    } else if let Some(binary) = unsigned
-        .strip_prefix("0b")
-        .or_else(|| unsigned.strip_prefix("0B"))
-    {
-        i64::from_str_radix(binary, 2)
-    } else {
-        unsigned.parse()
+    let unsigned = token.strip_prefix('-').unwrap_or(token);
+    let radix = match unsigned.as_bytes() {
+        [b'0', b'x' | b'X', ..] => 16,
+        [b'0', b'o' | b'O', ..] => 8,
+        [b'0', b'b' | b'B', ..] => 2,
+        _ => 10,
     };
-    parsed
-        .map(|value| if negative { -value } else { value })
-        .map_err(|_| source_error(line, format!("invalid integer {token:?}")))
-}
-
-fn valid_label(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|character| character == '_' || character.is_ascii_alphanumeric())
+    let digits = if radix == 10 {
+        unsigned
+    } else {
+        &unsigned[2..]
+    };
+    let n = i64::from_str_radix(digits, radix)
+        .map_err(|_| source_error(line, format!("invalid integer {token:?}")))?;
+    Ok(if token.starts_with('-') { -n } else { n })
 }
 
 pub fn assemble(source: &str) -> Result<Vec<u8>, Error> {
+    use crate::authored::identifier;
     let mut labels = HashMap::new();
     let mut fixups = Vec::new();
     let mut bytes = Vec::new();
@@ -1083,7 +935,7 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, Error> {
             continue;
         }
         if let Some(name) = text.strip_suffix(':').map(str::trim) {
-            if !valid_label(name) {
+            if !identifier(name) {
                 return Err(source_error(line, format!("invalid label {name:?}")));
             }
             if labels.insert(name, bytes.len()).is_some() {
@@ -1093,44 +945,43 @@ pub fn assemble(source: &str) -> Result<Vec<u8>, Error> {
         }
         let mut parts = text
             .split(|c: char| c.is_ascii_whitespace() || c == ',')
-            .filter(|part| !part.is_empty());
+            .filter(|p| !p.is_empty());
+        let error = |message| source_error(line, message);
         let mnemonic = parts
             .next()
-            .ok_or_else(|| source_error(line, "expected instruction"))?
+            .ok_or_else(|| error("expected instruction"))?
             .to_ascii_lowercase();
         let argument = parts.next();
-        if mnemonic == ".scenario" {
-            if argument.is_some() {
-                return Err(source_error(line, ".scenario takes no operand"));
+        let extra = parts.next().is_some();
+        let encoding = match mnemonic.as_str() {
+            ".scenario" if argument.is_none() => continue,
+            ".scenario" => return Err(error(".scenario takes no operand")),
+            ".code_base" => {
+                let token = argument
+                    .filter(|_| !extra)
+                    .ok_or_else(|| error(".code_base takes one operand"))?;
+                if code_base.is_some() {
+                    return Err(error("duplicate .code_base"));
+                }
+                code_base = Some(
+                    u16::try_from(parse_int(token, line)?)
+                        .map_err(|_| error("code base is out of range"))?,
+                );
+                continue;
             }
-            continue;
-        }
-        if mnemonic == ".code_base" {
-            let token = argument
-                .filter(|_| parts.next().is_none())
-                .ok_or_else(|| source_error(line, ".code_base takes one operand"))?;
-            if code_base.is_some() {
-                return Err(source_error(line, "duplicate .code_base"));
-            }
-            code_base = Some(
-                u16::try_from(parse_int(token, line)?)
-                    .map_err(|_| source_error(line, "code base is out of range"))?,
-            );
-            continue;
-        }
-        let encoding = Encoding::named(&mnemonic).ok_or_else(|| {
-            source_error(line, format!("unknown mnemonic or directive {mnemonic:?}"))
-        })?;
+            name => Encoding::named(name).ok_or_else(|| {
+                source_error(line, format!("unknown mnemonic or directive {name:?}"))
+            })?,
+        };
         let needs_operand = encoding.operand.domain().is_some();
-        if needs_operand != argument.is_some() || parts.next().is_some() {
-            let expected = if needs_operand {
-                "one operand"
-            } else {
-                "no operand"
-            };
-            return Err(source_error(line, format!("{mnemonic} takes {expected}")));
+        if needs_operand != argument.is_some() || extra {
+            let count = if needs_operand { "one" } else { "no" };
+            return Err(source_error(
+                line,
+                format!("{mnemonic} takes {count} operand"),
+            ));
         }
-        if let Some(label) = argument.filter(|name| valid_label(name)) {
+        if let Some(label) = argument.filter(|name| identifier(name)) {
             fixups.push((bytes.len(), encoding, label, line));
             bytes.resize(bytes.len() + encoding.size(), 0);
         } else {
@@ -1169,16 +1020,4 @@ pub fn check_code_base(output: &[u8], code_base_words: u16) -> Result<(), Error>
         return Err(Error::CodeBaseMismatch { actual });
     }
     Ok(())
-}
-
-pub fn read_slice(data: &[u8], offset: usize, size: Option<usize>) -> Result<&[u8], Error> {
-    let end = size.map_or(data.len(), |size| offset.saturating_add(size));
-    if offset > data.len() || end > data.len() {
-        return Err(Error::SliceOutOfRange {
-            offset,
-            end,
-            length: data.len(),
-        });
-    }
-    Ok(&data[offset..end])
 }

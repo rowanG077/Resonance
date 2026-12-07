@@ -149,46 +149,33 @@ mod tests {
 
     #[test]
     fn reentry_reloads_mod_source_and_imports_without_changing_the_active_program() -> Result<()> {
-        let root = tempfile::tempdir()?;
+        let fixture = crate::library::tests::Fixture::new();
+        let mods = fixture.packages(["mod"])?;
         let script = "fields/example/scripts/scenario.sym";
         let definitions = "scripts/std/story.sym";
-        let write = |path: &str, bytes: &[u8]| -> Result<()> {
-            let path = root.path().join(path);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            Ok(std::fs::write(path, bytes)?)
-        };
-        write(
-            crate::library::DESCRIPTOR,
-            &serde_json::to_vec(&crate::library::Descriptor {
-                version: crate::library::VERSION,
-                game: crate::library::GAME.into(),
-            })?,
-        )?;
         let source = br#"script scenario; use std::story; events { entry entry; }
             include "puzzles/gate.sym";"#;
         let gate = "fields/example/scripts/puzzles/gate.sym";
-        write(gate, b"task entry() { native::set_event_bit(1); end; }\n")?;
-        write(script, b"shadowed base source")?;
-        let layer = tempfile::tempdir()?;
-        crate::library::init_mod(layer.path())?;
-        let selected = layer.path().join(script);
-        std::fs::create_dir_all(selected.parent().unwrap())?;
-        std::fs::write(&selected, source)?;
-        let patch = layer.path().join(format!("{gate}.patch"));
-        std::fs::create_dir_all(patch.parent().unwrap())?;
+        fixture.put(
+            "base",
+            gate,
+            b"task entry() { native::set_event_bit(1); end; }\n",
+        );
+        fixture.put("base", script, b"shadowed base source");
+        fixture.put("mod", script, source);
         let edit_gate = |value| {
             let diff = format!(
                 "--- a/{gate}\n+++ b/{gate}\n@@ -1 +1 @@\n\
                 -task entry() {{ native::set_event_bit(1); end; }}\n\
                 +task entry() {{ native::set_event_bit({value}); end; }}\n"
             );
-            std::fs::write(&patch, diff)
+            fixture.put("mod", &format!("{gate}.patch"), diff)
         };
-        edit_gate("story::StoryFlag::Custom")?;
+        edit_gate("story::StoryFlag::Custom");
         let definition =
             |value| format!("script library; pub enum StoryFlag {{ Custom = {value} }}");
-        write(definitions, definition(100).as_bytes())?;
-        let library = crate::library::Library::open_paths(root.path(), &[layer.path().to_owned()])?;
+        fixture.put("base", definitions, definition(100));
+        let library = fixture.open_packages(&mods)?;
         let workers = library.snapshot().concurrent();
         let mut scene = workers.view();
         capture_inputs(&mut scene, script, &|| false)?;
@@ -196,13 +183,9 @@ mod tests {
         drop(scene);
         let bytes = capture(&mut workers.view(), script, &|| false)?;
         assert_eq!(&bytes[8..10], &[0, 100]);
-        write(definitions, definition(101).as_bytes())?;
+        fixture.put("base", definitions, definition(101));
         assert_eq!(capture(&mut workers.view(), script, &|| false)?, bytes);
-        let files = Arc::new(crate::prepared::Files::from_snapshot(
-            workers.finish()?,
-            || false,
-            crate::diagnostics::Diagnostics::new(true),
-        )?);
+        let files = Arc::new(crate::library::tests::prepare(workers.finish()?, true)?);
         let original = program(&files, script)?;
         let reenter = || -> Result<_> {
             let mut next = library.snapshot_with(&files)?;
@@ -210,13 +193,13 @@ mod tests {
             capture(&mut next, script, &|| false)
         };
         assert_eq!(&reenter()?[8..10], &[0, 101]);
-        edit_gate("102")?;
+        edit_gate("102");
         assert_eq!(&reenter()?[8..10], &[0, 102]);
-        std::fs::write(&selected, b"invalid source")?;
+        fixture.put("mod", script, b"invalid source");
         assert!(reenter().is_err());
         assert_eq!(read(&files, script)?, bytes);
         assert!(!Arc::ptr_eq(&original, &program(&files, script)?));
-        std::fs::write(&selected, source)?;
+        fixture.put("mod", script, source);
         assert_eq!(&reenter()?[8..10], &[0, 102]);
         Ok(())
     }

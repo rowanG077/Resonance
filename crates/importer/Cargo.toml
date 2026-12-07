@@ -28,4 +28,5 @@ symphonia-script-compiler.workspace = true
 tempfile = "3"
 
 [dev-dependencies]
+resonance-content = { workspace = true, features = ["test-support"] }
 resonance-events.workspace = true

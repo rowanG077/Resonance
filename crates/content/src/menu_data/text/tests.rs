@@ -1,5 +1,6 @@
 use super::*;
-use crate::library::{Library, Mod};
+use crate::library::tests::Fixture;
+use crate::observe;
 use serde_json::json;
 use std::fs;
 
@@ -7,31 +8,19 @@ use std::fs;
 fn menu_text_preserves_literal_prose_colors_buttons_and_empty_lines() -> Result<()> {
     let literal = "あ {plain text} \\ \"quoted\"\n\nlast line\n";
     let text: MenuText = serde_json::from_value(json!(literal))?;
-    assert_eq!(text.lines.len(), 4);
-    assert_eq!(serde_json::to_value(&text)?, json!(literal));
+    observe!(text.lines.len() => 4, serde_json::to_value(&text)? => json!(literal));
     let value = json!(["Press ", {"button":"a_pressed"}, "\n", {"color":"gold"},
         "Remaining:", {"color":"white"}, "%d"]);
     let text: MenuText = serde_json::from_value(value.clone())?;
+    let plain = |text: &str, color| MenuSpan::Text {
+        text: text.into(),
+        color,
+    };
     assert_eq!(
         text.lines,
         vec![
-            vec![
-                MenuSpan::Text {
-                    text: "Press ".into(),
-                    color: 9
-                },
-                MenuSpan::Button { sprite: 6 }
-            ],
-            vec![
-                MenuSpan::Text {
-                    text: "Remaining:".into(),
-                    color: 8
-                },
-                MenuSpan::Text {
-                    text: "%d".into(),
-                    color: 9
-                }
-            ],
+            vec![plain("Press ", 9), MenuSpan::Button { sprite: 6 }],
+            vec![plain("Remaining:", 8), plain("%d", 9)],
         ]
     );
     assert_eq!(serde_json::to_value(text)?, value);
@@ -44,26 +33,17 @@ fn menu_text_preserves_literal_prose_colors_buttons_and_empty_lines() -> Result<
         json!([{"kind":"text", "text":"old", "color":9}]),
         json!("tab\tcontrol"),
     ] {
-        assert!(
-            serde_json::from_value::<MenuText>(bad.clone()).is_err(),
-            "accepted {bad}"
-        );
+        crate::check::unreadable::<MenuText>(&bad);
     }
-    assert!(serde_json::from_value::<SynopsisLine>(json!([{"button":"a"}])).is_err());
-    assert!(serde_json::from_value::<SynopsisLine>(json!("two\nlines")).is_err());
+    crate::check::unreadable::<SynopsisLine>(&json!([{"button":"a"}]));
+    crate::check::unreadable::<SynopsisLine>(&json!("two\nlines"));
     Ok(())
 }
 
 #[test]
 fn menu_prose_mods_and_synopsis_updates_preserve_snapshot_and_fallback_behavior() -> Result<()> {
-    let base = tempfile::tempdir()?;
-    let overlay = tempfile::tempdir()?;
-    fs::write(
-        base.path().join(crate::library::DESCRIPTOR),
-        serde_json::to_vec(&json!({
-            "version": crate::library::VERSION, "game":"tales-of-symphonia"
-        }))?,
-    )?;
+    let fixture = Fixture::new();
+    let open = || fixture.open(&["prose"]);
     let name = crate::menu_data::SYNOPSIS_PATH;
     let entry = |value| -> Result<SynopsisData> {
         Ok(SynopsisData {
@@ -86,62 +66,47 @@ fn menu_prose_mods_and_synopsis_updates_preserve_snapshot_and_fallback_behavior(
         "heading":"Journey", "title":"Departure", "text":["At home.",""],
         "updates":{"3":["Back again."]}
     }))?;
-    fs::create_dir_all(base.path().join("game/menu"))?;
-    fs::create_dir_all(overlay.path().join("game/menu"))?;
-    fs::write(base.path().join(name), serde_json::to_vec(&original)?)?;
-    fs::copy(base.path().join(name), overlay.path().join(name))?;
-    let open = || {
-        Library::open(
-            base.path(),
-            &[Mod {
-                name: "prose".into(),
-                root: overlay.path().into(),
-            }],
-        )
-    };
+    fixture.base(name, &original);
+    fixture.publish("prose", name, &original);
     let library = open()?;
     let mut retained = library.snapshot();
     let original = retained.document::<SynopsisData>(name)?.record(0)?.clone();
-    assert_eq!(original.lines(0), original.lines(2));
-    assert_eq!(original.lines(1), original.lines(255));
+    observe!(original.lines(0) => original.lines(2), original.lines(1) => original.lines(255));
     assert_ne!(original.lines(1), original.lines(3));
-    fs::write(
-        overlay.path().join(name),
-        serde_json::to_vec(&entry(json!({
-            "heading":"Journey", "title":"Departure", "text":["A new beginning."],
-            "updates":{"2":[[{"color":"green"},"On the road."]],"3":[]}
-        }))?)?,
-    )?;
+    let updated = entry(json!({
+        "heading":"Journey", "title":"Departure", "text":["A new beginning."],
+        "updates":{"2":[[{"color":"green"},"On the road."]],"3":[]}
+    }))?;
+    fixture.publish("prose", name, &updated);
     let changed = open()?
         .snapshot()
         .document::<SynopsisData>(name)?
         .record(0)?
         .clone();
-    assert_eq!(changed.lines(1)[0].0[0].text, "A new beginning.");
-    assert_eq!(changed.lines(2)[0].0[0].color, 4);
-    assert!(changed.lines(3).is_empty());
+    crate::observe!("edited menu lines";
+        changed.lines(1)[0].text().texts().next() => Some("A new beginning.");
+        matches!(changed.lines(2)[0].text().single_line()?[0], MenuSpan::Text { color: 4, .. });
+        changed.lines(3).is_empty();
+    );
     let old = retained.document::<SynopsisData>(name)?.record(0)?.clone();
     assert_eq!(old.lines(1), original.lines(1));
-    fs::copy(overlay.path().join(name), base.path().join(name))?;
-    fs::remove_file(overlay.path().join(name))?;
-    let patch = overlay.path().join("game/menu/synopsis.patch.sym");
-    fs::write(
-        &patch,
+    fixture.base(name, updated);
+    fs::remove_file(fixture.path("prose").join(name))?;
+    let patch = "game/menu/synopsis.patch.sym";
+    fixture.change(
+        "prose",
+        patch,
+        "Synopsis",
         r#"
-        script assets; use assets::Synopsis; use std;
-        pub fn patch(original: Synopsis) -> Synopsis {
-            let mut journal = original;
-            let mut entry = original.entries["departure"];
-            entry.title = "An unwritten chapter";
-            journal.entries = std::map::insert(journal.entries, "extra", entry);
-            return journal;
-        }
+          let mut entry = original.entries["departure"];
+          entry.title = "An unwritten chapter";
+          value.entries = std::map::insert(value.entries, "extra", entry);
     "#,
-    )?;
+    );
     let mut data = open()?.document::<SynopsisData>(name)?.clone();
     assert_eq!(data.entries["extra"].title, "An unwritten chapter");
-    fs::remove_file(patch)?;
-    fs::write(overlay.path().join(name), serde_json::to_vec(&data)?)?;
+    fs::remove_file(fixture.path("prose").join(patch))?;
+    fixture.publish("prose", name, &data);
     let reopened = open()?;
     let journal = reopened.document::<SynopsisData>(name)?;
     assert_eq!(journal.entries, data.entries);
@@ -155,7 +120,7 @@ fn menu_prose_mods_and_synopsis_updates_preserve_snapshot_and_fallback_behavior(
         let values = invalid[table].as_object_mut().unwrap();
         let moved = values.remove(old).unwrap();
         values.insert(new.into(), moved);
-        fs::write(overlay.path().join(name), serde_json::to_vec(&invalid)?)?;
+        fixture.publish("prose", name, invalid);
         assert!(open().is_err(), "admitted {table} without {old}");
     }
     data.validate()?;

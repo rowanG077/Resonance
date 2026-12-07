@@ -20,11 +20,10 @@ pub(super) fn capture_app(
     step: std::time::Duration,
 ) {
     crate::loading::install(app, files.library());
-    *app.world()
+    app.world()
         .resource::<crate::loading::Resident>()
         .files
-        .write()
-        .unwrap() = Some(files.clone());
+        .install(files.clone());
     app.add_plugins(
         plugins
             .set(AssetPlugin {
@@ -263,8 +262,8 @@ mod sampled;
 #[cfg(test)]
 #[path = "scene/sampled_tests.rs"]
 mod sampled_tests;
+pub(super) use sampled::SampledImages;
 pub(super) use sampled::install as install_sampled_images;
-pub(super) use sampled::{SampledImages, sampled_image};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_field(

@@ -59,7 +59,7 @@ impl Coverage {
     pub(super) fn masks(
         batches: &[Batch; layer::TEXTURES.len()],
         art: &DialogueArt,
-        opening: bool,
+        ornaments: usize,
     ) -> Result<impl Fn(usize) -> Self + use<>> {
         let mut all = Vec::new();
         let mut counts = [0; layer::TOP_FRAME];
@@ -71,7 +71,29 @@ impl Coverage {
             } else {
                 layer::TEXTURES[i]
             };
-            Self::append(&mut all, &batches[i], art, atlas, opening)?;
+            let batch = &batches[i];
+            let end = if i == layer::TOP_FRAME {
+                ornaments
+            } else {
+                batch.len()
+            };
+            let texture = &art.textures[atlas];
+            let uv = |[u, v]: [f32; 2]| [u / texture.width as f32, v / texture.height as f32];
+            for cell in &batch[..end] {
+                let [x0, y0, _] = cell.positions[0];
+                let [x1, y1, _] = cell.positions[2];
+                if x0 == x1 || y0 == y1 {
+                    continue;
+                }
+                ensure!(all.len() < LIMIT, "dialogue frame exceeds coverage budget");
+                let [u0, v0] = uv(cell.uv[0]);
+                let [u1, v1] = uv(cell.uv[2]);
+                all.push(Quad {
+                    rect: [x0 + 320., 240. - y0, x1 + 320., 240. - y1],
+                    uv: [u0, v0, u1, v1],
+                    properties: [atlas as f32, cell.colors[0][3], 0., 0.],
+                });
+            }
             counts[i - 1] = all.len();
         }
         let quads: Arc<[Quad]> = all.into();
@@ -84,51 +106,5 @@ impl Coverage {
                 },
             },
         )
-    }
-
-    fn append(
-        quads: &mut Vec<Quad>,
-        batch: &Batch,
-        art: &DialogueArt,
-        atlas: usize,
-        opening: bool,
-    ) -> Result<()> {
-        let texture = &art.textures[atlas];
-        for first in (0..batch.positions.len()).step_by(4) {
-            let a = batch.positions[first];
-            let b = batch.positions[first + 2];
-            if a[0] == b[0] || a[1] == b[1] {
-                continue;
-            }
-            ensure!(
-                quads.len() < LIMIT,
-                "dialogue frame exceeds coverage budget"
-            );
-            let uv0 = batch.uv[first];
-            let uv1 = batch.uv[first + 2];
-            let alpha = batch.colors[first][3];
-            let alpha = if opening {
-                (alpha * 128.).trunc() / 255.
-            } else {
-                alpha
-            };
-            let [sx, sy] = art.layout.scale;
-            quads.push(Quad {
-                rect: [
-                    a[0] * sx + 320.,
-                    240. - a[1] * sy,
-                    b[0] * sx + 320.,
-                    240. - b[1] * sy,
-                ],
-                uv: [
-                    uv0[0] / texture.width as f32,
-                    uv0[1] / texture.height as f32,
-                    uv1[0] / texture.width as f32,
-                    uv1[1] / texture.height as f32,
-                ],
-                properties: [atlas as f32, alpha, 0., 0.],
-            });
-        }
-        Ok(())
     }
 }

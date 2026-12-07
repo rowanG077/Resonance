@@ -13,10 +13,9 @@ pub(super) fn engine(language: Language) -> Result<EngineLabels> {
         Language::Italian => include_str!("menu_labels/italian.json"),
     };
     let captions: EngineLabels = serde_json::from_str(text)?;
-    ensure!(
-        captions.ui.keys().eq(english.ui.keys())
-            && captions.presentation.keys().eq(english.presentation.keys()),
-        "incomplete {language:?} menu translations"
+    requirements!("incomplete {language:?} menu translations" =>
+        captions.ui.keys().eq(english.ui.keys()),
+        captions.presentation.keys().eq(english.presentation.keys())
     );
     Ok(captions)
 }
@@ -122,9 +121,8 @@ fn save(source: &Source, labels: &mut BTreeMap<String, String>) -> Result<()> {
     // Keep the placeholder so the browser can insert the selected file number.
     for action in ["save", "load", "overwrite"] {
         let text = caption(&format!("mn_data_{action}confirm"))?;
-        ensure!(
-            text.matches('%').count() == 1 && text.contains("%d"),
-            "unexpected Steam save prompt format"
+        requirements!("unexpected Steam save prompt format" =>
+            text.matches('%').count() == 1, text.contains("%d")
         );
         labels.insert(format!("confirm_{action}"), text);
     }
@@ -137,25 +135,21 @@ pub(crate) fn localization(source: &Source) -> Result<impl Fn(&str) -> Result<St
     ensure!(!invalid, "invalid Steam menu localization encoding");
     let rows = text.lines().map(row).collect::<Result<Vec<_>>>()?;
     ensure!(rows.len() == 7, "unexpected Steam localization languages");
-    let keys = &rows[0];
-    ensure!(
+    native!(keys = &rows[0] =>
         !keys.is_empty() && rows.iter().all(|row| row.len() == keys.len()),
-        "inconsistent Steam localization columns"
-    );
+        "inconsistent Steam localization columns");
     // Header, unused Japanese row, then the five selectable text languages.
     let index = source.language.slot() as usize + 1;
     let mut labels = BTreeMap::<String, String>::new();
     for (key, value) in keys.iter().zip(&rows[index]) {
-        ensure!(
-            !key.is_empty() && labels.insert(key.clone(), value.trim().into()).is_none(),
-            "duplicate Steam localization key {key}"
+        requirements!("duplicate Steam localization key {key}" =>
+            !key.is_empty(), labels.insert(key.clone(), value.trim().into()).is_none()
         );
     }
     Ok(move |key: &str| {
         let text = lookup!(labels[key] => "missing Steam menu label {key}")?;
-        ensure!(
-            !text.is_empty() && text.chars().all(|ch| !ch.is_control()),
-            "invalid Steam menu label {key}"
+        requirements!("invalid Steam menu label {key}" =>
+            !text.is_empty(), text.chars().all(|ch| !ch.is_control())
         );
         Ok(text.clone())
     })

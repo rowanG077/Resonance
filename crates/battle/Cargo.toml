@@ -5,15 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-test-support = ["dep:serde"]
+test-support = []
 
 [dependencies]
 anyhow.workspace = true
 glam.workspace = true
 resonance-content.workspace = true
-serde = { workspace = true, optional = true }
+serde.workspace = true
 
 [dev-dependencies]
 resonance-content = { workspace = true, features = ["test-support"] }
-serde.workspace = true
 serde_json.workspace = true

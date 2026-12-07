@@ -1,39 +1,55 @@
 //! The schema records media fields during admission, so patches keep their
 //! usual string semantics. File-only fields use readers without selectors.
 use super::Binding;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 pub(crate) use resonance_audio::package::RecordingReference as Recording;
 use symphonia_script::schema::{AssetSchema, Graph, Shape, TypeId};
 
-macro_rules! media_field {
-    ($name:ident, $family:literal) => {
-        pub(crate) struct $name;
+// A schema marker and the corresponding admission rule are one contract.
+// The final inventory checks typed documents independently of file extensions.
+macro_rules! media_fields {
+    ($($marker:ident: $family:literal => $role:ident $(, $extension:literal)?;)+) => {
+        $(
+            pub(crate) struct $marker;
 
-        impl AssetSchema for $name {
-            fn register(graph: &mut Graph) -> TypeId {
-                graph.declare::<Self>(|graph| Shape::StringReference {
-                    string: graph.register::<String>(),
-                    family: concat!("media:", $family).into(),
-                })
+            impl AssetSchema for $marker {
+                fn register(graph: &mut Graph) -> TypeId {
+                    graph.declare::<Self>(|graph| Shape::StringReference {
+                        string: graph.register::<String>(),
+                        family: concat!("media:", $family).into(),
+                    })
+                }
+            }
+        )+
+
+        fn selection(kind: &str) -> Result<(Role, Option<&'static str>)> {
+            match kind {
+                $($family => Ok((Role::$role,media_fields!(@extension $($extension)?))),)+
+                // The audio package owns these two cross-crate schema markers.
+                "recording" | "sample" => Ok((Role::Recording,Some("flac"))),
+                _ => anyhow::bail!("unknown media kind {kind}"),
             }
         }
     };
+    (@extension) => { None };
+    (@extension $ext:literal) => { Some($ext) };
 }
 
-media_field!(Motion, "motion");
-media_field!(Texture, "texture");
-media_field!(Sprite, "sprite");
-media_field!(Voice, "voice");
-media_field!(Effect, "effect");
-media_field!(ImageFile, "file:image");
-media_field!(AudioFile, "file:audio");
-media_field!(VideoFile, "file:video");
-media_field!(MeshFile, "file:mesh");
-media_field!(CameraFile, "file:camera");
-media_field!(OverlayFile, "file:overlay");
-media_field!(ScriptFile, "file:script");
-media_field!(FieldSceneFile, "file:field-scene");
-media_field!(FieldActorsFile, "file:field-actors");
+media_fields! {
+    Motion: "motion" => Motion, "glb";
+    Texture: "texture" => Texture, "ktx2";
+    Sprite: "sprite" => Sprite, "ktx2";
+    Voice: "voice" => Voice, "flac";
+    ImageFile: "file:image" => Texture, "ktx2";
+    AudioFile: "file:audio" => Recording, "flac";
+    VideoFile: "file:video" => Video, "m1v";
+    MeshFile: "file:mesh" => Mesh, "glb";
+    CameraFile: "file:camera" => Camera, "glb";
+    OverlayFile: "file:overlay" => Overlay, "jsonc";
+    ScriptFile: "file:script" => Script, "sym";
+    FieldSceneFile: "file:field-scene" => FieldScene;
+    FieldActorsFile: "file:field-actors" => FieldActors;
+}
 
 /// A field's meaning survives selection. In particular a GLB on disk is
 /// not necessarily a motion.
@@ -47,7 +63,6 @@ pub enum Role {
     Video,
     Voice,
     Recording,
-    SoundRecipe,
     Overlay,
     Script,
     FieldScene,
@@ -57,38 +72,22 @@ pub enum Role {
 
 pub(crate) fn check(kind: &str, name: &str, entry: Option<&Binding>) -> Result<Role> {
     use Role::*;
-    let (role, expected) = match kind {
-        "motion" => (Motion, "glb"),
-        "file:mesh" => (Mesh, "glb"),
-        "file:camera" => (Camera, "glb"),
-        "file:script" => (Script, "sym"),
-        // Check these documents by their registered type in the final inventory.
-        "file:field-scene" => return Ok(FieldScene),
-        "file:field-actors" => return Ok(FieldActors),
-        "effect" if name.ends_with(".jsonc") => (SoundRecipe, "jsonc"),
-        "file:overlay" if name.ends_with(".jsonc") => (Overlay, "jsonc"),
-        "texture" | "file:image" | "file:overlay" => (Texture, "ktx2"),
-        "sprite" => (Sprite, "ktx2"),
-        "file:video" => (Video, "m1v"),
-        "voice" => (Voice, "flac"),
-        "recording" | "effect" | "file:audio" | "sample" => (Recording, "flac"),
-        _ => anyhow::bail!("unknown media kind {kind}"),
+    let (role, expected) = match selection(kind)? {
+        (role, None) => return Ok(role),
+        (Overlay, _) if !name.ends_with(".jsonc") => (Texture, "ktx2"),
+        (role, Some(ext)) => (role, ext),
     };
     let actual = entry.map_or_else(|| super::extension(name), Binding::extension);
-    ensure!(
-        actual == expected,
-        "expected {expected} {kind} for {name}, found extension {actual:?}"
+    requirements!("expected {expected} {kind} for {name}, found extension {actual:?}" =>
+        actual == expected
     );
     if let Some(entry) = entry {
-        ensure!(
-            role != Texture || entry.region().is_none(),
-            "expected a whole texture for {name}, found a sprite region in {}",
-            entry.source
-        );
-        ensure!(
-            role != Recording || entry.silence().is_none(),
-            "expected a recording for {name}, found a silence clock"
-        );
+        requirements! {
+            "expected a whole texture for {name}, found a sprite region in {}", entry.source =>
+                role != Texture || entry.region().is_none();
+            "expected a recording for {name}, found a silence clock" =>
+                role != Recording || entry.silence().is_none();
+        }
     }
     Ok(role)
 }

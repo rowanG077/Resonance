@@ -42,9 +42,8 @@ impl Battle {
     /// Choose a clear formation position; the companion policy owns walk speed and animation.
     pub(crate) fn return_position(&mut self, owner: ActorId) -> Result<bool> {
         let actor = self.actor(owner)?;
-        ensure!(
-            actor.control == Control::Auto && actor.side == Side::Party,
-            "return position requires an automatic companion"
+        requirements!("return position requires an automatic companion" =>
+            actor.control == Control::Auto, actor.side == Side::Party
         );
         // Idle companions keep their current spot when the formation point is
         // inside the allowed radius. Post-action return uses formation_home directly.
@@ -54,7 +53,7 @@ impl Battle {
         if let Some(row) = limits
             && (planar_length(requested) <= row.formation_radius
                 || self.actor_ids().any(|id| {
-                    let other = &self.actors[id.index()];
+                    let other = &self.actors[id];
                     let cells = other.movement.steering.positioning_radius;
                     id != owner
                         && other.available()
@@ -63,12 +62,12 @@ impl Battle {
                             < row.formation_occupancy_unit * (f32::from(cells) + 1.)
                 }))
         {
-            self.actors[owner.index()].movement.steering.home = actor.position;
+            self.actors[owner].movement.steering.home = actor.position;
             return Ok(false);
         }
         let destination = self.steer_to(owner, home, None)?;
         let arrival = limits.map_or(ARRIVAL_DISTANCE, |row| row.idle_arrival_distance);
-        let actor = &mut self.actors[owner.index()];
+        let actor = &mut self.actors[owner];
         actor.movement.steering.home = home;
         if planar_gap(home, actor.position) <= arrival {
             return Ok(false);
@@ -87,7 +86,7 @@ impl Battle {
             clamp_arena(home, policy.positioning.formation_radius)
         } else {
             recovery_position::select(&self.actors, owner, home)
-                .unwrap_or(self.actors[owner.index()].position)
+                .unwrap_or(self.actors[owner].position)
         }
     }
 
@@ -128,35 +127,32 @@ mod tests {
             .unwrap()
     }
 
-    #[test]
-    fn formation_offset_follows_the_leaders_idle_home() -> Result<()> {
-        let mut battle = battle();
-        battle.actors[0].position = [200., 0., 300.];
-        battle.remember_idle_home(0);
-        assert_eq!(battle.formation_home(ActorId(1))?, [0., 0., 100.]);
-        battle.reverse_party_formation();
-        assert_eq!(battle.formation_home(ActorId(1))?, [400., 0., 500.]);
-        assert_eq!(
-            battle.actors[3].movement.steering.home_offset,
-            [100., 0., 100.]
-        );
-        battle.reverse_party_formation();
-        assert!(battle.return_position(ActorId(1))?);
-        assert!(battle.actors[1].movement.direction[0] > 0.);
-        battle.actors[1].position = [0., 0., 100.];
-        assert!(!battle.return_position(ActorId(1))?);
-        Ok(())
-    }
+    resonance_content::scenarios! {
+        setup { let mut battle = battle(); }
+        formation_offset_follows_the_leaders_idle_home {
+            battle.actors[0].position = [200., 0., 300.];
+            battle.remember_idle_home(0);
+            assert_eq!(battle.formation_home(ActorId(1))?, [0., 0., 100.]);
+            battle.reverse_party_formation();
+            assert_eq!(battle.formation_home(ActorId(1))?, [400., 0., 500.]);
+            assert_eq!(
+                battle.actors[3].movement.steering.home_offset,
+                [100., 0., 100.]
+            );
+            battle.reverse_party_formation();
+            assert!(battle.return_position(ActorId(1))?);
+            assert!(battle.actors[1].movement.direction[0] > 0.);
+            battle.actors[1].position = [0., 0., 100.];
+            assert!(!battle.return_position(ActorId(1))?);
+        }
 
-    #[test]
-    fn formation_destination_stays_inside_arena_without_changing_the_offset() -> Result<()> {
-        let mut battle = battle();
-        let offset = battle.actors[1].movement.steering.home_offset;
-        battle.actors[0].movement.steering.home = [-1000., 0., 500.];
-        let home = battle.formation_home(ActorId(1))?;
-        assert!(planar_length(home) < ARENA_RADIUS);
-        assert_eq!(battle.actors[1].movement.steering.home_offset, offset);
-        assert!(battle.return_position(ActorId(1))?);
-        Ok(())
+        formation_destination_stays_inside_arena_without_changing_the_offset {
+            let offset = battle.actors[1].movement.steering.home_offset;
+            battle.actors[0].movement.steering.home = [-1000., 0., 500.];
+            let home = battle.formation_home(ActorId(1))?;
+            assert!(planar_length(home) < ARENA_RADIUS);
+            assert_eq!(battle.actors[1].movement.steering.home_offset, offset);
+            assert!(battle.return_position(ActorId(1))?);
+        }
     }
 }

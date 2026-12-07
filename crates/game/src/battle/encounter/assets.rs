@@ -46,6 +46,7 @@ impl From<Setup> for Capture<'_> {
 /// Verified CPU/art inputs can also enumerate required audio during cooking.
 /// A live encounter resolves available audio before binding simulation requests.
 pub struct Assets {
+    pub menus: Arc<MenuData>,
     pub authored_cutins: BTreeMap<ArteScene, resonance_content::font::UiTexture>,
     pub setup: Setup,
     pub(super) events: Option<crate::battle::event::Plan>,
@@ -54,32 +55,32 @@ pub struct Assets {
     event_audio: Selection,
     pub files: Files,
     pub(super) effect_models: model::EffectModels,
-    pub(super) effect_programs: crate::battle::effect_program::cache::Programs,
+    pub(super) effect_programs: Arc<resonance_battle::EffectLibrary>,
     pub stage: Stage,
     pub(super) lineups: Option<resonance_content::battle_victory::Lineups>,
     pub ui: Art,
-    pub catalogue: Arc<arte::Catalogue>,
-    pub unison: Arc<resonance_content::battle_unison::Catalogue>,
+    pub rules: resonance_content::battle_rules::Captured,
     pub(super) unison_plan: crate::battle::unison::Plan,
-    pub(super) projectiles: resonance_content::battle_projectile::Table,
-    pub(super) recoil: crate::battle::recoil::Parameters,
     pub(crate) victory: resonance_content::battle_victory::Performances,
     pub game_over: Option<crate::game_over::Assets>,
-    pub enemies: Enemies,
+    pub enemies: Enemies<EnemyInput>,
     pub(super) party: Party,
-    pub(super) party_profiles: battle_profile::Table,
-    pub(in crate::battle) defense_system: resonance_content::battle_rules::DefenseSystem,
     pub(super) party_actors: Vec<PartyInput>,
-    pub(super) enemy_inputs: Vec<EnemyInput>,
     pub(super) actions: super::resources::SelectedActions,
-    pub(super) scenes: SceneSources,
+    pub(in crate::battle) scenes: SceneBanks<Arc<SourceBank>>,
     pub common_effects: Option<Arc<SourceBank>>,
     pub technique_effects: Option<Arc<SourceBank>>,
-    pub authored_effects: ActionBanks,
     pub stage_effects: Option<Arc<SourceBank>>,
-    pub(super) presentation_effects:
-        BTreeMap<resonance_content::battle_enemy::document::EffectsKey, Arc<SourceBank>>,
-    pub arte_scenes: BTreeMap<ArteScene, EncounterScene<Option<Arc<SourceBank>>>>,
+}
+
+/// Each captured scene retains its choreography when the bank is linked.
+/// Field order fixes the allocation order for every live encounter.
+#[derive(Clone, symphonia_script::TryMap)]
+pub(in crate::battle) struct SceneBanks<B> {
+    pub artes: BTreeMap<ArteScene, EncounterScene<Option<B>>>,
+    pub authored: BTreeMap<action::EffectKey, B>,
+    pub unison: BTreeMap<resonance_content::battle_scene::document::Key, EncounterScene<Option<B>>>,
+    pub entrances: BTreeMap<resonance_content::battle_enemy::document::EffectsKey, B>,
 }
 
 pub(super) type SceneSources = BTreeMap<
@@ -87,58 +88,104 @@ pub(super) type SceneSources = BTreeMap<
     EncounterScene<Option<Arc<SourceBank>>>,
 >;
 type ActionBanks = BTreeMap<action::EffectKey, Arc<SourceBank>>;
-pub(super) enum Scope<'a> {
-    Warm,
-    Battle(Option<&'a Common>),
+/// Capture from one namespace and one diagnostic policy. Only resident
+/// warm-up may defer a bad action or scene until its first real use.
+pub(super) struct Loader<'a> {
+    pub snapshot: &'a mut Snapshot,
+    pub diagnostics: &'a Diagnostics,
+    pub cancelled: &'a dyn Fn() -> bool,
+    pub common: Option<&'a Common>,
 }
 
-impl Scope<'_> {
+impl Loader<'_> {
+    pub(super) fn scenes(
+        &mut self,
+        keys: BTreeSet<resonance_content::battle_scene::document::Key>,
+        common: Option<&SourceBank>,
+        mut warm: Option<&mut BTreeMap<String, Arc<SourceBank>>>,
+    ) -> Result<SceneSources> {
+        let mut scenes = BTreeMap::new();
+        for key in keys {
+            let mut capture = || {
+                let (scene, bank) = resonance_content::battle_scene::document::capture(
+                    self.snapshot,
+                    &key,
+                    self.diagnostics,
+                    &self.cancelled,
+                )?;
+                let mut bank = bank.map(Arc::new);
+                if let Some(bank) = &mut bank {
+                    // Model-slot tracks share the resident texture namespace.
+                    super::common::inherit_textures(bank, common);
+                }
+                Ok(EncounterScene {
+                    choreography: Arc::new(scene),
+                    bank,
+                })
+            };
+            let scene = if let Some(scene) = self.common.and_then(|c| c.scenes.get(&key)) {
+                scene.clone()
+            } else if let Some(banks) = &mut warm {
+                let Some(scene) = self.diagnostics.preload(
+                    &format!("common scene {key}"),
+                    &self.cancelled,
+                    capture,
+                )?
+                else {
+                    continue;
+                };
+                if let Some(bank) = &scene.bank
+                    && let Some(path) = &bank.document
+                {
+                    banks.entry(path.clone()).or_insert_with(|| bank.clone());
+                }
+                scene
+            } else {
+                capture()?
+            };
+            scenes.insert(key, scene);
+        }
+        Ok(scenes)
+    }
+
     /// Capture one ordered set. Warm-up may skip bad entries. A selected
     /// encounter always resolves every requested action and its dependencies.
     pub(super) fn actions(
-        self,
-        snapshot: &mut Snapshot,
+        &mut self,
         keys: BTreeSet<action::Key>,
         audio: &Audio,
         sounds: &mut Selection,
-        diagnostics: &Diagnostics,
-        cancelled: &impl Fn() -> bool,
+        warm: bool,
     ) -> Result<(super::resources::SelectedActions, ActionBanks)> {
         let mut banks = ActionBanks::new();
         let mut captured_keys = Vec::new();
         for key in keys {
             let mut capture = || {
-                action::capture_additional(snapshot, &key, cancelled, |effect| {
-                    if banks.contains_key(effect) {
-                        return true;
-                    }
-                    if let Self::Battle(Some(common)) = self
-                        && let Some(bank) = common.banks.get(&effect.entry_path())
+                action::capture_additional(self.snapshot, &key, &self.cancelled, |effect| {
+                    if let Some(bank) = self.common.and_then(|c| c.banks.get(&effect.entry_path()))
                     {
-                        banks.insert(effect.clone(), bank.clone());
-                        return true;
+                        banks.entry(effect.clone()).or_insert_with(|| bank.clone());
                     }
-                    false
+                    banks.contains_key(effect)
                 })
             };
-            let captured = match self {
-                Self::Warm => {
-                    diagnostics.preload(&format!("common action {key}"), cancelled, capture)?
-                }
-                Self::Battle(_) => {
-                    ensure!(!cancelled(), "action capture cancelled");
-                    Some(capture()?)
-                }
+            let captured = if warm {
+                self.diagnostics.preload(
+                    &format!("common action {key}"),
+                    &self.cancelled,
+                    capture,
+                )?
+            } else {
+                ensure!(!(self.cancelled)(), "action capture cancelled");
+                Some(capture()?)
             };
             let Some(captured) = captured else { continue };
             for sound in captured.sounds {
                 audio.select_key(sounds, &sound, Role::ActionVoice)?;
             }
-            if matches!(self, Self::Battle(_))
-                && let Some(execution) = snapshot.catalogue()?.get(&key)?.enemy()
-            {
+            if !warm && let Some(execution) = self.snapshot.catalogue()?.get(&key)?.enemy() {
                 for sound in execution.sounds() {
-                    audio.collect(sounds, diagnostics, sound)?;
+                    audio.collect(sounds, self.diagnostics, sound)?;
                 }
             }
             banks.extend(
@@ -149,7 +196,7 @@ impl Scope<'_> {
             );
             captured_keys.push(key);
         }
-        Ok((snapshot.catalogue()?.select(captured_keys)?, banks))
+        Ok((self.snapshot.catalogue()?.select(captured_keys)?, banks))
     }
 }
 
@@ -169,72 +216,28 @@ pub(super) fn victory_audio(
 }
 
 /// One resource slot serves all its spawns, including reserves.
-pub(super) struct EnemyInput {
+pub struct EnemyInput {
+    pub resource: super::EnemyResource,
     pub slot: u8,
     /// Only executable rows install clips on this model. Periodic spell
     /// releases select artwork without owning an actor animation.
     pub actions: BTreeSet<action::Key>,
     pub definition: battle_enemy::rules::Rules,
     pub model: Option<battle_model::document::enemy::Captured>,
-    pub motions: BTreeMap<u16, Arc<resonance_content::animation::Motion>>,
+    pub motions: model::Motions,
     pub effects: Option<Arc<SourceBank>>,
 }
 
-impl Assets {
-    pub fn enemy_effects(&self, slot: usize) -> Option<&SourceBank> {
-        self.enemy_inputs.get(slot)?.effects.as_deref()
-    }
-}
-
 /// Choreography is immutable as the captured effect bank becomes a runtime resource.
-#[derive(Clone)]
+#[derive(Clone, symphonia_script::TryMap)]
 pub struct EncounterScene<B> {
     pub choreography: Arc<resonance_content::battle_scene::Scene>,
     pub bank: B,
 }
 
-impl<B> EncounterScene<B> {
-    pub(super) fn map_bank<T>(
-        &self,
-        prepare: impl FnOnce(&B) -> Result<T>,
-    ) -> Result<EncounterScene<T>> {
-        Ok(EncounterScene {
-            choreography: self.choreography.clone(),
-            bank: prepare(&self.bank)?,
-        })
-    }
-}
-
-impl EncounterScene<Option<Arc<SourceBank>>> {
-    pub(super) fn capture(
-        snapshot: &mut resonance_content::library::Snapshot,
-        key: &resonance_content::battle_scene::document::Key,
-        common: Option<&SourceBank>,
-        diagnostics: &Diagnostics,
-        cancelled: &impl Fn() -> bool,
-    ) -> Result<Self> {
-        let (scene, bank) = resonance_content::battle_scene::document::capture(
-            snapshot,
-            key,
-            diagnostics,
-            cancelled,
-        )?;
-        // Model-slot tracks share the resident texture namespace.
-        let mut bank = bank.map(Arc::new);
-        if let Some(bank) = &mut bank {
-            super::common::inherit_textures(bank, common);
-        }
-        Ok(Self {
-            choreography: Arc::new(scene),
-            bank,
-        })
-    }
-}
-
 pub(in crate::battle) struct PartyInput {
     pub member: usize,
     pub role: Option<crate::battle::party::Character>,
-    pub(super) weapon_attachment: battle_profile::WeaponAttachment,
     pub(in crate::battle) form_unison: Option<crate::battle::unison::FormTracks>,
     pub(super) form_weapon: Option<battle_model::Weapon>,
     pub(super) costume_weapon: Option<battle_model::Weapon>,
@@ -253,13 +256,14 @@ pub(in crate::battle) struct PartyInput {
     pub(super) source: Arc<battle_model::Party>,
     pub(super) prepared_body: Option<Arc<super::CommonBody>>,
     pub(super) equipment: Equipment,
-    pub(super) motions: BTreeMap<u16, Arc<resonance_content::animation::Motion>>,
+    pub(super) motions: Arc<model::Motions>,
 }
 
 impl Assets {
     /// An arte can provide different cut-ins for its spell, skill, and battle form.
     pub fn cutins(&self) -> BTreeMap<ArteScene, &resonance_content::battle_scene::Texture> {
-        self.arte_scenes
+        self.scenes
+            .artes
             .iter()
             .filter_map(|(&id, scene)| Some((id, scene.choreography.cutin.as_ref()?)))
             .collect()
@@ -283,7 +287,7 @@ impl Assets {
             "fixture motion slot is already bound"
         );
         motion.validate(&input.source.body.skeleton)?;
-        input.motions.insert(clip, Arc::new(motion));
+        Arc::make_mut(&mut input.motions).insert(clip, Arc::new(motion));
         Ok(())
     }
 }

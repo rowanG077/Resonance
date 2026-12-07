@@ -1,4 +1,5 @@
 //! Editable actions. Model-slot tracks and local-motion timelines share one namespace.
+use crate::battle_action::Command as Op;
 use crate::{
     battle_action::{ActionPose, EnemyEvent, EnemyExecution, valid_animation_rate},
     battle_martial::{LandingKind, PoseStep},
@@ -19,7 +20,7 @@ pub type ProjectileKey = ResourceKey<Projectile>;
 /// Technique timelines name their audio directly while retaining model slots and native hit feedback.
 pub type TechniqueEvent = crate::battle_martial::TrackEvent<sound::Key, sound::Key>;
 pub type TechniqueTrack = crate::battle_martial::Attack<TechniqueEvent, sound::Key>;
-pub type Hit = crate::battle_action::ActionHit<EffectRef, sound::Key>;
+pub type Hit = crate::battle_action::ActionHit<Option<EffectRef>, Option<sound::Key>>;
 pub type Event =
     AttackEvent<Hit, EffectRef, sound::Key, sound::Key, ProjectileKey, Feedback, String>;
 
@@ -76,28 +77,6 @@ pub enum Execution {
     Martial(Martial),
 }
 
-enum TrackSlot<'a> {
-    Default,
-    Variant(&'a ProfileKey),
-    Alternate(u8),
-}
-
-/// Document checks cover all tracks, including branches unused by current fighters.
-fn all_tracks<'a>(
-    track: &'a TechniqueTrack,
-    variants: &'a BTreeMap<ProfileKey, TechniqueTrack>,
-    alternates: &'a BTreeMap<u8, TechniqueTrack>,
-) -> impl Iterator<Item = (TrackSlot<'a>, &'a TechniqueTrack)> {
-    let main = std::iter::once((TrackSlot::Default, track));
-    let variants = variants
-        .iter()
-        .map(|(key, row)| (TrackSlot::Variant(key), row));
-    let alternates = alternates
-        .iter()
-        .map(|(&slot, row)| (TrackSlot::Alternate(slot), row));
-    main.chain(variants).chain(alternates)
-}
-
 impl Definition {
     /// Artwork, model slots and playback must use the same owner's reachable tracks.
     pub fn technique_tracks(
@@ -114,7 +93,7 @@ impl Definition {
             return None;
         };
         let track = profile.and_then(|key| variants.get(key)).unwrap_or(track);
-        let alternate = match track.landing.map(|landing| landing.kind) {
+        let alternate = match track.callbacks.landing.map(|landing| landing.kind) {
             Some(LandingKind::Dive { airborne, .. }) => Some(airborne),
             _ => track.lucky_alternate.map(|choice| choice.alternate),
         };
@@ -144,21 +123,23 @@ pub enum Release {
     },
 }
 
-#[symphonia_script::asset(sparse(rearm_on_blend), strict)]
-pub struct Martial {
+#[symphonia_script::asset(sparse(rearm_on_blend), strict, symphonia_script::TryMap)]
+#[serde(bound(deserialize = "P: serde::Deserialize<'de>, E: serde::Deserialize<'de>"))]
+pub struct Martial<E = Event, P = PoseStep<String>> {
     pub duration: u16,
     pub recovery: u16,
     pub rearm_on_blend: bool,
     #[serde(default)]
     pub chain_at: Option<u16>,
+    pub events: Vec<(u16, E)>,
     #[serde(default)]
-    pub pose_sequence: Vec<PoseStep<String>>,
-    pub events: Vec<(u16, Event)>,
+    pub pose_sequence: Vec<P>,
 }
 #[symphonia_script::asset(strict)]
 pub struct Feedback {
     pub effect: EffectRef,
     #[serde(default)]
+    #[asset_schema(as = "Option<sound::EffectKey>")]
     pub sound: Option<sound::Key>,
     #[serde(default)]
     pub on_guard: bool,
@@ -182,6 +163,7 @@ pub struct Spell {
     #[serde(default)]
     pub benefits: Vec<(u16, crate::battle_scene::RecoveryBenefit)>,
     #[serde(default)]
+    #[asset_schema(as = "Vec<(u16, sound::EffectKey)>")]
     pub sounds: Vec<(u16, sound::Key)>,
     #[serde(default)]
     pub voice: Option<sound::Key>,
@@ -253,7 +235,7 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
         match self {
             Self::Projectile { .. } => bail!("Unison tracks do not support projectile"),
             Self::Throw { .. } => bail!("Unison tracks do not support throw"),
-            Self::CameraShot(_) => {
+            Self::Command(Op::CameraShot(_)) => {
                 bail!("Unison tracks use their own camera and do not support camera_shot")
             }
             _ => self.validate_parameters(),
@@ -262,10 +244,10 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
 
     fn validate_parameters(&self) -> Result<()> {
         match self {
-            Self::AnimationRate(rate) | Self::Pose(ActionPose { rate, .. }) => {
+            Self::Pose(ActionPose { rate, .. }) => {
                 ensure!(valid_animation_rate(*rate), "invalid animation_rate {rate}")
             }
-            Self::CameraShot(shot) => shot.validate()?,
+            Self::Command(op) => op.validate()?,
             Self::WeightedVoice(choice) => choice.validate()?,
             Self::VoiceChoice { options, .. } => {
                 ensure!(
@@ -279,7 +261,7 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
     }
 
     fn validate_timing(&self, at: u16, duration: u16) -> Result<()> {
-        if let Self::CameraShot(shot) = self {
+        if let Self::Command(Op::CameraShot(shot)) = self {
             shot.validate_end(at, duration)?;
         }
         Ok(())
@@ -295,9 +277,8 @@ impl<H, E, S, V, P, F, M> AttackEvent<H, E, S, V, P, F, M> {
         ensure!(duration > 0, "{path} requires a positive duration");
         validate_events(path, events, validate)?;
         for (index, (at, event)) in events.iter().enumerate() {
-            ensure!(
-                *at <= duration,
-                "{path}[{index}] starts at tick {at} after the final tick {duration}"
+            requirements!("{path}[{index}] starts at tick {at} after the final tick {duration}" =>
+                *at <= duration
             );
             // Blends change elapsed time. PreparedAttack checks the resolved clock.
             if !blend_timing {
@@ -317,10 +298,7 @@ pub(crate) fn validate_events<E>(
 ) -> Result<()> {
     let mut previous = 0;
     for (index, (at, event)) in events.iter().enumerate() {
-        ensure!(
-            *at >= previous,
-            "{path}[{index}] precedes the previous event"
-        );
+        requirements!("{path}[{index}] precedes the previous event" => *at >= previous);
         validate(event).with_context(|| format!("{path}[{index}]"))?;
         previous = *at;
     }
@@ -341,29 +319,23 @@ impl Spell {
         fn check(field: &str, last: u16, ticks: impl Iterator<Item = u16>) -> Result<()> {
             let mut previous = 0;
             for (i, tick) in ticks.enumerate() {
-                ensure!(
-                    tick >= previous,
-                    "execution.release.{field}[{i}] precedes the previous event"
-                );
-                ensure!(
-                    tick <= last,
-                    "execution.release.{field}[{i}] exceeds tick {last}"
-                );
+                requirements! {
+                    "execution.release.{field}[{i}] precedes the previous event" =>
+                        tick >= previous;
+                    "execution.release.{field}[{i}] exceeds tick {last}" => tick <= last;
+                }
                 previous = tick;
             }
             Ok(())
         }
-        ensure!(
-            self.duration > 0 && self.cast_ticks <= i16::MAX as u16,
-            "invalid spell timeline"
-        );
-        ensure!(
-            !self.projectiles.is_empty()
-                || !self.effects.is_empty()
-                || !self.benefits.is_empty()
-                || !self.sounds.is_empty(),
-            "execution.release requires a projectile, effect, benefit or sound at release"
-        );
+        requirements! {
+            "invalid spell timeline" => self.duration > 0, self.cast_ticks <= i16::MAX as u16;
+            "execution.release requires a projectile, effect, benefit or sound at release" =>
+                !self.projectiles.is_empty()
+                    || !self.effects.is_empty()
+                    || !self.benefits.is_empty()
+                    || !self.sounds.is_empty();
+        }
         let last = self.duration - 1;
         check("chant", self.cast_ticks, self.chant.iter().map(|row| row.0))?;
         check(
@@ -397,9 +369,8 @@ impl Resource for Definition {
             crate::animation::validate_reference(&motion.file)?;
             if let Some(reference) = &motion.reference {
                 crate::animation::validate_reference(&reference.file)?;
-                ensure!(
-                    reference.frame.is_finite() && reference.frame >= 0.,
-                    "invalid motion reference frame"
+                requirements!("invalid motion reference frame" =>
+                    reference.frame.is_finite(), reference.frame >= 0.
                 );
             }
         }
@@ -423,17 +394,15 @@ impl Resource for Definition {
                 Release::Scene { .. } => {}
                 Release::Resident { spell } => spell.validate()?,
                 Release::Support { spell } => {
-                    ensure!(
-                        !matches!(
-                            spell.effect,
-                            crate::battle_scene::RecipientEffect::Scene { .. }
-                        ),
-                        "support spell effect needs the techniques or common bank"
-                    );
-                    ensure!(
-                        spell.duration > 0 && spell.at <= spell.duration,
-                        "invalid support spell timeline"
-                    );
+                    requirements! {
+                        "support spell effect needs the techniques or common bank" =>
+                            !matches!(
+                                spell.effect,
+                                crate::battle_scene::RecipientEffect::Scene { .. }
+                            );
+                        "invalid support spell timeline" =>
+                            spell.duration > 0, spell.at <= spell.duration;
+                    }
                     use crate::battle_projectile::SupportBenefit;
                     match spell.benefit {
                         SupportBenefit::Charge { speed, apex, .. } => ensure!(
@@ -467,7 +436,6 @@ impl Resource for Definition {
                 alternates,
                 ..
             } => {
-                use crate::battle_martial::validate_launches;
                 use crate::battle_normal::ProjectileRef;
                 let technique_event = |event: &TechniqueEvent| {
                     if let TechniqueEvent::Projectile {
@@ -488,36 +456,30 @@ impl Resource for Definition {
                     }
                     event.validate_for(&self.execution)
                 };
-                for (slot, row) in all_tracks(track, variants, alternates) {
-                    let path = match slot {
-                        TrackSlot::Default => "execution.track".to_owned(),
-                        TrackSlot::Variant(key) => format!("execution.variants[{key}]"),
-                        TrackSlot::Alternate(key) => format!("execution.alternates[{key}]"),
-                    };
+                let main = std::iter::once(("execution.track".to_owned(), track.as_ref(), false));
+                let variants = variants
+                    .iter()
+                    .map(|(key, row)| (format!("execution.variants[{key}]"), row, false));
+                let branches = alternates
+                    .iter()
+                    .map(|(key, row)| (format!("execution.alternates[{key}]"), row, true));
+                for (path, row, alternate) in main.chain(variants).chain(branches) {
                     let choices = [
                         row.lucky_alternate.is_some(),
                         row.steal.is_some(),
-                        row.landing.is_some(),
+                        row.callbacks.landing.is_some(),
                     ]
                     .into_iter()
                     .filter(|enabled| *enabled)
                     .count();
-                    ensure!(
-                        !matches!(slot, TrackSlot::Alternate(_)) || choices == 0,
-                        "{path}: alternate tracks cannot use lucky_alternate, steal or landing"
-                    );
-                    ensure!(
-                        choices <= 1,
-                        "{path}: lucky_alternate, steal and landing are mutually exclusive"
-                    );
-                    validate_launches(
-                        &path,
-                        &row.launches,
-                        row.shots,
-                        row.hammer.as_ref().map(|hammer| &hammer.pattern),
-                        row.seal,
-                        row.contact_burst.is_some(),
-                    )?;
+                    requirements! {
+                        "{path}: alternate tracks cannot use lucky_alternate, steal or landing" =>
+                            !alternate || choices == 0;
+                        "{path}: lucky_alternate, steal and landing are mutually exclusive" =>
+                            choices <= 1;
+                    }
+                    row.callbacks
+                        .validate(&path, row.shots, row.hammer.as_ref())?;
                     AttackEvent::validate_track(
                         &format!("{path}.events"),
                         row.duration,
@@ -525,12 +487,12 @@ impl Resource for Definition {
                         &row.events,
                         technique_event,
                     )?;
-                    if let Some(steal) = &row.steal {
+                    if let Some(branch) = &row.steal {
                         AttackEvent::validate_track(
                             &format!("{path}.steal.success_events"),
-                            steal.success_duration,
+                            branch.success_duration,
                             row.blend_timing,
-                            &steal.success_events,
+                            &branch.success_events,
                             technique_event,
                         )?;
                     }
@@ -542,7 +504,7 @@ impl Resource for Definition {
                         );
                     }
                     if let Some(LandingKind::Dive { airborne, .. }) =
-                        row.landing.map(|landing| landing.kind)
+                        row.callbacks.landing.map(|landing| landing.kind)
                     {
                         ensure!(
                             alternates.contains_key(&airborne),
@@ -559,9 +521,10 @@ impl Resource for Definition {
                     match event {
                         EnemyEvent::AuthoredCallback { event, .. } => model_event(event)
                             .and_then(|_| event.validate_timing(*at, attack.duration)),
-                        EnemyEvent::AnimationRate(rate) if !valid_animation_rate(*rate) => {
-                            Err(anyhow::anyhow!("invalid animation_rate {rate}"))
-                        }
+                        EnemyEvent::Command(op) => op.validate().and_then(|_| match op {
+                            Op::CameraShot(shot) => shot.validate_end(*at, attack.duration),
+                            _ => Ok(()),
+                        }),
                         EnemyEvent::SkillPresentation {
                             event: crate::battle_martial::Presentation::EquipSkillWeapon,
                             ..
@@ -599,13 +562,11 @@ impl Resource for Definition {
         }
         Ok(())
     }
-    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
+    fn validate_links(&self, _: &Key, library: &crate::library::Library) -> Result<()> {
         if let Execution::Cast { release } = &self.execution
             && let Release::Scene { scene } = release.as_ref()
         {
-            let definition = library
-                .catalogue::<crate::battle_scene::document::Definition>()?
-                .get(scene)?;
+            let definition = library.entry(scene)?;
             crate::resources::property(
                 r#"$["execution"]["release"]["scene"]"#,
                 definition
@@ -626,7 +587,7 @@ impl Resource for Definition {
                 }
             }
         }
-        self.validate_sounds(owner, library)
+        Ok(())
     }
 }
 impl Projectile {
@@ -651,25 +612,6 @@ impl Resource for Projectile {
     const FAMILY: &'static str = "projectile";
     const ROOT: &'static str = "battle/projectiles";
     const ENTRY: &'static str = "projectile.jsonc";
-    fn validate_links(&self, _: &ProjectileKey, library: &crate::library::Library) -> Result<()> {
-        let feedback = self
-            .bindings
-            .feedback
-            .as_ref()
-            .and_then(|f| f.sound.as_ref());
-        for (field, key) in [
-            ("hit", self.bindings.hit.sound.as_ref()),
-            ("feedback", feedback),
-        ] {
-            if let Some(key) = key {
-                crate::resources::property(
-                    format!(r#"$["{field}"]["sound"]"#),
-                    sound::require_role(library, key, sound::Role::Effect),
-                )?;
-            }
-        }
-        Ok(())
-    }
 }
 impl Definition {
     fn validate_pose(&self, pose: &ActionPose<String>) -> Result<()> {
@@ -678,15 +620,13 @@ impl Definition {
             "undeclared action motion {}",
             pose.clip
         );
-        ensure!(
-            pose.start.is_finite()
-                && pose.start >= 0.
-                && pose
-                    .end
-                    .is_none_or(|end| end.is_finite() && end >= pose.start)
-                && valid_animation_rate(pose.rate)
-                && pose.rate > 0.,
-            "invalid action pose"
+        requirements!("invalid action pose" =>
+            pose.start.is_finite(), pose.start >= 0.,
+            pose
+                .end
+                .is_none_or(|end| end.is_finite() && end >= pose.start),
+            valid_animation_rate(pose.rate),
+            pose.rate > 0.
         );
         Ok(())
     }
@@ -696,68 +636,6 @@ impl Definition {
             Execution::Enemy { track } => Some(track),
             _ => None,
         }
-    }
-
-    fn validate_sounds(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
-        let effect = |path, key: &sound::Key| {
-            crate::resources::property(path, sound::require_role(library, key, sound::Role::Effect))
-        };
-        if let Execution::Technique {
-            track,
-            variants,
-            alternates,
-            ..
-        } = &self.execution
-        {
-            for (slot, row) in all_tracks(track, variants, alternates) {
-                let path = match slot {
-                    TrackSlot::Default => r#"$["execution"]["track"]"#.to_owned(),
-                    TrackSlot::Variant(key) => format!(r#"$["execution"]["variants"]["{key}"]"#),
-                    TrackSlot::Alternate(key) => {
-                        format!(r#"$["execution"]["alternates"]["{key}"]"#)
-                    }
-                };
-                let events = std::iter::once((r#"["events"]"#, &row.events));
-                let success = row
-                    .steal
-                    .iter()
-                    .map(|steal| (r#"["steal"]["success_events"]"#, &steal.success_events));
-                for (field, timeline) in events.chain(success) {
-                    for (index, (_, event)) in timeline.iter().enumerate() {
-                        if let TechniqueEvent::Sound { cue, .. } = event {
-                            effect(format!(r#"{path}{field}[{index}][1]["sound"]["cue"]"#), cue)?;
-                        }
-                    }
-                }
-            }
-        } else if let Execution::Martial(action) = &self.execution {
-            let document = owner.entry_path();
-            for (index, (_, event)) in action.events.iter().enumerate() {
-                let cue = match event {
-                    Event::Sound { cue, .. } => Some(cue),
-                    Event::Projectile { feedback, .. } => {
-                        feedback.as_ref().and_then(|f| f.sound.as_ref())
-                    }
-                    _ => None,
-                };
-                let hit = event.hit().and_then(|hit| hit.sound.as_ref());
-                for key in cue.into_iter().chain(hit) {
-                    // The same key may also be used as a voice in a different event.
-                    let prefix = format!(r#"$["execution"]["events"][{index}][1]"#);
-                    sound::require_role_at(library, &document, &prefix, key, sound::Role::Effect)?;
-                }
-            }
-        } else if let Execution::Cast { release } = &self.execution
-            && let Release::Timeline(spell) = release.as_ref()
-        {
-            for (index, (_, key)) in spell.sounds.iter().enumerate() {
-                effect(
-                    format!(r#"$["execution"]["release"]["sounds"][{index}][1]"#),
-                    key,
-                )?;
-            }
-        }
-        Ok(())
     }
 }
 

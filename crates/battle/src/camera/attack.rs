@@ -16,7 +16,7 @@ impl Sequence {
     pub(crate) fn start_camera_shot(&mut self, battle: &Battle, shot: &Arc<CameraShot>) {
         let Some(camera) = &battle.camera else { return };
         // Choose the near side once, even if the attacker crosses the battle line.
-        let heading = battle.actors[self.actor.index()].heading;
+        let heading = battle.actors[self.actor].heading;
         let side = (camera.pose.yaw + heading - 90.).to_radians().sin();
         self.camera_shot = Some(AttackShot {
             track: Arc::clone(shot),
@@ -42,7 +42,7 @@ impl AttackShot {
         let t = (tick as f32 - f32::from(a.tick)) / f32::from(b.tick - a.tick);
         let lerp = |x: f32, y: f32| x + (y - x) * t;
         let offset = std::array::from_fn(|i| lerp(a.focus_offset[i], b.focus_offset[i]));
-        let actor = &battle.actors[action.actor.index()];
+        let actor = &battle.actors[action.actor];
         let draw_offset = battle
             .models()
             .and_then(|models| models.draw_root_offset(action.actor, actor.position))

@@ -1,13 +1,16 @@
 use super::*;
-use resonance_content::skit::document::{Definition, Key};
+use resonance_content::skit::{
+    SkitCatalog,
+    document::{Definition, Key},
+};
 
 #[test]
 fn named_fields_and_saved_progress_control_actual_prompts() -> Result<()> {
     let make = |name: &str| -> Result<SkitCatalog> {
         let definition: Definition = serde_json::from_value(serde_json::json!({
             "title":"A conversation", "script":"skits/conversation/scenario.sym",
-            "notification":{"trigger":"entry", "location":{"field":name},
-            "condition":{"all":[
+            "notification":{"trigger":"entry", "condition":{"all":[
+                {"fields":[name]},
                 {"range":{"value":"story_progress","min":100,"max":200}},
                 {"range":{"value":"world_side","min":1,"max":1}}
             ]}}
@@ -31,11 +34,14 @@ fn named_fields_and_saved_progress_control_actual_prompts() -> Result<()> {
     ] {
         events.set_global(16, story)?;
         events.set_global(20, side)?;
-        let mut prompts = Skits::new(Some(Arc::new(make(name)?)));
+        tests::install(&mut events, make(name)?);
+        let mut prompts = Skits::default();
         let field = resonance_content::field::document::Key::new(map)?;
         prompts.step(&events, Some(&field), true, None)?;
         assert_eq!(
-            tests::open(&mut prompts).as_ref().map(Key::as_str),
+            tests::open(&mut prompts, &mut events)
+                .as_ref()
+                .map(Key::as_str),
             expected.then_some("skits/conversation"),
             "field={map}, required={name}, story={story}, side={side}"
         );

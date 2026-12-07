@@ -73,36 +73,31 @@ impl CookingData {
             Ingredient::Item(key) => valid_item(key),
             Ingredient::Any(key) => self.groups.contains_key(key),
         };
-        ensure!(
-            self.groups.values().all(|group| group.category <= 49
-                && !group.items.is_empty()
-                && group.items.iter().all(valid_item)),
-            "invalid ingredient group"
-        );
-        ensure!(
-            self.preferences.values().all(|preferences| preferences
-                .likes
-                .iter()
-                .chain(&preferences.dislikes)
-                .all(valid_item)),
-            "invalid food preference"
-        );
+        requirements! {
+            "invalid ingredient group" =>
+                self.groups.values().all(|group| group.category <= 49
+                    && !group.items.is_empty()
+                    && group.items.iter().all(valid_item));
+            "invalid food preference" =>
+                self.preferences.values().all(|preferences| preferences
+                    .likes
+                    .iter()
+                    .chain(&preferences.dislikes)
+                    .all(valid_item));
+        }
         for (key, recipe) in &self.recipes {
-            ensure!(
-                !recipe.required.is_empty()
-                    && recipe.required.len() <= 3
-                    && recipe.required.iter().all(valid_ingredient)
-                    && !recipe.cooks.is_empty()
-                    && recipe
-                        .cooks
-                        .values()
-                        .all(|cook| (1..=6).contains(&cook.base_stars)
-                            && cook.grades.iter().all(|grade| grade.effects.len()
-                                <= MealEffect::ALL.len()
-                                && grade.recovery <= 100
-                                && grade.extras.len() <= 9 - recipe.required.len()
-                                && grade.extras.iter().all(valid_ingredient))),
-                "invalid recipe {key}"
+            requirements!("invalid recipe {key}" =>
+                !recipe.required.is_empty(), recipe.required.len() <= 3,
+                recipe.required.iter().all(valid_ingredient), !recipe.cooks.is_empty(),
+                recipe
+                    .cooks
+                    .values()
+                    .all(|cook| (1..=6).contains(&cook.base_stars)
+                        && cook.grades.iter().all(|grade| grade.effects.len()
+                            <= MealEffect::ALL.len()
+                            && grade.recovery <= 100
+                            && grade.extras.len() <= 9 - recipe.required.len()
+                            && grade.extras.iter().all(valid_ingredient)))
             );
         }
         Ok(())

@@ -83,12 +83,12 @@ impl Artwork {
             for (index, digit) in digits.bytes().enumerate() {
                 let x = x + index as f32 * DIGIT_WIDTH;
                 let u = f32::from(digit - b'0') * DIGIT_WIDTH;
-                batch.quad(
+                let digit = batch.quad(
                     centered([x, y], [DIGIT_WIDTH, DIGIT_HEIGHT]),
                     bounds([u, ATLAS_TOP, DIGIT_WIDTH - 1., DIGIT_HEIGHT - 1.]),
                     white(alpha),
                 );
-                for vertex in batch.positions.iter_mut().rev().take(2) {
+                for vertex in &mut digit.positions[2..] {
                     vertex[0] -= LOWER_EDGE_SKEW;
                 }
             }
@@ -106,7 +106,7 @@ impl Artwork {
             return;
         }
         let batch = self.sample_damage(session, prediction);
-        let texture = &self.spec.textures[0];
+        let texture = &self.menu.skin().dialogue.textures[0];
         let layer = &mut self.hud.as_mut().expect("prepared damage layer").damage;
         layer.publish_ref(&batch, [texture.width, texture.height], commands);
     }

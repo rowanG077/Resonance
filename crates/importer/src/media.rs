@@ -12,13 +12,12 @@ pub(crate) const SUFFIX: &str = ".media.collection.jsonc";
 
 pub fn write(library: &Path, bank: &str, members: &BTreeMap<String, Binding>) -> Result<()> {
     library::validate_path(bank)?;
-    let mut rows = BTreeMap::new();
-    for (member, entry) in members {
+    let rows: BTreeMap<_, _> = read_table(members, |(member, entry)| {
         let name = format!("{bank}#{member}");
         validate_name(split_language(&name).1)?;
         entry.validate().with_context(|| name.clone())?;
-        rows.insert(name, entry);
-    }
+        Ok((name, entry))
+    })?;
     library.save(format!("{bank}{SUFFIX}"), &rows)
 }
 

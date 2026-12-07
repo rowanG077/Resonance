@@ -43,10 +43,7 @@ pub(crate) fn bind_cues(image: &PeImage, mappings: &mut SoundBindings) -> Result
     ] {
         let cue = u32::from(cue.raw());
         let id = u32::from(audio_effects::id(audio_effects::selector(image, at)?)?);
-        let recording = mappings
-            .get(&id)
-            .with_context(|| format!("missing battle recording {id}"))?
-            .clone();
+        let recording = lookup!(mappings[&id] => "missing battle recording {id}")?.clone();
         if let Some(previous) = mappings.insert(cue, recording.clone()) {
             ensure!(
                 previous == recording,
@@ -67,12 +64,9 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let origin = double(0x883270)?;
     let source_voice_origin = double(0x882d48)?;
     let source_voice_scale = double(0x882950)?;
-    ensure!(
-        source_voice_origin > 0. && source_voice_scale > 0.,
-        "invalid voice projection"
-    );
+    requirements!("invalid voice projection" => source_voice_origin > 0., source_voice_scale > 0.);
     let definition = document::Definition {
-        speech_rates: Vec::new(),
+        speech_rates: Default::default(),
         reverbs: None,
         scene_mix: Some(scene_mix(image)?),
         effect_spatial: spatial_controls([
@@ -105,21 +99,18 @@ fn scene_mix(image: &PeImage) -> Result<document::SceneMix> {
         0x40c8ab, 0x40d0f6, 0x40d6c6, 0x40e13c, 0x40ec0c, 0x40f4f5, 0x4177c8, 0x41a4f8, 0x40fa01,
         0x41eb38,
     ] {
-        ensure!(
-            image.slice(call - 26, 3)? == [0x6b, 0xc9, music_percent]
-                && image.word(call - 4)? == fade_ms
-                && image.word(call + 1)? == 0x570960 - (call + 5)
-                && image.word(call + 10)? == other_voice_percent
-                && image.word(call + 15)? == 0x462fa0 - (call + 19),
-            "battle scene mix changed at {call:#x}"
+        requirements!("battle scene mix changed at {call:#x}" =>
+            image.matches(call - 26, &[0x6b, 0xc9, music_percent])?,
+            image.word(call - 4)? == fade_ms, image.word(call + 1)? == 0x570960 - (call + 5),
+            image.word(call + 10)? == other_voice_percent,
+            image.word(call + 15)? == 0x462fa0 - (call + 19)
         );
     }
     // The remaining spell inlines the music fade in 60 Hz ticks.
-    ensure!(
-        image.slice(0x419d07, 3)? == [0x6b, 0xc9, music_percent]
-            && image.float(0x883250)? == fade_ms as f32 * 60. / 1000.
-            && image.word(0x419d5f)? == other_voice_percent,
-        "inlined spell scene mix changed"
+    requirements!("inlined spell scene mix changed" =>
+        image.matches(0x419d07, &[0x6b, 0xc9, music_percent])?,
+        image.float(0x883250)? == fade_ms as f32 * 60. / 1000.,
+        image.word(0x419d5f)? == other_voice_percent
     );
     Ok(document::SceneMix {
         music_percent,

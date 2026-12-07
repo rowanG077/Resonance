@@ -53,7 +53,7 @@ pub(crate) fn transition(world: &mut World) {
     let Some(owner) = world.get_resource::<Session>() else {
         return;
     };
-    let scene = &owner.events().world;
+    let scene = &owner.events.world;
     let to_world = scene.world_transition.is_some()
         || owner
             .overworld()
@@ -99,7 +99,7 @@ fn enter_field(world: &mut World, request: resonance_events::FieldTransition) ->
             request.map
         );
         diagnostics::record(world, true);
-        let events = world.resource::<Session>().events();
+        let events = &world.resource::<Session>().events;
         let pending = FieldPending::prefetch(
             world.resource::<RunOptions>().assets.clone(),
             request.map,
@@ -129,7 +129,7 @@ fn enter_field(world: &mut World, request: resonance_events::FieldTransition) ->
     world.resource_mut::<Session>().change_field(next)?;
     profile_span!(end profile);
     let files = world.resource::<Session>().files();
-    *world.resource::<Resident>().files.write().unwrap() = Some(files);
+    world.resource::<Resident>().files.install(files);
     info!("Entered field {} through SymphoniaScript", request.map);
     diagnostics::record(world, true);
     Ok(())
@@ -152,41 +152,30 @@ fn enter_world(world: &mut World) -> Result<()> {
         return Ok(());
     };
     let entry = world.resource::<Session>().prepare_world(package)?;
-    let cache = world.resource::<Resident>().cache.clone();
-    world.resource_mut::<Session>().pending_world =
-        Some(Task::spawn("selected world entry", move |stop| {
-            entry.capture(&mut cache.lock().unwrap(), || stop.load(Ordering::Relaxed))
-        })?);
+    let task = Task::cached(
+        "selected world entry",
+        world.resource::<Resident>(),
+        move |cache, _, stop| entry.capture(cache, stop),
+    )?;
+    world.resource_mut::<Session>().pending_world = Some(task);
     Ok(())
 }
 
-fn world_package(world: &mut World) -> Result<Option<Arc<Package>>> {
-    use resonance_events::WorldTarget;
+fn world_package(world: &mut World) -> Result<Option<Package>> {
     let owner = world.resource::<Session>();
-    let events = owner.events();
-    let cinematic = match events.world.world_transition.as_ref().map(|r| &r.target) {
-        Some(WorldTarget::Cinematic { key, .. }) => Some(key.clone()),
-        _ => None,
-    };
     let files = owner.files();
     let library = files
         .library()
         .context("world transition namespace missing")?;
-    let assets = events.persistent_assets()?;
-    let party = events
-        .world
-        .party
-        .as_ref()
-        .context("world transition party missing")?;
-    let models = Package::required_models(library, party, &assets)?;
+    let selection = overworld::Selection::transition(library, &owner.events)?;
     if let Some(package) = owner.world_package() {
         let visuals = &package.world.definition.visuals;
-        let compatible = match &cinematic {
+        let compatible = match &selection.cinematic {
             Some(key) => visuals.cinematics.contains_key(key),
             None => visuals.cinematics.is_empty(),
         };
-        if compatible && models.iter().all(|key| visuals.models.contains_key(key)) {
-            return Ok(Some(package.clone()));
+        if compatible && selection.ready(&package.world) {
+            return Ok(Some(package));
         }
     }
     if let Some(pending) = world.get_resource::<WorldPending>() {
@@ -197,20 +186,14 @@ fn world_package(world: &mut World) -> Result<Option<Arc<Package>>> {
             return Ok(None);
         };
         world.remove_resource::<WorldPending>();
-        return Ok(Some(Arc::new(result?)));
+        return result.map(Some);
     }
     info!(
         "Preparing overworld transition from map {}",
         owner.scene_name()
     );
     diagnostics::record(world, true);
-    let pending = WorldPending::overworld(
-        library.clone(),
-        world.resource::<Resident>(),
-        cinematic,
-        assets,
-        models,
-    )?;
+    let pending = selection.pending(library, world.resource::<Resident>())?;
     world.insert_resource(pending);
     Ok(None)
 }
@@ -227,7 +210,7 @@ pub(super) fn finish_world_candidate(world: &mut World) {
                 source.is_pending()
                     && world
                         .resource::<Session>()
-                        .events()
+                        .events
                         .world
                         .world_transition
                         .as_ref()

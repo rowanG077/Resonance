@@ -66,9 +66,8 @@ impl Resource for Overlay {
 
     fn validate(&self) -> Result<()> {
         Overlay::validate(self)?;
-        ensure!(
-            self.textures.iter().flatten().all(|t| t.size.is_some()),
-            "overlay needs authored image coordinates"
+        requirements!("overlay needs authored image coordinates" =>
+            self.textures.iter().flatten().all(|t| t.size.is_some())
         );
         Ok(())
     }
@@ -101,19 +100,14 @@ pub fn capture_model(
     model: &ModelKey,
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
-    let handle = u32::try_from(snapshot.catalogue::<Model>()?.resolve(model)?)?;
-    if !assets.actors.iter().any(|actor| actor.resource == handle) {
-        let actors = Actors::capture_resource(
-            snapshot,
-            assets,
-            &ResourceSelection::Model {
-                model: model.clone(),
-                binding: None,
-            },
-            cancelled,
-        )?;
-        assets.actors.extend(actors);
-    }
+    assets.capture_resource(
+        snapshot,
+        &ResourceSelection::Model {
+            model: model.clone(),
+            binding: None,
+        },
+        cancelled,
+    )?;
     Ok(())
 }
 
@@ -127,7 +121,7 @@ pub fn capture<'a>(
 ) -> Result<()> {
     let library = snapshot.library().clone();
     let mut seen = BTreeSet::new();
-    let mut motions = Motions::new();
+    let mut animations = BTreeSet::new();
     let actor_count = field.actors.len();
     for asset in references {
         if !seen.insert((&asset.family, &asset.key)) {
@@ -187,19 +181,13 @@ pub fn capture<'a>(
                 }
                 let mut read = snapshot.reader(cancelled);
                 Actors::bind_animations(
-                    BTreeSet::new(),
-                    BTreeMap::from([(id, bank.bindings)]),
+                    &BTreeSet::new(),
+                    &BTreeMap::from([(id, bank.bindings)]),
                     &mut field.actors,
                     &library,
                     &mut read,
                 )?;
-                prepare_clips(
-                    field.all_parts_mut(),
-                    &mut read,
-                    Some(id),
-                    None,
-                    &mut motions,
-                )?;
+                animations.insert(id);
             }
             Camera::FAMILY => {
                 let key = Key::<Camera>::new(path)?;
@@ -232,6 +220,16 @@ pub fn capture<'a>(
             }
             _ => {}
         }
+    }
+    // Resolve every target before binding. Script animations can share GLBs
+    // and aliases, so one pass through the final actors suffices for all of them.
+    if !animations.is_empty() {
+        prepare_clips(
+            field.all_parts_mut(),
+            &mut snapshot.reader(cancelled),
+            |id| id.is_some_and(|id| animations.contains(&id)),
+            None,
+        )?;
     }
     if actor_count != field.actors.len() {
         field

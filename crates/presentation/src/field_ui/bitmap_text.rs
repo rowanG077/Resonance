@@ -202,63 +202,39 @@ mod tests {
 
     #[test]
     fn measurement_and_drawing_share_proportional_and_full_width_spacing() -> Result<()> {
-        let mut font = BitmapFont {
-            texture: String::new(),
-            width: 24,
-            height: 24,
-            line_height: 24,
-            glyphs: [('A', 11), ('界', 3), ('ｱ', 7), (' ', 17)]
-                .into_iter()
-                .map(|(character, advance)| {
-                    (
-                        character,
-                        Glyph {
-                            rect: [0, 0, 24, 24],
-                            advance,
-                        },
-                    )
-                })
-                .collect(),
-        };
+        let mut font = crate::field_ui::fixture::font(
+            24,
+            [0, 0, 24, 24],
+            [('A', 11), ('界', 3), ('ｱ', 7), (' ', 17)],
+        );
         assert_eq!(width(&font, "A 界ｱ\nA", 18., Spacing::Menu)?, 40.);
         assert_eq!(font.menu_width("A\nA 界ｱ", 18.)?, 40.);
         // A 17-unit cell advances 7 units for A and 8 for a blank.
         assert_eq!(font.menu_width("A A", 17.)?, 22.);
         assert_eq!(width(&font, "A\nA 界ｱ", 18., Spacing::Font)?, 43.);
-        let mut quads = Vec::new();
-        draw(
-            &font,
-            "A 界ｱ\nA",
-            [10., 20.],
-            [18., 24.],
-            Spacing::Menu,
-            |rect, _| quads.push(rect),
-        )?;
+        let cells = |font: &BitmapFont, text: &str, at, spacing| -> Result<_> {
+            let mut quads = Vec::new();
+            draw(font, text, at, [18., 24.], spacing, |rect, _| {
+                quads.push(rect)
+            })?;
+            Ok(quads)
+        };
         assert_eq!(
-            quads,
+            cells(&font, "A 界ｱ\nA", [10., 20.], Spacing::Menu)?,
             [
                 [10., 20., 28., 44.],
                 [27., 20., 45., 44.],
                 [45., 20., 63., 44.],
-                [10., 46., 28., 70.],
+                [10., 46., 28., 70.]
             ]
         );
-        quads.clear();
-        draw(
-            &font,
-            "A 界ｱ",
-            [10., 20.],
-            [18., 24.],
-            Spacing::Font,
-            |rect, _| quads.push(rect),
-        )?;
         assert_eq!(
-            quads,
+            cells(&font, "A 界ｱ", [10., 20.], Spacing::Font)?,
             [
                 [10., 20., 28., 44.],
                 [18., 20., 36., 44.],
                 [30., 20., 48., 44.],
-                [48., 20., 66., 44.],
+                [48., 20., 66., 44.]
             ]
         );
         // A saved name may contain a character from another keyboard. Keep
@@ -276,16 +252,7 @@ mod tests {
         let shown = font.player_text(saved);
         assert_eq!(shown, "A?界");
         assert_eq!(width(&font, &shown, 18., Spacing::Menu)?, 32.);
-        quads.clear();
-        draw(
-            &font,
-            &shown,
-            [0.; 2],
-            [18., 24.],
-            Spacing::Menu,
-            |rect, _| quads.push(rect),
-        )?;
-        assert_eq!(quads[2][0], 14.);
+        assert_eq!(cells(&font, &shown, [0.; 2], Spacing::Menu)?[2][0], 14.);
         font.glyphs.insert('Џ', font.glyphs[&'A'].clone());
         assert_eq!(font.player_text(saved), saved);
         Ok(())

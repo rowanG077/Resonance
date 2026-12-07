@@ -7,15 +7,15 @@ use resonance_content::{
 use symphonia_constants::EffectId;
 
 pub(crate) fn menu(library: &Path, effects: &NativeBindings<sound::Definition>) -> Result<()> {
-    let cues = [
-        ("back", EffectId::Cancel),
-        ("confirm", EffectId::Confirm),
-        ("error", EffectId::Error),
-        ("navigate", EffectId::Navigate),
-    ]
-    .into_iter()
-    .map(|(action, id)| Ok((action.to_owned(), effects.target(id.raw().into())?.clone())))
-    .collect::<Result<_>>()?;
+    let cues = read_table(
+        [
+            ("back", EffectId::Cancel),
+            ("confirm", EffectId::Confirm),
+            ("error", EffectId::Error),
+            ("navigate", EffectId::Navigate),
+        ],
+        |(action, id)| Ok((action.to_owned(), effects.target(id.raw().into())?.clone())),
+    )?;
     let document = startup::Cues {
         version: startup::VERSION,
         reverbs: None,
@@ -38,13 +38,10 @@ fn stream_mix(image: &PeImage) -> Result<Mix> {
     let music = constant(0x570910, [0xdc, 0x0d])?;
     let battle = -constant(0x428ae2, [0xdc, 0x0d])?;
     // Both actor-bank and BTLSTR speech use the battle conversion.
-    ensure!(
-        battle == -constant(0x428bac, [0xdc, 0x0d])?,
-        "battle voice scales differ"
-    );
-    let voices = (0..128)
-        .map(|level| (((f64::from(level) * dialogue - full).trunc() + full) / full) as f32)
-        .collect();
+    requirements!("battle voice scales differ" => battle == -constant(0x428bac, [0xdc, 0x0d])?);
+    let voices = map_rows(0..128, |level| {
+        (((f64::from(level) * dialogue - full).trunc() + full) / full) as f32
+    });
     // Music and battle speech reserve zero for mute and add one step
     // before scaling. Both store the product as a float before truncation.
     let shifted = |scale: f64| {

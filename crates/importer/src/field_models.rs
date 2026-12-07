@@ -1,55 +1,95 @@
 //! Publish shared and standalone field actors using their distinct native selectors.
 use crate::prelude::*;
-use crate::{actor_model, resources::Resources, source::validate_name};
+use crate::{
+    actor_model::{self, Actor},
+    resources::Resources,
+    source::validate_name,
+};
 use crate::{field_npc_models, field_resource_models, mesh_mappings};
 use resonance_content::field::document::{self, ModelKey, ModelMappings};
+use std::rc::Rc;
 use symphonia_constants::FIRST_SHARED_FIELD_RESOURCE;
 
+pub(crate) type Selections = BTreeMap<u32, ModelKey>;
+
+/// One registry holds the published routes and the exact rigs needed to
+/// bind each event. Aliases share the first owner's captured media.
 pub(crate) struct Models<'a> {
-    source: &'a Source,
-    library: &'a Path,
+    pub source: &'a Source,
+    pub library: &'a Path,
     pub resources: Resources,
     pub mappings: ModelMappings,
-    pub standalone: ModelMappings,
+    pub party: Selections,
     pub names: ModelMappings,
-    // A shared native package can supply media for multiple named selectors.
-    owners: BTreeMap<String, ModelKey>,
+    pub owners: BTreeMap<String, ModelKey>,
+    pub targets: BTreeMap<ModelKey, Rc<Actor<crate::model::Rig>>>,
 }
 
-impl Models<'_> {
+impl<'a> Models<'a> {
+    pub fn new(source: &'a Source, library: &'a Path) -> Result<Self> {
+        Ok(Self {
+            source,
+            library,
+            resources: Resources::read(source)?,
+            names: mesh_mappings::source_bindings()?,
+            mappings: Default::default(),
+            party: Selections::new(),
+            owners: BTreeMap::new(),
+            targets: BTreeMap::new(),
+        })
+    }
+
     pub fn publish(
         &mut self,
         name: &str,
         id: u32,
         key: &ModelKey,
-        origin: actor_model::Origin,
+        cook: impl FnOnce(crate::model::Writer<'_>) -> Result<Actor>,
     ) -> Result<()> {
-        let mut model =
-            self.library
-                .shared_entry(&mut self.owners, name.to_ascii_lowercase(), key, || {
-                    Ok(actor_model::cook(self.source, self.library, name, key.as_str(), origin)?.0)
-                })?;
-        model.native_resource = Some(id);
-        self.library.publish(key, &model)
+        let member = name.to_ascii_lowercase();
+        if let Some(owner) = self.owners.get(&member) {
+            let target = self.targets[owner].clone();
+            let mut document = target.document.clone();
+            document.native_resource = Some(id);
+            self.targets.insert(key.clone(), target);
+            return self.library.publish(key, &document);
+        }
+        let actor = cook(self.source.model(self.library, key.as_str()))?;
+        self.owners.insert(member, key.clone());
+        self.install(id, key, actor)
+    }
+
+    pub fn install(&mut self, id: u32, key: &ModelKey, mut actor: Actor) -> Result<()> {
+        actor.document.native_resource = Some(id);
+        self.library.publish(key, &actor.document)?;
+        let (descriptor, native, skeleton) = actor.body;
+        self.targets.insert(
+            key.clone(),
+            Rc::new(Actor {
+                document: actor.document,
+                body: (descriptor, native.rig, skeleton),
+                outline: actor.outline,
+            }),
+        );
+        Ok(())
+    }
+
+    pub fn target(&self, key: &ModelKey) -> Result<&Actor<crate::model::Rig>> {
+        self.targets
+            .get(key)
+            .map(Rc::as_ref)
+            .with_context(|| format!("no event rig for {key}"))
+    }
+
+    fn shared(&mut self, name: &str, id: u32, selector: u32, key: ModelKey) -> Result<()> {
+        self.publish(name, id, &key, |writer| {
+            writer.actor(name, actor_model::Origin::Shared)
+        })?;
+        self.mappings.bind(selector, key)
     }
 }
 
-pub(crate) fn cook<'a>(
-    source: &'a Source,
-    library: &'a Path,
-    party: ModelMappings,
-) -> Result<Models<'a>> {
-    let mut models = Models {
-        source,
-        library,
-        resources: Resources::read(source)?,
-        mappings: party,
-        standalone: ModelMappings::default(),
-        names: mesh_mappings::source_bindings()?,
-        owners: BTreeMap::new(),
-    };
-    let mut shared = Vec::new();
-    let mut standalone = Vec::new();
+pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Result<()> {
     let mut missing_sources = 0;
     let mut incomplete_packages = 0;
     let mut missing_tile_collisions = 0;
@@ -72,27 +112,24 @@ pub(crate) fn cook<'a>(
                 missing_sources += 1;
                 continue;
             }
-            let extension = name
-                .rsplit_once('.')
-                .map(|(_, ext)| ext.to_ascii_lowercase());
-            if !matches!(extension.as_deref(), Some("tomdlb_d" | "pac")) {
+            if !extension(name, "tomdlb_d") && !extension(name, "pac") {
                 continue;
             }
-            if extension.as_deref() == Some("pac") {
+            if extension(name, "pac") {
                 let package = source.package(name)?;
                 if package.len() != 31 || package.reference(0)?.is_none() {
                     continue;
                 }
                 let mut complete = true;
-                for slot in 0..package.len() {
-                    if let Some(member) = package.reference(slot)?
-                        && !source.contains(member)?
-                    {
-                        if actor_model::tile_collision(name, slot, member) {
-                            missing_tile_collisions += 1;
-                        } else {
-                            complete = false;
-                        }
+                for member in package.references(0) {
+                    let (slot, member) = member?;
+                    if source.contains(member)? {
+                        continue;
+                    }
+                    if actor_model::tile_collision(name, slot, member) {
+                        missing_tile_collisions += 1;
+                    } else {
+                        complete = false;
                     }
                 }
                 if !complete {
@@ -103,9 +140,7 @@ pub(crate) fn cook<'a>(
         }
         let name = name.to_owned();
         if field_npc_models::uses_standalone_model(id) {
-            let key = models.names.target(id)?.clone();
-            models.publish(&name, id, &key, actor_model::Origin::Shared)?;
-            shared.push((id, key));
+            models.shared(&name, id, id, models.names.target(id)?.clone())?;
         }
         let key = if id < FIRST_SHARED_FIELD_RESOURCE {
             ModelKey::new(format!(
@@ -122,17 +157,9 @@ pub(crate) fn cook<'a>(
         };
         eprintln!("  Field model: {key}");
         models
-            .publish(&name, id, &key, actor_model::Origin::Shared)
+            .shared(&name, id, document::model_selector(id), key)
             .with_context(|| format!("global actor {id:#x}: {name}"))?;
-        if id < FIRST_SHARED_FIELD_RESOURCE {
-            standalone.push((id, key));
-        } else {
-            shared.push((id, key));
-        }
     }
-    authoring::extend(&mut models.mappings, shared)?;
-    models.standalone = ModelMappings::new(standalone)?;
-    library.save(document::STANDALONE_MODELS, &models.standalone)?;
     library.save(document::JOINT_MAPPINGS, &*crate::catalogue::JOINTS)?;
     if missing_tile_collisions > 0 {
         eprintln!(
@@ -144,5 +171,5 @@ pub(crate) fn cook<'a>(
             "  Global resource directory: {missing_sources} source entries absent; {incomplete_packages} model packages have absent member references"
         );
     }
-    Ok(models)
+    Ok(())
 }

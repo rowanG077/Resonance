@@ -103,7 +103,7 @@ pub fn capture(
 ) -> Result<Captured> {
     ensure!(!cancelled(), "enemy preparation cancelled");
     let entry: Entry = snapshot.capture_resource(key)?;
-    snapshot.capture_resource(&entry.monster)?;
+    snapshot.resource(&entry.monster)?;
     let definition = entry.rules;
     let mut keys = definition
         .spells()
@@ -135,7 +135,7 @@ pub fn capture(
     let effects = entry
         .effects
         .map(|key| -> Result<_> {
-            snapshot.capture_resource(&key)?;
+            snapshot.resource(&key)?;
             let bank = crate::battle_effect::document::capture(
                 snapshot,
                 &key.entry_path(),
@@ -154,7 +154,7 @@ pub fn capture(
         for (_, cue) in &entrance.cues {
             if let EntranceCue::Effect(effect) = cue {
                 if !presentation_effects.contains_key(&effect.bank) {
-                    snapshot.capture_resource(&effect.bank)?;
+                    snapshot.resource(&effect.bank)?;
                     let bank = match &effects {
                         Some((key, bank)) if key == &effect.bank => bank.clone(),
                         _ => crate::battle_effect::document::capture(

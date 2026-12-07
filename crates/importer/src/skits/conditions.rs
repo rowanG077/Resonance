@@ -44,26 +44,42 @@ impl Notifications {
         mask: u16,
         condition: Condition,
     ) -> Result<document::Availability> {
-        let location = match location {
-            -9999 => document::Location::Anywhere,
-            -1 => document::Location::Overworld,
-            -2 => document::Location::Sylvarant,
-            -3 => document::Location::TetheAlla,
-            -4 => document::Location::Field,
-            at if at >= 0 => document::Location::Map(self.fields.target(at as u32)?.clone()),
-            at => bail!("unknown skit location {at}"),
-        };
+        // Preserve the short-circuit order of the scenario's admission gates.
+        let mut terms = Vec::new();
+        if range != [-999_999_999; 2] {
+            let [start, end] = range.map(i64::from);
+            terms.push(Condition::Range {
+                value: Value::StoryProgress,
+                min: Some(start),
+                max: Some(end),
+            });
+        }
         ensure!(mask & !0x3fe == 0, "invalid skit party mask");
-        let party = read_table(
-            (1..=9).filter(|member| mask & (1 << member) != 0),
-            |member| self.characters.target(member).cloned(),
-        )?;
+        if mask != 0 {
+            terms.push(Condition::Party(read_table(
+                (1..=9).filter(|member| mask & (1 << member) != 0),
+                |member| self.characters.target(member).cloned(),
+            )?));
+        }
+        match location {
+            -9999 => {}
+            -1 => terms.push(Condition::Overworld),
+            -2 => terms.push(Condition::Sylvarant),
+            -3 => terms.push(Condition::TetheAlla),
+            -4 => terms.push(Condition::AnyField),
+            at if at >= 0 => terms.push(Condition::Fields(vec![
+                self.fields.target(at as u32)?.clone(),
+            ])),
+            at => bail!("unknown skit location {at}"),
+        }
+        match condition {
+            Condition::None => {}
+            Condition::All(checks) => terms.extend(checks),
+            test => terms.push(test),
+        }
         Ok(document::Availability {
             trigger,
-            story: (range != [-999_999_999; 2]).then_some(range),
-            party,
-            location,
-            condition,
+            condition: group(true, terms),
         })
     }
 
@@ -134,13 +150,8 @@ impl Notifications {
         if let Some(at) = map_at {
             terms.insert(at, self.maps(all, &maps));
         }
-        Ok(if terms.len() == 1 {
-            terms.pop().unwrap()
-        } else if all {
-            Condition::All(terms)
-        } else {
-            Condition::Any(terms)
-        })
+        ensure!(!terms.is_empty(), "empty skit condition group");
+        Ok(group(all, terms))
     }
 
     fn check(&self, input: Input, test: Test) -> Result<Condition> {
@@ -182,11 +193,9 @@ impl Notifications {
             Memory(offset @ 0x44..=0x130) => Value::Global(((offset - 0x40) / 4) as u8),
             Memory(offset @ 0x376..0xf4d) if (offset - 0x376).is_multiple_of(CHARACTER_STRIDE) => {
                 // A title selector packs the zero-based character and its local title index.
-                let character = owner(offset, 0x376)?;
-                ensure!(
+                native!(character = owner(offset, 0x376)? =>
                     &character == self.characters.target((number >> 8) + 1)?,
-                    "inconsistent skit title owner"
-                );
+                    "inconsistent skit title owner");
                 let title = self
                     .titles
                     .get(&character)
@@ -237,6 +246,15 @@ impl Notifications {
             _ => (Some(n), Some(n)),
         };
         Ok(equal(Condition::Range { value, min, max }))
+    }
+}
+
+fn group(all: bool, mut terms: Vec<Condition>) -> Condition {
+    match terms.len() {
+        0 if all => Condition::None,
+        1 => terms.pop().unwrap(),
+        _ if all => Condition::All(terms),
+        _ => Condition::Any(terms),
     }
 }
 

@@ -149,51 +149,45 @@ pub struct Stream {
 mod tests {
     use super::*;
 
-    fn output() -> Arc<Output> {
-        Output::new(Arc::new(Clock::new(48000)), 512)
+    use cpal::ErrorKind::{self, *};
+
+    #[track_caller]
+    fn expect(
+        notifications: impl IntoIterator<Item = ErrorKind>,
+        errors: u64,
+        losses: u64,
+        underruns: u64,
+    ) {
+        let output = Output::new(Arc::new(Clock::new(48000)), 512);
+        for kind in notifications {
+            stream_error(&output, kind);
+        }
+        let status = output.diagnostics();
+        assert_eq!(output.check().is_err(), errors != 0, "{status:?}");
+        assert_eq!(status.device_errors, errors);
+        assert_eq!(status.device_lost, losses);
+        assert_eq!(status.backend_underruns, underruns);
     }
 
     #[test]
     fn scheduling_and_reroute_notifications_leave_playback_healthy() {
-        let output = output();
-        for kind in [
-            cpal::ErrorKind::RealtimeDenied,
-            cpal::ErrorKind::DeviceChanged,
-        ] {
-            stream_error(&output, kind);
-        }
-        output.check().unwrap();
-        assert_eq!(output.diagnostics().device_errors, 0);
-        assert_eq!(output.diagnostics().device_lost, 0);
+        expect([RealtimeDenied, DeviceChanged], 0, 0, 0);
     }
 
     #[test]
     fn xruns_are_counted_without_interrupting_playback() {
-        let output = output();
-        stream_error(&output, cpal::ErrorKind::Xrun);
-        output.check().unwrap();
-        assert_eq!(output.diagnostics().backend_underruns, 1);
-        assert_eq!(output.diagnostics().device_lost, 0);
+        expect([Xrun], 0, 0, 1);
     }
 
     #[test]
     fn lost_and_invalidated_devices_request_recovery() {
-        for kind in [
-            cpal::ErrorKind::DeviceNotAvailable,
-            cpal::ErrorKind::StreamInvalidated,
-        ] {
-            let output = output();
-            stream_error(&output, kind);
-            assert!(output.check().is_err());
-            assert_eq!(output.diagnostics().device_lost, 1);
+        for kind in [DeviceNotAvailable, StreamInvalidated] {
+            expect([kind], 1, 1, 0);
         }
     }
 
     #[test]
     fn other_backend_errors_remain_fatal() {
-        let output = output();
-        stream_error(&output, cpal::ErrorKind::BackendError);
-        assert!(output.check().is_err());
-        assert_eq!(output.diagnostics().device_lost, 0);
+        expect([BackendError], 1, 0, 0);
     }
 }

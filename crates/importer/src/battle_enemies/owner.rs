@@ -52,6 +52,7 @@ fn artwork(
             declare!(attachment_nodes, slot => name.clone(), "duplicate enemy carried anchor");
         }
     }
+    use crate::battle_effect_media::layered;
     let mut secondary_layers = Vec::new();
     let mut attachments = BTreeMap::<u8, Model>::new();
     for part in preview.parts.into_iter().skip(2) {
@@ -68,52 +69,34 @@ fn artwork(
             .find(|(_, name)| *name == node)
             .context("enemy carried anchor has no slot")?
             .0;
-        let model = attachments.entry(slot).or_insert_with(|| Model {
-            layers: Vec::new(),
-            attachment_nodes: Default::default(),
-            independent_layers: Default::default(),
-        });
+        let model = attachments
+            .entry(slot)
+            .or_insert_with(|| layered(Vec::new()));
         if !model.layers.is_empty() {
             model.independent_layers.insert(part.scene.resource);
         }
         model.layers.push(part);
     }
-    let secondary_body = if secondary_layers.is_empty() {
-        None
-    } else {
-        Some(Secondary {
-            model_slot: metadata[0xc0],
-            motion_offset: u16::from(metadata[0xc1]),
-            model: Model {
-                layers: secondary_layers,
-                attachment_nodes: Default::default(),
-                independent_layers: Default::default(),
-            },
-        })
-    };
+    let secondary_body = (!secondary_layers.is_empty()).then(|| Secondary {
+        model_slot: metadata[0xc0],
+        motion_offset: metadata[0xc1].into(),
+        model: layered(secondary_layers),
+    });
     let mut attached_models = Vec::new();
     let model_scale = f32::from_bits(word(metadata, 0x84)?);
     for row in monsters::attachments(bytes, metadata)? {
-        ensure!(
-            matches!(row[3], 0 | 0x10 | 0x70 | 0x80) && row[0] < 6 && row[1] < 80,
-            "unsupported attached-model controller"
+        requirements!("unsupported attached-model controller" =>
+            matches!(row[3], 0 | 0x10 | 0x70 | 0x80), row[0] < 6, row[1] < 80
         );
-        let vector = |at| -> Result<[f32; 3]> {
-            Ok([
-                f32::from_bits(word(row, at)?),
-                f32::from_bits(word(row, at + 4)?),
-                f32::from_bits(word(row, at + 8)?),
-            ])
-        };
+        let vector = |at| read_array(|i| float(row, at + i * 4));
         let mut transform = Transform {
             translation: vector(4)?,
             rotation: euler_rotation(vector(16)?),
             scale: vector(28)?.map(|value| value * model_scale),
         };
         let placement = if row[3] & 0x80 != 0 {
-            ensure!(
-                byte(section(bytes, 12)?, 8)? == 16,
-                "unsupported independent attached model"
+            requirements!("unsupported independent attached model" =>
+                byte(section(bytes, 12)?, 8)? == 16
             );
             transform.translation = [0.; 3];
             transform.rotation = euler_rotation([-90., 0., 0.]);
@@ -134,8 +117,8 @@ fn artwork(
         });
     }
     Ok(Artwork {
-        model,
-        attachment_nodes,
+        preview: model,
+        body: attachment_nodes,
         secondary_body,
         attached_models,
         attachments,
@@ -189,7 +172,10 @@ pub(crate) fn cook(
         monsters::Selection::new(source, selected, "enemy selection exceeds catalogue")?;
     let package = source.battle()?;
     let common = package.nested(8, "missing common enemy actions")?;
-    let bindings = ActionBindings {
+    let mut bindings = ActionBindings {
+        source,
+        common,
+        banks: Default::default(),
         martial,
         keys: crate::techniques::primary_artes(image)?,
         spells: crate::techniques::spell_actions(image)?,
@@ -239,7 +225,7 @@ pub(crate) fn cook(
         let rules::Decoded {
             mut actions,
             weapon_visibility,
-        } = rules::decode(bytes, &common, id, source, &bindings, callbacks)?;
+        } = rules::decode(bytes, id, &mut bindings, callbacks, &preview)?;
         rig_names::bind(&mut actions.policy, &nodes)?;
         let strategy = section(bytes, 6)?
             .get(..3)
@@ -273,27 +259,15 @@ pub(crate) fn cook(
         )?;
         let mut artwork = artwork(bytes, &name, model, preview, &nodes)?;
         super::carried::bind(source, inputs, library, bytes, id, &mut artwork)?;
-        palette.assign(
-            artwork.trails.values_mut().chain(
-                artwork
-                    .weapon_variants
-                    .values_mut()
-                    .filter_map(|variant| variant.trail.as_mut()),
-            ),
-        );
-        carried_counts[0] += artwork.trails.len()
-            + artwork
-                .weapon_variants
-                .values()
-                .filter(|variant| variant.trail.is_some())
-                .count();
-        carried_counts[1] += artwork.uv_animation.len()
-            + artwork
-                .weapon_variants
-                .values()
-                .filter(|variant| variant.animation.is_some())
-                .count();
+        carried_counts[0] += artwork.trails.len();
+        carried_counts[1] += artwork.uv_animation.len();
         carried_counts[2] += artwork.weapon_variants.len();
+        let alternates = artwork.weapon_variants.values_mut().filter_map(|variant| {
+            carried_counts[0] += usize::from(variant.trail.is_some());
+            carried_counts[1] += usize::from(variant.animation.is_some());
+            variant.trail.as_mut()
+        });
+        palette.assign(artwork.trails.values_mut().chain(alternates));
         // These existing source controllers still need media/choreography
         // owners. Keep the omissions visible while the importer is a WIP.
         if deferred {
@@ -311,6 +285,8 @@ pub(crate) fn cook(
                             program,
                         })
                     },
+                    Ok,
+                    Ok,
                 )
             })
             .transpose()?;

@@ -65,18 +65,12 @@ impl CinematicFade {
     }
 
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.end_rate != 0 && self.intro_rate != Some(0),
-            "zero cinematic fade rate"
-        );
+        requirements!("zero cinematic fade rate" => self.end_rate != 0, self.intro_rate != Some(0));
         let mut end = 0;
         for flash in &self.flashes {
-            ensure!(
-                flash.start >= end
-                    && flash.start <= 36000
-                    && !flash.alpha.is_empty()
-                    && flash.alpha.len() <= 36000,
-                "invalid or overlapping cinematic flash"
+            requirements!("invalid or overlapping cinematic flash" =>
+                flash.start >= end, flash.start <= 36000, !flash.alpha.is_empty(),
+                flash.alpha.len() <= 36000
             );
             end = flash.start + flash.alpha.len() as u32;
             ensure!(end <= 36000, "cinematic flash exceeds track bounds");
@@ -129,12 +123,11 @@ impl<A> CinematicAudio<A> {
                 repeat,
                 ..
             } => {
-                ensure!(
-                    *pan <= 127
-                        && *volume <= 127
-                        && slot.is_none_or(|s| s <= 15)
-                        && (!*repeat || slot.is_some()),
-                    "invalid cinematic sound"
+                requirements!("invalid cinematic sound" =>
+                    *pan <= 127,
+                    *volume <= 127,
+                    slot.is_none_or(|s| s <= 15),
+                    (!*repeat || slot.is_some())
                 );
             }
             Self::Volume { slot, volume } => ensure!(
@@ -241,25 +234,20 @@ impl<A> CinematicPresentation<A> {
 
     pub fn validate_tracks(&self) -> Result<()> {
         self.fade.validate()?;
-        ensure!(
-            self.audio.len() <= 4096
-                && self.initial_audio.len() <= 32
-                && self.end_audio.len() <= 32,
-            "too many cinematic audio events"
-        );
-        ensure!(
-            self.audio
-                .windows(2)
-                .all(|events| (events[0].tick, !events[0].before_dialogue)
-                    <= (events[1].tick, !events[1].before_dialogue)),
-            "unordered cinematic audio events"
-        );
-        ensure!(
-            self.audio
-                .iter()
-                .all(|event| (1..=36000).contains(&event.tick)),
-            "invalid cinematic audio tick"
-        );
+        requirements! {
+            "too many cinematic audio events" =>
+                self.audio.len() <= 4096, self.initial_audio.len() <= 32,
+                self.end_audio.len() <= 32;
+            "unordered cinematic audio events" =>
+                self.audio
+                    .windows(2)
+                    .all(|events| (events[0].tick, !events[0].before_dialogue)
+                        <= (events[1].tick, !events[1].before_dialogue));
+            "invalid cinematic audio tick" =>
+                self.audio
+                    .iter()
+                    .all(|event| (1..=36000).contains(&event.tick));
+        }
         for action in self.actions() {
             action.validate()?;
         }
@@ -268,28 +256,25 @@ impl<A> CinematicPresentation<A> {
 
     pub fn validate(&self, actors: &BTreeMap<u8, Vec<ScenePart>>) -> Result<()> {
         self.validate_tracks()?;
-        ensure!(
-            self.actors.keys().all(|id| actors.contains_key(id)),
-            "cinematic settings refer to an absent actor"
+        requirements!("cinematic settings refer to an absent actor" =>
+            self.actors.keys().all(|id| actors.contains_key(id))
         );
         for (&id, track) in &self.actors {
             if let Some(opacity) = track.opacity {
-                ensure!(
-                    opacity.begin < opacity.end && opacity.end <= 36000,
-                    "invalid cinematic opacity window"
+                requirements!("invalid cinematic opacity window" =>
+                    opacity.begin < opacity.end, opacity.end <= 36000
                 );
             }
             let mut textures = BTreeSet::new();
             for uv in &track.uv {
                 let uv = &uv.animation;
                 uv.validate()?;
-                ensure!(
-                    uv.delay_ticks <= 36000
-                        && textures.insert(uv.texture)
-                        && actors[&id]
-                            .iter()
-                            .any(|part| uv.texture < part.textures.len()),
-                    "invalid or duplicate cinematic UV binding"
+                requirements!("invalid or duplicate cinematic UV binding" =>
+                    uv.delay_ticks <= 36000,
+                    textures.insert(uv.texture),
+                    actors[&id]
+                        .iter()
+                        .any(|part| uv.texture < part.textures.len())
                 );
             }
         }
@@ -305,13 +290,12 @@ mod tests {
     fn uv_clock_selection_preserves_continuous_phase_across_scene_entries() {
         let mut uv = CinematicUv {
             clock: CinematicClock::Presentation,
-            animation: TextureAnimation {
-                interpolation: crate::TextureInterpolation::Step,
-                texture: 0,
-                delay_ticks: 0,
-                loop_start: 0,
-                offsets: vec![[0., 0.], [0.25, 0.], [0.5, 0.], [0.75, 0.]],
-            },
+            animation: crate::check::stepped(
+                0,
+                0,
+                crate::TextureSequence::sampled([0., 0.25, 0.5, 0.75].map(|x| [x, 0.]).into())
+                    .unwrap(),
+            ),
         };
         assert_eq!(uv.offset(0, 7), [0.75, 0.]);
         assert_eq!(uv.offset(120, 7), [0.75, 0.]);
@@ -319,8 +303,7 @@ mod tests {
         uv.clock = CinematicClock::Scene;
         assert_eq!(uv.offset(1, 8), [0.25, 0.]);
         uv.animation.delay_ticks = 1;
-        assert_eq!(uv.offset(1, 8), [0., 0.]);
-        assert_eq!(uv.offset(2, 8), [0.25, 0.]);
+        crate::observe!(uv.offset(1, 8) => [0., 0.], uv.offset(2, 8) => [0.25, 0.]);
     }
 
     #[test]
@@ -345,30 +328,29 @@ mod tests {
             }],
         };
         fade.validate()?;
-        assert_eq!(
-            [298, 299, 300, 301, 302, 303].map(|tick| fade.sample(tick, 420)),
-            [
-                (0, false),
-                (127, true),
-                (255, true),
-                (255, true),
-                (127, true),
-                (0, false)
-            ]
-        );
-        assert_eq!(fade.sample(420, 420), (0, false));
-        assert_eq!(fade.sample(421, 420), (8, false));
-        assert_eq!(fade.sample(451, 420), (248, false));
-        assert_eq!(fade.sample(452, 420), (255, false));
+        // A four-frame white flash and the final black fade use the same timeline.
+        for (tick, alpha, white) in [
+            (298, 0, false),
+            (299, 127, true),
+            (300, 255, true),
+            (301, 255, true),
+            (302, 127, true),
+            (303, 0, false),
+            (420, 0, false),
+            (421, 8, false),
+            (451, 248, false),
+            (452, 255, false),
+        ] {
+            assert_eq!(fade.sample(tick, 420), (alpha, white), "tick {tick}");
+        }
         assert_eq!(fade.end_ticks(), 32);
         fade.white = true;
         fade.intro_rate = Some(4);
         fade.end_rate = 4;
-        assert_eq!(
-            [0, 1, 63, 64].map(|tick| fade.sample(tick, 1660)),
-            [(255, true), (251, true), (3, true), (0, true)]
+        crate::observe!("cinematic fade";
+            [0, 1, 63, 64].map(|tick| fade.sample(tick, 1660)) => [(255, true), (251, true), (3, true), (0, true)];
+            fade.end_ticks() => 64;
         );
-        assert_eq!(fade.end_ticks(), 64);
         fade.flashes.push(CinematicFlash {
             start: 302,
             white: false,
@@ -383,16 +365,17 @@ mod tests {
 
     #[test]
     fn audio_validation_retains_duplicates_but_rejects_ambiguous_order_and_slots() -> Result<()> {
+        let sound = |sound, repeat| CinematicAudio::Sound {
+            sound,
+            pan: 64,
+            volume: 127,
+            slot: None,
+            repeat,
+        };
         let event: CinematicAudioEvent<u16> = CinematicAudioEvent {
             tick: 50,
             before_dialogue: false,
-            action: CinematicAudio::Sound {
-                sound: 282,
-                pan: 64,
-                volume: 127,
-                slot: None,
-                repeat: false,
-            },
+            action: sound(282, false),
         };
         let mut presentation = CinematicPresentation {
             fog_color: None,
@@ -408,30 +391,24 @@ mod tests {
             actors: Default::default(),
         };
         presentation.validate(&BTreeMap::new())?;
-        assert_eq!(
-            presentation
-                .actions()
-                .filter_map(CinematicAudio::sound)
-                .copied()
-                .collect::<Vec<_>>(),
-            [282, 282]
-        );
-        presentation.audio[1].before_dialogue = true;
-        assert!(presentation.validate(&BTreeMap::new()).is_err());
-        presentation.audio[1].before_dialogue = false;
-        presentation.audio[1].tick = 49;
-        assert!(presentation.validate(&BTreeMap::new()).is_err());
+        let sounds = presentation
+            .actions()
+            .filter_map(CinematicAudio::sound)
+            .copied();
+        assert_eq!(sounds.collect::<Vec<_>>(), [282, 282]);
+        for (tick, before) in [(50, true), (49, false)] {
+            presentation.audio[1].before_dialogue = before;
+            presentation.audio[1].tick = tick;
+            assert!(
+                presentation.validate(&BTreeMap::new()).is_err(),
+                "tick {tick}, before {before}"
+            );
+        }
         presentation.audio[1].tick = 50;
-        presentation.initial_audio.push(CinematicAudio::Sound {
-            sound: 1,
-            pan: 64,
-            volume: 127,
-            slot: None,
-            repeat: true,
-        });
-        assert!(presentation.validate(&BTreeMap::new()).is_err());
-        presentation.initial_audio = vec![CinematicAudio::Stop { slot: 16 }];
-        assert!(presentation.validate(&BTreeMap::new()).is_err());
+        for action in [sound(1, true), CinematicAudio::Stop { slot: 16 }] {
+            presentation.initial_audio = vec![action];
+            assert!(presentation.validate(&BTreeMap::new()).is_err());
+        }
         Ok(())
     }
 }

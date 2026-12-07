@@ -21,8 +21,8 @@ pub use formations::{
 
 mod party;
 pub use party::{
-    AffinityVoice, Character, Finisher, FinisherCondition, FinisherTrigger, Normal, Party,
-    ProfileKey, SpecialGuard, Strategy,
+    AffinityVoice, CastReplacementTrigger, Character, Finisher, FinisherCondition, FinisherTrigger,
+    MartialTrigger, Normal, Party, ProfileKey, SpecialGuard, Strategy,
 };
 
 fn read_party(
@@ -49,17 +49,16 @@ pub use defense_document::DefenseSystem;
 pub mod unison;
 pub use unison::{MATCHING as UNISON_MATCHING, Member as UnisonMember, NativeMatching, Unison};
 
-#[path = "battle_rules/recoil.rs"]
-mod recoil_document;
-pub use recoil_document::{Impulse as RecoilImpulse, Recoil};
+/// Encounters share the complete startup catalogues. A transformed fighter
+/// changes only its encounter's party, Unison and learning tables.
 #[derive(Clone)]
 pub struct Captured {
-    pub party: profile::Table,
+    pub party: Arc<profile::Table>,
     pub defense: DefenseSystem,
-    pub unison: unison_runtime::Catalogue,
-    pub projectiles: projectile::Table,
-    pub recoil: recoil::Table,
-    pub techniques: crate::arte::Catalogue,
+    pub unison: Arc<unison_runtime::Catalogue>,
+    pub projectiles: Arc<projectile::Table>,
+    pub recoil: Arc<recoil::Table>,
+    pub techniques: Arc<crate::arte::Catalogue>,
 }
 
 /// A rule read records the source bytes for replay, but always returns the
@@ -80,14 +79,23 @@ pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result
         ensure!(!cancelled(), "battle rules preparation cancelled");
         snapshot.read(path, JSON_LIMIT)
     };
-    let techniques = crate::arte::Catalogue::from_library(&namespace)?;
+    let techniques = Arc::new(crate::arte::Catalogue::from_library(&namespace)?);
     read(ENEMY_AI)?;
     let result = Captured {
-        party: read_party(&namespace, &mut read)?,
+        party: Arc::new(read_party(&namespace, &mut read)?),
         defense: rule(&namespace, &mut read, defense::PATH)?,
-        unison: rule(&namespace, &mut read, unison_runtime::PATH)?,
-        projectiles: rule(&namespace, &mut read, projectile::PATH)?,
-        recoil: rule::<Recoil>(&namespace, read, recoil::PATH)?.prepare()?,
+        unison: {
+            read(unison_runtime::PATH)?;
+            namespace.document_arc(unison_runtime::PATH)?
+        },
+        projectiles: {
+            read(projectile::PATH)?;
+            namespace.document_arc(projectile::PATH)?
+        },
+        recoil: {
+            read(recoil::PATH)?;
+            namespace.document_arc(recoil::PATH)?
+        },
         techniques,
     };
     ensure!(!cancelled(), "battle rules preparation cancelled");
@@ -115,7 +123,7 @@ pub fn projectiles(files: &Files) -> Result<projectile::Table> {
     rule(library(files)?, |path| files.read(path), projectile::PATH)
 }
 pub fn recoil(files: &Files) -> Result<recoil::Table> {
-    rule::<Recoil>(library(files)?, |path| files.read(path), recoil::PATH)?.prepare()
+    rule(library(files)?, |path| files.read(path), recoil::PATH)
 }
 
 #[cfg(test)]

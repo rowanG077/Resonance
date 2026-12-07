@@ -6,129 +6,97 @@ use crate::{
     model_particle::ModelParticle,
     world::random,
 };
+use symphonia_constants::EmitterRecipe::{self, *};
 
+// Slots 4..7 initially supply a destination. Except for linear trails,
+// they expose the computed displacement once flight begins.
+scene_state! {
 #[derive(Debug, Clone)]
 pub(super) struct Moving {
-    pub target: [f32; 3],
+    recipe: EmitterRecipe = recipe,
+    args: [i32; 4],
+    target: [f32; 3],
+    texture: Option<(u32, u8)> = texture,
     pub velocity: Option<[f32; 3]>,
-    pub style: Style,
+    remaining: u32,
+    heading: f32,
 }
-
-#[derive(Debug, Clone)]
-pub(super) enum Style {
-    Linear(Template, i32),
-    Model(i32),
-    Charge {
-        palette: u16,
-        radius: i32,
-        updates: i32,
-        travelling: bool,
-    },
-    Fireball {
-        size: f32,
-        updates: i32,
-    },
-    Ray {
-        palette: u16,
-        size: f32,
-    },
-    Flight(Flight),
+pub(super) fn new(recipe: EmitterRecipe, texture: Option<(u32, u8)>) -> Self;
 }
-
-#[derive(Debug, Clone)]
-pub(super) struct Flight {
-    pub remaining: u32,
-    pub heading: f32,
-    pub appearance: Appearance,
-}
-
-#[derive(Debug, Clone)]
-pub(super) enum Appearance {
-    Charged { size: f32, fade: f32 },
-    Travel(Travel),
-}
-
-parameters! {
-    Travel {
-        0 => palette: i32 => PALETTE_INDEX,
-        1 => size: i32,
-        2 => burst_size: i32,
-        3 => fade: i32,
-    }
-    state { texture: Option<(u32, u8)>, afterimages: bool, }
-}
-impl Travel {
-    fn burst(&self, Visit { src, rng, out }: Visit<'_>) {
-        const PARTICLES: usize = 20;
-        for _ in 0..PARTICLES {
-            let direction = std::array::from_fn(|_| 50. - (random(rng) % 100) as f32);
-            let mut p = src.particle(self.palette as u16, 61);
-            p.velocity = normalized(direction).map(|v| v * 3.);
-            p.size = [self.burst_size as f32; 2];
-            p.rgba[3] = 200;
-            out.push(p);
-        }
-    }
-}
-
 impl Moving {
-    pub fn new(style: Style) -> Self {
-        Self {
-            target: [0.; 3],
-            velocity: None,
-            style,
-        }
+    pub(super) fn property(&mut self, slot: usize, value: Option<i32>) -> Result<i32, String> {
+        use super::native::*;
+        let rule: Rule = match (self.recipe, slot) {
+            (LinearTrail, 4..=6) => return setting!(self.target[slot - 4], value),
+            (_, 4..=6) => {
+                return setting!(
+                    self.velocity.as_mut().unwrap_or(&mut self.target)[slot - 4],
+                    value
+                );
+            }
+            (ModelTrail, 1) | (LinearTrail, 2) => NONNEGATIVE,
+            (Charge | Ray | LinearTrail | Travel | TravelWithAfterimages, 0) => PALETTE_INDEX,
+            (LinearTrail, 3) => SIGNED_SHORT,
+            (Charge | Fireball, 1) => POSITIVE,
+            (Charge, 2) => BOOL,
+            (LinearTrail | Ray, 1) | (ChargedTrail, 1 | 3) => FLOAT,
+            (Fireball, 0) => SIZE,
+            (Travel | TravelWithAfterimages, 1..=3) | (Charge, 3) => Ok,
+            _ => return Ok(0),
+        };
+        setting!(self.args[slot], value, rule)
     }
 
-    pub fn step(
+    pub(super) fn step(
         &mut self,
-        visit: Visit<'_>,
+        visit: Visit<'_, '_>,
         actor: &mut Actor,
         phase: &mut u8,
     ) -> Result<(), String> {
-        use Style::*;
         let src = visit.src;
         let delta = || std::array::from_fn(|i| self.target[i] - src.center[i]);
-        let updates = match &mut self.style {
-            Flight(flight) => {
-                return flight.step(visit, actor, phase, self.target, &mut self.velocity);
+        let updates = match self.recipe {
+            Travel | TravelWithAfterimages | ChargedTrail => {
+                return self.flight(visit, actor, phase);
             }
-            Ray { palette, size } => {
+            Ray => {
                 let velocity = self
                     .velocity
                     .get_or_insert_with(|| normalized(delta()).map(|v| v * src.speed));
-                ray(visit, *palette, *size);
+                ray(visit, self.args[0] as u16, self.args[1] as f32);
                 actor.position = translated(src.center, *velocity);
                 *phase = 1;
                 return Ok(());
             }
-            Linear(_, _) if *phase >= 2 => return Ok(()),
-            Fireball { updates, .. } if *phase >= 2 || *updates == 0 => return Ok(()),
-            Linear(_, n) | Model(n) | Charge { updates: n, .. } | Fireball { updates: n, .. } => n,
+            LinearTrail | Fireball if *phase >= 2 => return Ok(()),
+            Fireball if self.args[1] == 0 => return Ok(()),
+            LinearTrail => &mut self.args[2],
+            ModelTrail | Charge | Fireball => &mut self.args[1],
+            _ => unreachable!("not a straight path"),
         };
         let velocity = *self
             .velocity
             .get_or_insert_with(|| delta().map(|d| d / (*updates).max(1) as f32));
         // Sprite trails draw at the old location. Model trails include the final
         // move even when the last visible sample was already published.
-        let moves = *updates >= 0;
-        if moves {
+        if *updates >= 0 {
             *updates -= 1;
-        }
-        let remaining = *updates;
-        if moves {
-            let from = match self.style {
-                Linear(..) | Model(_) => src.center,
+            let from = match self.recipe {
+                LinearTrail | ModelTrail => src.center,
                 _ => actor.position,
             };
             actor.position = translated(from, velocity);
         }
-        let finished = match &self.style {
-            Linear(sprite, _) => {
-                visit.out.push(src.stamp(sprite));
+        let remaining = *updates;
+        let finished = match self.recipe {
+            LinearTrail => {
+                let [color, diameter, _, rate] = self.args;
+                let mut p = src.glow(color as u16, 61, diameter as f32, 255, rate as f32);
+                p.size_delta = -0.75;
+                visit.out.push(p);
                 remaining < 0
             }
-            Model(_) if *phase < 2 => {
+            ModelTrail if *phase < 2 => {
                 if let Some(resource) = actor.resource {
                     visit.out.push_model(ModelParticle::streak(
                         resource,
@@ -138,18 +106,20 @@ impl Moving {
                 }
                 remaining <= 0
             }
-            Fireball { size, .. } => {
-                fireball(visit, actor.position, *size);
+            Fireball => {
+                fireball(visit, actor.position, self.args[0] as f32);
                 remaining == 0
             }
-            Charge {
-                palette,
-                radius,
-                travelling,
-                ..
-            } if *phase < 2 => {
-                charge(visit, actor.position, *palette, *radius, *travelling);
-                *travelling && remaining <= 0
+            Charge if *phase < 2 => {
+                let [palette, _, travelling, radius] = self.args;
+                charge(
+                    visit,
+                    actor.position,
+                    palette as u16,
+                    radius,
+                    travelling != 0,
+                );
+                travelling != 0 && remaining <= 0
             }
             _ => return Ok(()),
         };
@@ -162,7 +132,7 @@ fn translated(position: [f32; 3], velocity: [f32; 3]) -> [f32; 3] {
     std::array::from_fn(|i| position[i] + velocity[i])
 }
 
-fn ray(Visit { src, rng, out }: Visit<'_>, color: u16, size: f32) {
+fn ray(Visit { src, rng, out }: Visit<'_, '_>, color: u16, size: f32) {
     let mut glow = src.glow(color, 61, size, 255, -10.);
     glow.field_fog = false;
     glow.size_delta = -0.75;
@@ -170,15 +140,14 @@ fn ray(Visit { src, rng, out }: Visit<'_>, color: u16, size: f32) {
     out.push(glow.clone());
     glow.recipe = ELECTRIC_ARC_SPRITE;
     glow.size = [size * 0.75; 2];
-    glow.position = src.center.map(|v| v + 15. - (random(rng) % 30) as f32);
-    glow.angular_velocity[2] = signed(rng, 100.);
+    glow.position = src.center.map(|v| v + 15. - rng.sample(30));
+    glow.angular_velocity[2] = rng.signed(100.);
     out.push(glow);
 }
 
-fn fireball(Visit { src, rng, out }: Visit<'_>, position: [f32; 3], size: f32) {
+fn fireball(Visit { rng, out, .. }: Visit<'_, '_>, position: [f32; 3], size: f32) {
     out.push(BillboardEffect {
         recipe: crate::effect::STATION_GLOW_SPRITE,
-        born: src.born,
         lifetime: 2,
         position,
         size: [size * 0.4; 2],
@@ -191,13 +160,12 @@ fn fireball(Visit { src, rng, out }: Visit<'_>, position: [f32; 3], size: f32) {
         } else {
             32
         };
-        let position = position.map(|v| v + 10. - (random(rng) % 21) as f32);
-        let diameter = size + (random(rng) % 16) as f32;
-        let angle = (random(rng) % 360) as f32;
+        let position = position.map(|v| v + 10. - rng.sample(21));
+        let diameter = size + rng.sample(16);
+        let angle = rng.sample(360);
         out.push(BillboardEffect {
             recipe: crate::effect::GLOW_SPRITE,
             blend: Some(Blend::Additive),
-            born: src.born,
             lifetime: 59,
             position,
             size: [diameter; 2],
@@ -209,7 +177,7 @@ fn fireball(Visit { src, rng, out }: Visit<'_>, position: [f32; 3], size: f32) {
     }
 }
 
-fn charge(visit: Visit<'_>, position: [f32; 3], color: u16, radius: i32, travelling: bool) {
+fn charge(visit: Visit<'_, '_>, position: [f32; 3], color: u16, radius: i32, travelling: bool) {
     let Visit { src, rng, out } = visit;
     let even = src.clock.is_multiple_of(2);
     let spin = if even { -3. } else { 3. };
@@ -231,40 +199,41 @@ fn charge(visit: Visit<'_>, position: [f32; 3], color: u16, radius: i32, travell
         let mut p = crate::effect::emission::electric(rng, recipe, size as f32, life, alpha, spin);
         p.palette = palette;
         p.owner = (!travelling).then_some(src.owner);
-        p.born = src.born;
         p.position = position;
         out.push(p);
     }
 }
 
-impl Flight {
-    pub fn style(appearance: Appearance) -> Style {
-        Style::Flight(Self {
-            remaining: 0,
-            heading: 0.,
-            appearance,
-        })
+impl Moving {
+    fn burst(&self, Visit { src, rng, out }: Visit<'_, '_>) {
+        const PARTICLES: usize = 20;
+        for _ in 0..PARTICLES {
+            let direction = std::array::from_fn(|_| 50. - rng.sample(100));
+            let mut p = src.particle(self.args[0] as u16, 61);
+            p.velocity = normalized(direction).map(|v| v * 3.);
+            p.size = [self.args[2] as f32; 2];
+            p.rgba[3] = 200;
+            out.push(p);
+        }
     }
-    fn step(
+
+    fn flight(
         &mut self,
-        visit: Visit<'_>,
+        Visit { src, rng, out }: Visit<'_, '_>,
         actor: &mut Actor,
         phase: &mut u8,
-        target: [f32; 3],
-        velocity: &mut Option<[f32; 3]>,
     ) -> Result<(), String> {
-        use Appearance::*;
-        let Visit { src, rng, out } = visit;
-        let charging = matches!(self.appearance, Charged { .. });
+        let charging = self.recipe == ChargedTrail;
+        let afterimages = self.recipe == TravelWithAfterimages;
         if *phase >= 3 {
             return Ok(());
         }
         if charging && *phase == 0 {
-            let mut glow = src.particle(palette(108, rng), 87);
-            glow.size = [(10 + random(rng) % 10) as f32; 2];
-            glow.angular_velocity[2] = signed(rng, 3.);
+            let mut glow = src.particle(rng.palette(108), 87);
+            glow.size = [10. + rng.sample(10); 2];
+            glow.angular_velocity[2] = rng.signed(3.);
             glow.blend = Some(Blend::Subtractive);
-            let dir = random_rotation([1.; 3], rng);
+            let dir = rng.tumble([1.; 3]);
             glow.position = std::array::from_fn(|i| src.center[i] + dir[i] * 100.);
             glow.velocity = normalized(dir).map(|v| -v * 2.);
             out.push(glow);
@@ -278,44 +247,42 @@ impl Flight {
             }
             .into());
         }
-        let launching = velocity.is_none();
-        let velocity = *velocity.get_or_insert_with(|| {
-            let delta = std::array::from_fn(|i| target[i] - src.center[i]);
+        let launching = self.velocity.is_none();
+        let velocity = *self.velocity.get_or_insert_with(|| {
+            let delta = std::array::from_fn(|i| self.target[i] - src.center[i]);
             let (velocity, remaining) = travel(delta, src.speed);
             self.remaining = remaining;
             self.heading = delta[0].atan2(-delta[1]).to_degrees();
             velocity
         });
         let arrived = self.remaining == 0;
-        let glow = match &self.appearance {
-            Charged { size, fade } => {
-                let mut p = src.glow(palette(108, rng), 61, *size, 255, *fade);
-                p.size_delta = -10.;
-                p.blend = Some(Blend::Subtractive);
-                p
+        let [color, size, _, fade] = self.args;
+        let glow = if charging {
+            let mut p = src.glow(rng.palette(108), 61, size as f32, 255, fade as f32);
+            p.size_delta = -10.;
+            p.blend = Some(Blend::Subtractive);
+            p
+        } else {
+            if launching && afterimages {
+                self.burst(Visit { src, rng, out });
             }
-            Travel(trail) => {
-                if launching && trail.afterimages {
-                    trail.burst(Visit { src, rng, out });
-                }
-                let color = if !trail.afterimages && (105..=108).contains(&trail.palette) {
-                    palette(trail.palette, rng)
-                } else {
-                    trail.palette as u16
-                };
-                let mut p = src.glow(color, 61, trail.size as f32, 255, trail.fade as f32);
-                p.position = actor.position;
-                p.size_delta = -0.75;
-                p
-            }
+            let color = if !afterimages && (105..=108).contains(&color) {
+                rng.palette(color)
+            } else {
+                color as u16
+            };
+            let mut p = src.glow(color, 61, size as f32, 255, fade as f32);
+            p.position = actor.position;
+            p.size_delta = -0.75;
+            p
         };
         let from = glow.position;
         out.push(glow);
         if !arrived {
             actor.position = translated(from, velocity);
         }
-        if let Travel(trail) = &self.appearance {
-            if trail.afterimages
+        if !charging {
+            if afterimages
                 && self.remaining.is_multiple_of(3)
                 && let Some(resource) = actor.resource
             {
@@ -326,15 +293,10 @@ impl Flight {
                 ));
             }
             if arrived {
-                if trail.afterimages {
-                    trail.burst(Visit { src, rng, out });
-                } else if let Some(texture) = trail.texture {
-                    out.push(arrival_flash(
-                        actor.position,
-                        src.born,
-                        -self.heading,
-                        texture,
-                    ));
+                if afterimages {
+                    self.burst(Visit { src, rng, out });
+                } else if let Some(texture) = self.texture {
+                    out.push(arrival_flash(actor.position, -self.heading, texture));
                 }
             }
         }

@@ -59,73 +59,58 @@ pub(super) fn test_clip(
     rate: u32,
     channels: usize,
 ) -> Clip {
-    let pcm: Arc<[i16]> = samples.into_iter().collect();
+    let pcm = samples.into_iter().collect::<Vec<_>>();
+    let format = Format {
+        frames: pcm.len().checked_div(channels).unwrap_or_default() as u32,
+        sample_rate: rate,
+        channels: channels as u16,
+    };
     Clip {
-        samples: pcm.len(),
         bytes: Arc::from([]),
-        pcm,
+        page: Arc::new(Page::resident(format, pcm)),
         rate,
-        channels,
     }
 }
 pub(crate) fn test_score() -> Arc<PreparedEffect> {
-    let (resources, score, tables) = score_data(1);
-    Arc::new(
-        Loaded::new(resources, score, tables, [FIELD_REVERB; 2])
-            .unwrap()
-            .into(),
-    )
+    Arc::new(score_data(1, [FIELD_REVERB; 2]).load().into())
 }
 pub(crate) fn test_music_key(id: i16) -> music_resource::Key {
     music_resource::Key::new(format!("audio/music/test-{id}")).unwrap()
 }
-pub(crate) fn test_insert_music(
-    assets: &mut Assets,
-    id: i16,
-    recording: Arc<crate::audio::Recording>,
-    reverb: Option<[f32; 5]>,
-) {
-    let key = test_music_key(id);
-    test_bind(&mut assets.bindings.music, id as u32, key.clone());
-    assets.named_music.insert(
-        key.clone(),
-        MusicSource {
-            key,
-            recording,
-            reverb,
-        },
-    );
-}
+impl Assets {
+    pub(crate) fn add_music(
+        &mut self,
+        id: i16,
+        recording: Arc<crate::audio::Recording>,
+        reverb: Option<[f32; 5]>,
+    ) {
+        let key = test_music_key(id);
+        self.bindings.music.replace_for_test(id as u32, key.clone());
+        self.named_music.insert(
+            key.clone(),
+            MusicSource {
+                key,
+                recording,
+                reverb,
+            },
+        );
+    }
 
-fn test_bind<T: resonance_content::resources::Resource>(
-    bindings: &mut resonance_content::resources::NativeBindings<T>,
-    id: u32,
-    key: resonance_content::resources::Key<T>,
-) {
-    *bindings = resonance_content::resources::NativeBindings::new(
-        bindings
-            .iter()
-            .filter(|(original, _)| *original != id)
-            .map(|(id, key)| (id, key.clone()))
-            .chain([(id, key)]),
-    )
-    .unwrap();
-}
+    pub(super) fn add_sound(&mut self, id: i16, source: Arc<PreparedEffect>) {
+        let key =
+            resonance_content::sound::Key::new(format!("audio/sounds/test-sound-{id}")).unwrap();
+        self.bindings
+            .sounds
+            .replace_for_test(id as u32, key.clone());
+        self.named_sounds.insert(key, PreparedSound::Score(source));
+    }
 
-pub(super) fn test_insert_sound(assets: &mut Assets, id: i16, source: Arc<PreparedEffect>) {
-    let key = resonance_content::sound::Key::new(format!("audio/sounds/test-sound-{id}")).unwrap();
-    test_bind(&mut assets.bindings.sounds, id as u32, key.clone());
-    assets
-        .named_sounds
-        .insert(key, PreparedSound::Score(source));
-}
-
-pub(super) fn test_insert_voice(assets: &mut Assets, id: u32, source: Arc<Clip>) {
-    let key = resonance_content::sound::Key::new(format!("audio/sounds/test-voice-{id}")).unwrap();
-    test_bind(&mut assets.bindings.voices, id, key.clone());
-    assets
-        .named_sounds
-        .insert(key, PreparedSound::Stream(source));
+    pub(super) fn add_voice(&mut self, id: u32, source: Arc<Clip>) {
+        let key =
+            resonance_content::sound::Key::new(format!("audio/sounds/test-voice-{id}")).unwrap();
+        self.bindings.voices.replace_for_test(id, key.clone());
+        self.named_sounds.insert(key, PreparedSound::Stream(source));
+    }
 }
 
 pub(super) use crate::audio::fixtures::test_music;
@@ -292,7 +277,7 @@ impl Frames {
 pub(super) fn voice_assets(diagnostics: Diagnostics, samples: usize) -> Assets {
     let mut assets = synthetic_assets();
     assets.diagnostics = diagnostics;
-    test_insert_voice(&mut assets, 7, recorded_voice(vec![16384; samples], 1));
+    assets.add_voice(7, recorded_voice(vec![16384; samples], 1));
     assets
 }
 
@@ -328,17 +313,7 @@ pub(super) fn sound_key(id: u32) -> sound::Key {
     sound::Key::new(format!("audio/sounds/{name}")).unwrap()
 }
 
-pub(super) fn speech(
-    ids: impl IntoIterator<Item = u32>,
-    sample_rate: Option<u32>,
-) -> document::Speech {
-    document::Speech {
-        ids: ids.into_iter().map(sound_key).collect(),
-        sample_rate,
-    }
-}
-
-impl Package {
+impl Overlay {
     pub(super) fn define_song(
         &self,
         name: &str,
@@ -353,6 +328,12 @@ impl Package {
         Ok(key)
     }
 
+    pub(super) fn voice(&self, id: u32, source: impl serde::Serialize) -> Result<()> {
+        self.save(
+            sound_key(id).entry_path(),
+            json!({"kind":"voice","source":source}),
+        )
+    }
     pub(super) fn bind_voices<const N: usize>(&self, ids: [u32; N]) -> Result<()> {
         self.save(
             document::SPEECH,
@@ -361,11 +342,13 @@ impl Package {
     }
 }
 
-pub(super) fn fixture() -> Result<Package> {
-    let root = Package::base()?;
-    let program = crate::audio::fixtures::program("audio/instruments/test.flac");
+pub(super) const INSTRUMENT: &str = "audio/instruments/test.flac";
+pub(super) const FIRST_LINE: &str = "audio/speech/archive-a/line.flac";
+
+pub(super) fn fixture() -> Result<Overlay> {
+    let root = Overlay::base()?;
+    let program = crate::audio::fixtures::program(INSTRUMENT);
     root.effect("audio/sounds/test-cue", &program)?;
-    root.save(resonance_audio::effect::recipe::TABLES, &program.tables)?;
     let music = root.define_song("test-song", None)?;
     root.save(document::MUSIC, &BTreeMap::from([(7, music.clone())]))?;
     root.save(document::EFFECTS, &BTreeMap::from([(3, sound_key(3))]))?;
@@ -373,15 +356,13 @@ pub(super) fn fixture() -> Result<Package> {
     for (id, name, sample) in [(65543, "archive-a", 12000), (131079, "archive-b", 6000)] {
         let path = format!("audio/speech/{name}/line.flac");
         root.mono(&path, &[sample], RATE)?;
-        root.save(
-            &sound_key(id).entry_path(),
-            &json!({"kind":"voice","source":path}),
-        )?;
+        root.voice(id, path)?;
     }
     let choices = document::Definition {
         music: [music].into(),
         effects: [sound_key(3)].into(),
-        speech: vec![speech([65543], Some(32028)), speech([131079], None)],
+        speech: [sound_key(131079)].into(),
+        speech_rates: [(sound_key(65543), 32028)].into(),
         ..Default::default()
     };
     root.save("bindings/fields.jsonc", &json!({"330":"fields/iselia"}))?;
@@ -393,18 +374,10 @@ pub(super) fn fixture() -> Result<Package> {
             "actors":"fields/iselia/actors.jsonc", "audio":choices, "movies":[]
         }),
     )?;
-    let linear: Vec<_> = (0..128).map(|value| value as f32 / 127.).collect();
-    root.save(resonance_content::field_audio::mix::PATH,&json!({
-        "reverbs": {
-            "field":{"coloration":0.5,"mix":0.5,"decay_seconds":1.,"damping":0.5,"predelay_seconds":0.},
-            "battle":{"coloration":0.5,"mix":0.5,"decay_seconds":2.,"damping":0.5,"predelay_seconds":0.}
-        },
-        "field_reverbs":{"auxiliary_a":"field","auxiliary_b":"field"},
-        "battle_reverbs":{"auxiliary_a":"battle","auxiliary_b":"field"},
-        "voice_gains":linear, "music_gains":linear
-    }))?;
+    let battle = [[0.5, 0.5, 2., 0.5, 0.], FIELD_REVERB];
+    root.audio_tables([FIELD_REVERB; 2], battle)?;
     root.looped("audio/music/test-song.flac", &[16384; 128], RATE)?;
-    root.mono("audio/instruments/test.flac", &[16384], RATE)?;
+    root.mono(INSTRUMENT, &[16384], RATE)?;
     Ok(root)
 }
 
@@ -432,13 +405,23 @@ impl Cache {
 
 impl Assets {
     pub(super) fn counts(&self) -> (usize, usize, usize) {
-        let sounds = self.named_sounds.values();
-        let scores = sounds
-            .clone()
-            .filter(|sound| sound.effect().is_some())
+        let scores = self
+            .named_sounds
+            .values()
+            .filter(|s| s.effect().is_some())
             .count();
-        let voices = sounds.filter(|sound| sound.clip().is_some()).count();
-        (self.named_music.len(), scores, voices)
+        (
+            self.named_music.len(),
+            scores,
+            self.named_sounds.len() - scores,
+        )
+    }
+
+    pub(super) fn voice_rates(&self) -> Result<Vec<(sound::Key, u32)>> {
+        self.named_sounds
+            .iter()
+            .map(|(key, sound)| Ok((key.clone(), sound.clip().context("expected voice")?.rate)))
+            .collect()
     }
 
     pub(super) fn song(&self) -> &Arc<crate::audio::Recording> {
@@ -450,7 +433,7 @@ impl Assets {
             .native_sound(3)?
             .program()
             .context("missing instrument")?;
-        Ok(&program.resources().samples[&1])
+        Ok(&program.resources().samples[&2])
     }
 
     #[track_caller]
@@ -461,11 +444,11 @@ impl Assets {
             (rate, expected.len()),
             "voice {id}"
         );
-        assert_eq!(voice.pcm.as_ref(), expected, "voice {id}");
+        assert_eq!(voice.page.pcm.as_slice(), expected, "voice {id}");
     }
 }
 
-impl Package {
+impl Overlay {
     /// Reopen the namespace on each call, but keep the caller's playback cache.
     pub(super) fn field(&self, cache: &mut Cache) -> Result<Arc<Assets>> {
         cache.capture_fixture(&mut self.library()?.snapshot())

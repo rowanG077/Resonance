@@ -7,21 +7,11 @@ use crate::{
     },
 };
 use resonance_content::battle_projectile::ProjectileTurn;
+use resonance_content::observe;
 
 impl ProjectileFrame {
     pub(crate) fn fixture(position: [f32; 3], heading: f32) -> Self {
-        Self {
-            id: ProjectileId(1),
-            owner: ActorId(0),
-            target: ActorId(1),
-            position,
-            velocity: [0.; 3],
-            heading,
-            age: 0,
-            contact_active: false,
-            disarmed: false,
-            shadow: None,
-        }
+        Self::new(ProjectileId(1), ActorId(0), ActorId(1), position, heading)
     }
 }
 
@@ -262,10 +252,9 @@ fn launch_policy_samples_target_or_bones_once_and_retains_actor_offset() -> Resu
         let projectile = battle.projectiles.get_mut(&id).unwrap();
         let position = projectile.frame.position;
         projectile.step()?;
-        assert_eq!(projectile.velocity, direction);
-        assert_eq!(
-            projectile.frame.position,
-            std::array::from_fn(|i| position[i] + direction[i] * 30.)
+        observe!(
+            projectile.velocity => direction,
+            projectile.frame.position => std::array::from_fn(|i| position[i] + direction[i] * 30.),
         );
     }
     Ok(())
@@ -297,8 +286,7 @@ fn velocity_reset_runs_after_motion_without_stopping_acceleration() -> Result<()
         |shot, &steps| {
             shot.fly(steps)?;
             if steps == 3 {
-                assert_eq!(shot.frame.heading, 90.);
-                assert!(shot.frame.contact_active && !shot.retiring);
+                observe!(shot.frame.heading => 90., shot.frame.contact_active && !shot.retiring);
             }
             Ok((shot.frame.position, shot.velocity))
         },
@@ -350,8 +338,7 @@ fn water_blade_brakes_then_turns_once_and_accelerates_beyond_the_arena() -> Resu
     assert_eq!(projectile.frame.position[1], 35.);
     let heading = projectile.velocity;
     projectile.target_point = [-1200., 0., 0.];
-    assert!((projectile.travel()? - 0.5).abs() < 0.001);
-    assert_eq!(projectile.velocity, heading);
+    observe!((projectile.travel()? - 0.5).abs() < 0.001, projectile.velocity => heading);
     projectile.fly(89)?;
     assert!(projectile.frame.position[0] > 2200.);
     assert!(!projectile.retiring);
@@ -429,13 +416,10 @@ fn feather_trajectory_matches_the_observed_launch_turn_and_ground_exit() -> Resu
     projectile.frame.heading = 90.00002;
     projectile.target_point = [-126.93901, 50., 45.05799];
     let cues = projectile.initialize_seeded(0)?;
-    let launch_direction = cues
-        .iter()
-        .find_map(|cue| match cue {
-            Cue::ProjectileStarted { velocity, .. } => Some(*velocity),
-            _ => None,
-        })
-        .unwrap();
+    let launch_direction =
+        crate::tests::cue_values!(cues, Cue::ProjectileStarted {velocity, ..} => *velocity)
+            .next()
+            .unwrap();
     assert_vector_within(launch_direction, [0.5, -0.2, 0.3], 0.000001);
     // Observed positions after 1, 2, 10 and 23 movements, including the turn past the target.
     let anchors = [
@@ -477,7 +461,7 @@ fn hit_limits_count_contacts_independently_of_cooldown_and_never_reset() {
         for limit in [0, 1, 3] {
             let mut contact = contact_projectile(false, true).contact.unwrap();
             contact.hit.element = crate::HitElement::Inherited;
-            contact.cooldown = cooldown;
+            contact.hit.cooldown = cooldown;
             contact.repeat_limit = limit;
             contact.radius = 1.;
             contact.height = 1.;
@@ -511,8 +495,7 @@ fn hit_limits_count_contacts_independently_of_cooldown_and_never_reset() {
             }
             for _ in 0..=u16::from(u8::MAX) + 1 {
                 projectile.step().unwrap();
-                assert!(!projectile.retiring);
-                assert_eq!(projectile.can_hit(target), limit == 0);
+                observe!(!projectile.retiring, projectile.can_hit(target) => limit == 0);
             }
         }
     }

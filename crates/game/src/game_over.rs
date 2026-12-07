@@ -111,84 +111,59 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::field::tests::press;
+    use resonance_events::input::Button::{Accept, Cancel, Start};
+
     #[test]
     fn entry_navigation_confirmation_and_both_routes_complete() {
-        for choice in 0..2 {
+        let accept = |y| FieldInput {
+            direction: [0., y],
+            ..press(Accept)
+        };
+        for (choice, destination) in [Destination::Load, Destination::Title]
+            .into_iter()
+            .enumerate()
+        {
             let mut screen = Screen::default();
-            assert_eq!(
-                [0., 0.5, 1.].map(|t| screen.fade_alpha(t)),
-                [255., 251., 247.]
+            let fade = [0., 0.5, 1.].map(|t| screen.fade_alpha(t));
+            assert_eq!(fade, [255., 251., 247.]);
+            let first = screen.step(accept(choice as f32), 1);
+            observe!("entry";
+                screen.selected => choice;
+                screen.alpha => 247;
+                first.destination.is_none();
             );
-            let first = screen.step(
-                FieldInput {
-                    pressed_buttons: [resonance_events::input::Button::Accept].into(),
-                    direction: [0., choice as f32],
-                    ..Default::default()
-                },
-                1,
-            );
-            assert_eq!(screen.selected, choice);
-            assert_eq!(screen.alpha, 247);
-            assert!(first.destination.is_none());
             for phase in 2..32 {
                 screen.step(FieldInput::default(), phase);
             }
-            let confirming = screen.step(
-                FieldInput {
-                    pressed_buttons: [resonance_events::input::Button::Accept].into(),
-                    ..Default::default()
-                },
-                32,
+            let confirming = screen.step(accept(0.), 32);
+            observe!("confirmed";
+                confirming.cue => Some(Cue::Confirm);
+                screen.alpha => 1;
+                screen.fade_alpha(0.5) => 5.;
             );
-            assert_eq!(confirming.cue, Some(Cue::Confirm));
-            assert_eq!(screen.alpha, 1);
-            assert_eq!(screen.fade_alpha(0.5), 5.);
             for phase in 33..64 {
-                assert!(
-                    screen
-                        .step(
-                            FieldInput {
-                                pressed_buttons: [resonance_events::input::Button::Accept].into(),
-                                direction: [0., 1.],
-                                ..Default::default()
-                            },
-                            phase
-                        )
-                        .destination
-                        .is_none()
-                );
-                assert_eq!(screen.selected, choice);
+                let frame = screen.step(accept(1.), phase);
+                assert!(frame.destination.is_none(), "phase {phase}");
+                assert_eq!(screen.selected, choice, "phase {phase}");
             }
             assert_eq!(screen.fade_alpha(0.5), 252.);
-            assert_eq!(
-                screen.step(FieldInput::default(), 64).destination,
-                Some(if choice == 0 {
-                    Destination::Load
-                } else {
-                    Destination::Title
-                })
-            );
+            let final_frame = screen.step(FieldInput::default(), 64);
+            assert_eq!(final_frame.destination, Some(destination));
         }
     }
+
     #[test]
     fn cancel_and_start_do_not_confirm() {
         let mut screen = Screen::default();
+        let input = FieldInput {
+            pressed_buttons: [Cancel, Start].into(),
+            ..Default::default()
+        };
         for phase in 0..100 {
             assert!(
-                screen
-                    .step(
-                        FieldInput {
-                            pressed_buttons: [
-                                resonance_events::input::Button::Cancel,
-                                resonance_events::input::Button::Start
-                            ]
-                            .into(),
-                            ..Default::default()
-                        },
-                        phase
-                    )
-                    .destination
-                    .is_none()
+                screen.step(input, phase).destination.is_none(),
+                "phase {phase}"
             );
         }
         assert_eq!(screen.alpha, 0);

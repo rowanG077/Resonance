@@ -84,21 +84,16 @@ pub fn fixture() -> Shop {
 impl Shop {
     pub fn validate(&self) -> Result<()> {
         let benefits: BTreeSet<_> = self.options.iter().map(|p| p.benefit).collect();
-        ensure!(
-            self.options.len() == Benefit::ALL.len() && benefits.len() == Benefit::ALL.len(),
-            "incomplete Grade Shop"
+        requirements!("incomplete Grade Shop" =>
+            self.options.len() == Benefit::ALL.len(), benefits.len() == Benefit::ALL.len()
         );
         for option in &self.options {
-            ensure!(
-                !option.name.is_empty()
-                    && !option.description.is_empty()
-                    && option.price <= MAX_GRADE / UNITS_PER_GRADE,
-                "invalid Grade Shop purchase"
-            );
-            ensure!(
-                !option.excludes.contains(&option.benefit),
-                "Grade Shop purchase excludes itself"
-            );
+            requirements! {
+                "invalid Grade Shop purchase" =>
+                    !option.name.is_empty(), !option.description.is_empty(),
+                    option.price <= MAX_GRADE / UNITS_PER_GRADE;
+                "Grade Shop purchase excludes itself" => !option.excludes.contains(&option.benefit);
+            }
         }
         for label in LABELS {
             ensure!(
@@ -116,9 +111,8 @@ impl Shop {
                 .iter()
                 .find(|p| p.benefit == *benefit)
                 .ok_or_else(|| anyhow::anyhow!("Grade Shop purchase is missing"))?;
-            ensure!(
-                option.excludes.iter().all(|b| !selected.contains(b)),
-                "conflicting Grade Shop purchases"
+            requirements!("conflicting Grade Shop purchases" =>
+                option.excludes.iter().all(|b| !selected.contains(b))
             );
             total = total
                 .checked_add(option.price * UNITS_PER_GRADE)

@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::observe;
 
 #[test]
 fn entry_voice_gets_a_deadline_when_its_recording_is_ready() {
@@ -6,7 +7,7 @@ fn entry_voice_gets_a_deadline_when_its_recording_is_ready() {
     let mut world = resonance_events::GameWorld::default();
     let mut bank = Assets::silent(Diagnostics::new(true));
     let id = 0x10007;
-    test_insert_voice(&mut bank, id, Arc::new(test_clip([0; 32], RATE, 1)));
+    bank.add_voice(id, Arc::new(test_clip([0; 32], RATE, 1)));
     let named = ScriptValue::Asset(AssetReference {
         family: "sound".into(),
         key: bank.bindings.voices.find(id).unwrap().as_str().into(),
@@ -47,14 +48,11 @@ fn shared_voice_loader_preserves_native_pcm_and_uses_the_playback_clock() -> Res
         Arc::ptr_eq(&clip.bytes, &bytes),
         "Keep the selected FLAC source for the speech cache"
     );
-    assert_eq!(
-        (0..clip.sample_count())
-            .map(|i| clip.value(i))
-            .collect::<Vec<_>>(),
-        pcm
+    observe!(
+        (0..clip.sample_count()).map(|i| clip.value(i)).collect::<Vec<_>>() => pcm,
+        clip.rate => 32028,
+        clip.channels() => 1,
     );
-    assert_eq!(clip.rate, 32028);
-    assert_eq!(clip.channels, 1);
     assert!(
         Clip::prepare(wave(32028)?.into(), &voice).is_err(),
         "relabelled FLAC files must be recooked"

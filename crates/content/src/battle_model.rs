@@ -13,13 +13,8 @@ pub enum Attachment {
     Nonvisual,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Weapon {
-    pub parts: BTreeMap<u8, ModelPart>,
-    pub trails: BTreeMap<u8, Trail>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
-}
+/// The same inventory of layers and trails is used after joint names are resolved.
+pub type Weapon = document::WeaponDefinition<ModelPart, Trail>;
 
 mod controls;
 pub use controls::*;
@@ -33,42 +28,8 @@ pub struct ModelPart {
     pub layers: Vec<crate::model_preview::PreviewPart>,
 }
 
-/// A costume's body and independent battle motion bank. Party
-/// statistics and actor templates have their existing session/table owners.
-#[derive(Debug, Clone, Serialize)]
-pub struct Party {
-    /// Explicit empty entries in the authored body animation table.
-    #[serde(default)]
-    pub null_motions: BTreeSet<u16>,
-    pub body: Rig,
-    pub parts: Vec<crate::ScenePart>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wings: Option<crate::ScenePart>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub weapon_prop: Option<document::WeaponProp>,
-}
-
-/// Optional body and carried artwork. Enemy gameplay has its own definition.
-#[derive(Debug, Clone, Serialize)]
-pub struct Enemy {
-    /// A separately animated body component, sharing the actor's action clock.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secondary_body: Option<SecondaryBody>,
-    /// Formation-selected vertical atlas rows on the primary body.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub body_variant: Option<crate::AtlasChannel>,
-    /// Persistent models declared independently of carried weapons and effect inventory.
-    pub attached_models: Vec<AttachedModel>,
-    /// Native carried model slots, independently visible and sampled.
-    pub attachments: BTreeMap<u8, ModelPart>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
-    /// Additional source packages selected by the encounter for weapon slot zero.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub weapon_variants: BTreeMap<u8, WeaponVariant>,
-    pub trails: BTreeMap<u8, Trail>,
-    pub body: Rig,
-}
+/// A costume keeps its own motion bank and victory selection through preparation.
+pub type Party = document::PartyDefinition<Rig, crate::ScenePart>;
 
 #[symphonia_script::asset]
 pub struct AttachedModel {
@@ -88,21 +49,8 @@ pub enum AttachmentPlacement {
     Independent,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct SecondaryBody {
-    pub model_slot: u8,
-    pub motion_offset: u16,
-    pub model: ModelPart,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct WeaponVariant {
-    pub model: ModelPart,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trail: Option<Trail>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub animation: Option<AttachmentAnimation>,
-}
+pub type SecondaryBody = document::enemy::Secondary<ModelPart>;
+pub type WeaponVariant = document::enemy::Variant<ModelPart, Trail>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rig {
@@ -114,24 +62,14 @@ pub struct Rig {
 impl Rig {
     /// Resolve editable attachment targets against the current model nodes.
     pub fn from_glb(bytes: &[u8], targets: &BTreeMap<u8, String>) -> anyhow::Result<Self> {
-        use anyhow::{Context, ensure};
         let skeleton = Skeleton::from_glb(bytes)?;
-        let mut attachments = BTreeMap::new();
-        for (&slot, name) in targets {
-            let mut matching = skeleton
-                .bones
-                .iter()
-                .enumerate()
-                .filter(|(_, bone)| &bone.name == name);
-            let (index, _) = matching
-                .next()
-                .with_context(|| format!("attachment {slot} refers to absent joint {name}"))?;
-            ensure!(
-                matching.next().is_none(),
-                "attachment {slot} refers to ambiguous joint {name}"
-            );
-            attachments.insert(slot, u16::try_from(index)?);
-        }
+        let attachments = targets
+            .iter()
+            .map(|(&slot, name)| {
+                let joint = skeleton.unique_joint(name, format_args!("attachment {slot}"))?;
+                Ok((slot, joint))
+            })
+            .collect::<anyhow::Result<_>>()?;
         Ok(Self {
             skeleton,
             attachments,
@@ -155,5 +93,26 @@ impl Rig {
                 ))
             })
             .collect()
+    }
+}
+
+impl Skeleton {
+    /// Editable references require one exact match. Duplicate exported labels
+    /// elsewhere in the rig are harmless until a binding names them.
+    fn unique_joint(&self, name: &str, owner: impl std::fmt::Display) -> anyhow::Result<u16> {
+        use anyhow::{Context, ensure};
+        let mut matches = self
+            .bones
+            .iter()
+            .enumerate()
+            .filter(|(_, bone)| bone.name == name);
+        let (index, _) = matches
+            .next()
+            .with_context(|| format!("{owner} refers to absent joint {name}"))?;
+        ensure!(
+            matches.next().is_none(),
+            "{owner} refers to ambiguous joint {name}"
+        );
+        Ok(index.try_into()?)
     }
 }

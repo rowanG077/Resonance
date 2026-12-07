@@ -26,12 +26,8 @@ pub(crate) fn bindings(library: &Path) -> Result<NativeBindings<Definition>> {
 fn count(image: &PeImage) -> Result<usize> {
     instruction!(image, 0x4c37e2, "Steam field bound changed";
         [0x3d] => last: u32, [0x77] => _: u8);
-    let count = last as usize + 1;
-    ensure!(count <= 4096, "invalid Steam field count");
-    ensure!(
-        image.word(PHASES + count as u32 * 24)? == 0,
-        "missing Steam field terminator"
-    );
+    native!(count = last as usize + 1 => count <= 4096, "invalid Steam field count");
+    requirements!("missing Steam field terminator" => image.word(PHASES + count as u32 * 24)? == 0);
     Ok(count)
 }
 
@@ -66,9 +62,8 @@ fn pool_choices(image: &PeImage, address: u32) -> Result<Vec<String>> {
     if code[0] == 0xe8 {
         return Ok(vec![pool(address)?]);
     }
-    ensure!(
-        code[..6] == [0xff, 0x15, 0xd4, 0x33, 0x70, 0],
-        "expected Item Finder random draw at {address:#x}"
+    requirements!("expected Item Finder random draw at {address:#x}" =>
+        code[..6] == [0xff, 0x15, 0xd4, 0x33, 0x70, 0]
     );
     let short =
         |next: u32| (address + next).wrapping_add_signed(i32::from(code[next as usize - 1] as i8));
@@ -111,11 +106,8 @@ fn selectors(image: &PeImage) -> Result<Vec<Vec<String>>> {
         [0x0f, 0x87] => _: u32,
         [0x0f, 0xb6, 0x90] => indices: u32,
         [0xff, 0x24, 0x95] => cases: u32);
-    let last = last as usize;
-    ensure!(
-        last <= 0xe0 && last.is_multiple_of(16),
-        "invalid Item Finder bound"
-    );
+    native!(last = last as usize =>
+        last <= 0xe0 && last.is_multiple_of(16), "invalid Item Finder bound");
     let indices = image.slice(indices, last + 1)?;
     let cases = image.slice(cases, (last / 16 + 1) * 4)?;
     let mut choices = vec![Vec::new()];

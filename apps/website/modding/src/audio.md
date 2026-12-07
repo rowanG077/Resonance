@@ -45,13 +45,13 @@ create `sound.jsonc`.
 In the patch replace `original.cues.confirm` with
 `"audio/sounds/chime/cursor"`. Restart to pick up the new files.
 
-An effect can also point at a [wave recipe](#wave-recipes) to control
-gain, looping and variations. If the original uses a [programmed effect](#programmed-effects),
-changing its sample keeps the instructions, waits and fades. Directing
-`file` to a FLAC replaces the sound produced by the whole program.
+Add [playback settings](#wave-recipes) to this same file to control gain,
+looping and variations. For a [programmed effect](#programmed-effects),
+replacing a sample preserves its instructions, waits and fades. To replace
+the whole program with one recording, use the two fields shown above.
 
-For a one-file replacement, follow the Steam sound's `file` or the recipe's
-`audio` to the [named recording](resources.md#replace-one-media-member).
+For a one-file replacement, follow the Steam sound's `file` to the
+[named recording](resources.md#replace-one-media-member).
 For example, to replace `audio/sounds/effects#navigate`, put your FLAC at
 `media/audio/sounds/effects/navigate.flac` in your mod. Every use of that
 recording follows the change, including Haste. Other names stay independent
@@ -169,10 +169,14 @@ in your mod.
 
 For other lines, check the **playback rate** before exporting. A
 `sample_rate` on the voice overrides the FLAC or silence rate. A rate
-in the field's `audio.speech` group or in `battle/audio.jsonc` under
-`speech_rates` takes precedence for that use. Resample to that rate to
+in the field's `audio.speech_rates` or in `battle/audio.jsonc` under
+`speech_rates` takes precedence for that use. The keys are sound names
+and the values are rates in Hz. To change one field line, move its key
+from the `audio.speech` list into the rate map, for example
+`"speech_rates": { "audio/sounds/speech/sce-021-030/line-0152": 32028 }`.
+Resample to that rate to
 preserve pitch and speed. For example, two seconds at 32,028 Hz take
-64,056 frames. In [skits](skits.md), `media.speed` scales the playback
+64,056 frames. In [skits](skits.md), `speed` scales the playback
 rate and defaults to 1. A skit running at `1.000875` plays a 48 kHz
 recording at 48,042 Hz. The same speed would push a 96 kHz recording
 above the playback limit.
@@ -181,8 +185,8 @@ above the playback limit.
 
 | Request | What to supply |
 | --- | --- |
-| Menu cue, field effect or `bindings/sounds.jsonc` entry | A sound with `kind` set to `effect`. |
-| Battle action voice | A `voice` or an `effect`, including a synthesized one. A program keeps its own timing. |
+| Menu cue, field effect or `bindings/sounds.jsonc` entry | A sound with `kind` set to `effect`, `synthesized` or `silence`. |
+| Battle action voice | Any sound, including a recorded `voice`. A program keeps its own timing. |
 | Recorded stream, `bindings/voices.jsonc` entry or speech with a rate override | A `voice` with a FLAC or silent source. |
 
 Effects and voices have separate numbered bindings. Follow the selector
@@ -194,14 +198,13 @@ to supply another voice track.
 
 ## Wave recipes
 
-To vary the cursor sound, change `file` in the chime's `sound.jsonc` to
-`"audio/sounds/chime/cursor/recipe.jsonc"`. Put this recipe next to
-`tap.flac` and add two more takes, `soft.flac` and `bright.flac`.
+To vary the cursor sound, add two more takes, `soft.flac` and `bright.flac`,
+alongside `tap.flac`. Edit the chime's `sound.jsonc` as shown here.
 
 ```json
 {
-  "kind": "wave",
-  "audio": "audio/sounds/chime/cursor/tap.flac",
+  "kind": "effect",
+  "file": "audio/sounds/chime/cursor/tap.flac",
   "alternatives": [
     { "chance_percent": 34, "audio": "audio/sounds/chime/cursor/soft.flac" },
     { "chance_percent": 51, "audio": "audio/sounds/chime/cursor/bright.flac" }
@@ -233,13 +236,14 @@ For a sustained effect, choose a caller that stops the sound. Add
 must fit every take. Effects read the loop from the recipe, even when
 the FLAC also has loop tags. Omit `loop` for one play.
 
-To mute an effect while preserving its duration, use a silence recipe.
+To mute an effect while preserving its duration, put a silence clock in `sound.jsonc`.
 For example, `{"kind":"silence","frames":320,"sample_rate":32000}`
 lasts 10 ms. Silent effects accept 1–8,000,000 frames at 8–192 kHz.
 
 ## Programmed effects
 
-A `synthesized` recipe needs the shared tables in `audio/synthesis.jsonc`.
+Set `kind` in `sound.jsonc` to `synthesized` to run a program.
+Programs need the shared tables in `audio/synthesis.jsonc`.
 The base Steam import uses recordings and omits those tables. Use a
 [wave recipe](#wave-recipes) if your library lacks them.
 

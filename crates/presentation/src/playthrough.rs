@@ -31,11 +31,9 @@ pub(super) fn capture(mut app: App, at: CaptureAt, path: &std::path::Path) -> Re
             (Event::Movie { resource: 0, frame }, updates)
         }
     };
-    saves::capture_image(
-        app,
-        path,
-        &CheckpointReplay::new(vec![Step::wait(event, updates), Step::capture("capture")]),
-    )
+    CheckpointReplay::new(vec![Step::wait(event, updates), Step::capture("capture")])
+        .prepare(false)?
+        .run(app, saves::Destination::Image(path))
 }
 
 pub(super) fn record(mut app: App, output: PathBuf) -> Result<()> {
@@ -87,7 +85,9 @@ pub(super) fn record(mut app: App, output: PathBuf) -> Result<()> {
         steps.push(Step::capture(format!("title-{tick}")));
         title_wait = 600;
     }
-    saves::record_app(&mut app, &output, &CheckpointReplay::new(steps), false)
+    CheckpointReplay::new(steps)
+        .prepare(false)?
+        .run(app, saves::Destination::Recording(&output))
 }
 
 pub(super) fn check_exit(app: &App) -> Result<()> {

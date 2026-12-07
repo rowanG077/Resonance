@@ -23,13 +23,13 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
             .battle
             .as_ref()
             .context("native costume has no battle model")?;
-        let (selection, _) = resonance_content::battle_model::document::capture_party(
+        let body = resonance_content::battle_model::document::capture_party(
             &mut snapshot,
             model,
             &diagnostics,
             &|| false,
         )?;
-        owners.push((owner, costume, selection));
+        owners.push((owner, costume, body.victory));
     }
     let source = resonance_content::battle_victory::document::capture(
         &mut snapshot,
@@ -46,7 +46,7 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
             &owner,
             costume.clone(),
             0,
-            party_setup(character as u32),
+            PartySetup::stationary(character as u32),
         )?;
         let (model, performances) = battle::victory::prepare(
             &files,

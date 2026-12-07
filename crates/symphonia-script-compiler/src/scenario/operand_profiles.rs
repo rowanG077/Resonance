@@ -14,26 +14,9 @@ use std::{
 use symphonia_script::{scenario::Instruction, semantics::NativeProcedure};
 
 #[derive(Clone, Copy)]
-enum Host {
-    Field,
-    World,
-}
-
-impl Host {
-    fn accepts(self, context: Context) -> bool {
-        matches!(context, Context::Unspecified)
-            || matches!(
-                (self, context),
-                (Self::Field, Context::Field | Context::FieldScene(_))
-                    | (Self::World, Context::World)
-            )
-    }
-}
-
-#[derive(Clone, Copy)]
 struct Entry {
     digest: [u8; 32],
-    host: Host,
+    host: Context,
     pc: u32,
     native: &'static str,
     parameter: &'static str,
@@ -100,14 +83,15 @@ impl OperandProfiles {
 
     fn from_catalog(bytes: &[u8], context: Context, catalog: &[Entry]) -> Self {
         let mut result = Self::default();
-        if matches!(context, Context::Battle | Context::Skit) {
-            return result;
-        }
+        let host = match context {
+            Context::Battle | Context::Skit => return result,
+            Context::FieldScene(_) => Context::Field,
+            other => other,
+        };
         let digest: [u8; 32] = Sha256::digest(bytes).into();
-        for entry in catalog
-            .iter()
-            .filter(|entry| entry.digest == digest && entry.host.accepts(context))
-        {
+        for entry in catalog.iter().filter(|entry| {
+            entry.digest == digest && (host == Context::Unspecified || entry.host == host)
+        }) {
             result.entries.entry(entry.pc).or_default().push(*entry);
         }
         result
@@ -140,38 +124,35 @@ fn catalog() -> Vec<Entry> {
         .lines()
         .skip(1)
         .map(|line| {
-            let columns: Vec<_> = line.split('\t').collect();
-            assert_eq!(columns.len(), 8, "invalid operand profile row");
-            assert_eq!(columns[0].len(), 64, "invalid operand profile digest");
-            let mut digest = [0; 32];
-            for (index, byte) in digest.iter_mut().enumerate() {
-                *byte = u8::from_str_radix(&columns[0][2 * index..2 * index + 2], 16)
-                    .expect("hex operand profile digest");
-            }
-            let pc = u32::from_str_radix(
-                columns[2]
-                    .strip_prefix("0x")
-                    .expect("hex operand profile PC"),
-                16,
-            )
-            .expect("valid operand profile PC");
+            let [hash, host, pc, native, parameter, value, domain, source]: [&str; 8] = line
+                .split('\t')
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("invalid operand profile row");
+            assert_eq!(hash.len(), 64, "invalid operand profile digest");
+            let digest = std::array::from_fn(|i| {
+                u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).expect("hex operand profile digest")
+            });
+            let pc =
+                u32::from_str_radix(pc.strip_prefix("0x").expect("hex operand profile PC"), 16)
+                    .expect("valid operand profile PC");
             assert!(
-                seen.insert((digest, pc, columns[4])),
+                seen.insert((digest, pc, parameter)),
                 "duplicate operand profile"
             );
-            assert!(columns[6].starts_with("story::") && !columns[7].is_empty());
+            assert!(domain.starts_with("story::") && !source.is_empty());
             Entry {
                 digest,
-                host: match columns[1] {
-                    "field" => Host::Field,
-                    "world" => Host::World,
+                host: match host {
+                    "field" => Context::Field,
+                    "world" => Context::World,
                     _ => panic!("invalid operand profile host"),
                 },
                 pc,
-                native: columns[3],
-                parameter: columns[4],
-                value: columns[5].parse().expect("integer operand profile value"),
-                domain: columns[6],
+                native,
+                parameter,
+                domain,
+                value: value.parse().expect("integer operand profile value"),
             }
         })
         .collect()

@@ -22,7 +22,7 @@ mod particles;
 mod preparation;
 mod residency;
 mod shadows;
-pub(crate) use preparation::Inputs;
+pub(crate) use preparation::{Inputs, Selection};
 pub(crate) use residency::Stats as ResidencyStats;
 pub(crate) mod warm;
 use anyhow::{Context as ContextExt, Result};
@@ -33,7 +33,7 @@ use resonance_content::{
     ScenePart,
     characters::Key as CharacterKey,
     overworld::{
-        Marker, Mount, TILE_SIZE,
+        Marker, Mount, TILE_COLUMNS, TILE_ROWS, TILE_SIZE,
         document::{MarkerPresentation, ModelKey},
         landmarks::Key as LocationKey,
     },
@@ -97,10 +97,9 @@ pub(super) struct Scene {
     pub package: Arc<game::Prepared>,
     alternates: std::collections::BTreeSet<usize>,
     sky: usize,
-    generation: Arc<()>,
     landmarks: Arc<BTreeMap<LocationKey, Position>>,
+    /// The selection Arc is also the generation shared with the resident scene.
     selected_models: Arc<BTreeMap<Model, ModelKey>>,
-    marker_presentations: Arc<BTreeMap<ModelKey, MarkerPresentation>>,
     pending_step: Option<(u32, Vec<game::travel::Cue>)>,
     animation: Option<MountAnimation>,
     effects: effects::Effects,
@@ -138,20 +137,7 @@ impl Scene {
     pub fn new(session: game::Session, package: Arc<game::Prepared>) -> Result<Self> {
         let persistent = session.events.persistent_state()?;
         let world = session.travel.state().world;
-        let tiles = &package.definition.worlds[world.index()];
-        let selected = package.terrain(world, &persistent)?;
-        let alternates = selected
-            .iter()
-            .copied()
-            .filter_map(|(coordinate, selected)| {
-                let index = coordinate.index();
-                tiles[index]
-                    .alternate
-                    .as_ref()
-                    .filter(|alternate| std::ptr::eq(*alternate, selected))
-                    .map(|_| index)
-            })
-            .collect();
+        let (terrain, alternates) = package.terrain(world, &persistent)?;
         let visuals = &package.definition.visuals;
         let mut selected_models = Self::party_models(&package, &session)?;
         for (original, key) in visuals.native_actors.iter() {
@@ -169,19 +155,12 @@ impl Scene {
         for (variant, key) in visuals.skies.iter().enumerate() {
             selected_models.insert(Model::Sky(variant), key.clone());
         }
-        for key in selected_models.values() {
-            anyhow::ensure!(
-                visuals.models.contains_key(key),
-                "unprepared world model {key}"
-            );
-        }
-        let marker_presentations = Self::markers(&package)?;
+        Self::validate_models(&package, &selected_models)?;
         let story = persistent.memory.read(
             known_global_address(GlobalId::Story),
             symphonia_script::Width::S32,
         )?;
         let sky = usize::from(story >= StoryStage::DirkEternalRingJourneyAgreed.raw() as i32);
-        let terrain = package.collision(&selected)?;
         let mut landmarks = BTreeMap::new();
         for landmark in &package.definition.landmarks.worlds[world.index()] {
             let mut position =
@@ -199,30 +178,36 @@ impl Scene {
         Ok(Self {
             session,
             package,
-            alternates,
+            alternates: alternates
+                .into_iter()
+                .map(game::TileCoordinate::index)
+                .collect(),
             sky,
-            generation: Arc::new(()),
             landmarks: Arc::new(landmarks),
             selected_models: Arc::new(selected_models),
-            marker_presentations: Arc::new(marker_presentations),
             pending_step: None,
             animation: None,
             effects: Default::default(),
         })
     }
-    fn markers(package: &game::Prepared) -> Result<BTreeMap<ModelKey, MarkerPresentation>> {
+    fn validate_models(
+        package: &game::Prepared,
+        selected: &BTreeMap<Model, ModelKey>,
+    ) -> Result<()> {
+        let models = &package.visuals.models;
+        for key in selected.values() {
+            anyhow::ensure!(
+                models.contains_key(key),
+                "selected world model {key} was not prepared"
+            );
+        }
         let catalogue = package
-            .resources
-            .namespace()
-            .map_err(anyhow::Error::msg)?
+            .resource_library()?
             .catalogue::<resonance_content::overworld::document::Model>()?;
-        package
-            .definition
-            .visuals
-            .models
-            .keys()
-            .map(|key| Ok((key.clone(), catalogue.get(key)?.marker_presentation)))
-            .collect()
+        for key in models.keys() {
+            catalogue.get(key)?;
+        }
+        Ok(())
     }
     fn party_models(
         package: &game::Prepared,
@@ -234,10 +219,7 @@ impl Scene {
             .party
             .as_ref()
             .context("world requires party")?;
-        Self::character_models(
-            package.resources.namespace().map_err(anyhow::Error::msg)?,
-            party,
-        )
+        Self::character_models(package.resource_library()?, party)
     }
     fn character_models(
         library: &resonance_content::library::Library,
@@ -308,19 +290,7 @@ impl Scene {
         }
         Ok(selected)
     }
-    pub(super) fn required_models(
-        &self,
-        assets: &[symphonia_script::authored::AssetReference],
-    ) -> Result<std::collections::BTreeSet<ModelKey>> {
-        Package::model_closure(
-            self.package
-                .resources
-                .namespace()
-                .map_err(anyhow::Error::msg)?,
-            self.desired_models()?,
-            assets,
-        )
-    }
+
     fn refresh_models(&mut self) -> Result<bool> {
         let mut selected = self.desired_models()?;
         if selected
@@ -333,7 +303,6 @@ impl Scene {
         selected.retain(|role, _| !matches!(role, Model::Marker(_)));
         if selected != *self.selected_models {
             self.selected_models = Arc::new(selected);
-            self.generation = Arc::new(());
             self.effects.particles.reset_gait();
         }
         Ok(true)
@@ -341,20 +310,12 @@ impl Scene {
     pub(super) fn install_prepared(&mut self, package: Arc<game::Prepared>) -> Result<()> {
         anyhow::ensure!(
             self.package
-                .resources
-                .namespace()
-                .map_err(anyhow::Error::msg)?
-                .same_namespace(package.resources.namespace().map_err(anyhow::Error::msg)?),
+                .resource_library()?
+                .same_namespace(package.resource_library()?),
             "world models changed namespace"
         );
         let mut selected = self.desired_models()?;
-        for key in selected.values() {
-            anyhow::ensure!(
-                package.definition.visuals.models.contains_key(key),
-                "selected world model {key} was not prepared"
-            );
-        }
-        let marker_presentations = Self::markers(&package)?;
+        Self::validate_models(&package, &selected)?;
         self.session.install_prepared_sources(&package)?;
         selected.retain(|role, _| !matches!(role, Model::Marker(_)));
         if selected
@@ -364,9 +325,7 @@ impl Scene {
             self.effects.particles.reset_gait();
         }
         self.selected_models = Arc::new(selected);
-        self.marker_presentations = Arc::new(marker_presentations);
         self.package = package;
-        self.generation = Arc::new(());
         if let Some((previous_tick, cues)) = self.pending_step.take() {
             self.present_step(previous_tick, cues)?;
         }
@@ -398,21 +357,23 @@ impl Scene {
             return None;
         };
         self.package
-            .resources
-            .namespace()
+            .resource_library()
             .ok()?
-            .catalogue::<resonance_content::characters::Entry>()
-            .ok()?
-            .get(owner)
+            .entry(owner)
             .ok()?
             .native_role
             .map(|role| u32::from(u8::from(role)))
     }
-    fn marker_policy(&self, model: &Model) -> MarkerPresentation {
-        match model {
-            Model::Marker(key) => self.marker_presentations[key],
+    fn marker_policy(&self, model: &Model) -> Result<MarkerPresentation> {
+        Ok(match model {
+            Model::Marker(key) => {
+                self.package
+                    .resource_library()?
+                    .entry(key)?
+                    .marker_presentation
+            }
             _ => MarkerPresentation::Plain,
-        }
+        })
     }
     fn landmark_model(&self, location: &LocationKey) -> Result<Option<Model>> {
         use resonance_content::{overworld::document, resources::NativeBindings};
@@ -423,11 +384,7 @@ impl Scene {
                 Some(Model::Actor(FIELD_POINT))
             }
             Some(Marker::FieldPoint) => {
-                let library = self
-                    .package
-                    .resources
-                    .namespace()
-                    .map_err(anyhow::Error::msg)?;
+                let library = self.package.resource_library()?;
                 let bindings =
                     library.document::<NativeBindings<document::Model>>(document::MARKERS)?;
                 let world = u32::from(self.session.travel.state().world.raw());
@@ -494,39 +451,6 @@ impl Scene {
         Ok(())
     }
 }
-pub(super) fn destination(
-    target: &resonance_events::WorldTarget,
-    progress: &resonance_events::PersistentState,
-    package: &game::Prepared,
-) -> Result<game::World> {
-    Ok(match target {
-        resonance_events::WorldTarget::Resume => progress
-            .party
-            .as_ref()
-            .and_then(|p| p.travel.overworld.as_ref())
-            .map(|s| s.world)
-            .context("world resume has no return position")?,
-        resonance_events::WorldTarget::Landmark { key, .. } => {
-            package
-                .resources
-                .namespace()
-                .map_err(anyhow::Error::msg)?
-                .catalogue::<resonance_content::overworld::Landmark>()?
-                .get(key)?
-                .world
-        }
-        resonance_events::WorldTarget::Cinematic { key, .. } => {
-            package
-                .definition
-                .visuals
-                .cinematics
-                .get(key)
-                .context("world cinematic is not prepared")?
-                .world
-        }
-    })
-}
-
 // A destination can warm behind a resident battle. Its draw readiness
 // depends on all three presentation chains, while gameplay stays paused.
 fn presenting(
@@ -703,7 +627,7 @@ fn advance(
     let scene = owner.overworld_mut().expect("active world session");
     let Some(art) = art
         .as_mut()
-        .filter(|art| art.ready && Arc::ptr_eq(&art.generation, &scene.generation))
+        .filter(|art| art.ready && Arc::ptr_eq(&art.selected_models, &scene.selected_models))
     else {
         return;
     };
@@ -735,7 +659,7 @@ fn advance(
         memory.ui.clone_from(scene.session.menu_memory());
     }
     if let Err(error) = owner.media_ready(&resident) {
-        owner.events_mut().cancel();
+        owner.events.cancel();
         exit.fail("selected world resources", error);
     }
 }
@@ -749,7 +673,6 @@ struct Art {
     definition: Arc<resonance_content::overworld::Package>,
     world: game::World,
     cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
-    generation: Arc<()>,
     // Named assets are resident once, even when roles, riders and map
     // markers address the same package model.
     models: BTreeMap<Model, std::ops::Range<usize>>,
@@ -778,10 +701,6 @@ pub(super) fn menu_artwork(world: &World) -> Option<&super::field_ui::Artwork> {
 }
 
 impl Art {
-    fn part(&self, instance: &Instance) -> &Part {
-        &self.parts[self.models[&instance.model].start + instance.part]
-    }
-
     fn skit_ready(
         &mut self,
         session: &game::Session,
@@ -824,12 +743,21 @@ impl Model {
     }
 }
 
+/// Bind immutable placement rules alongside the model. Both animation endpoints
+/// use the same presentation while the underlying travel state advances.
+#[derive(Clone)]
+struct Role {
+    model: Model,
+    placement: Placement,
+    marker: MarkerPresentation,
+    character: Option<u32>,
+}
+
 #[derive(Component)]
 struct Instance {
-    model: Model,
-    resource: Option<ModelKey>,
+    role: Role,
+    /// Absolute index in Art::parts, shared by every alias of this model.
     part: usize,
-    placement: Placement,
     materials: Vec<Handle<WorldSurface>>,
     draws: Vec<(Entity, usize)>,
     motion_draws: Vec<Entity>,
@@ -855,7 +783,7 @@ fn retire(world: &mut World) {
     let Some(art) = world.get_resource::<Art>() else {
         return;
     };
-    if current.is_some_and(|scene| Arc::ptr_eq(&scene.generation, &art.generation)) {
+    if current.is_some_and(|scene| Arc::ptr_eq(&scene.selected_models, &art.selected_models)) {
         return;
     }
     let mut art = world.remove_resource::<Art>().unwrap();
@@ -929,7 +857,7 @@ pub(super) fn model_paths(
 ) -> impl Fn(&str) -> bevy::asset::AssetPath<'static> + '_ {
     let aliases = world
         .and_then(|world| {
-            let library = world.files.library()?;
+            let library = world.menu.files.library()?;
             let names =
                 terrain_parts(world).flat_map(|part| part.textures.iter().map(String::as_str));
             Some(library.texture_aliases(names))
@@ -960,7 +888,7 @@ fn load(
         if Arc::ptr_eq(&scene.package.definition, &cached.definition)
             && scene.selected_models == cached.selected_models
         {
-            cached.generation = scene.generation.clone();
+            cached.selected_models = scene.selected_models.clone();
             let dormant = std::mem::take(&mut cached.dormant);
             commands.queue(move |world: &mut World| dormant.resume(world));
             for (entity, instance) in cached.retired.drain(..) {
@@ -1008,7 +936,6 @@ fn load(
         definition: scene.package.definition.clone(),
         world: scene.session.travel.state().world,
         cinematic: scene.session.cinematic.as_ref().map(|c| c.key.clone()),
-        generation: scene.generation.clone(),
         selected_models: scene.selected_models.clone(),
         models,
         parts,
@@ -1076,9 +1003,9 @@ fn instances(
     };
     // Shared UI has its own startup preparation. World warmup only needs models;
     // optional map artwork remains validated when the live world uses it.
-    if art.ui.is_none() && exit.warming.as_ref().is_none_or(|warm| warm.candidate) {
+    if art.ui.is_none() && (exit.warming.is_none() || owner.candidate.is_some()) {
         match super::field_ui::WorldArtwork::load(
-            &scene.package.files,
+            &scene.package.menu.files,
             &server,
             &mut commands,
             &mut ui_materials,
@@ -1162,7 +1089,13 @@ fn instances(
                 };
                 let parts = &art.parts[range.clone()];
                 let mut body = None;
-                let marker = scene.marker_policy(&model);
+                let marker = scene.marker_policy(&model)?;
+                let role = Role {
+                    character: scene.character_role(&model),
+                    marker,
+                    model: model.clone(),
+                    placement: placement.clone(),
+                };
                 for (index, part) in parts.iter().enumerate() {
                     let surfaces = part.materials(|_, _, mut s| {
                         if model.additive() {
@@ -1205,13 +1138,8 @@ fn instances(
                         (WorldRoot, Transform::default(), Visibility::Hidden),
                     );
                     let mut instance = Instance {
-                        resource: match &model {
-                            Model::Marker(key) => Some(key.clone()),
-                            _ => scene.selected_models.get(&model).cloned(),
-                        },
-                        model: model.clone(),
-                        part: index,
-                        placement: placement.clone(),
+                        role: role.clone(),
+                        part: range.start + index,
                         materials: surfaces,
                         draws: Vec::new(),
                         motion_draws: Vec::new(),
@@ -1311,7 +1239,7 @@ fn publish_ready(
         }
     };
     if let Some(warm) = &mut exit.warming
-        && warm.candidate
+        && owner.candidate.is_some()
     {
         warm.assets_ready = ready;
         return;
@@ -1332,33 +1260,36 @@ pub(super) fn travel_center(current: Position, next: Position, alpha: f32) -> Po
         .expect("finite horizontal travel sample")
 }
 
+// Prepared terrain is a complete row-major grid in both worlds. Placement
+// and depth sorting must sample the same centers at either map seam.
+const TILE_COUNT: usize = TILE_COLUMNS * TILE_ROWS;
+static TILE_CENTERS: std::sync::LazyLock<[Position; TILE_COUNT]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|index| {
+        let center = |axis: usize| (axis as f32 + 0.5) * TILE_SIZE;
+        Position::from_map([
+            center(index % TILE_COLUMNS),
+            center(index / TILE_COLUMNS),
+            0.,
+        ])
+        .unwrap()
+    })
+});
+
 fn terrain_order(
-    scene: &Scene,
     origin: Position,
     direction: Vec2,
     draws: &mut Query<(&TerrainDraw, &mut DrawOrder)>,
 ) {
-    let state = scene.session.travel.state();
-    let mut tiles: Vec<_> = scene.package.definition.worlds[state.world.index()]
-        .iter()
-        .enumerate()
-        .map(|(index, tile)| {
-            let center = Position::from_map([
-                f32::from(tile.column) * TILE_SIZE + TILE_SIZE / 2.,
-                f32::from(tile.row) * TILE_SIZE + TILE_SIZE / 2.,
-                0.,
-            ])
-            .unwrap();
-            let [x, y] = origin.displacement_to(center);
-            // Submit complete tiles from far to near. Interleaving
-            // their material priorities lets a translucent tree edge write
-            // depth before the neighboring ground, leaving sky-colored holes.
-            let depth = -x.hypot(y) * (x * direction[0] + y * direction[1]);
-            (index, depth)
-        })
-        .collect();
-    tiles.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
-    let mut rank = [0; 108];
+    // Submit complete tiles from far to near. Interleaving their materials lets
+    // translucent tree edges write depth in front of neighboring ground.
+    let centers = &*TILE_CENTERS;
+    let mut tiles: [_; TILE_COUNT] = std::array::from_fn(|index| {
+        let [x, y] = origin.displacement_to(centers[index]);
+        let depth = -x.hypot(y) * (x * direction[0] + y * direction[1]);
+        (index, depth)
+    });
+    tiles.sort_unstable_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
+    let mut rank = [0; TILE_COUNT];
     for (order, (tile, _)) in tiles.into_iter().enumerate() {
         rank[tile] = order as u32;
     }
@@ -1407,15 +1338,14 @@ fn pose(
     let next = future.map(|s| Frame::new(s, key.clock.wrapping_add(1), anchor));
     for (mut instance, mut transform, mut visibility) in &mut roots {
         let instance = &mut *instance;
-        let part = art.part(instance);
+        let part = &art.parts[instance.part];
         let endpoints_changed = instance.render.key != Some(key);
         if endpoints_changed {
-            let model = &instance.model;
-            let placement = &instance.placement;
+            let role = &instance.role;
             let cache = &mut instance.render;
-            frame.sample(model, placement, part, &mut cache.from);
+            frame.sample(role, part, &mut cache.from);
             if let Some(next) = &next {
-                next.sample(model, placement, part, &mut cache.to)
+                next.sample(role, part, &mut cache.to)
             }
             cache.key = Some(key);
             let slot = cache.from.slot;
@@ -1496,7 +1426,7 @@ fn pose(
             continue;
         }
         shadows::update_range(scene, instance, &mut shadow_layers);
-        let Some(character) = scene.character_role(&instance.model) else {
+        let Some(character) = instance.role.character else {
             continue;
         };
         let hidden = resonance_content::appearance::hidden_accessory(
@@ -1554,13 +1484,7 @@ impl<'a> Frame<'a> {
             angel_progress,
         }
     }
-    fn sample(
-        &self,
-        model: &Model,
-        placement: &Placement,
-        part: &Part,
-        out: &mut interpolation::ModelPose,
-    ) {
+    fn sample(&self, role: &Role, part: &Part, out: &mut interpolation::ModelPose) {
         let scene = self.scene;
         let origin = self.origin;
         let session = &scene.session;
@@ -1573,8 +1497,9 @@ impl<'a> Frame<'a> {
         let cinema = session.cinematic.as_ref();
         let portal = session.portal();
         let portal_age = portal.and_then(game::Portal::effect_ticks);
-        let character = scene.character_role(model);
-        let marker_policy = scene.marker_policy(model);
+        let model = &role.model;
+        let placement = &role.placement;
+        let marker_policy = role.marker;
         let at_height = |position: Position, height| {
             let [x, y, _] = position.map();
             Position::from_map([x, y, height]).unwrap()
@@ -1704,12 +1629,7 @@ impl<'a> Frame<'a> {
                     if part.spec.autoplay {
                         slot = Some(0);
                     }
-                    Position::from_map([
-                        (index % 12) as f32 * TILE_SIZE + TILE_SIZE / 2.,
-                        (index / 12) as f32 * TILE_SIZE + TILE_SIZE / 2.,
-                        0.,
-                    ])
-                    .unwrap()
+                    TILE_CENTERS[index]
                 }
                 Model::Character(ref owner, true) => {
                     let member = formation.iter().take(4).position(|key| key == owner);
@@ -1848,7 +1768,7 @@ impl<'a> Frame<'a> {
                     }),
                 _ => {
                     let mut v = if texture == 0 { uv_offset } else { 0. };
-                    if let Some(character) = character
+                    if let Some(character) = role.character
                         && let Some(channels) = &part.spec.appearance
                     {
                         use resonance_content::appearance::{costume_frame, forced_face};
@@ -1987,54 +1907,38 @@ fn animation_sample<'a>(
         .clips
         .iter()
         .position(|c| c.resource_slot == slot)?;
-    let clip = &part.motions[index];
-    let elapsed_ticks = scene.session.events.tick().saturating_sub(start);
-    let elapsed = elapsed_ticks as f32 / resonance_content::ANIMATION_HZ;
+    use resonance_content::ANIMATION_HZ;
+    let session = &scene.session;
+    let model = &instance.role.model;
     let duration = part.spec.clips[index].duration_seconds;
-    let seconds = if matches!(instance.model, Model::Cinematic(_)) {
-        scene
-            .session
-            .cinematic
-            .as_ref()
-            .unwrap()
-            .seconds()
-            .min(duration)
-    } else if instance.model == Model::Actor(effects::PORTAL_MODEL) {
-        scene
-            .session
-            .portal()
-            .and_then(game::Portal::effect_ticks)
-            .unwrap_or(0) as f32
-            / resonance_content::ANIMATION_HZ
-    } else if let Placement::Wake(index) = instance.placement {
-        let Some(wake) = &scene.effects.wakes[index] else {
-            return None;
-        };
-        (wake.age as f32 / resonance_content::ANIMATION_HZ * effects::WAKE_RATE).min(duration)
-    } else if instance.model == Model::Actor(FIELD_POINT) {
-        scene
-            .session
-            .discovery()
-            .filter(|(id, _)| matches!(&instance.placement, Placement::Landmark(key) if *id == key))
-            .map_or(0., |(_, start)| {
-                (scene.session.events.tick().saturating_sub(start) as f32
-                    / resonance_content::ANIMATION_HZ)
-                    .min(duration)
-            })
-    } else if slot >= 4 {
-        if scene.animation.is_none() {
-            duration
-        } else {
-            elapsed.min(duration)
+    let elapsed = |start| session.events.tick().saturating_sub(start);
+    let bounded = |start| (elapsed(start) as f32 / ANIMATION_HZ).min(duration);
+    let seconds = match (model, &instance.role.placement) {
+        (Model::Cinematic(_), _) => session.cinematic.as_ref().unwrap().seconds().min(duration),
+        (Model::Actor(effects::PORTAL_MODEL), _) => {
+            let age = session.portal().and_then(game::Portal::effect_ticks);
+            age.unwrap_or(0) as f32 / ANIMATION_HZ
         }
-    } else if let Some(gait) = scene.effects.particles.gait_elapsed(&instance.model, slot) {
-        gait / resonance_content::ANIMATION_HZ
-    } else {
-        resonance_events::AnimationClip::from(&part.spec.clips[index])
-            .sample_tick(elapsed_ticks, true) as f32
-            / resonance_content::ANIMATION_HZ
+        (_, Placement::Wake(index)) => {
+            let wake = scene.effects.wakes[*index].as_ref()?;
+            (wake.age as f32 / ANIMATION_HZ * effects::WAKE_RATE).min(duration)
+        }
+        (Model::Actor(FIELD_POINT), Placement::Landmark(key)) => session
+            .discovery()
+            .filter(|(id, _)| *id == key)
+            .map_or(0., |(_, start)| bounded(start)),
+        _ if slot >= 4 && scene.animation.is_none() => duration,
+        _ if slot >= 4 => bounded(start),
+        _ => {
+            scene
+                .effects
+                .particles
+                .gait_elapsed(model, slot)
+                .unwrap_or_else(|| part.spec.clips[index].loop_tick(elapsed(start)) as f32)
+                / ANIMATION_HZ
+        }
     };
-    Some((clip.as_ref(), seconds))
+    Some((part.motions[index].as_ref(), seconds))
 }
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn animate(
@@ -2066,7 +1970,7 @@ fn animate(
             .clip
             .filter(|_| instance.render.from.visible)
             .and_then(|(slot, start)| {
-                let part = art.part(&instance);
+                let part = &art.parts[instance.part];
                 Some((part, animation_sample(scene, &instance, part, slot, start)?))
             });
         let Some((part, current)) = current else {
@@ -2245,7 +2149,7 @@ fn camera(
     let mut center = state.position;
     let mut direction = Vec2::new(state.camera_yaw.sin(), state.camera_yaw.cos());
     if warming.is_some() {
-        terrain_order(scene, center, direction, &mut terrain);
+        terrain_order(center, direction, &mut terrain);
         return;
     }
     clear.0 = Color::linear_rgb(60. / 255., 130. / 255., 30. / 255.);
@@ -2277,7 +2181,7 @@ fn camera(
             pose.brightness = pose.brightness.lerp(next.brightness, prediction.alpha);
         }
     }
-    terrain_order(scene, center, direction, &mut terrain);
+    terrain_order(center, direction, &mut terrain);
     let fog_color = scene.fog_color();
     for (mut transform, mut projection, mut fog) in &mut cameras {
         *fog = DistanceFog {
@@ -2286,13 +2190,13 @@ fn camera(
             end: fog_range.y,
         };
         *transform = pose.transform;
-        *projection = Projection::custom(super::camera::TitleProjection(PerspectiveProjection {
-            fov: pose.fov.to_radians(),
-            aspect_ratio: display.0.aspect(),
-            near: 100.,
-            far: pose.far,
-            ..default()
-        }));
+        *projection = super::camera::perspective(
+            pose.fov.to_radians(),
+            display.0.aspect(),
+            100.,
+            pose.far,
+            super::camera::Framing::Scene,
+        );
     }
     TitleOutput::update(&mut outputs, |value| *value = pose.brightness);
 }
@@ -2434,6 +2338,7 @@ mod tests {
 #[cfg(test)]
 mod keymap_tests {
     use super::*;
+    use crate::test_support::TestApp;
     use resonance_content::input::{AxisDirection, PhysicalInput, StandardAction};
     #[test]
     fn a_remapped_stick_direction_can_start_skits_without_repeating_while_held() {
@@ -2442,8 +2347,7 @@ mod keymap_tests {
             .init_resource::<Controls>()
             .init_resource::<crate::config::Preferences>()
             .add_systems(Update, controls);
-        app.world_mut()
-            .resource_mut::<crate::config::Preferences>()
+        app.edit_resource::<crate::config::Preferences>()
             .settings
             .keymap
             .assign(
@@ -2452,24 +2356,20 @@ mod keymap_tests {
             );
         let mut pad = Gamepad::default();
         pad.analog_mut().set(GamepadAxis::RightStickY, 0.9);
-        let entity = app.world_mut().spawn(pad).id();
+        let entity = app.spawn_node(pad);
         app.update();
-        assert!(app.world().resource::<Controls>().0.skit);
-        app.world_mut().resource_mut::<Controls>().0.skit = false;
+        assert!(app.read_resource::<Controls>().0.skit);
+        app.edit_resource::<Controls>().0.skit = false;
         app.update();
-        assert!(!app.world().resource::<Controls>().0.skit);
-        app.world_mut()
-            .get_mut::<Gamepad>(entity)
-            .unwrap()
+        assert!(!app.read_resource::<Controls>().0.skit);
+        app.edit_component::<Gamepad>(entity)
             .analog_mut()
             .set(GamepadAxis::RightStickY, 0.);
         app.update();
-        app.world_mut()
-            .get_mut::<Gamepad>(entity)
-            .unwrap()
+        app.edit_component::<Gamepad>(entity)
             .analog_mut()
             .set(GamepadAxis::RightStickY, 0.9);
         app.update();
-        assert!(app.world().resource::<Controls>().0.skit);
+        assert!(app.read_resource::<Controls>().0.skit);
     }
 }

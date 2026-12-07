@@ -36,37 +36,48 @@ fn death_feedback_uses_affinity_and_configured_pairs() -> Result<()> {
     let resolve = |sound| Ok(Some(sound));
     let enemy_profile = profile::profile();
     let resolver = battle::voice::Resolver::new(&files, &table, [(36, &enemy_profile)])?;
-    let feedback = battle::death::feedback(&resolver, &actors, &party, ResourceId(3), resolve)?;
-    assert_eq!(
-        (feedback.appearance.resource, feedback.appearance.member),
-        (ResourceId(3), 14)
+    let mut feedback = battle::feedback::Feedback {
+        actors: vec![Default::default(); actors.len()],
+        common: Some(ResourceId(3)),
+        ..Default::default()
+    };
+    feedback.prepare_defeat(&resolver, &actors, &party, resolve)?;
+    let appearance = feedback
+        .effect(symphonia_constants::CommonEffect::Defeat)
+        .unwrap();
+    let pairs = |feedback: &battle::feedback::Feedback| {
+        feedback
+            .actors
+            .iter()
+            .enumerate()
+            .flat_map(|(victim, profile)| {
+                profile
+                    .mourners
+                    .iter()
+                    .map(move |recipient| (victim, recipient.index()))
+            })
+            .collect::<Vec<_>>()
+    };
+    observe!("death feedback";
+        (appearance.resource, appearance.member) => (ResourceId(3), 14);
+        feedback.defeat_sound => resolve(Sound::Cue(73))?;
+        pairs(&feedback) => [(0,1),(1,0),(1,2)];
     );
-    assert_eq!(feedback.sound, resolve(Sound::Cue(73))?);
-    let expected = [(0, 1, [50, 51]), (1, 0, [531, 532]), (1, 2, [571, 572])];
-    assert_eq!(feedback.allies.len(), expected.len());
-    for (row, (victim, recipient, [first, second])) in feedback.allies.iter().zip(expected) {
-        assert_eq!(
-            (row.victim.index(), row.recipient.index()),
-            (victim, recipient)
-        );
+    for (recipient, [first, second]) in [(1, [50, 51]), (0, [531, 532]), (2, [571, 572])] {
         let voices = [
             Some(voice::selected(&files, first)?),
             Some(voice::selected(&files, second)?),
         ];
-        assert_eq!(row.voices, voices, "victim {victim}, recipient {recipient}");
+        assert_eq!(
+            feedback.actors[recipient].ally_defeated, voices,
+            "recipient {recipient}"
+        );
     }
     let raine = party
         .member_index(&voice::character(4))
         .map_err(anyhow::Error::msg)?;
     party.members[raine].affinity = 100; // Absent Raine outranks every combat participant.
-    let absent = battle::death::feedback(&resolver, &actors, &party, ResourceId(3), resolve)?;
-    assert_eq!(
-        absent
-            .allies
-            .iter()
-            .map(|r| (r.victim.index(), r.recipient.index()))
-            .collect::<Vec<_>>(),
-        [(1, 2)]
-    );
+    feedback.prepare_defeat(&resolver, &actors, &party, resolve)?;
+    assert_eq!(pairs(&feedback), [(1, 2)]);
     Ok(())
 }

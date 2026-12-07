@@ -38,7 +38,7 @@ pub struct Event {
     pub kind: EventKind,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Default, Debug, Serialize, Deserialize)]
 pub struct Track {
     pub id: u8,
     pub channel: u8,
@@ -66,10 +66,21 @@ fn bpm(value: u32, fractional: bool) -> Result<u32> {
     Ok(value)
 }
 
+impl Track {
+    fn push(&mut self, tick: u32, kind: EventKind) {
+        self.events.push(Event {
+            tick,
+            track: self.id,
+            channel: self.channel,
+            kind,
+        });
+    }
+}
+
 impl Song {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         ensure!(bytes.len() <= 16 * 1024 * 1024, "song exceeds read limit");
-        let flags = read::u32(bytes, 16)?;
+        let [track_table, pattern_table, channels, tempo_table, flags] = read::words(bytes, 0)?;
         ensure!(
             flags & 0x8000_0000 == 0,
             "multi-section arrangements are not implemented yet"
@@ -77,11 +88,10 @@ impl Song {
         let fractional = flags & 0x4000_0000 != 0;
         let initial_bpm_1024 = bpm(flags & 0x0fff_ffff, fractional)?;
         let loop_start_tick = read::u32(bytes, 20)?;
-        let track_table = read::slice(bytes, read::u32(bytes, 0)? as usize, 64 * 4)?;
-        let channels = read::slice(bytes, read::u32(bytes, 8)? as usize, 64)?;
-        let pattern_table = read::u32(bytes, 4)? as usize;
+        let track_table = read::words::<64>(bytes, track_table as usize)?;
+        let channels = read::slice(bytes, channels as usize, 64)?;
         let mut tempos: Vec<Tempo> = Vec::new();
-        let mut at = read::u32(bytes, 12)? as usize;
+        let mut at = tempo_table as usize;
         if at != 0 {
             loop {
                 let tick = read::u32(bytes, at)?;
@@ -102,8 +112,8 @@ impl Song {
         }
         let mut tracks = Vec::new();
         let mut total = 0;
-        for (id, &channel) in channels.iter().enumerate() {
-            let mut at = read::u32(track_table, id * 4)? as usize;
+        for (id, (at, &channel)) in track_table.into_iter().zip(channels).enumerate() {
+            let mut at = at as usize;
             if at == 0 {
                 continue;
             }
@@ -111,10 +121,7 @@ impl Song {
             let mut track = Track {
                 id: id as u8,
                 channel,
-                end_tick: 0,
-                loop_region: None,
-                regions: Vec::new(),
-                events: Vec::new(),
+                ..Default::default()
             };
             loop {
                 ensure!(track.regions.len() < LIMIT, "song region budget exhausted");
@@ -137,29 +144,20 @@ impl Song {
                     break;
                 }
                 track.regions.push(tick);
-                track.events.push(Event {
-                    tick,
-                    track: id as u8,
-                    channel,
-                    kind: EventKind::Pattern {
-                        program: (entry[4] != 255).then_some(entry[4]),
-                        volume: (entry[5] != 255).then_some(entry[5]),
-                    },
-                });
+                let [program, volume] = [entry[4], entry[5]].map(|v| (v != 255).then_some(v));
+                track.push(tick, EventKind::Pattern { program, volume });
                 ensure!(
                     [entry[4], entry[5]].iter().all(|v| *v <= 127 || *v == 255),
                     "invalid pattern controls"
                 );
-                let offset = read::u32(bytes, pattern_table + usize::from(pattern) * 4)? as usize;
+                let offset =
+                    read::u32(bytes, pattern_table as usize + usize::from(pattern) * 4)? as usize;
                 track.end_tick = parse_pattern(bytes, offset, entry, &mut track, &mut total)
                     .with_context(|| format!("track {id}, pattern {pattern}"))?;
                 at += 12;
             }
             ensure!(
-                track
-                    .events
-                    .windows(2)
-                    .all(|pair| pair[0].tick <= pair[1].tick),
+                track.events.is_sorted_by_key(|event| event.tick),
                 "overlapping/backward patterns are not supported"
             );
             tracks.push(track);
@@ -175,49 +173,57 @@ impl Song {
 
     /// First traversal only. Equal-time events follow existing queue entries.
     pub fn events(&self) -> Vec<Event> {
-        Self::ordered_events(self.tracks.iter().map(|t| t.events.as_slice()).collect())
+        self.traversal(false)
+            .expect("first pass needs no loop markers")
+            .collect()
     }
 
     /// Restart each track at its selected region, retaining the queue's tie order.
     /// Setup regions are not replayed merely because they share the song's clock.
     pub fn loop_events(&self) -> Result<Vec<Event>> {
-        let mut starts = Vec::new();
-        for track in &self.tracks {
-            // Stopped tracks stay exhausted when the other tracks restart.
-            let Some(region) = track.loop_region else {
-                continue;
-            };
-            let (start, _) = track
-                .events
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| matches!(e.kind, EventKind::Pattern { .. }))
-                .nth(usize::from(region))
-                .context("missing loop region event")?;
-            starts.push(&track.events[start..]);
-        }
-        Ok(Self::ordered_events(starts))
+        Ok(self.traversal(true)?.collect())
     }
 
-    // Only the front event of each track participates. A fresh serial for every
-    // successor places it behind all already queued events at the same tick.
-    fn ordered_events(mut tracks: Vec<&[Event]>) -> Vec<Event> {
+    /// Bind one event at a time. Only the front of each track participates.
+    /// A serial on each successor preserves insertion order across equal ticks.
+    pub(super) fn traversal(&self, looping: bool) -> Result<impl Iterator<Item = Event>> {
+        let mut tracks = Vec::new();
         let mut queue = BinaryHeap::new();
-        for (i, events) in tracks.iter().enumerate() {
-            if let Some(event) = events.first() {
-                queue.push(Reverse((event.tick, i, i)));
+        for track in &self.tracks {
+            let start = if looping {
+                // Stopped tracks stay exhausted when the other tracks restart.
+                let Some(region) = track.loop_region else {
+                    continue;
+                };
+                track
+                    .events
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, event)| matches!(event.kind, EventKind::Pattern { .. }))
+                    .nth(usize::from(region))
+                    .context("missing loop region event")?
+                    .0
+            } else {
+                0
+            };
+            let events = &track.events[start..];
+            if let Some(first) = events.first() {
+                let serial = tracks.len();
+                queue.push(Reverse((first.tick, serial, serial)));
+                tracks.push(events);
             }
         }
-        let mut result = Vec::new();
-        while let Some(Reverse((_, _, i))) = queue.pop() {
+        let mut serial = tracks.len();
+        Ok(std::iter::from_fn(move || {
+            let Reverse((_, _, i)) = queue.pop()?;
             let (event, rest) = tracks[i].split_first().unwrap();
-            result.push(event.clone());
             tracks[i] = rest;
             if let Some(next) = rest.first() {
-                queue.push(Reverse((next.tick, tracks.len() + result.len(), i)));
+                serial += 1;
+                queue.push(Reverse((next.tick, serial, i)));
             }
-        }
-        result
+            Some(event.clone())
+        }))
     }
 
     pub fn playback_interval(&self) -> Result<(u32, u32)> {
@@ -256,20 +262,18 @@ fn parse_pattern(
     track: &mut Track,
     total: &mut usize,
 ) -> Result<u32> {
-    let pitch = read::u32(bytes, offset + 4)? as usize;
-    let modulation = read::u32(bytes, offset + 8)? as usize;
+    let [pitch, modulation] = read::words(bytes, offset + 4)?.map(|v| v as usize);
     let base = read::u32(region, 0)?;
     let mut at = offset + 12;
     let mut tick = 0u32;
-    let mut local = Vec::new();
+    let first = track.events.len();
     loop {
         *total += 1;
         ensure!(*total <= LIMIT, "song event budget exhausted");
-        let data = read::slice(bytes, at, 4)?;
+        let [hi, lo, key, velocity] = read::array(bytes, at)?;
         tick = tick
-            .checked_add(u32::from(read::u16(data, 0)?))
+            .checked_add(u32::from(u16::from_be_bytes([hi, lo])))
             .context("pattern tick overflow")?;
-        let (key, velocity) = (data[2], data[3]);
         if key == 255 && velocity == 255 {
             break;
         }
@@ -291,13 +295,13 @@ fn parse_pattern(
                 length,
             }
         };
-        local.push((tick, 2u8, kind));
+        track.push(tick, kind);
     }
     // Delta streams use the same clock, with distinct origins and tie priorities.
     let pitch_event = EventKind::PitchBend as fn(u16) -> EventKind;
-    for (mut stream, mut value, priority, event) in [
-        (pitch, 8192u16, 1, pitch_event),
-        (modulation, 0, 0, EventKind::Modulation),
+    for (mut stream, mut value, event) in [
+        (pitch, 8192u16, pitch_event),
+        (modulation, 0, EventKind::Modulation),
     ] {
         if stream == 0 {
             continue;
@@ -313,18 +317,23 @@ fn parse_pattern(
                 break;
             }
             value = value.wrapping_add_signed(delta);
-            local.push((time, priority, event(value)));
+            track.push(time, event(value));
         }
     }
     // Equal-tick events apply modulation first, then pitch, then notes.
-    local.sort_by_key(|&(tick, priority, _)| (tick, priority));
-    for (tick, _, kind) in local {
-        track.events.push(Event {
-            tick: base.checked_add(tick).context("song tick overflow")?,
-            track: track.id,
-            channel: track.channel,
-            kind,
-        });
+    let local = &mut track.events[first..];
+    local.sort_by_key(|event| {
+        (
+            event.tick,
+            match event.kind {
+                EventKind::Modulation(_) => 0,
+                EventKind::PitchBend(_) => 1,
+                _ => 2,
+            },
+        )
+    });
+    for event in local {
+        event.tick = base.checked_add(event.tick).context("song tick overflow")?;
     }
     base.checked_add(tick).context("pattern end tick overflow")
 }
@@ -386,25 +395,18 @@ mod tests {
             id: 3,
             channel: 7,
             end_tick: 200,
-            loop_region: None,
-            regions: vec![],
-            events: vec![],
+            ..Default::default()
         };
         parse_pattern(&bytes, 0, &region, &mut track, &mut 0).unwrap();
-        let note = note(58, 127, 9);
-        assert_eq!(
-            track
-                .events
-                .iter()
-                .map(|e| e.kind.clone())
-                .collect::<Vec<_>>(),
-            [Modulation(65535), PitchBend(8191), note]
-        );
-        assert!(
-            track
-                .events
-                .iter()
-                .all(|e| e.tick == 105 && e.track == 3 && e.channel == 7)
+        let kinds = track
+            .events
+            .iter()
+            .map(|event| event.kind.clone())
+            .collect::<Vec<_>>();
+        let position = |e: &Event| (e.tick, e.track, e.channel);
+        resonance_content::observe!(
+            kinds => [Modulation(65535), PitchBend(8191), note(58, 127, 9)],
+            track.events.iter().all(|e| position(e) == (105, 3, 7)),
         );
     }
 
@@ -442,18 +444,18 @@ mod tests {
         bytes[368..370].copy_from_slice(&0xfffeu16.to_be_bytes());
         bytes[384..394].copy_from_slice(&[0, 2, 60, 100, 0, 15, 0, 0, 255, 255]);
         let song = Song::parse(&bytes).unwrap();
-        assert_eq!(song.initial_bpm_1024, 120 * 1024);
-        assert_eq!(song.playback_interval().unwrap(), (1, 20));
-        assert_eq!(
-            song.events()[1],
-            Event {
-                tick: 12,
-                track: 0,
-                channel: 2,
-                kind: note(60, 100, 15),
-            }
+        let event = Event {
+            tick: 12,
+            track: 0,
+            channel: 2,
+            kind: note(60, 100, 15),
+        };
+        resonance_content::observe!("bounded arrangement";
+            song.initial_bpm_1024 => 120 * 1024;
+            song.playback_interval().unwrap() => (1, 20);
+            song.events()[1] => event;
+            Song::parse(&bytes[..393]).is_err();
         );
-        assert!(Song::parse(&bytes[..393]).is_err());
         let mut late = bytes.clone();
         late[360..364].copy_from_slice(&11u32.to_be_bytes());
         let late = Song::parse(&late).unwrap();
@@ -545,24 +547,22 @@ mod tests {
                         } else {
                             (28984, &[3][..])
                         };
-                        assert_eq!(score.end_tick, end, "{name}");
-                        assert_eq!(terminal.len(), channels.len(), "{name}");
-                        for (event, &channel) in terminal.iter().zip(channels) {
-                            assert_eq!(event.channel, channel, "{name}");
-                            assert!(
-                                matches!(event.kind, Cooked::PitchBend { value: 8192 }),
-                                "{name}"
-                            );
-                        }
+                        resonance_content::observe!(name;
+                            score.end_tick => end;
+                            terminal.iter().map(|e| e.channel).collect::<Vec<_>>() => channels;
+                            terminal.iter().all(|e| matches!(e.kind, Cooked::PitchBend { value: 8192 }));
+                        );
                     }
                     "bgm_b012.song" => {
-                        assert_eq!(score.end_tick, 62016);
-                        assert_eq!(terminal.len(), 1);
-                        assert_eq!(terminal[0].channel, 12);
-                        assert!(matches!(terminal[0].kind, Cooked::Notes { length: 80, .. }));
                         let track = song.tracks.iter().find(|track| track.id == 16).unwrap();
-                        assert_eq!(track.end_tick, 62008);
-                        assert_eq!(track.events.last().unwrap().kind, note(83, 90, 80));
+                        resonance_content::observe!(name;
+                            score.end_tick => 62016;
+                            terminal.len() => 1;
+                            terminal[0].channel => 12;
+                            matches!(terminal[0].kind, Cooked::Notes { length: 80, .. });
+                            track.end_tick => 62008;
+                            track.events.last().unwrap().kind => note(83, 90, 80);
+                        );
                     }
                     _ => assert!(terminal.is_empty(), "unexpected boundary events in {name}"),
                 }

@@ -19,9 +19,8 @@ pub type Key = crate::resources::Key<Definition>;
 
 impl Definition {
     pub(crate) fn validate_spell_release(&self) -> Result<()> {
-        ensure!(
-            self.spell_recipe.is_some() || !self.recovery.is_empty(),
-            "spell release requires a spell_recipe or recovery"
+        requirements!("spell release requires a spell_recipe or recovery" =>
+            self.spell_recipe.is_some() || !self.recovery.is_empty()
         );
         self.effects
             .as_ref()
@@ -40,12 +39,11 @@ impl<W> Scene<W> {
             .get(&phase)
             .context("missing Unison scene phase")?
             .prepared()?;
-        ensure!(
+        requirements!("Unison actions[{phase}].shockwaves contains a late release" =>
             track
                 .shockwaves
                 .iter()
-                .all(|pulse| pulse.at <= track.duration),
-            "Unison actions[{phase}].shockwaves contains a late release"
+                .all(|pulse| pulse.at <= track.duration)
         );
         // A stored combination can have a trailing pose after its gameplay
         // deadline, as in Lightning Tiger Blade. The scene owns recovery.
@@ -76,14 +74,10 @@ impl crate::resources::Resource for Definition {
                 crate::sound::require_role(library, voice, crate::sound::Role::ActionVoice)?;
             }
             if let Some(speaker) = &cutin.enemy_speaker {
-                library
-                    .catalogue::<crate::battle_enemy::document::Entry>()?
-                    .get(speaker)?;
+                library.entry(speaker)?;
             }
             if let Some(EnemyPortrait::Alternate { except }) = &cutin.enemy_portrait {
-                library
-                    .catalogue::<crate::battle_enemy::document::Entry>()?
-                    .get(except)?;
+                library.entry(except)?;
             }
         }
         Ok(())
@@ -99,12 +93,10 @@ pub fn read(
 ) -> Result<(Scene, Option<SourceBank>)> {
     let path = key.entry_path();
     let bytes = read.read(&path)?;
-    ensure!(
-        bytes.len() <= JSON_LIMIT,
-        "battle scene document exceeds size limit: {path}"
-    );
-    let definition =
-        crate::library::decode(&bytes).with_context(|| format!("decode scene document {path}"))?;
+    requirements!("battle scene document exceeds size limit: {path}" => bytes.len() <= JSON_LIMIT);
+    let definition = crate::library::decode_selected(&read, &path, &bytes)
+        .map(std::sync::Arc::unwrap_or_clone)
+        .with_context(|| format!("decode scene document {path}"))?;
     prepare(definition, &path, diagnostics, read)
 }
 

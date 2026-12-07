@@ -8,28 +8,28 @@ impl Layer {
     pub(super) fn member(&self, name: &str) -> Option<&Binding> {
         self.members.get(self.physical(name))
     }
+
+    pub(super) fn check_member_kind(&self, name: &str, previous: Option<&Layer>) -> Result<()> {
+        let local = self.members.get(name);
+        let previous = previous.and_then(|layer| layer.member(name));
+        let current = self.member(name).context("missing media member")?;
+        for entry in previous.into_iter().chain(local) {
+            ensure!(
+                entry.extension() == current.extension(),
+                "{} changes the type of {name} from {} to {}",
+                self.name,
+                entry.extension(),
+                current.extension()
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Index {
     pub(super) fn member(&self, name: &str) -> Option<(usize, &Binding)> {
         let ordinal = self.files.get(name)?.layer?;
         Some((ordinal, self.layers[ordinal].member(name)?))
-    }
-
-    pub(super) fn check_member_kind(&self, name: &str, layer: &Layer) -> Result<()> {
-        let local = layer.members.get(name);
-        let previous = self.member(name).map(|(_, entry)| entry);
-        let current = layer.member(name).context("missing media member")?;
-        for entry in previous.into_iter().chain(local) {
-            ensure!(
-                entry.extension() == current.extension(),
-                "{} changes the type of {name} from {} to {}",
-                layer.name,
-                entry.extension(),
-                current.extension()
-            );
-        }
-        Ok(())
     }
 }
 
@@ -81,14 +81,6 @@ impl Library {
             .map(|entry| entry.source.as_str())
             .filter(|path| path.starts_with("_packed/"))
     }
-
-    pub fn media_names(&self) -> impl Iterator<Item = &str> {
-        self.index
-            .files
-            .keys()
-            .filter(|name| name.contains('#'))
-            .map(String::as_str)
-    }
 }
 
 impl Snapshot {
@@ -116,7 +108,7 @@ impl Snapshot {
             }
             selected
         };
-        Arc::make_mut(&mut self.captured.bindings).insert(name.into(), binding.clone());
+        Arc::make_mut(&mut self.captured.local.bindings).insert(name.into(), binding.clone());
         self.record_overrides(name);
         Ok(binding)
     }

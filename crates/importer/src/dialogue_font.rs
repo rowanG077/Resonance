@@ -15,11 +15,8 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<BitmapFont> {
 
 /// The dialogue font, battle HUD and equipment marker share this 16-column sheet.
 pub(crate) fn latin(source: &Source) -> Result<(RgbaImage, BTreeMap<char, u32>)> {
-    let latin = ui_images::read(source, "PAL_FONTB0.TOTEXB_D")?;
-    ensure!(
-        latin.dimensions() == (768, 1728),
-        "unsupported Latin font atlas"
-    );
+    native!(latin = ui_images::read(source, "PAL_FONTB0.TOTEXB_D")? =>
+        latin.dimensions() == (768, 1728), "unsupported Latin font atlas");
     let mut slots = western_slots(&source.executable)?;
     // Western slots 305 and 306 are blank. Use the Shift-JIS quote cells
     // for the artwork while retaining the Western widths for dialogue.
@@ -33,11 +30,8 @@ fn western_slots(executable: &PeImage) -> Result<BTreeMap<char, u32>> {
     // This executable table stores Shift-JIS byte pairs, even on the LE port.
     let ascii = executable.rows::<2>(0x8ad8a8, 96)?;
     for (byte, &pair) in (32_u8..127).zip(ascii) {
-        let code = u16::from_be_bytes(pair);
-        ensure!(
-            (0x8140..0x8440).contains(&code) && code & 255 >= 0x40,
-            "invalid ASCII font mapping"
-        );
+        native!(code = u16::from_be_bytes(pair) =>
+            (0x8140..0x8440).contains(&code) && code & 255 >= 0x40, "invalid ASCII font mapping");
         let index = u32::from((code >> 8) - 0x81) * 192 + u32::from((code & 255) - 0x40);
         slots.insert(char::from(byte), index);
     }
@@ -56,17 +50,11 @@ fn western_slots(executable: &PeImage) -> Result<BTreeMap<char, u32>> {
 /// Menu text continues to use the shared bitmap font's 24-unit advances.
 pub(crate) fn glyph_widths(executable: &PeImage) -> Result<BTreeMap<char, u16>> {
     let widths = executable.slice(0x8ad970, 416)?;
-    western_slots(executable)?
-        .into_iter()
-        .map(|(character, slot)| {
-            let &width = lookup!(widths[slot as usize] => "missing Steam dialogue glyph width")?;
-            ensure!(
-                width <= 48,
-                "invalid Steam dialogue width for {character:?}"
-            );
-            Ok((character, if width == 0 { 24 } else { u16::from(width) }))
-        })
-        .collect()
+    read_table(western_slots(executable)?, |(character, slot)| {
+        let &width = lookup!(widths[slot as usize] => "missing Steam dialogue glyph width")?;
+        requirements!("invalid Steam dialogue width for {character:?}" => width <= 48);
+        Ok((character, if width == 0 { 24 } else { u16::from(width) }))
+    })
 }
 
 fn shift_jis(pair: &[u8; 2]) -> Option<char> {
@@ -79,15 +67,11 @@ fn shift_jis(pair: &[u8; 2]) -> Option<char> {
 pub(crate) fn atlas(source: &Source) -> Result<(BitmapFont, RgbaImage)> {
     let executable = source.executable.as_ref();
     let (latin, slots) = latin(source)?;
-    let mut pages = Vec::new();
-    for page in 0..20 {
+    let pages = read_rows(0..20, |page| {
         let pixels = ui_images::read(source, &format!("FONTDATA_PIC{page:03}.TOTEXB_D"))?;
-        ensure!(
-            pixels.dimensions() == (384, 288),
-            "unsupported dialogue font page"
-        );
-        pages.push(pixels);
-    }
+        requirements!("unsupported dialogue font page" => pixels.dimensions() == (384, 288));
+        Ok(pixels)
+    })?;
     let mut tiles = BTreeMap::new();
     // The first three pages cover Shift-JIS rows 81–83. Pages 3–19
     // resume at row 88 with the first-level kanji from 亜 through 腕.

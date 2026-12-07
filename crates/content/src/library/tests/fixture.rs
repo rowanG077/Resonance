@@ -3,13 +3,23 @@
 //! deliberately never refreshed by a subsequent edit.
 use super::*;
 
+pub(crate) fn installed_root() -> Result<PathBuf> {
+    std::env::var_os("RESONANCE_TEST_ASSETS")
+        .map(PathBuf::from)
+        .context("set RESONANCE_TEST_ASSETS")
+}
+
 #[track_caller]
-pub(super) fn expect_failure<T>(result: Result<T>, fragments: &[&str]) {
+pub(crate) fn expect_failure<T>(result: Result<T>, fragments: &[&str]) {
     observe_error("operation", result, fragments)
 }
 
 #[track_caller]
-fn observe_error<T>(scope: impl fmt::Display, result: Result<T>, fragments: &[&str]) {
+pub(crate) fn observe_error<T, E: fmt::Display>(
+    scope: impl fmt::Display,
+    result: Result<T, E>,
+    fragments: &[&str],
+) {
     let Err(error) = result else {
         panic!("{scope} succeeded, expected rejection mentioning {fragments:?}")
     };
@@ -22,7 +32,7 @@ fn observe_error<T>(scope: impl fmt::Display, result: Result<T>, fragments: &[&s
     }
 }
 
-pub(in crate::library) fn prepare(snapshot: Snapshot, strict: bool) -> Result<Files> {
+pub(crate) fn prepare(snapshot: Snapshot, strict: bool) -> Result<Files> {
     Files::from_snapshot(snapshot, || false, Diagnostics::new(strict))
 }
 
@@ -40,30 +50,53 @@ pub(in crate::library) enum Destination<'a> {
     Conflict(&'a Path, &'a str),
 }
 
+impl Snapshot {
+    #[track_caller]
+    pub(crate) fn verify(
+        &mut self,
+        path: &str,
+        limit: usize,
+        expected: impl AsRef<[u8]>,
+    ) -> Result<()> {
+        assert_eq!(&*self.read(path, limit)?, expected.as_ref(), "{path}");
+        Ok(())
+    }
+
+    #[track_caller]
+    pub(in crate::library) fn verify_shared(
+        &mut self,
+        path: &str,
+        limit: usize,
+        expected: &Arc<[u8]>,
+    ) -> Result<()> {
+        assert!(
+            Arc::ptr_eq(&self.read(path, limit)?, expected),
+            "copied {path}"
+        );
+        Ok(())
+    }
+}
+
 pub(crate) struct Fixture(pub(crate) tempfile::TempDir);
 
 impl Fixture {
     pub(crate) fn new() -> Self {
         let fixture = Self(tempfile::tempdir().unwrap());
-        let descriptor = Descriptor {
-            version: VERSION,
-            game: GAME.into(),
-        };
-        fixture.write(
-            &format!("base/{DESCRIPTOR}"),
-            serde_json::to_vec(&descriptor).unwrap(),
+        fixture.base(
+            DESCRIPTOR,
+            Descriptor {
+                version: VERSION,
+                game: GAME.into(),
+            },
         );
         fixture
     }
 
-    pub(in crate::library) fn path(&self, path: &str) -> PathBuf {
+    pub(crate) fn path(&self, path: &str) -> PathBuf {
         self.0.path().join(path)
     }
 
-    pub(in crate::library) fn packages<const N: usize>(
-        &self,
-        names: [&str; N],
-    ) -> Result<[PathBuf; N]> {
+    pub(crate) fn packages<const N: usize>(&self, names: [&str; N]) -> Result<[PathBuf; N]> {
         let paths = names.map(|name| self.path(name));
         for path in &paths {
             init_mod(path)?;
@@ -77,39 +110,71 @@ impl Fixture {
         fs::write(path, bytes).unwrap();
     }
 
-    pub(crate) fn publish(&self, layer: &str, path: &str, document: Value) {
-        self.write(
-            &format!("{layer}/{path}"),
-            serde_json::to_vec(&document).unwrap(),
-        );
+    /// Raw and encoded files share the same layer-relative addressing.
+    pub(crate) fn put(&self, layer: &str, path: &str, bytes: impl AsRef<[u8]>) {
+        self.write(&format!("{layer}/{path}"), bytes);
     }
 
-    /// A set of ordinary documents, each with its own file and provenance.
-    pub(in crate::library) fn documents(&self, layer: &str, files: Value) {
-        let Value::Object(files) = files else {
-            panic!("expected a path to document map")
-        };
-        for (path, document) in files {
-            self.publish(layer, &path, document);
-        }
+    pub(crate) fn publish(&self, layer: &str, path: &str, document: impl Serialize) {
+        self.put(layer, path, serde_json::to_vec(&document).unwrap());
+    }
+
+    /// Reopen the current selection on each edit. Validation and reference
+    /// checking must see the same typed document as a gameplay caller.
+    pub(crate) fn row<T: Resource + Clone>(&self, key: &Key<T>) -> Result<T> {
+        self.open(&[])?.entry(key).cloned()
+    }
+    pub(crate) fn replace<T: Resource>(&self, key: &Key<T>, row: &T) {
+        self.base(&key.entry_path(), row);
+    }
+
+    pub(crate) fn base(&self, path: &str, document: impl Serialize) {
+        self.publish("base", path, document);
+    }
+
+    /// Reopen manifest-bearing packages, including all normal compatibility checks.
+    pub(crate) fn open_packages(&self, packages: &[PathBuf]) -> Result<Library> {
+        Library::open_paths(&self.path("base"), packages)
+    }
+
+    pub(crate) fn localized(
+        &self,
+        packages: &[PathBuf],
+        text: &str,
+        audio: &str,
+    ) -> Result<Library> {
+        Library::open_paths_with_languages(&self.path("base"), packages, text, audio)
+    }
+
+    pub(crate) fn snapshot(&self, mods: &[&str]) -> Result<Snapshot> {
+        Ok(self.open(mods)?.snapshot())
     }
 
     /// Keep the compiler, schema and VM in the loop even for a one-field edit.
-    pub(in crate::library) fn patch(&self, layer: &str, path: &str, kind: &str, body: &str) {
+    pub(crate) fn patch(&self, layer: &str, path: &str, kind: &str, body: &str) {
         let source = format!(
             "script assets; use assets::{kind}; use std;\npub fn patch(original: {kind}) -> {kind} {{\n{body}\n}}"
         );
-        self.write(&format!("{layer}/{path}"), source);
+        self.put(layer, path, source);
     }
 
-    pub(in crate::library) fn overlay(&self, layer: &str, changes: &str) {
+    pub(crate) fn change(&self, layer: &str, path: &str, kind: &str, changes: &str) {
+        self.patch(
+            layer,
+            path,
+            kind,
+            &format!("let mut value = original;\n{changes}\nreturn value;"),
+        );
+    }
+
+    pub(crate) fn overlay(&self, layer: &str, changes: &str) {
         let body = format!("let mut library = original;\n{changes}\nreturn library;");
         self.patch(layer, "overlay.sym", "Library", &body);
     }
 
-    pub(super) fn diff(&self, layer: &str, path: &str, before: &str, after: &str) {
+    pub(crate) fn diff(&self, layer: &str, path: &str, before: &str, after: &str) {
         let change = diffy::create_patch(before, after);
-        self.write(&format!("{layer}/{path}.patch"), change.to_string());
+        self.put(layer, &format!("{path}.patch"), change.to_string());
     }
 
     #[track_caller]
@@ -119,6 +184,17 @@ impl Fixture {
             self.open(layers),
             fragments,
         );
+    }
+
+    /// Replace a single document and reopen just that layer over the live base.
+    pub(crate) fn admit(
+        &self,
+        layer: &str,
+        path: &str,
+        document: impl Serialize,
+    ) -> Result<Library> {
+        self.publish(layer, path, document);
+        self.open((layer != "base").then_some(layer).as_slice())
     }
 
     /// A valid library may still lack playback files. Require admission to
@@ -201,9 +277,7 @@ impl Fixture {
     }
 
     pub(crate) fn files(&self, diagnostics: Diagnostics) -> Result<Files> {
-        let library = self.open(&[])?;
-        let snapshot = library.metadata_snapshot()?;
-        Files::from_snapshot(snapshot, || false, diagnostics)
+        Files::from_snapshot(self.open(&[])?.metadata_snapshot()?, || false, diagnostics)
     }
 
     pub(super) fn field_bindings(&self, layer: &str, ids: &[(u32, &str)]) {
@@ -211,50 +285,64 @@ impl Fixture {
             .iter()
             .map(|(id, name)| (*id, format!("fields/{name}")))
             .collect();
-        self.publish(layer, FIELDS, json!(values));
+        self.publish(layer, FIELDS, values);
     }
 
-    pub(super) fn field(&self, layer: &str, name: &str) {
+    pub(crate) fn sound(&self, layer: &str, name: &str, sound: Value) {
+        self.publish(layer, &format!("audio/sounds/{name}/sound.jsonc"), sound);
+    }
+
+    pub(crate) fn voice(&self, layer: &str, name: &str, source: impl Serialize) {
+        self.sound(layer, name, json!({"kind":"voice","source":source}));
+    }
+
+    pub(crate) fn field(&self, layer: &str, name: &str) {
+        let root = format!("fields/{name}");
         self.publish(
             layer,
-            &format!("fields/{name}/field.jsonc"),
+            &format!("{root}/field.jsonc"),
             json!({
-                "script":format!("fields/{name}/scenario.sym"),
-                "scene":format!("fields/{name}/scene.jsonc"),
-                "actors":format!("fields/{name}/actors.jsonc")
+                "script":format!("{root}/scenario.sym"),
+                "scene":format!("{root}/scene.jsonc"),
+                "actors":format!("{root}/actors.jsonc")
             }),
         );
+    }
+
+    /// The files and the original selectors are independent. In particular,
+    /// replacing just the binding table must leave the field files inherited.
+    pub(super) fn fields(&self, fields: &[(u32, &str)]) {
+        for &(_, name) in fields {
+            self.field("base", name);
+        }
+        self.field_bindings("base", fields);
     }
 
     pub(crate) fn enemy(&self, name: &str) -> Result<Value> {
         let preview = format!("models/previews/{name}");
         let monster = format!("monsters/{name}");
         let action = format!("battle/artes/{name}");
-        self.documents("base", json!({
-            (format!("{preview}/model.jsonc")): {
+        crate::check::install! { self, "base";
+            format!("{preview}/model.jsonc") => json {
                 "parts":[{"resource":0,"mesh":"body.glb","textures":[],"materials":[]}]
-            },
-            (format!("{monster}/monster.jsonc")): {
+            };
+            format!("{monster}/monster.jsonc") => json {
                 "number":1,"name":name,"location":"test","category":"unknown","unseen_count_group":0,
                 "statistics":[{"hp":1,"tp":0,"initial_hp":0,"initial_tp":0,"attack":1,"thrust":0,
                     "defense":0,"intelligence":0,"accuracy":0,"evasion":0,"luck":0,"level":1,"experience":0,"gald":0}],
                 "drops":[null,null],"drop_chances":[0,0],"grade":0,"steal":null,"steal_chance":0,
                 "attack_element":null,"preview":preview
-            },
-            (format!("{action}/action.jsonc")): {
+            };
+            format!("{action}/action.jsonc") => json {
                 "execution":{"kind":"martial","duration":20,"recovery":1,"events":[]}
-            }
-        }));
+            };
+        }
         let mut rules = serde_json::to_value(crate::battle_enemy::rules::tests::fixture()?)?;
         for row in rules["actions"]["rows"].as_array_mut().unwrap() {
             row["execution"] = action.clone().into();
         }
         let entry = json!({"monster":monster,"rules":rules});
-        self.publish(
-            "base",
-            &format!("battle/enemies/{name}/enemy.jsonc"),
-            entry.clone(),
-        );
+        self.base(&format!("battle/enemies/{name}/enemy.jsonc"), &entry);
         Ok(entry)
     }
 
@@ -264,59 +352,48 @@ impl Fixture {
         self.field("base", "start");
         let gems: Vec<_> = (1..=5).map(|i| format!("items/gem-{i}")).collect();
         for key in &gems {
-            self.publish(
-                "base",
-                &format!("{key}/item.jsonc"),
-                json!({"category":"utility"}),
-            );
+            self.base(&format!("{key}/item.jsonc"), json!({"category":"utility"}));
         }
         let effects: BTreeMap<_, _> = menu_data::MealEffect::ALL
             .map(|effect| (effect, "Effect"))
             .into();
-        self.documents("base", json!({
-            "characters/lloyd/character.jsonc": {"name":"Lloyd","growth":{},
-                "initial":{"costume":"costumes/lloyd/default","title":"titles/lloyd/default","stats":{"hp":1}}},
-            "titles/lloyd/default/title.jsonc":{"character":"characters/lloyd"},
-            "costumes/lloyd/default/costume.jsonc":{"character":"characters/lloyd"},
-            (crate::session::PARTY_RULES): {"experience":[0,0],"initial":{
+        crate::check::install! { self, "base";
+            "characters/lloyd/character.jsonc" => json {"name":"Lloyd","growth":{},
+                "initial":{"costume":"costumes/lloyd/default","title":"titles/lloyd/default","stats":{"hp":1}}};
+            "titles/lloyd/default/title.jsonc" => json {"character":"characters/lloyd"};
+            "costumes/lloyd/default/costume.jsonc" => json {"character":"characters/lloyd"};
+            crate::session::PARTY_RULES => json {"experience":[0,0],"initial":{
                 "start_field":"fields/start","new_game_plus_field":"fields/start","start_position":[0,0,0],
                 "start_heading":0,"members":["characters/lloyd"],"formation":["characters/lloyd"],
-                "leader":"characters/lloyd","chef":"characters/lloyd"}},
-            (crate::ex_skills::PATH): {"gem_items":gems,"labels":{},"activation_labels":{}},
-            "ex-skills/test/skill.jsonc": {"text":{"name":"Test","description":"Description"}},
-            (crate::foraging::PATH): {"pools":{},"fields":{}},
-            (crate::cooking::PATH): {"preferences":{},"bonus_skill":null,"affinity_owner":null,
-                "labels":{},"effect_names":effects},
-            (menu_data::CRAFTING_PATH): {"labels":{"heading":"Craft","confirmation":"Craft?",
-                "yes":"Yes","no":"No","missing_materials":"Missing","inventory_full":"Full"}},
-            (menu_data::WORLD_MAP_PATH): {"names":{"sylvarant":"Sylvarant","tethe_alla":"Tethe'alla"},"field_locations":{}},
-            (menu_data::MONSTER_BOOK_PATH): {"labels":{}},
-            (menu_data::GRADE_SHOP_PATH): grade::fixture(),
-            (menu_data::PRESENTATION_PATH): {"labels":{},
+                "leader":"characters/lloyd","chef":"characters/lloyd"}};
+            crate::ex_skills::PATH => json {"gem_items":gems,"labels":{},"activation_labels":{}};
+            "ex-skills/test/skill.jsonc" => json {"text":{"name":"Test","description":"Description"}};
+            crate::foraging::PATH => json {"pools":{},"fields":{}};
+            crate::cooking::PATH => json {"preferences":{},"bonus_skill":null,"affinity_owner":null,
+                "labels":{},"effect_names":effects};
+            menu_data::CRAFTING_PATH => json {"labels":{"heading":"Craft","confirmation":"Craft?",
+                "yes":"Yes","no":"No","missing_materials":"Missing","inventory_full":"Full"}};
+            menu_data::WORLD_MAP_PATH => json {"names":["Sylvarant","Tethe'alla"],"field_locations":{}};
+            menu_data::MONSTER_BOOK_PATH => json {"labels":{}};
+            menu_data::GRADE_SHOP_PATH => json (grade::fixture());
+            menu_data::PRESENTATION_PATH => json {"labels":{},
                 "items":{"item_categories":[],"inventory_categories":[],"item_group_prompt":"Choose","item_bottle_count":"Count"},
                 "status":{"technical_type":"Technical","strike_type":"Strike","conditions":{
                     "poison":"Poison","severe_poison":"Severe poison","paralysis":"Paralysis","petrified":"Petrified",
                     "curse":"Curse","attack_up":"Attack up","attack_down":"Attack down","defense_up":"Defense up",
                     "defense_down":"Defense down","accuracy_up":"Accuracy up","accuracy_down":"Accuracy down",
                     "magic_attack_up":"Magic up","magic_attack_down":"Magic down","magic_defense_up":"Magic defense",
-                    "knockout":"Knockout"}}}
-        }));
-        let mut groups = serde_json::Map::new();
-        for (name, count) in ["action", "skill_magic", "position"]
-            .into_iter()
-            .zip(strategy::STRATEGY_COUNTS)
-        {
-            let options: Vec<_> = (0..count).map(|i| {
-                let mut value=json!({"name":format!("choice-{i}"),"text":{"name":format!("Choice {i}"),"description":["Description"]}});
-                if name == "position" && i > 0 { value["lane"] = json!("front"); }
-                value
-            }).collect();
-            groups.insert(name.into(), json!({"name":name,"options":options}));
+                    "knockout":"Knockout"}}};
         }
-        self.publish("base",strategy::PATH,json!({"groups":groups,"default_position":"front",
-            "presets":vec![json!({"name":"Preset","default":{"action":"choice-0","skill_magic":"choice-0","position":"choice-0"}});3],
-            "keyboard":{"rows":vec!["ABCDEFGHIJ";9],"actions":{"move_right":"Right","move_left":"Left",
-                "delete":"Delete","confirm":"Confirm","cancel":"Cancel","initial":"Initial"}},"labels":{}}));
+        let groups = strategy::STRATEGY_COUNTS.map(|count|
+            (0..count).map(|i|json!({"text":{"name":format!("Choice {i}"),"description":["Description"]}})).collect::<Vec<_>>());
+        self.base(strategy::PATH,json!({
+            "groups":groups,"group_labels":["action","skill_magic","position"],
+            "positions":["front","front","front","front","front","front"],"default_position":"front",
+            "presets":vec![json!({"name":"Preset","default":[0,0,0]});3],
+            "keyboard":"ABCDEFGHIJ".repeat(9),
+            "keys":[" "," "," ","Right","Left","Delete","Confirm","Cancel","Initial"],"labels":{}
+        }));
         Ok(())
     }
 

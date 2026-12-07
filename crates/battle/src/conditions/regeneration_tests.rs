@@ -1,18 +1,21 @@
+use super::tests::INACTIVE;
 use super::*;
 use crate::damage::certain_condition;
+use crate::tests::scenario::Step::{Pause, Wait};
 use crate::{ActorAvailability, Side, tests::actor};
 use crate::{ActorId, Battle, Cue, RecoveryKind};
 use anyhow::Result;
+use resonance_content::observe;
 
 fn battle() -> Battle {
     let mut owner = actor(Side::Party);
     owner.set_test_vitals((20, 1000), (5, 200));
-    owner.conditions = Conditions::from_intrinsic(ConditionSet::of(&[RegenerateHp, RegenerateTp]));
+    owner.conditions = Conditions::from_intrinsic(REGENERATION);
     owner.conditions.reload_gear_regeneration(GearRegeneration {
         hp_percent: 3,
         tp_percent: 1,
     });
-    crate::tests::prepare_actors(vec![owner, actor(Side::Enemy)], 17)
+    crate::tests::prepare_actors([owner, actor(Side::Enemy)], 17)
         .finish()
         .unwrap()
 }
@@ -38,16 +41,14 @@ fn regeneration_ticks_every_period_and_emits_recovery_feedback_once() {
             assert!(cues.contains(&cue), "{cue:?} missing in {cues:?}");
         }
         assert_eq!(battle.actors[0].hp, expected_hp);
+        let clocks = battle.actors[0].conditions.periodic_effects();
         assert!(
-            battle.actors[0]
-                .conditions
-                .periodic_effects()
+            clocks
                 .iter()
                 .all(|effect| effect.remaining == effect.period)
         );
     }
-    assert_eq!(battle.actors[0].tp, 9);
-    assert_eq!(battle.random_state(), seed);
+    observe!(battle.actors[0].tp => 9, battle.random_state() => seed);
 }
 
 #[test]
@@ -72,71 +73,58 @@ fn regeneration_respects_recovery_boost_weak_caps_and_tp_maximum() {
         }
         let seed = battle.random_state();
         battle.condition_visits(REGENERATION_INTERVAL);
-        assert_eq!(battle.actors[0].hp, expected);
-        assert_eq!(battle.actors[0].tp, 200);
-        assert_eq!(battle.random_state(), seed);
+        observe!(battle.actors[0].vitals() => (expected, 200), battle.random_state() => seed);
     }
 }
 
-#[test]
-fn cure_and_equipment_refresh_preserve_live_grants_but_unequipping_removes_them() {
-    let mut battle = battle();
-    battle.condition_visits(17);
-    let conditions = &mut battle.actors[0].conditions;
-    let periodic = conditions.periodic_effects().to_vec();
-    for cure in [Cure::Physical, Cure::AntiMagic, Cure::All] {
-        conditions.apply_hit(certain_condition(Paralysis));
-        conditions.cure(cure);
+resonance_content::scenarios! {
+    setup { let mut battle = battle(); }
+    cure_and_equipment_refresh_preserve_live_grants_but_unequipping_removes_them {
+        battle.condition_visits(17);
+        let conditions = &mut battle.actors[0].conditions;
+        let periodic = conditions.periodic_effects().to_vec();
+        for cure in [Cure::Physical, Cure::AntiMagic, Cure::All] {
+            conditions.apply_hit(certain_condition(Paralysis));
+            conditions.cure(cure);
+            assert_eq!(conditions.periodic_effects(), periodic);
+            assert!(!conditions.base().intersects(REGENERATION));
+        }
+        conditions.reload_layers(conditions.layers());
         assert_eq!(conditions.periodic_effects(), periodic);
-        assert!(
-            !conditions
-                .base()
-                .intersects(ConditionSet::of(&[RegenerateHp, RegenerateTp]))
+        conditions.reload_layers(Layers::default());
+        assert!(conditions.periodic_effects().is_empty());
+        assert!(battle.condition_visits(REGENERATION_INTERVAL).is_empty());
+        assert_eq!(battle.actors[0].vitals(), (20, 5));
+        battle.actors[0].conditions.reload_layers(Layers {
+            intrinsic: RegenerateHp.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            battle.actors[0].conditions.periodic_effects()[0].remaining,
+            REGENERATION_INTERVAL
         );
     }
-    conditions.reload_layers(conditions.layers());
-    assert_eq!(conditions.periodic_effects(), periodic);
-    conditions.reload_layers(Layers::default());
-    assert!(conditions.periodic_effects().is_empty());
-    assert!(battle.condition_visits(REGENERATION_INTERVAL).is_empty());
-    assert_eq!(battle.actors[0].vitals(), (20, 5));
-    battle.actors[0].conditions.reload_layers(Layers {
-        intrinsic: RegenerateHp.into(),
-        ..Default::default()
-    });
-    assert_eq!(
-        battle.actors[0].conditions.periodic_effects()[0].remaining,
-        REGENERATION_INTERVAL
-    );
-}
 
-#[test]
-fn regeneration_holds_for_global_pauses_phase_and_unavailability_not_hit_stop() -> Result<()> {
-    let mut battle = battle();
-    let before = battle.actors[0].conditions.clone();
-    battle.step_paused()?;
-    assert_eq!(battle.actors[0].conditions, before);
-    battle.advance_condition_callbacks(0, false, &mut vec![]);
-    for availability in [
-        ActorAvailability::Dead,
-        ActorAvailability::Absent,
-        ActorAvailability::Petrified,
-    ] {
-        battle.actors[0].availability = availability;
-        battle.condition_visits(1);
+    regeneration_holds_for_global_pauses_phase_and_unavailability_not_hit_stop {
+        let before = battle.actors[0].conditions.clone();
+        battle.play(Pause)?;
         assert_eq!(battle.actors[0].conditions, before);
+        battle.advance_condition_callbacks(0, false, &mut vec![]);
+        for availability in INACTIVE {
+            battle.actors[0].availability = availability;
+            battle.condition_visits(1);
+            assert_eq!(battle.actors[0].conditions, before);
+        }
+        battle.actors[0].availability = ActorAvailability::Active;
+        battle.actors[0].hit_stop = 9;
+        battle.condition_visits(1);
+        let clocks = battle.actors[0].conditions.periodic_effects();
+        assert!(
+            clocks
+                .iter()
+                .all(|e| e.remaining == REGENERATION_INTERVAL - 1)
+        );
     }
-    battle.actors[0].availability = ActorAvailability::Active;
-    battle.actors[0].hit_stop = 9;
-    battle.condition_visits(1);
-    assert!(
-        battle.actors[0]
-            .conditions
-            .periodic_effects()
-            .iter()
-            .all(|effect| effect.remaining == REGENERATION_INTERVAL - 1)
-    );
-    Ok(())
 }
 
 #[test]
@@ -147,8 +135,8 @@ fn poison_and_regeneration_share_the_update() -> Result<()> {
         intrinsic: ConditionSet::of(&[PoisonMild, RegenerateHp, RegenerateTp]),
         ..Default::default()
     });
-    let mut battle = crate::tests::prepared(vec![owner], 17).finish()?;
-    crate::tests::step_idle(&mut battle, REGENERATION_INTERVAL)?;
+    let mut battle = crate::tests::prepared([owner], 17).finish()?;
+    battle.play(Wait(REGENERATION_INTERVAL))?;
     assert_eq!(battle.actors[0].vitals(), (31, 7));
     assert_eq!(
         battle.actors[0].conditions.remaining(AttackUp),

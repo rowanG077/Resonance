@@ -1,7 +1,7 @@
 //! Convert the world controller's actor setup and per-frame UV updates to tracks.
 use super::*;
 use resonance_content::{
-    TextureAnimation, TextureInterpolation,
+    TextureAnimation, TextureInterpolation, TextureSequence,
     overworld::{
         CinematicActor as Actor, CinematicBlend as Blend, CinematicClock as Clock,
         CinematicUv as Uv,
@@ -28,64 +28,57 @@ fn glow(blend: Blend) -> Actor {
 // Mode 1 wraps the display counter at the product of period and scale.
 // Mode 2 instead advances an atlas index in the scene update handler.
 fn scroll(axis: usize, period: f32, step: u32, clock: Clock) -> Result<Uv> {
-    let ticks = period as u32;
-    ensure!(
-        (1..=36000).contains(&ticks) && step > 0,
-        "invalid cinematic scroll period"
-    );
-    let offsets = (0..ticks)
-        .map(|tick| {
-            let mut pair = [0.; 2];
-            pair[axis] = (tick / step * step) as f32 / period;
-            pair
-        })
-        .collect();
+    native!(ticks = period as u32 =>
+        (1..=36000).contains(&ticks) && step > 0, "invalid cinematic scroll period");
+    let offsets = map_rows(0..ticks, |tick| {
+        let mut pair = [0.; 2];
+        pair[axis] = (tick / step * step) as f32 / period;
+        pair
+    });
     Ok(Uv {
         clock,
         animation: TextureAnimation {
             texture: 0,
             interpolation: TextureInterpolation::Scroll,
             delay_ticks: 0,
-            offsets,
+            sequence: TextureSequence::sampled(offsets)?,
             loop_start: 0,
         },
     })
 }
 
-fn atlas(texture: usize, offsets: Vec<[f32; 2]>) -> Uv {
-    Uv {
+fn atlas(texture: usize, offsets: Vec<[f32; 2]>) -> Result<Uv> {
+    Ok(Uv {
         clock: Clock::Scene,
         animation: TextureAnimation {
             texture,
             interpolation: TextureInterpolation::Step,
             delay_ticks: 0,
             loop_start: offsets.len() - 1,
-            offsets,
+            sequence: TextureSequence::sampled(offsets)?,
         },
-    }
+    })
 }
 
 // Modes 3 and 4 advance the two portal layers once per frame
 // after drawing. Both hold their final frame instead of wrapping.
 fn portal(image: &pe::Image) -> Result<Vec<Uv>> {
     let scalar = |at| image.load_double(at);
-    let layer = |texture: u32, hold: u8, pieces: &[(u8, f32, f32)]| {
-        let offsets = (0..=hold)
-            .map(|tick| {
-                let &(start, base, rate) = &pieces[pieces.partition_point(|p| p.0 <= tick) - 1];
-                [0., rate.mul_add(f32::from(tick - start), base)]
-            })
-            .collect();
-        Uv {
+    let layer = |texture: u32, hold: u8, pieces: &[(u8, f32, f32)]| -> Result<Uv> {
+        let offsets = map_rows(0..=hold, |tick| {
+            let &(start, base, rate) = &pieces[pieces.partition_point(|p| p.0 <= tick) - 1];
+            [0., rate.mul_add(f32::from(tick - start), base)]
+        });
+        Ok(Uv {
             clock: Clock::Scene,
             animation: TextureAnimation {
                 texture: texture as usize,
                 interpolation: TextureInterpolation::Scroll,
                 delay_ticks: 1,
                 loop_start: usize::from(hold),
-                offsets,
+                sequence: TextureSequence::sampled(offsets)?,
             },
-        }
+        })
     };
     let rate = scalar(0x4badaa)?;
     Ok(vec![
@@ -97,12 +90,12 @@ fn portal(image: &pe::Image) -> Result<Vec<Uv>> {
                 (image.byte(0x4bafea)?, scalar(0x4bb00e)?, scalar(0x4badb9)?),
                 (image.byte(0x4baffb)?, scalar(0x4bb027)?, rate),
             ],
-        ),
+        )?,
         layer(
             image.word(0x4af9d6)?,
             image.byte(0x4bb0f9)?,
             &[(0, 0., image.load_float(0x4afa14)?.recip())],
-        ),
+        )?,
     ])
 }
 
@@ -111,16 +104,14 @@ fn ranch(image: &pe::Image, id: u16, windows: &[(u32, u32)]) -> Result<BTreeMap<
     let bursts = image.word(0x4b0032)? as usize;
     let count = usize::from(image.byte(0x4afd0d)?);
     let pulses = count - bursts;
-    let burst_rows = image.load_float(0x4afce8)?;
-    let pulse_rows = image.load_float(0x4afcf0)?;
+    native!(pe image; load_float { burst_rows: 0x4afce8, pulse_rows: 0x4afcf0 });
     // The smoke controller is unrolled four times. Each branch selects
     // an atlas row by comparing half the elapsed ticks with a threshold.
     let mut pulse = vec![(image.byte(0x4b02b6)?, image.byte(0x4b02ec)?)];
     for at in (0x4b02bb..=0x4b02e8).step_by(9) {
         pulse.push((image.byte(at)?, image.byte(at + 4)?));
     }
-    let mut actors = BTreeMap::new();
-    for i in 0..count {
+    read_table(0..count, |i| {
         let window = if i < bursts {
             index * bursts + i
         } else {
@@ -128,10 +119,7 @@ fn ranch(image: &pe::Image, id: u16, windows: &[(u32, u32)]) -> Result<BTreeMap<
             3 * bursts + index * pulses + (i - bursts)
         };
         let (begin, end) = windows[window];
-        ensure!(
-            begin <= end && end < 36000,
-            "invalid cinematic atlas window"
-        );
+        requirements!("invalid cinematic atlas window" => begin <= end, end < 36000);
         let mut offsets = vec![[0.; 2]; begin as usize];
         for elapsed in 0..=end - begin {
             let row = if i < bursts {
@@ -147,10 +135,9 @@ fn ranch(image: &pe::Image, id: u16, windows: &[(u32, u32)]) -> Result<BTreeMap<
         }
         offsets.push([0.; 2]);
         let mut actor = effect(Blend::Additive);
-        actor.uv.push(atlas(0, offsets));
-        actors.insert(i as u8 + 1, actor);
-    }
-    Ok(actors)
+        actor.uv.push(atlas(0, offsets)?);
+        Ok((i as u8 + 1, actor))
+    })
 }
 
 pub(super) fn read(

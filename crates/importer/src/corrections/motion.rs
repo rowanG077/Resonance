@@ -8,13 +8,14 @@ use resonance_content::{
     model_preview::ModelPreview,
     overworld::document::Model as WorldModel,
     resources::Key,
-    secondary_motion::{Parameter, PlaneDefinition},
+    secondary_motion::CollisionPlane,
 };
 
 mod presets;
 
+type Rules = fn(&str) -> Option<Motion>;
+
 struct Motion {
-    names: &'static [&'static str],
     gravity: f32,
     damping: f32,
     attraction: f32,
@@ -24,14 +25,8 @@ struct Motion {
     plane: Option<(&'static str, f32, f32, f32)>,
 }
 
-const fn motion(
-    names: &'static [&'static str],
-    gravity: f32,
-    damping: f32,
-    attraction: f32,
-) -> Motion {
+const fn motion(gravity: f32, damping: f32, attraction: f32) -> Motion {
     Motion {
-        names,
         gravity,
         damping,
         attraction,
@@ -63,38 +58,29 @@ impl Motion {
         self.plane = Some((anchor, y, offset, strength));
         self
     }
-
-    fn parameter(&self, value: f32, count: usize) -> Parameter {
-        if self.tapered {
-            // Long hair and cloth have heavier roots. Reduce gravity and drag towards the tip.
-            Parameter::PerJoint(
-                std::iter::successors(Some(value), |v| Some(v / 1.2))
-                    .take(count)
-                    .collect(),
-            )
-        } else {
-            Parameter::Uniform(value)
-        }
-    }
 }
 
-fn restore(part: &mut ScenePart, rules: &[Motion]) {
+fn restore(part: &mut ScenePart, rules: Rules) {
     for chain in &mut part.secondary_motion.chains {
-        let Some(rule) = rules
-            .iter()
-            .find(|r| r.names.contains(&chain.name.as_str()))
-        else {
+        let Some(rule) = rules(&chain.name) else {
             continue;
         };
         chain.enabled = true;
-        chain.gravity = rule.parameter(rule.gravity, chain.joints.len());
-        chain.damping = rule.parameter(rule.damping, chain.joints.len());
+        let (mut gravity, mut damping) = (rule.gravity, rule.damping);
+        for joint in &mut chain.joints {
+            joint.gravity = gravity;
+            joint.damping = damping;
+            // Long hair and cloth have heavier roots. Reduce gravity and drag towards the tip.
+            if rule.tapered {
+                gravity /= 1.2;
+                damping /= 1.2;
+            }
+        }
         chain.attraction = rule.attraction;
-        chain.lock_rotation_x = rule.lock_x;
-        chain.lock_rotation_y = rule.lock_y;
+        chain.rotation_locks = [rule.lock_x, rule.lock_y];
         chain.collision_plane = rule
             .plane
-            .map(|(anchor, y, offset, strength)| PlaneDefinition {
+            .map(|(anchor, y, offset, strength)| CollisionPlane {
                 anchor: anchor.into(),
                 normal: [0., y, 0.],
                 offset,
@@ -198,14 +184,16 @@ pub(crate) fn apply(library: &Path) -> Result<()> {
         |blade: &mut WeaponDefinition| {
             for part in blade.parts.values_mut() {
                 for layer in &mut part.layers {
-                    restore(&mut layer.scene, &[motion(&["tassel"], 0.766, 0.333, 0.03)]);
+                    restore(&mut layer.scene, |name| {
+                        (name == "tassel").then_some(motion(0.766, 0.333, 0.03))
+                    });
                 }
             }
         },
     )
 }
 
-fn body(parts: &mut [ScenePart], rules: &[Motion]) {
+fn body(parts: &mut [ScenePart], rules: Rules) {
     for part in parts.iter_mut() {
         restore(part, rules);
     }

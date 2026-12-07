@@ -1,24 +1,17 @@
 //! Ground patterns selected by the stored spell initializer table.
 use super::*;
 
-pub(super) fn read(image: &PeImage, init: u32) -> Result<Option<PatternSpell>> {
-    match init {
-        0x415f10 => lance(image).map(Some),
-        0x413130 => prism_sword(image).map(Some),
-        _ => Ok(None),
-    }
-}
-
 // Holy Lance and Bloody Lance share a pattern and choose their stage colors
 // separately. Ground markers and elevated shots use the same ring.
-fn lance(image: &PeImage) -> Result<PatternSpell> {
+pub(super) fn lance(image: &PeImage) -> Result<PatternSpell> {
     let mut pattern = PatternSpell::new(GROUND);
     pattern.startup_member = image.small(0x415fa2)?;
     let effect = |tick, member, offset| effect(tick, member, PatternPlacement::Scene(offset));
 
-    let marker_period = image.word(0x416052)? as usize;
-    let period = image.word(0x416183)? as usize;
-    ensure!(marker_period > 0 && period > 0, "zero Lance interval");
+    native! { pe image;
+        offset { marker_period: 0x416052, period: 0x416183 };
+        check marker_period > 0 && period > 0, "zero Lance interval";
+    }
     let markers = (0..image.small(0x416048)?).step_by(marker_period);
     let launches = (image.small(0x41616c)?..image.small(0x416176)?).step_by(period);
     let radians = image.load_double(0x41606c)?;
@@ -60,7 +53,7 @@ fn lance(image: &PeImage) -> Result<PatternSpell> {
     Ok(pattern)
 }
 
-fn prism_sword(image: &PeImage) -> Result<PatternSpell> {
+pub(super) fn prism_sword(image: &PeImage) -> Result<PatternSpell> {
     let mut pattern = PatternSpell::new(GROUND);
     pattern.startup_member = image.small(0x4131b0)?;
     pattern.heading_offset = image.load_double(0x413175)?;
@@ -80,19 +73,12 @@ fn prism_sword(image: &PeImage) -> Result<PatternSpell> {
     let strikes = (image.small(0x413301)?..image.small(0x41330b)?).step_by(period);
     let last = image.small(0x4134d2)?;
     for (i, (tick, [z, x])) in strikes.chain([last]).zip(points).enumerate() {
-        let (row, hit, members) = if tick == last {
-            (
-                0x413663,
-                image.byte(0x413679)? / 28,
-                vec![image.small(0x4135b2)?, image.small(0x4135f9)?],
-            )
+        let (row, hit, first, second, extra) = if tick == last {
+            (0x413663, image.byte(0x413679)? / 28, 0x4135b2, 0x4135f9, 0)
         } else {
-            (
-                0x4134a8,
-                0,
-                vec![image.small(0x4133f0)?, image.small(0x413432)? + i as u16],
-            )
+            (0x4134a8, 0, 0x4133f0, 0x413432, i as u16)
         };
+        let members = vec![image.small(first)?, image.small(second)? + extra];
         let mut shot = PatternContact::new(tick, image.projectile_row(row)?, Some(hit));
         shot.offset = [image.load_float(x)?, 0., image.load_float(z)?];
         shot.effect_members = members;

@@ -16,20 +16,16 @@ pub(super) fn preflight(asset: &Asset, root: &Path) -> Result<PathBuf> {
         .layers
         .iter()
         .position(|layer| layer.source.origin() == destination);
-    ensure!(
-        position != Some(0),
-        "choose a mod directory outside the base library"
-    );
+    requirements!("choose a mod directory outside the base library" => position != Some(0));
     // A disabled mod still owns its declarations, but none of its scripts
     // need to run. Enabled mods already have a complete inventory.
     let disabled;
     let package = if let Some(position) = position {
         &asset.packages[position]
     } else {
-        let mut layer = Layer::package(root)?;
-        disabled = selection::Choices::default().scan(&mut layer)?.package;
-        check_translation(asset, &layer, &disabled)?;
-        &disabled
+        disabled = selection::Choices::default().scan(Layer::package(root)?)?;
+        check_translation(asset, &disabled.layer, &disabled.package)?;
+        &disabled.package
     };
     if let Some(source) = package.supplier(&asset.name)? {
         anyhow::bail!(
@@ -171,16 +167,13 @@ fn composed_exports_must_load_after_their_edits() -> Result<()> {
     let lime = "localization/french/items/lime/item.jsonc";
     let fruit = |price| json!({"category":"gel","price":price,"text":{"name":"Fruit"}});
     for path in [apple, berry, pear] {
-        f.publish("base", path, fruit(50));
+        f.base(path, fruit(50));
     }
-    f.publish("base", &french, json!({"/text/name":"Pomme"}));
-    f.documents(
-        fee,
-        json!({
-            "items/lime/item.jsonc": {"category":"gel","price":20,"text":{"name":"Lime"}},
-            (lime): {"/text/name":"Citron"}
-        }),
-    );
+    f.base(&french, json!({"/text/name":"Pomme"}));
+    crate::check::install! { f, fee;
+        "items/lime/item.jsonc" => json {"category":"gel","price":20,"text":{"name":"Lime"}};
+        lime => json {"/text/name":"Citron"};
+    }
     f.overlay(
         fee,
         r#"

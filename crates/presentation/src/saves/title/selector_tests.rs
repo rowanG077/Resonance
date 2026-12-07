@@ -1,9 +1,6 @@
 use super::*;
-use resonance_content::{
-    library::{DESCRIPTOR, Descriptor, GAME, Source, VERSION},
-    preparation,
-    prepared::Files,
-};
+use resonance_content::observe;
+
 use resonance_game::{
     MenuInput, TitleSession,
     menu::script::{Catalog, Draw, UiState, paint::art::WindowStyle},
@@ -37,33 +34,17 @@ pub(crate) fn prepared(
     session: TitleSession,
     values: &[(&str, i32)],
 ) -> Result<Selector> {
-    let descriptor = serde_json::to_string(&Descriptor {
-        version: VERSION,
-        game: GAME.into(),
-    })?;
     let screen = include_str!("../../../../../menus/title/screen.jsonc");
     let stock = include_str!("../../../../../scripts/menu/title.sym");
     let state = include_str!("../../../../../scripts/menu/title_state.sym");
     let artwork = include_str!("../../../../../scripts/menu/paint/title.sym");
     let sources = [
-        (DESCRIPTOR, descriptor.as_str()),
         ("menus/title/screen.jsonc", screen),
         ("scripts/menu/title.sym", replacement.unwrap_or(stock)),
         ("scripts/menu/title_state.sym", state),
         ("scripts/menu/paint/title.sym", paint.unwrap_or(artwork)),
     ];
-    let base = Source::memory(
-        "title",
-        sources
-            .into_iter()
-            .map(|(path, text)| (path.into(), Arc::from(text.as_bytes())))
-            .collect(),
-    )?;
-    let mut snapshot = Library::from_sources(base, &[])?.snapshot();
-    let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    resonance_content::menu_screen::capture_images(&mut snapshot, &diagnostics, &|| false)?;
-    preparation::scripts(&mut snapshot, &|| false)?;
-    let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
+
     let mut ui = UiState::default();
     for &(key, value) in values {
         if key == "menu::title_state::opacity" {
@@ -72,7 +53,7 @@ pub(crate) fn prepared(
             ui.set(key, value);
         }
     }
-    Selector::open(Arc::new(Catalog::prepare(&files)?), session, ui)
+    Selector::open(Arc::new(Catalog::fixture(&sources)?), session, ui)
 }
 
 const CONFIRM: MenuInput = MenuInput {
@@ -121,8 +102,7 @@ fn title_reveals_on_press_or_tick_843_and_accepts_after_the_fade() -> Result<()>
             assert_eq!(step(&mut menu, &mut state, input)?, None);
             assert_eq!(value(&menu, "revealed"), i32::from(tick == reveal));
         }
-        assert_eq!(state.tick, reveal);
-        assert_eq!(value(&menu, "opacity"), 0);
+        observe!(state.tick => reveal, value(&menu, "opacity") => 0);
         // Confirm is still blocked on the tick that reaches opacity 128.
         for opacity in (8..=128).step_by(8) {
             assert_eq!(step(&mut menu, &mut state, CONFIRM)?, None);
@@ -165,13 +145,12 @@ fn fourth_row_animation_survives_restart_but_only_opacity_is_retained() -> Resul
         down: true,
         ..CONFIRM
     };
-    assert_eq!(
-        menu.step(&mut state, chord, chord, chord, default())?,
-        (None, Some(1))
+    observe!(
+        menu.step(&mut state, chord, chord, chord, default())? => (None, Some(1)),
+        value(&menu, "selected") => 3,
+        value(&menu, "growth[3]") => 60,
+        value(&menu, "pulse") => 90,
     );
-    assert_eq!(value(&menu, "selected"), 3);
-    assert_eq!(value(&menu, "growth[3]"), 60);
-    assert_eq!(value(&menu, "pulse"), 90);
     let before = menu.ui().clone();
     assert_eq!(before.retained().snapshot().len(), 1);
     assert_eq!(before.retained().get("menu::title_state::opacity", -1), 128);
@@ -185,8 +164,7 @@ fn fourth_row_animation_survives_restart_but_only_opacity_is_retained() -> Resul
     for _ in 0..15 {
         step(&mut menu, &mut state, default())?;
     }
-    assert_eq!(value(&menu, "opacity"), 255);
-    assert_eq!(value(&menu, "growth[0]"), 0);
+    observe!(value(&menu, "opacity") => 255, value(&menu, "growth[0]") => 0);
     Ok(())
 }
 
@@ -221,8 +199,7 @@ fn returning_an_integer_never_launches_a_title_action() -> Result<()> {
             "script menu; use game::ui; pub task run() {{ {wait} ui::set_result(1); }}"
         )))?;
         let mut state = TitleSession::default();
-        assert_eq!(step(&mut menu, &mut state, default())?, None);
-        assert_eq!(state.tick, 1);
+        observe!(step(&mut menu, &mut state, default())? => None, state.tick => 1);
     }
     Ok(())
 }
@@ -266,15 +243,11 @@ fn custom_title_restarts_with_neutral_input_on_return_or_escape() -> Result<()> 
         style: WindowStyle::Normal,
     };
     menu.step(&mut state, default(), default(), CONFIRM, default())?;
-    assert_eq!(
-        menu.frame().unwrap().commands,
-        [window.clone(), cursor.clone()]
+    observe!(
+        menu.frame().unwrap().commands => [window.clone(), cursor.clone()],
+        step(&mut menu, &mut state, CONFIRM)? => Some(TitleAction::Load),
+        menu.frame().unwrap().commands => [cursor.clone()],
     );
-    assert_eq!(
-        step(&mut menu, &mut state, CONFIRM)?,
-        Some(TitleAction::Load)
-    );
-    assert_eq!(menu.frame().unwrap().commands, [cursor.clone()]);
     for _ in 0..119 {
         menu.step(&mut state, default(), default(), default(), escape)?;
     }

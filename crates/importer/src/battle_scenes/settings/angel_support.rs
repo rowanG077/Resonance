@@ -1,25 +1,29 @@
 //! Party benefits scheduled inside Colette's prayer and attack callbacks.
 use super::Definition;
 use crate::{battle_projectiles::call, prelude::*};
+use resonance_content::battle_conditions::{Buff, Cure};
 use resonance_content::battle_scene::{
     CasterLift, DistanceRecovery, PatternContact, PatternEffect, PatternOrigin, PatternPlacement,
     PatternPolicy, PatternSpell, RecipientEffect, Recovery, RecoveryBenefit,
     RecoveryEffectPlacement, RecoveryOrigin, RecoveryTargets, SpellRecipe,
 };
 
-pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result<()> {
+pub(super) fn bind(
+    image: &PeImage,
+    init: u32,
+    rules: &mut Definition,
+    mut pulse: Recovery,
+) -> Result<()> {
     // Both prayer gestures load the playback rate nine bytes after their tick.
     let caster_pose = |tick, clip, lift| -> Result<_> {
-        let gesture = resonance_content::battle_action::ActionPose {
-            clip: image.byte(clip)?.into(),
-            start: 0.,
-            end: None,
-            repeat: image.byte(clip - 10)? != 0,
-            rate: image.load_float(tick + 9)?,
-            blend: image.byte(clip - 2)?,
-        };
+        let gesture = crate::battle_party_native::whole_clip(
+            image.byte(clip)?,
+            image.load_float(tick + 9)?,
+            image.byte(clip - 2)?,
+            image.byte(clip - 10)? != 0,
+        );
         Ok(PatternPolicy::CasterPose {
-            tick: image.byte(tick)?.into(),
+            tick: image.small(tick)?,
             gesture,
             lift,
         })
@@ -27,30 +31,26 @@ pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result
     // Both prayers push the Holy Song status mask. A zero timer lets the
     // condition setter supply the duration before the duration extension.
     let song = |at| -> Result<_> {
-        ensure!(
-            call(image, at)? == 0x43d350 && image.byte(at - 5)? == 8,
-            "unknown angel support status"
+        requirements!("unknown angel support status" =>
+            call(image, at)? == 0x43d350, image.byte(at - 5)? == 8
         );
         let duration = match image.byte(at - 9)? {
             0 => image.word(0x43dc54)?.try_into()?,
             ticks => u16::from(ticks),
         };
         // This status compounds with ordinary stat changes in the game's stat calculation.
-        Ok(RecoveryBenefit::PhysicalBoost {
+        Ok(RecoveryBenefit::from(Buff::PhysicalBoost {
             percent: 10,
             duration,
-        })
+        }))
     };
-    let mut origin = RecoveryOrigin::Center;
-    let mut targets = RecoveryTargets::LivingAllies;
-    let mut defeat_caster = false;
     let (age, benefits, member, flash) = match init {
         0x418000 => {
             let mut pattern = PatternSpell::new(PatternOrigin::SceneCasterRoot);
-            pattern.startup_member = image.byte(0x41810a)?.into();
+            pattern.startup_member = image.small(0x41810a)?;
             pattern.policy = caster_pose(0x41818d, 0x4181b1, None)?;
             rules.spell_recipe = Some(SpellRecipe::FixedPattern(pattern));
-            origin = RecoveryOrigin::CasterRoot;
+            pulse.origin = RecoveryOrigin::CasterRoot;
             (
                 u32::from(image.byte(0x4181c0)?),
                 vec![song(0x41827e)?],
@@ -67,30 +67,28 @@ pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result
         0x418700 => {
             // FLD1 starts the rise. The fall loads its negative from the constant table.
             let rise_speed = -image.load_float(0x418bdc)?;
-            ensure!(
-                image.slice(0x418a8c, 2)? == [0xd9, 0xe8] && rise_speed == 1.,
-                "unknown Sacrifice lift"
+            requirements!("unknown Sacrifice lift" =>
+                image.matches(0x418a8c, &[0xd9, 0xe8])?, rise_speed == 1.
             );
             // Steam selects projectile and hit rows by byte displacement.
             let contact = |timer, row, hit: u8| -> Result<_> {
                 let offset = image.word(row)?;
-                ensure!(
-                    offset.is_multiple_of(400) && hit.is_multiple_of(28),
-                    "misaligned Sacrifice contact"
+                requirements!("misaligned Sacrifice contact" =>
+                    offset.is_multiple_of(400), hit.is_multiple_of(28)
                 );
                 Ok(PatternContact::new(
-                    image.word(timer)?.try_into()?,
+                    image.narrow(timer)?,
                     (offset / 400).try_into()?,
                     Some(hit / 28),
                 ))
             };
             let mut pattern = PatternSpell::new(PatternOrigin::SceneFixed { position: [0.; 3] });
-            let burst = image.word(0x418a9a)?.try_into()?;
+            let burst = image.narrow(0x418a9a)?;
             pattern.startup_member = 0;
             let lift = CasterLift {
                 rise_speed,
                 rise_until: burst,
-                fall_tick: image.word(0x418bcf)?.try_into()?,
+                fall_tick: image.narrow(0x418bcf)?,
             };
             pattern.policy = caster_pose(0x418a57, 0x418a79, Some(lift))?;
             pattern.contacts = vec![
@@ -106,7 +104,7 @@ pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result
             ] {
                 pattern.effects.push(PatternEffect {
                     tick,
-                    member: image.byte(address)?.into(),
+                    member: image.small(address)?,
                     placement,
                     deferred,
                     heading_offset: None,
@@ -116,14 +114,11 @@ pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result
             // Sacrifice converts horizontal distance to an integer, divides
             // using a signed high multiply and shift, then cures before HP.
             let multiplier = u64::from(image.word(0x418dce)?);
-            let shift = image.byte(0x418dd6)?;
-            ensure!(
-                multiplier > 0
-                    && shift < 32
-                    && image.byte(0x418e0b)? == 2
-                    && call(image, 0x418e0e)? == 0x440110,
-                "unknown Sacrifice recovery"
-            );
+            native! { pe image;
+                shift: u8 @ 0x418dd6;
+                check multiplier > 0 && shift < 32 && image.byte(0x418e0b)? == 2
+                    && call(image, 0x418e0e)? == 0x440110, "unknown Sacrifice recovery";
+            }
             let step = ((1u64 << (32 + shift)) + multiplier / 2) / multiplier;
             let healing = DistanceRecovery {
                 percent: image.word(0x418ddf)?.try_into()?,
@@ -131,36 +126,25 @@ pub(super) fn bind(image: &PeImage, init: u32, rules: &mut Definition) -> Result
                 threshold: image.byte(0x418dff)?,
                 far_percent: image.word(0x418e06)?.try_into()?,
             };
-            targets = RecoveryTargets::OtherAllies;
-            defeat_caster = true;
+            pulse.targets = RecoveryTargets::OtherAllies;
+            pulse.defeat_caster = true;
             (
                 image.word(0x418c0f)?,
-                vec![
-                    RecoveryBenefit::CureAll,
-                    RecoveryBenefit::ReviveByDistance(healing),
-                ],
+                vec![Cure::All.into(), RecoveryBenefit::ReviveByDistance(healing)],
                 0x418d98,
                 0x418e21,
             )
         }
         _ => return Ok(()),
     };
-    rules.recovery.push(Recovery {
-        ticks: vec![(age + 1).try_into()?],
-        duration: 1,
-        origin,
-        targets,
-        benefits,
-        defeat_caster,
-        recipient: Some(RecipientEffect::Scene {
-            member: image.byte(member)?.into(),
-        }),
-        placement: RecoveryEffectPlacement::RecipientFacingCenterUnscaled,
-        startup_member: None,
-        ring: None,
-        aid_response: false,
-        flash: Some(*image.bytes::<3>(flash)?),
+    pulse.ticks[0] = (age + 1).try_into()?;
+    pulse.benefits = benefits;
+    pulse.recipient = Some(RecipientEffect::Scene {
+        member: image.small(member)?,
     });
+    pulse.placement = RecoveryEffectPlacement::RecipientFacingCenterUnscaled;
+    pulse.flash = Some(*image.bytes(flash)?);
+    rules.recovery.push(pulse);
     Ok(())
 }
 

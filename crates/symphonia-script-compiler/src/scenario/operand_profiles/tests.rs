@@ -12,18 +12,14 @@ const LIGHTNING: &str = "story::DebugLightningFlag";
 
 fn story(source: &str) -> Definitions {
     let source = format!("script library; {source}");
-    Definitions::from_sources(&BTreeMap::from([("std::story".into(), source)])).unwrap()
+    Definitions::from_sources(&[("std::story", source)]).unwrap()
 }
 
 fn flags(lightning: &str, actors: &str) -> Definitions {
     let story =
         format!("script library; pub enum StoryFlag {{ Unrelated = 999 }} {lightning} {actors}");
     let items = "script library; pub enum ItemId { Item150 = 150 }";
-    Definitions::from_sources(&BTreeMap::from([
-        ("std::story".into(), story),
-        ("std::items".into(), items.into()),
-    ]))
-    .unwrap()
+    Definitions::from_sources(&[("std::story", story.as_str()), ("std::items", items)]).unwrap()
 }
 
 fn debug_flags(lightning: &str, actors: &str, value: i32) -> Definitions {
@@ -69,7 +65,7 @@ impl Fixture {
             .iter()
             .map(|&(pc, value)| Entry {
                 digest,
-                host: Host::Field,
+                host: Field,
                 pc,
                 native,
                 parameter,
@@ -261,7 +257,7 @@ fn world_profiles_distinguish_two_destination_meanings_of_the_same_bit() {
     );
     let mut case = Fixture::paired_flags(199);
     for entry in &mut case.entries {
-        entry.host = Host::World;
+        entry.host = World;
     }
     case.entries[0].domain = "story::Field0300Flag";
     case.entries[1].domain = "story::Field0243Flag";

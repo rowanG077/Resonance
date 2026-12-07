@@ -8,7 +8,7 @@ fn enter(map: u32, position: [f32; 3]) -> Result<Scene> {
 }
 
 fn enter_story(map: u32, position: [f32; 3], flags: &[u16], story: i32) -> Result<Scene> {
-    let mut field = Scene::story(&assets_root()?, map, story, |entry| {
+    let mut field = Install::new()?.field(map)?.story(story, |entry, library| {
         entry.allow_incomplete_scripts = true;
         entry.position = position;
         entry.persistent.event_flags.insert(22);
@@ -16,7 +16,7 @@ fn enter_story(map: u32, position: [f32; 3], flags: &[u16], story: i32) -> Resul
         let party = entry.persistent.party.as_mut().unwrap();
         party.formation = [1, 2, 3, 4]
             .into_iter()
-            .map(native::<resonance_content::characters::Entry>)
+            .map(|id| library.native_key(id))
             .collect::<Result<_>>()?;
         party.gald = 100_000;
         party.travel.overworld = Some(new_game::tests::on_foot(Sylvarant, [9770., 23500.])?);
@@ -41,14 +41,12 @@ fn camera_view(field: &Scene) -> ([f32; 3], f32) {
 
 fn walk_to(field: &mut Scene, target: [f32; 2], confirm: bool) -> Result<()> {
     for _ in 0..600 {
-        let p = field.player().position;
-        let delta = [target[0] - p[0], target[1] - p[1]];
-        let length = delta[0].hypot(delta[1]);
-        if length < 8. || field.target_field().is_some() || field.world().world_transition.is_some()
-        {
+        let Some(mut input) = field.approach(target, 8.) else {
+            return Ok(());
+        };
+        if field.world().world_transition.is_some() {
             return Ok(());
         }
-        let mut input = field.walking(delta.map(|v| v / length));
         input.pressed_buttons = input.pressed_buttons.with(Button::Accept, confirm);
         field.step(input)?;
         field.check_script()?;
@@ -101,7 +99,7 @@ fn rest(field: &mut Scene) -> Result<()> {
 }
 
 fn played(field: &Scene, first: usize, selector: u32) -> Result<bool> {
-    let expected = field.native_sound(selector)?;
+    let expected = field.namespace()?.native_key(selector)?;
     Ok(field.audio.commands[first..]
         .iter()
         .any(|(_, _, command)| matches!(command, Named(Sound {sound, ..}) if sound == &expected)))
@@ -128,11 +126,11 @@ scenarios! {
     "requires RESONANCE_TEST_ASSETS; device-free exploration";
 
     yuan_keeps_his_wings_when_the_departure_script_reuses_their_id(
-        s = Scene::story(&assets_root()?, 416, 10_502_000, |entry| {
+        s = Install::new()?.field(416)?.story(10_502_000, |entry, library| {
             entry.position = [3044., -963., 379.];
             entry.persistent.event_flags.insert(63);
             entry.persistent.party.as_mut().unwrap().formation = [1, 2, 3, 5, 6, 7, 8, 9]
-                .into_iter().map(native).collect::<Result<_>>()?;
+                .into_iter().map(|id| library.native_key(id)).collect::<Result<_>>()?;
             Ok(())
         })?
     ) {
@@ -162,7 +160,7 @@ scenarios! {
                 [-488., 70.], [-458., 170.], [-447., 245.],
             ])?;
             settle(s)?;
-        } => [s.target_field() => Some(&native_field(96)?)];
+        } => [s.target_field() => Some(&s.namespace()?.native_key(96)?)];
         {
             let exits = [
                 ([-110., 750., 6.], [-110., 940.]),
@@ -175,7 +173,7 @@ scenarios! {
                 settle(&mut outside)?;
                 destinations.push(returned_landmark(&outside).with_context(|| format!("exit at {exit:?}"))?);
             }
-        } => [destinations => [native(28)?, native(28)?]];
+        } => [destinations => [s.namespace()?.native_key(28)?, s.namespace()?.native_key(28)?]];
     }
 
     linkite_conversations_restore_walking_on_the_floor(s = enter(243, [0.; 3])?) {
@@ -211,18 +209,18 @@ scenarios! {
     }
 
     iselia_denial_preserves_the_return_to_world(s = enter(346, [0.; 3])?) {
-        {} => [returned_landmark(s)? => native(2)?];
+        {} => [returned_landmark(s)? => s.namespace()?.native_key(2)?];
     }
 
     palmacosta_inn_rest_preserves_field_control(s = enter(59, [0.; 3])?) {
         { talk(s, 2001)?; } => [
-            s.party().gald => 99_760, s.party().viewed_skits.contains(&native(454)?),
+            s.party().gald => 99_760, s.party().viewed_skits.contains(&s.namespace()?.native_key(454)?),
         ];
         {
             walk_to(s, [80., 0.], false)?;
             walk_to(s, [80., -105.], true)?;
             settle(s)?;
-        } => [s.target_field() => Some(&native_field(54)?)];
+        } => [s.target_field() => Some(&s.namespace()?.native_key(54)?)];
     }
 
     salvation_beds_preserve_npcs_camera_and_downstairs_exit(
@@ -237,15 +235,15 @@ scenarios! {
                 [0., 100.], [-75., 200.], [-75., 350.], [-150., 390.], [-249., 440.],
             ])?;
             settle(s)?;
-        } => [s.target_field() => Some(&native_field(95)?)];
+        } => [s.target_field() => Some(&s.namespace()?.native_key(95)?)];
     }
 
     gaoracchia_enemy_encounters_the_party_while_sunlight_is_held(
-        s = Scene::story(&assets_root()?, 516, 11_203_000, |entry| {
+        s = Install::new()?.field(516)?.story(11_203_000, |entry, library| {
             entry.position = [308., -1650., -35.]; // In the approaching enemy's path.
             let party = entry.persistent.party.as_mut().unwrap();
-            party.formation = vec![native(1)?];
-            party.items.insert(native(ring::ITEM.into())?, 1);
+            party.formation = vec![library.native_key(1)?];
+            party.items.insert(library.native_key(ring::ITEM.into())?, 1);
             party.travel.sorcerers_ring = SorcerersRing::Sunlight;
             party.travel.ring_timer = 1000;
             Ok(())
@@ -255,7 +253,7 @@ scenarios! {
             s.regain_control()?;
             let beam = FieldInput { held_buttons: [Button::Ring].into(), ..Default::default() };
             s.ticks(10, beam)?;
-        } => [!s.world().model_particles.is_empty(), !s.events.battle_pending(), !s.player_has_control()];
+        } => [!s.world().effects.model_particles.is_empty(), !s.events.battle_pending(), !s.player_has_control()];
         { s.ticks(120, beam)?; } => [s.events.battle_pending()];
     }
 
@@ -273,14 +271,14 @@ scenarios! {
     }
 
     thoda_balance_keeps_scripted_movement_and_puzzle_audio(
-        s = Scene::story(&assets_root()?, 9, 2_100_000, |entry| {
+        s = Install::new()?.field(9)?.story(2_100_000, |entry, library| {
             entry.position = [-870., -300., 0.];
             entry.heading = 180.;
             set_mission(entry, 0x4c, 201)?;
             entry.persistent.event_flags.insert(151);
             let party = entry.persistent.party.as_mut().unwrap();
-            party.formation = vec![native(1)?];
-            party.items.insert(native(55)?, 1);
+            party.formation = vec![library.native_key(1)?];
+            party.items.insert(library.native_key(55)?, 1);
             party.travel.sorcerers_ring = SorcerersRing::Fire;
             Ok(())
         })?
@@ -295,7 +293,7 @@ scenarios! {
             let player = s.world().controlled_actor;
             s.place_player([-1108., -600., 0.], 180.);
             let first = cast(s)?;
-            let rumble = s.native_sound(9006)?;
+            let rumble = s.namespace()?.native_key(9006)?;
             s.replay(|s| {
                 let playing = s.audio.commands[first..].iter().any(|(_, _, command)| {
                     matches!(command, Named(Sound {sound, repeat: true, volume: 127, ..})
@@ -325,15 +323,11 @@ fn early_salvation_repeated_rest_preserves_field_control() -> Result<()> {
     for attempt in 1..=3 {
         field.party_mut().members[0].hp = 1;
         rest(&mut field).with_context(|| format!("rest {attempt}"))?;
-        assert!(
-            field.party().members[0].hp > 1,
-            "rest {attempt} did not heal"
-        );
-        assert!(
-            field.actor(101).collidable,
-            "rest {attempt} disabled grandma's collision"
-        );
-        assert_eq!(camera_view(&field), view, "rest {attempt} reset the camera");
+        observe! {format_args!("Salvation rest {attempt}");
+            field.party().members[0].hp > 1,"rest did not heal";
+            field.actor(101).collidable,"rest disabled grandma's collision";
+            camera_view(&field)=>view,"rest reset the camera";
+        }
         walk_path(&mut field, APPROACH_BED)?;
     }
     Ok(())

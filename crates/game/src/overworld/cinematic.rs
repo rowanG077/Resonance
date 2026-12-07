@@ -11,7 +11,6 @@ use resonance_content::{
 };
 use resonance_events::{
     AudioCommand, EventRuntime, NamedAudioCommand, PersistentState, SceneDestination, WorldTarget,
-    WorldTransition,
 };
 use std::sync::Arc;
 
@@ -196,21 +195,19 @@ fn stage_effects(
 }
 
 impl super::Session {
-    pub fn play_cinematic(
+    pub(super) fn play_cinematic(
         prepared: &super::Prepared,
-        request: &WorldTransition,
-        definition: Arc<Cinematic>,
+        key: &Key,
+        original: Option<u16>,
+        following: &SceneDestination,
         mut persistent: PersistentState,
         play_time: crate::clock::PlayTime,
     ) -> Result<Self> {
-        let WorldTarget::Cinematic {
-            key,
-            original,
-            following,
-        } = &request.target
-        else {
-            anyhow::bail!("world request is not a cinematic");
-        };
+        let definition = prepared
+            .visuals
+            .cinematics
+            .get(key)
+            .context("world cinematic is not prepared")?;
         let party = persistent
             .party
             .as_mut()
@@ -233,7 +230,7 @@ impl super::Session {
         let mut next = Some(key.clone());
         while let Some(key) = next {
             ensure!(seen.insert(key.clone()), "cyclic cinematic continuation");
-            let source = prepared.files.resource(&key)?;
+            let source = prepared.menu.files.resource(&key)?;
             stage_effects(
                 &source.completion.effects,
                 &mut staged,
@@ -243,9 +240,17 @@ impl super::Session {
         }
         prepared.validate_destination(following, &staged)?;
         let assets = prepared.assets(definition.world, &persistent)?;
-        let playback = Playback::new(key.clone(), *original, definition, following.clone())?;
+        let playback = Playback::new(
+            key.clone(),
+            original,
+            Arc::new(definition.clone()),
+            following.clone(),
+        )?;
         // This is the native cinematic's physical presentation anchor, never a return destination.
-        let state = super::entry::standing(assets.world, [38400., 28800., 0.])?;
+        let state = super::travel::State::standing(
+            assets.world,
+            super::Position::from_map([38400., 28800., 0.])?,
+        );
         let mut session =
             Self::construct(assets, state, persistent, play_time, Arrival::Cinematic)?;
         session.events.world.input_enabled = false;
@@ -258,16 +263,16 @@ impl super::Session {
         if playback.completed {
             return Ok(());
         }
-        self.events.world.tick += 1;
-        if !playback.step(&mut self.events.world.audio_commands)? {
+        self.live.events.world.tick += 1;
+        if !playback.step(&mut self.live.events.world.audio_commands)? {
             return Ok(());
         }
         let completion = &playback.definition.completion;
         let following = playback.following.clone();
-        let mut staged = self.events.persistent_state()?;
+        let mut staged = self.live.events.persistent_state()?;
         stage_effects(&completion.effects, &mut staged, &self.assets.movement)?;
         // Reserve and publish first; a failed reservation leaves every completion effect untouched.
-        let world = &mut self.events.world;
+        let world = &mut self.live.events.world;
         let resources = &self.assets.resources;
         if let Some(key) = &completion.next {
             let target = WorldTarget::Cinematic {
@@ -283,13 +288,20 @@ impl super::Session {
         for effect in &completion.effects {
             if let CompletionEffect::SetGlobal { index, value } = effect {
                 // A cinematic's suspended VM cannot write between validation and commit.
-                self.events
+                self.live
+                    .events
                     .set_global(*index, *value)
                     .expect("validated cinematic global write");
             }
         }
-        self.events.world.party.as_mut().unwrap().travel.overworld =
-            staged.party.unwrap().travel.overworld;
+        self.live
+            .events
+            .world
+            .party
+            .as_mut()
+            .unwrap()
+            .travel
+            .overworld = staged.party.unwrap().travel.overworld;
         playback.completed = true;
         Ok(())
     }

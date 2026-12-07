@@ -1,6 +1,7 @@
 //! Appearance matrix over naturally reached dialogue; no playback device.
 use super::*;
 use resonance_content::menu_data::CustomizeSettings;
+use resonance_content::requirements;
 use serde_json::json;
 use std::{collections::BTreeSet, process::Command};
 
@@ -31,9 +32,8 @@ impl Capture {
         command.arg(image);
         match self {
             Self::Dialogue { prefix, hold_ticks } => {
-                ensure!(
-                    !prefix.is_empty() && *hold_ticks <= 3600,
-                    "invalid dialogue capture"
+                requirements!("invalid dialogue capture" =>
+                    !prefix.is_empty(), *hold_ticks <= 3600
                 );
                 command.arg(prefix).arg(hold_ticks.to_string());
             }
@@ -64,35 +64,31 @@ struct Variant {
 
 pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Result<()> {
     let case: Case = read_json(case_path)?;
-    ensure!(
-        case.version == 3 && !case.regions.is_empty() && (1..=18).contains(&case.variants.len()),
-        "invalid dialogue case"
-    );
-    ensure!(!output.exists(), "dialogue output already exists");
+    requirements! {
+        "invalid dialogue case" =>
+            case.version == 3, !case.regions.is_empty(), (1..=18).contains(&case.variants.len());
+        "dialogue output already exists" => !output.exists();
+    }
     let mut regions = BTreeSet::new();
     for region in &case.regions {
-        ensure!(
-            !region.name.is_empty()
-                && region
-                    .name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                && regions.insert(&region.name),
-            "invalid or duplicate region name"
+        requirements!("invalid or duplicate region name" =>
+            !region.name.is_empty(),
+            region
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-'),
+            regions.insert(&region.name)
         );
     }
     fs::create_dir_all(output)?;
     let mut seen = BTreeSet::new();
     let mut results = Vec::new();
     for variant in case.variants {
-        ensure!(
-            seen.insert((variant.window, variant.background)),
-            "duplicate appearance"
-        );
-        ensure!(
-            pair::file_hash(&variant.reference)? == variant.sha256,
-            "reference image hash differs"
-        );
+        requirements! {
+            "duplicate appearance" => seen.insert((variant.window, variant.background));
+            "reference image hash differs" =>
+                pair::file_hash(&variant.reference)? == variant.sha256;
+        }
         let preferences = CustomizeSettings {
             window: variant.window,
             background: variant.background,
@@ -116,10 +112,9 @@ pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Res
         pair::run_logged(&mut command, &log)
             .with_context(|| format!("dialogue capture failed: {name}"))?;
         let observation: serde_json::Value = read_json(image.with_extension("json"))?;
-        ensure!(
-            observation["audio_device"] == false
-                && observation["dialogue_preferences"] == serde_json::to_value(&preferences)?,
-            "capture did not apply the requested preferences: {name}"
+        requirements!("capture did not apply the requested preferences: {name}" =>
+            observation["audio_device"] == false,
+            observation["dialogue_preferences"] == serde_json::to_value(&preferences)?
         );
         let images = Images::open(
             &variant.reference,

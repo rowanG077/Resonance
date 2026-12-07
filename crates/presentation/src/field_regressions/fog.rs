@@ -1,8 +1,8 @@
 //! Fog updates the camera without invalidating scene materials.
 use super::fixtures::*;
 use super::{mission, set_mission, skip_battle};
-use crate::native::DistanceFog;
 use crate::{field_view, materials::TitleSurface};
+use crate::{native::DistanceFog, test_support::TestApp};
 use anyhow::Result;
 use bevy::{asset::AssetPlugin, prelude::*};
 use resonance_events::input::{Button, Buttons};
@@ -11,15 +11,20 @@ use resonance_game::field::FieldInput;
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
 fn radar_updates_camera_fog_and_restores_the_room_without_material_changes() -> Result<()> {
-    let mut field = PALMACOSTA_RANCH.playable(201)?;
+    let package = crate::test_support::Install::new()?.field(201)?;
+    let mut field = PALMACOSTA_RANCH.prepared(&package, |_| Ok(()))?;
+    field.advance_until(resonance_game::field::FieldSession::player_has_control)?;
     field.party_mut().travel.sorcerers_ring = resonance_events::ring::SorcerersRing::Radar;
     let original = field.events.world.fog().cloned();
     let mut app = App::new();
     app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
         .init_asset::<TitleSurface>()
-        .insert_resource(field_view::Session(field.field))
+        .insert_resource(crate::new_game::Session::from_field(
+            field.field,
+            package.into(),
+        ))
         .add_systems(Update, field_view::fog);
-    let camera = app.world_mut().spawn(crate::FieldCamera).id();
+    let camera = app.spawn_node(crate::FieldCamera);
     let _material = app
         .world_mut()
         .resource_mut::<Assets<TitleSurface>>()
@@ -30,17 +35,17 @@ fn radar_updates_camera_fog_and_restores_the_room_without_material_changes() -> 
     let mut saw_radar = false;
     for tick in 0..1800 {
         let fog = {
-            let mut session = app.world_mut().resource_mut::<field_view::Session>();
-            skip_battle(&mut session.0)?;
-            session.0.step(FieldInput {
+            let mut session = app.edit_resource::<crate::new_game::Session>();
+            skip_battle(session.field_mut())?;
+            session.field_mut().step(FieldInput {
                 pressed_buttons: Buttons::default().with(Button::Ring, tick == 0),
                 ..Default::default()
             })?;
-            session.0.events.world.fog().cloned()
+            session.events.world.fog().cloned()
         };
         saw_radar |= fog.as_ref().is_some_and(|f| f.color == [10, 255, 10]);
         app.update();
-        let view = app.world().get::<DistanceFog>(camera).unwrap();
+        let view = app.component::<DistanceFog>(camera);
         let (color, start, end) = fog.as_ref().map_or(([0.; 4], 0., 0.), |f| {
             (
                 [

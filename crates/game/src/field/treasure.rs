@@ -1,64 +1,43 @@
 //! Target selection only. Opening, reward notices and closing are authored events.
-use anyhow::{Context, Result};
-use resonance_events::EventRuntime;
-use std::sync::Arc;
-
-#[derive(Default, Clone)]
-pub(super) struct Treasures {
-    pub event: Option<Arc<crate::authored::PreparedEvent>>,
-}
-impl Treasures {
-    pub fn target(world: &resonance_events::GameWorld) -> Option<usize> {
-        let player = super::player(world)?;
-        let heading = player.heading.to_radians();
-        world
-            .treasures
-            .iter()
-            .enumerate()
-            .filter(|(_, chest)| {
-                !world
-                    .party
-                    .as_ref()
-                    .is_some_and(|party| chest.flag.is_opened(&party.travel))
-            })
-            .filter_map(|(index, chest)| {
-                let actor = world.actors.get(&chest.actor)?;
-                let position = actor.position;
-                let dx = position[0] - player.position[0];
-                let dy = position[1] - player.position[1];
-                let distance = dx.hypot(dy);
-                (actor.visible
-                    && distance < 140.
-                    && (position[2] - player.position[2]).abs() < 145.
-                    && (distance == 0.
-                        || (dx * heading.sin() - dy * heading.cos()) / distance > 0.4))
-                    .then_some((index, distance))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(index, _)| index)
-    }
-
-    pub fn step(&self, events: &mut EventRuntime, confirm: bool) -> Result<()> {
-        if confirm
-            && events.player_has_control()
-            && let Some(index) = Self::target(&events.world)
-        {
-            self.event
+pub(super) fn target(world: &resonance_events::GameWorld) -> Option<usize> {
+    let player = super::player(world)?;
+    let heading = player.heading.to_radians();
+    world
+        .treasures
+        .iter()
+        .enumerate()
+        .filter(|(_, chest)| {
+            !world
+                .party
                 .as_ref()
-                .context("treasure script was not prepared")?
-                .start_with_arguments(events, &[i32::try_from(index)?.into()])?;
-        }
-        Ok(())
-    }
+                .is_some_and(|party| chest.flag.is_opened(&party.travel))
+        })
+        .filter_map(|(index, chest)| {
+            let actor = world.actors.get(&chest.actor)?;
+            let position = actor.position;
+            let dx = position[0] - player.position[0];
+            let dy = position[1] - player.position[1];
+            let distance = dx.hypot(dy);
+            (actor.visible
+                && distance < 140.
+                && (position[2] - player.position[2]).abs() < 145.
+                && (distance == 0. || (dx * heading.sin() - dy * heading.cos()) / distance > 0.4))
+                .then_some((index, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::field::save_point::FieldObjects;
     use crate::{
         field::tests::{service_runtime, timeline},
         menu_fixture as source,
     };
+    use anyhow::Result;
+    use resonance_events::EventRuntime;
     use resonance_events::{Actor, Animation, GameWorld, TreasureChest, party::Party};
 
     fn party(events: &EventRuntime) -> &Party {
@@ -73,7 +52,7 @@ mod tests {
         events.step()
     }
 
-    fn fixture(full: bool) -> (Treasures, EventRuntime) {
+    fn fixture(full: bool) -> (FieldObjects, EventRuntime) {
         let mut world = GameWorld::default();
         world.controlled_actor = 1;
         world.input_enabled = true;
@@ -98,26 +77,25 @@ mod tests {
             party.items.insert(source::item(3), 20);
         }
         events.world.party = Some(party);
-        let treasures = Treasures {
-            event: Some(services.treasure.clone()),
-        };
-        (treasures, events)
+        (FieldObjects::new(Some(services)), events)
     }
 
     #[test]
     fn reward_waits_for_opening_and_acknowledgement_then_persists_once() {
-        let (service, mut events) = fixture(false);
-        service.step(&mut events, true).unwrap();
+        let (mut service, mut events) = fixture(false);
+        service.interact(&mut events).unwrap();
         timeline! {
             1, events.step() => [!events.world.input_enabled, party(&events).items.is_empty()];
         }
         events.world.tick = 10;
         let item = source::item(3);
         timeline! {
-            1, events.step() => [party(&events).items[&item] => 1, !party(&events).travel.opened_treasures.contains(&9)];
-            1, acknowledge(&mut events) => [events.world.input_enabled, party(&events).travel.opened_treasures.contains(&9)];
+            1, events.step() => [party(&events).items[&item] => 1,
+                !party(&events).travel.opened_treasures.contains(&9)];
+            1, acknowledge(&mut events) => [events.world.input_enabled,
+                party(&events).travel.opened_treasures.contains(&9)];
         }
-        service.step(&mut events, true).unwrap();
+        service.interact(&mut events).unwrap();
         timeline! {
             1, events.step() => [events.player_has_control(), party(&events).items[&item] => 1];
         }
@@ -125,14 +103,15 @@ mod tests {
 
     #[test]
     fn full_inventory_closes_the_chest_and_leaves_it_available() {
-        let (service, mut events) = fixture(true);
-        service.step(&mut events, true).unwrap();
+        let (mut service, mut events) = fixture(true);
+        service.interact(&mut events).unwrap();
         events.step().unwrap();
         events.world.tick = 10;
         timeline! {
             1, events.step();
             1, acknowledge(&mut events) => [
-                !events.world.input_enabled, events.world.actors[&2].animation.as_ref().unwrap().rate => -0.8
+                !events.world.input_enabled,
+                events.world.actors[&2].animation.as_ref().unwrap().rate => -0.8
             ];
             6, events.step() => [
                 events.world.input_enabled, party(&events).travel.opened_treasures.is_empty(),
@@ -143,12 +122,12 @@ mod tests {
 
     #[test]
     fn named_chest_persists_gald_reward_independently_of_numbered_chests() {
-        let (service, mut events) = fixture(false);
+        let (mut service, mut events) = fixture(false);
         let flag = resonance_events::TreasureId::Named("my-field/gald".into());
         events.world.treasures[0].flag = flag.clone();
         events.world.treasures[0].reward = resonance_events::TreasureReward::Gald(200);
         events.world.treasures[0].kind = resonance_events::TreasureKind::CustomModel1;
-        service.step(&mut events, true).unwrap();
+        service.interact(&mut events).unwrap();
         timeline! {
             12, events.step() => [party(&events).gald => 200];
             1, acknowledge(&mut events) => [events.player_has_control()];
@@ -158,6 +137,6 @@ mod tests {
         let loaded = serde_json::from_slice(&saved).unwrap();
         assert!(flag.is_opened(&loaded));
         assert!(loaded.opened_treasures.is_empty());
-        assert!(Treasures::target(&events.world).is_none());
+        assert!(target(&events.world).is_none());
     }
 }

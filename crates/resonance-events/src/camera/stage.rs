@@ -149,14 +149,12 @@ mod tests {
         camera
             .command([3, -4, 150, -102, i32::MIN | 120, 0, 0])
             .unwrap();
-        for _ in 0..60 {
-            camera.step();
+        for (frames, x) in [(60, 36.), (61, -4.)] {
+            for _ in 0..frames {
+                camera.step();
+            }
+            assert_eq!(camera.frame().eye, [x, 150., -102.]);
         }
-        assert_eq!(camera.frame().eye, [36., 150., -102.]);
-        for _ in 0..61 {
-            camera.step();
-        }
-        assert_eq!(camera.frame().eye, [-4., 150., -102.]);
         assert!((camera.frame().target[1] - 89.06533).abs() < 0.001);
 
         camera.command([2, 0, 390, -1022, 0, 0, 0]).unwrap();
@@ -181,24 +179,21 @@ mod tests {
         camera.step();
         assert_eq!((camera.vertical.value, camera.heading.value), (20., 350.));
         let mut fade = crate::battle_event::Fade::default();
-        fade.command([2, 1, 50, 0, 0, 0, 0]).unwrap();
-        for _ in 0..5 {
-            fade.step();
-        }
-        assert_eq!(fade.opacity, 250);
-        assert!(fade.command([1, 1, 50, 0, 0, 0, 0]).is_err());
-        fade.step();
-        assert_eq!(fade.opacity, 255);
-        fade.command([1, 1, 50, 0, 0, 0, 0]).unwrap();
-        fade.step();
-        assert_eq!(fade.opacity, 205);
-        for _ in 0..5 {
-            fade.step();
-        }
-        assert_eq!(fade.opacity, 0);
-        fade.command([2, 0, 26, 0, 0, 0, 0]).unwrap();
-        for _ in 0..10 {
-            fade.step();
+        // A fade reversal is rejected until the last opacity update has landed.
+        for ([mode, color, speed], accepted, samples) in [
+            ([2, 1, 50], true, &[(5, 250)][..]),
+            ([1, 1, 50], false, &[(1, 255)][..]),
+            ([1, 1, 50], true, &[(1, 205), (5, 0)][..]),
+            ([2, 0, 26], true, &[(10, 255)][..]),
+        ] {
+            let result = fade.command([mode, color, speed, 0, 0, 0, 0]);
+            assert_eq!(result.is_ok(), accepted, "fade mode {mode}");
+            for &(frames, opacity) in samples {
+                for _ in 0..frames {
+                    fade.step();
+                }
+                assert_eq!(fade.opacity, opacity, "mode {mode}, after {frames} frames");
+            }
         }
         assert_eq!((fade.color, fade.opacity), ([255; 3], 255));
         assert!(fade.command([4, 4, 0, 0, 0, 0, 0]).is_err());

@@ -1,5 +1,6 @@
 use super::*;
-use crate::{ActionId, Cue, HitRule, Power, ReactionRule, RecoilKind, RecoilRule};
+use crate::Activity::{Hurt, KnockedDown};
+use crate::{ActionId, Cue, HitRule, Power, RecoilKind, RecoilRule};
 
 fn recovery_actor(owner: &mut crate::Actor, mode: Control) {
     owner.control = mode;
@@ -34,130 +35,125 @@ fn hit(battle: &mut Battle, delay: u8) {
     hit_recoil(battle, delay, false);
 }
 
-fn hit_recoil(battle: &mut Battle, delay: u8, launch: bool) {
-    incoming_hit(
-        battle,
-        ActionId(99),
-        HitRule {
-            arte: true,
-            power: Power::Fixed(9),
-            reaction: ReactionRule {
-                hitstun: 45,
-                stagger: 1,
-                recoil: RecoilRule {
-                    impulse: [16., if launch { 6. } else { 0. }],
-                    knock_down: !launch,
-                    launch,
-                    delay,
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..crate::tests::hit()
+fn hit_recoil(b: &mut Battle, delay: u8, launch: bool) {
+    let impulse = [16., if launch { 6. } else { 0. }];
+    let rule = HitRule {
+        arte: true,
+        power: Power::Fixed(9),
+        hitstun: 45,
+        stagger: 1,
+        knock_down: !launch,
+        launch,
+        recoil_delay: delay,
+        recoil: RecoilRule {
+            impulse,
+            ..Default::default()
         },
-    );
-    assert_eq!(battle.activity(PLAYER), Activity::Hurt);
-    assert_eq!(
-        battle.actors[0].reaction.recoil.kind,
-        if launch {
-            RecoilKind::Launched
-        } else {
-            RecoilKind::Down
-        }
-    );
+        ..crate::tests::hit()
+    };
+    incoming_hit(b, ActionId(99), rule);
+    let kind = if launch {
+        RecoilKind::Launched
+    } else {
+        RecoilKind::Down
+    };
+    assert_eq!(b.activity(PLAYER), Hurt);
+    assert_eq!(b.actors[PLAYER].reaction.recoil.kind, kind);
 }
 
-#[test]
-fn fresh_guard_breakfall_preserves_impulse_pause_and_landing_recovery() {
-    let mut battle = recovery_battle(Manual);
-    battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::default());
-    hit(&mut battle, 0);
-    battle.actors[0].guard.pressure = 7;
-    battle.actors[0].movement.gravity = -0.75;
-    let frame = battle.step(guard(true)).unwrap();
-    assert_eq!(battle.activity(PLAYER), Activity::Jumping);
-    assert_eq!(
-        battle.runtime[0].task().mobility(),
-        Some(Mobility::Breakfall)
-    );
-    assert!(battle.actors[0].movement.vertical > 0. && battle.actors[0].movement.vertical <= 16.5);
-    assert_eq!(battle.actors[0].guard.pressure, 0);
-    assert_eq!(battle.actors[0].reaction.combo_hits, 0);
-
-    assert!(frame.cues.contains(&Cue::Breakfall { actor: PLAYER }));
-    let position = battle.actors[0].position;
-    battle.step_paused().unwrap();
-    assert_eq!(battle.actors[0].position, position);
-    let mut fall = false;
-    let mut landing = false;
-    battle
-        .idle_until(130, |battle, _| {
-            assert!(!battle.is_diagnostic());
-            fall |= battle.actors[0].movement.vertical < 0.;
-            landing |= matches!(
-                battle.runtime[0].task().mobility(),
-                Some(Mobility::Landing {
-                    breakfall: true,
-                    ..
-                })
-            );
-            battle.activity(PLAYER) == Activity::Idle
-        })
-        .unwrap();
-    assert!(fall && landing);
-    assert!(!battle.actors[0].movement.airborne_action);
-}
-
-#[test]
-fn guard_breakfall_requires_a_fresh_press_after_the_hurt_delay() {
-    for mode in [Manual, SemiAuto] {
-        let mut battle = recovery_battle(mode);
-        hit(&mut battle, 2);
-        battle.actors[0].hit_stop = 2;
-        battle.step(guard(true)).unwrap();
-        assert_eq!(battle.activity(PLAYER), Activity::Hurt);
-        for _ in 0..10 {
-            battle.step(guard(false)).unwrap();
-            assert_ne!(
-                battle.activity(PLAYER),
-                Activity::Jumping,
-                "held Guard must not replay the edge from hit-stop"
-            );
-            if battle.activity(PLAYER) == Activity::KnockedDown {
-                break;
-            }
+commands! {
+    fresh_guard_breakfall_preserves_impulse_pause_and_landing_recovery(
+        b[PLAYER] = recovery_battle(Manual)
+    ) {
+        {
+            b.set_diagnostics(Default::default());
+            hit(b, 0);
+            b.actors[PLAYER].guard.pressure = 7;
+            b.actors[PLAYER].movement.gravity = -0.75;
         }
-        assert_eq!(battle.activity(PLAYER), Activity::KnockedDown);
-        battle.step(guard(true)).unwrap();
-        assert_eq!(battle.activity(PLAYER), Activity::Jumping);
+        guard(true) [p] -> frame => [
+            b.activity(PLAYER) => Jumping,
+            b.runtime[PLAYER].task().mobility() => Some(Mobility::Breakfall),
+            p.movement.vertical > 0. && p.movement.vertical <= 16.5,
+            p.guard.pressure => 0, p.reaction.combo_hits => 0,
+            frame.cues.contains(&Cue::Breakfall { actor: PLAYER }),
+        ];
+        { let position = p.position; }
+        Pause [p] => [p.position => position];
+        {
+            let mut fall = false;
+            let mut landing = false;
+            b.idle_until(130, |b, _| {
+                assert!(!b.is_diagnostic());
+                fall |= b.actors[PLAYER].movement.vertical < 0.;
+                landing |= matches!(b.runtime[PLAYER].task().mobility(),
+                    Some(Mobility::LandBreakfall(_)));
+                b.activity(PLAYER) == Idle
+            })?;
+        } [p] => [fall, landing, !p.movement.airborne_action];
     }
-}
 
-#[test]
-fn queued_technique_survives_breakfall_landing() {
-    let mut battle = recovery_battle(Manual);
-    hit(&mut battle, 0);
-    battle.step(guard(true)).unwrap();
-    step_until(&mut battle, Activity::Recovering, 100);
-    assert!(battle.queue_technique(PLAYER, ActionKey(7)).unwrap());
-    assert_eq!(battle.pending_technique(PLAYER), Some(ActionKey(7)));
-    step_until(&mut battle, Activity::Idle, 20);
-    assert_eq!(battle.pending_technique(PLAYER), Some(ActionKey(7)));
+    guard_breakfall_requires_a_fresh_press_after_the_hurt_delay(
+        b[PLAYER] = recovery_battle(mode); mode in [Manual, SemiAuto]
+    ) {
+        {
+            hit(b, 2);
+            b.actors[PLAYER].hit_stop = 2;
+        }
+        guard(true) => [b.activity(PLAYER) => Hurt];
+        {
+            b.drive_until(10, |_, _| guard(false), |b, _| {
+                assert_ne!(b.activity(PLAYER), Jumping, "held Guard replayed the hit-stop edge");
+                b.activity(PLAYER) == KnockedDown
+            })?;
+        } => [b.activity(PLAYER) => KnockedDown];
+        guard(true) => [b.activity(PLAYER) => Jumping];
+    }
+
+    queued_technique_survives_breakfall_landing(b[PLAYER] = recovery_battle(Manual)) {
+        {
+            hit(b, 0);
+            b.step(guard(true))?;
+            b.until_activity(PLAYER, Recovering, 100)?;
+            let order = ActionKey(7);
+        } => [b.queue_technique(PLAYER, order)?, b.pending_technique(PLAYER) => Some(order)];
+        { b.until_activity(PLAYER, Idle, 20)?; } => [b.pending_technique(PLAYER) => Some(order)];
+    }
+
+    enemy_breakfall_lands_and_recovers_without_a_model(b[PLAYER] = enemy_recovery_battle()) {
+        {
+            b.set_diagnostics(Default::default());
+            hit_recoil(b, 0, true);
+            let hp = b.actors[PLAYER].hp;
+            b.actors[PLAYER].reaction.contact_recovery_command = true;
+        } => [b.begin_contact_recovery(PLAYER, true, &mut vec![]), b.activity(PLAYER) => Jumping];
+        {
+            let mut rose = false;
+            let mut landed = false;
+            b.idle_until(120, |b, _| {
+                assert_eq!(b.actors[PLAYER].hp, hp);
+                rose |= b.actors[PLAYER].position[1] > 0.;
+                landed |= b.activity(PLAYER) == Recovering;
+                b.activity(PLAYER) == Idle
+            })?;
+        } [p] => [
+            rose, landed, p.position[1] => 0., !b.is_diagnostic(), !b.diagnostics.has_errors(),
+        ];
+    }
 }
 
 #[test]
 fn roll_reduces_landing_damage() {
-    let mut damage = Vec::new();
-    for roll in [false, true] {
-        let mut battle = recovery_battle(Manual);
-        battle.actors[0].equipment.control_ex.roll = roll;
-        hit_recoil(&mut battle, 0, true);
-        let hp = battle.actors[0].hp;
-        step_until(&mut battle, Activity::Idle, 150);
-        damage.push(hp - battle.actors[0].hp);
-    }
-    assert!(damage[0] > 0);
-    assert!(damage[1] < damage[0]);
+    let [ordinary, rolled] = [false, true].map(|roll| {
+        let mut b = recovery_battle(Manual);
+        b.actors[PLAYER].equipment.control_ex.roll = roll;
+        hit_recoil(&mut b, 0, true);
+        let hp = b.actors[PLAYER].hp;
+        b.until_activity(PLAYER, Idle, 150).unwrap();
+        hp - b.actors[PLAYER].hp
+    });
+    assert!(ordinary > 0);
+    assert!(rolled < ordinary);
 }
 
 #[path = "launch_tests.rs"]
@@ -208,30 +204,4 @@ fn automatic_breakfall_tries_once_on_descent_and_retains_the_decision() {
         sample_contact_recovery(&mut owner, Activity::Hurt, true, false, || 0);
         assert!(owner.reaction.contact_recovery_command);
     }
-}
-
-#[test]
-fn enemy_breakfall_lands_and_recovers_without_a_model() {
-    let mut battle = enemy_recovery_battle();
-    battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::default());
-    hit_recoil(&mut battle, 0, true);
-    let hp = battle.actors[0].hp;
-    battle.actors[0].reaction.contact_recovery_command = true;
-    assert!(battle.begin_contact_recovery(PLAYER, true, &mut vec![]));
-    assert_eq!(battle.activity(PLAYER), Activity::Jumping);
-    let mut rose = false;
-    let mut landed = false;
-    battle
-        .idle_until(120, |battle, _| {
-            let actor = &battle.actors[0];
-            assert_eq!(actor.hp, hp);
-            rose |= actor.position[1] > 0.;
-            landed |= battle.activity(PLAYER) == Activity::Recovering;
-            battle.activity(PLAYER) == Activity::Idle
-        })
-        .unwrap();
-    assert!(rose && landed);
-    assert_eq!(battle.actors[0].position[1], 0.);
-    assert!(!battle.is_diagnostic());
-    assert!(!battle.diagnostics.has_errors());
 }

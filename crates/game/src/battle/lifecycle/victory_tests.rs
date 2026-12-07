@@ -5,10 +5,10 @@ use resonance_battle::{Control, Sound};
 use resonance_content::battle_victory::{Availability, Condition, RandomGate, SelectionRule};
 
 fn owner(role: Character) -> resonance_content::characters::Key {
-    crate::battle::results::test_support::key(role as u16)
+    crate::battle::fixtures::key(role as u16)
 }
 fn formation(id: u16) -> resonance_content::battle_rules::FormationKey {
-    crate::battle::results::test_support::key(id)
+    crate::battle::fixtures::key(id)
 }
 
 fn context<'a>(characters: &[Character], groups: &'a [PreparedGroup]) -> Context<'a> {
@@ -51,8 +51,8 @@ fn group(id: u8, participants: &[Character], conditions: Vec<Condition>) -> Prep
         _ => (1, 1),
     };
     PreparedGroup {
-        id: VictoryGroupId(id),
-        leader: owner(participants[0]),
+        id,
+        character: owner(participants[0]),
         participants: participants.iter().copied().map(owner).collect(),
         required_leader: None,
         requirements: resonance_content::battle_victory::Requirements {
@@ -164,11 +164,10 @@ fn unavailable_and_silent_characters_do_not_join_dialogue() {
         for silent in [ColetteState::Silent, ColetteState::Sealed] {
             state.colette = silent;
             let mut draws = [0, 0, 0].into_iter();
-            assert!(matches!(
-                select(&state, || draws.next().unwrap()),
-                Selection::Solo(_)
-            ));
-            assert_eq!(draws.len(), usize::from(!draw_before_speech));
+            observe!("first speech draw";
+                matches!(select(&state, || draws.next().unwrap()), Selection::Solo(_));
+                draws.len() => usize::from(!draw_before_speech);
+            );
         }
         state.colette = ColetteState::Normal;
         state.party[2].available = false;

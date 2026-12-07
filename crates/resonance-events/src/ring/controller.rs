@@ -1,5 +1,6 @@
 //! One owner for ring timing, contacts, recovery and visual lifetimes.
 use super::{BubblePhase, CallColor, ElectricOrbKind, Hit, SorcerersRing as Ability};
+use crate::ScriptResult;
 use crate::animation::slot;
 use crate::effect::{StunEffect, ring::Visuals};
 use crate::projectile::{ChainImpulse, Shot, VisualLift};
@@ -19,7 +20,6 @@ const RECOVERY_AFTER_LAUNCH_TICKS: u32 = 24;
 const MIST_RECOVERY_TICKS: u32 = 62;
 const MUZZLE_HEIGHT: f32 = 100.;
 const CONTACT_RADIUS: f32 = 20.;
-const ORB_FLIGHT_TICKS: u32 = 20;
 const ORB_RADIUS: f32 = 30.;
 const SUNLIGHT_EXPOSURE: u32 = 240;
 // Each obstacle reserves eight actor IDs for its light-contact markers.
@@ -49,19 +49,10 @@ const QUAKE_TICKS: u32 = 120;
 const QUAKE_FADE_TICKS: u32 = 40;
 const QUAKE_END: u32 = EARTHQUAKE_COLUMN_TICKS + QUAKE_TICKS;
 
-#[derive(Default, Clone)]
-pub(crate) struct Controller {
-    casts: Vec<Cast>,
-}
-
-impl Controller {
-    pub(crate) fn fork(&self, fork: &mut crate::OperationFork) -> Self {
-        let mut result = self.clone();
-        for cast in &mut result.casts {
-            cast.operation = fork.fork(&cast.operation);
-            cast.callbacks = cast.callbacks.iter().map(|op| fork.fork(op)).collect();
-        }
-        result
+scene_state! {
+    #[derive(Clone)]
+    pub(crate) struct Controller {
+        casts: Vec<Cast> => fork,
     }
 }
 
@@ -73,7 +64,7 @@ enum Phase {
     BubbleRising,
     BubbleFloating,
     BubbleFalling,
-    Call,
+    Call(Option<[u8; 3]>),
     Earthquake,
     Done,
     BombFuse(i32),
@@ -98,19 +89,28 @@ enum Pause {
     Animate,
     Continue,
 }
-#[derive(Clone)]
-struct Cast {
-    ability: Ability,
-    actor: i32,
-    source_instance: u64,
-    phase: Phase,
-    age: u32,
-    recovery: u32,
-    pose: Option<Pose>,
-    shot: Shot,
-    models: Vec<i32>,
-    operation: Operation,
-    callbacks: Vec<Operation>,
+
+scene_state! {
+    #[derive(Clone)]
+    struct Cast {
+        ability: Ability = ability => copy,
+        actor: i32 = actor => copy,
+        source_instance: u64 = caster.instance => copy,
+        phase: Phase = Phase::Windup => copy,
+        age: u32 => copy,
+        recovery: u32 = ability.recovery() => copy,
+        pose: Option<Pose> => clone,
+        shot: Shot = Shot {
+            source,
+            position: caster.position,
+            velocity: [0.; 3],
+            radius: CONTACT_RADIUS,
+        } => clone,
+        models: Vec<i32> => clone,
+        operation: Operation = op => fork,
+        callbacks: Vec<Operation> => fork,
+    }
+    fn ready(ability: Ability, actor: i32, source: i32, caster: &Actor, op: Operation) -> Self;
 }
 
 #[derive(Clone)]
@@ -125,9 +125,6 @@ struct Pose {
 #[derive(Clone, Copy, PartialEq)]
 struct Projectile {
     lifetime: u32,
-    speed: f32,
-    sound: ServiceCue,
-    volume: u8,
     stun: Option<(StunEffect, i16)>,
     hold: Option<u32>,
 }
@@ -144,98 +141,53 @@ impl Ability {
         }
     }
 
-    fn projectile(self) -> Option<Projectile> {
-        use Ability::*;
-        use ServiceCue::*;
-        // A fire shot stuns without a visual reaction. No stun is a separate choice.
-        let stun = |effect| Some((effect, PROJECTILE_STUN_TICKS));
-        let orb = |cue, speed, hold, effect, duration| Projectile {
-            lifetime: ORB_FLIGHT_TICKS,
-            speed,
-            sound: cue,
-            volume: 127,
-            stun: Some((effect, duration)),
-            hold: Some(hold),
-        };
-        let (lifetime, range, sound, volume, stun) = match self {
-            Fire => (20, 300., RingFire, 127, stun(StunEffect::None)),
-            Water => (20, 300., RingWater, 40, None),
-            Wind => (30, 300., RingWind, 127, None),
-            LongRangeFire => (30, 500., RingFire, 0, stun(StunEffect::None)),
-            Mana => (60, 150., RingMana, 64, None),
-            Lightning(_) => (30, 400., RingLightning, 127, stun(StunEffect::Lightning)),
-            Ice => (30, 300., RingIce, 127, stun(StunEffect::Ice)),
-            Darkness => (60, 300., RingDarkness, 127, stun(StunEffect::Darkness)),
-            ElectricOrb(ElectricOrbKind::Sylvarant) => {
-                return Some(orb(RingElectric, 22.5, 300, StunEffect::Electric, 420));
-            }
-            ElectricOrb(ElectricOrbKind::Tethealla) => {
-                return Some(orb(
-                    RingElectricTethealla,
-                    15.,
-                    120,
-                    StunEffect::TetheallaElectric,
-                    300,
-                ));
-            }
-            _ => return None,
-        };
-        Some(Projectile {
-            lifetime,
-            speed: range / lifetime as f32,
-            sound,
-            volume,
-            stun,
-            hold: None,
-        })
+    fn windup(self) -> u32 {
+        match self {
+            Self::Shrink => SHRINK_TRANSFORM_TICKS,
+            Self::Radar => 20,
+            Self::Bomb => BOMB_PLACEMENT_TICKS,
+            _ => WINDUP_TICKS,
+        }
     }
 }
 
 impl EventRuntime {
     /// Activate from field input; saved party state is the only ability selection.
     pub fn activate_ring(&mut self, pressed: bool) -> Result<()> {
-        let world = &self.world;
-        let sliding = |actor: &Actor| {
-            actor.ground_attributes & resonance_content::field::SLIDING_SURFACE != 0
-        };
-        if !self.player_has_control()
-            || world
-                .actors
-                .get(&world.controlled_actor)
-                .is_some_and(sliding)
+        if !self.player_has_control() {
+            return Ok(());
+        }
+        let world = &mut self.world;
+        let actor = world.actors.get(&world.controlled_actor);
+        if actor
+            .is_some_and(|a| a.ground_attributes & resonance_content::field::SLIDING_SURFACE != 0)
         {
             return Ok(());
         }
-        let held = world.input.held.contains(crate::input::Button::Ring);
-        let Some(party) = self.world.party.as_mut().filter(|p| !p.items.is_empty()) else {
+        let Some(party) = world.party.as_mut().filter(|p| !p.items.is_empty()) else {
             return Ok(());
         };
         let selector = symphonia_script::vm::NativeValue::Scalar(i32::from(super::ITEM));
-        let item = self
-            .resources
-            .key_if_bound::<resonance_content::items::Entry>(&selector)
-            .map_err(anyhow::Error::msg)?;
-        if !item.is_some_and(|id| party.items.get(&id).is_some_and(|n| *n > 0)) {
+        let item = self.resources.key_if_bound(&selector).runtime()?;
+        if !item.is_some_and(|id| party.items.get(&id).is_some_and(|&n| n > 0)) {
             return Ok(());
         }
-        let mut ability = party.travel.sorcerers_ring;
-        if !pressed && !(held && ability == Ability::Sunlight) {
+        let ring = &mut party.travel.sorcerers_ring;
+        if !pressed
+            && !(*ring == Ability::Sunlight
+                && world.input.held.contains(crate::input::Button::Ring))
+        {
             return Ok(());
         }
-        if ability == Ability::Disabled {
-            ability = Ability::Fire;
-            party.travel.sorcerers_ring = ability;
+        if *ring == Ability::Disabled {
+            *ring = Ability::Fire;
         }
+        let ability = *ring;
         let capacity = 1 + usize::from(matches!(ability, Ability::ElectricOrb(_)));
-        let active = self
-            .world
-            .ring
-            .casts
-            .iter()
-            .filter(|c| c.phase != Phase::Done);
+        let active = world.ring.casts.iter().filter(|c| c.phase != Phase::Done);
         if active.count() >= capacity
-            || ability == Ability::Bomb && self.world.ring_scenery != RingScenery::Bomb
-            || ability == Ability::Sunlight && !sunlight_ready(&self.world)
+            || ability == Ability::Bomb && world.ring_scenery != RingScenery::Bomb
+            || ability == Ability::Sunlight && !sunlight_ready(world)
         {
             return Ok(());
         }
@@ -275,14 +227,12 @@ impl Controller {
     pub(crate) fn pose_tint(&self, actor: i32, tick: u32) -> Option<[u8; 3]> {
         self.casts
             .iter()
-            .find(|c| c.shot.source == actor && c.pose.as_ref().is_some_and(|p| p.flash))
-            .map(|_| {
-                if (tick / 4).is_multiple_of(2) {
-                    [66, 66, 255]
-                } else {
-                    [191; 3]
-                }
-            })
+            .find(|c| c.shot.source == actor && c.pose.as_ref().is_some_and(|p| p.flash))?;
+        Some(if (tick / 4).is_multiple_of(2) {
+            [66, 66, 255]
+        } else {
+            [191; 3]
+        })
     }
     fn step(&mut self, events: &mut EventRuntime) -> Result<()> {
         // Recovery can outlive the cast's scene actor.
@@ -290,7 +240,8 @@ impl Controller {
             cast.update(events)?;
         }
         // Casts and scripted emitters share the scene's stable update order.
-        for id in events.world.actor_order.clone() {
+        for slot in 0..events.world.actor_order.len() {
+            let id = events.world.actor_order[slot];
             if let Some(cast) = self
                 .casts
                 .iter_mut()
@@ -298,10 +249,7 @@ impl Controller {
             {
                 cast.update(events)?;
             } else {
-                events
-                    .world
-                    .step_emitter(id, &events.resources)
-                    .map_err(anyhow::Error::msg)?;
+                events.world.step_emitter(id, &events.resources).runtime()?;
             }
         }
         self.casts.retain(|cast| cast.operation.is_pending());
@@ -325,31 +273,11 @@ impl Cast {
     }
     fn start(events: &mut EventRuntime, ability: Ability) -> Result<Self> {
         let world = &mut events.world;
-        let actor = world
-            .actors
-            .get(&world.controlled_actor)
-            .context("ring actor is missing")?;
         let source = world.controlled_actor;
-        let mut cast = Self {
-            ability,
-            actor: world
-                .unaddressable_actor_key()
-                .map_err(anyhow::Error::msg)?,
-            source_instance: actor.instance,
-            phase: Phase::Windup,
-            age: 0,
-            recovery: ability.recovery(),
-            pose: None,
-            shot: Shot {
-                source,
-                position: actor.position,
-                velocity: [0.; 3],
-                radius: CONTACT_RADIUS,
-            },
-            models: Vec::new(),
-            operation: world.operations.begin().map_err(anyhow::Error::msg)?,
-            callbacks: Vec::new(),
-        };
+        let actor = world.actors.get(&source).context("ring actor is missing")?;
+        let handle = world.unaddressable_actor_key().runtime()?;
+        let operation = world.operations.begin().runtime()?;
+        let mut cast = Self::ready(ability, handle, source, actor, operation);
         if ability == Ability::Mana {
             const TP_COST: u16 = 10;
             let owner = actor
@@ -357,7 +285,7 @@ impl Cast {
                 .as_ref()
                 .context("Mana ring actor has no playable owner")?;
             let party = world.party.as_mut().context("Mana ring requires a party")?;
-            let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
+            let index = party.member_index(owner).runtime()?;
             let member = &mut party.members[index];
             let Some(tp) = member.tp.checked_sub(TP_COST) else {
                 cast.callback(events, Hit::Pulse, true)?;
@@ -373,13 +301,8 @@ impl Cast {
             cast.play_pose(&mut events.world, &events.resources, true)?;
         }
         events.world.service_sound(ServiceCue::RingPrepare, 127);
-        let mut actor = Actor::empty(cast.shot.position);
+        let mut actor = Actor::marker(cast.shot.position);
         actor.operation = Some(cast.operation.clone());
-        actor.visible = false;
-        actor.grounded = false;
-        actor.collidable = false;
-        actor.contact = crate::ActorContact::None;
-        actor.casts_shadow = false;
         events.world.insert_actor(cast.actor, actor);
         Ok(cast)
     }
@@ -408,40 +331,38 @@ impl Cast {
     }
 
     fn update(&mut self, events: &mut EventRuntime) -> Result<()> {
-        let exists = events
-            .world
-            .actors
-            .get(&self.shot.source)
-            .is_some_and(|a| a.instance == self.source_instance);
-        if exists {
-            if events.world.mapped_input_disabled
-                && let Phase::Radar(handle, None) = self.phase
-            {
-                if self.age < RADAR_CALLBACK_TICK {
-                    self.callbacks.extend(events.queue_radar_end_callback()?);
-                }
-                self.phase = Phase::Radar(handle, Some(self.age));
+        let source = events.world.actors.get(&self.shot.source);
+        if source.is_none_or(|a| a.instance != self.source_instance) {
+            if self.callbacks.iter().any(Operation::is_pending) {
+                // A hit callback owns its remaining work after replacing its caster.
+                self.finish(&mut events.world);
+                self.pose = None;
+            } else {
+                self.cancel(&mut events.world);
             }
-            let pause = self.pause();
-            let advancing = !events.world.mapped_input_disabled || pause == Pause::Continue;
-            if advancing {
-                if self.ability != Ability::Sunlight {
-                    self.recovery = self.recovery.saturating_sub(1);
-                }
-                if self.recovery == 0 {
-                    self.restore_pose(&mut events.world);
-                }
-                self.advance(events)?;
+            return Ok(());
+        }
+        if events.world.mapped_input_disabled
+            && let Phase::Radar(handle, None) = self.phase
+        {
+            if self.age < RADAR_CALLBACK_TICK {
+                self.callbacks.extend(events.queue_radar_end_callback()?);
             }
-            if advancing || pause == Pause::Animate {
-                self.present(events, advancing)?;
+            self.phase = Phase::Radar(handle, Some(self.age));
+        }
+        let pause = self.pause();
+        let advancing = !events.world.mapped_input_disabled || pause == Pause::Continue;
+        if advancing {
+            if self.ability != Ability::Sunlight {
+                self.recovery = self.recovery.saturating_sub(1);
             }
-        } else if self.callbacks.iter().any(Operation::is_pending) {
-            // A hit callback owns its remaining work after replacing its caster.
-            self.finish(&mut events.world);
-            self.pose = None;
-        } else {
-            self.cancel(&mut events.world);
+            if self.recovery == 0 {
+                self.restore_pose(&mut events.world);
+            }
+            self.advance(events)?;
+        }
+        if advancing || pause == Pause::Animate {
+            self.present(events, advancing)?;
         }
         if self.operation.is_pending()
             && self.phase == Phase::Done
@@ -449,7 +370,7 @@ impl Cast {
             && !self.callbacks.iter().any(Operation::is_pending)
             && !self.has_particles(&events.world)
         {
-            self.operation.complete(None).map_err(anyhow::Error::msg)?;
+            self.operation.complete(None).runtime()?;
         }
         Ok(())
     }
@@ -458,77 +379,58 @@ impl Cast {
             return Ok(());
         }
         self.age += 1;
+        let world = &mut events.world;
         match self.phase {
-            Phase::Windup if self.ability == Ability::Shrink => {
-                if self.age == 1 {
-                    self.play_pose(&mut events.world, &events.resources, true)?;
-                } else if self.age == SHRINK_TRANSFORM_TICKS {
-                    events.world.player_size = match events.world.player_size {
-                        PlayerSize::Normal => {
-                            events.world.service_sound(ServiceCue::RingShrink, 127);
-                            PlayerSize::Small
-                        }
-                        PlayerSize::Small => PlayerSize::Normal,
-                    };
-                    self.callback(events, Hit::Pulse, false)?;
-                    self.finish(&mut events.world);
-                }
+            Phase::Windup if self.ability == Ability::Shrink && self.age == 1 => {
+                self.play_pose(world, &events.resources, true)?;
             }
-            Phase::Windup => {
-                let windup = match self.ability {
-                    Ability::Radar => 20,
-                    Ability::Bomb => BOMB_PLACEMENT_TICKS,
-                    _ => WINDUP_TICKS,
-                };
-                if self.age >= windup {
-                    self.launch(events)?;
-                }
-            }
+            Phase::Windup if self.age == self.ability.windup() => self.launch(events)?,
             Phase::Flight(profile) | Phase::OrbHeld(profile) => {
                 self.step_projectile(events, profile)?
             }
             Phase::BombFuse(bomb) if self.age >= BOMB_FUSE_TICKS => {
-                events.world.actors.get_mut(&bomb).unwrap().visible = false;
-                for id in self.enemies(&events.world, BOMB_RADIUS) {
-                    events.world.remove_actor(id);
+                world.actors.get_mut(&bomb).unwrap().visible = false;
+                for id in self.enemies(world, BOMB_RADIUS) {
+                    world.remove_actor(id);
                 }
                 if self
                     .shot
-                    .touches_actor(&events.world.actors[&self.shot.source], BOMB_STAGGER_RADIUS)
+                    .touches_actor(&world.actors[&self.shot.source], BOMB_STAGGER_RADIUS)
                 {
-                    self.play_pose(&mut events.world, &events.resources, false)?;
+                    self.play_pose(world, &events.resources, false)?;
                     self.recovery = BOMB_STAGGER_TICKS;
                 }
-                events.world.service_sound(ServiceCue::RingBombBlast, 127);
-                rumble(&mut events.world, 8)?;
+                world.service_sound(ServiceCue::RingBombBlast, 127);
+                rumble(world, 8)?;
                 self.transition(Phase::BombBlast(bomb));
                 self.callback(events, Hit::Pulse, false)?;
             }
             Phase::BombBlast(_) => {
                 let remaining = BOMB_BLAST_TICKS + 1 - self.age;
-                shake(&mut events.world, (remaining / 4) as f32);
+                shake(world, (remaining / 4) as f32);
                 if self.age <= 21 {
-                    self.emit(&mut events.world, |fx| fx.bomb(self.age == 1))?;
+                    self.emit(world, |fx| fx.bomb(self.age == 1))?;
                 } else if self.age == BOMB_BLAST_TICKS {
-                    self.finish(&mut events.world);
+                    self.finish(world);
                 }
             }
             Phase::Radar(handle, interrupted) => {
                 if interrupted.is_none() && self.age == RADAR_CALLBACK_TICK {
                     self.callbacks.extend(events.queue_radar_end_callback()?);
                 }
+                let world = &mut events.world;
                 // Event control shortens the remaining lifetime, preserving the
                 // current strength and fade rate even during the initial ramp.
                 let elapsed = interrupted.map_or(0, |tick| self.age - tick);
                 if self.age == RADAR_TICKS || elapsed == RADAR_INTERRUPTION_TICKS {
-                    self.finish(&mut events.world);
+                    self.finish(world);
                 } else if interrupted.is_some() || self.age != RADAR_TICKS - FADE_TICKS {
                     // Frame zero of the ordinary fade keeps the submitted scan.
                     // Early interruption carries the start past the fog end,
                     // producing the original green pulse until cleanup.
                     let amount = radar_amount(interrupted.unwrap_or(self.age))
                         - fraction(elapsed, FADE_TICKS + 1);
-                    events.world.fog_effects.insert(
+                    world.fog_effects.insert(
                         handle,
                         FogEffect {
                             fog: radar_fog(amount),
@@ -537,54 +439,46 @@ impl Cast {
                     );
                 }
             }
-            Phase::SunlightBeam(_) if !sunlight_ready(&events.world) => {
+            Phase::SunlightBeam(_) if !sunlight_ready(world) => {
                 self.transition(Phase::SunlightFade(self.age));
             }
             Phase::SunlightFade(_) if self.age >= FADE_TICKS => {
-                self.finish(&mut events.world);
-                self.restore_pose(&mut events.world);
+                self.finish(world);
+                self.restore_pose(world);
             }
             Phase::BubbleRising if self.age >= BUBBLE_RISE_TICKS => {
                 self.transition(Phase::BubbleFloating);
                 self.callback(events, Hit::Pulse, false)?;
             }
             Phase::BubbleFloating
-                if events.world.party.as_ref().unwrap().travel.sorcerers_ring
+                if world.party.as_ref().unwrap().travel.sorcerers_ring
                     != Ability::Bubble(BubblePhase::Float) =>
             {
                 self.transition(Phase::BubbleFalling);
             }
-            Phase::BubbleFalling if self.age >= BUBBLE_RISE_TICKS => self.finish(&mut events.world),
-            Phase::Call if self.age == 1 => {
-                let color = match self.ability {
-                    Ability::AnimalCall(CallColor::Pink) => Some([248, 96, 184]),
-                    Ability::AnimalCall(CallColor::White) => Some([255; 3]),
-                    Ability::AnimalCall(CallColor::Blue) => Some([32, 32, 255]),
-                    _ => None,
-                };
-                self.emit(&mut events.world, |fx| fx.pulse(color))?;
-            }
-            Phase::Call if self.age >= 30 => {
-                self.finish(&mut events.world);
+            Phase::BubbleFalling if self.age >= BUBBLE_RISE_TICKS => self.finish(world),
+            Phase::Call(color) if self.age == 1 => self.emit(world, |fx| fx.pulse(color))?,
+            Phase::Call(_) if self.age >= 30 => {
+                self.finish(world);
                 self.callback(events, Hit::Pulse, false)?;
             }
             Phase::Earthquake => {
                 if self.age >= EARTHQUAKE_COLUMN_TICKS {
-                    shake(&mut events.world, ((QUAKE_END - self.age) / 10) as f32);
+                    shake(world, ((QUAKE_END - self.age) / 10) as f32);
                 }
                 if self.age <= EARTHQUAKE_COLUMN_TICKS {
-                    self.emit(&mut events.world, |fx| {
+                    self.emit(world, |fx| {
                         fx.ground_ring((EARTHQUAKE_COLUMN_TICKS + 1 - self.age) as f32 * 6.);
                         if self.age == EARTHQUAKE_COLUMN_TICKS {
                             fx.ground_ripple();
                         }
                     })?;
                 } else if self.age == EARTHQUAKE_COLUMN_TICKS + 1 {
-                    rumble(&mut events.world, 50)?;
+                    rumble(world, 50)?;
                 } else if self.age == QUAKE_END - QUAKE_FADE_TICKS {
                     self.callback(events, Hit::Pulse, false)?;
                 } else if self.age == QUAKE_END {
-                    self.finish(&mut events.world);
+                    self.finish(world);
                 }
             }
             _ => {}
@@ -592,7 +486,7 @@ impl Cast {
         Ok(())
     }
     fn emit(&self, world: &mut GameWorld, recipe: impl FnOnce(&mut Visuals<'_>)) -> Result<()> {
-        Visuals::emit(&self.shot, &self.operation, world, recipe).map_err(anyhow::Error::msg)
+        Visuals::emit(&self.shot, &self.operation, world, recipe).runtime()
     }
 
     fn step_projectile(&mut self, events: &mut EventRuntime, profile: Projectile) -> Result<()> {
@@ -636,11 +530,12 @@ impl Cast {
         // Orbs travel the last step before coming to rest. Other shots
         // burst at the start of their final step.
         if contact.is_none() {
-            if self.age < profile.lifetime || profile.hold.is_some() {
-                self.shot.advance();
-            }
             if self.age < profile.lifetime {
+                self.shot.advance();
                 return Ok(());
+            }
+            if profile.hold.is_some() {
+                self.shot.advance();
             }
         }
         if profile.hold.is_some() {
@@ -662,32 +557,80 @@ impl Cast {
     }
 
     fn launch(&mut self, events: &mut EventRuntime) -> Result<()> {
+        use Ability::*;
+        use ServiceCue::*;
+
         let world = &mut events.world;
-        let actor = &world.actors[&self.shot.source];
-        let profile = self.ability.projectile();
-        let speed = profile.map_or(0., |p| p.speed);
-        let height = match self.ability {
-            Ability::Bomb | Ability::Earthquake | Ability::Radar => 0.,
-            _ => muzzle_height(world, &events.resources, self.shot.source, [0.; 3])?,
-        };
-        let (sin, cos) = actor.heading.to_radians().sin_cos();
-        self.shot.position = actor.position;
-        self.shot.position[2] += height;
-        self.shot.velocity = [sin * speed, -cos * speed, 0.];
-        self.age = 0;
-        if let Some(profile) = profile {
-            if profile.hold.is_some() {
-                self.shot.radius = ORB_RADIUS;
-            }
-            self.phase = Phase::Flight(profile);
-            world.service_sound(profile.sound, profile.volume);
-            if self.ability == Ability::Fire {
-                world.event_flags.insert(RING_LAUNCH_FLAG);
-            }
+        if self.ability == Shrink {
+            world.player_size = match world.player_size {
+                PlayerSize::Normal => {
+                    world.service_sound(RingShrink, 127);
+                    PlayerSize::Small
+                }
+                PlayerSize::Small => PlayerSize::Normal,
+            };
+            self.callback(events, Hit::Pulse, false)?;
+            self.finish(&mut events.world);
             return Ok(());
         }
-        match self.ability {
-            Ability::Bomb => {
+        let source = self.shot.source;
+        let height = match self.ability {
+            Bomb | Earthquake | Radar => 0.,
+            _ => muzzle_height(world, &events.resources, source, [0.; 3])?,
+        };
+        self.follow(world, height);
+        self.age = 0;
+        // A projectile's cue and launch speed are consumed here. Its flight
+        // keeps only the contact rules and clocks that remain relevant.
+        let mut shoot = |lifetime, reach: f32, cue, volume, stun, hold: Option<u32>| {
+            self.shot.velocity = world.actors[&source].forward(reach / lifetime as f32);
+            if hold.is_some() {
+                self.shot.radius = ORB_RADIUS;
+            }
+            world.service_sound(cue, volume);
+            if self.ability == Fire {
+                world.event_flags.insert(RING_LAUNCH_FLAG);
+            }
+            Phase::Flight(Projectile {
+                lifetime,
+                stun,
+                hold,
+            })
+        };
+        // A fire shot stuns without a visual reaction. No stun is a separate choice.
+        let stun = |effect| Some((effect, PROJECTILE_STUN_TICKS));
+        self.phase = match self.ability {
+            Fire => shoot(20, 300., RingFire, 127, stun(StunEffect::None), None),
+            Water => shoot(20, 300., RingWater, 40, None, None),
+            Wind => shoot(30, 300., RingWind, 127, None, None),
+            LongRangeFire => shoot(30, 500., RingFire, 0, stun(StunEffect::None), None),
+            Mana => shoot(60, 150., RingMana, 64, None, None),
+            Lightning(_) => shoot(
+                30,
+                400.,
+                RingLightning,
+                127,
+                stun(StunEffect::Lightning),
+                None,
+            ),
+            Ice => shoot(30, 300., RingIce, 127, stun(StunEffect::Ice), None),
+            Darkness => shoot(
+                60,
+                300.,
+                RingDarkness,
+                127,
+                stun(StunEffect::Darkness),
+                None,
+            ),
+            ElectricOrb(ElectricOrbKind::Sylvarant) => {
+                let stun = Some((StunEffect::Electric, 420));
+                shoot(20, 450., RingElectric, 127, stun, Some(300))
+            }
+            ElectricOrb(ElectricOrbKind::Tethealla) => {
+                let stun = Some((StunEffect::TetheallaElectric, 300));
+                shoot(20, 300., RingElectricTethealla, 127, stun, Some(120))
+            }
+            Bomb => {
                 let resource = ring_model(&events.resources, RING_BOMB_RESOURCE)?;
                 let model = events
                     .resources
@@ -698,36 +641,37 @@ impl Cast {
                 bomb.collidable = false;
                 bomb.contact = crate::ActorContact::None;
                 bomb.animation = model.local_animation(resource, &[slot::IDLE], world.tick);
-                let id = world
-                    .unaddressable_actor_key()
-                    .map_err(anyhow::Error::msg)?;
+                let id = world.unaddressable_actor_key().runtime()?;
                 world.insert_actor(id, bomb);
-                self.phase = Phase::BombFuse(id);
-                world.service_sound(ServiceCue::RingBombPlace, 127);
+                world.service_sound(RingBombPlace, 127);
+                Phase::BombFuse(id)
             }
-            Ability::Sunlight => self.phase = Phase::SunlightBeam(SunlightExposure::default()),
-            Ability::Bubble(_) => {
-                self.phase = Phase::BubbleRising;
-                world.service_sound(ServiceCue::RingBubble, 127);
+            Sunlight => Phase::SunlightBeam(SunlightExposure::default()),
+            Bubble(_) => {
+                world.service_sound(RingBubble, 127);
+                Phase::BubbleRising
             }
-            Ability::Earthquake => {
-                self.phase = Phase::Earthquake;
-                world.service_sound(ServiceCue::RingEarthquake, 127);
+            Earthquake => {
+                world.service_sound(RingEarthquake, 127);
+                Phase::Earthquake
             }
-            Ability::Sound | Ability::AnimalCall(_) => {
-                self.phase = Phase::Call;
-                if self.ability == Ability::Sound {
-                    world.service_sound(ServiceCue::RingSound, 127);
-                }
+            Sound => {
+                world.service_sound(RingSound, 127);
+                Phase::Call(None)
             }
-            Ability::Radar => {
-                world.service_sound(ServiceCue::RingRadar, 64);
-                let handle = world.allocate_effect().map_err(anyhow::Error::msg)?;
-                self.phase = Phase::Radar(handle, None);
+            AnimalCall(color) => Phase::Call(Some(match color {
+                CallColor::Pink => [248, 96, 184],
+                CallColor::White => [255; 3],
+                CallColor::Blue => [32, 32, 255],
+            })),
+            Radar => {
+                world.service_sound(RingRadar, 64);
+                let handle = world.effects.allocate_effect().runtime()?;
                 self.callback(events, Hit::Pulse, false)?;
+                Phase::Radar(handle, None)
             }
-            _ => {}
-        }
+            Disabled | Shrink => unreachable!("ability does not launch a shot"),
+        };
         Ok(())
     }
     fn enemies(&self, world: &GameWorld, radius: f32) -> Vec<i32> {
@@ -737,9 +681,8 @@ impl Cast {
             .collect()
     }
     fn follow(&mut self, world: &GameWorld, height: f32) {
-        let mut position = world.actors[&self.shot.source].position;
-        position[2] += height;
-        self.shot.position = position;
+        self.shot.position = world.actors[&self.shot.source].position;
+        self.shot.position[2] += height;
     }
     fn present(&mut self, events: &mut EventRuntime, advancing: bool) -> Result<()> {
         let world = &mut events.world;
@@ -759,23 +702,22 @@ impl Cast {
                 if advancing
                     && self.age != 0
                     && let Phase::SunlightBeam(mut exposure) = self.phase
+                    && let Some((id, contacts)) = target_ahead(world, &self.shot, 200., 100.)
                 {
-                    if let Some((id, contacts)) = target_ahead(world, &self.shot, 200., 100.) {
-                        let group = id.div_euclid(SUNLIGHT_TARGET_GROUP_SIZE);
-                        if exposure.group != Some(group) {
-                            exposure.group = Some(group);
-                            exposure.charge = 0;
-                        }
-                        exposure.charge = exposure.charge.saturating_add(contacts);
-                        let hit = Hit::Actor(id as i16);
-                        if !exposure.hit {
-                            self.callback(events, hit, false)?;
-                            exposure.hit = true;
-                        }
-                        if exposure.charge >= SUNLIGHT_EXPOSURE && !exposure.cleared {
-                            self.callback(events, hit, true)?;
-                            exposure.cleared = true;
-                        }
+                    let group = id.div_euclid(SUNLIGHT_TARGET_GROUP_SIZE);
+                    if exposure.group != Some(group) {
+                        exposure.group = Some(group);
+                        exposure.charge = 0;
+                    }
+                    exposure.charge = exposure.charge.saturating_add(contacts);
+                    let hit = Hit::Actor(id as i16);
+                    if !exposure.hit {
+                        self.callback(events, hit, false)?;
+                        exposure.hit = true;
+                    }
+                    if exposure.charge >= SUNLIGHT_EXPOSURE && !exposure.cleared {
+                        self.callback(events, hit, true)?;
+                        exposure.cleared = true;
                     }
                     self.phase = Phase::SunlightBeam(exposure);
                 }
@@ -814,10 +756,8 @@ impl Cast {
             }
             Phase::BubbleRising | Phase::BubbleFloating | Phase::BubbleFalling => {
                 let angle = (world.effect_tick as f32 * BUBBLE_TURN_PER_TICK).to_radians();
-                let previous_lift = world.actors[&self.shot.source]
-                    .visual_lift
-                    .as_ref()
-                    .map_or(0., |lift| lift.height);
+                let actor = world.actors.get_mut(&self.shot.source).unwrap();
+                let previous_lift = actor.visual_lift.as_ref().map_or(0., |lift| lift.height);
                 let lift = match self.phase {
                     Phase::BubbleRising => {
                         BUBBLE_FLOAT_HEIGHT * fraction(self.age, BUBBLE_RISE_TICKS)
@@ -831,7 +771,7 @@ impl Cast {
                     }
                     _ => previous_lift,
                 };
-                world.actors.get_mut(&self.shot.source).unwrap().visual_lift = Some(VisualLift {
+                actor.visual_lift = Some(VisualLift {
                     height: lift,
                     operation: self.operation.clone(),
                 });
@@ -872,7 +812,7 @@ impl Cast {
         let mut animation = if cast {
             model
                 .service_animation(ServiceMotion::CastRing, world.tick)
-                .map_err(anyhow::Error::msg)?
+                .runtime()?
         } else {
             let handle = actor.model_resource().context("ring actor has no model")?;
             model
@@ -920,7 +860,7 @@ impl Cast {
         self.transition(Phase::Done);
         world.remove_actor(self.actor);
         for handle in self.models.drain(..) {
-            world.model_particles.remove(&handle);
+            world.effects.model_particles.remove(&handle);
         }
         match phase {
             Phase::Radar(handle, _) => {
@@ -941,15 +881,19 @@ impl Cast {
         }
     }
     fn has_particles(&self, world: &GameWorld) -> bool {
-        let mine = |op: &Operation| op.id() == self.operation.id();
-        world
+        let sprites = world
+            .effects
             .billboards
             .values()
-            .any(|p| p.operation.as_ref().is_some_and(mine))
-            || world
-                .refractions
-                .values()
-                .any(|p| p.operation.as_ref().is_some_and(mine))
+            .filter_map(|p| p.operation.as_ref());
+        let pulses = world
+            .effects
+            .refractions
+            .values()
+            .filter_map(|p| p.operation.as_ref());
+        sprites
+            .chain(pulses)
+            .any(|op| op.id() == self.operation.id())
     }
     fn model<'a>(
         &mut self,
@@ -961,12 +905,14 @@ impl Cast {
             let resource = ring_model(resources, RING_BEAM_RESOURCE)?;
             let particle = ModelParticle::scoped(resource, self.operation.clone());
             let handle = world
+                .effects
                 .emit_model_particle(particle, world.tick + 1)
-                .map_err(anyhow::Error::msg)?;
+                .runtime()?;
             anyhow::ensure!(handle != 0, "ring model effect pool is full");
             self.models.push(handle);
         }
         world
+            .effects
             .model_particles
             .get_mut(&self.models[layer])
             .context("ring model is missing")
@@ -983,9 +929,7 @@ impl Cast {
 }
 
 fn ring_model(resources: &ResourceLibrary, id: u32) -> Result<u32> {
-    resources
-        .resolve(id as i32, ResourceKind::Model)
-        .map_err(anyhow::Error::msg)
+    resources.resolve(id as i32, ResourceKind::Model).runtime()
 }
 
 fn fraction(age: u32, duration: u32) -> f32 {
@@ -999,9 +943,7 @@ fn shake(world: &mut GameWorld, amount: f32) {
         .configure(amount, 8, 8);
 }
 fn rumble(world: &mut GameWorld, duration: i32) -> Result<()> {
-    world.rumble = Some(
-        crate::rumble::Rumble::new(0, duration, true, world.tick).map_err(anyhow::Error::msg)?,
-    );
+    world.rumble = Some(crate::rumble::Rumble::new(0, duration, true, world.tick).runtime()?);
     Ok(())
 }
 
@@ -1055,13 +997,9 @@ fn contact(events: &mut EventRuntime, shot: &mut Shot) -> Result<Option<Option<i
     Ok(None)
 }
 fn target_ahead(world: &GameWorld, shot: &Shot, distance: f32, radius: f32) -> Option<(i32, u32)> {
-    let actor = &world.actors[&shot.source];
-    let (sin, cos) = actor.heading.to_radians().sin_cos();
-    let position = [
-        shot.position[0] + sin * distance,
-        shot.position[1] - cos * distance,
-        shot.position[2],
-    ];
+    let [x, y, z] = shot.position;
+    let [dx, dy, _] = world.actors[&shot.source].forward(distance);
+    let position = [x + dx, y + dy, z];
     let targets = world
         .actors
         .iter()
@@ -1095,13 +1033,27 @@ fn muzzle_height(
         .animation
         .as_ref()
         .context("ring animation is missing")?;
-    let pose = resources
+    let rig = model
+        .attachments
+        .as_ref()
+        .context("ring attachment pose is missing")?;
+    let motion = resources
         .attachment_pose(actor)
         .context("ring attachment pose is missing")?;
+    let bone = rig
+        .skeleton
+        .bone(BONE)
+        .context("missing attachment bone spine-03")?;
     let sample = animation.sample(
         world.tick,
         model.attachment_pose_delay,
         animation.duration_ticks as f32,
     );
-    Ok(pose.sample_offset(BONE, sample, offset)?[2] * actor.scale_percent[2] as f32 / 100.)
+    anyhow::ensure!(
+        sample.is_finite() && sample >= 0.,
+        "invalid attachment time"
+    );
+    let frame = resonance_content::field::attachments::Inputs::frame(motion, sample);
+    let point = rig.skeleton.sample_point(motion, frame, bone, offset)?;
+    Ok(point[2] * actor.scale_percent[2] as f32 / 100.)
 }

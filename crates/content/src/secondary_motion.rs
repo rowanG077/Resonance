@@ -1,38 +1,55 @@
 //! Cooked bone chains for hair and cloth, ready for the shared native solver.
 mod simulation;
-pub use simulation::{Environment, Simulation, UpAxis};
+pub use simulation::{Environment, Forces, Simulation, UpAxis};
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use glam::{Quat, Vec3};
-use serde::{Deserialize, Serialize};
 
 mod document;
-pub use document::{ChainDefinition, Definition, Parameter, PlaneDefinition};
+pub use document::Definition;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Chain {
+const POSE_ATTRACTION: f32 = 0.2;
+
+/// Editing and simulation use the same chain. Only the joint identifiers change
+/// when the selected GLB skeleton is bound.
+#[symphonia_script::asset(
+    strict,
+    sparse(attraction, preserve_rotation, rotation_locks),
+    omit_none,
+    PartialEq,
+    symphonia_script::TryMap
+)]
+#[serde(bound(deserialize = "Node: serde::Deserialize<'de>"))]
+pub struct Chain<Node = u16> {
+    pub name: String,
+    /// Keep a rig's animation bindings without simulating this chain.
+    #[initial(true)]
+    pub enabled: bool,
     /// Ordered skeleton joints, including the terminal guide joint.
-    pub joints: Vec<Joint>,
+    pub joints: Vec<Joint<Node>>,
     pub attraction: f32,
+    #[initial(POSE_ATTRACTION)]
+    pub pose_attraction: f32,
     pub preserve_rotation: bool,
     pub rotation_locks: [bool; 2],
-    pub collision_plane: Option<CollisionPlane>,
+    pub collision_plane: Option<CollisionPlane<Node>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Joint {
-    pub node: u16,
+#[symphonia_script::asset(strict, PartialEq, symphonia_script::TryMap)]
+pub struct Joint<Node = u16> {
+    pub node: Node,
     pub gravity: f32,
     /// Signed velocity feedback; negative values reverse the previous displacement.
     pub damping: f32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CollisionPlane {
+#[symphonia_script::asset(sparse(offset), strict, PartialEq, symphonia_script::TryMap)]
+pub struct CollisionPlane<Node = u16> {
     /// Rotation comes from this animated bone; the chain root supplies position.
-    pub anchor: u16,
+    pub anchor: Node,
     pub normal: [f32; 3],
     pub offset: f32,
+    #[initial(1.)]
     pub strength: f32,
 }
 
@@ -69,6 +86,26 @@ fn swing(from: Vec3, to: Vec3) -> (Quat, f32) {
 }
 
 impl Chain {
+    pub fn uniform(nodes: impl IntoIterator<Item = u16>, gravity: f32, damping: f32) -> Self {
+        Self {
+            name: String::new(),
+            enabled: true,
+            joints: nodes
+                .into_iter()
+                .map(|node| Joint {
+                    node,
+                    gravity,
+                    damping,
+                })
+                .collect(),
+            attraction: 0.,
+            pose_attraction: POSE_ATTRACTION,
+            preserve_rotation: false,
+            rotation_locks: [false; 2],
+            collision_plane: None,
+        }
+    }
+
     /// Rigid correction between segment directions in actor coordinates. Taking
     /// the rotation directly avoids the azimuth jump at an Euler pitch pole.
     fn rotation(&self, previous: Quat, authored: Vec3, simulated: Vec3) -> Quat {
@@ -111,42 +148,34 @@ impl Chain {
     }
 
     pub fn validate(&self, bone_count: usize) -> Result<()> {
-        ensure!(
-            (2..=128).contains(&self.joints.len()),
-            "invalid secondary chain length"
-        );
-        ensure!(
-            self.attraction.is_finite() && (0. ..=1.).contains(&self.attraction),
-            "invalid chain attraction"
-        );
+        requirements! {
+            "invalid secondary chain length" => (2..=128).contains(&self.joints.len());
+            "invalid pose attraction" => (0. ..=1.).contains(&self.pose_attraction);
+            "invalid chain attraction" =>
+                self.attraction.is_finite(), (0. ..=1.).contains(&self.attraction);
+        }
         let mut seen = std::collections::BTreeSet::new();
         for joint in &self.joints {
-            ensure!(
-                usize::from(joint.node) < bone_count && seen.insert(joint.node),
-                "invalid secondary chain joint"
-            );
-            ensure!(
-                joint.gravity.is_finite()
-                    && joint.gravity.abs() <= 100.
-                    && joint.damping.is_finite()
-                    && (-2. ..=2.).contains(&joint.damping),
-                "invalid secondary chain dynamics"
-            );
+            requirements! {
+                "invalid secondary chain joint" =>
+                    usize::from(joint.node) < bone_count, seen.insert(joint.node);
+                "invalid secondary chain dynamics" =>
+                    joint.gravity.is_finite(), joint.gravity.abs() <= 100.,
+                    joint.damping.is_finite(),
+                    (-2. ..=2.).contains(&joint.damping);
+            }
         }
         if let Some(plane) = &self.collision_plane {
-            ensure!(
-                usize::from(plane.anchor) < bone_count
-                    && plane.normal.iter().all(|v| v.is_finite())
-                    && (plane.normal.iter().map(|v| v * v).sum::<f32>() - 1.).abs() < 0.001,
-                "invalid chain collision plane"
-            );
-            ensure!(
-                plane.offset.is_finite()
-                    && plane.offset.abs() <= 100.
-                    && plane.strength.is_finite()
-                    && (0. ..=1.).contains(&plane.strength),
-                "invalid chain collision response"
-            );
+            requirements! {
+                "invalid chain collision plane" =>
+                    usize::from(plane.anchor) < bone_count,
+                    plane.normal.iter().all(|v| v.is_finite()),
+                    (plane.normal.iter().map(|v| v * v).sum::<f32>() - 1.).abs() < 0.001;
+                "invalid chain collision response" =>
+                    plane.offset.is_finite(), plane.offset.abs() <= 100.,
+                    plane.strength.is_finite(),
+                    (0. ..=1.).contains(&plane.strength);
+            }
         }
         Ok(())
     }
@@ -158,13 +187,7 @@ mod tests {
 
     #[test]
     fn segment_rotation_crosses_the_pitch_pole_without_flipping_and_respects_locks() {
-        let mut chain = Chain {
-            joints: vec![],
-            attraction: 0.,
-            preserve_rotation: false,
-            rotation_locks: [false; 2],
-            collision_plane: None,
-        };
+        let mut chain = Chain::uniform([], 0., 0.);
         // Lloyd's cape crosses actor-local -Y: less than seven degrees of
         // segment motion used to produce a 176-degree rotation of the cloth.
         let directions = [
@@ -179,14 +202,9 @@ mod tests {
                     .abs_diff_eq(direction.normalize(), 1e-5)
             );
         }
-        assert_eq!(
-            chain.rotation(Quat::IDENTITY, Vec3::ZERO, Vec3::Z),
-            Quat::IDENTITY
-        );
-        assert_eq!(
-            chain.rotation(Quat::IDENTITY, Vec3::Z, Vec3::ZERO),
-            Quat::IDENTITY
-        );
+        for (from, to) in [(Vec3::ZERO, Vec3::Z), (Vec3::Z, Vec3::ZERO)] {
+            assert_eq!(chain.rotation(Quat::IDENTITY, from, to), Quat::IDENTITY);
+        }
         let mut previous = Quat::IDENTITY;
         for x in [-0.02, -0.01, 0., 0.01, 0.02] {
             let direction = Vec3::new(x, 0.01, -1.).normalize();
@@ -208,16 +226,13 @@ mod tests {
             assert!(rotation.abs_diff_eq(expected, 1e-5));
             assert!((rotation * axis).abs_diff_eq(axis, 1e-5));
         }
-        chain.rotation_locks = [true; 2];
-        assert_eq!(
-            chain.rotation(Quat::IDENTITY, Vec3::Z, Vec3::X),
-            Quat::IDENTITY
-        );
-        chain.rotation_locks = [false; 2];
-        chain.preserve_rotation = true;
-        assert_eq!(
-            chain.rotation(Quat::IDENTITY, Vec3::Z, Vec3::X),
-            Quat::IDENTITY
-        );
+        for preserve in [false, true] {
+            chain.rotation_locks = [!preserve; 2];
+            chain.preserve_rotation = preserve;
+            assert_eq!(
+                chain.rotation(Quat::IDENTITY, Vec3::Z, Vec3::X),
+                Quat::IDENTITY
+            );
+        }
     }
 }

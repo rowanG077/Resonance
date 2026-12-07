@@ -53,7 +53,7 @@ impl Battle {
         use GroundVisit::*;
         let i = actor.index();
         match self.activity(actor) {
-            Idle if self.actors[i].movement.locomotion == Locomotion::Stop => Some(Stopping),
+            Idle if self.actors[actor].movement.locomotion == Locomotion::Stop => Some(Stopping),
             Idle => Some(Free),
             Approaching if self.recovery_return_stopping(i) => Some(Stopping),
             Approaching if self.approach_moving(i) => Some(Pursuing),
@@ -70,13 +70,13 @@ impl Battle {
         use GroundMotion::*;
         let actor = input.actor;
         let i = actor.index();
-        let owner = &self.actors[i];
+        let owner = &self.actors[actor];
         let pursuing = visit == GroundVisit::Pursuing;
         let stopping = visit == GroundVisit::Stopping;
-        let target = self.runtime[i].target;
+        let target = self.runtime[actor].target;
         let mut intent = InputIntent::default();
         if !pursuing && !owner.ground_commands() {
-            self.actors[i].input = intent;
+            self.actors[actor].input = intent;
             return;
         }
         if !pursuing
@@ -84,24 +84,20 @@ impl Battle {
             && owner.equipment.taunt_enabled
             && self.unison_gauge < crate::MAX_UNISON_GAUGE
         {
-            self.actors[i].input = InputIntent {
+            self.actors[actor].input = InputIntent {
                 motion: Taunt,
                 ..intent
             };
             return;
         }
-        let allow_normal = !pursuing && self.runtime[i].combo.history.is_empty();
+        let allow_normal = !pursuing && self.runtime[actor].combo.history.is_empty();
         intent.action = self.player_action_candidate(input, allow_normal, cues);
         let restricted = pursuing && owner.heavy();
         if pursuing {
             // An assigned arte takes the whole edge, even if its admission fails.
             if input.assigned_arte.is_none() {
-                let left = self.ground_screen_delta(i, target.index()) < 0.;
-                let away = if left {
-                    input.horizontal_pressed > 0
-                } else {
-                    input.horizontal_pressed < 0
-                };
+                let left = self.ground_screen_delta(actor) < 0.;
+                let away = input.horizontal_pressed != 0 && left == (input.horizontal_pressed > 0);
                 intent.motion = match (input.guard.held, away) {
                     (true, _) if !self.pursuing_ground_normal(i) => Guard,
                     (true, _) | (_, true) => Stop,
@@ -114,7 +110,7 @@ impl Battle {
                 let normal = self.prepared.actions[candidate.action].normal.is_some();
                 if normal && stopping {
                     let toward = crate::distance::planar_direction(
-                        self.actors[target.index()].position,
+                        self.actors[target].position,
                         owner.position,
                         moving.target_direction,
                     );
@@ -131,12 +127,12 @@ impl Battle {
         } else if input.guard.held {
             intent.motion = Guard;
         } else {
-            intent.motion = self.locomotion_intent(i, input.stick[0], stopping);
+            intent.motion = self.locomotion_intent(actor, input.stick[0], stopping);
         }
 
-        let controller = self.runtime[i].control.as_mut().unwrap();
-        intent.jump = input.sample_jump(&self.actors[i], controller, restricted);
-        self.actors[i].input = intent;
+        let controller = self.runtime[actor].control.as_mut().unwrap();
+        intent.jump = input.sample_jump(&self.actors[actor], controller, restricted);
+        self.actors[actor].input = intent;
     }
 
     pub(crate) fn player_action_candidate(
@@ -153,9 +149,8 @@ impl Battle {
         if !allow_normal || !input.attack.pressed {
             return None;
         }
-        let i = actor.index();
-        let direction = NormalAttack::from_input(input.stick, self.actors[i].airborne());
-        let normal = self.controls_for(i).normals[direction as usize];
+        let direction = NormalAttack::from_input(input.stick, self.actors[actor].airborne());
+        let normal = self.controls_for(actor).normals[direction as usize];
         self.action_candidate(actor, normal.action, [0., normal.reach])
             .ok()
     }
@@ -167,7 +162,7 @@ impl Battle {
         selection: Option<crate::ActionKey>,
         cues: &mut Vec<Cue>,
     ) -> Option<ActionCandidate> {
-        let height = self.actors[actor.index()].position[1];
+        let height = self.actors[actor].position[1];
         let result = self
             .learned_technique(actor, action)
             .filter(|_| self.player_arte_height_allows(actor, action, height))
@@ -190,47 +185,36 @@ impl Battle {
         }
     }
 
-    pub(crate) fn ground_screen_delta(&self, actor: usize, target: usize) -> f32 {
-        let project = |i: usize| {
-            let [x, _, z] = self.actors[i].position;
+    pub(crate) fn ground_screen_delta(&self, actor: ActorId) -> f32 {
+        let project = |id: ActorId| {
+            let [x, _, z] = self.actors[id].position;
             self.screen_x([x, 0., z])
         };
-        project(target) - project(actor)
+        project(self.runtime[actor].target) - project(actor)
     }
-    pub(crate) fn locomotion_intent(
-        &mut self,
-        index: usize,
-        stick: i8,
-        stopping: bool,
-    ) -> GroundMotion {
-        let control = self.runtime[index].control.as_ref().unwrap();
-        if stopping && !self.actors[index].equipment.quick_turn {
-            return GroundMotion::Stop;
+
+    fn locomotion_intent(&mut self, index: ActorId, stick: i8, stopping: bool) -> GroundMotion {
+        use GroundMotion::*;
+        let control = self.controller(index).unwrap();
+        let owner = &self.actors[index];
+        if stopping && !owner.equipment.quick_turn {
+            return Stop;
         }
-        let running = !stopping && self.actors[index].movement.locomotion == Locomotion::Run;
+        let running = !stopping && owner.movement.locomotion == Locomotion::Run;
         let has_direction = stick.unsigned_abs() >= MOVEMENT_STICK_THRESHOLD;
         if running && (!has_direction || control.running_left != (stick < 0)) {
-            // Keep momentum for this update; the next input may reverse after braking.
+            // Keep momentum for this update, before reversing after braking.
             return if control.run_ticks > RUN_STOP_AFTER_TICKS {
-                GroundMotion::Stop
+                Stop
             } else {
-                GroundMotion::Walk
+                Walk
             };
         }
         if !has_direction {
-            return GroundMotion::Idle;
+            return Idle;
         }
-        let flicked = control.horizontal_delta >= RUN_FLICK_THRESHOLD;
-        self.project_movement_direction(index, stick, running);
-        if running || flicked {
-            GroundMotion::Run
-        } else {
-            GroundMotion::Walk
-        }
-    }
-
-    pub(crate) fn project_movement_direction(&mut self, index: usize, stick: i8, running: bool) {
-        let delta = self.ground_screen_delta(index, self.runtime[index].target.index());
+        let run = running || control.horizontal_delta >= RUN_FLICK_THRESHOLD;
+        let delta = self.ground_screen_delta(index);
         let threshold = if running {
             RUN_FACING_MARGIN
         } else {
@@ -242,6 +226,7 @@ impl Battle {
             actor.movement.direction = actor.movement.target_direction.map(|value| value * sign);
         }
         actor.facing_direction = actor.movement.direction;
-        self.runtime[index].control.as_mut().unwrap().running_left = stick < 0;
+        self.controller_mut(index).unwrap().running_left = stick < 0;
+        if run { Run } else { Walk }
     }
 }

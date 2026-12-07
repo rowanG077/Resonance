@@ -2,7 +2,11 @@
 use crate::TechniqueId;
 use crate::{Actor, ActorAvailability, ActorId, Side};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeSet, sync::Arc};
+use resonance_content::requirements;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 pub use resonance_content::battle_voice::Sound;
 
@@ -112,6 +116,10 @@ pub struct ActorSetup {
     pub battle_form: bool,
     /// Colette's acquired wings change backstep motion and recovery independently of flight.
     pub floating_backstep: bool,
+    /// Only party members with an admitted item pose or fallback can reserve inventory.
+    pub item_user: Option<crate::item::User>,
+    pub inactive_item_target: bool,
+    pub item_target_excluded: bool,
     /// Attached components can fight and receive hits without being selectable opponents.
     pub target_excluded: bool,
     /// Maximum normal-chain count before another arte needs Super Blast.
@@ -193,7 +201,8 @@ state_record! {
             let actor_count = actors.len();
             ensure!(
                 (1..=usize::from(u8::MAX) + 1).contains(&actor_count)
-                    && actors.iter().filter(|a| a.side == Side::Party).count() <= crate::PARTY_CAPACITY,
+                    && actors.iter().filter(|a| a.side == Side::Party).count()
+                        <= crate::PARTY_CAPACITY,
                 "battle roster exceeds participant limits or is empty"
             );
             for actor in &mut actors {
@@ -227,7 +236,7 @@ state_record! {
         }
 
         pub(crate) unison: Option<crate::UnisonDefinition>,
-        pub(crate) technique_learning_members: Vec<crate::learning::TechniqueLearningMember>,
+        pub(crate) technique_learning_members: Vec<crate::learning::LearningMember>,
         pub(crate) targets: Vec<ActorId> = targets,
         pub(crate) camera: Option<crate::camera::Camera>,
         pub(crate) entry_remaining: u8,
@@ -254,13 +263,13 @@ state_record! {
         pub(crate) escape: Option<crate::EscapeDefinition>,
         pub(crate) stun_sound: Option<crate::Sound>,
         pub(crate) overlimit_boosted_gain: bool,
-        pub(crate) items: Option<crate::item::Definition>,
+        pub(crate) items: Option<crate::item::Policies>,
         pub(crate) grade_rank: crate::Difficulty = crate::Difficulty::Normal,
         pub(crate) arena_boundary: bool,
         pub(crate) actions: ActionDefinitions = actions,
         /// Each variant has one base, but fighters may use different variants for the same element.
         pub(crate) elemental_variants:
-            std::collections::BTreeMap<crate::TechniqueId, (crate::TechniqueId, crate::Element, u16)>,
+            BTreeMap<crate::TechniqueId, (crate::TechniqueId, crate::Element, u16)>,
     }
 }
 
@@ -273,8 +282,8 @@ impl PreparedBattle {
     ) -> Result<Self> {
         let fixed_core = self.resources.defense_system.as_ref().map(|system| {
             (
-                system.core,
-                self.actors[system.core.index()].movement.steering.home,
+                system.core.enemy,
+                self.actors[system.core.enemy].movement.steering.home,
             )
         });
         let mut participants: Vec<_> = self
@@ -290,7 +299,7 @@ impl PreparedBattle {
         crate::steering::return_position::initialize(&mut self.actors);
         if let Some((core, position)) = fixed_core {
             // A transient entry pose does not relocate the encounter's fixed anchor.
-            self.actors[core.index()].movement.steering.home = position;
+            self.actors[core].movement.steering.home = position;
         }
         Ok(self)
     }
@@ -312,16 +321,7 @@ impl PreparedBattle {
         self.validate_actions()?;
         self.validate_actor_setup()?;
         self.validate_escape()?;
-        self.validate_actor_techniques()?;
-        for (actor, setup) in self.actors.iter_mut().zip(&self.resources.actor_setup) {
-            if actor.availability == ActorAvailability::Dead && !actor.airborne() {
-                actor.reaction.defeat_pose = crate::death::DefeatPose::Grounded;
-            }
-            if setup.control.is_some() {
-                actor.movement.braking = 0.55;
-                actor.movement.gravity = if actor.movement.flying { 0. } else { -1. };
-            }
-        }
+        self.validate_elemental_variants()?;
         if self.entry_remaining != 0
             && let Some(camera) = &mut self.camera
         {
@@ -336,9 +336,8 @@ impl PreparedBattle {
                 ActionExecution::Attack(attack) => attack.validate(),
                 ActionExecution::Casting(cast) => cast.release.validate(),
                 ActionExecution::LeaveArena => {
-                    ensure!(
-                        action.normal.is_none() && action.tp_cost == 0,
-                        "enemy departure cannot be a normal attack or cost TP"
+                    requirements!("enemy departure cannot be a normal attack or cost TP" =>
+                        action.normal.is_none(), action.tp_cost == 0
                     );
                     Ok(())
                 }
@@ -371,42 +370,72 @@ impl PreparedBattle {
     }
 
     fn validate_actor_setup(&self) -> Result<()> {
-        self.validate_actor_controls()?;
-        self.validate_actor_enemy_decisions()?;
-        self.validate_actor_special_guards()?;
-        self.validate_actor_recovery_returns()?;
-        for (index, setup) in self.resources.actor_setup.iter().enumerate() {
-            ensure!(
-                setup.companion.is_none()
-                    || self.actors[index].side == Side::Party && setup.control.is_some(),
-                "companion policy needs a party actor with normal bindings"
-            );
-            ensure!(
-                setup
-                    .movement_effect
-                    .is_none_or(|(_, interval)| interval != 0),
-                "invalid movement effect interval"
-            );
-            if let Some(periodic) = &setup.periodic_spell {
+        use crate::Control::{Auto, Enemy, Manual, SemiAuto};
+        let data = &self.resources;
+        let actions = &data.actions;
+        for (index, setup) in data.actor_setup.iter().enumerate() {
+            let actor = self
+                .actors
+                .get(index)
+                .context("invalid prepared control actor")?;
+            let party = actor.side == Side::Party;
+            if let Some(control) = &setup.control {
+                let target = self
+                    .targets
+                    .get(index)
+                    .and_then(|id| self.actors.get(id.index()))
+                    .context("invalid prepared control actor")?;
+                requirements! {
+                    "normal controls require a party actor" =>
+                        party, matches!(actor.control, Manual | SemiAuto | Auto);
+                    "control target must be an opponent" => actor.side != target.side;
+                }
+                control.validate(actions)?;
+            } else {
                 ensure!(
-                    periodic.interval_ticks > 0 && !periodic.choices.is_empty(),
-                    "empty periodic spell schedule"
+                    setup.disabled_techniques.is_empty(),
+                    "disabled techniques require a controller"
+                );
+            }
+            if let Some(enemy) = &setup.enemy_decision {
+                ensure!(actor.control == Enemy, "enemy choice owner is not an enemy");
+                enemy.validate(actions)?;
+            }
+            if let Some(d) = setup.recovery_return {
+                let valid = |v: f32| v.is_finite() && v > 0.;
+                requirements! {
+                    "recovery return needs an automatic actor or prepared party controller" =>
+                        matches!(actor.control, Auto | Enemy) || setup.control.is_some();
+                    "invalid recovery return parameters" =>
+                        valid(d.speed), valid(d.run_speed), d.turn_ticks != 0;
+                }
+            }
+            requirements! {
+                "companion policy needs a party actor with normal bindings" =>
+                    setup.companion.is_none() || party && setup.control.is_some();
+                "invalid movement effect interval" =>
+                    setup.movement_effect.is_none_or(|(_, interval)| interval != 0);
+                "Special Guard requires a party actor" => setup.special_guard.is_none() || party;
+                "techniques require a party actor" => setup.techniques.is_empty() || party;
+            }
+            setup.validate_techniques(data, self.actors.len())?;
+            if let Some(periodic) = &setup.periodic_spell {
+                requirements!("empty periodic spell schedule" =>
+                    periodic.interval_ticks > 0, !periodic.choices.is_empty()
                 );
                 for spell in &periodic.choices {
-                    ensure!(
-                        spell.transition_ticks == 0 && spell.provides_support(),
-                        "periodic release requires a resident support spell"
+                    requirements!("periodic release requires a resident support spell" =>
+                        spell.transition_ticks == 0, spell.provides_support()
                     );
                     spell.validate()?;
                 }
             }
             if setup.aerial_spells {
-                ensure!(
+                requirements!("Aerial Spell has no prepared offensive basic spell" =>
                     setup
                         .techniques
                         .iter()
-                        .any(|command| self.resources.is_aerial_spell(command)),
-                    "Aerial Spell has no prepared offensive basic spell"
+                        .any(|command| self.resources.is_aerial_spell(command))
                 );
             }
         }
@@ -416,29 +445,6 @@ impl PreparedBattle {
     pub fn with_overlimit_boost(mut self, boosted_gain: bool) -> Self {
         self.resources.overlimit_boosted_gain = boosted_gain;
         self
-    }
-
-    pub(crate) fn validate_actor_special_guards(&self) -> Result<()> {
-        for (index, setup) in self.resources.actor_setup.iter().enumerate() {
-            let Some(definition) = setup.special_guard else {
-                continue;
-            };
-            self.resources
-                .technique(ActorId(index as u8), definition)
-                .context("Special Guard has no prepared technique metadata")?;
-            ensure!(
-                self.actors[index].side == Side::Party,
-                "Special Guard requires a party actor"
-            );
-            ensure!(
-                self.resources
-                    .actions
-                    .get(definition)
-                    .is_some_and(|action| matches!(action.execution, ActionExecution::Attack(_))),
-                "Special Guard action is not a prepared actor action"
-            );
-        }
-        Ok(())
     }
 
     pub fn with_camera(mut self, definition: crate::CameraDefinition) -> Result<Self> {
@@ -490,26 +496,23 @@ impl crate::Battle {
     /// Begin an observed active duration at the ready input boundary.
     pub fn restore_fixture_overlimit(&mut self, actor: ActorId, remaining: u16) -> Result<()> {
         self.actor(actor)?;
-        ensure!(
-            self.phase() == crate::BattlePhase::Combat,
-            "Over Limit fixture is not ready"
+        requirements!("Over Limit fixture is not ready" =>
+            self.phase() == crate::BattlePhase::Combat
         );
-        self.actors[actor.index()].overlimit = crate::OverLimit::active(remaining)?;
+        self.actors[actor].overlimit = crate::OverLimit::active(remaining)?;
         Ok(())
     }
 
     /// Restore carried motion at the observed ready boundary before an action begins.
     pub fn restore_fixture_forward_speed(&mut self, actor: ActorId, speed: f32) -> Result<()> {
         self.actor(actor)?;
-        ensure!(
-            speed.is_finite()
-                && (self.activity(actor) == crate::Activity::Idle
-                    || self.activity(actor) == crate::Activity::Defeated
-                        && self.actors[actor.index()].availability
-                            == crate::ActorAvailability::Dead),
-            "invalid fixture movement boundary"
+        requirements!("invalid fixture movement boundary" =>
+            speed.is_finite(),
+            (self.activity(actor) == crate::Activity::Idle
+                || self.activity(actor) == crate::Activity::Defeated
+                    && self.actors[actor].availability == crate::ActorAvailability::Dead)
         );
-        self.actors[actor.index()].movement.forward = speed;
+        self.actors[actor].movement.forward = speed;
         Ok(())
     }
 
@@ -526,30 +529,29 @@ impl crate::Battle {
             self.actor(target)?;
         }
         if let Some((position, offset)) = home {
-            ensure!(
+            requirements!("invalid fixture formation position" =>
                 position
                     .iter()
                     .chain(&offset)
-                    .all(|value| value.is_finite()),
-                "invalid fixture formation position"
+                    .all(|value| value.is_finite())
             );
             // A fixed encounter anchor is not an actor's navigation destination.
             if self
                 .prepared
                 .defense_system
                 .as_ref()
-                .is_none_or(|system| system.core != actor)
+                .is_none_or(|system| system.core.enemy != actor)
             {
-                let steering = &mut self.actors[actor.index()].movement.steering;
+                let steering = &mut self.actors[actor].movement.steering;
                 steering.home = position;
                 steering.home_offset = offset;
             }
         }
         if let Some(target) = target {
             if self.actor(actor)?.side == self.actor(target)?.side {
-                self.runtime[actor.index()].support_target = target;
+                self.runtime[actor].support_target = target;
             } else {
-                self.runtime[actor.index()].set_target(target);
+                self.runtime[actor].set_target(target);
             }
         }
         Ok(())
@@ -560,25 +562,36 @@ impl crate::Battle {
 mod tests {
     use super::*;
     use crate::conditions::Condition;
-    use crate::{Battle, BattleInput, ButtonInput, Control, ControlDefinition, ControlInput, Side};
-    use std::sync::Arc;
+    use crate::{
+        Activity, Battle, ButtonInput, Control, ControlInput, GuardKind,
+        Side::{Enemy, Party},
+        tests::{
+            action_request, actor, attack, base_condition, model_definition, prepare_actors,
+            rejected,
+            scenario::Step::{Interrupt, Pause, Start, Tick},
+            technique,
+        },
+    };
+    use resonance_content::observe;
 
     #[test]
     fn combined_roster_targets_and_advances_beyond_small_masks() -> Result<()> {
-        let mut actors = vec![(crate::tests::actor(Side::Enemy), ActorSetup::default()); 70];
-        actors[0].0.side = Side::Party;
-        let mut battle = PreparedBattle::new(actors, ActionDefinitions::default(), 1)?.finish()?;
+        let mut actors = [Enemy; 70];
+        actors[0] = Party;
+        let mut battle = prepare_actors(actors, 1).finish()?;
         let target = ActorId(69);
-        battle.items.revealed.insert(target);
-        battle.items.revealed.insert(ActorId(16));
+        battle.ledger.discovered_scans.insert(target);
+        battle.ledger.discovered_scans.insert(ActorId(16));
         battle.set_decision_target(ActorId(0), target)?;
         battle.enter_knockdown(target, &mut Vec::new());
         for _ in 0..20 {
-            let frame = battle.step(BattleInput::default())?;
-            assert_eq!(frame.actors.len(), 70);
-            assert!(frame.scanned_enemies.contains(target));
-            assert!(frame.scanned_enemies.contains(ActorId(16)));
-            assert!(!frame.scanned_enemies.contains(ActorId(5)));
+            let frame = battle.idle()?;
+            observe!(format_args!("scan update {}", frame.update);
+                frame.actors.len() => 70;
+                frame.scanned_enemies.contains(target);
+                frame.scanned_enemies.contains(ActorId(16));
+                !frame.scanned_enemies.contains(ActorId(5));
+            );
         }
         assert_eq!(battle.target(ActorId(0)), Some(target));
         assert_eq!(battle.actors[69].reaction.contributor_hits.len(), 70);
@@ -586,50 +599,22 @@ mod tests {
     }
 
     #[test]
-    fn entry_animates_while_combat_waits_for_the_camera() {
-        let mut leader = crate::tests::actor(Side::Party);
+    fn entry_animates_while_combat_waits_for_the_camera() -> Result<()> {
+        let mut leader = actor(Party).at([-300., 0., 0.]);
         leader.control = Control::Manual;
-        leader.position[0] = -300.;
         leader.guard.recent_hurt_ticks = 200;
-        let mut enemy = crate::tests::actor(Side::Enemy);
-        enemy.position[0] = 400.;
-        let mut battle = PreparedBattle::new(
-            vec![
-                (leader, ActorSetup::default()),
-                (enemy, ActorSetup::default()),
-            ],
-            ActionDefinitions::default(),
-            1,
-        )
-        .unwrap()
-        .with_entry()
-        .with_camera(crate::CameraDefinition {
-            leader: ActorId(0),
-            stage_pitch: 0.,
-            auto_zoom: true,
-            yaw_limits: None,
-        })
-        .unwrap()
-        .finish()
-        .unwrap();
-        let mut model = crate::tests::model_definition(7, [(0, 2.), (1, 200.)]);
+        let mut battle = prepare_actors([leader, actor(Enemy).at([400., 0., 0.])], 1)
+            .with_entry()
+            .with_camera(crate::CameraDefinition::fixture(true))?
+            .finish()?;
+        let mut model = model_definition(7, [(0, 2.), (1, 200.)]);
         model.initial.repeat = false;
         model.idle_motions = [Some(1); 2];
-        battle.set_models(
-            crate::Models::new(
-                battle.actors(),
-                vec![None, Some(Arc::new(model))],
-                Default::default(),
-                Default::default(),
-            )
-            .unwrap(),
-        );
+        battle.show_models([(FOE, model)])?;
         let mut previous_pose = None;
         for update in 1..=106_u8 {
             let previous_camera = battle.camera.as_ref().unwrap().frame();
-            let mut frame = battle.step(BattleInput::default()).unwrap();
-            let clock = frame.clock;
-            battle.advance_models(&mut frame, clock, true).unwrap();
+            let frame = battle.model_step(Tick, true)?;
             let pose = (frame.models[0].clip, frame.models[0].frame);
             if update > 20 {
                 assert_eq!(pose.0, 1, "finished entrance switches to idle");
@@ -637,34 +622,22 @@ mod tests {
             }
             previous_pose = Some(pose);
             if update == 70 {
-                let mut paused = battle
-                    .step(BattleInput {
-                        paused: true,
-                        ..Default::default()
-                    })
-                    .unwrap();
+                let mut paused = battle.play(Pause)?;
                 let clock = paused.clock;
-                battle.advance_models(&mut paused, clock, false).unwrap();
+                battle.advance_models(&mut paused, clock, false)?;
                 assert_eq!(
                     paused.models, frame.models,
                     "menu pause still freezes poses"
                 );
             }
-            assert_eq!(
-                battle.phase(),
-                if update <= 59 {
-                    crate::BattlePhase::Entry
-                } else {
-                    crate::BattlePhase::Combat
-                }
+            use crate::BattlePhase::{Combat, Entry};
+            observe!(format_args!("entry tick {update}");
+                battle.phase() => if update <= 59 { Entry } else { Combat };
+                !frame.clock.paused();
+                battle.ledger.elapsed_ticks => u32::from(update);
+                battle.ledger.combat_ticks => u32::from(update.saturating_sub(59));
+                frame.actors[0].guard.recent_hurt_ticks => 200 - update;
             );
-            assert!(!frame.clock.paused());
-            assert_eq!(battle.ledger.elapsed_ticks, u32::from(update));
-            assert_eq!(
-                battle.ledger.combat_ticks,
-                u32::from(update.saturating_sub(59))
-            );
-            assert_eq!(frame.actors[0].guard.recent_hurt_ticks, 200 - update);
             if update <= 60 {
                 let camera = frame.camera.unwrap();
                 assert!(
@@ -684,71 +657,97 @@ mod tests {
                 assert!(frame.camera.unwrap().focus[0] > 0.);
             }
         }
+        Ok(())
     }
 
-    fn action() -> ActionDefinition {
-        ActionDefinition {
-            normal: None,
-            tp_cost: 2,
-            execution: ActionExecution::Attack(crate::PreparedAttack {
-                events: vec![(0, crate::AttackEvent::SpecialGuard)],
-                ..crate::PreparedAttack::new(2)
-            }),
+    const PLAYER: ActorId = ActorId(0);
+    const FOE: ActorId = ActorId(1);
+    const GUARD: TechniqueId = TechniqueId(34);
+    const SPECIAL: ActionKey = ActionKey(7);
+
+    fn guardian(mut owner: Actor, catalogue: u16, controlled: bool) -> Result<Battle> {
+        if controlled {
+            owner.control = Control::Manual;
+            owner.movement.turning_disabled = true;
+            owner.movement.target_direction = [1., 0., 0.];
         }
+        let mut prepared = prepare_actors([owner, actor(Enemy).at([100., 0., 0.])], 0);
+        let control = controlled.then(|| prepared.controls(5., attack(2)));
+        let key = prepared
+            .resources
+            .actions
+            .insert(ActionDefinition::timeline(
+                2,
+                2,
+                [(0, crate::AttackEvent::SpecialGuard)],
+            ));
+        let mut row = technique(key, catalogue);
+        row.player_range = [0.; 2];
+        row.ai_range = [0.; 2];
+        row.capabilities = crate::TechniqueCapabilities {
+            family: controlled.then_some(crate::ArteFamily::Arcane),
+            target: crate::TechniqueTarget::SelfTarget,
+            ..Default::default()
+        };
+        let setup = &mut prepared.resources.actor_setup[0];
+        setup.control = control;
+        setup.special_guard = Some(key);
+        setup.techniques.push(row);
+        prepared.trained(PLAYER, &[catalogue], &[])?.finish()
     }
 
     fn special_battle() -> Battle {
-        let mut owner = crate::tests::actor(Side::Party);
-        owner.control = Control::Manual;
-        owner.tp = 40;
-        owner.equipment.max_tp = 40;
-        owner.movement.turning_disabled = true;
-        owner.movement.target_direction = [1., 0., 0.];
-        let mut target = crate::tests::actor(Side::Enemy);
-        target.position[0] = 100.;
-        let mut actions = ActionDefinitions::default();
-        let normals =
-            crate::tests::normal_controls(&mut actions, crate::tests::attack(2), [0., 120.]);
-        actions.insert(action());
-        let prepared = PreparedBattle::new(
-            (vec![owner, target])
-                .into_iter()
-                .zip(vec![
-                    ActorSetup {
-                        techniques: vec![crate::PreparedTechnique {
-                            player_range: [0.; 2],
-                            ai_range: [0.; 2],
-                            capabilities: crate::TechniqueCapabilities {
-                                family: Some(crate::ArteFamily::Arcane),
-                                target: crate::TechniqueTarget::SelfTarget,
-                                ..Default::default()
-                            },
-                            ..crate::tests::technique(crate::ActionKey(7), 34)
-                        }],
-                        special_guard: Some(crate::ActionKey(7)),
-                        control: Some(Arc::new(ControlDefinition {
-                            normals,
-                            walk_speed: 5.,
-                            run_speed: 10.,
-                            turn_ticks: 8,
-                            motions: None,
-                        })),
-                        ..Default::default()
-                    },
-                    ActorSetup::default(),
-                ])
-                .collect(),
-            actions,
-            0,
-        )
-        .unwrap()
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[34],
-            &[],
-        )])
-        .unwrap();
-        prepared.finish().unwrap()
+        guardian(actor(Party), GUARD.0, true).unwrap()
+    }
+
+    // The guard button and its down edge are separate controller visits.
+    fn guard(down: bool) -> ControlInput {
+        ControlInput {
+            stick: [0, if down { -49 } else { 0 }],
+            vertical_pressed: -i8::from(down),
+            guard: crate::tests::button(true),
+            ..ControlInput::neutral(PLAYER)
+        }
+    }
+
+    impl Battle {
+        #[track_caller]
+        fn check_guard(&self, active: bool, tp: u16, uses: u16) {
+            let owner = &self.actors[0];
+            observe!("guardian state";
+                owner.guard.active => active;
+                owner.tp => tp;
+                self.technique_uses(PLAYER,GUARD) => Some(uses);
+                !active || owner.guard.kind == GuardKind::Special;
+            );
+        }
+
+        fn guard_edge(&mut self) -> Result<crate::BattleFrame> {
+            self.step(guard(false).into())?;
+            self.step(guard(true).into())
+        }
+
+        fn publish_threat(&mut self) -> Option<TechniqueId> {
+            self.publish_special_guard_threat(
+                FOE,
+                PLAYER,
+                crate::CastingThreat {
+                    offensive: true,
+                    element: Some(crate::Element::Water),
+                },
+            );
+            self.runtime[0].special_guard_pending
+        }
+
+        fn consume_guard(&mut self, expected: bool) -> Result<()> {
+            self.actors[0].control = Control::Auto;
+            self.runtime[0].special_guard_pending = Some(GUARD);
+            observe!("automatic guard consumption";
+                self.consume_pending_special_guard(PLAYER, &mut vec![])? => expected;
+                self.runtime[0].special_guard_pending => None;
+            );
+            Ok(())
+        }
     }
 
     #[test]
@@ -756,202 +755,107 @@ mod tests {
         for tp in [3, 4] {
             let mut battle = special_battle();
             battle.actors[0].tp = tp;
-            let frame = battle.step(BattleInput::from(crate::ActionRequest {
-                actor: ActorId(0),
-                action: crate::ActionKey(7),
-                target: ActorId(1),
-            }))?;
+            let frame = battle.play(Start(0, 7, 1))?;
             if tp == 3 {
-                assert!(frame.cues.contains(&crate::Cue::Rejected {
-                    actor: ActorId(0),
-                    reason: crate::Rejection::InsufficientTp
-                }));
+                assert!(
+                    frame
+                        .cues
+                        .contains(&rejected(PLAYER.0, crate::Rejection::InsufficientTp))
+                );
                 assert!(frame.actions.is_empty());
-                assert!(!battle.actors[0].guard.active);
-                assert_eq!(battle.actors[0].tp, 3);
-                assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(0));
+                battle.check_guard(false, 3, 0);
             } else {
-                assert_eq!(battle.actors[0].tp, 0);
-                assert_eq!(battle.actors[0].guard.kind, crate::GuardKind::Special);
-                assert!(battle.actors[0].guard.active);
-                assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(1));
-                battle.step(BattleInput {
-                    paused: true,
-                    ..Default::default()
-                })?;
-                battle.step(BattleInput {
-                    interrupt: vec![frame.actions[0].0],
-                    ..Default::default()
-                })?;
-                assert!(!battle.actors[0].guard.active);
-                assert_eq!(battle.actors[0].tp, 0);
-                assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(1));
+                battle.check_guard(true, 0, 1);
+                battle.play(Pause)?;
+                battle.play(Interrupt(frame.actions[0].0))?;
+                battle.check_guard(false, 0, 1);
             }
         }
         Ok(())
     }
 
     #[test]
-    fn special_guard_binding_accepts_a_prepared_catalogue_outside_the_initial_roster() {
-        let mut owner = crate::tests::actor(Side::Party);
+    fn special_guard_binding_accepts_a_prepared_catalogue_outside_the_initial_roster() -> Result<()>
+    {
+        let mut owner = actor(Party);
         owner.equipment.max_tp = 100;
         owner.tp = 100;
-        let mut target = crate::tests::actor(Side::Enemy);
-        target.position[0] = 100.;
-        let prepared = PreparedBattle::new(
-            (vec![owner, target])
-                .into_iter()
-                .zip(vec![
-                    ActorSetup {
-                        techniques: vec![crate::PreparedTechnique {
-                            player_range: [0.; 2],
-                            ai_range: [0.; 2],
-                            capabilities: crate::TechniqueCapabilities {
-                                target: crate::TechniqueTarget::SelfTarget,
-                                ..Default::default()
-                            },
-                            ..crate::tests::technique(crate::ActionKey(0), 90)
-                        }],
-                        special_guard: Some(crate::ActionKey(0)),
-                        ..Default::default()
-                    },
-                    ActorSetup::default(),
-                ])
-                .collect(),
-            (vec![action()]).into(),
-            0,
-        )
-        .unwrap()
-        .with_technique_learning_members(vec![crate::tests::counted_techniques(
-            ActorId(0),
-            &[90],
-            &[],
-        )])
-        .unwrap();
-        let battle = prepared.finish().unwrap();
-        assert_eq!(
-            battle.prepared.special_guard(ActorId(0)).unwrap(),
-            crate::ActionKey(0)
-        );
-        assert_eq!(battle.prepared.special_guard(ActorId(1)), None);
-    }
-
-    #[test]
-    fn automatic_special_guard_threat_is_targeted_and_policy_gated() {
-        let mut battle = special_battle();
-        battle.actors[0].control = Control::Auto;
-        let threat = crate::CastingThreat {
-            offensive: true,
-            element: Some(crate::Element::Water),
-        };
-        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
-        assert_eq!(
-            battle.runtime[0].special_guard_pending,
-            Some(TechniqueId(34))
-        );
-        assert_eq!(
-            battle.runtime[1].special_guard_pending,
-            Some(TechniqueId(34))
-        );
-
-        battle.runtime[0].special_guard_pending = None;
-        battle.runtime[1].special_guard_pending = None;
-        battle.actors[0].equipment.affinities[1] = crate::Affinity::Resistant;
-        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
-        assert_eq!(battle.runtime[0].special_guard_pending, None);
-
-        let mut battle = special_battle();
-        battle.actors[0].control = Control::Auto;
-        assert!(
-            battle
-                .set_technique_enabled(ActorId(0), crate::ActionKey(7), false)
-                .unwrap()
-        );
-        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
-        assert_eq!(battle.runtime[0].special_guard_pending, None);
-
-        let mut battle = special_battle();
-        battle.actors[0].control = Control::Auto;
-        battle
-            .start(
-                crate::ActionRequest {
-                    actor: ActorId(0),
-                    target: ActorId(1),
-                    action: crate::ActionKey(0),
-                },
-                &mut vec![],
-            )
-            .unwrap();
-        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
-        assert_eq!(battle.runtime[0].special_guard_pending, None);
-
-        battle.interrupt_actor(ActorId(0), &mut vec![]);
-        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
-        assert_eq!(
-            battle.runtime[0].special_guard_pending,
-            Some(TechniqueId(34))
-        );
-    }
-
-    #[test]
-    fn special_guard_checks_activation_before_request_and_admission() -> Result<()> {
-        let actor = ActorId(0);
-        let threat = crate::CastingThreat {
-            offensive: true,
-            element: Some(crate::Element::Water),
-        };
-        for (hp, active, requires_overlimit, automatic, manual) in [
-            (50, false, false, false, false),
-            (49, false, false, true, true),
-            (49, false, true, false, false),
-            // Auto companions keep fighting while in Over Limit.
-            (49, true, true, false, true),
-        ] {
-            let mut battle = special_battle();
-            let guard = &mut battle.prepared.actor_setup[0].techniques[0];
-            guard.capabilities.hp_below_percent = Some(50);
-            guard.capabilities.requires_overlimit = requires_overlimit;
-            let action = guard.action;
-            battle.actors[0].hp = hp;
-            if active {
-                battle.actors[0].overlimit = crate::OverLimit::active(100)?;
-            }
-            battle.actors[0].control = Control::Auto;
-            battle.publish_special_guard_threat(ActorId(1), actor, threat);
-            assert_eq!(battle.special_guard_threat_pending(actor), automatic);
-            battle.actors[0].control = Control::Manual;
-            let started = battle.start_special_guard(actor, action, &mut vec![])?;
-            assert_eq!(started, manual);
-            assert!(!battle.actors[0].overlimit.is_active());
-        }
+        let battle = guardian(owner, 90, false)?;
+        assert_eq!(battle.prepared.special_guard(PLAYER), Some(ActionKey(0)));
+        assert_eq!(battle.prepared.special_guard(FOE), None);
         Ok(())
+    }
+
+    fn automatic_guardian() -> Battle {
+        let mut battle = special_battle();
+        battle.actors[PLAYER].control = Control::Auto;
+        battle
+    }
+
+    resonance_content::scenarios! {
+        automatic_special_guard_threat_is_targeted_and_policy_gated(b = automatic_guardian()) {
+            {} => [
+                b.publish_threat() => Some(GUARD),
+                b.runtime[FOE].special_guard_pending => Some(GUARD),
+            ];
+            {
+                for actor in &mut b.runtime {
+                    actor.special_guard_pending = None;
+                }
+                b.actors[PLAYER].equipment.affinities[1] = crate::Affinity::Resistant;
+            } => [b.publish_threat() => None];
+            { *b = automatic_guardian(); } => [
+                b.set_technique_enabled(PLAYER, SPECIAL, false)?,
+                b.publish_threat() => None,
+            ];
+            {
+                *b = automatic_guardian();
+                b.start(action_request(0, ActionKey(0), 1), &mut vec![])?;
+            } => [b.publish_threat() => None];
+            { b.interrupt_actor(PLAYER, &mut vec![]); } => [b.publish_threat() => Some(GUARD)];
+        }
+
+        special_guard_checks_activation_before_request_and_admission(
+            b = special_battle(); (hp, active, requires_overlimit, automatic, manual) in [
+                (50, false, false, false, false),
+                (49, false, false, true, true),
+                (49, false, true, false, false),
+                // Auto companions keep fighting while in Over Limit.
+                (49, true, true, false, true),
+            ]
+        ) {
+            {
+                let guard = &mut b.prepared.actor_setup[PLAYER].techniques[0];
+                guard.capabilities.hp_below_percent = Some(50);
+                guard.capabilities.requires_overlimit = requires_overlimit;
+                let action = guard.action;
+                b.actors[PLAYER].hp = hp;
+                if active {
+                    b.actors[PLAYER].overlimit = crate::OverLimit::active(100)?;
+                }
+                b.actors[PLAYER].control = Control::Auto;
+                b.publish_threat();
+            } => [b.special_guard_threat_pending(PLAYER) => automatic];
+            { b.actors[PLAYER].control = Control::Manual; } => [
+                b.start_special_guard(PLAYER, action, &mut vec![])? => manual,
+                !b.actors[PLAYER].overlimit.is_active(),
+            ];
+        }
     }
 
     #[test]
     fn automatic_special_guard_consumer_requires_learned_membership_and_unused_family() -> Result<()>
     {
-        let mut battle = special_battle();
-        battle.actors[0].control = Control::Auto;
-        battle.learning_members[0].member.forget(TechniqueId(34))?;
-        battle.runtime[0].special_guard_pending = Some(TechniqueId(34));
-        assert!(!battle.consume_pending_special_guard(ActorId(0), &mut vec![])?);
-        assert_eq!(battle.runtime[0].special_guard_pending, None);
+        let mut battle = automatic_guardian();
+        battle.learning_members[0].forget(GUARD)?;
+        battle.consume_guard(false)?;
 
         let mut battle = special_battle();
-        assert!(battle.start_actor_command(
-            crate::ActionRequest {
-                actor: ActorId(0),
-                target: ActorId(0),
-                action: crate::ActionKey(7)
-            },
-            &mut vec![]
-        )?);
-        assert!(!battle.special_guard_family_available(ActorId(0)));
-        battle.actors[0].control = Control::Auto;
-        battle.runtime[0].special_guard_pending = Some(TechniqueId(34));
-        assert!(!battle.consume_pending_special_guard(ActorId(0), &mut vec![])?);
-        battle.interrupt_actor(ActorId(0), &mut vec![]);
-        assert!(battle.special_guard_family_available(ActorId(0)));
+        assert!(battle.start_actor_command(action_request(0, SPECIAL, 0), &mut vec![])?);
+        assert!(!battle.special_guard_family_available(PLAYER));
+        battle.consume_guard(false)?;
+        battle.interrupt_actor(PLAYER, &mut vec![]);
+        assert!(battle.special_guard_family_available(PLAYER));
         Ok(())
     }
 
@@ -967,41 +871,27 @@ mod tests {
         actor.movement.direction = [1., 0., 0.];
         actor.facing_direction = [1., 0., 0.];
         actor.equipment.luck = 0;
-        actor.conditions.apply_hit(crate::HitCondition {
-            condition: resonance_content::battle_action::Condition::Paralysis,
-            chance: 100,
-            value: 0,
-        });
-        battle.actors[0].body.collider = Some(crate::Collider::sphere(1.));
-        battle.actors[1].body.collider = Some(crate::Collider::sphere(1.));
-        battle.runtime[0].special_guard_pending = Some(TechniqueId(34));
-        assert!(
-            battle.actors[0]
-                .conditions
-                .effective()
-                .contains(Condition::Paralysis)
-        );
-        let tp = battle.actors[0].tp;
-        const ACTION_START_BUDGET: usize = 60;
-        for _ in 0..ACTION_START_BUDGET {
-            let frame = battle.step(BattleInput::default())?;
-            assert!(!frame.cues.iter().any(|cue| matches!(
-                cue,
-                crate::Cue::Started {
-                    actor: ActorId(0),
-                    ..
-                }
-            )));
-            if battle.activity(ActorId(0)) == crate::Activity::Hurt {
-                break;
-            }
+        actor
+            .conditions
+            .apply_hit(crate::damage::certain_condition(Condition::Paralysis));
+        for actor in &mut battle.actors {
+            actor.body.collider = Some(crate::Collider::sphere(1.));
         }
-        let actor = &battle.actors[0];
-        assert_eq!(battle.activity(ActorId(0)), crate::Activity::Hurt);
-        assert!(actor.position.iter().all(|value| value.is_finite()));
-        assert_eq!(actor.tp, tp);
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(0));
-        assert_eq!(battle.runtime[0].special_guard_pending, None);
+        battle.runtime[0].special_guard_pending = Some(GUARD);
+        let owner = &battle.actors[0];
+        assert!(owner.conditions.effective().contains(Condition::Paralysis));
+        let tp = owner.tp;
+        battle.idle_until(60, |battle, frame| {
+            assert!(frame.started_actions(PLAYER).next().is_none());
+            battle.activity(PLAYER) == Activity::Hurt
+        })?;
+        let owner = &battle.actors[0];
+        observe!("paralysis recoil";
+            owner.position.iter().all(|value| value.is_finite());
+            owner.tp => tp;
+            battle.technique_uses(PLAYER, GUARD) => Some(0);
+            battle.runtime[0].special_guard_pending => None;
+        );
         Ok(())
     }
 
@@ -1009,231 +899,108 @@ mod tests {
     fn automatic_special_guard_consumes_latch_before_strategy() -> Result<()> {
         let mut battle = special_battle();
         // A self action has no dependency on a retained opponent or approach range.
-        battle.runtime[0].target = ActorId(0);
+        battle.runtime[0].target = PLAYER;
         battle.actors[1].position[0] = 10_000.;
-        battle.actors[0].control = Control::Auto;
-        battle.runtime[0].special_guard_pending = Some(TechniqueId(34));
-        assert!(battle.consume_pending_special_guard(ActorId(0), &mut vec![])?);
-        assert_eq!(battle.runtime[0].special_guard_pending, None);
-        assert_eq!(battle.activity(ActorId(0)), crate::Activity::Action);
-
-        battle.runtime[0].special_guard_pending = Some(TechniqueId(34));
-        battle.actors[0].conditions =
-            crate::conditions::Conditions::new(crate::conditions::Layers {
-                base: Condition::Curse.into(),
-                ..Default::default()
-            });
-        assert!(!battle.consume_pending_special_guard(ActorId(0), &mut vec![])?);
-        assert_eq!(battle.runtime[0].special_guard_pending, None);
+        battle.consume_guard(true)?;
+        assert_eq!(battle.activity(PLAYER), Activity::Action);
+        battle.actors[0].conditions = base_condition(Condition::Curse);
+        battle.consume_guard(false)?;
 
         let mut battle = special_battle();
-        battle.actors[0].control = Control::Auto;
         battle.actors[0].conditions =
             crate::conditions::Conditions::new(crate::conditions::Layers {
                 equipment_overlay: Condition::ReduceItemEffect.into(),
                 ..Default::default()
             });
-        battle.runtime[0].special_guard_pending = Some(TechniqueId(34));
-        assert!(battle.consume_pending_special_guard(ActorId(0), &mut vec![])?);
+        battle.consume_guard(true)?;
 
-        let mut battle = special_battle();
-        battle.actors[0].control = Control::Auto;
-        assert!(
-            battle
-                .set_technique_enabled(ActorId(0), crate::ActionKey(7), false)
-                .unwrap()
-        );
-        battle.runtime[0].special_guard_pending = Some(TechniqueId(34));
-        assert!(battle.consume_pending_special_guard(ActorId(0), &mut vec![])?);
-        Ok(())
+        let mut battle = automatic_guardian();
+        assert!(battle.set_technique_enabled(PLAYER, SPECIAL, false)?);
+        battle.consume_guard(true)
     }
 
-    #[test]
-    fn assigned_special_guard_targets_self_without_approaching() -> Result<()> {
-        for mode in [Control::Manual, Control::SemiAuto] {
-            for guarding in [false, true] {
-                let mut battle = special_battle();
-                battle.actors[0].control = mode;
+    crate::tests::scenario::commands! {
+        assigned_special_guard_targets_self_without_approaching(
+            b = special_battle(); (mode, guarding) in [
+                (Control::Manual, false), (Control::Manual, true),
+                (Control::SemiAuto, false), (Control::SemiAuto, true),
+            ]
+        ) {
+            {
+                b.actors[PLAYER].control = mode;
                 if guarding {
-                    battle.step(BattleInput::from(ControlInput {
-                        guard: ButtonInput {
-                            held: true,
-                            pressed: true,
-                            released: false,
-                        },
-                        ..ControlInput::neutral(ActorId(0))
-                    }))?;
+                    b.step(guard(false).into())?;
                 }
-                let initial_tp = battle.actors[0].tp;
-                let frame = battle.step(BattleInput::from(ControlInput {
-                    assigned_arte: Some(TechniqueId(34)),
-                    ..ControlInput::neutral(ActorId(0))
-                }))?;
+                let tp = b.actors[PLAYER].tp - 4;
+                let input = ControlInput {
+                    assigned_arte: Some(GUARD),
+                    ..ControlInput::neutral(PLAYER)
+                };
+                let frame = b.step(input.into())?;
                 let action = frame.actions.first().expect("Guardian starts").0;
-                assert_eq!(battle.sequence(&action).unwrap().target, ActorId(0));
-                assert!(battle.actors[0].guard.active);
-                assert_eq!(battle.actors[0].guard.kind, crate::GuardKind::Special);
-                assert_eq!(battle.actors[0].tp, initial_tp - 4);
-                battle.step(BattleInput::default())?;
-                assert_eq!(battle.actors[0].tp, initial_tp - 4);
-                assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(1));
-            }
+            } => [b.sequence(&action).unwrap().target => PLAYER];
+            {
+                b.check_guard(true, tp, 1);
+            } Tick => [b.actors[PLAYER].tp => tp, b.technique_uses(PLAYER, GUARD) => Some(1)];
         }
-        Ok(())
-    }
 
-    #[test]
-    fn special_guard_input_enters_action_and_cleans_up_on_finish() -> Result<()> {
-        let mut battle = special_battle();
-        let initial_tp = battle.actors[0].tp;
-        let binding = battle.prepared.special_guard(ActorId(0)).unwrap();
-        let raw_cost = battle.prepared.actions.get(binding).unwrap().tp_cost;
-        let expected_tp = battle.actors[0].tp
-            - crate::tp::special_guard_debit(&battle.actors[0], raw_cost) as u16;
-        let guard = || {
-            BattleInput::from(ControlInput {
-                stick: [0, 0],
-                guard: ButtonInput {
-                    held: true,
-                    pressed: true,
-                    released: false,
-                },
-                ..ControlInput::neutral(ActorId(0))
-            })
-        };
-        let input = || {
-            BattleInput::from(ControlInput {
-                stick: [0, -49],
-                vertical_pressed: -1,
-                guard: ButtonInput {
-                    held: true,
-                    pressed: true,
-                    released: false,
-                },
-                ..ControlInput::neutral(ActorId(0))
-            })
-        };
-        battle.step(guard())?;
-        let mut released = input();
-        released.controllers[0].guard = ButtonInput::default();
-        let frame = battle.step(released)?;
-        assert_eq!(frame.actors[0].activity, crate::Activity::Idle);
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(0));
-        battle.step(guard())?;
-        let selected = battle.step(input())?;
-        assert!(selected.actions.is_empty());
-        assert!(!battle.actors[0].guard.active);
-        assert_eq!(battle.actors[0].tp, initial_tp);
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(0));
-        let held = battle.step(BattleInput {
-            paused: true,
-            ..Default::default()
-        })?;
-        assert!(held.actions.is_empty());
-        assert_eq!(battle.actors[0].tp, initial_tp);
-        battle.step(BattleInput::default())?;
-        const ACTION_COMPLETION_BUDGET: usize = 60;
-        assert!(battle.actors[0].guard.active);
-        assert_eq!(battle.actors[0].guard.kind, crate::GuardKind::Special);
-        assert_eq!(battle.actors[0].tp, expected_tp);
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(1));
-        for _ in 0..ACTION_COMPLETION_BUDGET {
-            battle.step(BattleInput::default())?;
-            if !battle.actors[0].guard.active {
-                break;
-            }
+        special_guard_manual_selection_ignores_automatic_policy_disable(b = special_battle()) {
+            {} => [b.set_technique_enabled(PLAYER, SPECIAL, false)?];
+            {
+                b.guard_edge()?;
+            } Tick => [
+                b.actors[PLAYER].guard.kind => GuardKind::Special,
+                b.actors[PLAYER].guard.active,
+                b.technique_uses(PLAYER, GUARD) => Some(1),
+            ];
         }
-        assert!(!battle.actors[0].guard.active);
-        assert_eq!(battle.actors[0].guard.kind, crate::GuardKind::Normal);
-        assert_eq!(battle.actors[0].tp, expected_tp);
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(1));
-
-        let mut interrupted = special_battle();
-        interrupted.step(guard())?;
-        interrupted.step(input())?;
-        interrupted.interrupt_actor(ActorId(0), &mut vec![]);
-        let frame = interrupted.step(BattleInput::default())?;
-        assert!(frame.actions.is_empty());
-        assert!(!interrupted.actors[0].guard.active);
-        assert_eq!(interrupted.actors[0].tp, initial_tp);
-        assert_eq!(
-            interrupted.technique_uses(ActorId(0), TechniqueId(34)),
-            Some(0)
-        );
-        Ok(())
     }
 
-    #[test]
-    fn special_guard_manual_selection_ignores_automatic_policy_disable() -> Result<()> {
-        let mut battle = special_battle();
-        assert!(
-            battle
-                .set_technique_enabled(ActorId(0), crate::ActionKey(7), false)
-                .unwrap()
-        );
-        let guard = || {
-            BattleInput::from(ControlInput {
-                guard: ButtonInput {
-                    held: true,
-                    pressed: true,
-                    released: false,
-                },
-                ..ControlInput::neutral(ActorId(0))
-            })
-        };
-        let input = || {
-            BattleInput::from(ControlInput {
-                stick: [0, -49],
-                vertical_pressed: -1,
-                guard: ButtonInput {
-                    held: true,
-                    pressed: true,
-                    released: false,
-                },
-                ..ControlInput::neutral(ActorId(0))
-            })
-        };
-        battle.step(guard())?;
-        battle.step(input())?;
-        battle.step(BattleInput::default())?;
-        assert_eq!(battle.actors[0].guard.kind, crate::GuardKind::Special);
-        assert!(battle.actors[0].guard.active);
-        assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(1));
-        Ok(())
-    }
+    resonance_content::scenarios! {
+        setup { let mut battle = special_battle(); }
+        special_guard_input_enters_action_and_cleans_up_on_finish {
+            let initial_tp = battle.actors[0].tp;
+            let binding = battle.prepared.special_guard(PLAYER).unwrap();
+            let raw_cost = battle.prepared.actions.get(binding).unwrap().tp_cost;
+            let expected_tp =
+                initial_tp - crate::tp::special_guard_debit(&battle.actors[0], raw_cost) as u16;
+            battle.step(guard(false).into())?;
+            let mut released = guard(true);
+            released.guard = ButtonInput::default();
+            let frame = battle.step(released.into())?;
+            assert_eq!(frame.actors[0].activity, Activity::Idle);
+            assert_eq!(battle.technique_uses(PLAYER, GUARD), Some(0));
+            assert!(battle.guard_edge()?.actions.is_empty());
+            battle.check_guard(false, initial_tp, 0);
+            assert!(battle.play(Pause)?.actions.is_empty());
+            assert_eq!(battle.actors[0].tp, initial_tp);
+            battle.idle()?;
+            battle.check_guard(true, expected_tp, 1);
+            battle.idle_until(60, |b, _| !b.actors[0].guard.active)?;
+            battle.check_guard(false, expected_tp, 1);
+            assert_eq!(battle.actors[0].guard.kind, GuardKind::Normal);
 
-    #[test]
-    fn rejected_special_guard_keeps_its_family_available_without_queuing_an_action() -> Result<()> {
-        let mut battle = special_battle();
-        let guard = || {
-            BattleInput::from(ControlInput {
-                guard: ButtonInput {
-                    held: true,
-                    pressed: true,
-                    released: false,
+            let mut interrupted = special_battle();
+            interrupted.guard_edge()?;
+            interrupted.interrupt_actor(PLAYER, &mut vec![]);
+            assert!(interrupted.idle()?.actions.is_empty());
+            interrupted.check_guard(false, initial_tp, 0);
+        }
+
+        rejected_special_guard_keeps_its_family_available_without_queuing_an_action {
+            battle.step(guard(false).into())?;
+            let tp = battle.actors[0].tp;
+            battle.actors[0].hit_stop = 2;
+            battle.trace(
+                [guard(true).into(), Tick].map(|input| (input, (Activity::Guarding, true))),
+                |battle, _| {
+                    (
+                        battle.activity(PLAYER),
+                        battle.special_guard_family_available(PLAYER),
+                    )
                 },
-                ..ControlInput::neutral(ActorId(0))
-            })
-        };
-        battle.step(guard())?;
-        let tp = battle.actors[0].tp;
-        battle.actors[0].hit_stop = 2;
-        battle.step(BattleInput::from(ControlInput {
-            stick: [0, -49],
-            vertical_pressed: -1,
-            guard: ButtonInput {
-                held: true,
-                pressed: true,
-                released: false,
-            },
-            ..ControlInput::neutral(ActorId(0))
-        }))?;
-        assert_eq!(battle.activity(ActorId(0)), crate::Activity::Guarding);
-        assert!(battle.special_guard_family_available(ActorId(0)));
-        battle.step(BattleInput::default())?;
-        assert_eq!(battle.activity(ActorId(0)), crate::Activity::Guarding);
-        assert!(battle.special_guard_family_available(ActorId(0)));
-        assert_eq!(battle.actors[0].tp, tp);
-        Ok(())
+            )?;
+            assert_eq!(battle.actors[0].tp, tp);
+        }
     }
 }

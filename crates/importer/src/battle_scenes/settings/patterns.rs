@@ -16,6 +16,14 @@ impl PeImage {
         Ok((self.word(at)? / 400).try_into()?)
     }
 
+    /// A comparison and its two optional address operands form one launch.
+    fn pulses(&self, base: u32, sequence: &[[u32; 3]]) -> Result<Vec<PatternContact>> {
+        let at = |offset| if offset == 0 { 0 } else { base + offset };
+        read_rows(sequence, |&[timer, projectile, hit]| {
+            self.strike(self.small(base + timer)?, at(projectile), at(hit))
+        })
+    }
+
     fn strike(&self, tick: u16, projectile: u32, hit: u32) -> Result<PatternContact> {
         let row = if projectile == 0 {
             0
@@ -34,6 +42,24 @@ fn effect(tick: u16, member: u16, placement: PatternPlacement) -> PatternEffect 
         placement,
         heading_offset: None,
         deferred: true,
+    }
+}
+
+fn portrait(
+    tick: u16,
+    duration: u16,
+    hold_ticks: u16,
+    voices: Vec<(u16, resonance_content::sound::Key)>,
+) -> PatternCutin {
+    PatternCutin {
+        tick,
+        duration,
+        hold_ticks,
+        voices,
+        reveal: None,
+        deferred_notice: None,
+        enemy_portrait: None,
+        enemy_speaker: None,
     }
 }
 
@@ -58,43 +84,24 @@ pub(super) fn read(
         269 => return angel::judgment(image, points, None).map(Some),
         _ => {}
     }
-    for read in [pulses::read, elemental::read, lances::read, angel::read] {
-        if let Some(pattern) = read(image, init)? {
-            return Ok(Some(SpellRecipe::FixedPattern(pattern)));
-        }
+    if let Some(pattern) = elemental::read(image, init)? {
+        return Ok(Some(SpellRecipe::FixedPattern(pattern)));
     }
-    let (points, first, limit, mask, heading, member, origin) = match id {
+    let (points, first, heading, member, origin) = match id {
         // Ray centers its pattern one unit from the target toward the caster.
-        252 => (
-            points::ray(0),
-            0x415d7e,
-            0x415d86,
-            0x415d9b,
-            0x8829a8,
-            2,
-            GROUND,
-        ),
+        252 => (points::ray(0), 0x415d7e, 0x8829a8, 2, GROUND),
         // Meteor Storm centers its pattern on the world origin.
         // Steam creates fourteen meteors at sixteen-tick intervals.
-        233 => (
-            points::meteors(false),
-            0x413911,
-            0x413919,
-            0x41392e,
-            0x883008,
-            3,
-            CENTER,
-        ),
+        233 => (points::meteors(false), 0x413911, 0x883008, 3, CENTER),
         _ => return Ok(None),
     };
+    // These callbacks share the same limit and period comparison layout.
+    let [limit, mask] = [first + 8, first + 0x1d];
     let first = image.small(first)?;
     let limit: u16 = image.narrow(limit)?;
     let period: u16 = ((image.word(mask)? & 0x7fff_ffff) + 1).try_into()?;
-    ensure!(
-        period > 0
-            && limit > first
-            && usize::from((limit - first).div_ceil(period)) == points.len(),
-        "Steam spell {id} schedule exceeds its point array"
+    requirements!("Steam spell {id} schedule exceeds its point array" =>
+        period > 0, limit > first, usize::from((limit - first).div_ceil(period)) == points.len()
     );
     let pattern = PatternSpell {
         heading_offset: image.double_as_float(heading)?,
@@ -112,11 +119,10 @@ pub(super) fn read(
 }
 
 fn sacred_light(image: &PeImage) -> Result<()> {
-    let descriptor = image.word(0x8e9b08 + 263 * 4)?;
-    ensure!(
-        image.word(descriptor)? == 0x4175e0,
-        "Steam Sacred Light initializer changed"
-    );
+    native! { pe image;
+        descriptor: u32 @ 0x8e9b08 + 263 * 4 =>
+            image.word(descriptor)? == 0x4175e0, "Steam Sacred Light initializer changed";
+    }
     image.verify(
         "Steam Sacred Light callback",
         &[
@@ -144,11 +150,9 @@ fn raine_finisher(image: &PeImage, id: u16, voice: &Voice<'_>) -> Result<SpellRe
         // Fairy Circle speaks once before the second line and portrait coincide.
         let first = image.small(0x419ec9)?;
         let tick = image.narrow(0x419f20)?;
-        ensure!(
-            image.slice(0x419ed5, 3)? == [0x6a, 3, 0xbf]
-                && image.slice(0x419f02, 3)? == [0x6a, 3, 0xbf]
-                && image.word(0x419eef)? == u32::from(tick),
-            "Fairy Circle voice callback changed"
+        requirements!("Fairy Circle voice callback changed" =>
+            image.matches(0x419ed5, &[0x6a, 3, 0xbf])?, image.matches(0x419f02, &[0x6a, 3, 0xbf])?,
+            image.word(0x419eef)? == u32::from(tick)
         );
         (
             0x41a24d,
@@ -160,16 +164,7 @@ fn raine_finisher(image: &PeImage, id: u16, voice: &Voice<'_>) -> Result<SpellRe
         )
     };
     let pattern = PatternSpell {
-        cutin: Some(PatternCutin {
-            tick,
-            duration: 64,
-            hold_ticks: 61,
-            voices,
-            reveal: None,
-            deferred_notice: None,
-            enemy_portrait: None,
-            enemy_speaker: None,
-        }),
+        cutin: Some(portrait(tick, 64, 61, voices)),
         contacts: vec![PatternContact::new(image.narrow(contact)?, 1, Some(0))],
         ..PatternSpell::new(CENTER)
     };

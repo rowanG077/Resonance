@@ -5,7 +5,7 @@ impl Menu {
         let Some(resources) = &self.resources else {
             return vec![];
         };
-        let mut rows: Vec<_> = resources.data.cooking.recipes.iter().collect();
+        let mut rows: Vec<_> = resources.session.rules.cooking.recipes.iter().collect();
         rows.sort_by_key(|(key, recipe)| (recipe.order, *key));
         rows.into_iter().map(|(key, _)| key.clone()).collect()
     }

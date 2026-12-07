@@ -1,8 +1,6 @@
 //! Exercise the production audio worker and device callback without a sound card.
 use anyhow::{Result, ensure};
-use resonance_audio::playback::{
-    Callback, ChannelCount, Clock, Mixer, Output, SOURCE_RATE, SampleRate, Source, Worker,
-};
+use resonance_audio::playback::{Callback, Clock, Mixer, Output, SOURCE_RATE, Worker, generated};
 use resonance_media::output::Resampler;
 use std::{
     f32::consts::TAU,
@@ -10,47 +8,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Tones(u64);
-impl Iterator for Tones {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        let time = (self.0 / 2) as f32 / SOURCE_RATE as f32;
-        let (frequency, amplitude) = if self.0.is_multiple_of(2) {
-            (440., 0.25)
-        } else {
-            (880., 0.125)
-        };
-        self.0 += 1;
-        Some((TAU * frequency * time).sin() * amplitude)
-    }
-}
-impl Source for Tones {
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(2).unwrap()
-    }
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(SOURCE_RATE).unwrap()
-    }
-}
-
 #[test]
 fn stereo_tones_reach_the_output_callback_at_device_rates() -> Result<()> {
     for rate in [44_100, 48_000] {
         let clock = Arc::new(Clock::new(rate));
         let output = Output::new(clock.clone(), 256);
         let (control, mixer) = Mixer::new(clock);
-        let _handle = control.play(false, || Ok(Box::new(Tones(0))))?;
+        let _handle = control.play(false, || {
+            Ok(generated((0_u64..).map(|frame| {
+                let time = frame as f32 / SOURCE_RATE as f32;
+                [(440., 0.25), (880., 0.125)]
+                    .map(|(frequency, amplitude)| (TAU * frequency * time).sin() * amplitude)
+            })))
+        })?;
         let worker = Worker::start(mixer, Box::new(Resampler::new(rate)?), output.clone())?;
         let mut callback = Callback::new(output.clone(), false);
-        let mut samples = Vec::with_capacity(rate as usize);
+        let mut samples = vec![f32::NAN; rate as usize];
         // Half a second through the real producer/ring/callback, without timing assumptions
         // about shared CI CPUs. This checks correctness, not realtime device deadlines.
-        while samples.len() < rate as usize {
+        for block in samples.chunks_mut(512) {
             wait_ready(&output)?;
-            let frames = 256.min((rate as usize - samples.len()) / 2);
-            let mut buffer = vec![f32::NAN; frames * 2];
-            callback.render(&mut buffer, 2, Duration::ZERO, |sample| sample);
-            samples.extend(buffer);
+            callback.render(block, 2, Duration::ZERO, |sample| sample);
         }
         write_capture(rate, &samples)?;
         output.check()?;
@@ -65,25 +43,20 @@ fn stereo_tones_reach_the_output_callback_at_device_rates() -> Result<()> {
         for (channel, frequency, amplitude) in [(0, 440., 0.25), (1, 880., 0.125)] {
             // Ignore filter startup and compare tone energy, including phase-independent
             // frequency correlation so rate errors and swapped channels cannot pass.
-            let signal: Vec<_> = samples
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .skip(rate as usize / 20)
-                .map(|frame| f64::from(frame[channel]))
-                .collect();
-            let rms = (signal.iter().map(|v| v * v).sum::<f64>() / signal.len() as f64).sqrt();
+            let signal = &samples.as_chunks::<2>().0[rate as usize / 20..];
+            let (mut energy, mut sine, mut cosine) = (0., 0., 0.);
+            for (index, frame) in signal.iter().enumerate() {
+                let value = f64::from(frame[channel]);
+                let phase = std::f64::consts::TAU * frequency * index as f64 / f64::from(rate);
+                energy += value * value;
+                sine += value * phase.sin();
+                cosine += value * phase.cos();
+            }
+            let rms = (energy / signal.len() as f64).sqrt();
             ensure!(
                 (rms - amplitude / 2_f64.sqrt()).abs() < 0.005,
                 "{rate} Hz channel {channel}: RMS {rms}"
             );
-            let mut sine = 0.;
-            let mut cosine = 0.;
-            for (index, &value) in signal.iter().enumerate() {
-                let phase = std::f64::consts::TAU * frequency * index as f64 / f64::from(rate);
-                sine += value * phase.sin();
-                cosine += value * phase.cos();
-            }
             let measured = 2. * sine.hypot(cosine) / signal.len() as f64;
             ensure!(
                 (measured - amplitude).abs() < 0.005,

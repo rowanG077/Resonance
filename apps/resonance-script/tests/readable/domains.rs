@@ -13,8 +13,7 @@ fn cases(table: &str) -> impl Iterator<Item = (&str, &str, &str)> {
 
 #[test]
 fn formation_slot_encodings_and_conditional_native_results_keep_their_domains() {
-    render_body(
-        Unspecified,
+    render_plain(
         "if ((native::find_party_member((-65536 | 1)) == 2)) { result = 1; }
         if ((native::get_title(2, 0) == 257)) { result = 1; }
         if ((native::field_system(13, 0) == 9)) { result = 1; }
@@ -38,27 +37,19 @@ fn formation_slot_encodings_and_conditional_native_results_keep_their_domains() 
 
 #[test]
 fn ring_modes_colors_and_query_results_use_distinct_operand_domains() {
-    render_body(
-        Unspecified,
-        "result = native::configure_sorcerers_ring(13, 2);
-        result = native::configure_sorcerers_ring(18, 2);
-        result = native::configure_sorcerers_ring(19, 1);
-        if ((native::configure_sorcerers_ring(-1, 0) == 14)) { result = 1; }",
-    )
-    .shows(&[
-        "SorcerersRingMode::Lightning",
-        "RingLightningColor::Red",
-        "RingCallColor::Blue",
-        "RingBubblePhase::Float",
-        "SorcerersRingMode::Query",
-        "SorcerersRingMode::Ice",
-    ]);
+    let (_, result) = projections! {
+        Unspecified, "result = native::configure_sorcerers_ring({});",
+        "if ((native::configure_sorcerers_ring(-1, 0) == 14)) { result = 1; }";
+        "13, 2" => "RingLightningColor::Red";
+        "18, 2" => "RingCallColor::Blue";
+        "19, 1" => "RingBubblePhase::Float";
+    };
+    result.prefixed("SorcerersRingMode::", &["Lightning", "Query", "Ice"]);
 }
 
 #[test]
 fn global_stage_audits_distinguish_literals_from_deltas_counters_and_narrow_memory() {
-    let result = render_body(
-        Unspecified,
+    let result = render_plain(
         "result = (memory::i32[0x0040] = s32(903000));
         if ((memory::i32[0x0040] < 1234567)) { result = 0; }
         result = (memory::i32[0x004c] = 1000);
@@ -94,17 +85,12 @@ fn global_stage_audits_distinguish_literals_from_deltas_counters_and_narrow_memo
         ".code_base 4\n.word 4\n.word 0\n.word 0\n.word 0\nload.s32 64\nliteral:\npush.s32 903000\ncalc 0x10\ncalc 0\nend\njump literal\n",
     ).unwrap();
     let result = render(Unspecified, &bytes);
-    assert_eq!(
-        result.origin("memory::constant32").count(),
-        0,
-        "{}",
-        result.source
-    );
+    result.calls("memory::constant32", 0);
 }
 
 #[test]
 fn book_linkite_and_luin_stages_keep_equal_values_in_their_own_quest_words() {
-    let result = render_body(Unspecified, "result = (globals[story::GlobalId::BookOfRegeneration] = 40000);
+    let result = render_plain("result = (globals[story::GlobalId::BookOfRegeneration] = 40000);
         result = (globals[story::GlobalId::LinkiteTree] = 40000);
         result = (globals[story::GlobalId::LuinRebuilding] = 40000);
         if ((globals[story::GlobalId::BookOfRegeneration] < 50001)) { result = 0; }
@@ -130,9 +116,12 @@ fn book_linkite_and_luin_stages_keep_equal_values_in_their_own_quest_words() {
         ("0x130", "story::LinkiteTreeStage"),
         ("0xf8", "story::LuinRebuildingStage"),
     ] {
-        assert!(result.domain(domain).any(|id| id.value == 40000
-            && id.parameter == format!("{address}/0x10")
-            && id.symbolic));
+        result.any(|id| {
+            id.domain == domain
+                && id.value == 40000
+                && id.parameter == format!("{address}/0x10")
+                && id.symbolic
+        });
     }
 }
 
@@ -155,14 +144,14 @@ fn book_and_linkite_require_their_supplied_stage_catalogues_without_equal_value_
             &[(&format!("{name} = 40000"), &format!("{name}ForMod = 40000"))],
         );
         let result = render_with(Unspecified, &bytes, &renamed);
-        assert!(result.source.contains(&format!("{domain}::{name}ForMod")));
+        result.has(&format!("{domain}::{name}ForMod"));
 
         let story = sources.edit("std::story");
         story.replace_range(enum_declaration(story, domain), "");
         assert!(story.contains("pub enum LuinRebuildingStage"));
         let partial = sources.definitions();
         assert_diagnostic(
-            scenario::decompile(&bytes, &partial),
+            scenario::decompile(&bytes, &partial, Unspecified, ShiftJis),
             &format!("missing std::story::{domain} definitions"),
         );
     }
@@ -173,7 +162,7 @@ fn missing_identity_definitions_are_an_error_instead_of_a_numeric_decompile() {
     let text = source("native::set_event_bit(104);");
     let bytes = scenario::compile("numeric", &text, &Definitions::default()).unwrap();
     assert_diagnostic(
-        scenario::decompile(&bytes, &Definitions::default()),
+        scenario::decompile(&bytes, &Definitions::default(), Unspecified, ShiftJis),
         "missing std::story::StoryFlag definitions",
     );
 }
@@ -185,7 +174,7 @@ fn a_known_global_requires_its_scoped_value_definitions() {
     sources.remove_enums("std::story", &["ColetteAngelStage"]);
     let partial = sources.definitions();
     assert_diagnostic(
-        scenario::decompile(&bytes, &partial),
+        scenario::decompile(&bytes, &partial, Unspecified, ShiftJis),
         "missing std::story::ColetteAngelStage definitions",
     );
 }
@@ -204,9 +193,9 @@ fn actor_audio_in_battle_keeps_ignored_arguments_numeric_without_requiring_domai
         &["AmbientSoundControl", "SpatialSoundVolume"],
     );
     let result = render_with(Battle, &bytes, &modules.definitions());
-    assert!(result.identities.is_empty());
-    assert!(result.source.contains("sound_id: -1"));
-    assert!(result.source.contains("volume: 255"));
+    result.total(0);
+    result.has("sound_id: -1");
+    result.has("volume: 255");
 }
 
 #[test]
@@ -278,7 +267,7 @@ fn quest_words_use_their_own_selected_stage_enum() {
         );
         let wrong = modules.definitions();
         assert_diagnostic(
-            scenario::decompile(&bytes, &wrong),
+            scenario::decompile(&bytes, &wrong, Unspecified, ShiftJis),
             &format!("missing std::story::{domain}"),
         );
     }
@@ -386,9 +375,9 @@ fn effect_cues_name_only_consumed_sound_operands() {
                 count,
                 "{id} {context:?}"
             );
-            assert!(result.source.contains(&expected_width));
-            assert!(result.source.contains(&format!("x: {id},")));
-            assert!(result.source.contains(&format!("result = {id};")));
+            result.has(&expected_width);
+            result.has(&format!("x: {id},"));
+            result.has(&format!("result = {id};"));
         }
     }
     let selected = ModuleEdits::default().replace_members(
@@ -420,21 +409,17 @@ fn emitter_recipes_name_only_the_constructor_selector_and_follow_supplied_defini
     let bytes = compile_body(&body);
     let result = render(Unspecified, &bytes).shows(&["model: 14", "parameter0: 14", "x: 14"]);
     for recipe in EmitterRecipe::ALL {
-        assert!(result.source.contains(&format!(
+        result.has(&format!(
             "recipe: u16(scenario::EmitterRecipe::{})",
             recipe.name()
-        )));
+        ));
     }
     for id in unknown {
-        assert!(result.source.contains(&format!("recipe: s32({id})")));
+        result.has(&format!("recipe: s32({id})"));
     }
-    assert_eq!(
-        result
-            .domain("scenario::EmitterRecipe")
-            .filter(|id| id.symbolic)
-            .count(),
-        EmitterRecipe::ALL.len()
-    );
+    result.matching(EmitterRecipe::ALL.len(), |id| {
+        id.domain == "scenario::EmitterRecipe" && id.symbolic
+    });
 
     for (replacement, expected, absent) in [
         (
@@ -515,17 +500,19 @@ fn battle_rule_selectors_name_the_service_without_retyping_values() {
             "result = 3;",
         ]);
         for rule in BattleRule::ALL {
-            assert!(result.source.contains(&format!(
+            result.has(&format!(
                 "rule: scenario::BattleRule::{}, value: u16({})",
                 rule.name(),
                 rule.raw()
-            )));
+            ));
         }
-        assert_eq!(result.identities.len(), 9);
+        result.total(9);
         result.numeric(2);
-        assert!(result.ids().all(|id| id.native == "configure_battle_rules"
-            && id.parameter == "rule"
-            && id.domain == "scenario::BattleRule"));
+        result.all(|id| {
+            id.native == "configure_battle_rules"
+                && id.parameter == "rule"
+                && id.domain == "scenario::BattleRule"
+        });
     }
 }
 
@@ -543,7 +530,7 @@ fn equipment_slots_type_queries_and_removals_without_retyping_item_results() {
         result = native::get_equipped_item(1,memory::i16[0x810]); native::unequip_item(1,(2 + 3));
         native::equip_item(1,3); result = 5;",
     );
-    let result = render_body(Unspecified, &body).shows(&[
+    let result = render_plain(&body).shows(&[
         "slot: -1",
         "slot: 6",
         "slot: memory::i16[0x0810]",
@@ -554,10 +541,10 @@ fn equipment_slots_type_queries_and_removals_without_retyping_item_results() {
     ]);
     for slot in EquipmentSlot::ALL {
         for width in ["u16", "s16"] {
-            assert!(result.source.contains(&format!(
+            result.has(&format!(
                 "slot: {width}(items::EquipmentSlot::{})",
                 slot.name()
-            )));
+            ));
         }
     }
     let slots: Vec<_> = result.domain("items::EquipmentSlot").collect();

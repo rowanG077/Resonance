@@ -44,6 +44,9 @@ pub(super) fn step(world: &mut GameWorld, effect_tick: u32) -> Result<()> {
     let size = (world.random() & 15) as f32 + if severe { 16. } else { 8. };
     let speed = (world.random() & 31) as f32 / 16. + 2.;
     let puff = BillboardEffect::poison(position, size, speed, world.tick);
-    world.emit_billboard(puff).map_err(anyhow::Error::msg)?;
+    world
+        .effects
+        .emit_billboard(puff)
+        .map_err(anyhow::Error::msg)?;
     Ok(())
 }

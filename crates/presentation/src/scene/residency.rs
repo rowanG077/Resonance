@@ -4,134 +4,181 @@
 //! owner because it deliberately stops those updates too.
 use crate::native::MeshMaterial3d;
 use bevy::{mesh::skinning::SkinnedMesh, prelude::*};
+#[cfg(test)]
+use resonance_content::observe;
 
-pub(crate) struct Dormant<M: Asset>(Vec<Node<M>>);
-
-struct Node<M: Asset> {
-    entity: Entity,
-    mesh: Option<Mesh3d>,
-    material: Option<MeshMaterial3d<M>>,
-    skin: Option<SkinnedMesh>,
-    visible: bool,
+/// Keep separate batches: most descendants need just a visibility bit. A
+/// hidden skeleton no longer stores empty mesh, material and skin slots.
+#[derive(Component)]
+pub(crate) struct Dormant<M: Asset> {
+    meshes: Vec<(Entity, Mesh3d)>,
+    materials: Vec<(Entity, MeshMaterial3d<M>)>,
+    skins: Vec<(Entity, SkinnedMesh)>,
+    views: Vec<Entity>,
 }
 
 impl<M: Asset> Default for Dormant<M> {
     fn default() -> Self {
-        Self(Vec::new())
+        Self {
+            meshes: default(),
+            materials: default(),
+            skins: default(),
+            views: default(),
+        }
     }
 }
-
 impl<M: Asset> Dormant<M> {
     pub fn suspend(world: &mut World, roots: impl Iterator<Item = Entity>) -> Self {
         let mut pending: Vec<_> = roots.collect();
-        let mut nodes = Vec::new();
+        let mut saved = Self::default();
         while let Some(entity) = pending.pop() {
-            if let Some(children) = world.get::<Children>(entity) {
-                pending.extend(children.iter());
-            }
             let Ok(mut node) = world.get_entity_mut(entity) else {
                 continue;
             };
-            let mesh = node.take::<Mesh3d>();
-            let material = node.take::<MeshMaterial3d<M>>();
-            let skin = node.take::<SkinnedMesh>();
-            let visible = node.take::<ViewVisibility>().is_some();
-            if mesh.is_some() || material.is_some() || skin.is_some() || visible {
-                nodes.push(Node {
-                    entity,
-                    mesh,
-                    material,
-                    skin,
-                    visible,
-                });
+            if let Some(children) = node.get::<Children>() {
+                pending.extend(children.iter());
+            }
+            if let Some(mesh) = node.take::<Mesh3d>() {
+                saved.meshes.push((entity, mesh));
+            }
+            if let Some(material) = node.take::<MeshMaterial3d<M>>() {
+                saved.materials.push((entity, material));
+            }
+            if let Some(skin) = node.take::<SkinnedMesh>() {
+                saved.skins.push((entity, skin));
+            }
+            if node.take::<ViewVisibility>().is_some() {
+                saved.views.push(entity);
             }
         }
-        Self(nodes)
+        saved
     }
 
     pub fn resume(self, world: &mut World) {
-        for node in self.0 {
-            let Ok(mut entity) = world.get_entity_mut(node.entity) else {
-                continue;
-            };
-            if let Some(mesh) = node.mesh {
-                entity.insert(mesh);
-            }
-            if let Some(material) = node.material {
-                entity.insert(material);
-            }
-            if let Some(skin) = node.skin {
-                entity.insert(skin);
-            }
-            if node.visible {
-                entity.insert(ViewVisibility::default());
-            }
-        }
+        // Retired entities may have vanished. Bevy restores every surviving
+        // entity in a batch and reports only the removed IDs.
+        let _ = world.try_insert_batch(self.meshes);
+        let _ = world.try_insert_batch(self.materials);
+        let _ = world.try_insert_batch(self.skins);
+        let _ = world.try_insert_batch(
+            self.views
+                .into_iter()
+                .map(|e| (e, ViewVisibility::default())),
+        );
     }
 
     pub fn mesh_count(&self) -> usize {
-        self.0.iter().filter(|node| node.mesh.is_some()).count()
+        self.meshes.len()
     }
 
     #[cfg(test)]
     pub fn assert_suspended(&self, world: &World) {
-        for node in &self.0 {
-            assert!(world.get::<Mesh3d>(node.entity).is_none());
-            assert!(world.get::<MeshMaterial3d<M>>(node.entity).is_none());
-            assert!(world.get::<SkinnedMesh>(node.entity).is_none());
-            assert!(world.get::<ViewVisibility>(node.entity).is_none());
+        for entity in self
+            .meshes
+            .iter()
+            .map(|m| m.0)
+            .chain(self.materials.iter().map(|m| m.0))
+            .chain(self.skins.iter().map(|m| m.0))
+            .chain(self.views.iter().copied())
+        {
+            observe! { format_args!("dormant {entity:?}");
+                world.get::<Mesh3d>(entity).is_none();
+                world.get::<MeshMaterial3d<M>>(entity).is_none();
+                world.get::<SkinnedMesh>(entity).is_none();
+                world.get::<ViewVisibility>(entity).is_none();
+            }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::materials::WorldSurface;
-    use bevy::camera::visibility::DynamicSkinnedMeshBounds;
+    use crate::{materials::WorldSurface, test_support::TestApp};
+    use bevy::{
+        camera::visibility::DynamicSkinnedMeshBounds, mesh::skinning::SkinnedMeshInverseBindposes,
+    };
+
+    pub struct SkinnedDraw {
+        pub root: Entity,
+        pub bone: Entity,
+        pub draw: Entity,
+        pub mesh: Handle<Mesh>,
+        pub material: Handle<WorldSurface>,
+        pub inverse: Handle<SkinnedMeshInverseBindposes>,
+    }
+
+    impl SkinnedDraw {
+        pub fn spawn(world: &mut World, mesh: Mesh, visibility: Visibility) -> Self {
+            world.init_resource::<Assets<Mesh>>();
+            world.init_resource::<Assets<WorldSurface>>();
+            world.init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+            let mesh = TestApp::add_asset(world, mesh);
+            let material = TestApp::add_asset(world, WorldSurface::default());
+            let inverse = TestApp::add_asset(
+                world,
+                SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]),
+            );
+            let root = world.spawn_node((Transform::IDENTITY, Visibility::Hidden));
+            let bone = world.spawn_node((
+                Transform::from_xyz(1., 2., 3.),
+                Visibility::Inherited,
+                ChildOf(root),
+            ));
+            let draw = world.spawn_node((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(material.clone()),
+                SkinnedMesh {
+                    inverse_bindposes: inverse.clone(),
+                    joints: vec![bone],
+                },
+                DynamicSkinnedMeshBounds,
+                visibility,
+                ChildOf(bone),
+            ));
+            Self {
+                root,
+                bone,
+                draw,
+                mesh,
+                material,
+                inverse,
+            }
+        }
+
+        pub fn check(&self, world: &World) {
+            let draw = self.draw;
+            let skin = world.component::<SkinnedMesh>(draw);
+            observe! {format_args!("resumed {draw:?}");
+                world.component::<Mesh3d>(draw).0.id() => self.mesh.id();
+                world.component::<MeshMaterial3d<WorldSurface>>(draw).0.id() => self.material.id();
+                world.component::<ChildOf>(draw).parent() => self.bone;
+                world.get::<ViewVisibility>(draw).is_some();
+                skin.joints => [self.bone];
+                skin.inverse_bindposes.id() => self.inverse.id();
+            }
+            world.asset(&self.mesh);
+            world.asset(&self.material);
+            world.asset(&self.inverse);
+        }
+    }
 
     #[test]
     fn inactive_graph_leaves_render_queries_and_resumes_with_the_same_assets_and_entities() {
         let mut world = World::new();
-        let mut meshes = Assets::<Mesh>::default();
-        let handle = meshes.add(Mesh::new(
+        let mesh = Mesh::new(
             bevy::mesh::PrimitiveTopology::TriangleList,
             bevy::asset::RenderAssetUsages::default(),
-        ));
-        let mut materials = Assets::<WorldSurface>::default();
-        let material = materials.add(WorldSurface::default());
-        let mut bindposes = Assets::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>::default();
-        let inverse_bindposes = bindposes.add(
-            bevy::mesh::skinning::SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]),
         );
-        let root = world.spawn((Transform::IDENTITY, Visibility::Hidden)).id();
-        let bone = world
-            .spawn((
-                Transform::from_xyz(1., 2., 3.),
-                Visibility::Inherited,
-                ChildOf(root),
-            ))
-            .id();
-        let draw = world
-            .spawn((
-                Mesh3d(handle.clone()),
-                MeshMaterial3d(material.clone()),
-                SkinnedMesh {
-                    inverse_bindposes: inverse_bindposes.clone(),
-                    joints: vec![bone],
-                },
-                DynamicSkinnedMeshBounds,
-                Visibility::Hidden,
-                ChildOf(bone),
-            ))
-            .id();
-        let active = world
-            .spawn((
-                Mesh3d(handle.clone()),
-                DynamicSkinnedMeshBounds,
-                Visibility::Inherited,
-            ))
-            .id();
+        let graph = SkinnedDraw::spawn(&mut world, mesh, Visibility::Hidden);
+        let SkinnedDraw {
+            root, bone, draw, ..
+        } = graph;
+        let active = world.spawn_node((
+            Mesh3d(graph.mesh.clone()),
+            DynamicSkinnedMeshBounds,
+            Visibility::Inherited,
+        ));
         let count_bounds = |world: &mut World| {
             world
                 .query_filtered::<Entity, (With<Mesh3d>, With<DynamicSkinnedMeshBounds>)>()
@@ -147,30 +194,21 @@ mod tests {
             for entity in [root, bone, draw] {
                 assert!(world.get::<ViewVisibility>(entity).is_none());
             }
-            assert!(world.get::<Mesh3d>(active).is_some());
-            assert!(world.get::<MeshMaterial3d<WorldSurface>>(draw).is_none());
-            assert_eq!(world.get::<ChildOf>(draw).unwrap().parent(), bone);
-            assert_eq!(
-                world.get::<Transform>(bone).unwrap().translation,
-                Vec3::new(1., 2., 3.)
+            observe!(
+                world.get::<Mesh3d>(active).is_some(),
+                world.get::<MeshMaterial3d<WorldSurface>>(draw).is_none(),
+                world.get::<ChildOf>(draw).unwrap().parent() => bone,
+                world.get::<Transform>(bone).unwrap().translation => Vec3::new(1., 2., 3.),
+
             );
-            assert!(meshes.contains(handle.id()) && materials.contains(material.id()));
+            world.asset(&graph.mesh);
+            world.asset(&graph.material);
             dormant.resume(&mut world);
-            assert_eq!(*world.get::<Visibility>(draw).unwrap(), Visibility::Hidden);
-            assert_eq!(count_bounds(&mut world), 2);
-            assert_eq!(world.get::<Mesh3d>(draw).unwrap().0.id(), handle.id());
-            assert_eq!(
-                world
-                    .get::<MeshMaterial3d<WorldSurface>>(draw)
-                    .unwrap()
-                    .0
-                    .id(),
-                material.id()
+            observe!(
+                *world.get::<Visibility>(draw).unwrap() => Visibility::Hidden,
+                count_bounds(&mut world) => 2,
             );
-            let skin = world.get::<SkinnedMesh>(draw).unwrap();
-            assert_eq!(skin.joints, [bone]);
-            assert_eq!(skin.inverse_bindposes.id(), inverse_bindposes.id());
-            assert!(bindposes.contains(inverse_bindposes.id()));
+            graph.check(&world);
             for entity in [root, bone, draw] {
                 assert!(world.get::<ViewVisibility>(entity).is_some());
             }

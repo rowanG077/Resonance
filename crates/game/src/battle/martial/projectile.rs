@@ -15,7 +15,7 @@ impl Resources<'_> {
         shot: CallbackProjectile,
         hits: &BTreeMap<u8, ActionHit>,
     ) -> Result<Arc<ProjectileDefinition>> {
-        let row = self.projectiles.member(shot.member)?;
+        let row = self.rules.projectiles.member(shot.member)?;
         self.martial_projectile(row, shot.hit_rule(hits)?, None, None)
     }
 
@@ -26,16 +26,17 @@ impl Resources<'_> {
         feedback: Option<ProjectileFeedback>,
         local: Option<&crate::battle::EffectResource>,
     ) -> Result<Arc<ProjectileDefinition>> {
-        let rule =
-            self.prepared
-                .native_hit(hit, self.recoil, self.sound, Some(&self.techniques))?;
+        let rule = self.prepared.native_hit(
+            hit,
+            &self.rules.recoil,
+            self.sound,
+            Some(&self.techniques),
+        )?;
         let mut banks = vec![(0, &self.common), (1, &self.techniques)];
         if let Some(local) = local {
             banks.push((2, local));
         }
-        let projectile = self
-            .prepared
-            .projectile(self.files, row, rule, hit.cooldown, &banks)?;
+        let projectile = self.prepared.projectile(self.files, row, rule, &banks)?;
         self.with_projectile_feedback(projectile, feedback)
     }
 

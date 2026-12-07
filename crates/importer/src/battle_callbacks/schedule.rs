@@ -4,6 +4,7 @@
 use super::*;
 
 pub(super) struct Callback<'a> {
+    pub image: &'a PeImage,
     pub member: u16,
     pub descriptor: u32,
     pub initializer: &'a [u8],
@@ -24,7 +25,7 @@ pub(super) struct Notice {
     pub party_only: bool,
 }
 
-pub(super) fn calls(code: &[u8], start: u32, target: u32) -> impl Iterator<Item = usize> {
+pub(crate) fn calls(code: &[u8], start: u32, target: u32) -> impl Iterator<Item = usize> {
     code.windows(5).enumerate().filter_map(move |(i, op)| {
         (op[0] == 0xe8
             && u32::from_le_bytes(op[1..].try_into().unwrap())
@@ -33,28 +34,42 @@ pub(super) fn calls(code: &[u8], start: u32, target: u32) -> impl Iterator<Item 
     })
 }
 
+/// Each action member sets its per-frame callback on the actor. Related
+/// members can share the same routine. Timed schedules use ESI specifically,
+/// while elemental releases can store the callback via a different register.
+impl PeImage {
+    pub(crate) fn martial_callback(&self, member: u16, schedule: bool) -> Result<(u32, u32, u32)> {
+        let descriptor = self.word(crate::techniques::MARTIAL_HANDLERS + u32::from(member) * 4)?;
+        let start = self.word(descriptor)?;
+        let code = self.slice(start, if schedule { 0x200 } else { 0x121 })?;
+        let store = code
+            .array_windows::<7>()
+            .find(|op| {
+                let register = if schedule {
+                    op[1] == 0x46
+                } else {
+                    op[1] & 0xf8 == 0x40
+                };
+                op[0] == 0xc7 && register && op[2] == 0x18
+            })
+            .context("missing martial callback")?;
+        Ok((descriptor, start, word(store, 3)?))
+    }
+}
+
 impl<'a> Callback<'a> {
     pub fn read(image: &'a PeImage, member: u16) -> Result<Self> {
-        let descriptor = image.word(0x8e98d0 + u32::from(member) * 4)?;
-        let start = image.word(descriptor)?;
-        let store = image
-            .slice(start, 0x200)?
-            .windows(7)
-            .find(|w| w[..3] == [0xc7, 0x46, 0x18])
-            .context("missing martial callback")?;
-        let address = word(store, 3)?;
+        let (descriptor, start, address) = image.martial_callback(member, true)?;
         // The compiler places the update routine directly after its initializer.
-        let len = address.wrapping_sub(start) as usize;
-        ensure!(
-            len <= 0x400 && image.word(descriptor + 4)? == 0x427f20,
-            "unknown martial initializer"
-        );
+        native!(len = address.wrapping_sub(start) as usize =>
+            len <= 0x400 && image.word(descriptor + 4)? == 0x427f20, "unknown martial initializer");
         let body = image.slice(address, 0x800)?;
         let end = body
             .windows(2)
             .position(|w| w == [0x5d, 0xc3])
             .context("missing martial callback return")?;
         Ok(Self {
+            image,
             member,
             descriptor,
             initializer: image.slice(start, len)?,
@@ -94,10 +109,7 @@ impl<'a> Callback<'a> {
             // Each launch selects its projectile before spawning it, then assigns
             // a hit from the 28-byte rows. An omitted offset selects the first hit.
             let prefix = &self.code[..call];
-            let after = self
-                .code
-                .get(call + 15..)
-                .context("truncated projectile spawn")?;
+            let after = lookup!(self.code[call + 15..] => "truncated projectile spawn")?;
             let hit = match after {
                 [0x89, ..] => 0,
                 [0x83, 0xc1 | 0xc2, offset, ..] => u32::from(*offset),

@@ -32,8 +32,8 @@ def enemy(root, key, rows=()):
     write(root, f"{monster}/monster.jsonc", dict(name="Test", number=1, location="test",
         category="beast", unseen_count_group=0, statistics=[stats], drops=[None,None],
         drop_chances=[0,0], grade=0, steal=None, steal_chance=0, attack_element=None, preview=preview))
-    casting = dict(base_ticks=1, opening_clip="walk", opening_rate=1, opening_blend=0,
-                   release_clip="walk", release_rate=1, release_blend=0, release_start=0)
+    casting = dict(base_ticks=1, opening=dict(clip="walk", rate=1, blend=0),
+                   release=dict(clip="walk", rate=1, blend=0, start=0))
     profile = dict(walk_speed=1, run_speed=2, turn_ticks=1, idle_ticks=1, idle_variation=0,
                    recoil_weight="light", species="unknown", stagger_threshold=1, stagger_ticks=1,
                    guard_reduction=0, guard_pressure_limit=1, armor=0, center_offset=[0,0,0],

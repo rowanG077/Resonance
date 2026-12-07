@@ -1,5 +1,10 @@
 //! Condition priorities and prepared HUD rendering.
 use super::*;
+use crate::test_support::TestApp;
+use resonance_content::{
+    battle_ui::document, diagnostics::Diagnostics, library::Library, menu_data, preparation,
+    prepared::Files, session::SessionData,
+};
 
 pub(super) use crate::test_support::asset_root;
 
@@ -7,11 +12,7 @@ pub(super) fn party_keys(
     artwork: &Artwork,
     roles: &[Character],
 ) -> Result<Vec<resonance_content::characters::Key>> {
-    let namespace = artwork
-        .session
-        .namespace
-        .as_ref()
-        .context("missing HUD fixture namespace")?;
+    let namespace = &artwork.session.namespace;
     roles
         .iter()
         .map(|role| namespace.native_key::<resonance_content::characters::Entry>(*role as u32))
@@ -20,29 +21,43 @@ pub(super) fn party_keys(
 
 pub(super) fn dialogue_font() -> Result<BitmapFont> {
     let root = asset_root();
-    let mut view = resonance_content::library::Library::open_paths(&root, &[])?.snapshot();
-    let dialogue: DialogueArt = view.json(
-        "ui/dialogue.jsonc",
-        resonance_content::preparation::JSON_LIMIT,
-    )?;
-    let font: BitmapFont = view.json(&dialogue.font, resonance_content::preparation::JSON_LIMIT)?;
+    let mut view = Library::open_paths(&root, &[])?.snapshot();
+    let dialogue: DialogueArt = view.json("ui/dialogue.jsonc", preparation::JSON_LIMIT)?;
+    let font: BitmapFont = view.json(&dialogue.font, preparation::JSON_LIMIT)?;
     font.validate()?;
     Ok(font)
 }
 
 pub(super) fn battle_art() -> Result<Art> {
-    let mut snapshot = resonance_content::library::Library::open(&asset_root(), &[])?.snapshot();
-    resonance_content::battle_ui::document::capture(
-        &mut snapshot,
-        &resonance_content::diagnostics::Diagnostics::new(true),
-        &|| false,
-    )
+    let mut snapshot = Library::open(&asset_root(), &[])?.snapshot();
+    document::capture(&mut snapshot, &Diagnostics::new(true), &|| false)
 }
 
 pub(super) fn battle_font() -> Result<BitmapFont> {
     let art = battle_art()?;
     art.font.validate()?;
     Ok(art.font)
+}
+
+pub(super) fn strip_state() -> resonance_game::battle::command::Frame {
+    let owner = crate::battle::fixtures::actor_id(0);
+    let mut command = resonance_game::battle::command::Frame::strip(
+        owner,
+        resonance_battle::ControllerPort::One,
+        u8::MAX,
+    );
+    command.connected[0] = true;
+    command
+}
+
+pub(super) fn tech_target(actor: ActorId) -> resonance_game::battle::command::View {
+    use resonance_game::battle::command::{TechTarget, View};
+    View::TechTarget(TechTarget {
+        actor,
+        issuer: actor,
+        technique: resonance_battle::TechniqueId(1),
+        selected: None,
+    })
 }
 
 pub(super) fn actor() -> resonance_battle::ActorFrame {
@@ -53,17 +68,7 @@ pub(super) fn actor() -> resonance_battle::ActorFrame {
     actor.heading = 90.;
     actor.facing_direction = [1., 0., 0.];
     actor.body.center_offset = [0., 50., 0.];
-    resonance_battle::ActorFrame {
-        effect_center: actor.effect_origin(),
-        state: actor,
-        activity: Activity::Idle,
-        paralysis_recoil: false,
-        normal_landing_attack: false,
-        cast_releasing: false,
-        cast_target: None,
-        stun_remaining: 0,
-        stun_struggling: false,
-    }
+    crate::battle::idle_actor(actor)
 }
 
 pub(super) fn frame(party: usize, enemies: usize) -> BattleFrame {
@@ -151,11 +156,83 @@ pub(super) fn blank(batches: &[Batch]) -> bool {
 #[track_caller]
 pub(super) fn assert_bounds(batches: &[Batch], [left, bottom, right, top]: [f32; 4]) {
     for (layer, batch) in batches.iter().enumerate() {
-        for &[x, y, _] in &batch.positions {
+        for [x, y, _] in batch.iter().flat_map(|q| q.positions) {
             assert!(
                 (left..=right).contains(&x) && (bottom..=top).contains(&y),
                 "layer {layer} vertex ({x}, {y}) outside [{left}, {bottom}] to [{right}, {top}]"
             );
         }
     }
+}
+
+pub(super) fn test_artwork() -> Result<(Artwork, Assets<Surface>, App)> {
+    test_artwork_with(document::PATH, |_| {}, &Diagnostics::new(true))
+}
+
+pub(super) fn test_artwork_with(
+    document_path: &str,
+    edit: impl FnOnce(&mut serde_json::Value),
+    diagnostics: &Diagnostics,
+) -> Result<(Artwork, Assets<Surface>, App)> {
+    let root = asset_root();
+    let mut snapshot = Library::open(&root, &[])?.snapshot();
+    let mut document: serde_json::Value = snapshot.json(document_path, preparation::JSON_LIMIT)?;
+    edit(&mut document);
+    preparation::gameplay(&mut snapshot, diagnostics, &|| false)?;
+    preparation::ui(&mut snapshot, diagnostics, &|| false)?;
+    let art = document::read(
+        &mut |path| {
+            if path == document_path {
+                return Ok(serde_json::to_vec(&document)?.into());
+            }
+            snapshot.read(path, preparation::ASSET_LIMIT)
+        },
+        diagnostics,
+    )?;
+    snapshot.read(&art.font.texture, preparation::ASSET_LIMIT)?;
+    let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
+    let session = std::sync::Arc::new(SessionData::load(&files)?);
+    let mut app = crate::test_support::image_app(&root);
+    let server = app.read_resource::<AssetServer>().clone();
+    let mut materials = Assets::<Surface>::default();
+    let mut artwork = Artwork::load(
+        art,
+        session,
+        |path| {
+            ensure!(
+                ![
+                    document::PATH,
+                    menu_data::GRADE_SHOP_PATH,
+                    menu_data::CRAFTING_PATH,
+                    menu_data::WORLD_MAP_PATH,
+                    menu_data::PRESENTATION_PATH,
+                    menu_data::MONSTER_BOOK_PATH,
+                ]
+                .contains(&path)
+                    && !path.ends_with("/character.jsonc")
+                    && !path.ends_with("/item.jsonc"),
+                "HUD reread a prepared descriptor"
+            );
+            Ok(files.read(path)?.to_vec())
+        },
+        &[],
+        false,
+        &server,
+        &mut materials,
+        &mut app.edit_resource::<Assets<Image>>(),
+        diagnostics,
+        &Resident::default(),
+    )?;
+    crate::test_support::until(10, 1, "test HUD images did not load", || {
+        app.update();
+        Ok(artwork
+            .images_ready(
+                &server,
+                &mut app.edit_resource::<Assets<Image>>(),
+                &mut materials,
+                diagnostics,
+            )?
+            .then_some(()))
+    })?;
+    Ok((artwork, materials, app))
 }

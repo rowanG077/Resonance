@@ -1,7 +1,8 @@
 //! Native service shims registered by typed call ID. The VM knows neither
 //! actors nor assets; these handlers operate independently of scene/event IDs.
+use crate::ScriptResult;
 pub(crate) use crate::scheduler::NativeHost;
-use crate::world::{Fade, Overlay, OverlayKind, SpriteOverlay};
+use crate::world::{ActorModel, Fade, Overlay, OverlayKind, SpriteOverlay};
 use crate::{Actor, Animation, CameraTrack, ResourceKind, ResourceLibrary};
 use crate::{
     dialogue::{DIALOGUE_SLOTS, Dialogue, DialogueAnchor, flags},
@@ -9,7 +10,7 @@ use crate::{
 };
 use symphonia_constants::{
     ActorProperty, AnimationFlag, AnimationSlot, DialogueAnchor as Anchor, DialogueFlagOperation,
-    DialogueStatus, OverlayActorId, RenderingCommand, SorcerersRingMode, TransitionMode,
+    DialogueStatus, OverlayActorId, RenderingCommand, TransitionMode,
 };
 use symphonia_script::vm::{Memory, NativeResult, NativeValue};
 use symphonia_script::{NativeCall, Op, Program};
@@ -267,7 +268,7 @@ impl NativeHost<'_> {
                         Self::NATIVES.invoke_values(call.opcode, self, args, memory)
                     },
                 )
-                .map_err(|e| e.to_string())
+                .script()
             },
         )
     }
@@ -334,41 +335,25 @@ impl NativeHost<'_> {
         self.registers[..3].clone_from_slice(&position.map(NativeValue::Scalar));
     }
 
-    fn wait_for_choice(&mut self, slot: u8, choice: crate::dialogue::Choice) -> Reply {
-        let wait = Wait::Choice {
-            result: choice.operation.clone(),
-            window: Box::new(
-                Wait::Complete(self.world.dialogue[&slot].operation.clone()).service(),
-            ),
-        };
-        if let Some(old) = self.world.choices.insert(slot, choice) {
-            old.operation.cancel();
-        }
-        self.suspend(wait)
+    fn fade_state(&self) -> (f32, bool) {
+        let tick = self.world.tick;
+        self.world
+            .fade
+            .as_ref()
+            .map_or((255., false), |fade| (fade.before_update(tick), fade.white))
     }
+
     fn yield_update(&mut self) -> Reply {
-        self.suspend(Wait::Tick(
-            self.world
-                .tick
-                .checked_add(1)
-                .ok_or("wait clock overflow")?,
-        ))
+        self.wait_ticks(1, "wait clock overflow")
     }
     fn resolve(&self, script_id: i32, kind: ResourceKind) -> Result<u32, String> {
-        if let Some((ResourceKind::UnboundGeometry, id)) =
-            self.world.loaded_resources.get(&script_id)
-        {
-            return Err(format!(
+        match self.world.loaded_resources.get(&script_id) {
+            Some((ResourceKind::UnboundGeometry, id)) => Err(format!(
                 "geometry resource {id:#x} requires caller-supplied textures"
-            ));
+            )),
+            Some(&(bound, id)) if bound == kind => Ok(id),
+            _ => self.resources.resolve(script_id, kind),
         }
-        self.world
-            .loaded_resources
-            .get(&script_id)
-            .filter(|(k, _)| *k == kind)
-            .map(|(_, id)| *id)
-            .map(Ok)
-            .unwrap_or_else(|| self.resources.resolve(script_id, kind))
     }
     fn scene_binding(&self, value: &NativeValue) -> Result<(ResourceKind, u32), String> {
         use resonance_content::field::document::script::{Animation, Camera, Overlay, handle};
@@ -399,7 +384,7 @@ impl NativeHost<'_> {
             ),
             _ => return Err(format!("invalid scene resource {}", asset.key)),
         };
-        let id = id.map_err(|e| e.to_string())?;
+        let id = id.script()?;
         let prepared = match kind {
             ResourceKind::Animation => self.resources.animations.contains_key(&id),
             ResourceKind::Camera => self.resources.camera_tracks.contains_key(&id),
@@ -427,18 +412,20 @@ impl NativeHost<'_> {
             .attachment_point(self.resources, id, node)
             .map(|point| point.map(|v| v.trunc() as i32))
     }
-    fn model_argument(&self, value: &NativeValue) -> Result<u32, String> {
-        match value {
-            NativeValue::Scalar(id) => self.resolve(*id, ResourceKind::Model),
+    fn model_argument(&self, value: &NativeValue) -> Result<ActorModel, String> {
+        let resource = match value {
+            NativeValue::Scalar(id) => self.resolve(*id, ResourceKind::Model)?,
             NativeValue::Asset(_) => {
-                let key = self
-                    .resources
-                    .key::<resonance_content::field::document::Model>(value)?;
+                let key = self.resources.key(value)?;
                 self.resources
                     .prepared_model(&key)?
-                    .ok_or_else(|| format!("unprepared model {key}"))
+                    .ok_or_else(|| format!("unprepared model {key}"))?
             }
-        }
+        };
+        Ok(ActorModel {
+            resource,
+            explicit: matches!(value, NativeValue::Asset(_)),
+        })
     }
 
     commands! { register_dialogue: scalar;
@@ -466,9 +453,7 @@ impl NativeHost<'_> {
             }
         }
         CloseDialogue(h, a) {
-            if let Some(choice) = h.world.choices.remove(&(a[0] as u8)) {
-                choice.operation.cancel();
-            }
+            h.world.cancel_choice(a[0] as u8);
             if let Some(dialogue) = h.world.dialogue.remove(&(a[0] as u8))
                 && dialogue.operation.is_pending()
             {
@@ -499,7 +484,7 @@ impl NativeHost<'_> {
             let Some(key) = order.get(a[0] as usize) else {
                 return answer(-1);
             };
-            catalogue.definitions.get(key).map_err(|e| e.to_string())?;
+            catalogue.definitions.get(key).script()?;
             Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
         };
         ConfigureDialogue(h, a, _, _, memory) {
@@ -507,18 +492,24 @@ impl NativeHost<'_> {
                 (0..i32::from(DIALOGUE_SLOTS)).contains(&a[0]),
                 "invalid dialogue slot",
             )?;
-            if let Some(choice) = h.world.choices.remove(&(a[0] as u8)) {
-                choice.operation.cancel();
-            }
+            h.world.cancel_choice(a[0] as u8);
             let speaker = h.resolve_message(a[6], memory)?;
             let body = h.resolve_message(a[7], memory)?;
+            let actor = a[3];
+            let controlled = actor == crate::CONTROLLED_ACTOR;
             let placement = Anchor::try_from(a[2]);
             let anchor = match placement {
-                Ok(Anchor::Actor) => DialogueAnchor::Actor(a[3]),
-                Ok(Anchor::ScreenGrid) => DialogueAnchor::ScreenGrid(a[3]),
+                Ok(Anchor::Actor) => DialogueAnchor::Actor(actor),
+                Ok(Anchor::ScreenGrid) => DialogueAnchor::ScreenGrid(actor),
                 Ok(_) => DialogueAnchor::ScreenGrid(Anchor::GridTopLeft.raw() - a[2]),
-                Err(_) => DialogueAnchor::Screen([a[2] as f32, a[3] as f32]),
+                Err(_) => DialogueAnchor::Screen([a[2] as f32, actor as f32]),
             };
+            let actor_window = placement == Ok(Anchor::Actor) && !controlled;
+            let speaker_actor = matches!(placement, Ok(p) if p != Anchor::ScreenGrid)
+                .then_some(if controlled { h.world.controlled_actor } else { actor });
+            let opening_actor = h.world.actors.get(&actor)
+                .filter(|a| actor_window && a.heading != a.target_heading)
+                .map(|_| actor);
             let mut flags = a[1] as u16;
             if flags & flags::PLACEMENT == 0 {
                 flags |= flags::AUTO_SIDE;
@@ -541,27 +532,15 @@ impl NativeHost<'_> {
                 speaker,
                 body,
                 anchor,
-                speaker_actor: matches!(placement, Ok(anchor) if anchor != Anchor::ScreenGrid)
-                    .then_some(if a[3] == crate::CONTROLLED_ACTOR {
-                        h.world.controlled_actor
-                    } else {
-                        a[3]
-                    }),
-                opening_actor: (placement == Ok(Anchor::Actor)
-                    && a[3] != crate::CONTROLLED_ACTOR
-                    && h.world
-                        .actors
-                        .get(&a[3])
-                        .is_some_and(|actor| actor.heading != actor.target_heading))
-                .then_some(a[3]),
+                speaker_actor,
+                opening_actor,
                 flags,
                 dimensions,
                 height_offset: if dimensions.is_none() { a[5] as i16 } else { 0 },
             };
             // Giving a field actor its own window replaces its walking activity.
             // A window following the party leader by alias only tracks the leader.
-            if a[2] == -1
-                && a[3] != crate::CONTROLLED_ACTOR
+            if actor_window
                 && h.world.battle_event.is_none()
                 && h.world.skit.is_none()
                 && let Some(actor) = h.world.actors.get_mut(&a[3])
@@ -575,128 +554,90 @@ impl NativeHost<'_> {
                 old.operation.cancel();
             }
         }
-        ShowChoice(h, a) => {
-            use crate::dialogue::{ChoiceConfirmation, choice_flags};
-            require((0..3).contains(&a[0]), "invalid choice slot")?;
-            let slot = a[0] as u8;
-            let dialogue = h
-                .world
-                .dialogue
-                .get(&slot)
-                .ok_or("choice dialogue is missing")?;
-            require(dialogue.operation.is_pending(), "choice dialogue is closed")?;
-            require(
-                !dialogue.persistent(),
-                "persistent dialogue cannot own a choice",
-            )?;
-            // Arguments specify first/last lines, timeout, and flags; the low
-            // flag byte encodes the initial one-based line.
-            require(
-                (0..=128).contains(&a[1]) && (1..=128).contains(&a[2]),
-                "invalid choice lines",
-            )?;
-            let first = (a[1] - 1).max(0);
-            let last = a[2] - 1;
-            require(
-                (0..128).contains(&last) && first <= last && last - first < 16,
-                "invalid choice line range",
-            )?;
-            require((0..=32767).contains(&a[3]), "invalid choice timeout")?;
-            require(a[4] & !choice_flags::ALL == 0, "unsupported choice flags")?;
-            // Script lines span the whole message; the cursor belongs to its final page.
-            let mut line = 0;
-            let mut page_start = 0;
-            for token in &dialogue.body.tokens {
-                if let crate::dialogue::TextToken::Text { text } = token {
-                    for character in text.chars() {
-                        if matches!(character, '\n' | '\u{c}') {
-                            line += 1;
-                        }
-                        if character == '\u{c}' {
-                            page_start = line;
-                        }
-                    }
-                }
-            }
-            // A translation can wrap the heading differently or put the
-            // answers on their own page. Anchor displaced choices at the
-            // bottom while keeping the script's original return values.
-            let page_last = line - page_start;
-            let (script_offset, last) = if !(page_start..=line).contains(&first)
-                || (last > line && last - first <= page_last)
-            {
-                ((last - page_last).min(first), last)
-            } else {
-                // Some menus request more rows than their text supplies.
-                (page_start, last.min(line))
-            };
-            let initial = ((a[4] & choice_flags::INITIAL_LINE) - 1).clamp(first, last);
-            let choice = crate::dialogue::Choice {
-                operation: h.world.operations.begin()?,
-                selection: crate::dialogue::Selection::Lines(crate::dialogue::LineSelection {
-                    script_offset,
-                    first_line: (first - script_offset) as u8,
-                    last_line: (last - script_offset) as u8,
-                    selected_line: (initial - script_offset) as u8,
-                }),
-                cancel_allowed: a[4] & choice_flags::DISABLE_CANCEL == 0,
-                confirmation: if a[4] & choice_flags::SHOULDER_CONFIRM != 0 {
-                    ChoiceConfirmation::AcceptOrShoulder
-                } else {
-                    ChoiceConfirmation::Accept
-                },
-                timeout_ticks: (a[3] > 0).then_some(a[3] as u16),
-            };
-            h.wait_for_choice(slot, choice)
-        };
-        ShowNumberInput(h, a) => {
+        ShowChoice | ShowNumberInput(h, a, _, op) => {
             use crate::dialogue::{
-                Choice, ChoiceConfirmation, NumberSelection, Selection, TextToken,
+                LineSelection, NumberSelection, Selection, TextToken, choice_flags,
             };
-            require(
-                (0..i32::from(DIALOGUE_SLOTS)).contains(&a[0]),
-                "invalid number input slot",
-            )?;
+            let number = op == NativeCall::ShowNumberInput;
+            let name = if number { "number input" } else { "choice" };
+            if !(0..i32::from(DIALOGUE_SLOTS)).contains(&a[0]) {
+                return Err(format!("invalid {name} slot"));
+            }
             let slot = a[0] as u8;
-            let dialogue = h
-                .world
-                .dialogue
-                .get(&slot)
-                .ok_or("number input dialogue is missing")?;
-            require(
-                dialogue.operation.is_pending() && !dialogue.persistent(),
-                "number input needs an open dialogue",
-            )?;
-            let digits = dialogue
-                .body
-                .tokens
-                .iter()
-                .rev()
-                .find_map(|token| match token {
+            let dialogue = h.world.dialogue.get(&slot)
+                .ok_or_else(|| format!("{name} dialogue is missing"))?;
+            let (selection, flags, timeout) = if number {
+                require(
+                    dialogue.operation.is_pending() && !dialogue.persistent(),
+                    "number input needs an open dialogue",
+                )?;
+                let digits = dialogue.body.tokens.iter().rev().find_map(|token| match token {
                     TextToken::Control { opcode: 8, value } => Some(*value),
                     _ => None,
-                })
-                .ok_or("number input dialogue has no digit field")?;
-            require((1..=10).contains(&digits), "invalid number input width")?;
-            require(
-                a[2] >= 0 && a[2] <= a[3] && i64::from(a[3]) < 10_i64.pow(digits as u32),
-                "invalid number input bounds",
-            )?;
-            let choice = Choice {
-                operation: h.world.operations.begin()?,
-                selection: Selection::Number(NumberSelection {
+                }).ok_or("number input dialogue has no digit field")?;
+                require((1..=10).contains(&digits), "invalid number input width")?;
+                require(
+                    a[2] >= 0 && a[2] <= a[3] && i64::from(a[3]) < 10_i64.pow(digits as u32),
+                    "invalid number input bounds",
+                )?;
+                let input = NumberSelection {
                     value: a[1].clamp(a[2], a[3]),
                     minimum: a[2],
                     maximum: a[3],
                     digits: digits as u8,
                     place: 0,
                     wrap_digits: a[4] != 0,
-                }),
-                cancel_allowed: true,
-                confirmation: ChoiceConfirmation::Accept,
-                timeout_ticks: None,
+                };
+                (Selection::Number(input), 0, 0)
+            } else {
+                require(dialogue.operation.is_pending(), "choice dialogue is closed")?;
+                require(!dialogue.persistent(), "persistent dialogue cannot own a choice")?;
+                // Arguments specify first/last lines, timeout, and flags; the low
+                // flag byte encodes the initial one-based line.
+                require(
+                    (0..=128).contains(&a[1]) && (1..=128).contains(&a[2]),
+                    "invalid choice lines",
+                )?;
+                let first = (a[1] - 1).max(0);
+                let last = a[2] - 1;
+                require(first <= last && last - first < 16, "invalid choice line range")?;
+                require((0..=32767).contains(&a[3]), "invalid choice timeout")?;
+                require(a[4] & !choice_flags::ALL == 0, "unsupported choice flags")?;
+                // Script lines span the whole message; the cursor belongs to its final page.
+                let (mut line, mut page_start) = (0, 0);
+                for token in &dialogue.body.tokens {
+                    let TextToken::Text { text } = token else { continue };
+                    for separator in text.matches(['\n', '\u{c}']) {
+                        line += 1;
+                        if separator == "\u{c}" {
+                            page_start = line;
+                        }
+                    }
+                }
+                // A translation can wrap the heading differently or put the
+                // answers on their own page. Anchor displaced choices at the
+                // bottom while keeping the script's original return values.
+                let page_last = line - page_start;
+                let (script_offset, last) = if !(page_start..=line).contains(&first)
+                    || (last > line && last - first <= page_last)
+                {
+                    ((last - page_last).min(first), last)
+                } else {
+                    // Some menus request more rows than their text supplies.
+                    (page_start, last.min(line))
+                };
+                let initial = ((a[4] & choice_flags::INITIAL_LINE) - 1).clamp(first, last);
+                let lines = LineSelection {
+                    script_offset,
+                    first_line: (first - script_offset) as u8,
+                    last_line: (last - script_offset) as u8,
+                    selected_line: (initial - script_offset) as u8,
+                };
+                (Selection::Lines(lines), a[4], a[3] as u16)
             };
-            h.wait_for_choice(slot, choice)
+            let window = Wait::Complete(dialogue.operation.clone()).service();
+            let result = h.world.prompt(slot, selection, flags, timeout)?;
+            h.suspend(Wait::Choice { result, window: Box::new(window) })
         };
     }
 
@@ -716,7 +657,8 @@ impl NativeHost<'_> {
         #[query]
         IsActorAnimationFinished(h, id) => {
             let clip = h.world.actors.get(&id).and_then(|a| a.animation.as_ref());
-            answer(clip.is_some_and(|a| !a.repeat && a.elapsed(h.world.tick, 0) >= a.duration_ticks as f32))
+            // This scenario query always checks the forward endpoint.
+            answer(clip.is_some_and(|a| !a.repeat && a.reached_endpoint(h.world.tick, 1.)))
         };
         #[query]
         ActorExists(h, id) => {
@@ -733,9 +675,7 @@ impl NativeHost<'_> {
         IsActorMoving(h, id) => answer(h.world.actor_is_moving(id));
         #[controlled(0)]
         DespawnActorAfterMovement(h, a) => {
-            let mut wait = Wait::DespawnAfterMotion(a[0]).service();
-            wait.poll(h.world)?;
-            h.suspend(wait)
+            h.service_wait(Wait::DespawnAfterMotion(a[0]), true)
         };
         // Position updates for absent actors are ignored.
         #[controlled(0, actor)]
@@ -769,7 +709,9 @@ impl NativeHost<'_> {
                 NativeValue::Asset(asset) if asset.family == "animation" => {
                     Some((h.scene_resource(&args[1], ResourceKind::Animation)?, AnimationSource::Resource))
                 }
-                NativeValue::Asset(_) => Some((h.model_argument(&args[1])?, AnimationSource::Model)),
+                NativeValue::Asset(_) => {
+                    Some((h.model_argument(&args[1])?.resource, AnimationSource::Model))
+                }
                 NativeValue::Scalar(-1) => None,
                 NativeValue::Scalar(handle) => Some(match h.world.loaded_resources.get(handle) {
                     Some((ResourceKind::Animation, id)) => (*id, AnimationSource::Resource),
@@ -909,12 +851,7 @@ impl NativeHost<'_> {
 
     commands! { register_system: scalar;
         Atan2Degrees(_, a) => {
-            let angle = if a[0] == 0 && a[1] == 0 {
-                0.
-            } else {
-                (a[0] as f32).atan2(a[1] as f32).to_degrees()
-            };
-            answer(angle as i32)
+            answer((a[0] as f32).atan2(a[1] as f32).to_degrees() as i32)
         };
         ScaledSquareRoot(_, a) => {
             const SCALE: f32 = 1000.;
@@ -981,35 +918,24 @@ impl NativeHost<'_> {
         }
         CreateOverlay(h, a, args) {
             let resource = h.scene_resource(&args[1], ResourceKind::Overlay)?;
-            h.world.insert_actor(
-                a[0],
-                Actor {
-                    heading: a[6] as f32,
-                    cull_outside_view: false,
-                    grounded: false,
-                    collidable: false,
-                    casts_shadow: false,
-                    opacity: 0,
-                    ..Actor::empty([a[2] as f32, a[3] as f32, 0.])
-                },
-            );
-            h.world.overlays.insert(
-                a[0],
-                Overlay {
-                    resource,
-                    born: h.world.tick,
-                    size: [a[4], a[5]],
-                    rgba: [a[7] as u8, a[8] as u8, a[9] as u8, a[10] as u8],
-                    duration: a[11].max(0) as u32,
-                    kind: if a[0] == OverlayActorId::LocationCaption.raw() {
-                        OverlayKind::LocationCaption {
-                            hold_ticks: a[12].max(0) as u32,
-                        }
-                    } else {
-                        OverlayKind::Sprite(SpriteOverlay::new(a[12], a[10] as u8, a[11]))
-                    },
-                },
-            );
+            let mut actor = Actor::empty([a[2] as f32, a[3] as f32, 0.]);
+            actor.scenery();
+            actor.heading = a[6] as f32;
+            actor.opacity = 0;
+            h.world.insert_actor(a[0], actor);
+            let kind = if a[0] == OverlayActorId::LocationCaption.raw() {
+                OverlayKind::LocationCaption { hold_ticks: a[12].max(0) as u32 }
+            } else {
+                OverlayKind::Sprite(SpriteOverlay::new(a[12], a[10] as u8, a[11]))
+            };
+            h.world.overlays.insert(a[0], Overlay {
+                resource,
+                born: h.world.tick,
+                size: [a[4], a[5]],
+                rgba: std::array::from_fn(|i| a[i + 7] as u8),
+                duration: a[11].max(0) as u32,
+                kind,
+            });
         }
         SetEffectSetting(h, a) {
             require(
@@ -1017,69 +943,40 @@ impl NativeHost<'_> {
                 "character light selector is out of range",
             )?;
             let selector = if a[0] == -1 { 0 } else { a[0] };
-            h.world
-                .character_lights
-                .entry(selector)
-                .or_default()
-                .set(a[1], [a[2], a[3], a[4]])?;
-            h.world
-                .effect_settings
-                .insert((a[0], a[1]), [a[2], a[3], a[4]]);
+            let values = [a[2], a[3], a[4]];
+            h.world.character_lights.entry(selector).or_default().set(a[1], values)?;
+            h.world.effect_settings.insert((a[0], a[1]), values);
         }
         SetTransitionMode(h, a) {
-            let mode =
-                TransitionMode::try_from(a[0]).map_err(|_| "transition mode is not implemented")?;
-            require(a[1] >= 0, "transition mode is not implemented")?;
-            if mode == TransitionMode::NextSceneClearShade {
-                // This is the next scene's clear color, not a duration.
-                require(
-                    matches!(a[1] as u8, 0 | 255),
-                    "unsupported transition clear shade",
-                )?;
-                h.world.next_transition_white = Some(a[1] as u8 == 255);
-                return DONE;
-            }
-            let from = h
-                .world
-                .fade
-                .as_ref()
-                .map_or(255., |f| f.before_update(h.world.tick));
-            if mode == TransitionMode::Dissolve {
-                let duration = if a[1] == 0 { 10 } else { a[1] as u32 };
-                h.world.scene_dissolve = Some(crate::world::SceneDissolve {
-                    start_tick: h.world.tick,
-                    duration,
-                });
-                // This command shares the ordinary fade's rate variable;
-                // an already-visible color overlay continues increasing.
-                if from >= 1. {
-                    h.world.fade = Some(Fade::new(
-                        h.world.tick,
-                        duration,
-                        from,
-                        from + 256.,
-                        h.world.fade.as_ref().is_some_and(|f| f.white),
-                    ));
+            use TransitionMode::*;
+            let mode = TransitionMode::try_from(a[0])
+                .map_err(|_| "transition mode is not implemented")?;
+            let duration = u32::try_from(a[1]).map_err(|_| "transition mode is not implemented")?;
+            let tick = h.world.tick;
+            let (from, white) = h.fade_state();
+            let (to, white) = match mode {
+                NextSceneClearShade => {
+                    // This is the next scene's clear color, not a duration.
+                    let shade = a[1] as u8;
+                    require(matches!(shade, 0 | 255), "unsupported transition clear shade")?;
+                    h.world.next_transition_white = Some(shade == 255);
+                    return DONE;
                 }
-                return DONE;
-            }
-            h.world.fade = Some(Fade::new(
-                h.world.tick,
-                a[1] as u32,
-                from,
-                if matches!(
-                    mode,
-                    TransitionMode::FadeFromBlack | TransitionMode::FadeFromWhite
-                ) {
-                    0.
-                } else {
-                    256.
-                },
-                matches!(
-                    mode,
-                    TransitionMode::FadeFromWhite | TransitionMode::FadeToWhite
-                ),
-            ));
+                Dissolve => {
+                    h.world.scene_dissolve = Some(crate::world::SceneDissolve {
+                        start_tick: tick,
+                        duration: if duration == 0 { 10 } else { duration },
+                    });
+                    // A visible color overlay continues increasing at the dissolve's rate.
+                    if from.is_nan() || from < 1. {
+                        return DONE;
+                    }
+                    (from + 256., white)
+                }
+                FadeFromBlack | FadeFromWhite => (0., mode == FadeFromWhite),
+                FadeToBlack | FadeToWhite => (256., mode == FadeToWhite),
+            };
+            h.world.fade = Some(Fade::new(tick, duration, from, to, white));
         }
         // This command only consumes its argument. The VM has already done that.
         DiscardValue(_, _) => DONE;
@@ -1107,7 +1004,7 @@ impl NativeHost<'_> {
                 playback.map_position(a[1], a[2], a[3], duration);
                 DONE
             } else {
-                answer(playback.configure(a[0], a[1], duration)?)
+                answer(playback.configure(a[0], a[1], duration))
             }
         };
     }
@@ -1175,17 +1072,5 @@ fn exchange<T: Copy>(field: &mut T, write: Option<T>) -> T {
     match write {
         Some(value) => std::mem::replace(field, value),
         None => *field,
-    }
-}
-
-fn reaction_mode(effect: crate::effect::StunEffect) -> SorcerersRingMode {
-    use crate::effect::StunEffect::*;
-    match effect {
-        None => SorcerersRingMode::Disabled,
-        Electric => SorcerersRingMode::SylvarantElectricOrb,
-        TetheallaElectric => SorcerersRingMode::TetheAllaElectricOrb,
-        Lightning => SorcerersRingMode::Lightning,
-        Ice => SorcerersRingMode::Ice,
-        Darkness => SorcerersRingMode::Darkness,
     }
 }

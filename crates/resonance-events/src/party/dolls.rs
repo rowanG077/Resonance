@@ -3,6 +3,7 @@ use super::{
     ArteBinding, ArteKey, ExSkillKey, ItemKey, Member, Party, SessionData, ex_skills::skill_allowed,
 };
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{arte::MAX_USES, menu_data::BattleForm, session::NARIKIRI_SLOT};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,20 +42,13 @@ doll_progress! {
     skills: [Option<ExSkillKey>; 4] => ex_skills,
         read pub fn active_skills, write pub fn active_skills_mut;
     compounds: BTreeSet<ExSkillKey> => compound_ex_skills, read pub fn known_compounds;
-    recent: BTreeSet<ExSkillKey> => recent_compound_ex_skills,
-        read pub fn recent_compounds, write pub(super) fn recent_compounds_mut;
+    recent: BTreeSet<ExSkillKey> => recent_compound_ex_skills, read pub fn recent_compounds;
     balance: i8 => technique_balance,
         read fn balance, write pub(super) fn active_balance_mut;
 }
 
 pub(super) fn form<'a>(data: &'a SessionData, id: &ItemKey) -> Option<&'a BattleForm> {
-    data.rules
-        .as_ref()?
-        .items
-        .get(id)?
-        .properties
-        .battle_form
-        .as_ref()
+    data.rules.items.get(id)?.properties.battle_form.as_ref()
 }
 
 impl DollProgress {
@@ -198,7 +192,7 @@ impl Party {
                 if let Some(progress) = member.doll_progress.take() {
                     self.stored_dolls.insert(key.clone(), progress);
                 }
-                if data.items.contains_key(&key) {
+                if data.rules.items.contains_key(&key) {
                     self.items.insert(key, 1);
                 } else {
                     std::sync::Arc::make_mut(&mut self.inactive).return_doll(key);
@@ -223,14 +217,11 @@ impl Party {
         for member in &self.members {
             match (&member.narikiri_doll, &member.doll_progress) {
                 (Some(key), Some(progress)) => {
-                    ensure!(
-                        ids.insert(key) && !self.items.contains_key(key),
-                        "duplicate doll {key}"
-                    );
-                    ensure!(
-                        super::fits(data, &member.character, NARIKIRI_SLOT, key),
-                        "invalid doll {key}"
-                    );
+                    requirements! {
+                        "duplicate doll {key}" => ids.insert(key), !self.items.contains_key(key);
+                        "invalid doll {key}" =>
+                            super::fits(data, &member.character, NARIKIRI_SLOT, key);
+                    }
                     progress.validate(form(data, key).context("unknown equipped doll")?)?;
                 }
                 (None, None) => {}

@@ -9,7 +9,7 @@ use std::sync::{
 
 pub(super) struct Output {
     pub(super) controls: [LiveControls; CONTROLS_PER_BLOCK],
-    pub(super) block: [BusFrame; BLOCK_FRAMES],
+    pub(super) block: super::Block,
     pub(super) length: usize,
     /// Every output reads the same frame clock. Publishing a frame does not
     /// require the mixer to lock every output again after publishing its block.
@@ -41,7 +41,7 @@ impl Stream {
     }
     fn standalone(loaded: Arc<Loaded>, looping: bool, record: bool) -> Result<Self> {
         let clock = Synthesizer::default();
-        let mut stream = clock.start_recorded(loaded, looping, record)?;
+        let mut stream = clock.start(loaded, looping, record)?;
         stream.clock = Some(clock);
         Ok(stream)
     }
@@ -50,13 +50,20 @@ impl Stream {
         self.output.lock().expect("shared stream lock poisoned")
     }
     pub(super) fn take_preview(&self) -> super::Preview {
-        self.clock.as_ref().unwrap().take_preview(self).unwrap()
+        self.clock
+            .as_ref()
+            .unwrap()
+            .inspect(self, |kernel| kernel.result.take())
+            .unwrap()
     }
     pub(super) fn last_loop_frame(&self) -> Option<u64> {
-        self.clock.as_ref().unwrap().last_loop_frame(self)
+        self.clock
+            .as_ref()
+            .unwrap()
+            .inspect(self, |kernel| kernel.last_loop_frame)
     }
     pub fn in_synthesizer(loaded: Arc<Loaded>, looping: bool, synth: &Synthesizer) -> Result<Self> {
-        synth.start(loaded, looping)
+        synth.start(loaded, looping, false)
     }
     /// Pause musical time and retire held notes on the next mixer block.
     /// Resuming preserves the event cursor, controllers, tempo and shared RNG.
@@ -123,15 +130,20 @@ impl Stream {
             .as_ref()
             .context("shared cues must use the synthesizer frame clock")?;
         self.set_shared_controls(controls)?;
+        let mut remaining = output.as_mut_slice();
         let mut length = 0;
-        for target in output {
-            clock.advance()?;
-            if let Some(frame) = self.shared_frame() {
-                *target = frame;
-                length += 1;
+        while !remaining.is_empty() {
+            let span = clock.submit(remaining.len())?;
+            let (dest, rest) = remaining.split_at_mut(span.len());
+            let mut current = self.output();
+            if current.length > 0 {
+                dest.copy_from_slice(&current.block[span]);
+                current.last_read = Some(clock.frame() - 1);
+                length += dest.len();
             } else {
-                *target = [[0; 2]; 3];
+                dest.fill([[0; 2]; 3]);
             }
+            remaining = rest;
         }
         Ok(length)
     }
@@ -139,10 +151,8 @@ impl Stream {
 
 pub(crate) fn validate_controls(controls: [LiveControls; CONTROLS_PER_BLOCK]) -> Result<()> {
     ensure!(
-        controls.iter().all(|c| c.volume.is_finite()
-            && (0.0..=1.0).contains(&c.volume)
-            && c.source_volume.is_finite()
-            && (0.0..=1.0).contains(&c.source_volume)
+        controls.iter().all(|c| crate::volume::normalized(c.volume)
+            && crate::volume::normalized(c.source_volume)
             && c.sound_velocity.is_none_or(|v| v < 128)
             && c.pan.is_none_or(|p| p < 128)),
         "invalid stream controls"

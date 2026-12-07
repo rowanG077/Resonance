@@ -1,12 +1,12 @@
 use super::*;
 
-pub(crate) fn tables() -> CollisionSettings {
-    CollisionSettings {
-        radius: 1200.,
-        ship_probe_half_extent: 120.,
-        ground_probe_half_extent: 50.,
-    }
-}
+use TerrainSurface::{Barrier, DeepForest, Grassland, Road, Water};
+
+pub(crate) const SETTINGS: CollisionSettings = CollisionSettings {
+    radius: 1200.,
+    ship_probe_half_extent: 120.,
+    ground_probe_half_extent: 50.,
+};
 pub(crate) fn rectangle(
     surface: TerrainSurface,
     min: [f32; 2],
@@ -20,92 +20,88 @@ pub(crate) fn rectangle(
         height,
     )
 }
-fn query<'a>(
-    groups: &[CollisionGroup],
-    tables: &'a CollisionSettings,
-    origin: [f32; 3],
-) -> Query<'a> {
+fn query(groups: &[CollisionGroup], x: f32) -> Query<'static> {
     Query {
         faces: Mesh::new(groups).unwrap().faces,
-        settings: tables,
-        origin,
+        settings: &SETTINGS,
+        origin: [x, 0., 0.],
     }
+}
+
+fn square(surface: TerrainSurface, extent: f32, height: f32) -> CollisionGroup {
+    rectangle(surface, [-extent; 2], [extent; 2], height)
 }
 
 #[test]
 fn ship_rejects_land_overlapping_water_in_either_source_order() {
-    let tables = tables();
-    let water = rectangle(TerrainSurface::Water, [-500.; 2], [500.; 2], 0.);
-    let land = rectangle(TerrainSurface::Grassland, [-100.; 2], [100.; 2], 40.);
-    for groups in [
-        vec![water.clone(), land.clone()],
-        vec![land.clone(), water.clone()],
-    ] {
-        let q = query(&groups, &tables, [0.; 3]);
-        assert!(q.surface(Mode::Ship).is_none());
-        assert_eq!(q.surface(Mode::Ground).unwrap().height, 40.);
-        assert!(q.face([300., 0., 0.], Mode::Ship).is_some());
+    let mut groups = [square(Water, 500., 0.), square(Grassland, 100., 40.)];
+    for _ in 0..2 {
+        let q = query(&groups, 0.);
+        observe!("water overlapping land";
+            q.surface(Mode::Ship).is_none();
+            q.surface(Mode::Ground).unwrap().height => 40.;
+            q.face([300., 0., 0.], Mode::Ship).is_some();
+        );
+        groups.reverse();
     }
 }
 
 #[test]
 fn probes_require_all_four_corners_with_the_modes_own_extent() {
-    let tables = tables();
-    let water = rectangle(TerrainSurface::Water, [-100.; 2], [100.; 2], 0.);
-    let ground = rectangle(TerrainSurface::Grassland, [-100.; 2], [100.; 2], 0.);
-    assert!(!query(&[water], &tables, [0.; 3]).has_clearance(Mode::Ship));
-    assert!(query(std::slice::from_ref(&ground), &tables, [0.; 3]).has_clearance(Mode::Ground));
-    assert!(!query(&[ground], &tables, [51., 0., 0.]).has_clearance(Mode::Ground));
+    for (surface, x, mode, clear) in [
+        (Water, 0., Mode::Ship, false),
+        (Grassland, 0., Mode::Ground, true),
+        (Grassland, 51., Mode::Ground, false),
+    ] {
+        let q = query(&[square(surface, 100., 0.)], x);
+        assert_eq!(q.has_clearance(mode), clear, "{mode:?} at {x}");
+    }
 }
 
 #[test]
 fn first_walkable_face_keeps_its_surface_and_barriers_keep_flight_clearance() {
-    let tables = tables();
-    let forest = rectangle(TerrainSurface::DeepForest, [-500.; 2], [500.; 2], 25.);
-    let grass = rectangle(TerrainSurface::Grassland, [-500.; 2], [500.; 2], 80.);
-    let barrier = rectangle(TerrainSurface::Barrier, [-500.; 2], [500.; 2], 300.);
-    let groups = [barrier, forest, grass];
-    let q = query(&groups, &tables, [0.; 3]);
+    let layers = [(Barrier, 300.), (DeepForest, 25.), (Grassland, 80.)];
+    let q = query(&layers.map(|(kind, z)| square(kind, 500., z)), 0.);
     let surface = q.surface(Mode::Ground).unwrap();
-    assert_eq!(
-        (surface.kind, surface.height),
-        (TerrainSurface::DeepForest, 25.)
+    observe!("first ground";
+        (surface.kind, surface.height) => (DeepForest, 25.);
+        q.flight_floor() => 300.;
+        q.surface(Mode::Ship).is_none();
     );
-    assert_eq!(q.flight_floor(), 300.);
-    assert!(q.surface(Mode::Ship).is_none());
 }
 
 #[test]
 fn blocked_motion_tries_positive_then_negative_sixty_degrees() -> Result<()> {
-    let tables = tables();
-    let right = rectangle(TerrainSurface::Grassland, [20., -180.], [300., 100.], 0.);
-    let left = rectangle(TerrainSurface::Road, [-300., -180.], [-20., 100.], 0.);
-    let groups = [right, left.clone()];
-    let motion = query(&groups, &tables, [0.; 3]).motion(100., 0., Mode::Ground)?;
-    assert_eq!(motion.surface, Some(TerrainSurface::Grassland));
-    assert!(motion.delta[0] > 85. && motion.delta[1] < -49.);
-    let motion = query(&[left], &tables, [0.; 3]).motion(100., 0., Mode::Ground)?;
-    assert_eq!(motion.surface, Some(TerrainSurface::Road));
-    assert!(motion.delta[0] < -85.);
+    let sides = [
+        rectangle(Grassland, [20., -180.], [300., 100.], 0.),
+        rectangle(Road, [-300., -180.], [-20., 100.], 0.),
+    ];
+    for (start, expected, sign) in [(0, Grassland, 1.), (1, Road, -1.)] {
+        let motion = query(&sides[start..], 0.).motion(100., 0., Mode::Ground)?;
+        observe!(motion.surface => Some(expected), motion.delta[0] * sign > 85.);
+        if start == 0 {
+            assert!(motion.delta[1] < -49.);
+        }
+    }
     Ok(())
 }
 
 #[test]
 fn slope_correction_projects_onto_the_plane_and_invalid_input_is_rejected() -> Result<()> {
-    let tables = tables();
-    let mut ramp = rectangle(TerrainSurface::Grassland, [-500.; 2], [500.; 2], 0.);
+    let mut ramp = square(Grassland, 500., 0.);
     for vertex in &mut ramp.vertices {
         vertex[2] = vertex[0] + 100.;
     }
-    let groups = [ramp];
-    let q = query(&groups, &tables, [0.; 3]);
-    assert_eq!(q.surface(Mode::Ground).unwrap().height, 100.);
-    assert_eq!(q.flight_floor(), 100.);
+    let q = query(&[ramp], 0.);
     let motion = q.motion(0., 0., Mode::Ground)?;
-    assert!((motion.delta[2] - 50.).abs() < 0.0001);
-    assert!((motion.slope[1] + std::f32::consts::FRAC_PI_4).abs() < 0.0001);
-    assert!(q.motion(f32::NAN, 0., Mode::Ground).is_err());
-    assert!(q.motion(1., f32::INFINITY, Mode::Ground).is_err());
+    observe!("slope projection";
+        q.surface(Mode::Ground).unwrap().height => 100.;
+        q.flight_floor() => 100.;
+        (motion.delta[2] - 50.).abs() < 0.0001;
+        (motion.slope[1] + std::f32::consts::FRAC_PI_4).abs() < 0.0001;
+        q.motion(f32::NAN, 0., Mode::Ground).is_err();
+        q.motion(1., f32::INFINITY, Mode::Ground).is_err();
+    );
     let motion = q.motion(1000., 0., Mode::Ground)?;
     assert_eq!(motion.surface, None);
     assert_eq!(&motion.delta[..2], [0., 0.]);
@@ -118,51 +114,30 @@ fn movement_crosses_the_world_seam_using_the_adjacent_tile() -> Result<()> {
     let west = TileCoordinate::new(11, 0)?;
     let east = TileCoordinate::new(0, 0)?;
     let origin = Position::from_map([76790., 3200., 0.])?;
+    let bank = |x, end| Mesh::new(&[rectangle(Grassland, [x, -300.], [end, 300.], 0.)]);
     let terrain = Terrain::new(
-        [
-            (
-                west,
-                Mesh::new(&[rectangle(
-                    TerrainSurface::Grassland,
-                    [2900., -300.],
-                    [3200., 300.],
-                    0.,
-                )])?,
-            ),
-            (
-                east,
-                Mesh::new(&[rectangle(
-                    TerrainSurface::Grassland,
-                    [-3200., -300.],
-                    [-2900., 300.],
-                    0.,
-                )])?,
-            ),
-        ],
-        tables(),
+        [(west, bank(2900., 3200.)?), (east, bank(-3200., -2900.)?)],
+        SETTINGS,
     )?;
-    let motion =
-        terrain
-            .query(origin, 500.)?
-            .motion(40., std::f32::consts::FRAC_PI_2, Mode::Ground)?;
-    assert_eq!(motion.surface, Some(TerrainSurface::Grassland));
+    let q = terrain.query(origin, 500.)?;
+    let motion = q.motion(40., std::f32::consts::FRAC_PI_2, Mode::Ground)?;
+    assert_eq!(motion.surface, Some(Grassland));
     let next = origin.translated(motion.delta)?;
-    assert_eq!(next.tile(), east);
-    assert!((next.map()[0] - 30.).abs() < 1.);
-    let incomplete = Terrain::new([(west, Mesh::new(&[])?)], tables())?;
+    observe!(next.tile() => east, (next.map()[0] - 30.).abs() < 1.);
+    let incomplete = Terrain::new([(west, Mesh::new(&[])?)], SETTINGS)?;
     assert!(incomplete.query(origin, 500.).is_err());
     Ok(())
 }
 
 #[test]
 fn malformed_meshes_and_tables_fail_preparation() {
-    let mut group = rectangle(TerrainSurface::Grassland, [-100.; 2], [100.; 2], 0.);
+    let mut group = square(Grassland, 100., 0.);
     group.triangles[0][0] = 100;
     assert!(Mesh::new(&[group]).is_err());
-    let mut invalid = rectangle(TerrainSurface::Grassland, [-100.; 2], [100.; 2], 0.);
+    let mut invalid = square(Grassland, 100., 0.);
     invalid.surface = 16;
     assert!(Mesh::new(&[invalid]).is_err());
-    let mut invalid = tables();
+    let mut invalid = SETTINGS;
     invalid.ground_probe_half_extent = f32::INFINITY;
     assert!(invalid.validate().is_err());
 }

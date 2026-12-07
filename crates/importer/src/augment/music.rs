@@ -22,11 +22,8 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, stage: &Path) -> 
     )?;
 
     // The directory is not in ID order. In particular 103 precedes 48.
-    let directory = dol::slice(&exe, 0x801f_982c, (SONGS + 1) * 8)?;
-    ensure!(
-        dol::u16(directory, SONGS * 8)? == u16::MAX,
-        "unterminated music directory"
-    );
+    native!(directory = dol::slice(&exe, 0x801f_982c, (SONGS + 1) * 8)? =>
+        dol::u16(directory, SONGS * 8)? == u16::MAX, "unterminated music directory");
     let presets = dol::slice(&exe, 0x8021_08b0, SONGS)?;
     let mut ids = BTreeSet::new();
     let mut tracks = Vec::new();

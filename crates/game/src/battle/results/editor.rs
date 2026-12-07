@@ -43,8 +43,8 @@ impl Setup {
         actors: &'a [(ActorId, CharacterKey)],
         battle: &'a Battle,
         connected: &'a [bool; 4],
-    ) -> techniques::Context<'a> {
-        techniques::Context::Battle {
+    ) -> techniques::Combat<'a> {
+        techniques::Combat {
             battle,
             actors,
             connected,
@@ -59,17 +59,15 @@ impl Candidate {
         &'a self,
         connected: &'a [bool; 4],
         battle: &'a Battle,
-    ) -> Result<techniques::Page<'a>> {
+    ) -> Result<crate::menu::Roster<'a>> {
         let menu = self.editor().context("missing battle editor")?;
-        Ok(techniques::Page {
-            party: self.menu_party(),
-            session: &self.session,
-            data: &self.menus,
-            binding: &menu.drafts().arte_binding,
-            context: self
-                .setup
-                .menu_context(&self.party, &self.menu_actors, battle, connected),
-        })
+        let combat = self
+            .setup
+            .menu_context(&self.party, &self.menu_actors, battle, connected);
+        Ok(
+            crate::menu::Roster::formation(self.menu_party(), &self.session, false)
+                .editor(menu, Some(combat)),
+        )
     }
 
     pub fn command_script(&self) -> Option<&Frame> {
@@ -102,7 +100,6 @@ impl Candidate {
         Arc::new(Resources {
             scripts: self.script.catalog.clone(),
             session: self.session.clone(),
-            data: self.menus.clone(),
             files: Arc::new(Files::default()),
         })
     }
@@ -120,7 +117,7 @@ impl Candidate {
         page: Page,
         battle: &Battle,
         connected: [bool; 4],
-    ) -> Result<EditorVisit> {
+    ) -> Result<Visit> {
         let combat = battle.phase() == BattlePhase::Combat;
         let allowed = match page {
             Page::Tech => combat,
@@ -134,32 +131,12 @@ impl Candidate {
             "unavailable battle editor {}",
             page.screen()
         );
-        self.begin_menu(battle)?;
-        let party = self.menu_party.as_mut().context("missing battle roster")?;
-        match page {
-            Page::Equip | Page::Main => {
-                party.formation = self
-                    .menu_actors
-                    .iter()
-                    .map(|(_, member)| member.clone())
-                    .collect();
-            }
-            Page::Unison => crate::menu::unison::validate_formation(party)?,
-            Page::Tech => techniques::validate_formation(party)?,
-            _ => {}
-        }
+        let members = self.begin_menu(battle, page)?;
         let script = &mut self.script;
         let menu = &mut script.screen.as_mut().context("missing battle screen")?.0;
-        // Tech and Unison retain reserves in the draft, but an explicit
-        // member request must select an actor in this battle.
-        let members = if matches!(page, Page::Tech | Page::Unison) {
-            self.menu_actors.len()
-        } else {
-            party.formation.len()
-        };
         if requested && (!allowed || menu.character >= members) {
             menu.reject_battle_editor().context(EditorFault)?;
-            return Ok(EditorVisit {
+            return Ok(Visit {
                 closed: true,
                 ..Default::default()
             });
@@ -196,7 +173,7 @@ impl Candidate {
         connected: &[bool; 4],
         issuer: ActorId,
         input: (crate::field::FieldInput, Input),
-    ) -> Result<(EditorVisit, Option<Cast>)> {
+    ) -> Result<(Visit, Option<Cast>)> {
         let mut visit = self.editor_tick(page, battle, connected, Some(input))?;
         let cast = match visit.edit.take() {
             Some(techniques::Edit::BattleCast {
@@ -240,7 +217,7 @@ impl Candidate {
         battle: &Battle,
         connected: &[bool; 4],
         input: Option<(crate::field::FieldInput, Input)>,
-    ) -> Result<EditorVisit> {
+    ) -> Result<Visit> {
         let screen = self
             .script
             .screen

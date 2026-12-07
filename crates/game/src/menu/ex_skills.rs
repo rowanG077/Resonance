@@ -49,7 +49,7 @@ impl Menu {
 
     pub fn ex_skill_key(&self, handle: i32) -> Option<&Skill> {
         let index = usize::try_from(handle).ok()?.checked_sub(1)?;
-        let skills = &self.resources.as_ref()?.data.ex_skills.skills;
+        let skills = &self.resources.as_ref()?.session.rules.ex_skills.skills;
         skills.keys().nth(index)
     }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::TestApp;
 use std::collections::HashSet;
 
 fn app() -> (App, [Entity; 6]) {
@@ -60,13 +61,9 @@ fn hierarchy_edits_propagate_with_and_without_static_optimizations() {
         app.insert_resource(optimizations);
         update_and_check(&mut app);
 
-        app.world_mut()
-            .get_mut::<Transform>(root)
-            .unwrap()
-            .translation
-            .x += 5.;
+        app.edit_component::<Transform>(root).translation.x += 5.;
         update_and_check(&mut app);
-        app.world_mut().get_mut::<Transform>(leaf).unwrap().scale = Vec3::ZERO;
+        app.edit_component::<Transform>(leaf).scale = Vec3::ZERO;
         update_and_check(&mut app);
 
         app.world_mut().entity_mut(branch).insert(ChildOf(other));
@@ -85,13 +82,9 @@ fn hierarchy_edits_propagate_with_and_without_static_optimizations() {
         world.entity_mut(sibling).insert(GlobalTransform::IDENTITY);
         update_and_check(&mut app);
 
-        app.world_mut()
-            .spawn((Transform::from_xyz(1., 3., 5.), ChildOf(branch)));
+        app.spawn_node((Transform::from_xyz(1., 3., 5.), ChildOf(branch)));
         update_and_check(&mut app);
-        app.world_mut()
-            .get_mut::<Transform>(branch)
-            .unwrap()
-            .rotation = Quat::from_rotation_y(1.2);
+        app.edit_component::<Transform>(branch).rotation = Quat::from_rotation_y(1.2);
         update_and_check(&mut app);
     }
 }
@@ -112,14 +105,10 @@ fn animated_leaf_leaves_unchanged_branches_clean() {
     );
     app.update();
     app.update();
-    assert!(app.world().resource::<ChangedGlobals>().0.is_empty());
-    app.world_mut()
-        .get_mut::<Transform>(leaf)
-        .unwrap()
-        .translation
-        .x += 1.;
+    assert!(app.read_resource::<ChangedGlobals>().0.is_empty());
+    app.edit_component::<Transform>(leaf).translation.x += 1.;
     app.update();
-    let changed = &app.world().resource::<ChangedGlobals>().0;
+    let changed = &app.read_resource::<ChangedGlobals>().0;
     assert!(changed.contains(&leaf));
     for entity in [root, other, branch, sibling, standalone] {
         assert!(!changed.contains(&entity));
@@ -166,7 +155,7 @@ fn startup_and_affine_animation_keep_their_propagation_order() {
 #[test]
 fn integrated_affine_walk_matches_attachment_queries_and_releases_overrides() {
     use crate::sparse_animation::affine::{self, Helper, Locals, Pose};
-    use bevy::{ecs::system::RunSystemOnce, math::Affine3A};
+    use bevy::math::Affine3A;
 
     #[derive(Resource)]
     struct Frame(Option<u8>);
@@ -181,7 +170,7 @@ fn integrated_affine_walk_matches_attachment_queries_and_releases_overrides() {
             .insert_resource(Frame(None));
         // A child's translation boundary can reveal a base movement that its
         // parent's own offset cancels. The parent's GlobalTransform stays equal.
-        *app.world_mut().get_mut::<Transform>(root).unwrap() = Transform::IDENTITY;
+        *app.edit_component::<Transform>(root) = Transform::IDENTITY;
         app.add_systems(
             Update,
             move |frame: Res<Frame>,
@@ -216,23 +205,21 @@ fn integrated_affine_walk_matches_attachment_queries_and_releases_overrides() {
             },
         );
         for frame in [None, Some(0), Some(1), Some(2), None] {
-            app.world_mut().resource_mut::<Frame>().0 = frame;
+            app.edit_resource::<Frame>().0 = frame;
             app.update();
-            app.world_mut()
-                .run_system_once(move |helper: Helper, globals: Query<&GlobalTransform>| {
-                    let expected = helper.compute_global_transforms(entities).unwrap();
-                    for (entity, expected) in entities.into_iter().zip(expected) {
-                        assert!(
-                            globals
-                                .get(entity)
-                                .unwrap()
-                                .affine()
-                                .abs_diff_eq(expected.affine(), 0.0001),
-                            "incorrect integrated pose for {entity:?}, frame {frame:?}"
-                        );
-                    }
-                })
-                .unwrap();
+            app.run_once(move |helper: Helper, globals: Query<&GlobalTransform>| {
+                let expected = helper.compute_global_transforms(entities).unwrap();
+                for (entity, expected) in entities.into_iter().zip(expected) {
+                    assert!(
+                        globals
+                            .get(entity)
+                            .unwrap()
+                            .affine()
+                            .abs_diff_eq(expected.affine(), 0.0001),
+                        "incorrect integrated pose for {entity:?}, frame {frame:?}"
+                    );
+                }
+            });
             if frame.is_none() {
                 for entity in entities {
                     assert_pose(app.world(), entity);

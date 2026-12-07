@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 asset-schema-derive = { path = "../asset-schema-derive" }
 symphonia-constants = { workspace = true, features = ["serde"] }

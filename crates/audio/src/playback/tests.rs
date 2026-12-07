@@ -4,26 +4,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-struct Samples<I>(I);
-impl<I: Iterator<Item = f32>> Iterator for Samples<I> {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        self.0.next()
-    }
-}
-impl<I: Iterator<Item = f32> + Send + 'static> Source for Samples<I> {
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(2).unwrap()
-    }
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(SOURCE_RATE).unwrap()
-    }
-}
-
 impl Control {
-    fn samples(&self, input: impl Iterator<Item = f32> + Send + 'static) -> Handle {
-        self.play(false, move || Ok(Box::new(Samples(input))))
-            .unwrap()
+    fn samples(&self, input: impl Iterator<Item = [f32; 2]> + Send + 'static) -> Handle {
+        self.play(false, move || Ok(generated(input))).unwrap()
     }
 }
 impl Offline {
@@ -49,7 +32,7 @@ fn scheduled_sources_pause_resume_and_complete_on_consumed_frames() {
     let (control, mut output) = Offline::new();
     let handle = control
         .schedule(NativeFrame(2), false, || {
-            Ok(Box::new(Samples([1., 2., 3., 4., 5., 6.].into_iter())))
+            Ok(generated([[1., 2.], [3., 4.], [5., 6.]].into_iter()))
         })
         .unwrap();
     output.expect_samples([0., 0., 0., 0., 1., 2.]);
@@ -63,7 +46,7 @@ fn scheduled_sources_pause_resume_and_complete_on_consumed_frames() {
     assert!(!handle.empty()); // EOF has not been observed yet.
     output.next();
     assert!(handle.empty());
-    let next = control.samples(std::iter::repeat(8.));
+    let next = control.samples(std::iter::repeat([8.; 2]));
     assert_ne!(next.epoch, handle.epoch);
     handle.stop();
     output.next(); // finish prior frame
@@ -71,7 +54,7 @@ fn scheduled_sources_pause_resume_and_complete_on_consumed_frames() {
 
     next.stop();
     output.next();
-    let fast = control.samples((1..=12).map(|v| v as f32));
+    let fast = control.samples((1..=12).step_by(2).map(|v| [v as f32, (v + 1) as f32]));
     fast.set_transport(false, Speed::Double);
     output.expect_samples([2., 3.]);
     assert_eq!(fast.audible_frames(), 2);
@@ -95,7 +78,7 @@ fn slow_audio_rates_preserve_samples_clock_and_completion_across_block_boundarie
             let clock = Arc::new(Clock::new(SOURCE_RATE));
             clock.manual(NativeFrame(0));
             let (control, mut mixer) = Mixer::new(clock.clone());
-            let handle = control.samples((1..=6).flat_map(|i| [i as f32, -(i as f32)]));
+            let handle = control.samples((1..=6).map(|i| [i as f32, -(i as f32)]));
             handle.set_transport(false, speed);
             let mut rendered = 0;
             let mut output = vec![[0.; 2]; chunk];
@@ -129,7 +112,7 @@ fn slow_audio_rates_preserve_samples_clock_and_completion_across_block_boundarie
 #[test]
 fn fractional_audio_position_survives_pause_and_mid_sample_speed_changes() {
     let (control, mut output) = Offline::new();
-    let handle = control.samples((1..).step_by(2).flat_map(|i| [i as f32, -(i as f32)]));
+    let handle = control.samples((1..).step_by(2).map(|i| [i as f32, -(i as f32)]));
     handle.set_transport(false, Speed::Tenth);
     output.expect_samples([1., -1., 1., -1., 1., -1.]);
     handle.set_transport(true, Speed::Half);
@@ -162,6 +145,12 @@ fn wait_for(started: Instant, mut ready: impl FnMut() -> bool) {
 }
 
 impl Output {
+    pub(super) fn pair() -> (Arc<Self>, Control, Mixer) {
+        let clock = Arc::new(Clock::new(SOURCE_RATE));
+        let (control, mixer) = Mixer::new(clock.clone());
+        (Self::new(clock, 256), control, mixer)
+    }
+
     pub(super) fn start_identity(self: &Arc<Self>, mixer: Mixer) -> Worker {
         let worker = Worker::start(mixer, Box::new(Identity), self.clone()).unwrap();
         wait_for(Instant::now(), || self.ready());
@@ -217,10 +206,8 @@ fn worker_errors_keep_the_originating_backtrace_for_every_observer() {
         }
     }
     for observer in ["output", "request", "suspend"] {
-        let clock = Arc::new(Clock::new(SOURCE_RATE));
-        let output = Output::new(clock.clone(), 256);
-        let (control, mixer) = Mixer::new(clock);
-        let handle = control.samples(std::iter::repeat(0.5));
+        let (output, control, mixer) = Output::pair();
+        let handle = control.samples(std::iter::repeat([0.5; 2]));
         let origin = Arc::new(AtomicUsize::new(0));
         let mut worker =
             Some(Worker::start(mixer, Box::new(Fails(origin.clone())), output.clone()).unwrap());
@@ -253,10 +240,8 @@ fn worker_errors_keep_the_originating_backtrace_for_every_observer() {
 }
 #[test]
 fn worker_keeps_producing_without_control_thread_updates() {
-    let clock = Arc::new(Clock::new(SOURCE_RATE));
-    let ring = Output::new(clock.clone(), 256);
-    let (control, mixer) = Mixer::new(clock);
-    let _source = control.samples(std::iter::repeat_n(0.75, 32028 * 4));
+    let (ring, control, mixer) = Output::pair();
+    let _source = control.samples(std::iter::repeat_n([0.75; 2], 32028 * 2));
     let worker = ring.start_identity(mixer);
     let mut callback = Callback::new(ring.clone(), true);
     let mut samples = [f32::NAN; 512];
@@ -285,7 +270,7 @@ fn callback_recovers_from_underruns() {
     assert!(ring.check().is_ok());
 
     let (control, mixer) = Mixer::new(ring.clock.clone());
-    let _source = control.samples(std::iter::repeat(0.5));
+    let _source = control.samples(std::iter::repeat([0.5; 2]));
     let worker = ring.start_identity(mixer);
     callback.render(&mut samples, 2, Duration::ZERO, |s| s);
     assert_eq!(samples, [0.5; 1024]);
@@ -302,13 +287,12 @@ fn decoded_pcm_is_bounded_contiguous_and_reports_missing_content() {
     assert!(!pcm.needs_data());
     assert!(pcm.push(4, vec![9., 10.]).is_err());
     let mut source = pcm.source(false, 1.);
-    assert_eq!(source.next(), Some(1.));
-    assert_eq!(source.next(), Some(2.));
+    assert_eq!(source.next(), Some([1., 2.]));
     assert!(pcm.push(8, vec![9., 10.]).is_err());
     pcm.push(4, vec![9., 10.]).unwrap();
     pcm.finish();
     assert_eq!(
-        source.collect::<Vec<_>>(),
+        source.flatten().collect::<Vec<_>>(),
         vec![3., 4., 5., 6., 7., 8., 9., 10.]
     );
     assert_eq!(pcm.underruns(), 0);
@@ -316,14 +300,12 @@ fn decoded_pcm_is_bounded_contiguous_and_reports_missing_content() {
 
 #[test]
 fn replacing_output_replays_unheard_pcm_without_restarting_the_source() {
-    let clock = Arc::new(Clock::new(SOURCE_RATE));
-    let ring = Output::new(clock.clone(), 256);
-    let (control, mixer) = Mixer::new(clock.clone());
-    let handle = control.samples((0..2000).flat_map(|i| [i as f32 / 4000.; 2]));
+    let (ring, control, mixer) = Output::pair();
+    let handle = control.samples((0..2000).map(|i| [i as f32 / 4000.; 2]));
     let started = Instant::now();
     let worker = ring.start_identity(mixer);
     // The device has heard 100 frames; synthesis has already rendered ahead.
-    clock.manual(NativeFrame(100));
+    ring.clock.manual(NativeFrame(100));
     let rendered = handle.rendered_frames();
     assert!(rendered > 100);
     ring.device_error(false, true);

@@ -35,8 +35,7 @@ enum Change<'a> {
 }
 
 menu_api! {
-    equip::apply(position: usize, slot: usize, operation: [OPERATION]) -> Bool => |h| {
-        h.require_edit()?;
+    equip::apply(position: usize, slot: usize, operation: [OPERATION]) -> Bool => |h = editing()| {
         h.equipment_change(position, Change::Wear { slot, operation, commit: true })
     };
     equip::can_apply(position: usize, slot: usize, operation: [OPERATION]) -> Bool => |h| {
@@ -53,7 +52,7 @@ impl Host<'_> {
     fn equipment_change(&mut self, position: usize, change: Change<'_>) -> Reply {
         self.require_service(Service::Equip)?;
         let resources = self.menu.resources.as_ref().unwrap().clone();
-        let data = &resources.data;
+        let data = &resources.session.rules;
         let session = &resources.session;
         if let Change::Wear { slot, .. } = change {
             equipment::check_slot(session, self.menu.in_battle(), slot).script()?;
@@ -61,8 +60,8 @@ impl Host<'_> {
         let party = self.menu.party();
         let member = equipment::selected_member(party, position).script()?;
         let target = &party.members[member];
-        if let Some(crate::menu::techniques::Context::Battle { actors, .. }) = self.combat
-            && !actors.iter().any(|(_, key)| key == &target.character)
+        if let Some(combat) = self.combat
+            && combat.actor(&target.character).is_none()
         {
             return Err("equipment wearer is not in this battle".into());
         }
@@ -76,8 +75,7 @@ impl Host<'_> {
                 let allowed = !thrust || equipment::offers_thrust(session, target).script()?;
                 reject!(!allowed, "unavailable equipment optimization");
                 let menu = self.stage_service(Service::Equip)?;
-                menu.party_mut()
-                    .optimize_equipment(session, data, member, thrust)
+                menu.party_mut().optimize_equipment(session, member, thrust)
             }
             Change::Wear {
                 slot,
@@ -132,12 +130,13 @@ mod tests {
     }
 
     fn equip_menu(catalog: Arc<Catalog>) -> anyhow::Result<Menu> {
-        let (session, mut data, mut party) = fixture();
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         // Sort by attack reverses the alphabetical list and changes the preview.
         data.items.get_mut(&item(2)).unwrap().equipment_stats[0] = 77;
         party.members[1].hp = 0;
         party.items = [(item(1), 1), (item(2), 1)].into();
-        let mut menu = field_menu(Page::Equip, (session, data, party), Some(catalog));
+        let mut menu = field_menu(Page::Equip, (session, party), Some(catalog));
         menu.prime_page()?;
         Ok(menu)
     }

@@ -1,19 +1,12 @@
 //! Held GPU captures and diagnostic sidecars for native replay scenarios.
 use super::*;
-use bevy::{
-    render::view::screenshot::{Screenshot, ScreenshotCaptured},
-    time::TimeUpdateStrategy,
-};
-use std::{sync::atomic::AtomicU32, thread};
+use crate::screenshot::{Delivery, Writes};
+use bevy::{render::view::screenshot::Screenshot, time::TimeUpdateStrategy};
+use std::thread;
 
 /// Checkpoint replays can continue through Game Over after retiring the field.
 /// Those owners require the same held readback as a live field checkpoint.
-pub(super) fn screenshot_held(
-    app: &mut App,
-    path: PathBuf,
-    failed: Arc<AtomicBool>,
-    written: Arc<AtomicU32>,
-) -> Result<()> {
+pub(super) fn screenshot_held(app: &mut App, path: PathBuf, writes: &Arc<Writes>) -> Result<()> {
     let fixed_battle = app
         .world()
         .get_resource::<battle::Owner>()
@@ -65,8 +58,7 @@ pub(super) fn screenshot_held(
     }
     let fixed_scene = crate::saves::recording_scene(app.world())?;
     let completed = Arc::new(AtomicBool::new(false));
-    let captured = completed.clone();
-    let failure = failed.clone();
+
     let framebuffer = app.world().resource::<Framebuffer>().0.clone();
     let secondary = super::secondary_motion::diagnostic(app.world_mut());
     let shadows = field_view::shadow_diagnostic(app.world_mut());
@@ -76,8 +68,7 @@ pub(super) fn screenshot_held(
             diagnostic_dialogue(&field.dialogue, &field.events.world.dialogue);
         serde_json::json!({"tick":field.events.tick(),"input_enabled":field.events.world.input_enabled,
             "checkpoint":field.checkpoint().ok(), "restored_checkpoint":session.restored_checkpoint,
-            "output_stage":app.world().resource::<display::OutputStage>(),
-            "talking":field.talking, "state_tick_locked":true,
+            "talking":field.talking,
             "battle":fixed_battle.as_ref(),
             "secondary_chains":secondary,
             "contact_shadows":shadows,
@@ -89,9 +80,8 @@ pub(super) fn screenshot_held(
             "save_points":field_view::save_point_diagnostic(app.world()),
             "fade":format!("{:?}",field.events.world.fade),
             "dialogue":dialogue, "retained_dialogue":retained_dialogue})
-    });
+    }).unwrap_or_else(|| serde_json::json!({}));
     {
-        let metadata = metadata.get_or_insert_with(|| serde_json::json!({}));
         metadata["scene"] = fixed_scene.clone();
         if let Some(viewport) = super::menu_scene::diagnostic(app.world()) {
             metadata["menu_viewport"] = viewport;
@@ -102,22 +92,15 @@ pub(super) fn screenshot_held(
         metadata["output_stage"] =
             serde_json::to_value(app.world().resource::<display::OutputStage>())?;
     }
+    let delivery = Delivery::Held(writes.clone(), completed.clone(), metadata);
     app.world_mut()
         .spawn(Screenshot(framebuffer))
-        .observe(move |event: On<ScreenshotCaptured>| {
-            if let Err(error) = crate::screenshot::write(&event.image, &path, metadata.as_ref()) {
-                error!("New Game screenshot failed: {error:#}");
-                failed.store(true, Ordering::Release);
-            } else {
-                written.fetch_add(1, Ordering::Release);
-                captured.store(true, Ordering::Release);
-            }
-        });
+        .observe(delivery.to(path));
     {
         let began = Instant::now();
         while !completed.load(Ordering::Acquire) {
             anyhow::ensure!(
-                began.elapsed() < Duration::from_secs(10) && !failure.load(Ordering::Acquire),
+                began.elapsed() < Duration::from_secs(10) && !writes.failed.load(Ordering::Acquire),
                 "checkpoint readback failed"
             );
             app.update();
@@ -126,7 +109,7 @@ pub(super) fn screenshot_held(
                 fixed_tick.is_none_or(|tick| app
                     .world()
                     .get_resource::<new_game::Session>()
-                    .is_some_and(|session| session.is_field() && session.events().tick() == tick)),
+                    .is_some_and(|session| session.is_field() && session.events.tick() == tick)),
                 "field checkpoint advanced gameplay during readback"
             );
             anyhow::ensure!(
@@ -220,8 +203,7 @@ mod dialogue_capture_tests {
 
         step_requests(&mut world, &mut players, true, false).unwrap();
         let (displayed, retained) = diagnostic_dialogue(&players, &world.dialogue);
-        assert_eq!(displayed, ["Okay!"]);
-        assert_eq!(retained[0]["displayed"], true);
+        resonance_content::observe!(displayed => ["Okay!"], retained[0]["displayed"] => true);
         // Confirmation draws once, followed by hidden updates while
         // the player text and operation remain retained until retirement.
         for _ in 0..3 {
@@ -258,14 +240,9 @@ mod dialogue_capture_tests {
             }
             step_requests(&mut world, &mut players, false, false).unwrap();
         }
-        assert!(
-            players
-                .values()
-                .all(|p| p.fully_revealed() && p.accepts_input())
-        );
-        assert_eq!(
-            diagnostic_dialogue(&players, &world.dialogue).0,
-            ["Still open", "Closing"]
+        resonance_content::observe!(
+            players.values().all(|p| p.fully_revealed() && p.accepts_input()),
+            diagnostic_dialogue(&players, &world.dialogue).0 => ["Still open", "Closing"],
         );
         step_requests(&mut world, &mut players, true, false).unwrap();
         assert_eq!(

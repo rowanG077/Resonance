@@ -1,7 +1,8 @@
-use super::{AnimatedPose, Clock, ModelFrame, ModelMaterial, Playback, secondary};
+use super::{AnimatedPose, ModelFrame, ModelMaterial, MotionClock, Playback, Pose, secondary};
 use crate::ActorId;
 use crate::ResourceId;
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{
     animation::{Matrix, Motion, Skeleton, multiply},
     secondary_motion::{Chain, Simulation},
@@ -50,23 +51,9 @@ pub struct WeaponLayerDefinition {
     pub texture_animation: Option<WeaponTextureAnimation>,
 }
 
-#[derive(Debug, Clone)]
-pub enum WeaponTextureAnimation {
-    /// An independent offset, measured in thousandths of one UV repeat.
-    Scroll {
-        texture: usize,
-        initial: [i16; 2],
-        step: [i16; 2],
-    },
-    Atlas {
-        texture: usize,
-        rows: u8,
-        ticks_per_frame: u16,
-        order: Vec<u8>,
-    },
-}
+pub use resonance_content::battle_model::AttachmentTextureAnimation as WeaponTextureAnimation;
 
-const UV_REPEAT: i16 = 1000;
+pub use resonance_content::battle_model::WeaponTextureFrame;
 
 pub use resonance_content::battle_action::WeaponSlot;
 
@@ -138,61 +125,40 @@ impl WeaponDefinition {
 
     /// Extra body artwork has no equipment slot and may share the actor root.
     pub fn body(attachment: Option<u16>, layers: Vec<WeaponLayerDefinition>) -> Result<Self> {
-        ensure!(
+        requirements!("body component requires mapped playback" =>
             layers
                 .iter()
-                .all(|layer| matches!(layer.playback, WeaponPlayback::Body { .. })),
-            "body component requires mapped playback"
+                .all(|layer| matches!(layer.playback, WeaponPlayback::Body { .. }))
         );
         Self::build(None, attachment, layers, Vec::new())
     }
 
+    pub(super) fn validate_slots(definitions: &[Arc<Self>]) -> Result<()> {
+        let mut slots = std::collections::BTreeSet::new();
+        requirements!("duplicate weapon instance slot" =>
+            definitions.iter().all(|weapon| slots.insert(weapon.slot))
+        );
+        Ok(())
+    }
+
     fn validate(&self) -> Result<()> {
         let primary = self.layers.first().context("weapon has no visual layers")?;
-        ensure!(
-            self.links
-                .iter()
-                .flatten()
-                .all(|&bone| usize::from(bone) < primary.skeleton.bones.len()),
-            "invalid weapon rope binding"
+        let bones = primary.skeleton.bones.len();
+        requirements!("invalid weapon rope binding" =>
+            self.links.iter().flatten().all(|&bone| usize::from(bone) < bones)
         );
         let mut resources = std::collections::BTreeSet::new();
         for layer in &self.layers {
-            ensure!(
-                resources.insert(layer.resource),
-                "duplicate weapon layer resource"
-            );
+            requirements!("duplicate weapon layer resource" => resources.insert(layer.resource));
             for chain in &layer.secondary_motion {
                 chain.validate(layer.skeleton.bones.len())?;
             }
-            match &layer.texture_animation {
-                Some(WeaponTextureAnimation::Scroll { initial, step, .. }) => ensure!(
-                    initial
-                        .iter()
-                        .all(|&value| value > -UV_REPEAT && value < UV_REPEAT)
-                        && step
-                            .iter()
-                            .all(|&value| (-UV_REPEAT..=UV_REPEAT).contains(&value)),
-                    "invalid weapon texture scroll"
-                ),
-                Some(WeaponTextureAnimation::Atlas {
-                    rows,
-                    ticks_per_frame,
-                    order,
-                    ..
-                }) => ensure!(
-                    *rows > 0
-                        && *ticks_per_frame > 0
-                        && !order.is_empty()
-                        && order.iter().all(|row| row < rows),
-                    "invalid weapon texture atlas"
-                ),
-                None => {}
+            if let Some(texture) = &layer.texture_animation {
+                texture.validate()?;
             }
             if let WeaponPlayback::Owner { fallback, .. } = layer.playback {
-                ensure!(
-                    layer.motions.contains_key(&fallback),
-                    "missing fallback weapon motion"
+                requirements!("missing fallback weapon motion" =>
+                    layer.motions.contains_key(&fallback)
                 );
             }
             if let Some(initial) = layer.playback.initial() {
@@ -200,7 +166,7 @@ impl WeaponDefinition {
                     .motions
                     .get(&initial.clip)
                     .context("missing initial weapon motion")?;
-                Clock::new(initial, motion.duration_frames, 0)?;
+                MotionClock::new(initial, motion.duration_frames, 0)?;
             }
         }
         Ok(())
@@ -222,69 +188,28 @@ impl WeaponAttachment {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct WeaponTextureFrame {
-    pub texture: usize,
-    pub offset: [f32; 2],
-    /// Unwrapped milli-UV position for scrolling layers. Atlas frames have no travel.
-    pub scroll_position: Option<[i64; 2]>,
-}
-
-impl WeaponTextureAnimation {
-    fn sample(&self, age: u64) -> WeaponTextureFrame {
-        let (texture, offset, scroll_position) = match *self {
-            Self::Scroll {
-                texture,
-                initial,
-                step,
-            } => {
-                // Keep texture scrolling while the weapon pose is held.
-                let position = std::array::from_fn(|i| {
-                    i64::from(initial[i]) + age as i64 * i64::from(step[i])
-                });
-                let offset = position
-                    .map(|value| (value % i64::from(UV_REPEAT)) as f32 / f32::from(UV_REPEAT));
-                (texture, offset, Some(position))
-            }
-            Self::Atlas {
-                texture,
-                rows,
-                ticks_per_frame,
-                ref order,
-            } => {
-                let frame = age / u64::from(ticks_per_frame);
-                let row = order[(frame % order.len() as u64) as usize];
-                (texture, [0., f32::from(row) / f32::from(rows)], None)
-            }
-        };
-        WeaponTextureFrame {
-            texture,
-            offset,
-            scroll_position,
-        }
-    }
-}
-
 state_record! {
     #[derive(Debug, Clone, PartialEq)]
     pub struct WeaponFrame {
         // Placement, palette and visibility come from the first ordinary step.
-        fn pending(owner: ActorId, definition: &WeaponDefinition, index: usize) -> Self {}
+        pub(super) fn pending(
+            owner: ActorId, slot: Option<WeaponSlot>, resource: ResourceId,
+        ) -> Self {}
 
-        /// A normal-attack visibility change can reach the mesh on a different update than its effects.
+        /// A normal attack can change mesh visibility on a different update from its effects.
         pub normal_draw_override: Option<bool>,
         pub owner: ActorId = owner,
-        pub slot: Option<WeaponSlot> = definition.slot,
+        pub slot: Option<WeaponSlot> = slot,
         pub attachment: Option<WeaponAttachment>,
         pub visible: bool,
         pub tint: [u8; 4],
         pub material: ModelMaterial,
-        pub resource: ResourceId = definition.layers[index].resource,
+        pub resource: ResourceId = resource,
         pub clip: Option<u16>,
         pub frame: f32,
         pub world: Matrix,
         pub bones: Arc<resonance_content::animation::pose::Palette>,
-        pub links: Vec<[u16; 2]> = if index == 0 { definition.links.clone() } else { Vec::new() },
+        pub links: Vec<[u16; 2]>,
         pub texture: Option<WeaponTextureFrame>,
     }
 }
@@ -298,7 +223,7 @@ impl WeaponFrame {
 
 #[derive(Debug, Clone)]
 struct Layer {
-    animation: Option<(u16, AnimatedPose)>,
+    animation: Option<AnimatedPose>,
     action_pose: bool,
     secondary: Vec<Simulation>,
     shown: WeaponFrame,
@@ -315,20 +240,23 @@ state_record! {
                 "invalid weapon attachment bone"
             );
             let mut layers = Vec::new();
-            for (index, layer) in definition.layers.iter().enumerate() {
+            for layer in &definition.layers {
                 let animation = if let Some(initial) = layer.playback.initial() {
                     let mut pose = layer.pose(initial)?;
                     pose.linked_body = matches!(layer.playback, WeaponPlayback::Body { .. });
-                    Some((initial.clip, pose))
+                    Some(pose)
                 } else {
                     None
                 };
                 layers.push(Layer {
                     action_pose: false,
                     secondary: vec![Simulation::default(); layer.secondary_motion.len()],
-                    shown: WeaponFrame::pending(owner.actor, &definition, index),
+                    shown: WeaponFrame::pending(owner.actor, definition.slot, layer.resource),
                     animation,
                 });
+            }
+            if let Some(primary) = layers.first_mut() {
+                primary.shown.links.clone_from(&definition.links);
             }
             let visible = definition.initially_visible;
         }
@@ -346,7 +274,9 @@ state_record! {
     }
 }
 
-pub(super) struct PreparedPlay(Vec<Option<(u16, Clock)>>);
+/// Only mapped layers receive new clocks. Stage all writes together so
+/// independent weapons and decorations allocate no pending operations.
+pub(super) type LayerClock = (usize, usize, MotionClock);
 
 #[derive(Clone, Copy)]
 pub(super) enum Tracks {
@@ -360,30 +290,6 @@ pub(super) enum Tracks {
     Release,
     /// The first cinematic sample holds the body but advances its linked layers.
     Cinematic,
-}
-
-/// Scene time drives body layers directly and mapped weapons proportionally.
-#[derive(Clone, Copy)]
-pub(super) enum PoseStep {
-    Clock(bool),
-    Scene {
-        sample: super::ModelSample,
-        duration: f32,
-    },
-}
-
-impl PoseStep {
-    fn apply(
-        self,
-        animation: &mut AnimatedPose,
-        skeleton: &Skeleton,
-        motion: &Motion,
-    ) -> Result<()> {
-        match self {
-            Self::Clock(advance) => animation.visit(skeleton, motion, None, advance).map(|_| ()),
-            Self::Scene { sample, .. } => sample.apply(animation, skeleton, motion, None),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -400,58 +306,42 @@ impl WeaponLayerDefinition {
         )
     }
 
-    fn mapped_clock(
-        &self,
-        body: Playback,
-        duration: f32,
-        blend: u8,
-    ) -> Result<Option<(u16, Clock)>> {
-        let (clip, frame, end) = match self.playback {
+    fn mapped_clock(&self, slot: u16, duration: f32, pose: Pose) -> Result<Option<MotionClock>> {
+        let clock = match self.playback {
             WeaponPlayback::Body { offset, .. } => {
-                let clip = body
-                    .clip
+                let clip = slot
                     .checked_add(offset)
                     .context("body component clip overflow")?;
                 let motion = self
                     .motions
                     .get(&clip)
                     .context("missing body component action motion")?;
-                (clip, body.frame, motion.duration_frames)
+                MotionClock::selected(clip, motion.duration_frames, pose)?
             }
             WeaponPlayback::Owner {
                 offset, fallback, ..
             } => {
                 // Optional string clips with no playable interval use the authored fallback.
-                let mapped = body.clip.checked_add(offset).filter(|clip| {
+                let mapped = slot.checked_add(offset).filter(|clip| {
                     self.motions
                         .get(clip)
                         .is_some_and(|motion| Playback::valid_duration(motion.duration_frames))
                 });
                 let clip = mapped.unwrap_or(fallback);
                 let end = self.motions[&clip].duration_frames;
-                // The owner validated this playback before staging its attachments.
-                let frame = if mapped.is_some() {
-                    body.frame / duration * end
+                let mut play = Playback::from_pose(clip, pose);
+                play.frame = if mapped.is_some() {
+                    pose.frame / duration * end
                 } else {
                     0.
                 };
-                (clip, frame, end)
+                let mut clock = MotionClock::new(play, end, pose.blend)?;
+                clock.loop_start = 0.;
+                clock
             }
             _ => return Ok(None),
         };
-        let mut clock = Clock::new(
-            Playback {
-                clip,
-                frame,
-                ..body
-            },
-            end,
-            blend,
-        )?;
-        if matches!(self.playback, WeaponPlayback::Owner { .. }) {
-            clock.loop_start = 0.;
-        }
-        Ok(Some((clip, clock)))
+        Ok(Some(clock))
     }
 }
 
@@ -466,19 +356,13 @@ impl Weapon {
             .motions
             .get(&clip)
             .context("unprepared carried motion")?;
-        let playback = Playback {
-            clip,
-            frame: 0.,
-            rate,
-            repeat,
-        };
-        if let Some((current, animation)) = &mut self.layers[0].animation {
-            animation.start(Clock::new(playback, motion.duration_frames, 0)?);
-            *current = clip;
+        let playback = Playback::new(clip, 0., rate, repeat);
+        if let Some(animation) = &mut self.layers[0].animation {
+            animation.start(MotionClock::new(playback, motion.duration_frames, 0)?);
         } else {
             let mut animation = definition.pose(playback)?;
             animation.pending_sample = true;
-            self.layers[0].animation = Some((clip, animation));
+            self.layers[0].animation = Some(animation);
         }
         self.layers[0].action_pose = true;
         Ok(())
@@ -500,20 +384,19 @@ impl Weapon {
                 .motions
                 .get(&clip)
                 .context("unprepared secondary ready clip")?;
-            let mut clock = Clock::new(Playback::from_pose(clip, pose), motion.duration_frames, 0)?;
-            ensure!(
-                pose.loop_start.is_finite() && (0.0..=clock.end).contains(&pose.loop_start),
-                "invalid secondary ready loop origin"
+            let mut clock =
+                MotionClock::new(Playback::from_pose(clip, pose), motion.duration_frames, 0)?;
+            requirements!("invalid secondary ready loop origin" =>
+                pose.loop_start.is_finite(), (0.0..=clock.end).contains(&pose.loop_start)
             );
             clock.loop_start = pose.loop_start;
             for _ in 0..elapsed_updates {
                 clock.step();
             }
-            let (current, animation) = layer
+            let animation = layer
                 .animation
                 .as_mut()
                 .context("missing secondary track")?;
-            *current = clip;
             animation.start(clock);
             animation.sample(&definition.skeleton, motion, 1., false, None)?;
             animation.pending_sample = true;
@@ -522,15 +405,12 @@ impl Weapon {
     }
 
     pub(super) fn set_animation_rate(&mut self, rate: f32) -> Result<()> {
-        ensure!(
-            rate.is_finite() && rate > 0.,
-            "invalid carried animation rate"
-        );
-        ensure!(
-            matches!(self.definition.layers[0].playback, WeaponPlayback::Local(_)),
-            "carried animation requires an independent track"
-        );
-        let (_, animation) = self.layers[0]
+        requirements! {
+            "invalid carried animation rate" => rate.is_finite(), rate > 0.;
+            "carried animation requires an independent track" =>
+                matches!(self.definition.layers[0].playback, WeaponPlayback::Local(_));
+        }
+        let animation = self.layers[0]
             .animation
             .as_mut()
             .context("unprepared carried animation")?;
@@ -544,6 +424,12 @@ impl Weapon {
     pub(super) fn frames(&self) -> impl Iterator<Item = &WeaponFrame> {
         self.layers.iter().map(|layer| &layer.shown)
     }
+    pub(super) fn publish_visibility(&mut self, visible: bool) {
+        for layer in &mut self.layers {
+            layer.shown.visible = visible;
+        }
+    }
+
     pub(super) fn frames_mut(&mut self) -> impl Iterator<Item = &mut WeaponFrame> {
         self.layers.iter_mut().map(|layer| &mut layer.shown)
     }
@@ -551,7 +437,7 @@ impl Weapon {
     pub(super) fn body_poses(&mut self) -> impl Iterator<Item = &mut AnimatedPose> {
         self.layers
             .iter_mut()
-            .filter_map(|layer| layer.animation.as_mut().map(|(_, pose)| pose))
+            .filter_map(|layer| layer.animation.as_mut())
             .filter(|pose| pose.linked_body)
     }
 
@@ -576,7 +462,7 @@ impl Weapon {
     /// Sample skeletal animation without updating texture or secondary-motion clocks.
     pub(super) fn visit_tracks(&mut self, tracks: Tracks) -> Result<()> {
         for (layer, definition) in self.layers.iter_mut().zip(&self.definition.layers) {
-            let Some((clip, animation)) = &mut layer.animation else {
+            let Some(animation) = &mut layer.animation else {
                 continue;
             };
             let advance = match tracks {
@@ -588,7 +474,7 @@ impl Weapon {
             };
             animation.visit(
                 &definition.skeleton,
-                &definition.motions[clip],
+                &definition.motions[&animation.clock.clip],
                 None,
                 advance,
             )?;
@@ -617,12 +503,12 @@ impl Weapon {
             return Ok(next);
         }
         let mut next = Self::new(definition, owner)?;
-        next.apply_play(next.prepare_play(body, duration, 0)?, false);
+        next.play(body, duration)?;
         for (layer, definition) in next.layers.iter_mut().zip(&next.definition.layers) {
-            if let Some((clip, animation)) = &mut layer.animation {
+            if let Some(animation) = &mut layer.animation {
                 animation.sample(
                     &definition.skeleton,
-                    &definition.motions[clip],
+                    &definition.motions[&animation.clock.clip],
                     1.,
                     false,
                     None,
@@ -645,54 +531,52 @@ impl Weapon {
         Ok(next)
     }
 
-    #[cfg(test)]
-    pub fn play(&mut self, body: Playback, duration: f32, blend: u8) -> Result<()> {
-        let prepared = self.prepare_play(body, duration, blend)?;
-        self.apply_play(prepared, false);
+    fn play(&mut self, body: Playback, duration: f32) -> Result<()> {
+        let weapons = std::slice::from_mut(self);
+        let pose = Pose::new(body.frame, body.rate, body.repeat, 0);
+        let clocks = Self::stage(weapons, body.clip, duration, pose)?;
+        Self::apply(weapons, clocks, false);
         Ok(())
     }
 
-    pub(super) fn prepare_play(
-        &self,
-        body: Playback,
+    pub(super) fn stage(
+        weapons: &[Self],
+        slot: u16,
         duration: f32,
-        blend: u8,
-    ) -> Result<PreparedPlay> {
-        self.definition
-            .layers
-            .iter()
-            .map(|layer| layer.mapped_clock(body, duration, blend))
-            .collect::<Result<Vec<_>>>()
-            .map(PreparedPlay)
+        pose: Pose,
+    ) -> Result<Vec<LayerClock>> {
+        let mut clocks = Vec::new();
+        for (weapon, rig) in weapons.iter().enumerate() {
+            for (layer, definition) in rig.definition.layers.iter().enumerate() {
+                if let Some(clock) = definition.mapped_clock(slot, duration, pose)? {
+                    clocks.push((weapon, layer, clock));
+                }
+            }
+        }
+        Ok(clocks)
     }
 
-    pub(super) fn apply_play(&mut self, prepared: PreparedPlay, from_current: bool) {
-        for (layer, prepared) in self.layers.iter_mut().zip(prepared.0) {
-            if let (Some((current, animation)), Some((clip, clock))) =
-                (&mut layer.animation, prepared)
-            {
+    pub(super) fn apply(weapons: &mut [Self], clocks: Vec<LayerClock>, from_current: bool) {
+        for (weapon, layer, clock) in clocks {
+            if let Some(animation) = &mut weapons[weapon].layers[layer].animation {
                 animation.start_blend(clock, from_current);
-                *current = clip;
             }
         }
     }
 
     pub fn step(&mut self, owner: &ModelFrame, advance: bool) -> Result<()> {
-        self.step_with_clocks(owner, advance, advance, PoseStep::Clock(advance), [0.; 3])
+        self.present(owner, super::DrawClocks::together(advance), [0.; 3])
     }
 
-    pub(super) fn step_with_clocks(
+    pub(super) fn present(
         &mut self,
         owner: &ModelFrame,
-        advance: bool,
-        carried_advance: bool,
-        body_step: PoseStep,
+        clocks: super::DrawClocks,
         draw_offset: [f32; 3],
     ) -> Result<()> {
+        let advance = clocks.effects;
         if !self.enabled {
-            for layer in &mut self.layers {
-                layer.shown.visible = false;
-            }
+            self.publish_visibility(false);
             return Ok(());
         }
         self.texture_age += u64::from(advance);
@@ -710,56 +594,53 @@ impl Weapon {
             layer.shown.texture = definition
                 .texture_animation
                 .as_ref()
-                .map(|animation| animation.sample(self.texture_age));
-            let animation = if let Some((clip, animation)) = &mut layer.animation {
-                let motion = &definition.motions[clip];
-                let step = match (definition.playback, body_step) {
-                    (WeaponPlayback::Body { .. }, _) => body_step,
-                    (
-                        WeaponPlayback::Owner { offset, .. },
-                        PoseStep::Scene {
-                            mut sample,
-                            duration,
-                        },
-                    ) => {
-                        if sample.clip.checked_add(offset) == Some(*clip) {
+                .map(|animation| animation.sample(self.texture_age, 0.));
+            let animation = if let Some(animation) = &mut layer.animation {
+                let motion = &definition.motions[&animation.clock.clip];
+                let skeleton = &definition.skeleton;
+                // Scene time drives body layers directly and mapped weapons proportionally.
+                match (definition.playback, clocks.scene) {
+                    (WeaponPlayback::Body { .. }, Some((sample, _))) => {
+                        sample.apply(animation, skeleton, motion, None)?;
+                    }
+                    (WeaponPlayback::Owner { offset, .. }, Some((mut sample, duration))) => {
+                        if sample.clip.checked_add(offset) == Some(animation.clock.clip) {
                             sample.frame = sample.frame / duration * motion.duration_frames;
-                            PoseStep::Scene { sample, duration }
+                            sample.apply(animation, skeleton, motion, None)?;
                         } else {
                             // A fallback keeps its own phase but follows scene controls.
                             animation.clock.stopped = false;
                             animation.clock.rate = sample.rate;
                             animation.clock.repeat = sample.repeat;
-                            PoseStep::Clock(advance)
+                            animation.visit(skeleton, motion, None, advance)?;
                         }
                     }
-                    _ if layer.action_pose => PoseStep::Clock(carried_advance),
-                    _ => PoseStep::Clock(advance),
-                };
-                step.apply(animation, &definition.skeleton, motion)?;
-                layer.shown.clip = Some(*clip);
+                    _ => {
+                        let tick = if animation.linked_body {
+                            clocks.pose
+                        } else if layer.action_pose {
+                            clocks.carried
+                        } else {
+                            advance
+                        };
+                        animation.visit(skeleton, motion, None, tick)?;
+                    }
+                }
+                layer.shown.clip = Some(animation.clock.clip);
                 layer.shown.frame = animation.clock.frame;
                 Some(&*animation)
             } else {
                 None
             };
-            let mut bones = AnimatedPose::palette(&definition.skeleton, animation)?;
-            if !layer.secondary.is_empty() {
-                secondary::apply(
-                    &definition.secondary_motion,
-                    &mut layer.secondary,
-                    &mut bones,
-                    secondary::Placement {
-                        world: secondary_world,
-                        // Equipped joint directions are measured in world coordinates.
-                        rotation: secondary::Rotation::Equipment,
-                        acceleration: glam::Vec3::ZERO,
-                    },
-                    advance,
-                    None,
-                )?;
-            }
-            layer.shown.bones = Arc::new(bones);
+            // Equipped joint directions are measured in world coordinates.
+            layer.shown.bones = Arc::new(AnimatedPose::palette(
+                &definition.skeleton,
+                animation,
+                &definition.secondary_motion,
+                &mut layer.secondary,
+                secondary::Placement::attachment(secondary_world, secondary::Rotation::Equipment),
+                advance,
+            )?);
             layer.shown.world = world;
             layer.shown.attachment = attachment;
             layer.shown.visible = owner.visible && self.visible;
@@ -784,8 +665,9 @@ impl Weapon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::tests::{linear_track, playback, translated, weapon_layer};
+    use crate::model::tests::{linear_track, translated, weapon_layer};
     use resonance_content::animation::Transform;
+    use resonance_content::{observe, scenarios};
 
     fn owner() -> ModelFrame {
         ModelFrame {
@@ -817,6 +699,19 @@ mod tests {
         WeaponDefinition::new(WeaponSlot(0), 0, vec![layer], vec![]).unwrap()
     }
 
+    /// Observe every layer in draw order, including whether the renderer
+    /// should interpolate its UVs as a signed scroll.
+    fn offsets(weapon: &Weapon, scrolling: bool) -> Vec<(usize, [f32; 2])> {
+        weapon
+            .frames()
+            .map(|frame| {
+                let channel = frame.texture.expect("textured weapon layer");
+                assert_eq!(channel.scroll_position.is_some(), scrolling);
+                (channel.texture, channel.offset)
+            })
+            .collect()
+    }
+
     fn textured(animations: [WeaponTextureAnimation; 3]) -> Result<Arc<WeaponDefinition>> {
         let mut weapon = definition();
         let base = weapon.layers.remove(0);
@@ -833,11 +728,11 @@ mod tests {
 
     #[test]
     fn static_owner_mapping_uses_the_linked_weapons_fallback() -> Result<()> {
-        let mut layer = definition().layers.remove(0);
-        Arc::make_mut(layer.motions.get_mut(&90).unwrap()).duration_frames = 0.;
-        let definition = WeaponDefinition::new(WeaponSlot(0), 0, vec![layer], vec![])?;
+        let mut definition = definition();
+        Arc::make_mut(definition.layers[0].motions.get_mut(&90).unwrap()).duration_frames = 0.;
+        definition.validate()?;
         let mut weapon = Weapon::new(Arc::new(definition), &owner())?;
-        weapon.play(playback(30, 2., 1., true), 10., 0)?;
+        weapon.play(Playback::new(30, 2., 1., true), 10.)?;
         weapon.step(&owner(), true)?;
         assert_eq!(weapon.frames().next().unwrap().clip, Some(60));
         Ok(())
@@ -850,21 +745,13 @@ mod tests {
         body.weapon_motion_slots.insert(111, 30);
         body.weapons.push(Arc::new(definition()));
         let actor = crate::tests::actor(crate::Side::Party);
-        let mut model = crate::model::Model::new(Arc::new(body), ActorId(0), &actor)?;
-        model.play(
-            crate::MotionBinding {
-                model: ResourceId(10),
-                clip: 111,
-            },
-            2.,
-            0.5,
-            false,
-            0,
-        )?;
-        assert_eq!(model.bound_clip, 111);
+        let motion = body.binding(111);
+        let mut model = body.bind_actor(&actor)?;
+        model.play(motion, crate::Pose::new(2., 0.5, false, 0))?;
+        assert_eq!(model.animation.clock.clip, 111);
         let verify = |weapon: &Weapon| {
-            let (clip, animation) = weapon.layers[0].animation.as_ref().unwrap();
-            assert_eq!((*clip, animation.clock.frame), (90, 4.));
+            let clock = &weapon.layers[0].animation.as_ref().unwrap().clock;
+            assert_eq!((clock.clip, clock.frame), (90, 4.));
         };
         verify(&model.weapons[0]);
         verify(&model.prepare_weapons(&[Arc::new(definition())])?[0]);
@@ -905,31 +792,27 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn initially_hidden_attachment_stays_hidden_until_explicitly_shown() -> Result<()> {
-        let owner = owner();
-        let visible = Weapon::new(Arc::new(definition()), &owner)?;
-        assert!(visible.frames().all(|frame| frame.visible));
-        let mut definition = definition();
-        definition.initially_visible = false;
-        let mut hidden = Weapon::new(Arc::new(definition), &owner)?;
-        assert!(hidden.frames().all(|frame| !frame.visible));
-        hidden.step(&owner, true)?;
-        assert!(hidden.frames().all(|frame| !frame.visible));
-        hidden.visible = true;
-        hidden.step(&owner, false)?;
-        assert!(hidden.frames().all(|frame| frame.visible));
-        Ok(())
+    scenarios! {
+        initially_hidden_attachment_stays_hidden_until_explicitly_shown(actor = owner()) {
+            { let visible = Weapon::new(Arc::new(definition()), actor)?; }
+                => [visible.frames().all(|frame| frame.visible)];
+            {
+                let mut definition = definition();
+                definition.initially_visible = false;
+                let mut hidden = Weapon::new(Arc::new(definition), actor)?;
+            } => [hidden.frames().all(|frame| !frame.visible)];
+            { hidden.step(actor, true)?; } => [hidden.frames().all(|frame| !frame.visible)];
+            {
+                hidden.visible = true;
+                hidden.step(actor, false)?;
+            } => [hidden.frames().all(|frame| frame.visible)];
+        }
     }
 
     #[test]
     fn texture_scroll_keeps_signed_remainders_and_holds_without_restarting_on_body_motion()
     -> Result<()> {
-        let scroll = |texture, initial, step| WeaponTextureAnimation::Scroll {
-            texture,
-            initial,
-            step,
-        };
+        let scroll = WeaponTextureAnimation::scroll;
         let definition = textured([
             scroll(1, [0, 5], [0, -7]),
             scroll(0, [0, 995], [0, 11]),
@@ -940,53 +823,37 @@ mod tests {
         for _ in 0..11 {
             weapon.step(&owner, true)?;
         }
-        let offsets = |weapon: &Weapon| {
-            weapon
-                .frames()
-                .map(|frame| {
-                    let texture = frame.texture.unwrap();
-                    assert!(texture.scroll_position.is_some());
-                    (texture.texture, texture.offset)
-                })
-                .collect::<Vec<_>>()
-        };
+        let held = offsets(&weapon, true);
         assert_eq!(
-            offsets(&weapon),
-            vec![(1, [0., -0.072]), (0, [0., 0.116]), (0, [0.695, 0.])]
+            held,
+            [(1, [0., -0.072]), (0, [0., 0.116]), (0, [0.695, 0.])]
         );
-        let held = offsets(&weapon);
         weapon.step(&owner, false)?;
-        weapon.play(playback(30, 0., 1., false), 20., 0)?;
+        weapon.play(Playback::new(30, 0., 1., false), 20.)?;
         weapon.step(&owner, false)?;
-        assert_eq!(offsets(&weapon), held);
+        assert_eq!(offsets(&weapon, true), held);
         let rebound = Weapon::rebind(
             definition,
             &owner,
             Some(&weapon),
-            playback(0, 0., 1., true),
+            Playback::new(0, 0., 1., true),
             6.,
         )?;
-        assert_eq!(offsets(&rebound), held);
+        assert_eq!(offsets(&rebound, true), held);
         Ok(())
     }
 
     #[test]
     fn texture_atlases_keep_row_durations_sequences_and_phase_across_holds() -> Result<()> {
-        let atlas = |texture, rows, ticks_per_frame, order| WeaponTextureAnimation::Atlas {
-            texture,
-            rows,
-            ticks_per_frame,
-            order,
-        };
         let definition = textured([
-            atlas(0, 4, 9, vec![0, 1, 2, 3, 2, 1]),
-            atlas(
+            WeaponTextureAnimation::atlas(0, 4, 9, [0, 1, 2, 3, 2, 1]),
+            WeaponTextureAnimation::atlas(
                 1,
                 8,
                 5,
                 vec![0, 0, 0, 0, 4, 5, 6, 7, 7, 7, 6, 5, 0, 0, 0, 0],
             ),
-            atlas(2, 32, 3, (0..32).collect()),
+            WeaponTextureAnimation::atlas(2, 32, 3, 0..32),
         ])?;
         let owner = owner();
         let mut weapon = Weapon::new(definition, &owner)?;
@@ -1018,16 +885,9 @@ mod tests {
                 age += 1;
             }
             weapon.step(&owner, false)?;
-            for (texture, ((frame, row), total)) in
-                weapon.frames().zip(rows).zip([4., 8., 32.]).enumerate()
-            {
-                assert_eq!(
-                    frame.texture.as_ref().map(|t| (t.texture, t.offset)),
-                    Some((texture, [0., row as f32 / total])),
-                    "age {age}"
-                );
-                assert!(frame.texture.unwrap().scroll_position.is_none());
-            }
+            let [a, b, c] = rows.map(|row| row as f32);
+            let expected = [(0, [0., a / 4.]), (1, [0., b / 8.]), (2, [0., c / 32.])];
+            assert_eq!(offsets(&weapon, false), expected, "age {age}");
         }
         Ok(())
     }
@@ -1036,7 +896,7 @@ mod tests {
     fn local_weapon_layers_loop_independently_and_hold_with_the_owner() -> Result<()> {
         let mut definition = definition();
         let primary = &mut definition.layers[0];
-        primary.playback = WeaponPlayback::Local(playback(0, 0., 1., true));
+        primary.playback = WeaponPlayback::Local(Playback::new(0, 0., 1., true));
         primary.motions = [(
             0,
             Arc::new(Motion {
@@ -1047,7 +907,7 @@ mod tests {
         .into();
         let mut decoration = primary.clone();
         decoration.resource.0 += 1;
-        decoration.playback = WeaponPlayback::Local(playback(0, 0., 0.5, true));
+        decoration.playback = WeaponPlayback::Local(Playback::new(0, 0., 0.5, true));
         definition.layers.push(decoration);
         let owner = owner();
         let mut weapon = Weapon::new(Arc::new(definition), &owner)?;
@@ -1056,7 +916,7 @@ mod tests {
         let moving: Vec<_> = weapon.frames().cloned().collect();
         assert!(moving.iter().zip(&initial).all(|(a, b)| a.bones != b.bones));
         assert_ne!(moving[0].bones, moving[1].bones);
-        weapon.play(playback(30, 7., 0., false), 10., 0)?;
+        weapon.play(Playback::new(30, 7., 0., false), 10.)?;
         weapon.step(&owner, false)?;
         assert_eq!(weapon.frames().cloned().collect::<Vec<_>>(), moving);
         let mut looped = [false; 2];
@@ -1106,19 +966,18 @@ mod tests {
             vec![translated([-10., 0., 0.])],
         ));
         weapon.step(&owner, false)?;
-        assert_eq!(weapon.layers[0].shown.clip, None);
-        assert_eq!(
-            weapon.layers[0].shown.world,
-            weapon.world_at(&owner, owner.world)
+        observe!("rigid attachment";
+            weapon.layers[0].shown.clip => None;
+            weapon.layers[0].shown.world => weapon.world_at(&owner, owner.world);
         );
         let mut layers = definition().layers;
         layers[0].playback = WeaponPlayback::Body {
             offset: 60,
-            initial: playback(60, 1.5, 0.5, true),
+            initial: Playback::new(60, 1.5, 0.5, true),
         };
         let mut component = Weapon::new(Arc::new(WeaponDefinition::body(None, layers)?), &owner)?;
-        let action = playback(30, 3.25, 0.5, false);
-        component.play(action, 10., 0)?;
+        let action = Playback::new(30, 3.25, 0.5, false);
+        component.play(action, 10.)?;
         component.step(&owner, false)?;
         assert_eq!(component.layers[0].shown.clip, Some(90));
         assert_eq!(component.layers[0].shown.frame, 3.25);
@@ -1126,7 +985,7 @@ mod tests {
         let held = component.layers[0].shown.clone();
         assert!(
             component
-                .play(Playback { clip: 31, ..action }, 10., 0)
+                .play(Playback { clip: 31, ..action }, 10.)
                 .is_err()
         );
         component.step(&owner, false)?;
@@ -1136,35 +995,35 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn detached_weapon_uses_flight_placement_and_returns_to_its_owner() -> Result<()> {
-        let mut owner = owner();
-        let mut weapon = Weapon::new(Arc::new(definition()), &owner)?;
-        let carried = weapon.layers[0].shown.clone();
-        assert_eq!(carried.attachment, Some(WeaponAttachment::Bone(0)));
-        let flight = translated([-40., 5.1, 80.]);
-        weapon.detach(Some(flight));
-        assert_eq!(weapon.layers[0].shown, carried);
-
-        // A held animation still draws the preceding flight callback's world.
-        weapon.step(&owner, false)?;
-        assert_eq!(weapon.layers[0].shown.attachment, None);
-        assert_eq!(weapon.layers[0].shown.world, flight);
-        assert_eq!(weapon.layers[0].shown.frame, carried.frame);
-        assert_eq!(weapon.layers[0].shown.bones, carried.bones);
-
-        let placement = owner.world;
-        owner.world[3][0] += 20.;
-        assert_eq!(weapon.world_at(&owner, placement), flight);
-        weapon.detach(None);
-        assert_eq!(weapon.layers[0].shown.world, flight);
-        assert_eq!(weapon.world_at(&owner, placement), carried.world);
-        weapon.step(&owner, false)?;
-        assert_eq!(
-            weapon.layers[0].shown.world,
-            weapon.world_at(&owner, owner.world)
-        );
-        Ok(())
+    scenarios! {
+        detached_weapon_uses_flight_placement_and_returns_to_its_owner(actor = owner()) {
+            {
+                let mut weapon = Weapon::new(Arc::new(definition()), actor)?;
+                let carried = weapon.layers[0].shown.clone();
+            } => [carried.attachment => Some(WeaponAttachment::Bone(0))];
+            {
+                let flight = translated([-40., 5.1, 80.]);
+                weapon.detach(Some(flight));
+            } => [weapon.layers[0].shown => carried];
+            {
+                // A held animation still draws the preceding flight callback's world.
+                weapon.step(actor, false)?;
+                let flying = &weapon.layers[0].shown;
+            } => [
+                flying.attachment => None, flying.world => flight,
+                flying.frame => carried.frame, flying.bones => carried.bones,
+            ];
+            {
+                let placement = actor.world;
+                actor.world[3][0] += 20.;
+            } => [weapon.world_at(actor, placement) => flight];
+            { weapon.detach(None); } => [
+                weapon.layers[0].shown.world => flight,
+                weapon.world_at(actor, placement) => carried.world,
+            ];
+            { weapon.step(actor, false)?; }
+                => [weapon.layers[0].shown.world => weapon.world_at(actor, actor.world)];
+        }
     }
 
     #[test]
@@ -1178,8 +1037,8 @@ mod tests {
         Arc::make_mut(definition.layers[0].motions.get_mut(&90).unwrap()).tracks = vec![track];
         let definition = Arc::new(definition);
         let mut previous = Weapon::new(Arc::clone(&definition), &owner)?;
-        let body = playback(30, 2., 0.25, true);
-        previous.play(body, 10., 0)?;
+        let body = Playback::new(30, 2., 0.25, true);
+        previous.play(body, 10.)?;
         previous.detach(Some(Transform::default().matrix()));
         previous.visible = false;
         previous.step(&owner, true)?;
@@ -1210,17 +1069,19 @@ mod tests {
 
         let mut changed = (*definition).clone();
         let layer = &mut changed.layers[0];
-        layer.playback = WeaponPlayback::Local(playback(90, 1., 0.5, true));
+        layer.playback = WeaponPlayback::Local(Playback::new(90, 1., 0.5, true));
         let track = &mut Arc::make_mut(layer.motions.get_mut(&90).unwrap()).tracks[0];
         *track = linear_track(0, 20., [[31., 2., 3.], [71., 2., 3.]]);
         changed.validate()?;
         let mut rebound = Weapon::rebind(Arc::new(changed), &owner, Some(&previous), body, 10.)?;
         for (frame, x) in [(1., 33.), (1.5, 34.)] {
             let shown = &rebound.layers[0].shown;
-            assert_eq!((shown.clip, shown.frame), (Some(90), frame));
-            assert_eq!(shown.world, previous.layers[0].shown.world);
-            assert!(!shown.visible);
-            assert_eq!(shown.bones[0], translated([x, 2., 3.]));
+            observe!(format_args!("rebound frame {frame}");
+                (shown.clip, shown.frame) => (Some(90), frame);
+                shown.world => previous.layers[0].shown.world;
+                !shown.visible;
+                shown.bones[0] => translated([x, 2., 3.]);
+            );
             rebound.step(&owner, true)?;
         }
         Ok(())

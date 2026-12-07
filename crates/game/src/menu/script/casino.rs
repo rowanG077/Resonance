@@ -122,8 +122,7 @@ fn order(casino: &Casino, tag: i32, value: i32) -> Option<Order> {
 }
 
 menu_reads! {
-    casino::view() => |h| {
-        let c = h.service_view()?.casino()?;
+    casino::view() => |c = service_view().casino()| {
         let chips = number(c.chips)?;
         // Stakes count chips in blackjack and active lines on slots.
         let (phase, expires, stake, max, bet, payout, age) = match &c.game {
@@ -142,8 +141,8 @@ menu_reads! {
         bet = number(bet)?, payout = number(payout)?, age,
         leader = number(c.leader.index())?,
     };
-    casino::blackjack() => |h| {
-        let Game::Blackjack(t) = &h.service_view()?.casino()?.game else {
+    casino::blackjack() => |c = service_view().casino()| {
+        let Game::Blackjack(t) = &c.game else {
             return Err("not playing blackjack".into());
         };
     } -> Blackjack {
@@ -151,8 +150,8 @@ menu_reads! {
         // The indices match the destination of a dealt card.
         hands: [HAND; 3] = [hand(&t.player)?, hand(&t.second)?, hand(&t.dealer)?],
     };
-    casino::slots() => |h| {
-        let Game::Slots(s) = &h.service_view()?.casino()?.game else {
+    casino::slots() => |c = service_view().casino()| {
+        let Game::Slots(s) = &c.game else {
             return Err("not playing slots".into());
         };
     } -> Slots {
@@ -165,13 +164,12 @@ menu_reads! {
 }
 
 menu_api! {
-    casino::submit(command: COMMAND, stake) => |h| {
-        h.require_writable()?;
+    casino::submit(command: COMMAND, stake) => |h = writable()| {
         let c = h.service_view()?.casino()?;
         let command = order(c, command, stake)
-            .filter(|_| matches!(h.menu.scripts.field_request, service::Request::Idle))
+            .filter(|_| matches!(h.effects.order, service::Request::Idle))
             .ok_or("invalid or duplicate casino command")?;
-        h.menu.scripts.field_request = service::Request::Casino(command);
+        h.effects.order = service::Request::Casino(command);
     };
 }
 
@@ -179,14 +177,13 @@ menu_api! {
 fn commands_require_a_matching_phase_and_affordable_unplayed_stake() {
     use symphonia_constants::PartyCharacterId::Lloyd;
     let mut table = Casino::blackjack(9, Lloyd);
-    assert!(order(&table, Command::Stake as i32, -1).is_none());
-    assert!(order(&table, Command::Yes as i32, 0).is_none());
-    assert!(order(&table, Command::Play as i32, 1).is_none());
-    assert!(order(&table, Command::Stake as i32, 10).is_none());
-    assert!(matches!(
-        order(&table, Command::Stake as i32, 9),
-        Some(Order::Stake(9))
-    ));
+    observe!("table stake";
+        order(&table, Command::Stake as i32, -1).is_none();
+        order(&table, Command::Yes as i32, 0).is_none();
+        order(&table, Command::Play as i32, 1).is_none();
+        order(&table, Command::Stake as i32, 10).is_none();
+        matches!(order(&table, Command::Stake as i32, 9), Some(Order::Stake(9)));
+    );
 
     let Game::Blackjack(t) = &mut table.game else {
         unreachable!()
@@ -196,11 +193,10 @@ fn commands_require_a_matching_phase_and_affordable_unplayed_stake() {
     assert!(order(&table, Command::Cancel as i32, 0).is_none());
 
     let mut slots = Casino::slots(19, 10, Lloyd);
-    assert!(order(&slots, Command::Stake as i32, 2).is_none());
-    assert!(matches!(
-        order(&slots, Command::Stake as i32, 1),
-        Some(Order::Stake(1))
-    ));
+    observe!("slot stake";
+        order(&slots, Command::Stake as i32, 2).is_none();
+        matches!(order(&slots, Command::Stake as i32, 1), Some(Order::Stake(1)));
+    );
     let Game::Slots(machine) = &mut slots.game else {
         unreachable!()
     };

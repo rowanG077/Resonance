@@ -2,7 +2,9 @@
 use anyhow::{Context, Result};
 use resonance_content::{prepared::Files, skit::SkitCatalog};
 use resonance_events::{AudioCommand, EventRuntime, Operation, ResourceLibrary};
-use std::{collections::BTreeMap, sync::Arc};
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use symphonia_script::Program;
 
 #[derive(Clone)]
@@ -70,7 +72,6 @@ impl Prepared {
                 skits: Some(catalog.clone()),
                 text: resources.text.clone(),
                 session_data: resources.session_data.clone(),
-                menu_data: resources.menu_data.clone(),
                 actor_names: resources.actor_names.clone(),
                 ..Default::default()
             }),
@@ -89,19 +90,25 @@ pub struct Input {
     pub skip: bool,
 }
 
-crate::field::scene_state! {
+resonance_events::scene_state! {
 pub struct Playback {
     pub key: resonance_content::skit::document::Key = prepared.key.clone() => clone,
     pub title: String = prepared.title.clone() => clone,
     pub events: EventRuntime = events => fork,
     pub skippable: bool = skippable && prepared.allow_skip => copy,
-    pub dialogue: crate::dialogue::Players = BTreeMap::new() => players,
+    pub dialogue: crate::dialogue::Players => fork,
     choices: crate::choice::ChoicePlayer => clone,
     preview: bool = preview => copy,
-    completion: Option<Operation> = completion => operation,
+    completion: Option<Operation> = completion => fork,
     finished: bool => copy,
 }
-fn begin(prepared: &Prepared, events: EventRuntime, skippable: bool, preview: bool, completion: Option<Operation>)
+fn begin(
+    prepared: &Prepared,
+    events: EventRuntime,
+    skippable: bool,
+    preview: bool,
+    completion: Option<Operation>,
+) -> Self;
 }
 impl Playback {
     pub fn start_pending(prepared: &Prepared, parent: &mut EventRuntime) -> Result<Self> {
@@ -111,11 +118,10 @@ impl Playback {
             .as_ref()
             .context("no pending skit")?
             .clone();
-        anyhow::ensure!(
-            request.key == prepared.key,
-            "prepared skit does not match the pending request"
-        );
-        anyhow::ensure!(request.operation.is_pending(), "skit request was cancelled");
+        resonance_content::requirements! {
+            "prepared skit does not match the pending request" => request.key == prepared.key;
+            "skit request was cancelled" => request.operation.is_pending()
+        }
         let playback = Self::start(
             prepared,
             parent,
@@ -141,7 +147,6 @@ impl Playback {
         world.current_field = parent.world.current_field.clone();
         world.played_ticks = parent.world.played_ticks;
         world.skit = Some(resonance_events::skit::Scene {
-            definition: Some(prepared.key.clone()),
             story_tick: parent.tick(),
             ..Default::default()
         });
@@ -441,8 +446,7 @@ pub(crate) mod tests {
             } else {
                 seeds(&playback.events)
             };
-            assert_eq!(seeds(&parent), expected);
-            assert_eq!(input_context(&parent)?, 0);
+            resonance_content::observe!(seeds(&parent) => expected, input_context(&parent)? => 0);
             for (offset, value) in CALLER_DATA {
                 assert_eq!(parent.memory().read(offset, Width::S32)?, value);
             }
@@ -521,13 +525,11 @@ pub(crate) mod tests {
         assert_eq!(input_context(&parent)?, 5);
         active.cancel();
         let tick = playback.events.tick();
-        assert!(playback.step(&mut parent, Input::default())?);
-        assert_eq!(input_context(&parent)?, 0);
-        assert_eq!(parent.world.event_records[&7].value, 1);
-        assert_eq!(
-            playback.events.tick(),
-            tick,
-            "retired skit must not advance or commit"
+        observe!("retired playback";
+            playback.step(&mut parent, Input::default())?;
+            input_context(&parent)? => 0;
+            parent.world.event_records[&7].value => 1;
+            playback.events.tick() => tick, "retired skit must not advance or commit";
         );
         Ok(())
     }

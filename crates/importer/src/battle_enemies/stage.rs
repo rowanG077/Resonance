@@ -14,11 +14,10 @@ pub(super) fn changes(image: &PeImage, nodes: &[String]) -> Result<Vec<VariantCh
     // 72-byte choice. The following pair starts after a reload of the table.
     let inactive = |mut at: u32| -> Result<Vec<u8>> {
         let mut rows = Vec::new();
-        while image.slice(at, 2)? == [0x88, 0x98] {
+        while image.matches(at, &[0x88, 0x98])? {
             let offset = image.word(at + 2)?;
-            ensure!(
-                offset.is_multiple_of(72) && image.word(at + 8)? == offset + 32,
-                "changed enemy variant action stores"
+            requirements!("changed enemy variant action stores" =>
+                offset.is_multiple_of(72), image.word(at + 8)? == offset + 32
             );
             rows.push(u8::try_from(offset / 72)?);
             at += 15;

@@ -80,45 +80,28 @@ impl Initial {
                 32767,
             )?;
         }
-        let equipment = Slot::ALL.map(|slot| self.equipment.get(&slot).cloned());
-        let shortcuts = Direction::ALL.map(|slot| self.shortcuts.get(&slot).cloned());
-        let (mut ex_gems, mut ex_skills) = ([0; 4], std::array::from_fn(|_| None));
-        for (slot, gem) in &self.ex_gems {
-            ensure!(
-                (1..=4).contains(slot),
-                "EX gem slots are numbered 1 through 4"
-            );
-            ex_gems[usize::from(*slot - 1)] = gem.level;
-            ex_skills[usize::from(*slot - 1)] = gem.skill.clone();
-        }
-        let mut titles = self.titles.clone();
-        titles.insert(self.title.clone());
+        requirements!("EX gem slots are numbered 1 through 4" =>
+            self.ex_gems.keys().all(|slot| (1..=4).contains(slot))
+        );
+        let mut initial = self.clone();
+        initial.titles.insert(self.title.clone());
         Ok(CharacterDefinition {
-            costume: self.costume.clone(),
-            title: self.title.clone(),
-            titles,
+            initial,
             base_stats: stats,
-            equipment,
-            shortcuts,
-            cooking: self.cooking.clone(),
-            ex_gems,
-            ex_skills,
-            level: self.level,
-            luck: self.luck,
-            experience: self.experience,
-            affinity: self.affinity,
-            overlimit: self.overlimit,
-            technique_balance: self.technique_balance,
-            techniques: self.techniques.iter().cloned().collect(),
-            compound_ex_skills: self.compound_ex_skills.iter().cloned().collect(),
-            recent_compound_ex_skills: self.recent_compound_ex_skills.iter().cloned().collect(),
+            growth: Default::default(),
             allowed_techniques: vec![],
-            level_techniques: BTreeMap::new(),
-            growth: std::array::from_fn(|_| StatGrowth {
-                base: 0,
-                random: 0,
-                title_bonus: 0,
-            }),
         })
+    }
+
+    pub fn equipment(&self) -> [Option<crate::items::Key>; 6] {
+        Slot::ALL.map(|slot| self.equipment.get(&slot).cloned())
+    }
+
+    pub fn shortcuts(&self) -> [Option<crate::arte::document::Key>; 4] {
+        Direction::ALL.map(|slot| self.shortcuts.get(&slot).cloned())
+    }
+
+    pub fn gem_slots(&self) -> [Option<&Gem>; 4] {
+        [1, 2, 3, 4].map(|slot| self.ex_gems.get(&slot))
     }
 }

@@ -1,226 +1,163 @@
 use super::*;
-use crate::{Element, conditions::Buff};
+use crate::{
+    Element,
+    conditions::{Buff, Layers},
+};
 use Condition::{
     Enchanted, Flare, Heavy, Petrified, PhysicalProtection, PoisonSevere, Quartz, Weak,
 };
 
+use ActorAvailability::{Absent, Active, Dead, Petrified as Stone};
+use resonance_content::{observe, scenarios};
+
 const EMPTY: ConditionSet = ConditionSet::EMPTY;
 fn layers(
-    actor: &mut Actor,
     base: ConditionSet,
     intrinsic: ConditionSet,
     equipment_overlay: ConditionSet,
-) {
-    actor.conditions = Conditions::new(Layers {
+) -> Conditions {
+    Conditions::new(Layers {
         base,
         intrinsic,
         equipment_overlay,
         immunity: EMPTY,
-    });
+    })
 }
 
+/// Finish an admitted cure after any changes made while the bottle was in hand.
 #[track_caller]
-fn assert_no_recovery_or_revival(cues: &[Cue]) {
-    assert_cue!(not cues, Cue::Recovered { .. } | Cue::ConditionLabel { .. });
-}
-
-#[test]
-fn poison_cure_prevents_further_damage_and_spends_once() {
-    for item in [10, 12] {
-        let mut battle = battle();
-        layers(&mut battle.actors[1], PoisonSevere.into(), EMPTY, EMPTY);
-        let (frame, mut storage) = consume(&mut battle, request(item, 1), 2);
-        assert!(battle.actors[1].conditions.base().is_empty());
-        let cured_hp = battle.actors[1].hp;
-        advance(&mut battle, &mut storage, 300);
-        assert_eq!(battle.actors[1].hp, cured_hp);
-        storage.assert_spent(item, 1);
-        assert_eq!(battle.ledger.items[0], 1);
-        assert_no_recovery_or_revival(&frame.cues);
-        assert!(!battle.is_diagnostic());
-    }
-}
-
-#[test]
-fn cures_require_mutable_ailments_and_a_present_living_party_target() {
-    let mut battle = battle();
-    for (base, expected) in [
-        (EMPTY, [false; 3]),
-        (PoisonSevere.into(), [true, false, true]),
-        (Weak.into(), [false, true, true]),
-        (Flare.into(), [false; 3]),
-    ] {
-        layers(&mut battle.actors[1], base, EMPTY, EMPTY);
-        for (item, eligible) in [10, 13, 12].into_iter().zip(expected) {
-            assert_eq!(
-                battle.item_target_eligible(item, PARTNER).unwrap(),
-                eligible
-            );
-        }
-    }
-    // Inherent and equipped conditions cannot be cured as mutable ailments.
-    layers(&mut battle.actors[1], EMPTY, Petrified.into(), Weak.into());
-    for item in [10, 13, 12] {
-        assert!(battle.queue_item(request(item, 1)).is_err());
-        assert!(battle.pending_item().is_none());
-    }
-    layers(&mut battle.actors[1], Petrified.into(), EMPTY, EMPTY);
-    for (availability, expected) in [
-        (ActorAvailability::Active, true),
-        (ActorAvailability::Petrified, true),
-        (ActorAvailability::Dead, false),
-        (ActorAvailability::Absent, false),
-    ] {
-        battle.actors[1].availability = availability;
-        assert_eq!(battle.item_target_eligible(12, PARTNER).unwrap(), expected);
-    }
-    layers(&mut battle.actors[2], Petrified.into(), EMPTY, EMPTY);
-    assert!(!battle.item_target_eligible(12, FOE).unwrap());
-    battle.actors[0].availability = ActorAvailability::Petrified;
-    assert!(!battle.can_queue_item(USER).unwrap());
-}
-
-#[test]
-fn stale_cure_targets_cancel_before_hand_feedback_or_inventory_acquisition() {
-    for item in [10, 12] {
-        for dead in [false, true] {
-            let mut battle = battle();
-            layers(&mut battle.actors[1], Petrified.into(), EMPTY, EMPTY);
-            let mut storage = stage(&mut battle, request(item, 1), 2);
-            if dead {
-                battle.actors[1].availability = ActorAvailability::Dead;
-                battle.actors[1].hp = 0;
-            } else {
-                layers(
-                    &mut battle.actors[1],
-                    EMPTY,
-                    Petrified.into(),
-                    Petrified.into(),
-                );
-            }
-            let state = battle.actors[1].conditions.clone();
-            let grade = battle.ledger.grade();
-            let random = battle.random_state();
-            let frame = step(&mut battle, &mut storage);
-            storage.assert_cancelled(&battle, item, 2);
-            assert_eq!(battle.actors[1].conditions.base(), state.base());
-            assert_eq!(battle.ledger.grade(), grade);
-            assert!(!battle.ledger.party_item_effect_used);
-            assert_eq!(battle.item_cooldown(), 0);
-            assert_eq!(battle.random_state(), random);
-            assert!(!battle.is_diagnostic());
-            assert_cue!(not frame.cues, Cue::ItemReleased { .. } | Cue::ItemNotice { .. });
-            advance(&mut battle, &mut storage, 3);
-            assert_eq!(storage.acquisitions, 0);
-        }
-    }
-}
-
-#[test]
-fn cures_remove_matching_effects_without_promoting_gear_or_intrinsic_conditions() {
-    for (item, ailment, retained, enchanted) in [
-        (
-            10,
-            Petrified,
-            &[Flare, PhysicalProtection, Quartz, Enchanted][..],
-            true,
-        ),
-        (13, Weak, &[PhysicalProtection, Quartz, Enchanted], true),
-        (12, Petrified, &[], false),
-    ] {
-        let retained_buffs = ConditionSet::of(retained);
-        let ailment = ConditionSet::from(ailment);
-        let overlay = ConditionSet::from(Heavy);
-        let mut battle = battle();
-        layers(&mut battle.actors[1], ailment, ailment, overlay);
-        let mut storage = stage(&mut battle, request(item, 1), 2);
-        for buff in [
-            Buff::Flare,
-            Buff::PhysicalAilmentGuard,
-            Buff::Quartz(Element::Ice),
-        ] {
-            battle.actors[1]
-                .conditions
-                .prepare_buff(buff, false)
-                .commit(&mut battle.actors[1]);
-        }
-        let before = battle.actors[1].clone();
-        let cues = step(&mut battle, &mut storage).cues;
-        let target = &battle.actors[1];
-        assert_eq!(target.conditions.base(), retained_buffs);
-        assert_eq!(
-            target.conditions.effective(),
-            retained_buffs.union(ailment).union(overlay)
-        );
-        assert_eq!(target.conditions.layers().intrinsic, ailment);
-        assert_eq!(target.conditions.layers().equipment_overlay, overlay);
-        assert_eq!(
-            target.elements.enchantment,
-            enchanted.then_some(Element::Ice)
-        );
-        assert_eq!((target.hp, target.tp), (before.hp, before.tp));
-        assert_eq!(target.availability, ActorAvailability::Active);
-        assert!(!battle.item_target_eligible(item, PARTNER).unwrap());
-        storage.assert_spent(item, 1);
-        assert_eq!(battle.ledger.items[0], 1);
-        assert_eq!(battle.item_cooldown(), 120);
-        assert_no_recovery_or_revival(&cues);
-    }
-}
-
-#[test]
-fn anti_magic_bottle_clears_weak_without_thawing_stone_or_touching_vitals() {
-    let mut battle = stone_battle(1);
-    layers(
-        &mut battle.actors[1],
-        ConditionSet::of(&[Petrified, Weak]),
-        EMPTY,
-        EMPTY,
+fn release(battle: &mut Battle, order: Release, before: impl FnOnce(&mut Actor)) -> Storage {
+    let mut storage = stage(battle, order, 2);
+    before(&mut battle.actors[order.target]);
+    let vitals = battle.actors[order.target].vitals();
+    let frame = storage.tick(battle);
+    assert_cue!(not frame.cues, Cue::Recovered { .. } | Cue::ConditionLabel { .. });
+    storage.assert_spent(order.item, 1);
+    observe!(format_args!("cure {order:?}");
+        battle.actors[order.target].vitals() => vitals;
+        battle.ledger.items[order.user.index()] => 1;
+        battle.item_cooldown() => 120;
+        battle.pending_item().is_none();
     );
-    assert_eq!(battle.actors[1].availability, ActorAvailability::Petrified);
-    let hp_tp = (battle.actors[1].hp, battle.actors[1].tp);
-    let activity = battle.activity(PARTNER);
-    let random = battle.random_state();
-    let (frame, _) = consume(&mut battle, request(13, 1), 2);
-    let target = &battle.actors[1];
-    assert_eq!(target.conditions.base(), ConditionSet::from(Petrified));
-    assert_eq!(target.availability, ActorAvailability::Petrified);
-    assert_eq!(battle.activity(PARTNER), activity);
-    assert_eq!((target.hp, target.tp), hp_tp);
-    assert_eq!(battle.random_state(), random);
-    assert!(battle.pending_item().is_none());
-    assert_eq!(battle.item_cooldown(), 120);
-    assert_no_recovery_or_revival(&frame.cues);
-}
-
-#[test]
-fn stone_cures_restore_control_and_spend_once() {
-    for (item, user, target) in [(10, 0, 1), (12, 1, 0)] {
-        let mut battle = stone_battle(target);
-        let request = Release {
-            user: ActorId(user),
-            target: ActorId(target as u8),
-            item,
-        };
-        let mut storage = stage(&mut battle, request, 2);
-        let vitals = (battle.actors[target].hp, battle.actors[target].tp);
-        let frame = step(&mut battle, &mut storage);
-        let recipient = &battle.actors[target];
-        assert!(recipient.available());
-        assert!(recipient.conditions.base().is_empty());
-        assert_eq!((recipient.hp, recipient.tp), vitals);
-        assert_no_recovery_or_revival(&frame.cues);
-        advance(&mut battle, &mut storage, 12);
-        assert!(battle.actor_command_ready(request.target));
-        storage.assert_spent(item, 1);
-        assert_eq!(battle.ledger.items[usize::from(user)], 1);
-        assert!(!battle.is_diagnostic());
-    }
+    storage
 }
 
 pub(super) fn stone_battle(target: usize) -> Battle {
     let mut actors = party_and_foe();
-    actors[target].availability = ActorAvailability::Petrified;
-    layers(&mut actors[target], Petrified.into(), EMPTY, EMPTY);
+    actors[target].availability = Stone;
+    actors[target].conditions = Conditions::from_base(Petrified.into());
     prepared(actors).finish().unwrap()
+}
+
+scenarios! {
+    poison_cure_prevents_further_damage_and_spends_once(b = battle(); item in [10, 12]) {
+        {
+            b.actors[PARTNER].conditions = Conditions::from_base(PoisonSevere.into());
+            let mut storage = release(b, request(item, 1), |_| {});
+        } => [b.actors[PARTNER].conditions.base().is_empty()];
+        {
+            let hp = b.actors[PARTNER].hp;
+            storage.advance(b, 300);
+            storage.assert_spent(item, 1);
+        } => [b.actors[PARTNER].hp => hp, b.ledger.items[0] => 1, !b.is_diagnostic()];
+    }
+    cures_require_mutable_ailments_and_a_present_living_party_target(b = battle()) {
+        {
+            for (base, expected) in [
+                (EMPTY, [false; 3]), (PoisonSevere.into(), [true, false, true]),
+                (Weak.into(), [false, true, true]), (Flare.into(), [false; 3]),
+            ] {
+                b.actors[PARTNER].conditions = Conditions::from_base(base);
+                let actual = [10, 13, 12].map(|id| b.item_target_eligible(id, PARTNER).unwrap());
+                assert_eq!(actual, expected, "{base:?}");
+            }
+            // Inherent and equipped effects remain independent of mutable ailments.
+            b.actors[PARTNER].conditions = layers(EMPTY, Petrified.into(), Weak.into());
+            for item in [10, 13, 12] {
+                assert!(b.queue_item(request(item, 1)).is_err());
+                assert!(b.pending_item().is_none());
+            }
+            b.actors[PARTNER].conditions = Conditions::from_base(Petrified.into());
+            for (state, valid) in [(Active, true), (Stone, true), (Dead, false), (Absent, false)] {
+                b.actors[PARTNER].availability = state;
+                assert_eq!(b.item_target_eligible(12, PARTNER)?, valid, "{state:?}");
+            }
+            b.actors[FOE].conditions = Conditions::from_base(Petrified.into());
+        } => [!b.item_target_eligible(12, FOE)?];
+        { b.actors[USER].availability = Stone; } => [!b.can_queue_item(USER)?];
+    }
+    stale_cure_targets_cancel_before_hand_feedback_or_inventory_acquisition(
+        b = battle(); (item, dead) in [(10, false), (10, true), (12, false), (12, true)]
+    ) {
+        {
+            let stone = Petrified.into();
+            b.actors[PARTNER].conditions = Conditions::from_base(stone);
+            let mut storage = stage(b, request(item, 1), 2);
+            let target = &mut b.actors[PARTNER];
+            if dead {
+                target.availability = Dead;
+                target.hp = 0;
+            } else {
+                target.conditions = layers(EMPTY, stone, stone);
+            }
+            let base = target.conditions.base();
+            let grade = b.ledger.grade();
+            let random = b.random_state();
+            let frame = storage.tick(b);
+            storage.assert_cancelled(b, item, 2);
+            assert_cue!(not frame.cues, Cue::ItemReleased { .. } | Cue::ItemNotice { .. });
+        } => [b.actors[PARTNER].conditions.base() => base, b.ledger.grade() => grade,
+              !b.ledger.party_item_effect_used, b.item_cooldown() => 0,
+              b.random_state() => random, !b.is_diagnostic()];
+        { storage.advance(b, 3); } => [storage.acquisitions => 0];
+    }
+    cures_remove_matching_effects_without_promoting_gear_or_intrinsic_conditions(
+        b = battle(); (item, ailment, retained, enchanted) in [
+            (10, Petrified, &[Flare, PhysicalProtection, Quartz, Enchanted][..], true),
+            (13, Weak, &[PhysicalProtection, Quartz, Enchanted], true),
+            (12, Petrified, &[], false),
+        ]
+    ) {
+        {
+            let base = ConditionSet::of(retained);
+            let intrinsic = ailment.into();
+            let overlay = Heavy.into();
+            b.actors[PARTNER].conditions = layers(intrinsic, intrinsic, overlay);
+            release(b, request(item, 1), |actor| {
+                actor.grant(Buff::Flare);
+                actor.grant(Buff::PhysicalAilmentGuard);
+                actor.grant(Buff::Quartz(Element::Ice));
+            });
+            let actor = &b.actors[PARTNER];
+        } => [
+            actor.conditions.layers() => Layers { base, intrinsic, equipment_overlay: overlay, immunity: EMPTY },
+            actor.conditions.effective() => base.union(intrinsic).union(overlay),
+            actor.elements.enchantment => enchanted.then_some(Element::Ice),
+            actor.availability => Active, !b.item_target_eligible(item, PARTNER)?,
+        ];
+    }
+    anti_magic_bottle_clears_weak_without_thawing_stone_or_touching_vitals(b = stone_battle(1)) {
+        {
+            let initial = ConditionSet::of(&[Petrified, Weak]);
+            b.actors[PARTNER].conditions = Conditions::from_base(initial);
+        } => [b.actors[PARTNER].availability => Stone];
+        {
+            let vitals = b.actors[PARTNER].vitals();
+            let activity = b.activity(PARTNER);
+            let random = b.random_state();
+            release(b, request(13, 1), |_| {});
+            let target = &b.actors[PARTNER];
+        } => [target.conditions.base() => Petrified.into(), target.availability => Stone,
+              b.activity(PARTNER) => activity, target.vitals() => vitals, b.random_state() => random];
+    }
+    stone_cures_restore_control_and_spend_once(
+        b = stone_battle(target.index()); (item, user, target) in [(10, USER, PARTNER), (12, PARTNER, USER)]
+    ) {
+        { let mut storage = release(b, Release { item, user, target }, |_| {}); }
+            => [b.actors[target].available(), b.actors[target].conditions.base().is_empty()];
+        {
+            storage.advance(b, 12);
+            storage.assert_spent(item, 1);
+        } => [b.actor_command_ready(target), b.ledger.items[user.index()] => 1, !b.is_diagnostic()];
+    }
 }

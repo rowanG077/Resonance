@@ -5,7 +5,7 @@ use crate::DamageTraits;
 fn temporary_protection_ignores_contacts_until_expiry() -> Result<()> {
     let owner = actor(Side::Party);
     let target = actor_with_collider(Side::Enemy, 1.);
-    let mut battle = prepare_actors(vec![owner, target], 1).finish()?;
+    let mut battle = prepare_actors([owner, target], 1).finish()?;
     let target = &mut battle.actors[1];
     let buff = crate::conditions::Buff::Invulnerable { duration: 2 };
     target.grant(buff);
@@ -26,16 +26,19 @@ fn martial_magic_ignores_cast_history_while_spell_projectiles_use_live_power() -
     owner.equipment.stats.intelligence = 100;
     owner.attack_power = 60;
     let target = actor_with_collider(Side::Enemy, 1.);
-    let mut battle = prepare_actors(vec![owner, target], 1).finish()?;
+    let mut battle = prepare_actors([owner, target], 1).finish()?;
     let hit = HitRule {
         kind: DamageKind::Magic,
         arte: true,
         ..crate::tests::hit()
     };
     let mut shot = contact_projectile(false, false);
-    shot.contact.as_mut().unwrap().hit = hit;
+    shot.contact.as_mut().unwrap().hit = HitRule {
+        cooldown: 120,
+        ..hit
+    };
     let shot = Arc::new(shot);
-    let martial = emit_projectile(&mut battle, shot.clone(), ActionId(10))?;
+    let martial = tests::fire(&mut battle, shot.clone(), 10, 0, [0.; 3])?;
     let mut spell = crate::PreparedSpell::new(crate::SpellOrigin::Caster, 1);
     spell.projectiles.push(crate::SpellProjectile::new(0, shot));
     let mut cues = vec![];
@@ -82,7 +85,7 @@ fn contact(kind: DamageKind, attacking: DamageTraits, defending: DamageTraits) -
     owner.equipment.damage = attacking;
     let mut target = contact_target(Side::Enemy, 1000, 1.);
     target.equipment.damage = defending;
-    let mut battle = prepare_actors(vec![owner, target], 1).finish().unwrap();
+    let mut battle = prepare_actors([owner, target], 1).finish().unwrap();
     let mut rule = crate::tests::hit();
     rule.kind = kind;
     let hit = close_hit(&mut battle, rule);

@@ -7,9 +7,9 @@ pub mod scenario;
 mod syntax;
 
 use std::collections::BTreeMap;
-use symphonia_script::{Program, authored::NativeDeclaration};
+use symphonia_script::Program;
 
-pub use compile::{check_library, compile_menu_painter, selected_sources};
+pub use compile::{Target, compile, selected_sources};
 pub use format::{format, format_modules};
 pub use reference::{native_reference, native_reference_with_parameters};
 
@@ -91,58 +91,21 @@ impl SourceResolver for BTreeMap<String, String> {
     }
 }
 
+/// Small in-memory projects need no map or owned copy of each file.
+/// As with collecting into a map, a later definition replaces an earlier one.
+impl<T: AsRef<str>, const N: usize> SourceResolver for [(&str, T); N] {
+    fn source(&self, module: &str) -> Option<&str> {
+        self.iter()
+            .rev()
+            .find_map(|(name, source)| (*name == module).then(|| source.as_ref()))
+    }
+}
+
 pub use symphonia_script::authored::AssetDeclaration as AssetReference;
 #[derive(Debug)]
 pub struct Compilation {
     pub kind: ScriptKind,
     pub program: Program,
-    pub assets: Vec<AssetReference>,
     /// Original-VM binary for a scenario module; authored modules use their IR.
     pub scenario_bytes: Option<std::sync::Arc<[u8]>>,
-}
-
-/// Resolve a source graph, type-check it and produce an immutable VM program.
-/// Native modules are imports too, but need no source file in the resolver.
-pub fn compile(
-    entry_module: &str,
-    sources: &impl SourceResolver,
-    natives: &[NativeDeclaration],
-) -> Checked<Compilation> {
-    let Some(source) = sources.source(entry_module) else {
-        return compile::compile(entry_module, sources, natives, None);
-    };
-    let tokens = syntax::lex(entry_module, source)?;
-    let mut input = syntax::Cursor::new(&tokens);
-    if let Some(module) = input.authored_entry()? {
-        drop(tokens);
-        return compile::compile(entry_module, sources, natives, Some(module));
-    }
-    let definitions = scenario::Definitions::from_sources(sources)?;
-    let scenario = scenario::Source::from_modules(entry_module, tokens, sources, |_| {})?;
-    let (program, analysis) = scenario.compile_program(&definitions)?;
-    Ok(Compilation {
-        kind: ScriptKind::Scenario,
-        assets: program.assets().to_vec(),
-        scenario_bytes: program.assets().is_empty().then_some(analysis.data),
-        program,
-    })
-}
-
-/// Compile a pure transformation using the same grammar, checker and VM as authored scripts.
-pub fn compile_assets(
-    module: &str,
-    sources: &impl SourceResolver,
-    graph: &symphonia_script::schema::Graph,
-    root: symphonia_script::schema::TypeId,
-) -> Checked<Compilation> {
-    compile::compile_assets(module, sources, graph, root)
-}
-
-/// Check performs the same validation as compilation, without retaining output.
-pub fn check(
-    entry_module: &str,
-    sources: &impl SourceResolver,
-    natives: &[NativeDeclaration],
-) -> Checked {
-    compile(entry_module, sources, natives).map(|_| ())
 }

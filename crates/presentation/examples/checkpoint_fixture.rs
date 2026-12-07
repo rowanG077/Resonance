@@ -111,7 +111,7 @@ fn register_party_stats(
         let levels = u32::from(
             observed
                 .level
-                .checked_sub(definition.level)
+                .checked_sub(definition.initial.level)
                 .context("source level precedes initial character level")?,
         );
         for (stat, cap) in [9999u32, 999, 32767, 32767, 32767, 32767, 32767]

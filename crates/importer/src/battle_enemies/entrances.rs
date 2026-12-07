@@ -28,22 +28,16 @@ fn gnome_ticks(image: &PeImage) -> Result<[u32; 5]> {
 }
 
 fn launches(package: &[u8], metadata: &[u8]) -> Result<Vec<(u16, f32)>> {
-    let commands = section(package, 14)?;
-    let mut cursor = usize::from(half(metadata, 0xf6)?) * 2;
+    let mut input = crate::battle_party_native::CommandReader(
+        section(package, 14)?,
+        usize::from(half(metadata, 0xf6)?) * 2,
+    );
     let mut launches = Vec::new();
-    loop {
-        let tick = half(commands, cursor)?;
-        if tick == u16::MAX {
-            return Ok(launches);
-        }
-        ensure!(
-            half(commands, cursor + 2)? == 1,
-            "unsupported Steam entrance launch command"
-        );
-        let velocity = half(commands, cursor + 4)? as i16;
-        launches.push((tick, f32::from(velocity) / 10.));
-        cursor += 6;
+    while let Some((tick, opcode)) = input.header()? {
+        ensure!(opcode == 1, "unsupported Steam entrance launch command");
+        launches.push((tick as u16, input.speed()?));
     }
+    Ok(launches)
 }
 
 pub(super) fn read(
@@ -131,9 +125,9 @@ pub(super) fn read(
         // Celsius
         0x402900 => {
             let tint = byte(0x4026e6)?;
-            let flash = image.word(0x4026ea)?;
-            let reveal = image.word(0x4026d4)?;
-            let feedback = image.word(0x402720)?;
+            native! { pe image;
+                u32 { flash: 0x4026ea, reveal: 0x4026d4, feedback: 0x402720 };
+            }
             entrance["ticks"] = json!(image.word(0x402a10)?);
             entrance["reveal_at"] = json!(reveal);
             entrance["flash"] = json!({"tick":flash,"color":[255,255,255],"step":byte(0x402708)?,"hold":byte(0x4026ff)?});

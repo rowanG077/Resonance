@@ -2,9 +2,10 @@
 use super::preparation::Artwork;
 use anyhow::{Context, Result, ensure};
 use resonance_battle::ResourceId;
+use resonance_content::requirements;
 use resonance_content::{
     animation::Skeleton,
-    battle_effect::{EffectImage, SourceBank, Tints},
+    battle_effect::{EffectImage, ParticleBlend, SourceBank, Tints},
     battle_model::{Trail, TrailMaterial, TrailTexture},
     diagnostics::Diagnostics,
     model_preview::PreviewPart,
@@ -149,10 +150,7 @@ impl Artwork<'_> {
         for palette in ModelAccessory::SPARKLE_PALETTES {
             let page = sparkle_texture.palette_image(0, palette)?;
             let image = &sparkle_texture.images[page];
-            ensure!(
-                image.size == [512, 512],
-                "invalid wing sparkle atlas dimensions"
-            );
+            requirements!("invalid wing sparkle atlas dimensions" => image.size == [512, 512]);
         }
         let scene = source
             .wings
@@ -205,7 +203,7 @@ impl Artwork<'_> {
         let scene = &parts.first().context("attached model has no mesh")?.scene;
         let skeleton = Skeleton::from_glb(&files.read(&scene.mesh)?)?;
         ensure!(
-            crate::battle::model::matches_scene(&skeleton, scene),
+            scene.matches_skeleton(&skeleton),
             "attached mesh skeleton differs from its descriptor"
         );
         binding.transform.validate()?;
@@ -228,10 +226,7 @@ impl Artwork<'_> {
                 Ok(motion)
             })
             .transpose()?;
-        ensure!(
-            !binding.wing_layers || motion.is_some(),
-            "layered wings require motion"
-        );
+        requirements!("layered wings require motion" => !binding.wing_layers || motion.is_some());
         let attachment = match binding.placement {
             resonance_content::battle_model::AttachmentPlacement::Bone(bone) => {
                 ensure!(
@@ -430,14 +425,17 @@ pub(super) fn texture_channels(
         .collect()
 }
 
+/// Material overrides reachable through one selected particle.
+#[derive(Default)]
+pub struct EffectVariants {
+    pub palettes: BTreeSet<[u8; 2]>,
+    pub blends: BTreeSet<ParticleBlend>,
+}
+
 pub struct RenderEffect {
     pub resource: ResourceId,
     pub source: Arc<SourceBank>,
-    pub textures: BTreeMap<u8, Vec<resonance_content::battle_effect::EffectTexture>>,
-    /// Particle declarations reached by the selected programs.
-    pub members: BTreeSet<u16>,
-    pub palettes: BTreeMap<u16, BTreeSet<[u8; 2]>>,
-    pub blends: BTreeMap<u16, BTreeSet<u8>>,
+    pub members: BTreeMap<u16, EffectVariants>,
 }
 
 pub struct RenderTrail {
@@ -480,10 +478,11 @@ pub fn effects(
     tints: Option<&Tints>,
     diagnostics: &Diagnostics,
 ) -> Result<RenderEffect> {
-    let mut members = BTreeSet::new();
-    let mut tinted_members = BTreeSet::new();
-    let mut palettes: BTreeMap<u16, BTreeSet<[u8; 2]>> = BTreeMap::new();
-    let mut blends: BTreeMap<u16, BTreeSet<u8>> = BTreeMap::new();
+    use resonance_content::battle_effect::{EffectOperation, ValueRange};
+    let mut members = BTreeMap::<u16, EffectVariants>::new();
+    let choices = |range: Option<ValueRange>, fallback| {
+        range.map_or(fallback..=fallback, ValueRange::selectors)
+    };
     for &member in programs {
         let Some(program) = diagnostics.attempt(
             "battle effect rendering",
@@ -493,71 +492,47 @@ pub fn effects(
             continue;
         };
         for event in program {
-            use resonance_content::battle_effect::EffectOperation;
-            if let EffectOperation::Spawn {
+            let EffectOperation::Spawn {
                 particle,
                 blend,
                 palette,
                 birth,
             } = &event.operation
-            {
-                let member = u16::from(*particle);
-                members.insert(member);
-                if birth.element_tint {
-                    tinted_members.insert(member);
-                }
-                if birth.palette.is_some() || birth.alpha_palette.is_some() || palette.is_some() {
-                    let initial = source.particle(usize::from(*particle))?.state.palettes;
-                    let choices = |range: Option<resonance_content::battle_effect::ValueRange>,
-                                   fallback| {
-                        range.map_or(fallback..=fallback, |range| {
-                            range.min.round().clamp(0., 255.) as u8
-                                ..=range.max.round().clamp(0., 255.) as u8
-                        })
-                    };
-                    for color in choices(birth.palette, palette.unwrap_or(initial[0])) {
-                        for alpha in choices(birth.alpha_palette, initial[1]) {
-                            palettes.entry(member).or_default().insert([color, alpha]);
-                        }
-                    }
-                }
-                if let Some(blend) = blend {
-                    blends.entry(member).or_default().insert(*blend);
+            else {
+                continue;
+            };
+            // program() already admitted the referenced template.
+            let template = source.actors[usize::from(*particle)].template()?;
+            let [color, alpha] = template.state.palettes;
+            let variants = members.entry(u16::from(*particle)).or_default();
+            if birth.palette.is_some() || birth.alpha_palette.is_some() || palette.is_some() {
+                for primary in choices(birth.palette, palette.unwrap_or(color)) {
+                    variants
+                        .palettes
+                        .extend(choices(birth.alpha_palette, alpha).map(|a| [primary, a]));
                 }
             }
+            if let Some(tints) = tints
+                && (template.element_tint || birth.element_tint)
+            {
+                variants
+                    .palettes
+                    .extend(tints.palettes.iter().map(|&p| [p, alpha]));
+            }
+            variants.blends.extend(blend);
         }
     }
-
-    for &member in &members {
-        let particle = source.particle(usize::from(member))?;
-        if let Some(tints) = tints
-            && (particle.element_tint || tinted_members.contains(&member))
-        {
-            let mut pairs = BTreeSet::new();
-            for &palette in &tints.palettes {
-                pairs.insert([palette, particle.state.palettes[1]]);
-            }
-            palettes.entry(member).or_default().extend(pairs);
-        }
+    // A sound/controller-only member has no particle material dependency.
+    if !members.is_empty() {
+        diagnostics.attempt(
+            "battle effect artwork",
+            source.art.as_ref().context("missing battle effect artwork"),
+        )?;
     }
     Ok(RenderEffect {
         resource,
         source: Arc::clone(source),
-        textures: if members.is_empty() {
-            // A sound/controller-only member has no particle material dependency.
-            BTreeMap::new()
-        } else {
-            diagnostics
-                .attempt(
-                    "battle effect artwork",
-                    source.art.as_ref().context("missing battle effect artwork"),
-                )?
-                .map(|art| art.textures.clone())
-                .unwrap_or_default()
-        },
         members,
-        palettes,
-        blends,
     })
 }
 
@@ -618,17 +593,18 @@ mod tests {
     use super::*;
     use resonance_content::{
         TextureWrap,
-        battle_effect::{Art, EffectTexture},
+        battle_effect::EffectTexture,
         font::UiTexture,
         texture::{Filter, TextureLod},
     };
 
     fn texture(name: &str, indexed: bool, pages: usize) -> EffectTexture {
+        use resonance_content::battle_effect::Palette;
         EffectTexture {
             palette_sets: vec![if indexed {
-                (0..pages).map(Some).collect()
+                Palette::Choices((0..pages).map(Some).collect())
             } else {
-                vec![Some(0); 256]
+                Palette::Constant(0)
             }],
             images: (0..pages)
                 .map(|page| UiTexture {
@@ -654,7 +630,7 @@ mod tests {
 
                 "resource": 0, "mesh": "body.glb", "textures": ["face", "body"],
                 "materials": [{
-                    "meshes": [0],
+                    "draw_order":0,
                     "color": {"texture": 1, "wrap_u": "repeat", "wrap_v": "repeat", "nearest_min": false, "nearest_mag": false},
                     "multiply": {"texture": 0, "wrap_u": "repeat", "wrap_v": "repeat", "nearest_min": false, "nearest_mag": false},
                     "vertex_color": true, "blend": false, "depth_write": true
@@ -681,37 +657,9 @@ mod tests {
 
     #[test]
     fn invalid_effect_models_leave_other_resources_usable() -> Result<()> {
-        use resonance_content::{
-            animation::Transform,
-            battle_model::{ModelPart, Rig},
-            prepared::Files,
-        };
-        let mut layer: PreviewPart =
-            serde_json::from_value(serde_json::json!({"mesh":"effect.glb"}))?;
-        layer.scene.bone_names.push("root".into());
-        let mut part = ModelPart {
-            rig: Rig {
-                skeleton: Skeleton::single("root"),
-                attachments: BTreeMap::new(),
-            },
-            layer_skeletons: BTreeMap::new(),
-            layers: vec![layer],
-        };
-        let mut files = Files::new(Diagnostics::default());
-        let mut node = serde_json::to_value(Transform::default())?;
-        node["name"] = "root".into();
-        node["extras"] = serde_json::json!({"resonance_bone": 0});
-        let mut json = serde_json::to_vec(&serde_json::json!({
-            "asset": {"version": "2.0"}, "nodes": [node],
-        }))?;
-        json.resize(json.len().next_multiple_of(4), b' ');
-        let mut mesh = b"glTF".to_vec();
-        for word in [2_u32, 20 + json.len() as u32, json.len() as u32] {
-            mesh.extend(word.to_le_bytes());
-        }
-        mesh.extend(b"JSON");
-        mesh.extend(json);
-        files.insert("effect.glb".into(), mesh.into());
+        use resonance_content::prepared::Files;
+        let (files, mut part) =
+            crate::battle::model::effect_fixture(Files::new(Diagnostics::default()), false)?;
         let cache = Default::default();
         let (model, render) = effect_model(&files, &part, ResourceId(1), false, &cache)?.unwrap();
         assert_eq!(model.resource(), render.resource);
@@ -728,8 +676,6 @@ mod tests {
     fn unavailable_programs_do_not_block_nonvisual_programs() {
         use resonance_content::battle_effect::{EffectOperation, ScheduledEvent};
         let source = Arc::new(SourceBank {
-            template_names: Vec::new(),
-            document: None,
             programs: vec![vec![ScheduledEvent {
                 at: 0,
                 operation: EffectOperation::Shake {
@@ -737,23 +683,15 @@ mod tests {
                     amplitude: 2,
                 },
             }]],
-            actors: vec![],
-            art: None,
+            ..SourceBank::default()
         });
         let diagnostics = Diagnostics::default();
         let prepared = effects(ResourceId(77), &source, &[0, 1], None, &diagnostics).unwrap();
-        assert!(prepared.members.is_empty());
-        assert!(prepared.textures.is_empty());
-        assert_eq!(diagnostics.entries().len(), 1);
-        assert!(
-            effects(
-                ResourceId(77),
-                &source,
-                &[0, 1],
-                None,
-                &Diagnostics::new(true)
-            )
-            .is_err()
+        observe!("unused effect art";
+            prepared.members.is_empty();
+            prepared.source.textures().is_empty();
+            diagnostics.entries().len() => 1;
+            effects(ResourceId(77), &source, &[0, 1], None, &Diagnostics::new(true)).is_err();
         );
     }
 
@@ -774,18 +712,11 @@ mod tests {
             }),
         )?;
         let selected = texture_channels(&channels, &primary)?;
-        assert_eq!(
-            selected
-                .iter()
-                .map(|c| (c.texture, c.frames))
-                .collect::<Vec<_>>(),
-            [(3, 16), (1, 8)]
+        observe!("texture channels";
+            selected.iter().map(|c| (c.texture, c.frames)).collect::<Vec<_>>() => [(3, 16), (1, 8)];
+            channels[0].texture => ExpressionTexture::Role(FacialTexture::Eyes);
+            texture_channels(&[], &primary)?.is_empty();
         );
-        assert_eq!(
-            channels[0].texture,
-            ExpressionTexture::Role(FacialTexture::Eyes)
-        );
-        assert!(texture_channels(&[], &primary)?.is_empty());
         // Explicit mod selections are honored, even for the first party channel.
         let mut edited = channels.clone();
         edited[0].texture = ExpressionTexture::Slot(0);
@@ -814,42 +745,25 @@ mod tests {
 
     #[test]
     fn body_attachment_suppression_keeps_transforms_and_respects_profile_flag() {
-        use resonance_content::animation::{Bone, Transform};
-        let skeleton = Skeleton {
-            bones: [
-                "root",
-                "kk00",
-                "Kk01",
-                "pa00",
-                "PA_attachment",
-                "at00",
-                "k",
-                "hand",
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, name)| Bone {
-                name: name.into(),
-                parent: (index != 0).then_some(0),
-                parent_transform: None,
-                shadow_bounds: true,
-                bind: Transform::default(),
-            })
-            .collect(),
-        };
+        let mut skeleton = Skeleton::single("root");
+        for name in ["kk00", "Kk01", "pa00", "PA_attachment", "at00", "k", "hand"] {
+            let mut bone = skeleton.bones[0].clone();
+            bone.parent = Some(0);
+            bone.name = name.into();
+            skeleton.bones.push(bone);
+        }
         let before = skeleton.bind_pose().unwrap().global;
-        assert_eq!(
-            suppressed_body_nodes(&skeleton, false),
-            BTreeSet::from([1, 2, 3, 4])
+        observe!("hidden nodes";
+            suppressed_body_nodes(&skeleton, false) => BTreeSet::from([1, 2, 3, 4]);
+            suppressed_body_nodes(&skeleton, true).is_empty();
+            skeleton.bind_pose().unwrap().global => before;
         );
-        assert!(suppressed_body_nodes(&skeleton, true).is_empty());
-        assert_eq!(skeleton.bind_pose().unwrap().global, before);
     }
 
     #[test]
     fn program_overrides_select_particle_materials_without_tints() {
         use resonance_content::battle_effect::{EffectOperation, ScheduledEvent};
-        let mut source = bank(BTreeMap::from([(
+        let mut source = SourceBank::with_textures(BTreeMap::from([(
             0,
             vec![texture("color", true, 64), texture("alpha", true, 32)],
         )]));
@@ -872,43 +786,32 @@ mod tests {
             at: 0,
             operation: EffectOperation::Spawn {
                 particle: 0,
-                blend: Some(0),
+                blend: Some(ParticleBlend::Alpha),
                 palette: Some(26),
                 birth: Default::default(),
             },
         }]);
         let source = Arc::new(source);
         let result = effects(ResourceId(77), &source, &[0], None, &Diagnostics::new(true)).unwrap();
-        assert_eq!(result.palettes[&0], BTreeSet::from([[26, 1]]));
-        assert_eq!(result.blends, BTreeMap::from([(0, BTreeSet::from([0]))]));
-        assert_eq!(result.members, BTreeSet::from([0]));
-        assert_eq!(source.actors[0].particle_visual().unwrap().blend, 1);
-        assert_eq!(source.actors[0].template().unwrap().state.palettes, [9, 1]);
-    }
-
-    fn bank(textures: BTreeMap<u8, Vec<EffectTexture>>) -> SourceBank {
-        SourceBank {
-            template_names: Vec::new(),
-            document: None,
-            programs: vec![],
-            actors: vec![],
-            art: Some(Art {
-                textures,
-                models: BTreeMap::new(),
-            }),
-        }
+        observe!("authored particle material";
+            result.members[&0].palettes => BTreeSet::from([[26, 1]]);
+            result.members[&0].blends => BTreeSet::from([ParticleBlend::Alpha]);
+            result.members.keys().copied().collect::<Vec<_>>() => [0];
+            source.actors[0].particle_visual().unwrap().blend => ParticleBlend::Additive;
+            source.actors[0].template().unwrap().state.palettes => [9, 1];
+        );
     }
 
     #[test]
     fn weapon_trails_require_a_complete_optional_resource() -> Result<()> {
-        let common = bank(BTreeMap::from([
+        let common = SourceBank::with_textures(BTreeMap::from([
             (0, vec![texture("blade", true, 15)]),
             (2, vec![texture("common", true, 2)]),
         ]));
         let mut owner = texture("owner", true, 2);
         owner.images[1].path = "owner/sprites#trail".into();
         owner.images[1].region = Some([16, 8, 128, 256]);
-        let enemy = bank(BTreeMap::from([(2, vec![owner])]));
+        let enemy = SourceBank::with_textures(BTreeMap::from([(2, vec![owner])]));
         let material = TrailMaterial {
             smooth: false,
             fixed_variant: false,
@@ -956,7 +859,8 @@ mod tests {
         );
         // A fixed material requires only the authored palette, even on a party weapon.
         blade.material.fixed_variant = true;
-        let single = bank(BTreeMap::from([(0, vec![texture("fixed", true, 1)])]));
+        let single =
+            SourceBank::with_textures(BTreeMap::from([(0, vec![texture("fixed", true, 1)])]));
         let fixed = prepare_blade(&blade, &single)?.unwrap();
         assert_eq!(fixed.textures.len(), 1);
         assert_eq!(fixed.textures[0].as_ref().unwrap().0.path, "fixed-0.ktx2");
@@ -985,8 +889,7 @@ mod profile_anchor_tests {
         skeleton.bones.insert(0, root);
         head.offset[1] += 12.;
         let prepared = TargetAnchor::prepare(&shared, &head, &skeleton)?;
-        assert_eq!(prepared.bone, Some(1));
-        assert_eq!(prepared.offset, [2., 52., 3.]);
+        resonance_content::observe!(prepared.bone => Some(1), prepared.offset => [2., 52., 3.]);
         let independent = Target::Joint(HeadAnchor {
             bone: "root".into(),
             offset: [0.; 3],

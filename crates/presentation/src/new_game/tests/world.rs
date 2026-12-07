@@ -1,31 +1,20 @@
 //! Cold world startup, walking the imported catalogue and checkpoint restoration.
 use super::*;
 use crate::{field_test::dialogue_input, saves::SceneCheckpoint};
+use resonance_content::overworld::document::{Presentation, cinematics::BINDINGS};
 use resonance_content::overworld::{
     Marker,
     landmarks::{Key as Landmark, Located},
 };
-use resonance_events::{GameWorld, WorldTarget};
+use resonance_content::resources::NativeBindings;
+use resonance_events::{EventRuntime, GameWorld, Outcome::Cancelled, WorldTarget};
+use resonance_game::skit;
 use resonance_game::{
     clock::PlayTime,
     overworld::{self as game, Session as WorldSession},
 };
 
-fn world_session(
-    prepared: &game::Prepared,
-    state: TravelState,
-    progress: PersistentState,
-    clock: PlayTime,
-) -> Result<WorldSession> {
-    WorldSession::enter(
-        prepared.assets(state.world, &progress)?,
-        state,
-        progress,
-        clock,
-    )
-}
-
-fn restore_world(package: &Arc<WorldPackage>, saved: game::Checkpoint) -> Result<Session> {
+fn restore_world(package: &WorldPackage, saved: game::Checkpoint) -> Result<Session> {
     Session::load_world_prepared(
         package.clone(),
         SceneCheckpoint::World(saved),
@@ -34,16 +23,16 @@ fn restore_world(package: &Arc<WorldPackage>, saved: game::Checkpoint) -> Result
     )
 }
 
+/// Run a native update before testing its result. Leave timeouts to the
+/// caller so failures retain their scene or landmark context.
 fn enter_landmark(scene: &mut WorldSession, landmark: &Landmark, limit: usize) -> Result<bool> {
     if !scene.events.enter_landmark(landmark, 2)? {
         return Ok(false);
     }
-    for _ in 0..limit {
+    updates(limit, || {
         scene.step(default())?;
-        if scene.events.world.field_transition.is_some() {
-            break;
-        }
-    }
+        Ok(scene.events.world.field_transition.is_some())
+    })?;
     Ok(true)
 }
 
@@ -64,54 +53,29 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
     let diagnostics = Diagnostics::new(true);
     let library = Library::open(&root, &[])?;
     let package = prepared_world(&library, &mut cache, &diagnostics)?;
-    let library = package
-        .world
-        .files
-        .library()
-        .context("world fixture namespace")?;
-    let bindings = library.document::<resonance_content::resources::NativeBindings<
-        resonance_content::overworld::document::Presentation,
-    >>(resonance_content::overworld::document::cinematics::BINDINGS)?;
+    let library = package.world.namespace()?;
+    let bindings = library.document::<NativeBindings<Presentation>>(BINDINGS)?;
     let prepared = &package.world;
-    let persistent = story_progress(
-        prepared.resources.session_data.as_ref().unwrap(),
-        14_000_000,
-    )?;
+    let persistent = story_progress(&prepared.menu.session, 14_000_000)?;
     let state = on_foot(MapWorld::Sylvarant, [9770., 24160.])?;
-    let world = world_session(prepared, state, persistent, default())?;
+    let world = prepared.start(state, persistent, default())?;
     let mut owner = restore_world(&package, world.checkpoint()?)?;
     for id in 513..=526 {
         let position = owner.overworld().unwrap().session.travel.state().position;
-        let resources = owner.events().resources().clone();
+        let resources = owner.events.resources().clone();
+        let resume = Some(resonance_events::SceneDestination::ResumeWorld);
         let request = owner
-            .events_mut()
+            .events
             .world
-            .request_world(
-                id,
-                0,
-                Some(resonance_events::SceneDestination::ResumeWorld),
-                &resources,
-            )
+            .request_world(id, 0, resume, &resources)
             .map_err(anyhow::Error::msg)?;
-        let models = WorldPackage::required_models(
-            library,
-            owner.events().world.party.as_ref().unwrap(),
-            &owner.events().persistent_assets()?,
-        )?;
-        let selected = Arc::new(WorldPackage::capture_for(
-            library,
-            &mut cache,
-            Some(bindings.target(u32::from(id))?),
-            &[],
-            &models,
-            || false,
-            diagnostics.clone(),
-        )?);
+        let mut selection = crate::overworld::Selection::transition(library, &owner.events)?;
+        selection.cinematic = Some(bindings.target(u32::from(id))?.clone());
+        // The cinematic test isolates authored media from the live session bank.
+        selection.assets.clear();
+        let selected = selection.capture(library, &mut cache, || false, diagnostics.clone())?;
         owner.change_world(selected.clone())?;
-        assert_eq!(
-            request.progress().outcome,
-            Some(resonance_events::Outcome::Cancelled)
-        );
+        assert_eq!(request.progress().outcome, Some(Cancelled));
         let scenes = if id == 516 { vec![516, 517] } else { vec![id] };
         for expected in scenes {
             if expected == 525 {
@@ -119,15 +83,14 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
             }
             let scene = &mut owner.overworld_mut().unwrap().session;
             let key = bindings.target(u32::from(expected))?;
-            assert_eq!(&scene.cinematic.as_ref().unwrap().key, key);
-            assert!(scene.checkpoint().is_err());
-            assert!(!scene.player_has_control());
-            for _ in 0..2200 {
-                scene.step(default())?;
-                if scene.events.world.world_transition.is_some() {
-                    break;
-                }
+            observe! {
+                &scene.cinematic.as_ref().unwrap().key => key,
+                scene.checkpoint().is_err(), !scene.player_has_control(),
             }
+            updates(2200, || {
+                scene.step(default())?;
+                Ok(scene.events.world.world_transition.is_some())
+            })?;
             let next = scene
                 .events
                 .world
@@ -143,15 +106,13 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
             assert_eq!(scene.cinematic.as_ref().unwrap().ticks(), ticks);
             let request = scene.events.world.world_transition.as_ref().unwrap();
             let next_is_cinematic = matches!(request.target, WorldTarget::Cinematic { .. });
-            owner.change_world(if next_is_cinematic {
-                selected.clone()
+            let destination = if next_is_cinematic {
+                &selected
             } else {
-                package.clone()
-            })?;
-            assert_eq!(
-                next.progress().outcome,
-                Some(resonance_events::Outcome::Cancelled)
-            );
+                &package
+            };
+            owner.change_world(destination.clone())?;
+            assert_eq!(next.progress().outcome, Some(Cancelled));
         }
         let world = &owner.overworld().unwrap().session;
         assert!(world.cinematic.is_none());
@@ -171,16 +132,14 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
 #[test]
 #[ignore = "requires the complete cooked field catalogue in RESONANCE_TEST_ASSETS"]
 fn original_world_landmarks_prepare_and_enter_their_fields() -> Result<()> {
-    let root = installed_assets()?;
-    let prepared = capture_world(&root)?.world;
+    let prepared = capture_world(&Install::new()?.base)?.world;
     ensure!(
         prepared.resources.fields.len() > 490,
         "full field catalogue required"
     );
-    let namespace = prepared.resources.namespace().map_err(anyhow::Error::msg)?;
-    let caravan: Landmark = native_key(namespace, 53)?;
+    let caravan: Landmark = native_key(&prepared.resources, 53)?;
     let selected = selected_ids("RESONANCE_WORLD_LANDMARKS", |id| {
-        native_key::<resonance_content::overworld::landmarks::Landmark>(namespace, id)
+        native_key::<resonance_content::overworld::landmarks::Landmark>(&prepared.resources, id)
     })?;
     let mut failures = Vec::new();
     let mut destinations = BTreeSet::new();
@@ -193,7 +152,7 @@ fn original_world_landmarks_prepare_and_enter_their_fields() -> Result<()> {
         {
             continue;
         }
-        match check_landmark(&root, &prepared, landmark, &caravan) {
+        match check_landmark(&prepared, landmark, &caravan) {
             Ok(Some(field)) => {
                 destinations.insert(field);
             }
@@ -224,22 +183,16 @@ fn selected_ids<T: Ord>(
 }
 
 fn check_landmark(
-    root: &Path,
     prepared: &game::Prepared,
     landmark: &Located,
     caravan: &Landmark,
 ) -> Result<Option<FieldKey>> {
     let world = landmark.world;
-    let mut progress = exploration_progress(prepared.resources.session_data.as_ref().unwrap())?;
+    let mut progress = exploration_progress(&prepared.menu.session)?;
     progress
         .memory
         .write(0x50, symphonia_script::Width::S32, world.index() as i32)?;
-    let mut scene = world_session(
-        prepared,
-        on_foot(world, landmark.position)?,
-        progress,
-        default(),
-    )?;
+    let mut scene = prepared.start(on_foot(world, landmark.position)?, progress, default())?;
     if !enter_landmark(&mut scene, &landmark.key, 180)? {
         return Ok(None);
     }
@@ -247,7 +200,7 @@ fn check_landmark(
         return Ok(None);
     };
     let map = request.map.clone();
-    let package = FieldPackage::prepare(root, &map, &mut Cache::default(), || false)
+    let package = capture_field(prepared.namespace()?, &map, &mut Cache::default())
         .with_context(|| format!("prepare map {map}"))?;
     let mut entry = scene.field_entry()?;
     let carried_camera = entry.camera.is_some();
@@ -276,12 +229,11 @@ fn check_landmark(
             || scene.field_transition.is_some()
             || scene.world_transition.is_some()
     };
-    for _ in 0..2400 {
-        silent_step(&mut field, dialogue_input()).with_context(|| format!("step map {map}"))?;
-        if entered(&field) {
-            break;
-        }
-    }
+    updates(2400, || {
+        silent_step(&mut field, dialogue_input())?;
+        Ok(entered(&field))
+    })
+    .with_context(|| format!("step map {map}"))?;
     let scene = &field.events.world;
     let control = field.player_has_control();
     if carried_camera && control {
@@ -330,12 +282,7 @@ fn check_landmark(
         "test return lost its saved world position"
     );
     let progress = field.events.persistent_state()?;
-    let resumed = WorldSession::return_from_field(
-        prepared.assets(world, &progress)?,
-        request,
-        progress,
-        field.play_time,
-    )?;
+    let resumed = prepared.enter(&request.target, progress, field.play_time)?;
     ensure!(
         resumed.travel.state().world == world,
         "test returned to the wrong world"
@@ -353,41 +300,29 @@ fn check_caravan(field: &mut FieldSession) -> Result<()> {
         "caravan NPC interaction missing"
     );
     let mut seen = false;
-    for _ in 0..2400 {
+    updates(2400, || {
         silent_step(field, dialogue_input())?;
         seen |= !field.events.world.dialogue.is_empty();
-        if field.player_has_control() {
-            break;
-        }
-    }
+        Ok(field.player_has_control())
+    })?;
     ensure!(
         seen && field.player_has_control(),
         "caravan NPC dialogue did not finish"
     );
     ensure!(field.events.trigger(1000, true)?, "caravan exit missing");
-    wait_field(field, 180, |field| {
-        field.events.world.world_transition.is_some()
-    })?;
     ensure!(
-        field.events.world.world_transition.is_some(),
+        exit_to_world(field, 180)?,
         "caravan did not return to the world"
     );
     println!("Nova's Caravan NPC dialogue and world return passed");
     Ok(())
 }
 
-fn wait_field(
-    field: &mut FieldSession,
-    limit: usize,
-    done: impl Fn(&FieldSession) -> bool,
-) -> Result<()> {
-    for _ in 0..limit {
+fn exit_to_world(field: &mut FieldSession, limit: usize) -> Result<bool> {
+    updates(limit, || {
         field.step(default())?;
-        if done(field) {
-            break;
-        }
-    }
-    Ok(())
+        Ok(field.events.world.world_transition.is_some())
+    })
 }
 
 #[test]
@@ -417,12 +352,12 @@ fn original_all_fields_have_complete_preparation_inventories() -> Result<()> {
                 println!("Map {map} has no room geometry or collision; checked its inventory only");
                 return Ok(());
             }
-            let progress = exploration_progress(&package.data)?;
+            let progress = exploration_progress(&package.menu.session)?;
             let mut field = package.enter(FieldEntry {
                 allow_incomplete_scripts: true,
                 persistent: progress,
                 available_fields: fields.clone(),
-                ..Default::default()
+                ..default()
             })?;
             field.enter_exploration("Field catalogue walking check".into())?;
             ensure!(
@@ -475,8 +410,7 @@ fn original_all_fields_have_complete_preparation_inventories() -> Result<()> {
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; no devices"]
 fn salvation_doorways_return_to_the_requested_field() -> Result<()> {
-    let root = installed_assets()?;
-    let mut field = crate::field_test::Scene::story(&root, 81, 14_000_000, |entry| {
+    let mut field = Install::new()?.field(81)?.story(14_000_000, |entry, _| {
         entry.allow_incomplete_scripts = true;
         entry.position = [557., 83., 124.];
         Ok(())
@@ -491,15 +425,15 @@ fn salvation_doorways_return_to_the_requested_field() -> Result<()> {
             field.events.trigger(trigger, true)?,
             "doorway trigger missing"
         );
-        field.until(Default::default(), |f| {
+        field.until(default(), |f| {
             ensure!(f.events.exploration_error.is_none(), "door script failed");
             Ok(f.events.world.field_transition.is_some())
         })?;
         assert_eq!(
             field.events.world.field_transition.as_ref().unwrap().map,
-            Library::open(&root, &[])?.native_key(destination)?
+            field.namespace()?.native_key(destination)?
         );
-        field.follow_transition(&root)?;
+        field.follow_transition()?;
     }
     Ok(())
 }
@@ -507,29 +441,21 @@ fn salvation_doorways_return_to_the_requested_field() -> Result<()> {
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; original overworld discovery skit choices"]
 fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result<()> {
-    let root = installed_assets()?;
-    let package = capture_world(&root)?;
+    let package = capture_world(&Install::new()?.base)?;
     let audio = package.audio.clone();
     let prepared = package.world;
-    let data = prepared.resources.session_data.as_ref().unwrap();
+    let data = &prepared.menu.session;
     let mut world = GameWorld::default();
-    world.party = Some(Party::new(data, Default::default())?);
+    world.party = Some(Party::new(data, default())?);
     world.input_enabled = true;
     let program =
-        resonance_content::scenario::program(&prepared.files, &prepared.definition.script)?;
-    let mut parent = resonance_events::EventRuntime::with_state(
-        program,
-        prepared.resources.clone(),
-        world,
-        Default::default(),
-    )?;
-    let library = prepared
-        .files
-        .library()
-        .context("world fixture namespace")?;
-    let prepare_skit = |key, events: &resonance_events::EventRuntime| {
+        resonance_content::scenario::program(&prepared.menu.files, &prepared.definition.script)?;
+    let mut parent =
+        EventRuntime::with_state(program, prepared.resources.clone(), world, default())?;
+    let library = prepared.namespace()?;
+    let prepare_skit = |key, events: &EventRuntime| {
         PreparedSkit::capture(
-            prepared.files.clone(),
+            prepared.menu.files.clone(),
             (*prepared.resources).clone(),
             key,
             audio.clone(),
@@ -553,8 +479,7 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
     assert_eq!(skits.range(502..=541).count(), 40);
     for (&id, (key, skit)) in skits.range(502..=541) {
         let before = visits(&parent.world)?;
-        let mut playback =
-            resonance_game::skit::Playback::start(skit, &mut parent, true, false, None)?;
+        let mut playback = skit::Playback::start(skit, &mut parent, true, false, None)?;
         assert_eq!(&playback.key, key);
         let state = &mut playback.events.world;
         assert_eq!(visits(state)?, before);
@@ -568,9 +493,9 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
             choice_seen |= !playback.events.world.choices.is_empty();
             done = playback.step(
                 &mut parent,
-                resonance_game::skit::Input {
+                skit::Input {
                     confirm: tick % 30 == 10,
-                    ..Default::default()
+                    ..default()
                 },
             )?;
             parent.world.audio_commands.clear();
@@ -582,12 +507,11 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
             done && text_seen && choice_seen,
             "skit {id} failed: complete={done}, text={text_seen}, choice={choice_seen}"
         );
-        assert!(playback.step(&mut parent, Default::default())?);
+        assert!(playback.step(&mut parent, default())?);
         assert_eq!(visits(&parent.world)?, before + 1);
     }
     let before = parent.save_progress()?;
-    let mut preview =
-        resonance_game::skit::Playback::start(&skits[&502].1, &mut parent, true, true, None)?;
+    let mut preview = skit::Playback::start(&skits[&502].1, &mut parent, true, true, None)?;
     preview.events.world.script_state.clear();
     preview.events.world.event_flags.clear();
     preview.events.world.party.as_mut().unwrap().gald = before.party.gald + 1;
@@ -595,18 +519,18 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
     for _ in 0..120 {
         preview.step(
             &mut parent,
-            resonance_game::skit::Input {
+            skit::Input {
                 skip: true,
-                ..Default::default()
+                ..default()
             },
         )?;
     }
-    assert!(preview.step(&mut parent, Default::default())?);
+    assert!(preview.step(&mut parent, default())?);
     let after = parent.save_progress()?;
-    assert_eq!(after.script_state, before.script_state);
-    assert_eq!(after.script_globals, before.script_globals);
-    assert_eq!(after.event_flags, before.event_flags);
-    assert_eq!(after.party.gald, before.party.gald);
+    observe! {
+        after.script_state => before.script_state, after.script_globals => before.script_globals,
+        after.event_flags => before.event_flags, after.party.gald => before.party.gald,
+    }
     // Exercise the coastal Raine discovery through the owning world VM too:
     // completion must retire the skit and release the suspended contact event.
     let mut persistent = parent.persistent_state()?;
@@ -614,20 +538,15 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
         .memory
         .write(0x40, symphonia_script::Width::S32, 14_000_000)?;
     persistent.party.as_mut().unwrap().formation = (1..=4)
-        .map(|id| {
-            prepared
-                .resources
-                .key::<resonance_content::characters::Entry>(&id.into())
-                .map_err(anyhow::Error::msg)
-        })
+        .map(|id| native_key(&prepared.resources, id))
         .collect::<Result<_>>()?;
     let start = on_foot(MapWorld::Sylvarant, [2763., 49152.])?;
-    let mut scene = world_session(&prepared, start, persistent, default())?;
+    let mut scene = prepared.start(start, persistent, default())?;
     let mut started = false;
     for tick in 0..12_000 {
         scene.step(game::Input {
             confirm: tick % 30 == 10,
-            ..Default::default()
+            ..default()
         })?;
         scene.events.world.audio_commands.clear();
         if let Some(request) = scene.pending_skit().cloned() {
@@ -666,7 +585,7 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
     let prepared = package.world.clone();
     let mut resident = Resident::default();
     resident.library = Some(library);
-    let data = prepared.resources.session_data.as_ref().unwrap();
+    let data = &prepared.menu.session;
     let header = resonance_formats::save::Header {
         version: resonance_formats::save::VERSION,
         label: "World test".into(),
@@ -686,7 +605,7 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
             mount,
             altitude: if is_airborne(mount) { 600. } else { 0. },
         };
-        let session = world_session(&prepared, state, persistent, PlayTime::resume(12345))?;
+        let session = prepared.start(state, persistent, PlayTime::resume(12345))?;
         let state = session.travel.state().clone();
         let mut saved = session.checkpoint()?;
         saved.progress.party.gald = u32::MAX;
@@ -699,60 +618,50 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
         };
         let scene = &restored.overworld().unwrap().session;
         let party = scene.events.world.party.as_ref().unwrap();
-        assert_eq!(party.gald, 99_999_999);
-        assert_eq!(party.members[0].tp, party.members[0].maximum_vitals()[1]);
-        assert_eq!(scene.travel.state(), &state);
-        assert_eq!(scene.play_time.total(), 12345);
-        assert_eq!(scene.events.tick(), session.events.tick());
-        assert!(matches!(restored.scene, Scene::World(..)));
-        assert!(!restored.ready_for_field);
-        assert!(restored.pending_movie.is_none());
-        assert!(restored.audio.is_some());
+        observe! {
+            party.gald => 99_999_999, party.members[0].tp => party.members[0].maximum_vitals()[1],
+            scene.travel.state() => &state, scene.play_time.total() => 12345,
+            scene.events.tick() => session.events.tick(), matches!(restored.scene, Scene::World(..)),
+            !restored.ready_for_field, restored.pending_movie.is_none(), restored.audio.is_some(),
+        }
         let world = &mut restored.overworld_mut().unwrap().session;
         let tick = world.events.tick();
-        world.step(game::Input {
-            menu: press(Button::Menu),
-            ..Default::default()
-        })?;
-        assert!(world.menu.is_some());
-        assert!(!world.player_has_control());
-        assert!(world.checkpoint().is_err());
+        let menu = |button| game::Input {
+            menu: press(button),
+            ..default()
+        };
+        world.step(menu(Button::Menu))?;
+        observe! {world.menu.is_some(),!world.player_has_control(),world.checkpoint().is_err()}
         for _ in 0..20 {
+            let travel = game::travel::Input {
+                cycle_map: true,
+                toggle_perspective: true,
+                ..default()
+            };
             world.step(game::Input {
-                travel: game::travel::Input {
-                    cycle_map: true,
-                    toggle_perspective: true,
-                    ..Default::default()
-                },
-                ..Default::default()
+                travel,
+                ..default()
             })?;
         }
-        assert_eq!(world.travel.state(), &state);
-        assert_eq!(world.events.tick(), tick);
         let menu_save = world.menu.as_ref().unwrap().checkpoint.as_ref().unwrap();
-        assert_eq!(roundtrip(&header, menu_save)?.1.state()?, &state);
-        world.step(game::Input {
-            menu: press(Button::Cancel),
-            ..Default::default()
-        })?;
+        observe! {
+            world.travel.state() => &state, world.events.tick() => tick,
+            roundtrip(&header,menu_save)?.1.state()? => &state,
+        }
+        world.step(menu(Button::Cancel))?;
         // Stop when the menu closes so no contact/event can advance this probe.
         for _ in 0..30 {
             if world.menu.is_none() {
                 break;
             }
-            world.step(Default::default())?;
+            world.step(default())?;
         }
-        assert!(world.menu.is_none());
-        assert!(world.player_has_control());
+        observe! {world.menu.is_none(), world.player_has_control()}
+
         if mount == Mount::Foot {
             world.events.set_global(16, 900_000)?;
             // South enters ISA_T00. Octants 6/7 enter northern ISA_T02 instead.
-            let namespace = world
-                .events
-                .resources()
-                .namespace()
-                .map_err(anyhow::Error::msg)?;
-            let iselia = native_key(namespace, 2)?;
+            let iselia: Landmark = native_key(world.events.resources(), 2)?;
             assert!(enter_landmark(world, &iselia, 120)?);
             let request = world
                 .events
@@ -760,7 +669,7 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
                 .field_transition
                 .clone()
                 .context("Iselia entry did not request a field")?;
-            assert_eq!(request.map, Library::open(&root, &[])?.native_key(330)?);
+            assert_eq!(request.map, prepared.namespace()?.native_key(330)?);
             // A failed asynchronous preparation leaves both the request and its
             // source session intact, and does not automatically retry each frame.
             let mut owner = bevy::prelude::World::new();
@@ -775,28 +684,21 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
             assert!(request.operation.is_pending());
             assert!(owner.resource::<Session>().overworld().is_some());
             restored = owner.remove_resource::<Session>().unwrap();
-            let package = Arc::new(FieldPackage::prepare(
-                &root,
-                &request.map,
-                &mut cache,
-                || false,
-            )?);
-            restored.change_field(package)?;
+            let destination = FieldPackage::prepare(&root, &request.map, &mut cache)?;
+            restored.change_field(Arc::new(destination))?;
             assert!(!request.operation.is_pending());
             assert!(restored.is_field());
             let field = restored.field_mut();
             let party = field.events.world.party.as_ref().unwrap();
             assert_eq!(party.travel.overworld.as_ref(), Some(&state));
-            wait_field(field, 120, FieldSession::player_has_control)?;
-            assert!(
-                field.player_has_control(),
-                "Iselia arrival did not release control"
-            );
+            let arrived = updates(120, || {
+                field.step(default())?;
+                Ok(field.player_has_control())
+            })?;
+            assert!(arrived, "Iselia arrival did not release control");
             // Original ISA_T00's confirmed south exit is registry (2,1000).
             assert!(field.events.trigger(1000, true)?);
-            wait_field(field, 120, |field| {
-                field.events.world.world_transition.is_some()
-            })?;
+            exit_to_world(field, 120)?;
             let request = field
                 .events
                 .world
@@ -807,22 +709,11 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
                 restored.world_package().is_none(),
                 "field entry drops the previous world preparation"
             );
-            let events = restored.events();
-            let library = events
-                .resources()
-                .namespace()
-                .map_err(anyhow::Error::msg)?
-                .clone();
-            let assets = events.persistent_assets()?;
-            let party = events
-                .world
-                .party
-                .as_ref()
-                .context("world return lost its party")?;
-            let models = WorldPackage::required_models(&library, party, &assets)?;
-            let pending =
-                crate::loading::WorldPending::overworld(library, &resident, None, assets, models)?;
-            let current = Arc::new(crate::test_support::await_preparation(&pending)?);
+            let events = &restored.events;
+            let library = events.resources().namespace().map_err(anyhow::Error::msg)?;
+            let pending = crate::overworld::Selection::transition(library, events)?
+                .pending(library, &resident)?;
+            let current = crate::test_support::await_preparation(&pending)?;
             assert!(!Arc::ptr_eq(&current.world, &prepared));
             restored.change_world(current)?;
             assert!(!request.operation.is_pending());

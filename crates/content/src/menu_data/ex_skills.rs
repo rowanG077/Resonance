@@ -237,33 +237,29 @@ pub struct FieldForaging {
 
 impl ExSkillData {
     pub fn validate_rules(&self, items: &super::MenuItems) -> Result<()> {
-        ensure!(
-            self.foraging
-                .pools
-                .values()
-                .all(|pool| !pool.is_empty() && pool.iter().all(|key| items.contains_key(key)))
-                && self
+        requirements! {
+            "invalid field foraging pools" =>
+                self.foraging
+                    .pools
+                    .values()
+                    .all(|pool| !pool.is_empty() && pool.iter().all(|key| items.contains_key(key))),
+                self
                     .foraging
                     .fields
                     .values()
                     .all(|choices| !choices.is_empty()
                         && choices
                             .iter()
-                            .all(|key| self.foraging.pools.contains_key(key))),
-            "invalid field foraging pools"
-        );
-        ensure!(
-            !self.skills.is_empty()
-                && self.gem_items.len() == 5
-                && self.gem_items.iter().all(|key| items.contains_key(key))
-                && self.gem_items.iter().collect::<BTreeSet<_>>().len() == 5,
-            "invalid EX gem catalogue"
-        );
+                            .all(|key| self.foraging.pools.contains_key(key)));
+            "invalid EX gem catalogue" =>
+                !self.skills.is_empty(), self.gem_items.len() == 5,
+                self.gem_items.iter().all(|key| items.contains_key(key)),
+                self.gem_items.iter().collect::<BTreeSet<_>>().len() == 5;
+        }
         for (key, skill) in &self.skills {
-            ensure!(
-                skill.stat_bonuses.iter().all(|bonus| bonus.percent > 0)
-                    && skill.save_point_tp_cost.is_none_or(|cost| cost > 0),
-                "invalid EX skill {key}"
+            requirements!("invalid EX skill {key}" =>
+                skill.stat_bonuses.iter().all(|bonus| bonus.percent > 0),
+                skill.save_point_tp_cost.is_none_or(|cost| cost > 0)
             );
         }
         for (owner, choices) in self
@@ -278,19 +274,17 @@ impl ExSkillData {
             }))
         {
             let allowed: BTreeSet<_> = choices.levels.iter().flatten().collect();
-            ensure!(
-                allowed.len() == 16 && allowed.iter().all(|key| self.skills.contains_key(*key)),
-                "invalid EX choices for {owner}"
-            );
-            ensure!(
-                choices
-                    .compounds
-                    .iter()
-                    .all(|(key, recipe)| self.skills.contains_key(key)
-                        && !recipe.required.is_empty()
-                        && recipe.required.iter().all(|key| allowed.contains(key))),
-                "invalid EX compound for {owner}"
-            );
+            requirements! {
+                "invalid EX choices for {owner}" =>
+                    allowed.len() == 16, allowed.iter().all(|key| self.skills.contains_key(*key));
+                "invalid EX compound for {owner}" =>
+                    choices
+                        .compounds
+                        .iter()
+                        .all(|(key, recipe)| self.skills.contains_key(key)
+                            && !recipe.required.is_empty()
+                            && recipe.required.iter().all(|key| allowed.contains(key)));
+            }
         }
         Ok(())
     }

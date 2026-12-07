@@ -15,7 +15,7 @@ fn prepared_melee_techniques_make_contact_and_complete() -> Result<()> {
     ] {
         // Saved OverLimit lets long windups finish against the live enemy AI.
         let (mut battle, owner, files) = encounter(character, &[catalogue], true)?;
-        assert!(battle.actors()[owner.index()].overlimit.is_active());
+        assert!(battle.actors()[owner].overlimit.is_active());
         battle.set_control_mode(owner, resonance_battle::Control::SemiAuto)?;
         let technique = technique_id(&files, catalogue)?;
         let action = battle.prepared_technique(owner, technique).unwrap().action;
@@ -48,7 +48,7 @@ fn prepared_melee_techniques_make_contact_and_complete() -> Result<()> {
         assert!(contact, "{name} completed without contact");
         if catalogue == 128 {
             let victim = victim.context("absolute seal did not land an unguarded hit")?;
-            let conditions = battle.actors()[victim.index()].conditions.effective();
+            let conditions = battle.actors()[victim].conditions.effective();
             assert!(conditions.contains(Condition::DefenseDown));
         }
         assert_eq!(battle.technique_uses(owner, technique), Some(1));

@@ -86,23 +86,18 @@ pub struct CompanionThrows {
 
 impl CompanionTactics {
     pub fn validate(self) -> Result<()> {
-        ensure!(
+        requirements!("invalid companion opening or continuation" =>
             self.normal_opening_min_hp_percent
-                .is_none_or(|hp| hp <= 100)
-                && self.neutral_followup.is_none_or(|role| !role.airborne())
-                && self
-                    .neutral_finisher_fallback
-                    .is_none_or(|role| !role.airborne()),
-            "invalid companion opening or continuation"
+                .is_none_or(|hp| hp <= 100),
+            self.neutral_followup.is_none_or(|role| !role.airborne()),
+            self
+                .neutral_finisher_fallback
+                .is_none_or(|role| !role.airborne())
         );
         if let Some(throws) = self.throws {
-            ensure!(
-                !throws.ground.airborne()
-                    && !throws.flying.airborne()
-                    && throws.melee_gap.is_finite()
-                    && throws.melee_gap > 0.
-                    && throws.melee_min_hp_percent <= 100,
-                "invalid companion throw selection"
+            requirements!("invalid companion throw selection" =>
+                !throws.ground.airborne(), !throws.flying.airborne(), throws.melee_gap.is_finite(),
+                throws.melee_gap > 0., throws.melee_min_hp_percent <= 100
             );
         }
         Ok(())
@@ -117,9 +112,8 @@ pub struct CompanionNormalSelection {
 
 impl CompanionNormalSelection {
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.airborne_target_height.is_finite() && self.airborne_target_height > 0.,
-            "invalid companion normal selection limits"
+        requirements!("invalid companion normal selection limits" =>
+            self.airborne_target_height.is_finite(), self.airborne_target_height > 0.
         );
         Ok(())
     }
@@ -136,15 +130,11 @@ pub struct CompanionPositioning {
 
 impl CompanionPositioning {
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.idle_arrival_distance.is_finite()
-                && self.idle_arrival_distance > 0.
-                && self.formation_radius.is_finite()
-                && self.formation_radius > self.idle_arrival_distance
-                && self.formation_occupancy_unit.is_finite()
-                && self.formation_occupancy_unit > 0.
-                && self.approach_timeout_ticks > 0,
-            "invalid companion positioning limits"
+        requirements!("invalid companion positioning limits" =>
+            self.idle_arrival_distance.is_finite(), self.idle_arrival_distance > 0.,
+            self.formation_radius.is_finite(), self.formation_radius > self.idle_arrival_distance,
+            self.formation_occupancy_unit.is_finite(), self.formation_occupancy_unit > 0.,
+            self.approach_timeout_ticks > 0
         );
         Ok(())
     }
@@ -181,12 +171,9 @@ pub struct StandingCollider {
 
 impl StandingCollider {
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.radius.is_finite()
-                && self.radius > 0.
-                && self.height.is_finite()
-                && self.height / 2. >= self.radius,
-            "invalid standing body collider"
+        requirements!("invalid standing body collider" =>
+            self.radius.is_finite(), self.radius > 0., self.height.is_finite(),
+            self.height / 2. >= self.radius
         );
         Ok(())
     }
@@ -228,11 +215,9 @@ pub struct CompanionLimits {
 
 impl CompanionLimits {
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.tp_reserve_percent <= 100
-                && self.healing_threshold_percent <= 100
-                && self.idle_tp_reserve_percent <= 100,
-            "invalid companion strategy percentage"
+        requirements!("invalid companion strategy percentage" =>
+            self.tp_reserve_percent <= 100, self.healing_threshold_percent <= 100,
+            self.idle_tp_reserve_percent <= 100
         );
         Ok(())
     }

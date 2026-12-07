@@ -5,8 +5,7 @@ use resonance_content::menu_data::{MANUAL_CHAPTERS, MANUAL_TOPICS};
 const TOPIC: Type = record!("game::manual::Topic", name: TEXT, paragraphs);
 
 menu_reads! {
-    manual::index(chapter: usize) => |h, t| {
-        let menu = h.page(Page::Manual)?;
+    manual::index(chapter: usize) => |menu = page(Page::Manual), t| {
         // The prepared manual validates both bounds. The index omits unlearned rows.
         let mut chapters = [-1; MANUAL_CHAPTERS];
         let mut topics = [[-1, 0]; MANUAL_TOPICS];

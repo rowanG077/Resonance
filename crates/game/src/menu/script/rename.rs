@@ -5,8 +5,8 @@ use super::*;
 const EDIT: Type = variants!("game::rename::Edit", Key(I32) = 0, Erase = 1);
 
 impl Host<'_> {
-    fn require_editor(&self) -> Reply<()> {
-        self.require_update()?;
+    fn require_editor(&mut self) -> Reply<()> {
+        self.updating()?;
         self.require_page(self.menu.page() == Page::Rename)
     }
 }
@@ -48,7 +48,7 @@ menu_api! {
         // the character's current saved name.
         h.require_editor()?;
         let menu = &mut h.menu;
-        let data = &menu.resources.as_ref().ok_or("missing name resources")?.data;
+        let data = &menu.resources.as_ref().ok_or("missing name resources")?.session.rules;
         let party = &menu.progress().ok_or("missing name checkpoint")?.party;
         let index = menu.drafts().rename.character;
         let member = party.members.get(index).ok_or("missing name editor character")?;
@@ -70,7 +70,7 @@ menu_api! {
         let draft = &menu.scripts.drafts().rename;
         let name = &draft.value;
         reject!(name.is_empty() || name.chars().any(char::is_control) || !menu.can_rename());
-        let data = &menu.resources.as_ref().ok_or("missing name resources")?.data;
+        let data = &menu.resources.as_ref().ok_or("missing name resources")?.session.rules;
         let party = &mut menu.checkpoint.as_mut().ok_or("missing name checkpoint")?.progress_mut().party;
         let actor = party.members.get_mut(draft.character).ok_or("missing name editor character")?;
         let initial = data.initial_names.get(&actor.character).ok_or("missing initial character name")?;
@@ -88,13 +88,14 @@ mod tests {
     use resonance_events::input::Button;
 
     fn editor_menu(page: Page) -> anyhow::Result<Menu> {
-        let (session, mut data, mut party) = fixture();
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         data.items.get_mut(&item(3)).unwrap().view =
             Some(resonance_content::menu_data::ItemView::NameEditor);
         party.items.insert(item(3), 1);
         party.recent_items = vec![item(3)];
         party.members[0].name = Some("Génis".into());
-        let mut menu = field_menu(page, (session, data, party), Some(Catalog::stock()?));
+        let mut menu = crate::menu_fixture::field_menu(page, session, party);
         menu.optional.rename_data = Some(Arc::new(resonance_content::menu_data::RenameData {
             defaults: [(character(1), "Gény".into())].into(),
             keyboard: format!("Gé{}Z", "a".repeat(101)),
@@ -108,16 +109,10 @@ mod tests {
 
     #[test]
     fn callers_resume_after_an_independent_rename_replacement() -> anyhow::Result<()> {
-        let catalog = Arc::new(Catalog::stock_overlay(&[
-            (
-                "scripts/menu/rename.sym",
-                "script menu; pub task run() { await game::ui::next_tick(); }",
-            ),
-            (
-                "scripts/menu/paint/status.sym",
-                "script menu; pub task run() {}",
-            ),
-        ])?);
+        let catalog = Arc::new(Catalog::stock_overlay(&menu_pack! {
+            script "menu/rename" => "script menu; pub task run() { await game::ui::next_tick(); }";
+            script "menu/paint/status" => "script menu; pub task run() {}";
+        })?);
         for page in [Page::Status, Page::Items] {
             let mut menu = editor_menu(page)?;
             menu.install_scripts(catalog.clone())?;
@@ -129,7 +124,7 @@ mod tests {
                     menu.step(Default::default());
                 }
             }
-            tap(&mut menu, Button::Accept, Some(2));
+            assert_eq!(tap(&mut menu, Button::Accept), Some(2));
             let mut visits = 0;
             for _ in 0..32 {
                 menu.step(Default::default());
@@ -150,12 +145,13 @@ mod tests {
         let mut menu = editor_menu(Page::Rename)?;
         menu.drafts_mut().rename.value = "Changed".into();
         menu.prime_page()?;
-        tap(&mut menu, Up, Some(1));
+        assert_eq!(tap(&mut menu, Up), Some(1));
         menu.party_mut().items.remove(&item(3));
-        tap(&mut menu, Accept, Some(4));
-        assert_eq!(menu.character_name(0), "Génis");
-        assert_eq!(menu.ui.get("menu::rename_state::view.closing", 0), 0);
-        assert!(!menu.party_changed);
+        run_steps!(|key| tap(&mut menu, key);
+            [Accept => Some(4)] menu.character_name(0) => "Génis";
+            [] menu.ui.get("menu::rename_state::view.closing", 0) => 0;
+            [] !menu.party_changed;
+        );
         Ok(())
     }
 }

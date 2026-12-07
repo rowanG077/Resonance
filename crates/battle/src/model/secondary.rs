@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use glam::{Mat4, Quat, Vec3};
 use resonance_content::{
     animation::{Matrix, pose::Palette},
-    secondary_motion::{Chain, Environment, SegmentRotation, Simulation, UpAxis},
+    secondary_motion::{Chain, Environment, Forces, SegmentRotation, Simulation, UpAxis},
 };
 
 /// Fighter and equipment channels turn on each joint's local axes. Animated
@@ -23,6 +23,14 @@ pub(super) struct Placement {
 }
 
 impl Placement {
+    pub fn attachment(world: Matrix, rotation: Rotation) -> Self {
+        Self {
+            world,
+            rotation,
+            acceleration: Vec3::ZERO,
+        }
+    }
+
     pub fn actor(actor: &Actor) -> Self {
         Self {
             world: super::world(actor),
@@ -63,12 +71,15 @@ pub(super) fn apply(
         .iter()
         .map(|matrix| world * Mat4::from_cols_array_2d(matrix))
         .collect();
+    let mut targets = Vec::new();
     for (index, (chain, simulation)) in chains.iter().zip(simulations).enumerate() {
-        let targets: Vec<_> = chain
-            .joints
-            .iter()
-            .map(|joint| authored[usize::from(joint.node)].w_axis.truncate())
-            .collect();
+        targets.clear();
+        targets.extend(
+            chain
+                .joints
+                .iter()
+                .map(|joint| authored[usize::from(joint.node)].w_axis.truncate()),
+        );
         let plane = chain.collision_plane.as_ref().map(|plane| {
             let matrix = authored[usize::from(plane.anchor)];
             let normal = Vec3::from_array(plane.normal);
@@ -84,18 +95,20 @@ pub(super) fn apply(
             &targets,
             plane,
             body_attraction.map_or(chain.attraction, |gain| gain(index, chain)),
-            u32::from(advance),
-            Environment {
-                // Tassels fall along world Z. The battle floor stays on Y.
-                up: if matches!(placement.rotation, Rotation::Equipment) {
-                    UpAxis::Z
-                } else {
-                    UpAxis::Y
+            Forces::Battle(
+                u32::from(advance),
+                Environment {
+                    // Tassels fall along world Z. The battle floor stays on Y.
+                    up: if matches!(placement.rotation, Rotation::Equipment) {
+                        UpAxis::Z
+                    } else {
+                        UpAxis::Y
+                    },
+                    acceleration: placement.acceleration,
+                    floor: Some((UpAxis::Y, 5.)),
+                    relaxed_constraints: !matches!(placement.rotation, Rotation::Transported(_)),
                 },
-                acceleration: placement.acceleration,
-                floor: Some((UpAxis::Y, 5.)),
-                relaxed_constraints: !matches!(placement.rotation, Rotation::Transported(_)),
-            },
+            ),
         );
         deform(
             chain,
@@ -255,13 +268,15 @@ mod tests {
                 &targets,
                 None,
                 gain,
-                1,
-                Environment {
-                    up: UpAxis::Y,
-                    acceleration: Vec3::ZERO,
-                    floor: Some((UpAxis::Y, 5.)),
-                    relaxed_constraints: true,
-                },
+                Forces::Battle(
+                    1,
+                    Environment {
+                        up: UpAxis::Y,
+                        acceleration: Vec3::ZERO,
+                        floor: Some((UpAxis::Y, 5.)),
+                        relaxed_constraints: true,
+                    },
+                ),
             );
             apply(
                 std::slice::from_ref(&chain),

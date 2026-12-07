@@ -8,14 +8,11 @@ fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata(
     let song = "audio/music/shared-song";
     let file = format!("{song}/music.flac");
     let selected = format!("mod/{file}");
-    fixture.documents(
-        "base",
-        json!({
-            (crate::field_audio::document::MUSIC): {"1":song,"2":song},
-            (format!("{song}/music.jsonc")): {"file":file}
-        }),
-    );
-    fixture.write(&format!("base/{file}"), b"base recording");
+    crate::check::install! { fixture, "base";
+        crate::field_audio::document::MUSIC => json {"1":song,"2":song};
+        format!("{song}/music.jsonc") => json {"file":file};
+        &file => bytes(b"base recording");
+    }
     fixture.write(&selected, b"first mod recording");
     let library = fixture.open(&["mod"])?;
     let mut snapshot = library.snapshot();
@@ -49,47 +46,42 @@ fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata(
 }
 
 #[cfg(feature = "media-export")]
-#[test]
-fn exporting_named_music_checks_the_whole_stream_and_preserves_its_bytes() -> Result<()> {
-    let fixture = Fixture::new();
-    let path = "base/media/music/theme.flac";
-    let song = resonance_formats::flac::encode(1, 32000, &[12; 8192], Some(50..500))?;
-    fixture.write(path, &song);
-    let library = fixture.open(&[])?;
-    let asset = editable::Asset::open(&fixture.path("base"), &[], "music#theme")?;
-    let stream = asset.reader()?;
-    let original = library.snapshot().open_stream("music#theme")?;
-    assert!(stream.identity()? == original.identity()?);
-    assert_eq!(read_all(stream)?, song);
-    // Keep the header and first block intact, but truncate the last block.
-    fixture.write(path, &song[..song.len() - 4]);
-    assert!(asset.reader().is_err());
-    Ok(())
-}
+crate::scenarios! {
+    setup { let fixture = Fixture::new(); }
 
-#[test]
-fn intermediate_runtime_views_keep_the_same_snapshot_while_dependencies_expand() -> Result<()> {
-    let fixture = Fixture::new();
-    fixture.write("base/battle/rules.bin", b"first rules");
-    fixture.write("base/battle/cue.bin", b"selected cue");
-    let library = fixture.open(&[])?;
-    let mut snapshot = library.snapshot();
-    snapshot.read("battle/rules.bin", 128)?;
+    exporting_named_music_checks_the_whole_stream_and_preserves_its_bytes {
+        let path = "base/media/music/theme.flac";
+        let song = resonance_formats::flac::encode(1, 32000, &[12; 8192], Some(50..500))?;
+        fixture.write(path, &song);
+        let library = fixture.open(&[])?;
+        let asset = editable::Asset::open(&fixture.path("base"), &[], "music#theme")?;
+        let stream = asset.reader()?;
+        let original = library.snapshot().open_stream("music#theme")?;
+        assert!(stream.identity()? == original.identity()?);
+        assert_eq!(read_all(stream)?, song);
+        // Keep the header and first block intact, but truncate the last block.
+        fixture.write(path, &song[..song.len() - 4]);
+    } => [asset.reader().is_err()];
 
-    let first = Files::capture_snapshot(&snapshot, || false, Diagnostics::new(true))?;
-    fixture.write("base/battle/rules.bin", b"next generation");
-    snapshot.read("battle/cue.bin", 128)?;
-    let final_view = prepare(snapshot, true)?;
-    assert!(!first.contains_key("battle/cue.bin"));
-    assert_eq!(&*final_view.read("battle/cue.bin")?, b"selected cue");
-    assert_eq!(&*final_view.read("battle/rules.bin")?, b"first rules");
-    assert!(Arc::ptr_eq(
-        &first.read("battle/rules.bin")?,
-        &final_view.read("battle/rules.bin")?
-    ));
-    assert_eq!(
-        &*library.snapshot().read("battle/rules.bin", 128)?,
-        b"next generation"
-    );
-    Ok(())
+    intermediate_runtime_views_keep_the_same_snapshot_while_dependencies_expand {
+        fixture.write("base/battle/rules.bin", b"first rules");
+        fixture.write("base/battle/cue.bin", b"selected cue");
+        let library = fixture.open(&[])?;
+        let mut snapshot = library.snapshot();
+        snapshot.read("battle/rules.bin", 128)?;
+
+        let first = Files::capture_snapshot(&snapshot, || false, Diagnostics::new(true))?;
+        fixture.write("base/battle/rules.bin", b"next generation");
+        snapshot.read("battle/cue.bin", 128)?;
+        let final_view = prepare(snapshot, true)?;
+        crate::observe!("battle music preparation";
+            !first.contains_key("battle/cue.bin");
+            &*final_view.read("battle/cue.bin")? => b"selected cue";
+            &*final_view.read("battle/rules.bin")? => b"first rules";
+            Arc::ptr_eq(&first.read("battle/rules.bin")?, &final_view.read("battle/rules.bin")?);
+        );
+        library
+            .snapshot()
+            .verify("battle/rules.bin", 128, b"next generation")?;
+    }
 }

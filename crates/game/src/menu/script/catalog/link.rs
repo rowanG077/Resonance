@@ -141,6 +141,21 @@ mod tests {
     use anyhow::Result;
     use resonance_content::{library::Library, menu_screen::Key, preparation};
 
+    use serde_json::{Value, json};
+
+    const FIELD: &str = "fields/inn/field.jsonc";
+    fn inn(extra: Value) -> String {
+        let mut field = json!({
+            "script":"fields/inn/scenario.sym", "scene":"fields/inn/scene.jsonc",
+            "actors":"fields/inn/actors.jsonc"
+        });
+        field
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        field.to_string()
+    }
+
     fn field_library(entries: &[(&str, &str)]) -> Result<Library> {
         let mut files = vec![
             ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
@@ -165,20 +180,12 @@ mod tests {
     #[test]
     fn checker_follows_authored_skit_imports_outside_the_scripts_directory() -> Result<()> {
         let path = "skits/lookout/scene.sym";
-        let files = field_library(&[
-            (
-                "skits/lookout/skit.jsonc",
-                r#"{"script":"skits/lookout/scene.sym"}"#,
-            ),
-            (
-                path,
-                "script field; use shared; pub task entry() { await shared::show(); }",
-            ),
-            (
-                "scripts/shared.sym",
-                "script library; use game::ui; pub task show() { await ui::main_menu(); }",
-            ),
-        ])?;
+        let files = field_library(&menu_pack! {
+            file "skits/lookout/skit.jsonc" => r#"{"script":"skits/lookout/scene.sym"}"#;
+            file path => "script field; use shared; pub task entry() { await shared::show(); }";
+            script "shared" =>
+                "script library; use game::ui; pub task show() { await ui::main_menu(); }";
+        })?;
         expect_error(
             check(&files),
             &[path, "game::ui::main_menu is unavailable in skit"],
@@ -188,141 +195,89 @@ mod tests {
 
     #[test]
     fn checker_links_interaction_tasks_and_every_scenario_callback() -> Result<()> {
-        let path = "fields/inn/field.jsonc";
         let build = |task: &str, actors: &[i32]| {
-            let field = serde_json::json!({
-                "script": "fields/inn/scenario.sym",
-                "scene": "fields/inn/scene.jsonc",
-                "actors": "fields/inn/actors.jsonc",
-                "interactions": [{"actors": actors, "task": task}]
-            });
-            field_library(&[
-                (path, &field.to_string()),
-                (
-                    "fields/inn/scenario.sym",
-                    "script scenario;
+            let field = inn(json!({"interactions": [{"actors":actors,"task":task}]}));
+            field_library(&menu_pack! {
+                file FIELD => &field;
+                file "fields/inn/scenario.sym" => "script scenario;
                     events { entry entry; on 0(42) => talk; on 1(43) => talk; }
-                    task entry() { end; } task talk() { end; }",
-                ),
-                (
-                    "scripts/visitors/desk.sym",
-                    "script field; use game::actors;
+                    task entry() { end; } task talk() { end; }";
+                script "visitors/desk" => "script field; use game::actors;
                     pub task greet(actor: actors::Actor) {}
-                    pub task wrong(actor: i32) {}",
-                ),
-            ])
+                    pub task wrong(actor: i32) {}";
+            })
         };
         let greet = "visitors::desk::greet";
         check_field_links(&build(greet, &[42])?)?;
-        for (task, actors, reason) in [
-            ("other::greet", &[42][..], "expected field script other"),
-            (
-                "visitors::desk::typo",
-                &[42],
-                "visitors::desk::typo was not found",
-            ),
-            (
-                "visitors::desk::wrong",
-                &[42],
-                "must take game::actors::Actor",
-            ),
-            (greet, &[42, 43], "no scenario callback for actor 43"),
-            (greet, &[42, 42], "duplicate interaction actor 42"),
-        ] {
-            expect_error(
-                build(task, actors).and_then(|files| check(&files)),
-                &[path, reason],
-            );
+        script_faults! { |(task, actors), reason| {
+            let result = build(task, actors).and_then(|files| check(&files));
+            expect_error(result, &[FIELD, reason]);
+        }
+            "expected field script other" => ("other::greet", &[42][..]);
+            "visitors::desk::typo was not found" => ("visitors::desk::typo", &[42]);
+            "must take game::actors::Actor" => ("visitors::desk::wrong", &[42]);
+            "no scenario callback for actor 43" => (greet, &[42,43]);
+            "duplicate interaction actor 42" => (greet, &[42,42]);
         }
         Ok(())
     }
 
     #[test]
     fn checker_rejects_an_invalid_replacement_for_a_builtin_field_service() -> Result<()> {
-        for (replacement, reason) in [
-            ("pub task misspelled() {}", "was not found"),
-            (
-                "use game::memory; pub task open(x: memory::Circle) {}",
-                "must take game::treasure::Chest",
-            ),
-        ] {
-            let files = field_library(&[
-                (
-                    "fields/inn/field.jsonc",
-                    r#"{"script":"fields/inn/scenario.sym",
-                    "scene":"fields/inn/scene.jsonc","actors":"fields/inn/actors.jsonc"}"#,
-                ),
-                (
-                    "scripts/field/treasure.sym",
-                    &format!("script field; {replacement}"),
-                ),
-            ])?;
-            expect_error(
-                check_field_links(&files),
-                &["field::treasure::open", reason],
-            );
+        script_faults! { |replacement, reason| {
+            let files = field_library(&menu_pack! {
+                file FIELD => &inn(json!({}));
+                script "field/treasure" => &format!("script field; {replacement}");
+            })?;
+            expect_error(check_field_links(&files), &["field::treasure::open", reason]);
+        }
+            "was not found" => "pub task misspelled() {}";
+            "must take game::treasure::Chest" =>
+                "use game::memory; pub task open(x: memory::Circle) {}";
         }
         Ok(())
     }
 
     #[test]
     fn checker_resolves_field_assets_and_the_declared_types_of_entry_arguments() -> Result<()> {
-        use serde_json::json;
         let build = |script: &str, arguments| {
-            let field = json!({
-                "script":"fields/inn/scenario.sym","scene":"fields/inn/scene.jsonc",
-                "actors":"fields/inn/actors.jsonc",
+            let field = inn(json!({
                 "entry":{"module":"camp", "task":"arrive", "arguments":arguments}
-            });
-            field_library(&[
-                ("scripts/camp.sym", &format!("script field; {script}")),
-                ("fields/inn/field.jsonc", &field.to_string()),
-            ])
+            }));
+            field_library(&menu_pack! {
+                script "camp" => &format!("script field; {script}");
+                file FIELD => &field;
+            })
         };
         let inn = json!([{"family":"field","key":"fields/inn"}]);
         let valid = r#"use game::field; asset Inn: field::Field = "fields/inn";
             pub task arrive(place: field::Field) {}"#;
         check_field_links(&build(valid, inn.clone())?)?;
-        for (script, args, reason) in [
-            (
-                r#"use game::battle; asset Foes: battle::Formation = "battle/formations/typo";
-                pub task arrive() {}"#,
-                json!([]),
-                "battle/formations/typo",
-            ),
-            (
-                "use game::world; pub task arrive(place: world::Location) {}",
-                inn,
-                "game::world::Location",
-            ),
-            (valid, json!([0]), "invalid arguments"),
-            (
-                valid,
-                json!([{"family":"flag","key":"fields/inn"}]),
-                "requires family field",
-            ),
-            (
-                "use game::ui; pub task arrive(s: ui::Screen<i32,i32>) { let r = await ui::open(s, 1); }",
-                json!([{"family":"menu-screen","key":"menus/main"}]),
-                "declare the screen asset",
-            ),
-            (
-                "use game::actors; pub task arrive(actor: actors::Actor) {}",
-                json!([999]),
-                "game::actors::Actor",
-            ),
-        ] {
+        script_faults! { |(script, args), reason| {
             expect_error(check(&build(script, args)?), &[reason]);
+        }
+            "battle/formations/typo" => (r#"use game::battle;
+                asset Foes: battle::Formation = "battle/formations/typo";
+                pub task arrive() {}"#, json!([]));
+            "game::world::Location" => (
+                "use game::world; pub task arrive(place: world::Location) {}", inn
+            );
+            "invalid arguments" => (valid, json!([0]));
+            "requires family field" => (valid, json!([{"family":"flag","key":"fields/inn"}]));
+            "declare the screen asset" => (
+                "use game::ui; pub task arrive(s: ui::Screen<i32,i32>) { let r = await ui::open(s, 1); }",
+                json!([{"family":"menu-screen","key":"menus/main"}])
+            );
+            "game::actors::Actor" => (
+                "use game::actors; pub task arrive(actor: actors::Actor) {}", json!([999])
+            );
         }
         Ok(())
     }
 
     #[test]
     fn checker_validates_the_task_selected_by_each_scene() -> Result<()> {
-        let entry = r#"{
-            "script":"fields/inn/scenario.sym","scene":"fields/inn/scene.jsonc",
-            "actors":"fields/inn/actors.jsonc","entry":{"module":"camp","task":"arrive"}
-        }"#;
+        let entry = inn(json!({"entry":{"module":"camp","task":"arrive"}}));
         let landmark = r#"{
             "world":"sylvarant","name":"Camp","position":[5,5],"radius":1,
             "event":{"kind":"task","function":"camp::visit"}
@@ -334,16 +289,15 @@ mod tests {
             pub task visit(place: world::Location, direction: i32) {
                 let choice = await field::choose("Yes\nNo", 1, 2);
             }"#;
-        for (path, document, reason) in [
-            ("fields/inn/field.jsonc", entry, "invalid arguments"),
-            (
-                "world/locations/camp/location.jsonc",
-                landmark,
-                "field::choose",
-            ),
-        ] {
-            let files = field_library(&[("scripts/camp.sym", script), (path, document)])?;
+        script_faults! { |(path, document), reason| {
+            let files = field_library(&menu_pack! {
+                script "camp" => script;
+                file path => document;
+            })?;
             expect_error(check(&files), &[path, reason]);
+        }
+            "invalid arguments" => (FIELD, entry.as_str());
+            "field::choose" => ("world/locations/camp/location.jsonc", landmark);
         }
         Ok(())
     }
@@ -355,26 +309,19 @@ mod tests {
             pub task run(request: editor::Request) -> editor::Result {
                 return editor::Result::Closed(1);
             }";
-        for (access, types, diagnostic) in [
-            ("tech", api.to_owned(), "requires Equip access"),
-            (
-                "equip",
-                api.replace("Member(i32)", "Member(bool)"),
-                "screen interface mismatch",
-            ),
-            (
-                "equip",
-                api.replace("Unavailable,", "Unavailable(i32),"),
-                "screen interface mismatch",
-            ),
-        ] {
+        script_faults! { |(access, types), diagnostic| {
             let document = format!(r#"{{"module":"replacement","access":"{access}"}}"#);
-            let files = library(&[
-                ("menus/equip/screen.jsonc", &document),
-                ("scripts/menu/editor.sym", &types),
-                ("scripts/replacement.sym", run),
-            ])?;
+            let files = library(&menu_pack! {
+                manifest "equip" => &document;
+                script "menu/editor" => &types;
+                script "replacement" => run;
+            })?;
             rejected(&files, diagnostic);
+        }
+            "requires Equip access" => ("tech", api.to_owned());
+            "screen interface mismatch" => ("equip", api.replace("Member(i32)", "Member(bool)"));
+            "screen interface mismatch" =>
+                ("equip", api.replace("Unavailable,", "Unavailable(i32),"));
         }
         Ok(())
     }
@@ -390,11 +337,11 @@ mod tests {
         "#;
         let build = |access: &str, target: &str, caller: &str| {
             let document = format!(r#"{{"module":"target","access":"{access}"}}"#);
-            library(&[
-                ("menus/gear/screen.jsonc", &document),
-                ("scripts/target.sym", target),
-                ("scripts/caller.sym", caller),
-            ])
+            library(&menu_pack! {
+                manifest "gear" => &document;
+                script "target" => target;
+                script "caller" => caller;
+            })
         };
         check_field_links(&build("script", plain, caller)?)?;
         let key = Key::new("menus/gear")?;
@@ -405,7 +352,8 @@ mod tests {
         expect_error(check(&files), &["menus/gear requires script access"]);
         assert!(
             prepare(&files)?
-                .controller(&key, Caller::Event, None)
+                .screen(&key)?
+                .check(&key, Caller::Event, None)
                 .is_err()
         );
         let files = build("script", typed, caller)?;
@@ -414,12 +362,12 @@ mod tests {
         let caller = caller
             .replace("script field", "script menu")
             .replace("ui::open", "ui::push");
-        let files = library(&[
-            ("menus/main/screen.jsonc", r#"{"module":"caller"}"#),
-            ("menus/gear/screen.jsonc", r#"{"module":"target"}"#),
-            ("scripts/target.sym", typed),
-            ("scripts/caller.sym", &caller),
-        ])?;
+        let files = library(&menu_pack! {
+            screen "main" => "caller";
+            screen "gear" => "target";
+            script "target" => typed;
+            script "caller" => &caller;
+        })?;
         rejected(&files, "screen interface mismatch for menus/gear");
         Ok(())
     }

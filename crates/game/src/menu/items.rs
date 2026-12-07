@@ -1,7 +1,6 @@
 use super::*;
 use resonance_content::menu_data::{Item, ItemAttention, ItemView, MenuData};
-use resonance_events::party::Party;
-use symphonia_constants::{InventoryTab, ItemCategory, ServiceCue};
+use symphonia_constants::{InventoryTab, ItemCategory};
 
 /// Inventory presentation data shared by field and battle menus.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +10,30 @@ pub struct ItemRow {
     pub recent: bool,
     pub urgent: bool,
     pub battle_supported: bool,
+}
+
+impl ItemRow {
+    pub(crate) fn inventory(
+        party: &resonance_events::party::Party,
+        key: &resonance_content::items::Key,
+        id: u16,
+        needs: &[ItemNeeds],
+        attention: Option<ItemAttention>,
+        battle_supported: bool,
+    ) -> Self {
+        Self {
+            id,
+            count: party.items[key],
+            recent: party.recent_items.contains(key),
+            urgent: needs.iter().any(|need| need.urgent(attention)),
+            battle_supported,
+        }
+    }
+
+    pub(crate) fn supports(rows: &[Self], item: u16) -> bool {
+        rows.iter()
+            .any(|row| row.id == item && row.battle_supported)
+    }
 }
 
 /// The same item policy applies to saved field members and live battle actors.
@@ -75,14 +98,8 @@ impl Menu {
             .map(|id| {
                 let key = data.item_ui_key(id).expect("inventory UI handle");
                 let item = &data.items[key];
-                ItemRow {
-                    id,
-                    count: party.items[key],
-                    recent: party.recent_items.contains(key),
-                    urgent: item.field_usable
-                        && needs.iter().any(|need| need.urgent(item.attention)),
-                    battle_supported: false,
-                }
+                let attention = item.attention.filter(|_| item.field_usable);
+                ItemRow::inventory(party, key, id, &needs, attention, false)
             })
             .collect()
     }
@@ -102,20 +119,15 @@ impl Menu {
                 .map(handle)
                 .collect();
         }
-        let include = |key: &resonance_content::items::Key| {
-            let item = &data.items[key];
+        let include = |item: &Item| {
             if transforming {
                 item.transforms_to.is_some()
             } else {
                 item.inventory_category() == Some(category)
             }
         };
-        let mut items: Vec<_> = party
-            .items
-            .keys()
-            .filter(|&key| include(key))
-            .map(handle)
-            .collect();
+        let owned = party.items.keys().filter(|&key| include(&data.items[key]));
+        let mut items: Vec<_> = owned.map(handle).collect();
         // Transformations cross categories, so use the natural catalogue order.
         self.sort_inventory(&mut items, (!transforming).then_some(category));
         items
@@ -138,71 +150,5 @@ impl Menu {
             }
             _ => (false, item.category),
         });
-    }
-
-    fn inventory_mut(&mut self) -> (&Resources, &mut Party) {
-        let checkpoint = self.checkpoint.as_mut().unwrap();
-        (
-            self.resources.as_ref().unwrap(),
-            &mut checkpoint.progress_mut().party,
-        )
-    }
-
-    // Resolve the target against the current formation, independently of any
-    // menu cursor. The party owns inventory consumption and equipment limits.
-    pub(super) fn apply_item(
-        &mut self,
-        id: u16,
-        index: usize,
-    ) -> Result<Option<ServiceCue>, String> {
-        let (Resources { data, session, .. }, party) = self.inventory_mut();
-        let target =
-            party.member_index(party.formation.get(index).ok_or("invalid item target")?)?;
-        let key = data.item_ui_key(id).ok_or("unknown inventory item")?;
-        let definition = &data.items[key];
-        if definition.view.is_some() || !party.items.contains_key(key) {
-            return Ok(None);
-        }
-        if definition.field_use.is_some() {
-            return party.use_item(session, data, key, target);
-        }
-        let rule = session.items.get(key).ok_or("missing item rules")?;
-        let Some(kind) = rule.equipment_kind else {
-            return Ok(None);
-        };
-        let member = &party.members[target];
-        if member.knocked_out() {
-            return Ok(None);
-        }
-        let slot = member.preferred_equipment_slot(kind);
-        let equipped = member.equipped(slot) == Some(key);
-        party
-            .equip_slot(session, target, slot, Some(key))
-            .map(|changed| (changed || equipped).then_some(ServiceCue::Confirm))
-            .map_err(|error| error.to_string())
-    }
-
-    pub(super) fn discard_item(&mut self, id: u16) -> Result<Option<ServiceCue>, String> {
-        let (Resources { data, session, .. }, party) = self.inventory_mut();
-        let key = data.item_ui_key(id).ok_or("unknown inventory item")?;
-        if data.items[key].price == 0 || !party.items.contains_key(key) {
-            return Ok(None);
-        }
-        party
-            .change_item(session, key, -1)
-            .map(|changed| changed.then_some(ServiceCue::Confirm))
-    }
-
-    pub(super) fn transform_item(
-        &mut self,
-        bottle: u16,
-        id: u16,
-    ) -> Result<Option<ServiceCue>, String> {
-        let (Resources { data, session, .. }, party) = self.inventory_mut();
-        let bottle = data.item_ui_key(bottle).ok_or("unknown bottle")?;
-        let key = data.item_ui_key(id).ok_or("unknown ingredient")?;
-        party
-            .transform_item(session, data, bottle, key)
-            .map(|changed| changed.then_some(ServiceCue::Confirm))
     }
 }

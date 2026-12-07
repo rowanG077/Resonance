@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod body_tests;
 use anyhow::{Context, Result, ensure};
-use resonance_battle::{Actor, ModelDefinition, Playback, ReactionMotions, Side};
+use resonance_battle::{Actor, ModelDefinition, Playback, Side};
 use resonance_content::{
     ScenePart,
     animation::{Motion, Skeleton},
@@ -14,6 +14,8 @@ use resonance_content::{
 use std::{collections::BTreeMap, sync::Arc};
 mod effects;
 pub(crate) use effects::{EffectCache, EffectModels};
+#[cfg(test)]
+pub(super) use effects::{fixture as effect_fixture, root_mesh};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelSource {
@@ -44,12 +46,7 @@ impl ModelSetup {
 }
 
 pub(super) fn looping(clip: u16, rate: f32) -> Playback {
-    Playback {
-        clip,
-        frame: 0.,
-        rate,
-        repeat: true,
-    }
+    Playback::new(clip, 0., rate, true)
 }
 
 pub(super) fn idle(clip: u16) -> Playback {
@@ -59,36 +56,7 @@ pub(super) fn idle(clip: u16) -> Playback {
     )
 }
 
-/// Named roles in battle animation catalogues. Resolve these only at preparation.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MotionRole {
-    Idle = 0,
-    Walk = 1,
-    Hurt = 3,
-    Defeated = 7,
-    Revival = 9,
-    Chant = 11,
-    Cast = 12,
-    Jump = 14,
-    Fall = 15,
-    Landing = 16,
-    Breakfall = 17,
-    Stop = 18,
-    Run = 19,
-    Item = 20,
-    EnemyVictory = 23,
-    Entry = 24,
-    WeakIdle = 26,
-    Taunt = 27,
-    Backstep = 28,
-    Acquisition = 29,
-}
-
-impl MotionRole {
-    pub fn id(self) -> u16 {
-        self as u16
-    }
-}
+pub(super) use resonance_content::battle_motion::MotionRole;
 
 pub(super) fn common_motion(
     model: Option<&ModelDefinition>,
@@ -110,10 +78,7 @@ pub fn motion(
     model
         .motions
         .contains_key(&clip)
-        .then_some(resonance_battle::MotionBinding {
-            model: model.resource,
-            clip,
-        })
+        .then_some(model.binding(clip))
 }
 
 /// Bind an effect to a joint on this actor, independent of carried slots.
@@ -123,14 +88,10 @@ pub(super) fn bone_effect(
     appearance: resonance_battle::EffectAppearance,
     scale: Option<f32>,
 ) -> resonance_battle::AttackEvent {
-    use resonance_battle::{AttackEvent, AttackOrigin, MeleeAnchor};
+    use resonance_battle::{AttackEvent, AttackOrigin};
     AttackEvent::EffectAt {
         appearance,
-        origin: AttackOrigin::Bone(MeleeAnchor {
-            group: None,
-            resource: model.resource,
-            bone,
-        }),
+        origin: AttackOrigin::Bone(model.body_anchor(bone)),
         heading: None,
         scale,
         follow: false,
@@ -167,12 +128,23 @@ pub(super) fn action_pose_or_hold(
         .with_context(|| format!("invalid action motion {}", pose.clip))
 }
 
-/// Admit clips independently; the initial pose is required when the model is constructed.
-pub(super) fn motions(
+/// Clip keys are local to the model that owns them.
+pub type Motions = BTreeMap<u16, Arc<Motion>>;
+
+pub(super) fn party_motions(
     files: &Files,
-    scene: &ScenePart,
-    skeleton: &Skeleton,
-) -> Result<BTreeMap<u16, Arc<Motion>>> {
+    source: &battle_model::Party,
+    missing: &'static str,
+) -> Result<Motions> {
+    motions(
+        files,
+        source.parts.first().context(missing)?,
+        &source.body.skeleton,
+    )
+}
+
+/// Admit clips independently; the initial pose is required when the model is constructed.
+pub(super) fn motions(files: &Files, scene: &ScenePart, skeleton: &Skeleton) -> Result<Motions> {
     skeleton.validate()?;
     read_motions(files, scene, skeleton, "battle", Some(files.diagnostics()))
 }
@@ -185,7 +157,7 @@ pub(super) fn read_motions(
     skeleton: &Skeleton,
     kind: &str,
     diagnostics: Option<&Diagnostics>,
-) -> Result<BTreeMap<u16, Arc<Motion>>> {
+) -> Result<Motions> {
     let mut motions = BTreeMap::new();
     for (index, clip) in scene.clips.iter().enumerate() {
         let slot = clip.resource_slot;
@@ -207,15 +179,7 @@ pub(super) fn read_motions(
     Ok(motions)
 }
 
-pub(super) fn matches_scene(skeleton: &Skeleton, scene: &ScenePart) -> bool {
-    skeleton
-        .bones
-        .iter()
-        .map(|bone| &bone.name)
-        .eq(&scene.bone_names)
-}
-
-pub(super) fn validate_aerial_guard(motions: &BTreeMap<u16, Arc<Motion>>, clip: u16) -> Result<()> {
+pub(super) fn validate_aerial_guard(motions: &Motions, clip: u16) -> Result<()> {
     let motion = motions
         .get(&clip)
         .with_context(|| format!("missing aerial guard motion {clip}"))?;
@@ -232,84 +196,18 @@ pub(super) fn body(
     rig: &battle_model::Rig,
     scene: &ScenePart,
     profile: &resonance_content::battle_profile::ProfileBody,
-    motions: BTreeMap<u16, Arc<Motion>>,
+    motions: Motions,
     actor: &Actor,
     setup: ModelSetup,
-) -> Result<Arc<ModelDefinition>> {
+) -> Result<ModelDefinition> {
     rig.skeleton.validate()?;
     ensure!(
-        matches_scene(&rig.skeleton, scene),
+        scene.matches_skeleton(&rig.skeleton),
         "battle body bindings differ from the shared model"
     );
-    let clip = |id| motions.contains_key(&id).then_some(id);
     if let Some(id) = profile.aerial_guard_motion {
         validate_aerial_guard(&motions, id)?;
     }
-    use MotionRole::*;
-    let role = |role: MotionRole| clip(role.id());
-    let hurt = if profile.traits.suppress_hurt_motion {
-        [None; 2]
-    } else {
-        let hurt = role(Hurt);
-        [hurt, clip(4).or(hurt)]
-    };
-    let casting = &profile.casting;
-    let enemy = actor.side == Side::Enemy;
-    let fallback = if profile.traits.retain_defeated_body {
-        Defeated
-    } else {
-        Hurt
-    };
-    let blend_from_current_pose = profile.traits.blend_from_current_pose;
-    let reactions = if profile.traits.body_motion_disabled {
-        ReactionMotions {
-            blend_from_current_pose,
-            ..Default::default()
-        }
-    } else {
-        ReactionMotions {
-            blend_from_current_pose,
-            walk: role(Walk),
-            run: role(Run),
-            chant: role(Chant).or_else(|| role(Cast)),
-            chant_once: casting.chant_once,
-            chant_rate: casting.release_rate,
-            chant_loop_start: casting.chant_loop_start,
-            cast: role(Cast),
-            cast_recovery: casting.recovery_motion.and_then(|id| clip(u16::from(id))),
-            jump: role(Jump),
-            backstep: role(Backstep),
-            taunt: role(Taunt),
-            returning: role(if enemy { Walk } else { Run }),
-            stopping: role(Stop),
-            hurt,
-            guard: [clip(2), clip(profile.aerial_guard_motion.unwrap_or(4))],
-            stunned: clip(21),
-            breakfall: role(Breakfall),
-            airborne: role(Fall),
-            landing: role(Landing),
-            rising: clip(5),
-            rising_blend: 4,
-            falling: clip(6),
-            falling_blend: if matches!(
-                profile.recoil_weight,
-                resonance_content::battle_profile::RecoilWeight::Heavy
-                    | resonance_content::battle_profile::RecoilWeight::Grounded
-            ) {
-                12
-            } else {
-                16
-            },
-            stagger_down: role(Defeated),
-            stagger_get_up: role(Revival),
-            down: clip(8),
-            get_up: clip(10).or_else(|| clip(9)),
-            defeated: match profile.death_motion {
-                0 => role(fallback),
-                id => clip(u16::from(id)).or_else(|| role(fallback)),
-            },
-        }
-    };
     let blinks = files
         .diagnostics()
         .attempt("battle blink", profile.blinks())?
@@ -332,7 +230,6 @@ pub(super) fn body(
     };
     let mut model = ModelDefinition {
         sole_points: (!sole_points.is_empty()).then(|| Arc::from(sole_points)),
-        pose_attractions: ModelDefinition::prepare_pose_attractions(&scene.secondary_motion),
         tint: [64, 64, 64, profile.body_alpha],
         defeat_appearance: match (profile.death_motion, profile.traits.retain_defeated_body) {
             (0, false) => resonance_battle::DefeatAppearance::Fade,
@@ -340,33 +237,17 @@ pub(super) fn body(
             _ => resonance_battle::DefeatAppearance::Retain,
         },
         secondary_motion: scene.secondary_motion.prepare(&scene.bone_names)?,
-        resource: setup.resource,
-        initial: setup.initial,
         suppress_root_translation: setup.suppress_root_translation,
-        reactions,
-        idle_motions: if profile.traits.body_motion_disabled {
-            [None; 2]
-        } else {
-            [role(Idle), if enemy { None } else { role(WeakIdle) }]
-        },
         idle_expression: profile.expression_frames(|e| e.idle),
         active_expression: profile.expression_frames(|e| e.active),
-        forced_eye_frame: None,
         blinks,
-        shadow: profile
-            .shadow
-            .map(|shadow| resonance_battle::ShadowDefinition {
-                scale: shadow.scale,
-                color: shadow.color,
-            }),
-        weapon_motion_slots: Default::default(),
-        weapon_fallbacks: Default::default(),
-        weapons: vec![],
-        skeleton: rig.skeleton.clone(),
+        shadow: profile.shadow,
         body_spheres: spheres(&[b"mo"])?,
         reception_spheres: Some(spheres(&[b"mo", b"dm"])?),
         motions,
+        ..ModelDefinition::new(setup.resource, rig.skeleton.clone(), setup.initial)
     };
+    model.bind_reactions(profile, actor.side);
     for clip in &scene.clips {
         if model.motions.contains_key(&clip.resource_slot) {
             model.bind_pose_attractions(
@@ -376,7 +257,7 @@ pub(super) fn body(
             )?;
         }
     }
-    Ok(Arc::new(model))
+    Ok(model)
 }
 
 fn marker_spheres(
@@ -447,7 +328,7 @@ fn effect_from(
         let expected = declared.unwrap_or(&part.rig.skeleton);
         let skeleton = Skeleton::from_glb(&read.read(&layer.scene.mesh)?)?;
         ensure!(
-            matches_scene(&skeleton, &layer.scene) && shares_indexed_pose(expected, &skeleton),
+            layer.scene.matches_skeleton(&skeleton) && shares_indexed_pose(expected, &skeleton),
             "effect model layer bindings differ"
         );
         if declared.is_some() {
@@ -460,16 +341,14 @@ fn effect_from(
             // Shared layers consume the primary indexed pose. Their GLBs can
             // differ because body and outline rigs use different joint names;
             // the playback slots and timing must still agree.
+            let timing =
+                |clip: &resonance_content::SceneClip| (clip.resource_slot, clip.duration_ticks());
             ensure!(
                 primary
                     .clips
                     .iter()
-                    .map(|clip| (clip.resource_slot, clip.duration_ticks()))
-                    .eq(layer
-                        .scene
-                        .clips
-                        .iter()
-                        .map(|clip| (clip.resource_slot, clip.duration_ticks()))),
+                    .map(timing)
+                    .eq(layer.scene.clips.iter().map(timing)),
                 "shared effect layer playback differs"
             );
         }
@@ -483,21 +362,17 @@ fn shares_indexed_pose(primary: &Skeleton, layer: &Skeleton) -> bool {
     // Independently exported body/outline matrices acquire small differences
     // when decomposed into TRS. Compare their pose, not float serialization.
     const REST_POSE_TOLERANCE: f32 = 0.0001;
+    let channels = |pose: resonance_content::animation::Transform| {
+        pose.translation
+            .into_iter()
+            .chain(pose.rotation)
+            .chain(pose.scale)
+    };
     primary.bones.len() == layer.bones.len()
         && primary.bones.iter().zip(&layer.bones).all(|(a, b)| {
             a.parent == b.parent
-                && a.bind
-                    .translation
-                    .iter()
-                    .chain(&a.bind.rotation)
-                    .chain(&a.bind.scale)
-                    .zip(
-                        b.bind
-                            .translation
-                            .iter()
-                            .chain(&b.bind.rotation)
-                            .chain(&b.bind.scale),
-                    )
+                && channels(a.bind)
+                    .zip(channels(b.bind))
                     .all(|(a, b)| (a - b).abs() <= REST_POSE_TOLERANCE)
         })
 }

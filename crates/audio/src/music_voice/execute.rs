@@ -2,8 +2,8 @@
 use super::{HostRequest, Sweep, Voice, Wait, pan_ramp};
 use crate::{
     data::{
-        Comparison, Controller, Envelope as Definition, Interpolation, Op, Operand, PanAxis,
-        Variable,
+        Comparison, Controller, Envelope as Definition, Interpolation as Mode, MessageTarget,
+        Op::*, Operand, PanAxis, Variable,
     },
     envelope::Generator,
     modulation, resample,
@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 
 enum Clock {
-    Milliseconds { from_start: bool },
+    Milliseconds(bool),
     Beat,
     Random,
 }
@@ -24,7 +24,7 @@ impl Voice<'_> {
     ) -> Result<Option<HostRequest>> {
         while self.commands_ready() {
             if self.program.wait.until != 0 {
-                self.wait_reference = self.program.wait.until.min(self.now());
+                self.wait_reference = self.program.wait.until.min(self.frame);
             }
             let (id, pc) = self.program.address;
             ensure!(
@@ -40,51 +40,45 @@ impl Voice<'_> {
                 .operation();
             self.program.address.1 += 1;
             self.program.wait = Wait::default();
+            let read = |register| self.variable(register, controls);
+            let defined = |id| self.resources.programs.contains_key(&id);
             match command {
-                Op::Noop => {}
-                Op::End => self.finish_program(),
-                Op::SetVariable(destination, value) => {
+                Noop => {}
+                End => self.finish_program(),
+                SetVariable(destination, value) => {
                     self.set_variable(destination, i32::from(value), controls)
                 }
-                Op::VoiceHandle(destination, child) => {
+                VoiceHandle(destination, child) => {
                     let handle = if child { self.last_child } else { self.handle };
                     self.set_variable(destination, handle as i32, controls);
                 }
-                Op::SendMessage(target, value) => {
+                SendMessage(target, value) => {
                     let target = match target {
-                        crate::data::MessageTarget::Handle(variable) => {
-                            super::MessageTarget::Handle(self.variable(variable, controls) as u32)
+                        MessageTarget::Handle(var) => {
+                            super::MessageTarget::Handle(read(var) as u32)
                         }
-                        crate::data::MessageTarget::Macro(program) => {
-                            super::MessageTarget::Macro(program)
-                        }
+                        MessageTarget::Macro(id) => super::MessageTarget::Macro(id),
                     };
-                    return Ok(Some(HostRequest::Message {
-                        target,
-                        value: self.variable(value, controls),
-                    }));
+                    return Ok(Some(HostRequest::Message((target, read(value)))));
                 }
-                Op::ReceiveMessage(destination) => {
+                ReceiveMessage(destination) => {
                     let value = self.program.messages.pop_front().unwrap_or(0);
                     self.set_variable(destination, value, controls);
                 }
-                Op::MessageTrap(program, instruction) => {
-                    if self.resources.programs.contains_key(&program) {
+                MessageTrap(program, instruction) => {
+                    if defined(program) {
                         self.program.message_trap = Some((program, instruction));
                     }
                 }
-                Op::ClearMessageTrap => self.program.message_trap = None,
-                Op::Calculate(destination, operation, left, right) => {
-                    let left = self.variable(left, controls) as i16;
+                ClearMessageTrap => self.program.message_trap = None,
+                Calculate(destination, operation, left, right) => {
+                    let left = read(left) as i16;
                     let right = self.operand(right, controls);
                     let value = operation.evaluate(left, right);
                     self.set_variable(destination, i32::from(value), controls);
                 }
-                Op::Branch(comparison, left, right, invert, instruction) => {
-                    let (left, right) = (
-                        self.variable(left, controls),
-                        self.variable(right, controls),
-                    );
+                Branch(comparison, left, right, invert, instruction) => {
+                    let (left, right) = (read(left), read(right));
                     let passes = match comparison {
                         Comparison::Equal => left == right,
                         Comparison::Less => left < right,
@@ -93,9 +87,9 @@ impl Voice<'_> {
                         self.program.address.1 = instruction;
                     }
                 }
-                Op::SpawnMacro(program, instruction, key_offset, priority, max_voices) => {
+                SpawnMacro(program, instruction, key_offset, priority, max_voices) => {
                     self.last_child = u32::MAX;
-                    if self.resources.programs.contains_key(&program) {
+                    if defined(program) {
                         return Ok(Some(HostRequest::Spawn {
                             note: crate::data::Note {
                                 macro_id: program,
@@ -109,33 +103,28 @@ impl Voice<'_> {
                         }));
                     }
                 }
-                Op::Jump(program, instruction) => self.program.address = (program, instruction),
-                Op::RandomBranch(minimum, program, instruction) => {
-                    if self.random.next() as u8 >= minimum
-                        && self.resources.programs.contains_key(&program)
-                    {
+                Jump(program, instruction) => self.program.address = (program, instruction),
+                RandomBranch(minimum, program, instruction) => {
+                    if self.random.next() as u8 >= minimum && defined(program) {
                         self.program.address = (program, instruction);
                     }
                 }
-                Op::Loop(instruction, count, key_off, sample_end)
-                | Op::RandomLoop(instruction, count, key_off, sample_end) => {
+                Loop(instruction, count, key_off, sample_end)
+                | RandomLoop(instruction, count, key_off, sample_end) => {
                     // Draw on entry even if the loop will immediately be interrupted.
                     let remaining = match self.program.loop_remaining {
-                        0 if matches!(command, Op::RandomLoop(..)) => self.random.below(count),
+                        0 if matches!(command, RandomLoop(..)) => self.random.below(count),
                         0 => count,
                         u16::MAX => u16::MAX,
                         n => n - 1,
                     };
-                    self.program.loop_remaining = if self.interrupted(key_off, sample_end) {
-                        0
-                    } else {
-                        remaining
-                    };
-                    if self.program.loop_remaining != 0 {
+                    self.program.loop_remaining = 0;
+                    if remaining != 0 && !self.interrupted(key_off, sample_end) {
+                        self.program.loop_remaining = remaining;
                         self.program.address.1 = instruction;
                     }
                 }
-                Op::Envelope(envelope) => {
+                Envelope(envelope) => {
                     self.envelope = match envelope {
                         Definition::Ordinary(p) => Generator::new(p),
                         Definition::Dls(p) => Generator::logarithmic(
@@ -144,7 +133,7 @@ impl Voice<'_> {
                         )?,
                     };
                 }
-                Op::PitchEnvelope(envelope, sustain, depth_8) => {
+                PitchEnvelope(envelope, sustain, depth_8) => {
                     let parameters =
                         envelope.resolve(sustain, self.note.velocity, self.note.key)?;
                     self.automation.pitch_envelope = Some((
@@ -152,15 +141,15 @@ impl Voice<'_> {
                         depth_8,
                     ));
                 }
-                Op::StartSample(sample) => {
+                StartSample(sample) => {
                     let cursor = resample::SampleCursor::new(self.resources.sample(sample)?)?;
                     let (mode, set) = self.interpolation;
                     let mode = match mode {
-                        Interpolation::Polyphase => {
+                        Mode::Polyphase => {
                             resample::Mode::Polyphase(&self.tables.coefficients.0[usize::from(set)])
                         }
-                        Interpolation::Linear => resample::Mode::Linear,
-                        Interpolation::Direct => resample::Mode::Direct,
+                        Mode::Linear => resample::Mode::Linear,
+                        Mode::Direct => resample::Mode::Direct,
                     };
                     // The control quantum sets the final pitch (including sweeps)
                     // before consuming the first sample.
@@ -171,9 +160,9 @@ impl Voice<'_> {
                     });
                     self.envelope.restart();
                 }
-                Op::StopSample => self.source = None,
-                Op::Release => self.release_envelopes(),
-                Op::PitchOffset(from_original, semitones, cents, wait_ms, from_start) => {
+                StopSample => self.source = None,
+                Release => self.release_envelopes(),
+                PitchOffset(from_original, semitones, cents, wait_ms, from_start) => {
                     let base = if from_original {
                         self.note.key
                     } else {
@@ -183,12 +172,12 @@ impl Voice<'_> {
                     self.cents = cents;
                     self.pitch_wait(wait_ms, from_start)?;
                 }
-                Op::SetNote(key, cents, wait_ms, from_start) => {
+                SetNote(key, cents, wait_ms, from_start) => {
                     self.key = key;
                     self.cents = cents;
                     self.pitch_wait(wait_ms, from_start)?;
                 }
-                Op::RandomNote(low, high, cents, random_cents, relative) => {
+                RandomNote(low, high, cents, random_cents, relative) => {
                     let (low, high) = if relative {
                         (
                             self.key.saturating_sub(low),
@@ -207,79 +196,72 @@ impl Voice<'_> {
                         + random.below(u16::from(high) - u16::from(low) + 1))
                         & 127) as u8;
                 }
-                Op::PanRamp(PanAxis::Pan, initial, delta, milliseconds) => {
+                PanRamp(PanAxis::Pan, initial, delta, milliseconds) => {
                     self.pan = pan_ramp(initial, delta, milliseconds);
                 }
-                Op::PanRamp(PanAxis::Surround, ..) => {} // Surround automation has no stereo output.
-                Op::ScaleVolume(from_velocity, factor) => {
+                PanRamp(PanAxis::Surround, ..) => {} // Surround automation has no stereo output.
+                ScaleVolume(from_velocity, factor) => {
                     let start = self.volume_source(from_velocity);
                     self.volume = scale_volume(start, factor);
                 }
-                Op::SetVolume(factor, offset, curve, from_velocity) => {
-                    let start = self.volume_source(from_velocity);
-                    self.volume = (start * u32::from(factor) / 127 + (u32::from(offset) << 16))
-                        .min(127 << 16);
-                    if let Some(curve) = curve {
-                        self.volume = curve.translate(self.volume);
-                    }
+                SetVolume(factor, offset, curve, from_velocity) => {
+                    let scaled = self.volume_source(from_velocity) * u32::from(factor) / 127;
+                    self.volume = curve_level(scaled, offset, curve);
                 }
-                Op::FadeVolume(factor, offset, curve, milliseconds, from_silence) => {
-                    let target = (((self.volume * u32::from(factor)) >> 7)
-                        + (u32::from(offset) << 16))
-                        .min(127 << 16);
-                    let target = curve.map_or(target, |curve| curve.translate(target)) as i32;
+                FadeVolume(factor, offset, curve, milliseconds, from_silence) => {
+                    let scaled = (self.volume * u32::from(factor)) >> 7;
+                    let target = curve_level(scaled, offset, curve) as i32;
                     if from_silence {
                         self.volume = 0;
                     }
                     self.volume_ramp =
                         Some(super::VolumeRamp::new(self.volume, target, milliseconds));
                 }
-                Op::Auxiliary(bus, value) => {
+                Auxiliary(bus, value) => {
                     self.automation.auxiliary_override[usize::from(bus)] = Some(value);
                 }
-                Op::VolumeControl(value) => self.automation.volume_control = Some(value),
-                Op::SelectControl(target, source, scale) => {
+                VolumeControl(value) => self.automation.volume_control = Some(value),
+                SelectControl(target, source, scale) => {
                     self.automation.selectors[target as usize] = Some((source, scale));
                 }
-                Op::SetAge(value) => self.set_age(i32::from(value)),
-                Op::AddAge(value) => {
-                    self.set_age(self.priority_age.value() + i32::from(value));
-                }
-                Op::AgePeriod(milliseconds) => self.set_age_period(milliseconds)?,
-                Op::PitchSweep(slot, step_hz, period, wait_ms) => {
+                SetAge(value) => self.set_age(i32::from(value), self.priority_age.duration),
+                AddAge(value) => self.set_age(
+                    self.priority_age.value() + i32::from(value),
+                    self.priority_age.duration,
+                ),
+                AgePeriod(ms) => self.set_age(
+                    self.priority_age.value(),
+                    crate::volume::frames_from_millis(u64::from(ms))?,
+                ),
+                PitchSweep(slot, step_hz, period, wait_ms) => {
                     self.automation.pitch_sweeps[slot as usize] = Sweep::new(step_hz, period);
                     self.pitch_wait(wait_ms, false)?;
                 }
-                Op::KeyOffTrap(program, instruction) => {
+                KeyOffTrap(program, instruction) => {
                     self.program.key_off_trap = Some((program, instruction));
                 }
-                Op::ClearKeyOffTrap => self.program.key_off_trap = None,
-                Op::Wait(units, from_start, key_off, sample_end) => {
-                    self.schedule(
-                        units,
-                        Clock::Milliseconds { from_start },
-                        key_off,
-                        sample_end,
-                    )?;
+                ClearKeyOffTrap => self.program.key_off_trap = None,
+                Wait(units, from_start, key_off, sample_end) => {
+                    self.schedule(units, Clock::Milliseconds(from_start), key_off, sample_end)?;
                 }
-                Op::BeatWait(units, key_off, sample_end) => {
+                BeatWait(units, key_off, sample_end) => {
                     self.schedule(units, Clock::Beat, key_off, sample_end)?;
                 }
-                Op::RandomWait(upper, key_off, sample_end) => {
+                RandomWait(upper, key_off, sample_end) => {
                     self.schedule(Some(upper), Clock::Random, key_off, sample_end)?;
                 }
-                Op::Priority(value) => self.priority = value,
-                Op::ExclusiveGroup(group, kill) => {
+                Priority(value) => self.note.priority = value,
+                ExclusiveGroup(group, kill) => {
                     self.exclusive_group = group;
                     if group != 0 {
                         return Ok(Some(HostRequest::Group { group, kill }));
                     }
                 }
-                Op::VolumeCurve(alternate, interaural_delay) => {
+                VolumeCurve(alternate, interaural_delay) => {
                     self.automation.alternate_volume = alternate;
                     self.automation.interaural_delay = interaural_delay;
                 }
-                Op::Interpolation(mode, coefficients) => {
+                Interpolation(mode, coefficients) => {
                     // Loops can repeat the current selection without resetting source state.
                     let selected = (mode, coefficients);
                     ensure!(
@@ -288,18 +270,18 @@ impl Voice<'_> {
                     );
                     self.interpolation = selected;
                 }
-                Op::ModulationDepth(semitones, cents) => {
+                ModulationDepth(semitones, cents) => {
                     self.automation.vibrato.modulation_depth_8 =
                         crate::data::pitch_depth(semitones, cents);
                 }
-                Op::Vibrato(period_ms, depth_8, reverse, scale_by_modulation) => {
+                Vibrato(period_ms, depth_8, reverse, scale_by_modulation) => {
                     self.automation.vibrato.depth_8 = i32::from(depth_8);
                     self.automation.vibrato.scale_by_modulation = scale_by_modulation;
                     self.automation.vibrato.oscillator.set(period_ms, reverse);
                 }
-                Op::Lfo(period_ms) => self.automation.lfo.set(period_ms, false),
-                Op::TremoloInput(input) => self.automation.tremolo_input = input,
-                Op::Tremolo(scale, modulation_scale) => {
+                Lfo(period_ms) => self.automation.lfo.set(period_ms, false),
+                TremoloInput(input) => self.automation.tremolo_input = input,
+                Tremolo(scale, modulation_scale) => {
                     self.automation.tremolo = modulation::Tremolo::new(scale, modulation_scale)
                 }
             }
@@ -330,8 +312,8 @@ impl Voice<'_> {
             }
             (Some(n), clock) => {
                 let start = match clock {
-                    Clock::Milliseconds { from_start: true } => self.macro_started_at.unwrap(),
-                    _ => self.now(),
+                    Clock::Milliseconds(true) => self.macro_started_at.unwrap(),
+                    _ => self.frame,
                 };
                 let ms = if matches!(clock, Clock::Random) {
                     self.random.below(n)
@@ -355,7 +337,7 @@ impl Voice<'_> {
     fn pitch_wait(&mut self, ms: u16, from_start: bool) -> Result<()> {
         self.schedule(
             (ms != u16::MAX).then_some(ms),
-            Clock::Milliseconds { from_start },
+            Clock::Milliseconds(from_start),
             false,
             false,
         )
@@ -395,7 +377,7 @@ impl Voice<'_> {
                 Controller::Paired(index) => controls.paired[usize::from(index)],
                 Controller::PitchBend => controls.pitch_bend,
                 Controller::Surround => controls.surround,
-                Controller::Lfo => (i32::from(self.automation.lfo.value) * 2 + 8192) as u16,
+                Controller::Lfo => self.automation.lfo_control(),
             }),
             Variable::Local(index) => self.program.variables[usize::from(index)],
             Variable::Global(index) => self.random.variable(index),
@@ -417,6 +399,11 @@ impl Voice<'_> {
             Variable::Global(index) => self.random.set_variable(index, value),
         }
     }
+}
+
+fn curve_level(scaled: u32, offset: u8, curve: Option<&crate::data::VolumeCurve>) -> u32 {
+    let value = (scaled + (u32::from(offset) << 16)).min(127 << 16);
+    curve.map_or(value, |curve| curve.translate(value))
 }
 
 fn scale_volume(volume: u32, factor: u16) -> u32 {

@@ -42,8 +42,11 @@ pub(super) enum Kind {
     Audio,
 }
 
-#[derive(Default, Clone)]
+/// Keep a layer and its discovered entries inseparable until composition
+/// commits that layer. Temporary package and row data can then be released.
+#[derive(Clone)]
 pub(super) struct Inventory {
+    pub layer: Layer,
     pub package: PackageInventory,
     pub entries: Vec<(String, Kind)>,
     pub rows: HashMap<String, serde_json::Value>,
@@ -51,7 +54,7 @@ pub(super) struct Inventory {
 
 impl Inventory {
     /// Metadata translations merge by property. Media replace the file.
-    pub(super) fn localize(&self, layer: &mut Layer, text: &str, audio: &str) -> Result<()> {
+    pub(super) fn localize(&mut self, text: &str, audio: &str) -> Result<()> {
         for (physical, kind) in &self.entries {
             let language = match kind {
                 Kind::Text => text,
@@ -64,9 +67,9 @@ impl Inventory {
             }
             let target = path.strip_suffix(".patch").unwrap_or(path);
             let files = if target.ends_with(".jsonc") {
-                &mut layer.translations
+                &mut self.layer.translations
             } else {
-                &mut layer.media
+                &mut self.layer.media
             };
             ensure!(
                 files.insert(target.into(), physical.clone()).is_none(),
@@ -85,14 +88,19 @@ impl Choices {
         Ok(choice)
     }
 
-    pub(super) fn scan(&mut self, layer: &mut Layer) -> Result<Inventory> {
-        let mut inventory = Inventory::default();
+    pub(super) fn scan(&mut self, layer: Layer) -> Result<Inventory> {
+        let mut inventory = Inventory {
+            layer,
+            package: Default::default(),
+            entries: Vec::new(),
+            rows: HashMap::new(),
+        };
         let mut collections = Vec::new();
         let mut readme = false;
-        let source = layer.source.clone();
+        let source = inventory.layer.source.clone();
         source
             .visit_entries(|path, directory| {
-                if path == DESCRIPTOR && layer.name == "base" && !directory {
+                if path == DESCRIPTOR && inventory.layer.name == "base" && !directory {
                     inventory.package.overlay(path, false)?;
                     inventory.entries.push((path.to_owned(), Kind::Resource));
                     return Ok(());
@@ -105,7 +113,6 @@ impl Choices {
                     PackageEntry::Storage(member) => {
                         if let Some(key) = member {
                             self.declare(
-                                layer,
                                 &mut inventory,
                                 key,
                                 collection::Member::Media(media::Binding::file(path)),
@@ -121,12 +128,13 @@ impl Choices {
                     collections.push(Arc::<str>::from(path));
                     Kind::Collection
                 } else {
-                    self.classify(layer, path)?
+                    self.classify(&inventory.layer, path)?
                 };
                 inventory.entries.push((path.to_owned(), kind));
                 Ok(())
             })
-            .with_context(|| format!("index {} ({})", layer.name, layer.source.origin()))?;
+            .with_context(|| format!("index {} ({})", inventory.layer.name, source.origin()))?;
+        let layer = &inventory.layer;
         ensure!(
             layer.manifest.is_none() || readme,
             "{}: missing README.md at the mod root ({})",
@@ -143,15 +151,18 @@ impl Choices {
         })?;
         for (collection, members) in collections.into_iter().zip(batches) {
             inventory.entries.reserve(members.len());
-            layer.collections.reserve(members.len());
+            inventory.layer.collections.reserve(members.len());
             for (path, member) in members {
-                let context = || format!("{}: {collection} member {path}", layer.name);
+                let context = || format!("{}: {collection} member {path}", inventory.layer.name);
                 inventory
                     .package
                     .member(&path, &collection)
                     .with_context(context)?;
-                layer.collections.insert(path.clone(), collection.clone());
-                self.declare(layer, &mut inventory, path, member)?;
+                inventory
+                    .layer
+                    .collections
+                    .insert(path.clone(), collection.clone());
+                self.declare(&mut inventory, path, member)?;
             }
         }
         Ok(inventory)
@@ -160,11 +171,11 @@ impl Choices {
     // Packed members and loose media enter exactly the same inventory.
     fn declare(
         &mut self,
-        layer: &mut Layer,
         inventory: &mut Inventory,
         path: String,
         member: collection::Member,
     ) -> Result<()> {
+        let layer = &mut inventory.layer;
         let kind = match member {
             collection::Member::Document(value) => {
                 let kind = self
@@ -214,19 +225,16 @@ impl Choices {
                 .context("missing language definition")?;
             let Definition { label, audio } =
                 decode(&input.read(4096)?).with_context(|| path.to_owned())?;
-            ensure!(
-                !label.trim().is_empty() && !label.chars().any(char::is_control),
-                "invalid language label in {path}"
+            requirements!("invalid language label in {path}" =>
+                !label.trim().is_empty(), !label.chars().any(char::is_control)
             );
             language.label = label;
             language.audio |= audio;
             return Ok(Kind::Language);
         }
-        ensure!(
-            logical != DESCRIPTOR
-                && !logical.ends_with(".sym")
-                && !logical.starts_with("localization/"),
-            "invalid localization target {logical}"
+        requirements!("invalid localization target {logical}" =>
+            logical != DESCRIPTOR, !logical.ends_with(".sym"),
+            !logical.starts_with("localization/")
         );
         let target = logical.strip_suffix(".patch").unwrap_or(logical);
         if target.ends_with(".messages") {
@@ -238,9 +246,8 @@ impl Choices {
                 Kind::ScriptPatch
             });
         }
-        ensure!(
-            logical == target || target.ends_with(".jsonc") && target != DESCRIPTOR,
-            "invalid localization patch {path}"
+        requirements!("invalid localization patch {path}" =>
+            logical == target || target.ends_with(".jsonc") && target != DESCRIPTOR
         );
         Ok(language.supply(audio_resource(target)))
     }

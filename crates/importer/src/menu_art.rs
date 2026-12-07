@@ -1,4 +1,4 @@
-//! Pack native artwork into the menu's named drawing roles.
+//! Pack native artwork into the menu's drawing roles.
 mod casino;
 mod sheet;
 use crate::prelude::*;
@@ -13,7 +13,7 @@ use resonance_content::{
     menu::{
         Sprite,
         document::{self, Definition, EDGES, IMAGES, Image, STYLES, Window},
-        sprites::{BARS, COLORS, Gradient, NUMBER_COLORS, Rectangles, SpriteDocument},
+        sprites::{BARS, COLORS, Gradient, NUMBER_COLORS, SpriteDocument},
     },
 };
 use sheet::Sheet;
@@ -26,9 +26,9 @@ pub(super) const BUTTON_FRAMES: [usize; 32] = [
 
 fn image_bank(source: &Source, name: &str) -> Result<Vec<RgbaImage>> {
     let package = source.package(name)?;
-    (0..package.len())
-        .map(|i| ui_images::read(source, package.name(i, "missing menu image")?))
-        .collect()
+    read_rows(0..package.len(), |i| {
+        ui_images::read(source, package.name(i, "missing menu image")?)
+    })
 }
 
 /// These 1x sprites share an atlas with 2x artwork. Repeat their texels exactly.
@@ -42,9 +42,8 @@ fn double_cell(pixels: &RgbaImage) -> RgbaImage {
 }
 
 fn centered(pixels: &RgbaImage, width: u32, height: u32) -> Result<RgbaImage> {
-    ensure!(
-        pixels.width() <= width && pixels.height() <= height,
-        "menu artwork exceeds its padded cell"
+    requirements!("menu artwork exceeds its padded cell" =>
+        pixels.width() <= width, pixels.height() <= height
     );
     let mut canvas = RgbaImage::new(width, height);
     imageops::replace(
@@ -61,8 +60,7 @@ const ICONS: &str = "ui/menu/icons.ktx2";
 /// Menus, item records and recipes use one set of authored coordinates.
 pub(crate) struct Atlas {
     pub(crate) pixels: RgbaImage,
-    rects: BTreeMap<Sprite, Rectangles>,
-    icons: BTreeMap<Sprite, Vec<[u32; 4]>>,
+    rects: BTreeMap<Sprite, Vec<[u32; 4]>>,
     panels: [RgbaImage; 3],
     arrows: [RgbaImage; 2],
 }
@@ -70,23 +68,29 @@ pub(crate) struct Atlas {
 impl Atlas {
     fn image(&self) -> Image {
         Image {
-            image: ICONS.into(),
+            path: ICONS.into(),
             size: [self.pixels.width() / 2, self.pixels.height() / 2],
             repeat: false,
             opaque: false,
         }
     }
 
+    /// Gameplay records already own their icon selections by publication time.
+    fn menu_cells(mut self) -> BTreeMap<Sprite, Vec<[u32; 4]>> {
+        self.rects.remove(&Sprite::ItemImages);
+        self.rects.remove(&Sprite::Recipes);
+        self.rects
+    }
+
     pub(crate) fn icon(&self, role: Sprite, index: usize) -> Result<Icon> {
-        let rect = match self.rects.get(&role) {
-            Some(Rectangles::Single(cell)) => (index == 0).then_some(cell),
-            Some(Rectangles::Named(cells)) => resonance_content::menu::sprites::roles(role)
-                .get(index)
-                .and_then(|name| cells.get(name)),
-            None => self.icons.get(&role).and_then(|cells| cells.get(index)),
-        }
-        .with_context(|| format!("missing native menu sprite {role:?}[{index}]"))?;
-        let Image { image, size, .. } = self.image();
+        let rect = self
+            .rects
+            .get(&role)
+            .and_then(|cells| cells.get(index))
+            .with_context(|| format!("missing native menu sprite {role:?}[{index}]"))?;
+        let Image {
+            path: image, size, ..
+        } = self.image();
         Ok(Icon {
             image,
             size,
@@ -98,86 +102,77 @@ impl Atlas {
 pub(crate) fn sprites(source: &Source) -> Result<Atlas> {
     let mut sheet = Sheet::new(4096, 2);
     let mut rects = BTreeMap::new();
-    let mut icons = BTreeMap::new();
     let bank = |name| image_bank(source, name);
-    let buttons = bank("BUTTONTEX.PAC")?;
-    ensure!(buttons.len() > 37, "missing native menu buttons");
-    let symbols = bank("OTHERTEX.PAC")?;
-    ensure!(symbols.len() >= 14, "missing native menu symbols");
+    native!(buttons = bank("BUTTONTEX.PAC")? => buttons.len() > 37, "missing native menu buttons");
+    native!(symbols = bank("OTHERTEX.PAC")? => symbols.len() >= 14, "missing native menu symbols");
 
     // Pack groups in the published sprite order. Item and recipe rectangles
-    // belong to their gameplay records, all other cells have named UI roles.
+    // belong to their gameplay records, other cells retain their source order.
     // Map device buttons to script glyphs, including blinking pairs.
     let frames = BUTTON_FRAMES.iter().map(|&id| &buttons[id]);
-    rects.insert(Sprite::Buttons, sheet.named(Sprite::Buttons, frames)?);
+    rects.insert(Sprite::Buttons, sheet.group(Sprite::Buttons, frames)?);
 
     let item = |id| ui_images::read(source, &format!("MN_ITEMTEXDAT_PIC{id:03}_PIC000.TOTEXB_D"));
-    let mut items = Vec::new();
-    for id in 0..531 {
+    let items = read_rows(0..531, |id| {
         let mut pixels = item(id)?;
         match id {
             158 => imageops::overlay(&mut pixels, &item(544)?, 0, 0),
             154 => imageops::overlay(&mut pixels, &item(236)?, 0, 0),
             _ => {}
         }
-        items.push(sheet.add(&pixels)?);
-    }
-    icons.insert(Sprite::ItemImages, items);
-    let recipes = bank("COOKTEX.PAC")?;
-    ensure!(recipes.len() == 24, "incomplete recipe icon bank");
-    icons.insert(
+        sheet.add(&pixels)
+    })?;
+    rects.insert(Sprite::ItemImages, items);
+    native!(recipes = bank("COOKTEX.PAC")? => recipes.len() == 24, "incomplete recipe icon bank");
+    rects.insert(
         Sprite::Recipes,
         read_table(&recipes, |image| sheet.add(image))?,
     );
 
-    let mut named = |role, images: &[RgbaImage]| -> Result<()> {
-        rects.insert(role, sheet.named(role, images.iter())?);
+    let mut group = |role, images: &[RgbaImage]| -> Result<()> {
+        rects.insert(role, sheet.group(role, images.iter())?);
         Ok(())
     };
-    named(Sprite::CookingStars, &symbols[11..13])?;
-    named(Sprite::ItemTabs, &bank("SORTICONTEX.PAC")?)?;
-    named(
+    group(Sprite::CookingStars, &symbols[11..13])?;
+    group(Sprite::ItemTabs, &bank("SORTICONTEX.PAC")?)?;
+    group(
         Sprite::TechRanks,
         &[double_cell(&symbols[0]), double_cell(&symbols[1])],
     )?;
     let doubled = |name| -> Result<Vec<_>> { Ok(bank(name)?.iter().map(double_cell).collect()) };
-    named(Sprite::Elements, &doubled("ATTRIBUTETEX.PAC")?)?;
-    named(Sprite::Items, &bank("ITEMKINDICONTEX.PAC")?)?;
+    group(Sprite::Elements, &doubled("ATTRIBUTETEX.PAC")?)?;
+    group(Sprite::Items, &bank("ITEMKINDICONTEX.PAC")?)?;
     let mut portraits = bank("FACETEX.PAC")?;
-    named(Sprite::Portraits, &portraits)?;
+    group(Sprite::Portraits, &portraits)?;
     for pixels in &mut portraits {
         for pixel in pixels.pixels_mut() {
             pixel[1] = pixel[0];
             pixel[2] = pixel[0];
         }
     }
-    named(Sprite::PetrifiedPortraits, &portraits)?;
-    named(Sprite::ConditionIcons, &bank("STATUSMARKTEX.PAC")?)?;
+    group(Sprite::PetrifiedPortraits, &portraits)?;
+    group(Sprite::ConditionIcons, &bank("STATUSMARKTEX.PAC")?)?;
     let mut equipment: Vec<_> = symbols[4..11].iter().map(double_cell).collect();
     let (latin, slots) = crate::dialogue_font::latin(source)?;
     let index = slots[&'E'];
     equipment.push(imageops::crop_imm(&latin, index % 16 * 48, index / 16 * 48, 48, 48).to_image());
-    named(Sprite::EquipmentMarkers, &equipment)?;
+    group(Sprite::EquipmentMarkers, &equipment)?;
 
     let mut strategy = bank("MINIFACETEX.PAC")?;
     let cell = lookup!(mut strategy[6] => "missing strategy portrait")?;
     *cell = centered(cell, 80, 64)?;
-    named(Sprite::StrategyCharacters, &strategy)?;
-    named(Sprite::Technique, &doubled("TSGAGETEX.PAC")?)?;
+    group(Sprite::StrategyCharacters, &strategy)?;
+    group(Sprite::Technique, &doubled("TSGAGETEX.PAC")?)?;
     let numbers = ui_images::read(source, "NUMERALFONTTEX_PIC000.TOTEXB_D")?;
-    rects.insert(Sprite::Numbers, Rectangles::Single(sheet.add(&numbers)?));
-    rects.insert(
-        Sprite::Leader,
-        Rectangles::Single(sheet.add(&double_cell(&symbols[13]))?),
-    );
+    rects.insert(Sprite::Numbers, vec![sheet.add(&numbers)?]);
+    rects.insert(Sprite::Leader, vec![sheet.add(&double_cell(&symbols[13]))?]);
     let mut hud = bank("NAVITEX.PAC")?;
     let compass = lookup!(mut hud[1] => "missing map compass")?;
     *compass = centered(compass, 112, 112)?;
-    rects.insert(Sprite::WorldHud, sheet.named(Sprite::WorldHud, hud.iter())?);
+    rects.insert(Sprite::WorldHud, sheet.group(Sprite::WorldHud, hud.iter())?);
     Ok(Atlas {
         pixels: sheet.finish(1)?,
         rects,
-        icons,
         panels: [35, 37, 36].map(|id| buttons[id].clone()),
         arrows: [2, 3].map(|id| symbols[id].clone()),
     })
@@ -192,7 +187,7 @@ fn write_image(
     let path = format!("{name}.ktx2");
     ui_images::write(output, &path, pixels)?;
     Ok(Image {
-        image: path,
+        path,
         size: [width, height],
         opaque: false,
         repeat: false,
@@ -235,60 +230,47 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
     let exe = &source.executable;
     let distance = |addr| -> Result<u8> { Ok(scale((exe.byte(addr)? as i8).unsigned_abs())) };
     let ornate = image_bank(source, "MENUSTYLE1TEX.PAC")?;
-    let gold = image_bank(source, "MENUSTYLE2TEX.PAC")?;
-    ensure!(
-        ornate.len() == 14 && gold.len() == 14,
-        "unsupported menu frame bank"
-    );
+    native!(gold = image_bank(source, "MENUSTYLE2TEX.PAC")? =>
+        ornate.len() == 14 && gold.len() == 14, "unsupported menu frame bank");
     ensure!(ornate[0] == gold[0], "conflicting menu frame fills");
     let hand = ui_images::read(source, "CURSORTOETEX_PIC000.TOTEXB_D")?;
-    let half = |pixels: &RgbaImage| (pixels.width() / 2, pixels.height() / 2);
+    let half = |pixels: &RgbaImage| [pixels.width() / 2, pixels.height() / 2];
+    let cell =
+        |name: &str, pixels: &RgbaImage| write_image(output, name, pixels, half(pixels).into());
     let fill = Image {
         repeat: true,
         opaque: true,
-        ..write_image(
-            output,
-            "ui/windows/frame-fill",
-            &ornate[0],
-            half(&ornate[0]),
-        )?
+        ..cell("ui/windows/frame-fill", &ornate[0])?
     };
     let frame = |style: &str, cells: &[RgbaImage]| -> Result<_> {
-        let mut edges = BTreeMap::new();
+        let mut edges = Vec::with_capacity(EDGES.len());
         for (i, role) in EDGES.into_iter().enumerate() {
             let name = format!("ui/windows/{style}-{}", role.replace('_', "-"));
             let pixels = &cells[i + 1];
-            let mut image = write_image(output, &name, pixels, half(pixels))?;
+            let mut image = cell(&name, pixels)?;
             image.repeat = i < 4;
-            edges.insert(role.to_owned(), image);
+            edges.push(image);
         }
-        let heading = write_image(
-            output,
-            &format!("ui/windows/{style}-heading"),
-            &cells[12],
-            half(&cells[12]),
-        )?;
-        Ok((edges, heading))
+        let heading = cell(&format!("ui/windows/{style}-heading"), &cells[12])?;
+        Ok((
+            edges.try_into().expect("one image per window edge"),
+            heading,
+        ))
     };
     let (ornate_frame, ornate_heading) = frame("ornate", &ornate)?;
     let (gold_frame, gold_heading) = frame("gold", &gold)?;
     // The hand bobs twice as fast as the blades and travels half as far.
     // The GameCube trail fades seven copies from 112 to 16.
     let blade_motion = [4.0, std::f32::consts::TAU / 48.0];
-    let cursor_trail_alpha = Some(128);
-    let (width, height) = half(&gold[13]);
+    let cursor_trail_alpha = 128;
+    let hand = write_image(output, "ui/cursors/hand", &hand, hand.dimensions())?;
     let windows = [
         Window {
             fill: white,
             patterns: None,
             frame: None,
             heading: None,
-            cursor: Some(write_image(
-                output,
-                "ui/cursors/hand",
-                &hand,
-                hand.dimensions(),
-            )?),
+            cursor: Some(hand),
             cursor_motion: [2.0, std::f32::consts::TAU / 24.0],
             cursor_trail_alpha,
             outset: distance(0x53514b)?,
@@ -303,12 +285,7 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
             patterns: None,
             frame: Some(ornate_frame),
             heading: Some(ornate_heading),
-            cursor: Some(write_image(
-                output,
-                "ui/cursors/ornate-blade",
-                &ornate[13],
-                half(&ornate[13]),
-            )?),
+            cursor: Some(cell("ui/cursors/ornate-blade", &ornate[13])?),
             cursor_motion: blade_motion,
             cursor_trail_alpha,
             // Fit the left strip between both ornaments on the 480-line grid.
@@ -325,8 +302,8 @@ fn windows(source: &Source, output: &Path, white: Image) -> Result<BTreeMap<Stri
             frame: Some(gold_frame),
             heading: Some(gold_heading),
             cursor: Some(Image {
-                image: "ui/cursors/gold-blade.ktx2".into(),
-                size: [width, height],
+                path: "ui/cursors/gold-blade.ktx2".into(),
+                size: half(&gold[13]),
                 repeat: false,
                 opaque: false,
             }),
@@ -380,7 +357,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path, atlas: At
     {
         ui_images::write(stage, ICONS, &atlas.pixels)?;
         art.images.insert("icons".into(), atlas.image());
-        art.sprites.rects.extend(atlas.rects);
+        art.sprites.rects.extend(atlas.menu_cells());
     }
     casino::localized(source, stage, &mut art)?;
     stage.save("ui/menu.jsonc", &art)
@@ -395,19 +372,18 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
     let pattern = |index, name: &str, repeat| -> Result<Image> {
         let pixels = ui_images::read(source, system.name(index, "missing window pattern")?)?;
         Ok(Image {
-            image: format!("ui/windows/{name}.ktx2"),
+            path: format!("ui/windows/{name}.ktx2"),
             size: [pixels.width(), pixels.height()],
             opaque: true,
             repeat,
         })
     };
-    let mut patterns = Vec::new();
-    for (index, name) in resonance_content::options::BACKGROUNDS[..5]
-        .iter()
-        .enumerate()
-    {
-        patterns.push(pattern(index + 2, name, true)?);
-    }
+    let patterns = read_rows(
+        resonance_content::options::BACKGROUNDS[..5]
+            .iter()
+            .enumerate(),
+        |(index, name)| pattern(index + 2, name, true),
+    )?;
     let windows = windows(source, output, pattern(8, "white-fill", false)?)?;
     let mut images = BTreeMap::new();
     let mut insert = |role: &str, pixels: &RgbaImage, size| -> Result<()> {
@@ -425,9 +401,8 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
     ensure!(portraits.len() == 9, "missing status portraits");
     for (&role, pixels) in IMAGES[6..15].iter().zip(&portraits) {
         // The port extends the 2x canvas to the right of the status window.
-        ensure!(
-            pixels.width() >= 656 && pixels.height() == 960,
-            "unsupported status portrait extent"
+        requirements!("unsupported status portrait extent" =>
+            pixels.width() >= 656, pixels.height() == 960
         );
         let portrait = imageops::crop_imm(pixels, 0, 0, 656, 960).to_image();
         insert(role, &portrait, (328, 480))?;
@@ -458,7 +433,7 @@ pub(crate) fn cook(source: &Source, output: &Path, atlas: Atlas) -> Result<()> {
     }
     let mut bars = stack_colors(exe, 0x532d70);
     let sprites = SpriteDocument {
-        rects: atlas.rects,
+        rects: atlas.menu_cells(),
         item_category_size: Some([24, 24]),
         number_colors,
         bar_colors: read_table(BARS, |&name| {

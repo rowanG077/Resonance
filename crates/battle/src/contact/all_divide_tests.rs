@@ -24,14 +24,16 @@ fn scaled_contact(
     target.heading = 180.;
     target.facing_direction = [-1., 0., 0.];
     let mut battle = duel(owner, target).unwrap();
-    battle.items.all_divide = scale.divide;
-    battle.items.all_multiply = scale.multiply;
+    battle.items.damage = scale;
     close_hit(&mut battle, rule(amount))
 }
 
 #[test]
 fn all_divide_halves_damage_and_healing_on_both_sides() {
-    let half = BattleDamageScale::from(true);
+    let half = BattleDamageScale {
+        divide: true,
+        multiply: false,
+    };
     for side in [Side::Party, Side::Enemy] {
         for (affinity, change) in [
             (Affinity::Normal, -50),
@@ -66,33 +68,37 @@ fn all_divide_halves_damage_and_healing_on_both_sides() {
 
     let mut c = Combat::new(DamageKind::Slash, Power::Fixed(101));
     c.rule.arte = true;
-    c.activity = Activity::Hurt;
-    c.incoming = [1., 0., 0.];
+    c.context.activity = Activity::Hurt;
+    c.context.incoming = [1., 0., 0.];
     c.fallback = |_| 0;
-    c.available = [1; 2];
+    c.context.available = [1; 2];
     c.health(1000);
     c.target.reaction.combo_hits = 100;
     c.owner.equipment.combo_damage = vec![ComboDamage {
         per_hit: 100.,
         limit: 100,
     }];
-    c.mode = ContactMode::Unison {
+    c.context.mode = ContactMode::Unison {
         bonus: true,
         held: false,
     };
     // Unison excludes equipped bonuses, rounds its own bonus first and preserves odd neutral totals.
-    c.check(
-        [
-            ((false, false), 111),
-            ((true, false), 55),
-            ((false, true), 222),
-            ((true, true), 111),
-        ],
-        |c, flags| (c.scale.divide, c.scale.multiply) = flags,
-        |_, i| i.hit.amount,
-    );
+    for (divide, multiply, amount) in [
+        (false, false, 111),
+        (true, false, 55),
+        (false, true, 222),
+        (true, true, 111),
+    ] {
+        c.context.scale = BattleDamageScale { divide, multiply };
+        assert_eq!(
+            c.probe().amount,
+            amount,
+            "divide {divide} multiply {multiply}"
+        );
+    }
 
-    c.mode = ContactMode::Ordinary;
+    c.context.scale = BattleDamageScale::default();
+    c.context.mode = ContactMode::Ordinary;
     c.health(2000);
     c.rule.power = Power::Fixed(1000);
     c.owner.equipment.combo_damage = vec![
@@ -105,17 +111,16 @@ fn all_divide_halves_damage_and_healing_on_both_sides() {
             limit: 10,
         },
     ];
-    c.check(
-        [
-            (0, 1000),
-            (2, 1060),
-            (15, 1100),
-            (48, 1144),
-            (49, 1147),
-            (50, 1150),
-            (51, 1150),
-        ],
-        |c, hits| c.target.reaction.combo_hits = hits,
-        |_, i| i.hit.amount,
-    );
+    for (hits, amount) in [
+        (0, 1000),
+        (2, 1060),
+        (15, 1100),
+        (48, 1144),
+        (49, 1147),
+        (50, 1150),
+        (51, 1150),
+    ] {
+        c.target.reaction.combo_hits = hits;
+        assert_eq!(c.probe().amount, amount, "{hits} hits");
+    }
 }

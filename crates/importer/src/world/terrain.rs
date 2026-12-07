@@ -1,14 +1,24 @@
 //! Named terrain tiles, collision and Steam water animation.
 use super::*;
 use crate::output::Stage;
-use resonance_content::{TextureAnimation, TextureInterpolation, media::Binding};
+use resonance_content::{
+    TextureAnimation, TextureInterpolation, TextureSequence, TextureStep, media::Binding,
+};
+
+/// Collision meshes and encounter selectors use this same surface order.
+pub(super) fn surface(native: u32) -> Result<world::TerrainSurface> {
+    use world::TerrainSurface::*;
+    let surfaces = [
+        Barrier, Grassland, Road, Wasteland, Snowfield, Desert, Forest, DeepForest, Barrier,
+        Barrier, Beach, Water, Barrier, Bridge, Barrier, Pier,
+    ];
+    lookup!(surfaces[native as usize] => "unknown world collision surface {native}").copied()
+}
 
 pub(super) fn filename(template: &str, row: u8, column: u8) -> Result<String> {
-    let parts = template.split("%c").collect::<Vec<_>>();
-    ensure!(
+    native!(parts = template.split("%c").collect::<Vec<_>>() =>
         parts.len() == 3 && parts.iter().all(|part| !part.contains('%')),
-        "invalid terrain filename template"
-    );
+        "invalid terrain filename template");
     let name = format!(
         "{}{}{}{}{}",
         parts[0], row as char, parts[1], column as char, parts[2]
@@ -20,35 +30,25 @@ pub(super) fn filename(template: &str, row: u8, column: u8) -> Result<String> {
 struct Animations {
     slots: BTreeMap<String, [u8; 6]>,
     channels: [TextureInterpolation; 6],
-    scroll: Vec<[f32; 2]>,
-    waves: Vec<[f32; 2]>,
+    scroll: TextureSequence,
+    waves: TextureSequence,
 }
 impl Animations {
     fn read(source: &Source, image: &pe::Image) -> Result<Self> {
-        let name = image.text(0x86ffe8)?;
-        ensure!(
-            name.eq_ignore_ascii_case("fieldanm.bin"),
-            "world water directory changed"
-        );
-        let bytes = source.require(name)?;
-        ensure!(
-            bytes.len() == 231 * 16,
-            "unexpected world texture directory length"
-        );
+        native!(pe image; name: text @ 0x86ffe8 =>
+            name.eq_ignore_ascii_case("fieldanm.bin"), "world water directory changed");
+        native!(bytes = source.require(name)? =>
+            bytes.len() == 231 * 16, "unexpected world texture directory length");
         let mut slots = BTreeMap::new();
         for (index, record) in bytes.chunks_exact(16).enumerate() {
             let name = image.slice(0x7a2e70 + index as u32 * 8, 8)?;
-            let end = name
-                .iter()
-                .position(|&b| b == 0)
-                .context("unterminated world terrain stem")?;
-            let name = std::str::from_utf8(&name[..end])?.to_ascii_lowercase();
+            let name = terminated(name, "unterminated world terrain stem")?;
+            let name = std::str::from_utf8(name)?.to_ascii_lowercase();
             if name.is_empty() {
                 continue;
             }
-            ensure!(
-                name.bytes().all(|b| b.is_ascii_alphanumeric()),
-                "invalid world terrain stem"
+            requirements!("invalid world terrain stem" =>
+                name.bytes().all(|b| b.is_ascii_alphanumeric())
             );
             declare!(slots, name => record[8..14].try_into()?, "duplicate world terrain stem");
         }
@@ -71,12 +71,15 @@ impl Animations {
         Ok(Self {
             slots,
             channels,
-            scroll: (0..period)
-                .map(|tick| [f32::from(tick) * speed; 2])
-                .collect(),
-            waves: (0..cycle)
-                .map(|tick| [0., f32::from(tick / hold) * height])
-                .collect(),
+            scroll: vec![TextureStep::Scroll {
+                ticks: period.into(),
+                step: [speed; 2],
+                origin: [0.; 2],
+            }]
+            .try_into()?,
+            waves: TextureSequence::sampled(map_rows(0..cycle, |tick| {
+                [0., f32::from(tick / hold) * height]
+            }))?,
         })
     }
 
@@ -107,7 +110,7 @@ impl Animations {
                     interpolation,
                     delay_ticks: 0,
                     loop_start: 0,
-                    offsets: match interpolation {
+                    sequence: match interpolation {
                         TextureInterpolation::Scroll => self.scroll.clone(),
                         TextureInterpolation::Step => self.waves.clone(),
                     },
@@ -117,12 +120,10 @@ impl Animations {
                     .iter()
                     .find(|old: &&TextureAnimation| old.texture == texture)
                 {
-                    ensure!(
-                        old.interpolation == track.interpolation
-                            && old.delay_ticks == track.delay_ticks
-                            && old.loop_start == track.loop_start
-                            && old.offsets == track.offsets,
-                        "terrain image has conflicting UV channels"
+                    requirements!("terrain image has conflicting UV channels" =>
+                        old.interpolation == track.interpolation,
+                        old.delay_ticks == track.delay_ticks, old.loop_start == track.loop_start,
+                        old.sequence == track.sequence
                     );
                 } else {
                     result.push(track);
@@ -149,11 +150,9 @@ fn tile(
     owner: &str,
     alternate: bool,
 ) -> Result<()> {
-    let package = source.package(resource)?;
-    ensure!(
+    native!(package = source.package(resource)? =>
         package.len() == 7 && package.member(5)?.is_none() && package.member(6)?.is_none(),
-        "invalid world tile package"
-    );
+        "invalid world tile package");
     let collision = source.require(package.name(4, "world tile has no collision")?)?;
     let mut groups = crate::field_core::collision_groups(&collision, false)?;
     for group in &mut groups {
@@ -174,37 +173,26 @@ fn tile(
             "unexpected terrain motion"
         );
         let label = format!("{prefix}part-{}", parts.len());
-        let (mut part, native, _) = crate::model::cook_with_textures(
-            source,
-            library,
-            body,
-            owner,
-            &label,
-            None,
-            |index, bytes| {
-                let member = format!("{cell}-{label}-slot-{index}");
-                let page = textures.files.len();
-                let source = crate::output::shared_path(&mut textures.files, bytes, |bytes| {
-                    let path = format!("_packed/{terrain}/texture-{page}.ktx2");
-                    library.save_bytes(&path, bytes)?;
-                    Ok(path)
-                })?;
-                let entry = Binding::file(source);
-                declare!(textures.members, member.clone() => entry,
+        let (mut part, native, _) =
+            source
+                .model(library, owner)
+                .with_textures(body, &label, |index, bytes| {
+                    let member = format!("{cell}-{label}-slot-{index}");
+                    let page = textures.files.len();
+                    let source = crate::output::shared_path(&mut textures.files, bytes, |bytes| {
+                        let path = format!("_packed/{terrain}/texture-{page}.ktx2");
+                        library.save_bytes(&path, bytes)?;
+                        Ok(path)
+                    })?;
+                    let entry = Binding::file(source);
+                    declare!(textures.members, member.clone() => entry,
                     "duplicate terrain texture {terrain}#{member}");
-                Ok(format!("{terrain}#{member}"))
-            },
-        )?;
+                    Ok(format!("{terrain}#{member}"))
+                })?;
         part.resource = slot as u16;
         native.order_by_group(&mut part);
-        for (mesh, material) in native
-            .meshes
-            .iter()
-            .filter(|mesh| !mesh.indices.is_empty())
-            .zip(&mut part.materials)
-        {
-            material.alpha_cutoff =
-                native.materials.records[usize::from(mesh.material)].alpha_cutoff()?;
+        for ((_, record), material) in native.draws().zip(&mut part.materials) {
+            material.alpha_cutoff = record.alpha_cutoff()?;
             material.depth_write = slot == 0;
         }
         if slot == 2 {
@@ -231,13 +219,10 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
         .map(|address| image.text(address))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    let axis = image.text(0x919494)?;
-    ensure!(
-        axis.len() >= world::TILE_COLUMNS
-            && axis.bytes().all(|b| b.is_ascii_alphanumeric())
+    native!(axis = image.text(0x919494)? =>
+        axis.len() >= world::TILE_COLUMNS && axis.bytes().all(|b| b.is_ascii_alphanumeric())
             && axis.bytes().collect::<BTreeSet<_>>().len() == axis.len(),
-        "invalid world tile axis"
-    );
+        "invalid world tile axis");
     let mut count = [0, 0];
     for (index, name) in ["sylvarant", "tethe-alla"].into_iter().enumerate() {
         let mut terrain = Vec::new();

@@ -12,12 +12,12 @@ impl Host<'_> {
         Ok(())
     }
 
-    pub(super) fn require_update(&self) -> Reply<()> {
+    pub(super) fn updating(&mut self) -> Reply<&mut Self> {
         reject!(
             self.pass != Pass::Update || !self.frame.managed,
             "page mutation outside an admitted input update"
         );
-        Ok(())
+        Ok(self)
     }
 }
 
@@ -38,7 +38,7 @@ menu_api! {
     };
     page::paint() => |h| {
         reject!(h.pass == Pass::Update || h.frame.paint.is_some(), "select paint once in the display pass");
-        let mut paint = h.catalog.paints.get(h.key).cloned()
+        let mut paint = h.screen.paint.clone()
             .ok_or_else(|| format!("no paint module for {}", h.key))?;
         paint.session = h.assets().session.cloned();
         paint.context = Some(ui::PaintContext::capture(h));

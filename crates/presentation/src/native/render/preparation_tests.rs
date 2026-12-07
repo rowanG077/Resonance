@@ -1,5 +1,6 @@
 //! Warm recipes before any draw exists, then check their first real rendering.
 use super::*;
+use crate::test_support::TestApp;
 use crate::test_support::gpu;
 use crate::{
     gpu_prepare,
@@ -19,7 +20,7 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
     gpu_prepare::install(&mut app);
     let mesh = gpu::square(&mut app, 1.);
     let skinned = gpu::skinned_quad(&mut app);
-    let streamed = app.world().resource::<GeometryMesh>().0.clone();
+    let streamed = app.read_resource::<GeometryMesh>().0.clone();
     let title = TitleSurface {
         constant_color: true,
         tint: Vec4::new(1., 0., 0., 1.),
@@ -38,21 +39,27 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
         false,
         false,
     );
-    let preparation = gpu_prepare::Shared::new(app.world());
-    {
-        let mut report = preparation.0.lock().unwrap();
-        for view in [gpu_prepare::View::Field, gpu_prepare::View::Battle] {
+    let preparation = gpu::requests(&app, |report| {
+        for fog in [true, false] {
             for samples in [1, 4] {
                 for (mesh, streamed) in [(&mesh, false), (&skinned, false), (&streamed, true)] {
                     let surface = if streamed { &sprite } else { &title };
-                    report.prepare(view, mesh.id(), surface, streamed, Some(samples));
+                    report.prepare(
+                        DrawRecipe::new(mesh.id(), surface, streamed, fog),
+                        Some(samples),
+                    );
                 }
-                report.prepare(view, mesh.id(), &world, false, Some(samples));
-                report.prepare(view, mesh.id(), Prepare::Backdrop, false, Some(samples));
+                report.prepare(
+                    DrawRecipe::new(mesh.id(), &world, false, fog),
+                    Some(samples),
+                );
+                report.prepare(
+                    DrawRecipe::new(mesh.id(), Prepare::Backdrop, false, fog),
+                    Some(samples),
+                );
             }
         }
-        report.armed = true;
-    }
+    });
     crate::test_support::finish_app(&mut app)?;
     let warmed = gpu::warm(
         &mut app,
@@ -62,10 +69,7 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
 
     // Real material assets are only created after preparation completes. Pipeline
     // readiness must not depend on placeholder asset lifetime or asset events.
-    let title = app
-        .world_mut()
-        .resource_mut::<Assets<TitleSurface>>()
-        .add(title);
+    let title = app.add_asset(title);
     // The streamed particle needs the red texel's RGB and the black texel's
     // opacity. UVs beyond either edge must never pick up the green neighbours.
     let sheet = gpu::rgba(
@@ -77,40 +81,26 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
     sprite.color = Some(sheet.clone());
     sprite.multiply = Some(sheet);
     sprite.uv_regions = [Some([1, 0, 1, 1]), Some([0, 1, 1, 1])];
-    let sprite = app
-        .world_mut()
-        .resource_mut::<Assets<TitleSurface>>()
-        .add(sprite);
+    let sprite = app.add_asset(sprite);
     let world = app
         .world_mut()
         .resource_scope(|world_mut, mut records: Mut<SurfaceRecords>| {
             records.add_world(world, &mut world_mut.resource_mut::<Assets<WorldSurface>>())
         });
-    let captured = gpu::rgba(&mut app, 1, 1, vec![255; 4]);
-    let backdrop = app
-        .world_mut()
-        .resource_mut::<Assets<crate::menu_backdrop::Material>>()
-        .add(
-            crate::menu_backdrop::Material::visible(captured)
-                .with_cover(Vec4::new(1., 0., 0., 0.5)),
-        );
+    let captured = gpu::white(&mut app);
+    let backdrop = app.add_asset(
+        crate::menu_backdrop::Material::visible(captured).with_cover(Vec4::new(1., 0., 0., 0.5)),
+    );
     let inverse_bindposes = gpu::identity_bindpose(&mut app);
-    let joint = app.world_mut().spawn(Transform::IDENTITY).id();
-    let camera = app
-        .world_mut()
-        .spawn((Camera3d::default(), gpu::unit_view(&target, true)))
-        .id();
-    let overlay = app
-        .world_mut()
-        .spawn((
-            Camera2d,
-            crate::anti_aliasing::SceneMsaa,
-            gpu::unit_view(&target, false),
-        ))
-        .id();
+    let joint = app.spawn_node(Transform::IDENTITY);
+    let camera = app.spawn_node((Camera3d::default(), gpu::unit_view(&target, true)));
+    let overlay = app.spawn_node((
+        Camera2d,
+        crate::anti_aliasing::SceneMsaa,
+        gpu::unit_view(&target, false),
+    ));
     for mode in [AntiAliasing::Off, AntiAliasing::Msaa4] {
-        app.world_mut()
-            .resource_mut::<crate::anti_aliasing::AntiAliasingSettings>()
+        app.edit_resource::<crate::anti_aliasing::AntiAliasingSettings>()
             .0 = mode;
         for fog in [false, true] {
             if fog {
@@ -123,11 +113,8 @@ fn prepared_recipes_render_without_first_use_pipeline_creation() -> anyhow::Resu
                 app.world_mut().entity_mut(camera).remove::<DistanceFog>();
             }
             for kind in 0..5 {
-                app.world_mut().get_mut::<Camera>(camera).unwrap().is_active = kind != 4;
-                app.world_mut()
-                    .get_mut::<Camera>(overlay)
-                    .unwrap()
-                    .is_active = kind == 4;
+                app.edit_component::<Camera>(camera).is_active = kind != 4;
+                app.edit_component::<Camera>(overlay).is_active = kind == 4;
                 let mut draw = app
                     .world_mut()
                     .spawn((Transform::IDENTITY, NoFrustumCulling));

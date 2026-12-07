@@ -3,53 +3,47 @@
 use super::*;
 use crate::{MenuInput, TitleAction, TitleSession};
 
-#[derive(Clone)]
-pub(super) struct State {
+pub(crate) struct State {
     session: TitleSession,
     input: Option<MenuInput>,
     destination: Option<TitleAction>,
 }
 
-const SCREEN: &str = "menus/title";
-
-#[derive(Clone)]
-pub struct TitleController {
-    catalog: Arc<Catalog>,
-    task: External,
+impl Tick<'_> {
+    fn title(session: TitleSession, input: Option<MenuInput>) -> Self {
+        let mut tick = Self::default();
+        tick.effects.title = Some(State {
+            session,
+            input,
+            destination: None,
+        });
+        tick
+    }
 }
 
-impl TitleController {
-    pub fn open(catalog: Arc<Catalog>, session: TitleSession, ui: UiState) -> anyhow::Result<Self> {
-        let task = External::prepare(catalog.clone(), SCREEN, ui, None, |menu| {
-            menu.scripts.title = Some(State {
-                session,
-                input: None,
-                destination: None,
-            });
-        })?;
-        Ok(Self { catalog, task })
-    }
+const SCREEN: &str = "menus/title";
 
-    pub fn frame(&self) -> Option<&Frame> {
-        self.task.frame()
-    }
-
-    pub fn ui(&self) -> &UiState {
-        self.task.ui()
-    }
-
-    pub fn merge_retained(&mut self, ui: &UiState) {
-        self.task.ui_mut().merge_retained(ui);
+impl External {
+    pub fn open_title(
+        catalog: Arc<Catalog>,
+        session: TitleSession,
+        ui: UiState,
+    ) -> anyhow::Result<Self> {
+        Self::prepare(catalog, SCREEN, ui, Tick::title(session, None), |_| {})
     }
 
     /// A returned selector has no parent. Re-enter with neutral input, keeping
     /// the scene clock and any authored state shared across program instances.
     pub fn restart(&mut self, session: TitleSession) -> anyhow::Result<()> {
-        *self = Self::open(self.catalog.clone(), session, self.ui().clone())?;
+        *self = Self::open_title(
+            self.0.scripts.catalog()?.clone(),
+            session,
+            self.ui().clone(),
+        )?;
         Ok(())
     }
 
-    pub fn advance(
+    pub fn advance_title(
         &mut self,
         session: &mut TitleSession,
         input: MenuInput,
@@ -60,24 +54,15 @@ impl TitleController {
             tick: session.tick.wrapping_add(1),
             ..*session
         };
-        self.task.0.scripts.title = Some(State {
-            session: next,
-            input: Some(input),
-            destination: None,
-        });
-        let step = self.task.advance_action(sample, action)?;
-        let state = self
-            .task
-            .0
-            .scripts
-            .title
-            .take()
-            .context("missing title sample")?;
-        if step.closed {
+        let tick = Tick::title(next, Some(input));
+        let result = self.0.external(sample, Some(action), tick)?;
+        let cue = result.raw_cue();
+        let state = result.title.context("missing title sample")?;
+        if result.closed {
             self.restart(next)?;
         }
         *session = next;
-        Ok((state.destination, step.cue))
+        Ok((state.destination, cue))
     }
 }
 
@@ -92,8 +77,7 @@ impl Host<'_> {
             self.key.as_str() != SCREEN || !self.root,
             "only the title selector can read the title sample"
         );
-        self.menu
-            .scripts
+        self.effects
             .title
             .as_mut()
             .ok_or_else(|| "no title update in progress".into())
@@ -101,8 +85,7 @@ impl Host<'_> {
 }
 
 menu_api! {
-    title::sample() => |h| {
-        let s = h.title_sample()?;
+    title::sample() => |s = title_sample()| {
         let input = s.input.unwrap_or_default();
     } -> Sample {
         tick = s.session.tick.min(i32::MAX as u32) as i32,
@@ -114,8 +97,7 @@ menu_api! {
         up: Bool = input.up, down: Bool = input.down,
         accept: Bool = input.accept,
     };
-    title::launch(destination: DESTINATION) => |h| {
-        h.require_writable()?;
+    title::launch(destination: DESTINATION) => |h = writable()| {
         let s = h.title_sample()?;
         reject!(s.input.is_none(), "cannot launch from the opening title layout");
         reject!(s.destination.is_some(), "only one title launch is allowed per tick");

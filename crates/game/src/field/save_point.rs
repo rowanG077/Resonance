@@ -15,8 +15,10 @@ const RATE_STEP: f32 = 0.04;
 const IDLE_GLOW: f32 = 0.08;
 const SPARK_PERIOD: u32 = 4;
 
+/// A single field script set drives both memory circles and chests.
+/// Only memory-circle tasks suspend the circle's continuous visual effects.
 #[derive(Default, Clone)]
-pub(super) struct SavePoints {
+pub(super) struct FieldObjects {
     services: Option<std::sync::Arc<crate::authored::FieldServices>>,
     active: Option<i32>,
 }
@@ -25,7 +27,7 @@ fn within_reach(player: [f32; 3], point: [f32; 3]) -> bool {
     super::separation_squared(player, point) < ACTIVATION_RADIUS.powi(2)
 }
 
-impl SavePoints {
+impl FieldObjects {
     fn suspended(world: &GameWorld) -> bool {
         !super::scene_active(world) || super::fading(world)
     }
@@ -55,9 +57,8 @@ impl SavePoints {
         })
     }
 
-    pub fn interact(&mut self, events: &mut EventRuntime, accept: bool) -> Result<()> {
-        if accept
-            && events.player_has_control()
+    pub fn interact(&mut self, events: &mut EventRuntime) -> Result<()> {
+        if events.player_has_control()
             && !Self::suspended(&events.world)
             && let Some(point) = Self::sealed_target(&events.world)
         {
@@ -65,10 +66,22 @@ impl SavePoints {
             self.active =
                 Some(service.start_with_arguments(events, &[i32::try_from(point)?.into()])?);
         }
+        // Starting the unlock task can take control before chest interaction.
+        if events.player_has_control()
+            && let Some(index) = super::treasure::target(&events.world)
+        {
+            let scripts = self
+                .services
+                .as_ref()
+                .context("treasure script was not prepared")?;
+            scripts
+                .treasure
+                .start_with_arguments(events, &[i32::try_from(index)?.into()])?;
+        }
         Ok(())
     }
 
-    pub fn step(&mut self, events: &mut EventRuntime, control: bool) -> Result<()> {
+    pub fn tutorial(&mut self, events: &mut EventRuntime, control: bool) -> Result<()> {
         let world = &events.world;
         if !control
             || self.busy(events)
@@ -164,7 +177,10 @@ impl SavePoints {
                     fade: resonance_events::effect::Fade::Tail { after: 0 },
                     ..RefractionPulse::ripple([x, y, z + 10.], world.tick, 30)
                 };
-                world.emit_refraction(pulse).map_err(anyhow::Error::msg)?;
+                world
+                    .effects
+                    .emit_refraction(pulse)
+                    .map_err(anyhow::Error::msg)?;
                 world.audio_commands.push(AudioCommand::Sound {
                     id: ServiceCue::Recovery as i16,
                     volume: 100,
@@ -185,7 +201,10 @@ impl SavePoints {
                     effect_tick,
                 );
                 // Existing billboards have already advanced, preserving this birth pose.
-                world.emit_billboard(spark).map_err(anyhow::Error::msg)?;
+                world
+                    .effects
+                    .emit_billboard(spark)
+                    .map_err(anyhow::Error::msg)?;
             }
         }
         Ok(())
@@ -216,12 +235,12 @@ mod tests {
     }
 
     fn step(
-        points: &mut SavePoints,
+        points: &mut FieldObjects,
         events: &mut EventRuntime,
         control: bool,
         tick: u32,
     ) -> Result<()> {
-        points.step(events, control)?;
+        points.tutorial(events, control)?;
         // Run a queued dialogue task; visual-only checks retain their explicit simulation clock.
         if points.busy(events) {
             events.step()?;
@@ -240,7 +259,7 @@ mod tests {
         animation.rate = 0.22;
         circle.animation = Some(animation);
         world.actors.insert(0, circle);
-        let mut points = SavePoints::default();
+        let mut points = FieldObjects::default();
         let mut events = EventRuntime::with_state(
             empty_program(),
             Default::default(),
@@ -262,11 +281,11 @@ mod tests {
     fn sealed_circle_needs_its_unlock_flag_before_tutorial_and_recovery() {
         let world = circle(79., i32::MIN, Some(851));
         let (services, mut events) = service_runtime(world);
-        let mut points = SavePoints::new(Some(services));
+        let mut points = FieldObjects::new(Some(services));
         step(&mut points, &mut events, true, 0).unwrap();
         assert!(events.world.dialogue.is_empty());
         assert!(!events.world.save_points[0].active);
-        assert!(events.world.refractions.is_empty());
+        assert!(events.world.effects.refractions.is_empty());
         events.world.event_flags.insert(851);
         step(&mut points, &mut events, false, 0).unwrap();
         assert!(events.world.dialogue.is_empty());
@@ -287,24 +306,25 @@ mod tests {
         assert!(!points.busy(&events));
         assert_eq!(events.world.dialogue[&0].operation.id(), operation.id());
         assert!(events.world.save_points[0].active);
-        assert_eq!(events.world.refractions.len(), 1);
-        assert_eq!(events.world.billboards.len(), 1);
+        assert_eq!(events.world.effects.refractions.len(), 1);
+        assert_eq!(events.world.effects.billboards.len(), 1);
         assert_eq!(events.world.audio_commands.len(), 1);
-        let update = |events: &mut EventRuntime, points: &mut SavePoints, tick, x| -> Result<()> {
-            events.world.tick = tick;
-            events.world.actors.get_mut(&1).unwrap().position = [x, 0., 0.];
-            step(points, events, true, tick + 131)
-        };
+        let update =
+            |events: &mut EventRuntime, points: &mut FieldObjects, tick, x| -> Result<()> {
+                events.world.tick = tick;
+                events.world.actors.get_mut(&1).unwrap().position = [x, 0., 0.];
+                step(points, events, true, tick + 131)
+            };
         timeline! {
-            1, update(&mut events, &mut points, 4, 79.) => [events.world.billboards.len() => 1];
+            1, update(&mut events, &mut points, 4, 79.) => [events.world.effects.billboards.len() => 1];
             1, update(&mut events, &mut points, 5, 79.) => [
-                events.world.billboards.len() => 2, events.world.audio_commands.len() => 1
+                events.world.effects.billboards.len() => 2, events.world.audio_commands.len() => 1
             ];
             1, update(&mut events, &mut points, 6, 81.) => [!events.world.save_points[0].active];
             1, update(&mut events, &mut points, 7, 79.) => [
-                events.world.refractions.len() => 2, events.world.audio_commands.len() => 2
+                events.world.effects.refractions.len() => 2, events.world.audio_commands.len() => 2
             ];
-            61, events.step() => [events.world.billboards.is_empty(), events.world.refractions.is_empty()];
+            61, events.step() => [events.world.effects.billboards.is_empty(), events.world.effects.refractions.is_empty()];
         }
     }
 }

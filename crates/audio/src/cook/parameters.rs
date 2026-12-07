@@ -23,10 +23,7 @@ pub struct Sustains {
 impl Sustains {
     pub fn new(inverse: [u8; 1024], curve: [f32; 129]) -> Result<Self> {
         ensure!(
-            inverse.iter().all(|&v| v <= 193)
-                && curve
-                    .iter()
-                    .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+            inverse.iter().all(|&v| v <= 193) && curve.into_iter().all(crate::volume::normalized),
             "invalid source sustain tables"
         );
         let pitch = inverse.map(|v| 193 - u16::from(v));

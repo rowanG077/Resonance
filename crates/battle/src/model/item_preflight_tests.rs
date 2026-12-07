@@ -3,7 +3,7 @@ use super::*;
 use crate::ResourceId;
 use crate::model::{
     Model, ModelDefinition,
-    tests::{binding, playback, weapon_layer},
+    tests::{binding, pose, weapon_layer},
 };
 
 fn definition() -> ModelDefinition {
@@ -17,7 +17,7 @@ fn definition() -> ModelDefinition {
         let linked = WeaponPlayback::Owner {
             offset,
             fallback: offset,
-            initial: playback(offset + 1, 1., 0.25, true),
+            initial: Playback::new(offset + 1, 1., 0.25, true),
         };
         let mut layer = weapon_layer(&definition, slot, linked);
         layer.resource = ResourceId(u32::from(offset));
@@ -35,44 +35,40 @@ fn fixture() -> Result<(Model, crate::Actor)> {
     Ok((model, actor))
 }
 
-#[test]
-fn rejected_play_preserves_visible_body_children_and_continuation() -> Result<()> {
-    let (mut model, actor) = fixture()?;
-    let mut control = model.clone();
-    assert!(model.play(binding(99), 4., 0.5, false, 2).is_err());
-    assert_eq!(model.shown, control.shown);
-    assert_eq!(model.weapon_frames(), control.weapon_frames());
-    for advance in [
-        false, true, true, false, true, true, true, true, true, true, true, true,
-    ] {
-        model.step(&actor, advance)?;
-        control.step(&actor, advance)?;
+resonance_content::scenarios! {
+    setup { let (mut model, actor) = fixture()?; }
+    rejected_play_preserves_visible_body_children_and_continuation {
+        let mut control = model.clone();
+        assert!(model.play(binding(99), pose(4., 0.5, 2)).is_err());
         assert_eq!(model.shown, control.shown);
         assert_eq!(model.weapon_frames(), control.weapon_frames());
+        for advance in [
+            false, true, true, false, true, true, true, true, true, true, true, true,
+        ] {
+            model.step(&actor, advance)?;
+            control.step(&actor, advance)?;
+            assert_eq!(model.shown, control.shown);
+            assert_eq!(model.weapon_frames(), control.weapon_frames());
+        }
     }
-    Ok(())
-}
 
-#[test]
-fn prepared_play_preserves_global_holds_and_independent_child_endpoints() -> Result<()> {
-    let (mut model, actor) = fixture()?;
-    let before = model.shown.clone();
-    let prepared = model.prepare_play(binding(2), 4., 0.5, false, 2)?;
-    model.apply_play(prepared);
-    model.step(&actor, false)?;
-    assert_eq!((model.shown.clip, model.shown.frame), (2, 4.));
-    assert_eq!(model.shown.bones, before.bones);
-    assert_eq!(model.weapons[0].layers[0].shown.frame, 2.);
-    assert_eq!(model.weapons[1].layers[0].shown.frame, 0.);
-    model.step(&actor, true)?;
-    let held = model.shown.clone();
-    let children = model.weapon_frames();
-    model.step(&actor, false)?;
-    assert_eq!(model.shown, held);
-    assert_eq!(model.weapon_frames(), children);
-    model.step_ticks(&actor, 20)?;
-    assert_eq!(model.shown.frame, 10.);
-    assert_eq!(model.weapons[0].layers[0].shown.frame, 5.);
-    assert_eq!(model.weapons[1].layers[0].shown.frame, 2.);
-    Ok(())
+    prepared_play_preserves_global_holds_and_independent_child_endpoints {
+        let before = model.shown.clone();
+        model.play(binding(2), pose(4., 0.5, 2))?;
+        model.step(&actor, false)?;
+        assert_eq!((model.shown.clip, model.shown.frame), (2, 4.));
+        assert_eq!(model.shown.bones, before.bones);
+        assert_eq!(model.weapons[0].layers[0].shown.frame, 2.);
+        assert_eq!(model.weapons[1].layers[0].shown.frame, 0.);
+        model.step(&actor, true)?;
+        let held = model.shown.clone();
+        let children = model.weapon_frames();
+        model.step(&actor, false)?;
+        assert_eq!(model.shown, held);
+        assert_eq!(model.weapon_frames(), children);
+        model.step_ticks(&actor, 20)?;
+        assert_eq!(model.shown.frame, 10.);
+        assert_eq!(model.weapons[0].layers[0].shown.frame, 5.);
+        assert_eq!(model.weapons[1].layers[0].shown.frame, 2.);
+    }
 }

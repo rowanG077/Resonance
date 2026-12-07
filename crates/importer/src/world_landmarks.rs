@@ -1,9 +1,6 @@
 //! Travel locations are the single shared source for maps, shops and guideposts.
 use crate::prelude::*;
-use crate::{
-    text,
-    world::{double, float},
-};
+use crate::world::{double, float};
 use resonance_content::{
     menu_data::world_map::{Shop, ShopKey},
     overworld::{
@@ -28,13 +25,14 @@ fn labels() -> Result<BTreeMap<u16, String>> {
 
 /// Resource names use the English directory regardless of the selected language.
 /// The displayed names and guideposts still come from the localized tables.
-pub(crate) fn bindings(image: &PeImage, bank: &text::Bank) -> Result<NativeBindings<Landmark>> {
+pub(crate) fn bindings(menu: &Menu) -> Result<NativeBindings<Landmark>> {
     let labels = labels()?;
-    let names = image.word(0x8b9500)?;
+    let names = menu.word(0x8b9500)?;
     let mut keys = BTreeMap::new();
     for (world, (address, count)) in LOCATIONS.into_iter().enumerate() {
         let mut used = BTreeMap::new();
-        for (index, row) in image
+        for (index, row) in menu
+            .image
             .rows::<20>(address, count)?
             .iter()
             .enumerate()
@@ -45,8 +43,7 @@ pub(crate) fn bindings(image: &PeImage, bank: &text::Bank) -> Result<NativeBindi
             let name = if let Some(name) = labels.get(&id) {
                 name.clone()
             } else {
-                let at = names + word(row, 16)? * 4;
-                bank.menu(image.word(at)?, encoding_rs::WINDOWS_1252)?
+                menu.caption(names, word(row, 16)?)?
             };
             let name = resonance_content::menu_data::document::unique_name(&name, &used);
             used.insert(name.clone(), ());
@@ -60,17 +57,6 @@ pub(crate) fn bindings(image: &PeImage, bank: &text::Bank) -> Result<NativeBindi
     NativeBindings::new(keys)
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
-    let image = source.executable.as_ref();
-    let bank = source.text()?;
-    let keys = bindings(image, bank)?;
-    let landmarks = read(image, bank, source, library, &keys)?;
-    for location in landmarks.worlds.into_iter().flatten() {
-        library.publish(&location.key, &location.definition)?;
-    }
-    library.save(document::LOCATIONS, &keys)
-}
-
 type Locations = BTreeMap<u16, Landmark>;
 fn landmark(landmarks: &mut Locations, id: u16) -> Result<&mut Landmark> {
     lookup!(mut landmarks[&id] => "missing landmark {id}")
@@ -79,63 +65,36 @@ fn shop_list(image: &PeImage, at: u32, shops: &NativeBindings<Shop>) -> Result<V
     if at == 0 {
         return Ok(Vec::new());
     }
-    let count = usize::from(image.byte(at)?);
-    ensure!(
-        count <= symphonia_constants::NATIVE_SHOP_COUNT,
-        "invalid shop-list length"
-    );
-    let values = image.slice(at + 1, count)?;
-    ensure!(
-        values
-            .iter()
-            .all(|&id| usize::from(id) < symphonia_constants::NATIVE_SHOP_COUNT),
-        "invalid shop ID"
-    );
-    values
-        .iter()
-        .map(|&id| shops.target(u32::from(id)).cloned())
-        .collect()
+    native!(pe image; count: size @ at =>
+        count <= symphonia_constants::NATIVE_SHOP_COUNT, "invalid shop-list length");
+    native!(values = image.slice(at + 1, count)? =>
+        values.iter().all(|&id| usize::from(id) < symphonia_constants::NATIVE_SHOP_COUNT),
+        "invalid shop ID");
+    read_rows(values.iter(), |&id| shops.target(u32::from(id)).cloned())
 }
 
-fn read(
-    image: &PeImage,
-    bank: &text::Bank,
-    source: &Source,
-    library: &Path,
-    keys: &NativeBindings<Landmark>,
-) -> Result<Landmarks> {
+pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
+    let menu = source.menu()?;
+    let image = menu.image;
+    let keys = bindings(&menu)?;
     let labels = labels()?;
     let shops = library.load("bindings/shops.jsonc")?;
-    let slot = source.language.slot();
-    let caption = |directory, index| {
-        bank.menu(
-            image.word(directory + index * 4)?,
-            encoding_rs::WINDOWS_1252,
-        )
-    };
-    let names = image.word(0x8b94fc + slot * 4)?;
+    let names = menu.directory(0x8b94fc)?;
     let mut landmarks = Locations::new();
     for (world, (address, count)) in LOCATIONS.into_iter().enumerate() {
-        let rows = image.rows::<20>(address, count)?;
-        ensure!(
-            word(&rows[count - 1], 0)? == u32::MAX,
-            "missing Steam landmark terminator"
-        );
+        native!(rows = image.rows::<20>(address, count)? =>
+            word(&rows[count - 1], 0)? == u32::MAX, "missing Steam landmark terminator");
         for (index, row) in rows.iter().enumerate().skip(1).take(count - 2) {
             let name_id = word(row, 16)?;
-            let mut name = caption(names, name_id)?;
+            let mut name = menu.caption(names, name_id)?;
             // Several unlisted locations have blank Western translations.
             // Retain their shipped English name in the shared landmark entry.
             if name.is_empty() {
-                name = caption(image.word(0x8b9500)?, name_id)?;
+                name = menu.caption(image.word(0x8b9500)?, name_id)?;
             }
-            ensure!(
-                !name.is_empty(),
-                "Steam landmark {} has no name",
-                world * 256 + index
-            );
-            let height = f32::from_bits(word(row, 8)?);
             let id = (world * 256 + index) as u16;
+            ensure!(!name.is_empty(), "Steam landmark {id} has no name");
+            let height = f32::from_bits(word(row, 8)?);
             landmarks.insert(
                 id,
                 Landmark {
@@ -231,19 +190,14 @@ fn read(
     }
     entries(image, &mut landmarks)?;
     for (id, margin, height, active_only) in [
-        (23, double(image, 0x882b60)?, float(image, 0x882e64)?, true),
-        (25, double(image, 0x882b60)?, float(image, 0x882e64)?, true),
-        (266, double(image, 0x882a78)?, float(image, 0x88332c)?, true),
-        (
-            274,
-            double(image, 0x882b60)?,
-            float(image, 0x88332c)?,
-            false,
-        ),
+        (23, 0x882b60, 0x882e64, true),
+        (25, 0x882b60, 0x882e64, true),
+        (266, 0x882a78, 0x88332c, true),
+        (274, 0x882b60, 0x88332c, false),
     ] {
         landmark(&mut landmarks, id)?.flight_floor = Some(FlightFloor {
-            margin,
-            height,
+            margin: double(image, margin)?,
+            height: float(image, height)?,
             active_only,
         });
     }
@@ -254,13 +208,13 @@ fn read(
         far_margin: double(image, 0x883318)?,
         height: double(image, 0x883310)?,
     });
-    let names = image.word(0x8df978 + slot * 4)?;
+    let names = menu.directory(0x8df978)?;
     let rows = image.rows::<12>(0x8dfa00, 13)?;
     ensure!(rows[12] == [0; 12], "missing Steam guidepost terminator");
     for row in &rows[..12] {
         let flags = [half(row, 6)?, half(row, 8)?, half(row, 10)?];
         let post = Guidepost {
-            name: caption(names, word(row, 0)?)?,
+            name: menu.caption(names, word(row, 0)?)?,
             discovery_flag: NonZeroU16::new(flags[0])
                 .context("missing guidepost discovery flag")?,
             unlock_flags: flags[1..]
@@ -280,7 +234,11 @@ fn read(
     let catalogue = Catalogue::new(read_rows(landmarks, |(id, landmark)| {
         Ok((keys.target(u32::from(id))?.clone(), landmark))
     })?)?;
-    Landmarks::from_catalogue(&catalogue)
+    let landmarks = Landmarks::from_catalogue(&catalogue)?;
+    for location in landmarks.worlds.into_iter().flatten() {
+        library.publish(&location.key, &location.definition)?;
+    }
+    library.save(document::LOCATIONS, &keys)
 }
 
 fn pairs(image: &PeImage, address: u32) -> Result<BTreeMap<u16, u16>> {
@@ -347,7 +305,7 @@ pub fn sandworm_battle(
     use symphonia_constants::{ItemId, StoryFlag};
     Ok(resonance_content::overworld::landmarks::LocationBattle {
         formation,
-        arena: crate::world_encounters::arena_key(5)?,
+        arena: crate::world::encounters::arena_key(5)?,
         reward: Some(crate::items::source_key(u32::from(
             ItemId::SoulEater.raw(),
         ))?),

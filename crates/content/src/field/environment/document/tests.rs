@@ -23,28 +23,11 @@ fn atmosphere_defaults_require_opt_in_and_keep_local_overrides() -> Result<()> {
                       "wind":{"when":"always"}});
     let environment =
         serde_json::from_value::<EnvironmentDocument>(source.clone())?.resolve(&shared)?;
-    assert!(matches!(
-        environment.particles[0].emission,
-        AmbientEmission::Snow { size: 12., .. }
-    ));
-    assert!(matches!(
-        environment.particles[1].emission,
-        AmbientEmission::Snow { size: 24., .. }
-    ));
-    assert!(
-        environment
-            .wind
-            .as_ref()
-            .unwrap()
-            .gate
-            .active(false, &BTreeMap::new(), |_| false)
-    );
-    assert_eq!(
-        serde_json::to_value(EnvironmentDocument::from_environment(
-            &environment,
-            &shared
-        )?)?,
-        source
+    crate::observe!("environment defaults and serialization";
+        matches!(environment.particles[0].emission, AmbientEmission::Snow { size: 12., .. });
+        matches!(environment.particles[1].emission, AmbientEmission::Snow { size: 24., .. });
+        environment.wind.as_ref().unwrap().gate.active(false, &BTreeMap::new(), |_| false);
+        serde_json::to_value(EnvironmentDocument::from_environment(&environment, &shared)?)? => source;
     );
     Ok(())
 }
@@ -77,77 +60,54 @@ fn atmosphere_rejects_unknown_properties_and_replaces_whole_nested_values() {
         json!({"wind": {"counnt": 3}}),
         json!({"drifting": {"spawn_step": "fast"}}),
     ] {
-        assert!(serde_json::from_value::<EnvironmentDefaults>(invalid).is_err());
+        crate::check::unreadable::<EnvironmentDefaults>(&invalid);
     }
 }
 
 #[test]
 fn atmosphere_uses_shared_mod_values_resolved_when_the_library_opens() -> Result<()> {
-    use crate::library::{Descriptor, GAME, Library, VERSION};
-    use std::fs;
-    let base = tempfile::tempdir()?;
-    let modification = tempfile::tempdir()?;
-    crate::library::init_mod(modification.path())?;
-    fs::write(
-        base.path().join(crate::library::DESCRIPTOR),
-        serde_json::to_vec(&Descriptor {
-            version: VERSION,
-            game: GAME.into(),
-        })?,
-    )?;
-    fs::create_dir(base.path().join("fields"))?;
-    fs::create_dir(modification.path().join("fields"))?;
+    use crate::{
+        field::{
+            document::Scene,
+            settings::{PATH, Settings},
+        },
+        library::tests::Fixture,
+    };
+    let f = Fixture::new();
+    let mods = f.packages(["weather"])?;
     let mut settings = crate::field::settings::test_fixture();
     settings.environment = defaults();
-    fs::write(
-        base.path().join(crate::field::settings::PATH),
-        serde_json::to_vec(&settings)?,
-    )?;
-    fs::copy(
-        base.path().join(crate::field::settings::PATH),
-        modification.path().join(crate::field::settings::PATH),
-    )?;
-    // Documents resolve at startup, so the edit opens the library again.
-    let open = || Library::open_paths(base.path(), &[modification.path().to_owned()]);
-    let scene = "fields/town/scene.jsonc";
-    fs::create_dir_all(base.path().join("fields/town"))?;
-    for wind in [json!({}), json!({"count":null})] {
-        fs::write(
-            base.path().join(scene),
-            serde_json::to_vec(&json!({
-                "parts": [], "settings": crate::field::settings::PATH, "environment": {"wind": wind}
-            }))?,
-        )?;
-        let library = open()?;
-        let local = &library
-            .document::<crate::field::document::Scene>(scene)?
-            .environment;
-        assert_eq!(
-            local
-                .clone()
-                .resolve(&settings.environment)?
-                .wind
-                .unwrap()
-                .count,
-            32
-        );
+    for layer in ["base", "weather"] {
+        f.publish(layer, PATH, &settings);
     }
-    let before = open()?
-        .snapshot()
-        .document::<crate::field::settings::Settings>(crate::field::settings::PATH)?
-        .environment
-        .clone();
-    let mut changed = settings;
-    changed.environment.snow.as_mut().unwrap().size = Some(18.);
-    fs::write(
-        modification.path().join(crate::field::settings::PATH),
-        serde_json::to_vec(&changed)?,
-    )?;
-    let current = open()?
-        .snapshot()
-        .document::<crate::field::settings::Settings>(crate::field::settings::PATH)?
-        .environment
-        .clone();
+    // Documents resolve at startup, so the edit opens the library again.
+    let scene = "fields/town/scene.jsonc";
+    let write = |wind| {
+        f.base(
+            scene,
+            json!({"parts":[],"settings":PATH,"environment":{"wind":wind}}),
+        )
+    };
+    let open = || f.open_packages(&mods);
+    let wind = |shared: &EnvironmentDefaults| -> Result<_> {
+        let local = open()?.document::<Scene>(scene)?.environment.clone();
+        Ok(local.resolve(shared)?.wind.unwrap())
+    };
+    for local in [json!({}), json!({"count":null})] {
+        write(local);
+        assert_eq!(wind(&settings.environment)?.count, 32);
+    }
+    let read = || -> Result<_> {
+        Ok(open()?
+            .snapshot()
+            .document::<Settings>(PATH)?
+            .environment
+            .clone())
+    };
+    let before = read()?;
+    settings.environment.snow.as_mut().unwrap().size = Some(18.);
+    f.publish("weather", PATH, settings);
+    let current = read()?;
     for (shared, size) in [(&before, 12.), (&current, 18.)] {
         let document: EnvironmentDocument =
             serde_json::from_value(json!({"particles":[{"kind":"snow"}]}))?;
@@ -155,42 +115,21 @@ fn atmosphere_uses_shared_mod_values_resolved_when_the_library_opens() -> Result
             matches!(document.resolve(shared)?.particles[0].emission,AmbientEmission::Snow{size:actual,..} if actual==size)
         );
     }
-    let patch = modification.path().join("fields/town/scene.patch.sym");
-    fs::create_dir_all(patch.parent().unwrap())?;
-    let edit = r#"script assets;
-        use assets::FieldScene;
-        pub fn patch(original: FieldScene) -> FieldScene {
-            let mut scene = original;
-            scene.environment.wind = Some(FieldScene::WindOverrides { count: Some(12) });
-            return scene;
-        }"#;
-    fs::write(&patch, edit)?;
-    let library = open()?;
-    let local = &library
-        .document::<crate::field::document::Scene>(scene)?
-        .environment;
-    let wind = local.clone().resolve(&current)?.wind.unwrap();
-    assert_eq!(wind.count, 12);
-    assert_eq!(wind.first, [-0.8, 0., -0.8]);
-    fs::write(
-        base.path().join(scene),
-        serde_json::to_vec(&json!({
-            "parts": [], "settings": crate::field::settings::PATH,
-            "environment": {"wind": {"count": 5}}
-        }))?,
-    )?;
-    fs::write(&patch, edit.replace("Some(12)", "None"))?;
-    let library = open()?;
-    let local = &library
-        .document::<crate::field::document::Scene>(scene)?
-        .environment;
-    assert_eq!(local.clone().resolve(&current)?.wind.unwrap().count, 32);
+    let patch = |edit: &str| f.change("weather", "fields/town/scene.patch.sym", "FieldScene", edit);
+    let edit = "value.environment.wind = Some(FieldScene::WindOverrides { count: Some(12) });";
+    patch(edit);
+    let edited = wind(&current)?;
+    assert_eq!(edited.count, 12);
+    assert_eq!(edited.first, [-0.8, 0., -0.8]);
+    write(json!({"count":5}));
+    patch(&edit.replace("Some(12)", "None"));
+    assert_eq!(wind(&current)?.count, 32);
     for invalid in [
         edit.replace("count:", "amplitdue:"),
         edit.replace("Some(12)", "Some(\"wrong\")"),
         edit.replace("Some(12)", "Some(0)"),
     ] {
-        fs::write(&patch, invalid)?;
+        patch(&invalid);
         assert!(open().is_err());
     }
     Ok(())

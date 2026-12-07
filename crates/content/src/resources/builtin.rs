@@ -95,8 +95,6 @@ fn build() -> Result<(Registry, TypeId)> {
         battle_trails: BTreeMap<String, battle_model::TrailMaterial> =
             document(battle_model::document::trails::MATERIALS);
         synthesis: resonance_audio::music_voice::Tables = document(resonance_audio::effect::recipe::TABLES).validate();
-        sound_recipes: resonance_audio::effect::Definition as SoundRecipe =
-            documents(&[sound::Definition::ROOT], Some("recipe.jsonc"));
         sound_programs: resonance_audio::effect::recipe::SharedProgram as SoundProgram =
             documents(&["audio/effects/programs"], Some("program.jsonc"));
         input_prompts: crate::input_prompts::Atlas = document(crate::input_prompts::MANIFEST_PATH).validate();
@@ -164,14 +162,10 @@ fn battle(registry: &mut Registry) -> Result<()> {
         skill_scene: battle_scene::document::Definition =
             bindings("skill", battle_scene::document::SKILLS, Selectors::Forward);
         defense_system: battle_rules::DefenseSystem = document(crate::battle_defense_system::PATH)
-            .validate(battle_rules::DefenseSystem::validate_rules)
-            .validate_links(|defense, path, library| {
-                sound::require_role_at(library, path, r#"$["repair_sound"]"#, &defense.repair_sound, sound::Role::Effect)
-            });
-        recoil: battle_rules::Recoil = document(crate::battle_recoil::PATH)
-            .validate(|recoil| recoil.clone().prepare().map(drop));
+            .validate(battle_rules::DefenseSystem::validate_rules);
+        recoil: crate::battle_recoil::Table = document(crate::battle_recoil::PATH);
         victory_lineups: battle_victory::Lineups = document(battle_victory::LINEUPS).validate();
-        victory_groups: Vec<battle_victory::document::NamedGroup> = document(battle_victory::document::GROUPS);
+        victory_groups: Vec<battle_victory::Group> = document(battle_victory::document::GROUPS);
         victories: battle_victory::document::Definition as Victory =
             documents(&[battle_model::document::PartyDefinition::ROOT], Some("victory.jsonc"));
     }
@@ -256,13 +250,7 @@ fn menus(registry: &mut Registry) -> Result<()> {
         title: crate::startup::Definition as TitleScreen = document(crate::startup::PATH).validate().validate_links();
         boot: crate::startup::boot::Sequence as BootSequence = document(crate::startup::BOOT)
             .validate(|sequence| sequence.duration().map(drop));
-        menu_audio: crate::startup::Cues = document("audio/menu.jsonc")
-            .validate_links(|cues, path, library| {
-                for cue in cues.cues.values() {
-                    sound::require_role_at(library, path, r#"$["cues"]"#, cue, sound::Role::Effect)?;
-                }
-                Ok(())
-            });
+        menu_audio: crate::startup::Cues = document("audio/menu.jsonc");
         menu_art: crate::menu::MenuArt = document("ui/menu.jsonc").validate(crate::menu::MenuArt::validate_structure);
         game_over: crate::game_over::Art = document(crate::game_over::document::PATH).validate();
         battle_ui: crate::battle_ui::Art<String> = document(crate::battle_ui::document::PATH);
@@ -292,11 +280,9 @@ fn field_assets(registry: &mut Registry) -> Result<()> {
         physical_scenes: physical_scene::Scene as PhysicalScene = documents(fields, Some("physical.jsonc"))
             .validate(physical_scene::Scene::validate_metadata);
         field_actors: Actors = documents(fields, Some("actors.jsonc"));
-        standalone_model: Model = bindings("standalone_model", STANDALONE_MODELS, Selectors::Original);
         field_model_groups: BTreeMap<String, ModelGroup> = document(MODEL_GROUPS);
         field_model_joints: BTreeMap<String, String> = document(JOINT_MAPPINGS);
         animation_bindings: AnimationMappings = document(ANIMATIONS);
-        animation_targets: SharedBankBindings = document(ANIMATION_BINDINGS);
         camera_bindings: CameraBindings = document(CAMERAS);
         field_settings: field::settings::Settings = document(field::settings::PATH).validate();
         portrait_tracks: BTreeMap<u16, skit::PortraitRecipe> = document(portraits::TRACKS);

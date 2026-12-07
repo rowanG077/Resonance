@@ -11,7 +11,7 @@ mod progression;
 mod scenes;
 use crate::field_test::{SCENE_TIMEOUT, Scene, dialogue_input};
 use crate::new_game;
-use new_game::tests::scenarios::{observe, scenarios};
+use crate::test_support::{Install, observe, scenarios};
 use resonance_events::{
     effect::StunEffect,
     ring::{self, SorcerersRing},
@@ -38,9 +38,9 @@ fn fixed_camera_save_rebuilds_the_room_view() -> Result<()> {
     let eye = camera.current().position;
     let saved = field.checkpoint()?;
     assert!(saved.camera.is_none());
-    let package =
-        new_game::FieldPackage::prepare(&root, &saved.field, &mut Default::default(), || false)?;
-    let (mut restored, checkpoint) = package.restore(&saved, package.files.catalogue()?.clone())?;
+    let package = new_game::FieldPackage::prepare(&root, &saved.field, &mut Default::default())?;
+    let (mut restored, checkpoint) =
+        package.restore(&saved, package.menu.files.catalogue()?.clone())?;
     crate::saves::assert_checkpoint(&checkpoint.unwrap(), &saved)?;
     let camera = restored.events.world.field_camera.as_ref().unwrap();
     assert!(!camera.current().anchor_to_actor);
@@ -52,15 +52,6 @@ fn fixed_camera_save_rebuilds_the_room_view() -> Result<()> {
     Ok(())
 }
 
-fn native<T: resonance_content::resources::Resource>(
-    id: u32,
-) -> Result<resonance_content::resources::Key<T>> {
-    let library = resonance_content::library::Library::open(&assets_root()?, &[])?;
-    library.native_key::<T>(id)
-}
-fn native_field(id: u32) -> Result<FieldKey> {
-    native(id)
-}
 fn set_mission(entry: &mut FieldEntry, address: u16, value: i32) -> Result<()> {
     entry
         .persistent
@@ -83,6 +74,14 @@ fn directional(direction: [f32; 2]) -> FieldInput {
 }
 
 impl Scene {
+    /// Follow the current camera to the next waypoint unless the player has entered a new room.
+    fn approach(&self, [x, y]: [f32; 2], radius: f32) -> Option<FieldInput> {
+        let [px, py, _] = self.player().position;
+        let delta = [x - px, y - py];
+        let length = delta[0].hypot(delta[1]);
+        (length >= radius && self.target_field().is_none())
+            .then(|| self.walking(delta.map(|v| v / length)))
+    }
     fn world(&self) -> &GameWorld {
         &self.events.world
     }
@@ -101,7 +100,7 @@ impl Scene {
         self.world().field_transition.as_ref().map(|r| &r.map)
     }
     fn check_field(&self, map: u32) -> Result<()> {
-        let target = native_field(map)?;
+        let target: FieldKey = self.namespace()?.native_key(map)?;
         anyhow::ensure!(
             self.target_field() == Some(&target),
             "field {} at {:?}: expected {target}, got {:?}",
@@ -205,7 +204,7 @@ fn speculative_ticks_match_real_field_steps_and_report_cpu_cost() -> Result<()> 
         for _ in 0..4 {
             next = measurements.measure(|storage| {
                 drop(next.take());
-                Ok(storage.predict(&field, input)?.state)
+                storage.predict(&field, input)
             })?;
         }
         assert_eq!(field.events.tick(), before_tick);
@@ -269,17 +268,16 @@ fn sylvarant_electrified_drones_open_the_panel_door() -> Result<()> {
             })
         })?;
         let enemy = field.enemy(id);
-        assert_eq!(enemy.stun_effect(), Some(StunEffect::Electric));
-        let effects = &field.world().billboards;
-        assert!(
-            effects
-                .values()
-                .any(|spark| spark.alpha(field.events.tick()) > 0.)
-        );
+        observe! {format_args!("electrified drone {id}");
+            enemy.stun_effect()=>Some(StunEffect::Electric);
+            field.world().effects.billboards.values().any(|spark|spark.alpha(field.events.tick())>0.);
+        }
         if id == 8001 {
-            assert!(enemy.pause_ticks > 0);
-            assert!(field.world().actors.contains_key(&401));
-            assert!(!field.flag(154));
+            observe! {"first panel";
+                enemy.pause_ticks>0;
+                field.world().actors.contains_key(&401);
+                !field.flag(154);
+            }
         } else {
             // Opening the door replaces both temporary stuns with a scripted pause.
             for drone in [8001, 8002] {
@@ -312,15 +310,14 @@ fn sylvarant_electrified_drones_open_the_panel_door() -> Result<()> {
     }
     assert!(field.world().triggers.iter().any(|t| t.key == 7010));
     field.player_mut().position = [-1000., 1500., 0.];
-    for tick in 0..600 {
-        field.step(FieldInput {
-            direction: field.walking([-1., 0.]).direction,
+    field.drive(
+        600,
+        |s, tick| FieldInput {
+            direction: s.walking([-1., 0.]).direction,
             ..alternating_accept(tick % 2 == 0)
-        })?;
-        if field.target_field().is_some() {
-            break;
-        }
-    }
+        },
+        |s| Ok(s.target_field().is_some()),
+    )?;
     field
         .check_field(269)
         .context("walk through the opened panel door")?;
@@ -331,17 +328,15 @@ fn sylvarant_electrified_drones_open_the_panel_door() -> Result<()> {
 #[test]
 #[ignore = "requires locally cooked Mana lamps and Thoda bridge; no devices"]
 fn scenery_materials_animate_on_the_visible_objects() -> Result<()> {
-    use resonance_content::field::{SCENERY_RESOURCE_BASE, TextureMotion, document};
-    let root = assets_root()?;
-    let library = resonance_content::library::Library::open(&root, &[])?;
-    let mut snapshot = library.snapshot();
+    use resonance_content::field::TextureMotion;
+    let install = Install::new()?;
     for (destination, map, target, mission) in [
         (MANA_START, 362, 999998, None),
         (THODA_START, 6, 6000, Some((0xc4, 13_000))),
     ] {
-        let (_, assets) =
-            document::capture_scene(&mut snapshot, &library.native_key(map)?, || false)?;
-        let mut field = destination.configured(map, |entry| {
+        let package = install.field(map)?;
+        let assets = &package.assets;
+        let mut field = destination.prepared(&package, |entry| {
             if let Some((address, value)) = mission {
                 set_mission(entry, address, value)?;
             }
@@ -361,25 +356,17 @@ fn scenery_materials_animate_on_the_visible_objects() -> Result<()> {
             .find(|(_, track)| track.actor.resolve(&world.texture_bindings) == target)
             .context("visible object has no texture animation")?;
         let texture = track.texture.resolve(&world.texture_bindings);
-        let parts = assets
-            .parts
-            .iter()
-            .filter(|part| {
-                Some(u32::from(part.resource) + SCENERY_RESOURCE_BASE) == actor.model_resource()
-            })
-            .chain(
-                assets
-                    .actors
-                    .iter()
-                    .filter(|model| Some(model.resource) == actor.model_resource())
-                    .flat_map(|model| &model.parts),
-            );
+        let costumes = crate::field_view::Costumes::default();
+        let bindings = costumes
+            .parts(assets)
+            .filter(|(resource, _)| Some(*resource) == actor.model_resource())
+            .flat_map(|(_, parts)| parts)
+            .flat_map(|part| &part.materials)
+            .flat_map(resonance_content::SceneMaterial::stages);
         assert!(
-            parts
-                .flat_map(|part| &part.materials)
-                .flat_map(|material| [&material.color, &material.multiply])
-                .flatten()
-                .any(|binding| binding.texture as i32 == texture),
+            bindings
+                .into_iter()
+                .any(|(_, binding)| binding.texture as i32 == texture),
             "animation misses its material"
         );
         let offset =
@@ -416,72 +403,60 @@ fn thoda_ring_shots_light_both_torches_and_fill_the_upper_cup() -> Result<()> {
         assert!(!field.flag(flag));
         let center = field.actor(target).position;
         field.party_mut().travel.sorcerers_ring = ring;
-        let player = field.world().controlled_actor;
-        let actor = field.actor_mut(player);
         if target == 100 {
-            actor.position = [center[0], center[1] - 300., 0.];
+            field.player_mut().position = [center[0], center[1] - 300., 0.];
             // Approach from the front, through the cup's invisible talk marker.
             // A side-only shot misses that marker and cannot catch interception.
             field.ticks(30, field.walking([0., 1.]))?;
             // Keep the shot off-centre: the assembly's visual bounds overlap
             // this path, but the cup's authored target should receive the hit.
-            field.actor_mut(player).position[0] -= 24.;
+            field.player_mut().position[0] -= 24.;
         } else {
-            actor.position = [center[0] + 150., center[1], 0.];
-            actor.face(270.);
+            field.place_player([center[0] + 150., center[1], 0.], 270.);
         }
         field.press(Button::Ring)?;
-        for _ in 0..600 {
-            field.step(FieldInput::default())?;
-            if field.flag(flag) && field.player_has_control() {
-                break;
-            }
-        }
-        assert!(
-            field.flag(flag) && field.player_has_control(),
-            "ring {ring:?} did not activate Thoda target {target}"
-        );
+        let hit = field.drive(
+            600,
+            |_, _| FieldInput::default(),
+            |s| Ok(s.flag(flag) && s.player_has_control()),
+        )?;
+        assert!(hit, "ring {ring:?} did not activate Thoda target {target}");
     }
     Ok(())
 }
 
-#[test]
-#[ignore = "requires locally cooked Mana bridge assets; no devices"]
-fn mana_enemies_respect_closed_bridge_barriers() -> Result<()> {
-    let mut field = MANA_START.at([40., 0., 7.]).mission(366, 0xcc, 12_000)?;
-    field.regain_control()?;
-    let enemy = field.enemies().next().context("bridge-room enemy")?.0;
-    let start = [650., 605., 309.2];
-    let target = [350., 605., 309.2];
-    for open in [false, true] {
-        if open {
+scenarios! {
+    #[ignore = "requires locally cooked Mana bridge assets; no devices"]
+    mana_enemies_respect_closed_bridge_barriers(
+        field=MANA_START.at([40., 0., 7.]).mission(366,0xcc,12_000)?
+    ) {
+        {
+            field.regain_control()?;
+            let enemy=field.enemies().next().context("bridge-room enemy")?.0;
+            let start=[650.,605.,309.2];
+            let target=[350.,605.,309.2];
+            let cross=|s:&mut Scene|->Result<f32>{
+                let actor=s.actor_mut(enemy);
+                actor.position=start;
+                actor.autonomy=None;
+                actor.collidable=false;
+                actor.motion=Some(resonance_events::ActorMotion{target,speed:4.});
+                s.idle(100)?;
+                Ok(s.actor(enemy).position[0])
+            };
+            let x=cross(field)?;
+        } => [x < start[0], x >=595.];
+        {
             field.events.world.actors.remove(&800);
-        }
-        let actor = field.actor_mut(enemy);
-        actor.position = start;
-        actor.autonomy = None;
-        actor.collidable = false;
-        actor.motion = Some(resonance_events::ActorMotion { target, speed: 4. });
-        field.idle(100)?;
-        let x = field.actor(enemy).position[0];
-        if open {
-            assert!(
-                (x - target[0]).abs() < 1.,
-                "open bridge stopped enemy at {x}"
-            );
-        } else {
-            assert!(
-                x < start[0] && x >= 595.,
-                "closed barrier let enemy through to {x}"
-            );
-        }
+            let x=cross(field)?;
+        } => [(x-target[0]).abs()<1.];
     }
-    Ok(())
 }
 
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
 fn story_scenes_reach_their_next_stage() -> Result<()> {
+    let install = Install::new()?;
     for (map, before, after, trigger) in [
         (347, 1_305_000, 1_402_000, Some(3003)),
         (276, 1_107_000, 1_108_000, None),
@@ -489,7 +464,10 @@ fn story_scenes_reach_their_next_stage() -> Result<()> {
         (535, 2_302_000, 2_303_000, None),
         (376, 10_101_000, 10_101_500, Some(1005)),
     ] {
-        let mut field = TRIET_START.story(before).at([0.; 3]).enter(map)?;
+        let mut field = TRIET_START
+            .story(before)
+            .at([0.; 3])
+            .prepared(&install.field(map)?, |_| Ok(()))?;
         if let Some(trigger) = trigger {
             field.regain_control()?;
             field.trigger(trigger, false)?;
@@ -502,11 +480,13 @@ fn story_scenes_reach_their_next_stage() -> Result<()> {
                 // Event skipping leaves encounters to the player. Complete them
                 // explicitly in this fixture, after checking that skip preserves them.
                 let event_tick = field.events.tick();
-                assert!(!field.can_skip_event());
-                assert!(field.skip_event_step()?);
-                assert!(field.events.battle_pending());
-                assert_eq!(field.events.tick(), event_tick);
-                assert!(skip_battle(&mut field)?);
+                observe! {format_args!("map {map} encounter at tick {event_tick}");
+                    !field.can_skip_event();
+                    field.skip_event_step()?;
+                    field.events.battle_pending();
+                    field.events.tick()=>event_tick;
+                    skip_battle(&mut field)?;
+                }
             }
             let choosing = field
                 .events
@@ -538,9 +518,16 @@ fn story_scenes_reach_their_next_stage() -> Result<()> {
         );
         if map == 276 && before == 1_107_000 {
             for (id, skill) in [(2, 1), (9, 5)] {
-                let member = field.party().member(&native(id)?).unwrap();
+                let member = field
+                    .party()
+                    .member(&field.namespace()?.native_key(id)?)
+                    .unwrap();
                 assert_eq!(member.ex_gems[0], 1, "member {id}");
-                assert_eq!(member.ex_skills[0], Some(native(skill)?), "member {id}");
+                assert_eq!(
+                    member.ex_skills[0],
+                    Some(field.namespace()?.native_key(skill)?),
+                    "member {id}"
+                );
             }
         }
     }

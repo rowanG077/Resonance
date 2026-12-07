@@ -9,11 +9,11 @@ impl Menu {
     /// Field unlocks are always evaluated against the checkpoint. A battle
     /// roster is a draft and cannot grant access to new field services.
     pub(super) fn field_state(&self) -> Option<(&SavedProgress, &menu_data::MenuData)> {
-        Some((self.progress()?, &self.resources.as_ref()?.data))
+        Some((self.progress()?, &self.resources.as_ref()?.session.rules))
     }
 
     pub(super) fn data(&self) -> &menu_data::MenuData {
-        &self.resources.as_ref().unwrap().data
+        &self.resources.as_ref().unwrap().session.rules
     }
 
     pub fn party(&self) -> &Party {

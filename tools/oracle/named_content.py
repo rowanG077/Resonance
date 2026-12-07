@@ -384,7 +384,8 @@ class Snapshot:
 
     def enemy(self, identity):
         observed = self.enemy_inputs(identity)
-        return observed["entry"], copy.deepcopy(observed["rules"]), copy.deepcopy(observed["preview"])
+        preview = observed["body"]["model"] if observed["body"] is not None else None
+        return observed["entry"], copy.deepcopy(observed["rules"]), copy.deepcopy(preview)
 
     def effects(self, path):
         return self.entry("effects", path)
@@ -396,8 +397,8 @@ class Snapshot:
         if effects is None:
             raise ValueError("native scene observation requires its declared effects bank")
         self.observations.setdefault(("effects", scene["effects"]), dict(value=effects))
-        art = effects.get("art") or dict(models={}, textures={})
-        return dict(scene, models=art["models"], textures=art["textures"].get("6", [])), effects
+        art = effects.get("art") or {}
+        return dict(scene, models=art.get("models", {}), textures=art.get("textures", {}).get("scene", [])), effects
 
     def evidence(self, entry, original):
         """Seal the exact current inputs already read, plus independent original bytes."""

@@ -41,15 +41,11 @@ mod tests {
 
     #[test]
     fn directions_ignore_height_and_preserve_coincident_facing() {
-        assert_eq!(
-            planar_direction([0., 10., 0.], [0.; 3], [1., 0., 0.]),
-            [1., 0., 0.]
+        resonance_content::observe!(
+            planar_direction([0., 10., 0.], [0.; 3], [1., 0., 0.]) => [1., 0., 0.],
+            planar_direction([3., 100., 4.], [0.; 3], [0.; 3]) => [0.6, 0., 0.8],
+            normalize([0.; 3]) => [0.; 3],
+            (length([3., 0., 4.]) - 5.).abs() < 1e-6,
         );
-        assert_eq!(
-            planar_direction([3., 100., 4.], [0.; 3], [0.; 3]),
-            [0.6, 0., 0.8]
-        );
-        assert_eq!(normalize([0.; 3]), [0.; 3]);
-        assert!((length([3., 0., 4.]) - 5.).abs() < 1e-6);
     }
 }

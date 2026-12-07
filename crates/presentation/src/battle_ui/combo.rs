@@ -161,6 +161,7 @@ fn strip(batch: &mut Batch, rect: [f32; 4], mut colors: [[u8; 4]; 4], opacity: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::fixtures::actor_id;
     use crate::field_ui::battle_ui::fixtures;
     use resonance_battle::Cue;
 
@@ -172,7 +173,7 @@ mod tests {
         frame.actors[0].position = [50., 0., 0.];
         frame.actors[0].reaction.combo_hits = 3;
         let hit = Cue::Combo {
-            actor: ActorId::from_index(0)?,
+            actor: actor_id(0),
             hits: 3,
             damage: 25,
         };

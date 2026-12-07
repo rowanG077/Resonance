@@ -1,15 +1,16 @@
 //! Lethal-contact rescue preserves Hurt, Down, or Stun without entering death or ordinary
 //! resurrection.
-use crate::conditions::{Condition, ConditionSet};
+use crate::conditions::{Condition, ConditionLabel, ConditionSet};
 use crate::{ActorId, Battle, Cue, Side};
 use anyhow::Result;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct LethalRescueTraits {
-    pub resurrect: bool,
-    pub angel_tear: bool,
-    /// Prepared capabilities in consumption priority order.
-    pub equipment: [Option<RescueEquipment>; 3],
+ex_traits! {
+    pub struct LethalRescueTraits {
+        pub resurrect: bool = RESURRECT,
+        pub angel_tear: bool = ANGEL_TEAR,
+        /// Prepared capabilities in consumption priority order.
+        pub equipment: [Option<RescueEquipment>; 3],
+    }
 }
 
 /// Slots are opaque to battle simulation; the host resolves consumed slots to its equipment.
@@ -28,13 +29,16 @@ pub enum RescueKind {
     Ring,
     Doll(usize),
 }
+
 impl RescueKind {
-    fn percent(self) -> i16 {
+    fn recovery(self) -> (i16, ConditionLabel) {
+        use ConditionLabel::*;
         match self {
-            Self::AngelTear => 25,
-            Self::Revive | Self::Doll(_) => 50,
-            Self::Resurrect => 20,
-            Self::Ring => 30,
+            Self::AngelTear => (25, ExSkillEffect),
+            Self::Revive => (50, Revive),
+            Self::Resurrect => (20, ExSkillEffect),
+            Self::Ring => (30, EquipmentEffect),
+            Self::Doll(_) => (50, EquipmentEffect),
         }
     }
 }
@@ -76,7 +80,7 @@ fn select(
 impl Battle {
     pub fn angel_tear_armed(&self, actor: ActorId) -> Result<bool> {
         self.actor(actor)?;
-        Ok(self.runtime[actor.index()].angel_tear_armed)
+        Ok(self.runtime[actor].angel_tear_armed)
     }
 
     pub(crate) fn try_lethal_rescue(
@@ -85,13 +89,12 @@ impl Battle {
         entry_conditions: ConditionSet,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        let index = id.index();
         let actor = self.actor(id)?;
         let traits = actor.equipment.recovery.lethal;
         let side = actor.side;
         let luck = actor.equipment.luck;
         let Some(kind) = select(
-            self.runtime[index].angel_tear_armed,
+            self.runtime[id].angel_tear_armed,
             entry_conditions,
             side,
             traits,
@@ -102,25 +105,15 @@ impl Battle {
         };
         self.request_timed_hold(45, Some(id));
         cues.push(Cue::Rescued { actor: id, kind });
-        self.actors[index]
-            .reaction
-            .protection
-            .protect_transition(90);
-        self.recover_vitals(id, kind.percent(), false, false, cues)?;
-        let label = match kind {
-            RescueKind::Ring | RescueKind::Doll(_) => {
-                crate::conditions::ConditionLabel::EquipmentEffect
-            }
-            RescueKind::Revive => crate::conditions::ConditionLabel::Revive,
-            _ => crate::conditions::ConditionLabel::ExSkillEffect,
-        };
-        cues.push(self.actors[index].condition_label(id, label));
+        self.actors[id].reaction.protection.protect_transition(90);
+        let (percent, label) = kind.recovery();
+        self.recover_vitals(id, percent, false, false, cues)?;
+        cues.push(self.actors[id].condition_label(id, label));
         match kind {
-            RescueKind::AngelTear => self.runtime[index].angel_tear_armed = false,
-            RescueKind::Revive => self.actors[index].conditions.consume_revive(),
+            RescueKind::AngelTear => self.runtime[id].angel_tear_armed = false,
+            RescueKind::Revive => self.actors[id].conditions.consume_revive(),
             RescueKind::Doll(index) => {
-                let capability =
-                    &mut self.actors[id.index()].equipment.recovery.lethal.equipment[index];
+                let capability = &mut self.actors[id].equipment.recovery.lethal.equipment[index];
                 let Some(RescueEquipment::Consumable(slot)) = *capability else {
                     unreachable!()
                 };

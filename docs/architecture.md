@@ -31,12 +31,11 @@ features. `saves` adds the versioned player file and slot store. `media`
 adds texture and model formats. Only the importer needs `encode` for GPU
 compression. The game can export silent audio with `flac-encode` alone.
 
-The `resonance-script` package builds both the host checker and the
-standalone `symphonia-script` binary. To work on scenario decoding without
+`resonance-script` checks host APIs and translates scenarios. To work on scenario decoding without
 building the game, use
 
 ```sh
-cargo build -p resonance-script --no-default-features --bin symphonia-script
+cargo build -p resonance-script --no-default-features
 ```
 
 ### Declaring a resource
@@ -54,6 +53,8 @@ field and an explicit null when editing an existing format.
 | Most fields are omitted at their type defaults | `asset(sparse)` with `#[required]` on exceptions |
 | A field starts at a specific value and is omitted at that value | `#[initial(1.0)]` on the field |
 | Only differences from the record's own defaults are stored | `asset(overrides)` on a settings record |
+| A record must pass its own validation at decode time | `asset(checked)` on a concrete struct with a `validate(&self)` method |
+| Named fields also form a fixed engine table in declaration order | `asset(array)` on a homogeneous record |
 
 Explicit Serde field attributes take precedence over `sparse` and
 `omit_none`. Neither policy skips positional tuple elements. Use `overrides`
@@ -61,6 +62,18 @@ when the record has a custom default that differs from the field's type
 default. Combining that default with `sparse` could discard an explicit
 zero or false on save. See the
 [technique definitions](../crates/content/src/arte.rs) for examples.
+
+Use generated array conversions for homogeneous records such as
+[contact sounds](../crates/content/src/battle_rules/party.rs). The named
+fields follow element order. For an indexed table such as
+[recoil](../crates/content/src/battle_recoil.rs), the request byte selects
+a row directly. Each impulse in `battle/recoil.jsonc` lists horizontal
+speed first, then vertical speed. Keep both row and component order stable.
+
+`requirements!` checks related constraints in declaration order. Put bounds
+checks before indexing and inexpensive checks before expensive ones. The
+first failed rule supplies the root cause shown by callers, including
+checkpoint recovery and mod validation.
 
 ### Publishing native identities
 
@@ -83,12 +96,13 @@ both ends, so adding a name without assigning it an ID fails the build.
   specifies `in_source_order`. [Treasure](../crates/symphonia-constants/src/treasure.rs)
   uses that option to publish scripted pickups after ordinary chests.
 
-Use [scene_flags!](../crates/symphonia-constants/src/scene_flags.rs) when
-rooms share session bits. Place the room types in brackets and declare each
-shared bit once. A suffix such as `in [7, 9]` limits the alias to those
-rooms. Put shared notes before the group and bit-specific notes on the
-member. Each room still has a distinct `FieldNNNNFlag` type, and the script
-visitor traverses the rooms in declaration order.
+The modding guide and Rust use the same [story](../crates/symphonia-constants/story.md)
+and [field flag](../crates/symphonia-constants/scene-flags.md) tables.
+Add an alias once and name the rooms in its Field cell. The
+[build script](../crates/symphonia-constants/build.rs) emits typed `ids!`
+declarations. Each room still has a distinct `FieldNNNNFlag` type and the
+script visitor traverses rooms in table order. A line break in a published
+comment is written as `<br>` in a table cell.
 
 ### Selecting resources
 
@@ -99,9 +113,32 @@ The [registry](../crates/content/src/resources/registry.rs) associates a
 family with its schema, validation and native lookup rules.
 
 Use `Files::resource` when the caller must have prepared the resource.
-Use the catalogue when the caller needs metadata from an admitted entry
-outside that prepared set. For example, an encounter can use the suspended
+Use `Library::entry` for one admitted definition and the catalogue for
+a batch of lookups. Neither captures the entry's bytes in a snapshot.
+For example, an encounter can use the suspended
 field's music preference without loading its scenery into the battle.
+
+For readers that accept either a library or standalone files, read the
+selected bytes through the reader first. This records the dependency
+and enforces cancellation and size limits. Then use
+[`decode_selected`](../crates/content/src/library.rs) to reuse the
+validated value when its path, bytes and Rust type match. An edited mod
+file or a different requested type takes the normal decoding path. The
+[selection tests](../crates/content/src/library/tests/metadata.rs)
+exercise both cases.
+
+The [field package](../crates/presentation/src/new_game/fields.rs) keeps
+the menu, session data and event resources together. Entering a field
+can share its prepared tables when the selected catalogues are identical.
+An activation with a different set of available fields must keep its own
+selection. Comparing only the number of fields would let one subset
+serve a different one of the same size.
+
+The [field probe](../crates/presentation/src/field_events.rs) explores
+the choices for each registered target from a fresh start or checkpoint.
+It shares menu input timing with the Iselia route tests. The probe
+enumerates the choices that occur on each path. The route tests steer
+the cursor to chosen answers with controller input.
 
 ### Following an encounter
 
@@ -118,8 +155,10 @@ field's music preference without loading its scenery into the battle.
 3. [Effect banks](../crates/game/src/battle/encounter/preparation/banks.rs)
    share prepared artwork across names for the same source. Action binding
    expands child effects in the requesting bank before merging requests.
-   The battle receives handles and prepared definitions. Rendering consumes
-   the corresponding models and cues.
+   The [scene tables](../crates/game/src/battle/encounter/assets.rs)
+   carry the same scene keys through binding for both a preview and a
+   playable encounter. The battle receives handles and prepared definitions.
+   Rendering consumes the corresponding models and cues.
 4. The [battle worker](../crates/presentation/src/battle.rs) opens audio,
    resolves icons and stage models, and takes the final file snapshot.
    It releases the source models and action bindings before handing the
@@ -131,9 +170,24 @@ field's music preference without loading its scenery into the battle.
    for maximum HP, TP and Happiness payouts without recalculating them.
 
 Rust callers constructing a `CommonBody` share its `source` via
-`Arc<battle_model::Party>`. The same prepared descriptor can be used in a
-preview and the encounter. These changes leave the on-disk party and
-script interfaces intact.
+`Arc<battle_model::Party>`. The same descriptor can serve the preview
+and the encounter. In [format 161](asset-catalogues.md) each part owns
+its clips. A pose binds a clip by its resource slot. Keep slot names,
+priority and order stable when changing the importer.
+
+### Predicting a frame
+
+The [scene declaration](../crates/resonance-events/src/lib.rs) puts the
+initial state and prediction policy beside each field. Use the
+[fork operation](../crates/resonance-events/src/prediction.rs) for state
+whose backing storage must be detached before a speculative update.
+Sharing immutable tables keeps a prediction from duplicating the library.
+
+The [pose resolver](../crates/presentation/src/sparse_animation/affine.rs)
+walks the same hierarchy for authored motion, live joints, attached actors
+and predicted motion. Cache products before adding the inherited world
+translation. A child can replace its parent's translation boundary, so
+including the offset in the cached product would apply it twice.
 
 ### Adding an item or a case
 
@@ -150,6 +204,22 @@ test needs real session data. Share setup and vary the inputs and expected
 observations together. Keep the failing case identifiable. In a timing test,
 assert the frame and the outcome. A successful replay alone says little
 about whether an attack connected.
+
+The [scenario runner](../crates/content/src/scenarios.rs) creates a named
+test for each case. Each input row gets a fresh fixture. A stage advances
+the fixture and declares at least one observation. Use `actual => expected`
+for a comparison that prints both values on failure, or a predicate when
+checking a range or invariant. The [battle admission cases](../crates/battle/src/tests.rs)
+check the actor roster, payment, and emitted actions at different stages
+of one encounter. A standalone `observe!` block uses the same comparisons.
+
+When several tests need the same starting state, put its construction in
+one `setup { ... }` block. The [library cases](../crates/content/src/library/tests.rs)
+give each named test its own writable fixture this way. For input rows,
+the runner repeats setup before each row and prints the row on failure.
+Use `@owned` when an operation consumes the fixture. The default binding
+borrows it mutably. Keep observations beside each action or in the
+shared driver that evaluates every row.
 
 The [battle trace driver](../crates/battle/src/tests/scenario.rs) runs
 typed input rows and compares a projection of every sampled state. For
@@ -173,11 +243,17 @@ battle.trace_actor(
 )?;
 ```
 
+Use `commands!` when the expected observations change from step to step.
+The driver can compare a live actor with the frame published to the
+renderer. `Wait(n)` checks the final frame only. Use one observation per
+tick for changes that must occur on an exact frame. Use `drive_until` with
+a limit when the test concerns the transition and permits variable timing.
+
 With a current import in `local/steam-assets`, the existing example test
 checks acquisition, execution and saves, including combinations of mods.
 
 ```sh
-cargo test --locked -p resonance-game --features test-support --test example_mods -- --ignored --exact seven_examples_acquire_execute_and_save_alone_and_together
+cargo test --locked -p resonance-game --features test-support --test exploration -- --ignored --exact example_mods::seven_examples_acquire_execute_and_save_alone_and_together
 ```
 
 ## Measuring a change
@@ -208,41 +284,53 @@ counts physical Rust lines including comments, blank lines, test support,
 and untracked sources visible to Git. It estimates test spans from paths
 and conditional compilation, and function boundaries from formatted Rust.
 Scripts, data files, and tools in other languages need a separate review.
-The targets of 320,000 production lines and 150,000 testing lines guide
-that review. Preserve diagnostics, safety checks and distinct assertions.
+The current milestone is roughly 320,000 production lines and 200,000
+testing lines. The original proposal of 150,000 testing lines remains a
+longer-term estimate. Preserve diagnostics, safety checks and distinct
+assertions.
 
 ### Consolidation results
 
-The starting revision was `0d8ec94cc` and the package consolidation
-checkpoint was `da33f1323`. Reproduce the comparison with
+Reproduce the starting comparison with
 `python3 tools/check-architecture.py --base 0d8ec94cc --details`.
-The table groups moved files with their destination in each revision.
-For example, audio includes the old device, cooking and
-playback packages. The website has a separate workspace. Its sources
-count toward Rust totals, while its lockfile is separate.
+Use the same formatter at every revision. The website has a separate
+workspace. Its sources count toward Rust totals, while its lockfile
+is separate.
 
-| Area | Production start | Checkpoint | Rebuild | Tests start | Checkpoint | Rebuild |
-|---|---:|---:|---:|---:|---:|---:|
-| Presentation | 87,018 | 85,060 | 81,576 | 80,895 | 74,525 | 74,587 |
-| Battle | 44,472 | 44,498 | 40,954 | 60,114 | 52,609 | 52,491 |
-| Game and simulation memory | 50,635 | 50,425 | 47,229 | 55,253 | 50,046 | 50,049 |
-| Events | 34,788 | 34,074 | 31,190 | 18,353 | 16,020 | 16,020 |
-| Content, schema and model behavior | 48,520 | 46,101 | 45,083 | 17,875 | 17,424 | 17,424 |
-| Audio | 10,922 | 10,549 | 9,809 | 9,772 | 7,564 | 7,568 |
-| Scripting and script commands | 21,917 | 21,653 | 20,040 | 11,126 | 9,749 | 9,749 |
-| Importers and texture command | 52,254 | 51,795 | 50,312 | 6,781 | 6,694 | 6,696 |
-| Media, file formats and saves | 5,384 | 5,386 | 4,269 | 1,168 | 1,168 | 1,168 |
-| Oracle | 4,502 | 4,543 | 4,095 | 1,707 | 1,707 | 1,735 |
-| Constants, game command and website | 20,493 | 20,493 | 16,006 | 4,015 | 4,015 | 4,015 |
-| **Total** | **380,905** | **374,577** | **350,563** | **267,059** | **241,521** | **241,502** |
+| Stage | Production Rust | Testing Rust | Total Rust | Workspace packages | Locked packages |
+|---|---:|---:|---:|---:|---:|
+| Start `0d8ec94cc` | 380,905 | 267,059 | 647,964 | 30 | 623 |
+| Package consolidation `da33f1323` | 374,577 | 241,521 | 616,098 | 18 | 597 |
+| Runtime rebuild `4cefa9ebf` | 350,563 | 241,502 | 592,065 | 18 | 597 |
+| Shared definitions and scenarios, format 161 | 326,686 | 215,960 | 542,646 | 18 | 597 |
+
+The table groups moved files with their destination in each revision.
+For example, audio includes the old device, cooking and playback packages.
+The independent battle comparison code is part of presentation's test
+total. The Oracle row covers the command-line tools.
+
+| Area | Production start | Production 161 | Testing start | Testing 161 |
+|---|---:|---:|---:|---:|
+| Presentation | 87,018 | 77,958 | 80,895 | 66,897 |
+| Battle | 44,472 | 38,710 | 60,114 | 45,932 |
+| Game and simulation memory | 50,635 | 45,251 | 55,253 | 46,078 |
+| Events | 34,788 | 29,519 | 18,353 | 14,078 |
+| Content, schema and model behavior | 48,520 | 41,898 | 17,875 | 14,941 |
+| Audio | 10,922 | 9,386 | 9,772 | 6,907 |
+| Scripting and script commands | 21,917 | 19,585 | 11,126 | 9,213 |
+| Importers and texture command | 52,254 | 46,913 | 6,781 | 5,820 |
+| Media, file formats and saves | 5,384 | 4,235 | 1,168 | 994 |
+| Oracle | 4,502 | 4,007 | 1,707 | 1,585 |
+| Constants, game command and website | 20,493 | 9,224 | 4,015 | 3,515 |
+| **Total** | **380,905** | **326,686** | **267,059** | **215,960** |
 
 The first pass combined packages and shared test setups and observations.
 Outside Rust, it added 70 lines of tabular test cases and a 241-line
 architecture checker. The second pass added no scripts, fixtures or tools.
 Workspace packages fell from 30 to 18 and lockfile entries from 623 to
 597. Both counts held through the second pass. Fifteen production
-functions exceeded 500 lines at the start. The largest now spans 470
-lines. The encounter coordinator went from 1,774 to 458 to 415 lines.
+functions exceeded 500 lines at the start. At the second checkpoint, the largest
+spanned 470 lines. The encounter coordinator went from 1,774 to 458 to 415 lines.
 Its helpers still count toward the game total.
 
 The second pass removed 24,014 production lines and 19 test lines.
@@ -260,3 +348,22 @@ The largest changes affected how subsystems share data.
 - Indexed identities and room aliases use the declarations above. Changes
   to those declarations must preserve numeric values, resource keys,
   order and the documentation exposed to script authors.
+
+The format 161 pass removed 23,877 production lines and 25,542 testing
+lines since the runtime rebuild. Two reference tables add 2,722 Markdown
+lines. These supply the story and field identities used in both compiled
+code and the modding guide. Include the tables when estimating the total
+maintenance cost. The importer also writes more explicit clip and
+material metadata in the installed library.
+
+- A sound definition selects a recording or synthesis recipe directly.
+  One command type carries shared action instructions from content through
+  battle timeline binding. Individual clips and draw orders live on the
+  part that uses them.
+- Field resource selection, enemy actions, inventory rules and sprite
+  slots keep their identities through preparation. Capture and playback
+  can share the validated data while keeping mutable session state local.
+- The [menu replays](../crates/game/tests/menus/menu_equivalence.rs) compare
+  bundled and published stock programs with recorded results. The native
+  and scripted paths were compared before the duplicate test controllers
+  were retired. Keep those observations independent of any new implementation.

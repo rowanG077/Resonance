@@ -1,83 +1,77 @@
 //! Immutable learning operands from the saved party, independent of executable
 //! repertoire. Construct all rows before returning; no runtime owner is installed.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use resonance_battle::{
     Actor, ActorId, Side,
-    learning::{LearningCatalogue, LearningEntry, TechniqueLearningMember},
+    learning::{LearningCatalogue, LearningEntry, LearningMember},
 };
 use resonance_content::arte::Catalogue;
+use resonance_content::requirements;
 use resonance_events::party::Party;
-use std::{collections::BTreeSet, sync::Arc};
+use std::collections::BTreeSet;
 
 /// Read saved learning prerequisites independently of executable repertoire.
 pub fn read_inputs(
-    catalogue: Arc<Catalogue>,
+    catalogue: &Catalogue,
     menus: &resonance_content::menu_data::MenuData,
     party: &Party,
     prepared: &[Actor],
     roster: &[(ActorId, resonance_content::characters::Key)],
     angel_progress: u32,
-) -> Result<Vec<TechniqueLearningMember>> {
-    let policy = LearningCatalogue::new(catalogue)?
-        .with_elemental_learning(party.settings.preferences.learn_elemental_artes)
-        .with_both_arte_paths(party.settings.preferences.learn_both_arte_paths);
-    ensure!(
-        (1..=resonance_battle::PARTY_CAPACITY).contains(&roster.len()),
-        "invalid learning roster size"
-    );
-    ensure!(
-        roster
-            .iter()
-            .map(|(_, owner)| owner)
-            .eq(party.formation.iter().take(4)),
-        "learning roster differs from formation"
-    );
+) -> Result<Vec<LearningMember>> {
+    let policy = LearningCatalogue::new(catalogue)?;
+    let preferences = &party.settings.preferences;
+    requirements! {
+        "invalid learning roster size" =>
+            (1..=resonance_battle::PARTY_CAPACITY).contains(&roster.len());
+        "learning roster differs from formation" =>
+            roster
+                .iter()
+                .map(|(_, owner)| owner)
+                .eq(party.formation.iter().take(4));
+    }
     let (mut actors, mut owners) = (BTreeSet::new(), BTreeSet::new());
     roster
         .iter()
         .map(|(actor, owner)| {
-            ensure!(
-                actors.insert(*actor) && owners.insert(owner),
-                "invalid learning roster identity"
+            requirements!("invalid learning roster identity" =>
+                actors.insert(*actor), owners.insert(owner)
             );
             let saved = party.member(owner).context("missing learning member")?;
-            ensure!(
-                saved.disabled_techniques.is_subset(&saved.techniques)
-                    && saved
-                        .active_shortcuts()
-                        .iter()
-                        .flatten()
-                        .all(|key| saved.techniques.contains(key)),
-                "invalid current technique assignment"
+            requirements!("invalid current technique assignment" =>
+                saved.disabled_techniques.is_subset(&saved.techniques),
+                saved
+                    .active_shortcuts()
+                    .iter()
+                    .flatten()
+                    .all(|key| saved.techniques.contains(key))
             );
             let admitted = prepared
                 .get(actor.index())
                 .context("missing prepared learning actor")?;
-            ensure!(
-                admitted.side == Side::Party,
-                "learning actor is not a party member"
-            );
-            let member = policy.prepare_member(LearningEntry {
-                character: owner.clone(),
-                level: saved.level,
-                balance: admitted.equipment.contact.technique_balance,
-                angel_progress,
-                current: saved
-                    .techniques
-                    .iter()
-                    .map(|key| policy.technique_id(key))
-                    .collect::<Result<_>>()?,
-                counts: saved
-                    .technique_uses
-                    .iter()
-                    .filter(|(key, _)| menus.techniques.contains_key(*key))
-                    .map(|(key, count)| Ok((policy.technique_id(key)?, *count)))
-                    .collect::<Result<_>>()?,
-            })?;
-            Ok(TechniqueLearningMember {
-                actor: *actor,
-                member,
-            })
+            requirements!("learning actor is not a party member" => admitted.side == Side::Party);
+            policy.prepare_member(
+                *actor,
+                LearningEntry {
+                    learn_elemental_artes: preferences.learn_elemental_artes,
+                    learn_both_arte_paths: preferences.learn_both_arte_paths,
+                    character: owner.clone(),
+                    level: saved.level,
+                    balance: admitted.equipment.contact.technique_balance,
+                    angel_progress,
+                    current: saved
+                        .techniques
+                        .iter()
+                        .map(|key| policy.technique_id(key))
+                        .collect::<Result<_>>()?,
+                    counts: saved
+                        .technique_uses
+                        .iter()
+                        .filter(|(key, _)| menus.techniques.contains_key(*key))
+                        .map(|(key, count)| Ok((policy.technique_id(key)?, *count)))
+                        .collect::<Result<_>>()?,
+                },
+            )
         })
         .collect()
 }
@@ -88,6 +82,7 @@ mod tests {
     use crate::menu_fixture as source;
     use resonance_battle::TechniqueId;
     use source::{arte, character};
+    use std::sync::Arc;
 
     fn files() -> Arc<resonance_content::prepared::Files> {
         static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
@@ -115,7 +110,7 @@ mod tests {
         resonance_content::menu_data::MenuData::load(&files()).unwrap()
     }
     fn id(number: u16) -> TechniqueId {
-        LearningCatalogue::new(catalogue())
+        LearningCatalogue::new(&catalogue())
             .unwrap()
             .technique_id(&arte(number))
             .unwrap()
@@ -151,14 +146,7 @@ mod tests {
                 let loadout =
                     crate::battle::party::profile_loadout(&menus, member, Default::default())
                         .unwrap();
-                crate::battle::party::actor(
-                    &loadout,
-                    member,
-                    resonance_battle::Control::Manual,
-                    [0.; 3],
-                    0.,
-                )
-                .unwrap()
+                loadout.standing(member).unwrap()
             })
             .collect()
     }
@@ -170,9 +158,9 @@ mod tests {
         party.members[0].set_active_shortcuts([Some(arte(1)), None, None, None]);
         party.members[0].technique_uses.insert(arte(2), 999);
         let roster = roster();
-        let rows = read_inputs(catalogue(), &menus(), &party, &actors(), &roster, 0).unwrap();
-        assert_eq!(rows[0].member.counts()[&id(2)], 999);
-        assert!(!rows[0].member.current().contains(&id(2)));
+        let rows = read_inputs(&catalogue(), &menus(), &party, &actors(), &roster, 0).unwrap();
+        assert_eq!(rows[0].counts()[&id(2)], 999);
+        assert!(!rows[0].current().contains(&id(2)));
         assert_eq!(party.members[0].techniques, [arte(1)].into());
     }
 
@@ -191,29 +179,25 @@ mod tests {
             airborne: false,
         };
         admitted[0].equipment.contact.technique_balance = 20;
-        let rows = read_inputs(catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
-        assert_eq!(
-            rows[0].member.select_after_count(attempt, |_| true, || 9)?,
-            Some(id(3))
+        let rows = read_inputs(&catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
+        observe!("alternate technique learning";
+            rows[0].select_after_count(attempt, |_| true, || 9)? => Some(id(3));
+            party.members[0].technique_balance => -1;
         );
-        assert_eq!(party.members[0].technique_balance, -1);
         admitted[0].equipment.contact.technique_balance = -20;
-        let rows = read_inputs(catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
+        let rows = read_inputs(&catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
         assert_eq!(
-            rows[0].member.select_after_count(attempt, |_| true, || 9)?,
+            rows[0].select_after_count(attempt, |_| true, || 9)?,
             Some(id(2))
         );
         party.settings.preferences.learn_both_arte_paths = true;
         party.members[0].techniques.insert(arte(2));
-        let rows = read_inputs(catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
-        assert_eq!(
-            rows[0]
-                .member
-                .select_after_count(attempt, |_| true, || panic!("random roll"))?,
-            Some(id(3))
+        let rows = read_inputs(&catalogue(), &menus(), &party, &admitted, &roster()[..1], 1)?;
+        resonance_content::observe!(
+            rows[0].select_after_count(attempt, |_| true, || panic!("random roll"))? => Some(id(3)),
+            party.members[0].techniques => [arte(1), arte(2)].into(),
+            party.members[0].technique_uses[&arte(1)] => 50,
         );
-        assert_eq!(party.members[0].techniques, [arte(1), arte(2)].into());
-        assert_eq!(party.members[0].technique_uses[&arte(1)], 50);
         Ok(())
     }
 }

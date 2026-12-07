@@ -5,8 +5,8 @@ use resonance_game::game_over::{Assets as Prepared, Screen};
 #[derive(Clone)]
 pub(crate) struct Artwork {
     pub(super) data: Prepared,
-    images: Vec<Handle<Image>>,
-    surfaces: Vec<Handle<Surface>>,
+    images: [Handle<Image>; 3],
+    surfaces: [Handle<Surface>; 3],
     pub(super) layers: Vec<Layer>,
 }
 impl Artwork {
@@ -61,11 +61,10 @@ impl Artwork {
         // Always give the fade layer its own image.
         let black = image_assets.add(Self::black());
         let background = image_assets.add(Self::background(data, formats)?);
-        let images = vec![background, font, black];
+        let images = [background, font, black];
         let surfaces = images
-            .iter()
-            .map(|image| materials.add(Surface::plain(image.clone())))
-            .collect();
+            .each_ref()
+            .map(|image| materials.add(Surface::plain(image.clone())));
         Ok(Self {
             data: data.clone(),
             images,
@@ -92,15 +91,14 @@ impl Artwork {
         )
     }
     pub fn prepare(&mut self, commands: &mut Commands) {
-        if !self.layers.is_empty() {
-            return;
-        }
-        for (index, material) in self.surfaces.iter().enumerate() {
-            self.layers.push(Layer::new(
-                material.clone(),
-                super::battle_ui::game_over_depth() + index as f32,
-                commands,
-            ));
+        if self.layers.is_empty() {
+            let depth = super::battle_ui::game_over_depth();
+            let [background, text, fade] = self.surfaces.clone();
+            self.layers.extend([
+                Layer::with_batch(background, depth, Batch::screen(1.), [1; 2], commands),
+                Layer::new(text, depth + 1., commands),
+                Layer::new(fade, depth + 2., commands),
+            ]);
         }
     }
     pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
@@ -117,7 +115,6 @@ impl Artwork {
     ) -> Result<()> {
         anyhow::ensure!(self.layers.len() == 3, "game-over artwork was not prepared");
         let font = &self.data.font;
-        self.layers[0].update(Batch::screen(1.), [1, 1]);
         let mut text = Batch::default();
         centered(&mut text, font, &self.data.art.caption, 13., 416., 255)?;
         for (i, caption) in self.data.art.choices.iter().enumerate() {
@@ -130,8 +127,8 @@ impl Artwork {
                 if screen.selected == i { 255 } else { 64 },
             )?;
         }
-        self.layers[1].update(text, [font.width, font.height]);
-        self.layers[2].update(Batch::screen(screen.fade_alpha(fraction) / 255.), [1, 1]);
+        self.layers[1].write(&text, [font.width, font.height]);
+        self.layers[2].write(&Batch::screen(screen.fade_alpha(fraction) / 255.), [1, 1]);
         for layer in &mut self.layers {
             layer.show(true, commands);
         }
@@ -155,7 +152,7 @@ fn centered(
     y: f32,
     intensity: u8,
 ) -> Result<()> {
-    let start = batch.positions.len();
+    let start = batch.len();
     let mut x = 0.;
     let rgb = f32::from(intensity) / 255.;
     let color = [rgb, rgb, rgb, 1.];
@@ -169,10 +166,10 @@ fn centered(
         batch.quad(bounds([x, y, drawn, 25.]), glyph_uv(glyph.rect), color);
         x += (if single { single_width / 17. } else { 1. }) * glyph.advance as f32;
     }
-    let vertices = &mut batch.positions[start..];
-    if !vertices.is_empty() {
-        let (left, right) = horizontal_extent(vertices);
-        for vertex in vertices {
+    let glyphs = &mut batch[start..];
+    if !glyphs.is_empty() {
+        let (left, right) = horizontal_extent(glyphs);
+        for vertex in positions_mut(glyphs) {
             vertex[0] -= (left + right) / 2.;
         }
     }
@@ -182,54 +179,22 @@ fn centered(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn font() -> BitmapFont {
-        BitmapFont {
-            texture: String::new(),
-            width: 64,
-            height: 64,
-            line_height: 24,
-            glyphs: [('A', 20), ('B', 10), (' ', 6)]
-                .map(|(c, advance)| {
-                    (
-                        c,
-                        resonance_content::font::Glyph {
-                            rect: [1, 1, 24, 24],
-                            advance,
-                        },
-                    )
-                })
-                .into(),
-        }
-    }
-
     #[test]
     fn centered_text_uses_the_bounds_of_its_rendered_glyphs() -> Result<()> {
-        let font = font();
+        let font = fixture::font(64, [1, 1, 24, 24], [('A', 20), ('B', 10), (' ', 6)]);
         for text in ["A", "AB", "BA", ""] {
             let mut batch = Batch::default();
             centered(&mut batch, &font, text, 17., 240., 64)?;
-            assert_eq!(batch.positions.len(), text.len() * 4);
+            assert_eq!(batch.len(), text.len());
             if !text.is_empty() {
-                let left = batch
-                    .positions
-                    .iter()
-                    .map(|v| v[0])
-                    .fold(f32::INFINITY, f32::min);
-                let right = batch
-                    .positions
-                    .iter()
-                    .map(|v| v[0])
-                    .fold(f32::NEG_INFINITY, f32::max);
+                let (left, right) = horizontal_extent(&batch);
                 assert!((left + right).abs() < 0.001, "{text} was not centered");
                 assert!(
                     batch
-                        .positions
-                        .as_chunks::<4>()
-                        .0
                         .iter()
-                        .all(|quad| (quad[1][0] - quad[0][0] - 17.).abs() < 0.001)
+                        .all(|q| (q.positions[1][0] - q.positions[0][0] - 17.).abs() < 0.001)
                 );
-                assert_eq!(batch.colors[0], [64. / 255., 64. / 255., 64. / 255., 1.]);
+                assert_eq!(batch[0].colors[0], [64. / 255., 64. / 255., 64. / 255., 1.]);
             }
         }
         Ok(())

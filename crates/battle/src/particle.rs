@@ -8,6 +8,7 @@ use ParticleGeometry::*;
 use anyhow::{Context, Result, ensure};
 use resonance_content::animation::Matrix;
 use resonance_content::battle_effect::{UvAnimation, UvChange};
+use resonance_content::requirements;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -41,17 +42,15 @@ impl ParticleDefinition {
 
     pub(crate) fn validate(&self) -> Result<()> {
         self.data.validate()?;
-        ensure!(
-            self.data.periodic_effect.is_none() || self.model.is_some(),
-            "periodic effect requires a model particle"
-        );
-        ensure!(
-            (self.model.is_some() || self.data.model_elevation.is_none())
-                && (!self.data.follow_orientation
+        requirements! {
+            "periodic effect requires a model particle" =>
+                self.data.periodic_effect.is_none() || self.model.is_some();
+            "particle model placement requires a model binding" =>
+                (self.model.is_some() || self.data.model_elevation.is_none()),
+                (!self.data.follow_orientation
                     || self.model.is_some()
-                    || matches!(self.data.state.geometry, Quad { .. })),
-            "particle model placement requires a model binding"
-        );
+                    || matches!(self.data.state.geometry, Quad { .. }));
+        }
         Ok(())
     }
 }
@@ -145,7 +144,6 @@ state_record! {
         model_parent: Option<(ParticleId, u8)>,
         pub(crate) jerk: [f32; 3] = data.jerk,
         pub(crate) orbit_velocity: [f32; 3] = data.orbit_velocity,
-        pub(crate) element_tint: bool = data.element_tint,
         // These callbacks update the live instance without copying its template.
         pub(crate) follow_orientation: bool = data.follow_orientation,
         pub(crate) lifetime: Option<u32> = data.lifetime,
@@ -328,17 +326,8 @@ impl Particle {
                 points.rotate_right(1);
                 points[0] = std::array::from_fn(|i| self.frame.origin[i] + state.offset[i]);
             }
-            Size {
-                value,
-                velocity,
-                acceleration,
-            }
-            | Spiral {
-                value,
-                velocity,
-                acceleration,
-                ..
-            } => {
+            geometry @ (Size { .. } | Spiral { .. }) => {
+                let [value, velocity, acceleration] = size_motion(geometry).unwrap();
                 add(value, *velocity);
                 if accelerates {
                     add(velocity, *acceleration);
@@ -369,23 +358,17 @@ impl Particle {
             }
         }
         self.age = self.age.saturating_add(1);
-        ensure!(
-            state.finite() && self.frame.origin.iter().all(|value| value.is_finite()),
-            "particle motion overflow"
+        requirements!("particle motion overflow" =>
+            state.finite(), crate::action::finite(self.frame.origin)
         );
         if let Some(model) = &mut self.model {
+            let binding = self.definition.model;
             let detached_animation = !data.follow_origin
-                && self.definition.model.is_some_and(|binding| {
-                    binding.animation.is_some() && !binding.program_animation
-                });
+                && binding.is_some_and(|b| b.animation.is_some() && !b.program_animation);
             if !fresh || detached_animation {
                 model.advance()?;
             }
-            if self
-                .definition
-                .model
-                .is_some_and(|binding| binding.reverse_at.map(u32::from) == Some(self.age - 1))
-            {
+            if binding.and_then(|b| b.reverse_at).map(u32::from) == Some(self.age - 1) {
                 // Playback changes take effect after the current displayed pose.
                 model.reverse();
             }
@@ -445,7 +428,10 @@ impl Particle {
                     }
                     self.uv_elapsed = 0;
                 }
-                apply_uv(state, frames[self.uv_frame].change);
+                match frames[self.uv_frame].change {
+                    UvChange::Rectangle { rect } => state.uv = rect,
+                    UvChange::Palette { index } => state.palettes[0] = index,
+                }
             }
             UvAnimation::Scroll {
                 origin,
@@ -477,14 +463,25 @@ impl Particle {
     }
 }
 
-fn apply_uv(state: &mut ParticleState, change: UvChange) {
-    match change {
-        UvChange::Rectangle { rect } => state.uv = rect,
-        UvChange::Palette { index } => state.palettes[0] = index,
+/// The same dimensions accept birth settings, sums and later motion edits.
+pub(crate) fn size_motion(geometry: &mut ParticleGeometry) -> Option<[&mut [f32; 3]; 3]> {
+    match geometry {
+        ParticleGeometry::Size {
+            value,
+            velocity,
+            acceleration,
+        }
+        | ParticleGeometry::Spiral {
+            value,
+            velocity,
+            acceleration,
+            ..
+        } => Some([value, velocity, acceleration]),
+        _ => None,
     }
 }
 
-fn add(value: &mut [f32; 3], delta: [f32; 3]) {
+pub(crate) fn add(value: &mut [f32; 3], delta: [f32; 3]) {
     for i in 0..3 {
         value[i] += delta[i];
     }
@@ -517,20 +514,11 @@ pub(crate) fn apply_scale(state: &mut ParticleState, scale: f32) -> Result<()> {
             *jitter *= scale;
         }
         MotionTrail { width, .. } => *width *= scale,
-        Size {
-            value,
-            velocity,
-            acceleration,
-        }
-        | Spiral {
-            value,
-            velocity,
-            acceleration,
-            ..
-        } => {
-            multiply(value);
-            multiply(velocity);
-            multiply(acceleration);
+        geometry @ (Size { .. } | Spiral { .. }) => {
+            size_motion(geometry)
+                .unwrap()
+                .into_iter()
+                .for_each(multiply);
         }
         Quad { vertices, velocity } => {
             for vector in vertices.iter_mut().chain(velocity.iter_mut()) {
@@ -544,13 +532,23 @@ pub(crate) fn apply_scale(state: &mut ParticleState, scale: f32) -> Result<()> {
 }
 
 impl Effects {
-    /// Reserve an ID at birth. Only publish the instance after all overrides
-    /// and parent bindings succeed, so an error never exposes a partial spawn.
+    /// Resolve the model once. Unavailable equipment has no instance or ID,
+    /// but a model selection still requires the source animation binding.
     pub(crate) fn prepare_particle(
         &mut self,
         definition: Arc<ParticleDefinition>,
         request: &EffectRequest,
-    ) -> Result<Particle> {
+        require_model: bool,
+    ) -> Result<Option<Particle>> {
+        let mut model = definition.model.and_then(|binding| {
+            self.model(request.appearance.resource, request.owner, binding.slot)
+                .cloned()
+        });
+        if definition.model.is_some() && model.is_none() && !require_model {
+            return Ok(None);
+        }
+        // Reserve an ID before applying overrides and parent bindings. Only publish
+        // after those succeed, so an error never exposes a partial spawn.
         let id = ParticleId(self.next_particle);
         self.next_particle = self
             .next_particle
@@ -562,24 +560,16 @@ impl Effects {
             // The first follow sample can already be a step past the launch point.
             points.push(request.origin);
         }
-        let model = if let Some(binding) = definition.model {
+        if let Some(binding) = definition.model {
             if data.owner_bone.is_none() {
                 state.angles[1] += request.heading;
             }
-            let mut model = self
-                .banks
-                .get(&request.appearance.resource)
-                .and_then(|bank| bank.model(request.owner, binding.slot))
-                .context("unprepared particle model")?
-                .clone();
+            let model = model.as_mut().context("unprepared particle model")?;
             if let Some(animation) = binding.animation {
                 model.play_repeating(animation, binding.repeat)?;
             }
-            Some(model)
-        } else {
-            None
-        };
-        Ok(Particle::new(id, definition, request, state, model))
+        }
+        Ok(Some(Particle::new(id, definition, request, state, model)))
     }
 
     fn particle_parent_world(

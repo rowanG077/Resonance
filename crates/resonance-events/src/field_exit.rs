@@ -16,13 +16,17 @@ const FADE_TICKS: u32 = 33;
 const SCENERY_ACTOR: i32 = symphonia_constants::ActorSelector::MainScenery.raw();
 const HINGE_ADJUSTMENT: u8 = 255;
 
-#[derive(Debug, Clone)]
-pub(crate) struct DoorExit {
-    request: FieldTransition,
-    door: Door,
-    phase: Phase,
-    previous_fade: Option<Fade>,
+scene_state! {
+    #[derive(Debug, Clone)]
+    pub(crate) struct DoorExit {
+        request: FieldTransition = request => fork,
+        door: Door = door => clone,
+        phase: Phase = Phase::Prepare => clone,
+        previous_fade: Option<Fade> => clone,
+    }
+    fn new(request: FieldTransition, door: Door) -> Self;
 }
+
 #[derive(Debug, Clone)]
 enum Phase {
     Prepare,
@@ -33,14 +37,6 @@ enum Phase {
     Animation,
     Opening(f32),
     HandedOff,
-}
-
-impl crate::prediction::Fork for DoorExit {
-    fn fork(&self, fork: &mut crate::OperationFork) -> Self {
-        let mut result = self.clone();
-        result.request.operation = fork.fork(&self.request.operation);
-        result
-    }
 }
 
 /// An authored transfer may have to wait for the foreground before starting.
@@ -178,12 +174,7 @@ impl GameWorld {
         }
         actor.scripted_animation = true;
         self.preload_field = Some(request.map.clone());
-        self.field_exit = Some(DoorExit {
-            request,
-            door: door.clone(),
-            phase: Phase::Prepare,
-            previous_fade: None,
-        });
+        self.field_exit = Some(DoorExit::new(request, door.clone()));
         Ok(())
     }
 
@@ -259,19 +250,14 @@ impl GameWorld {
                     .actors
                     .get_mut(&SCENERY_ACTOR)
                     .ok_or("door scenery actor disappeared")?;
-                scenery.appearance.bone_adjustments.insert(
-                    HINGE_ADJUSTMENT,
-                    BoneAdjustment {
-                        bone: crate::BoneTarget::Index(exit.door.bone),
-                        absolute_rotation: false,
-                        angles: [0., 0., angle],
-                        from: [0., 0., angle],
-                        duration_ticks: 1,
-                        start_tick: self.tick,
-                        translation: None,
-                        scale: None,
-                    },
-                );
+                let hinge = crate::BoneTarget::Index(exit.door.bone);
+                let mut pose = BoneAdjustment::new(hinge, self.tick);
+                pose.angles[2] = angle;
+                pose.from = pose.angles;
+                scenery
+                    .appearance
+                    .bone_adjustments
+                    .insert(HINGE_ADJUSTMENT, pose);
                 // Present the current hinge pose before advancing the next one.
                 let angle =
                     angle + (if exit.door.pull { 0.5 } else { 0.9375 }) * exit.door.angle.signum();
@@ -303,7 +289,7 @@ mod tests {
             .actors
             .insert(SCENERY_ACTOR, crate::Actor::new(10, [0.; 3]));
         world.controlled_actor = 1;
-        let resources = ResourceLibrary {
+        let mut resources = ResourceLibrary {
             doors: [0, 1]
                 .map(|bone| Door {
                     bone,
@@ -314,35 +300,9 @@ mod tests {
                     angle: 90.,
                 })
                 .into(),
-            models: [(
-                1,
-                crate::ModelResource {
-                    service_motions: [(
-                        ServiceMotion::OpenDoor,
-                        crate::Animation {
-                            source: crate::animation::AnimationSource::Resource,
-                            ..crate::Animation::new(7, 20, 60, 0)
-                        },
-                    )]
-                    .into(),
-                    ..Default::default()
-                },
-            )]
-            .into(),
-            animations: [(
-                7,
-                [(
-                    20,
-                    crate::resources::AnimationClip {
-                        duration_ticks: 60,
-                        attachments: None,
-                    },
-                )]
-                .into(),
-            )]
-            .into(),
             ..Default::default()
         };
+        crate::model_fixture::service(&mut resources, 1, ServiceMotion::OpenDoor, 7, 20, 60);
         for (selected, expected) in [(None, 0), (Some(1), 1)] {
             world.exit_door = selected;
             let request = FieldTransition {

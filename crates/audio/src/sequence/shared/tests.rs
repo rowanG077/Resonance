@@ -1,20 +1,16 @@
 use super::*;
 use crate::{
     data::{
-        Arithmetic,
         Command::{self, *},
-        ControlTarget, Controller, Envelope as EnvelopeType, Operand,
+        ControlTarget, Controller,
         Variable::{Controller as Register, Global, Local},
     },
-    envelope,
     fixtures::*,
     sequence::{MESSAGE_BUDGET, VOICE_BUDGET},
 };
+use resonance_content::{observe, scenarios};
 
-const FIRST_NOTE: Note = Note {
-    priority: 9,
-    ..FULL_VELOCITY
-};
+const FIRST_NOTE: Note = FULL_VELOCITY.priority(9);
 const EVERY_QUANTUM: u32 = crate::SOURCE_RATE * 60 * 1024 / (384 * 32);
 
 /// Shared-clock cases use a full block of constant PCM. The first nonzero
@@ -24,27 +20,14 @@ fn instrument(commands: impl Into<Vec<Command>>, looping: bool) -> Scenario {
     case.program(1, commands);
     case.signal(vec![12000; BLOCK_FRAMES], looping);
     case.score.end_tick = u32::from(u16::MAX);
-    let source = VoiceSource::Sequence {
-        group: 1,
-        program: 1,
-        drums: false,
-    };
-    case.score.first_events = vec![note_event(0, source, u16::MAX, FIRST_NOTE)];
+    case.score.first_events = vec![note_event(0, channel(1, 1), u16::MAX, FIRST_NOTE)];
     case.tables.mix.volume[0] = 0.;
     case.tables.mix.alternate_volume[0] = 0.;
     case
 }
 
 fn tone(tail: impl IntoIterator<Item = Command>, looping: bool) -> Scenario {
-    let mut program = vec![
-        DIRECT,
-        Envelope {
-            envelope: EnvelopeType::Ordinary(Default::default()),
-        },
-        START_SAMPLE,
-    ];
-    program.extend(tail);
-    instrument(program, looping)
+    instrument(sustained_tone(tail), looping)
 }
 
 fn held() -> Scenario {
@@ -53,13 +36,6 @@ fn held() -> Scenario {
 
 fn finite() -> Scenario {
     tone([End], false)
-}
-
-fn priority(value: u16) -> LiveControls {
-    LiveControls {
-        priority: Some(value),
-        ..Default::default()
-    }
 }
 
 impl Synthesizer {
@@ -84,10 +60,7 @@ impl Synthesizer {
 fn prefader() -> Scenario {
     let mut case = held();
     case.linear_gain(128.);
-    case.resources
-        .programs
-        .get_mut(&1)
-        .unwrap()
+    case.opening()
         .insert(0, select(ControlTarget::PreAuxiliaryB));
     case
 }
@@ -97,29 +70,19 @@ fn sound_velocity_scales_dry_and_prefader_sends_before_macros() {
     let render = |sound: bool, level: u8, controls| {
         let mut case = prefader();
         case.tables.mix.volume = case.tables.mix.volume.map(|v| v.powi(2));
-        let volume = SetVolume {
-            factor: 90,
-            offset: 0,
-            curve: None,
-            from_velocity: true,
-        };
-        case.resources
-            .programs
-            .get_mut(&1)
-            .unwrap()
-            .insert(1, volume);
+        let volume = Step::SetVolume(90, 0, None, true).build();
+        case.opening().insert(1, volume);
         if sound {
-            case.sound(54, u16::MAX, FIRST_NOTE);
+            case = case.sound(54, u16::MAX, FIRST_NOTE);
         }
         *case.voices() = [127u16, 90]
-            .map(|base| Note {
-                velocity: (base * u16::from(level) / 127) as u8,
-                max_voices: u8::MAX,
-                ..FIRST_NOTE
+            .map(|base| {
+                FIRST_NOTE
+                    .velocity((base * u16::from(level) / 127) as u8)
+                    .polyphony(u8::MAX)
             })
             .into();
-        let synth = Synthesizer::default();
-        let stream = synth.play(case.load());
+        let (synth, stream) = case.start();
         stream.controls(controls);
         synth.block(&stream)
     };
@@ -128,36 +91,19 @@ fn sound_velocity_scales_dry_and_prefader_sends_before_macros() {
             sound_velocity: Some(level),
             ..Default::default()
         };
+        let plain = LiveControls::default();
         let actual = render(true, 127, live);
-        assert_eq!(
-            actual,
-            render(true, level, LiveControls::default()),
-            "sound level {level}"
-        );
-        if level == 0 {
-            assert!(!audible(&actual));
-        } else {
-            assert!(
-                actual
-                    .iter()
-                    .any(|frame| frame[0][0] > 0 && frame[2][0] > 0)
-            );
-        }
-        assert_eq!(
-            render(false, 127, live),
-            render(false, 127, LiveControls::default()),
-            "music level {level}"
+        let sent = actual
+            .iter()
+            .any(|frame| frame[0][0] > 0 && frame[2][0] > 0);
+        observe!(format_args!("velocity {level}");
+            actual => render(true, level, plain), "sound level";
+            if level == 0 { !audible(&actual) } else { sent };
+            render(false, 127, live) => render(false, 127, plain), "music level";
         );
     }
     // A group mute leaves pre-fader sends intact.
-    let muted = render(
-        true,
-        127,
-        LiveControls {
-            volume: 0.,
-            ..Default::default()
-        },
-    );
+    let muted = render(true, 127, mute());
     assert!(
         muted
             .iter()
@@ -165,10 +111,16 @@ fn sound_velocity_scales_dry_and_prefader_sends_before_macros() {
     );
 }
 
+fn mute() -> LiveControls {
+    LiveControls {
+        volume: 0.,
+        ..Default::default()
+    }
+}
+
 #[test]
 fn live_source_volume_scales_existing_notes_and_prefader_sends() {
-    let synth = Synthesizer::default();
-    let stream = synth.play(prefader().load());
+    let (synth, stream) = prefader().start();
     let mut full = None;
     for level in [1., 0.25, 0., 1.] {
         stream.controls(LiveControls {
@@ -197,24 +149,17 @@ fn live_source_volume_scales_existing_notes_and_prefader_sends() {
 #[test]
 fn combat_effects_preserve_sustained_music_and_new_instruments() -> Result<()> {
     let music = held().load();
-    let mut effect = held();
-    effect.sound(
-        1,
-        u16::MAX,
-        Note {
-            max_voices: u8::MAX,
-            ..FIRST_NOTE
-        },
-    );
-    let effect = effect.load();
+    let effect = held()
+        .sound(1, u16::MAX, FIRST_NOTE.polyphony(u8::MAX))
+        .load();
     let baseline = Synthesizer::default();
-    let stream = baseline.start(music.clone(), true)?;
+    let stream = baseline.start(music.clone(), true, false)?;
     baseline.block(&stream);
     let expected = baseline.block(&stream);
     for music_first in [true, false] {
         let synth = Synthesizer::default();
         let stream = music_first
-            .then(|| synth.start(music.clone(), true))
+            .then(|| synth.start(music.clone(), true, false))
             .transpose()?;
         if let Some(stream) = &stream {
             synth.block(stream);
@@ -230,7 +175,7 @@ fn combat_effects_preserve_sustained_music_and_new_instruments() -> Result<()> {
             Some(stream) => stream,
             None => {
                 synth.advance()?; // Fill the effect budget before admitting music.
-                synth.start(music.clone(), true)?
+                synth.start(music.clone(), true, false)?
             }
         };
         synth.block(&stream);
@@ -246,12 +191,7 @@ fn replacement_voice_starts_its_own_lfo_phase() {
         [
             Lfo { period_ms: 100 },
             wait_ms(10),
-            Calculate {
-                destination: Global(0),
-                operation: Arithmetic::Add,
-                left: Register(Controller::Lfo),
-                right: Operand::Constant(0),
-            },
+            copy_register(Global(0), Register(Controller::Lfo)),
             WAIT_FOREVER,
         ],
         true,
@@ -275,91 +215,55 @@ fn replacement_voice_starts_its_own_lfo_phase() {
     assert_eq!(used.global(0), fresh.global(0));
 }
 
-#[test]
-fn dropped_player_drains_submitted_audio_then_fades_to_silence() -> Result<()> {
-    let synth = Synthesizer::default();
-    let stream = synth.play(held().load());
-    synth.advance()?;
-    let heard = stream.shared_frame().unwrap();
-    assert!(heard[0][0] > 0);
-    drop(stream);
-    assert_eq!(
-        synth.unread_frame(),
-        SILENCE,
-        "already read PCM is not mixed twice"
-    );
-    for _ in 1..160 {
-        synth.advance()?;
-        assert_eq!(
-            synth.unread_frame(),
-            heard,
-            "submitted block survives handle drop"
+scenarios! {
+    setup { let (synth, stream) = held().start(); }
+
+    dropped_player_drains_submitted_audio_then_fades_to_silence {
+        let heard = synth.next(&stream).unwrap();
+        assert!(heard[0][0] > 0);
+        drop(stream);
+        assert_eq!(synth.unread_frame(), SILENCE, "already read PCM was mixed twice");
+        for frame in 1..BLOCK_FRAMES {
+            synth.advance()?;
+            assert_eq!(synth.unread_frame(), heard, "dropped source, frame {frame}");
+        }
+        let mut previous = heard[0][0];
+        for _ in 0..BLOCK_FRAMES {
+            synth.advance()?;
+            let tail = synth.unread_frame()[0][0];
+            assert!((0..=previous).contains(&tail));
+            previous = tail;
+        }
+        for _ in 0..2 * BLOCK_FRAMES {
+            synth.advance()?;
+            assert_eq!(synth.unread_frame(), SILENCE);
+        }
+    }
+
+    pause_drains_audio_without_ending_the_score {
+        let mut stream = stream;
+        assert!(synth.block(&stream)[159][0][0] > 0);
+        stream.pause(true)?;
+        let fade = synth.block(&stream);
+        observe!("pause";
+            fade[0][0][0] > fade[159][0][0];
+            !audible(&synth.block(&stream));
+            stream.shared_frame().is_some(), "paused score must remain resumable";
         );
-    }
-    let mut previous = heard[0][0];
-    for _ in 0..160 {
-        synth.advance()?;
-        let tail = synth.unread_frame()[0][0];
-        assert!((0..=previous).contains(&tail));
-        previous = tail;
-    }
-    for _ in 0..320 {
-        synth.advance()?;
-        assert_eq!(synth.unread_frame(), SILENCE);
-    }
-    Ok(())
-}
+        stream.pause(false)?;
+    } => [synth.next(&stream) => None];
 
-#[test]
-fn pause_drains_audio_without_ending_the_score() -> Result<()> {
-    let synth = Synthesizer::default();
-    let mut stream = synth.play(held().load());
-    assert!(synth.block(&stream)[159][0][0] > 0);
-    stream.pause(true)?;
-    let fade = synth.block(&stream);
-    assert!(fade[0][0][0] > fade[159][0][0]);
-    assert!(!audible(&synth.block(&stream)));
-    assert!(
-        stream.shared_frame().is_some(),
-        "paused score remains resumable"
-    );
-    stream.pause(false)?;
-    synth.advance()?;
-    assert_eq!(stream.shared_frame(), None, "no further notes after resume");
-    Ok(())
-}
-
-#[test]
-fn macro_end_waits_for_sample_and_its_release_before_completion() -> Result<()> {
-    let synth = Synthesizer::default();
-    let stream = synth.play(finite().load());
-    assert!(synth.block(&stream).iter().any(|frame| frame[0][0] > 0));
-    assert!(synth.block(&stream)[0][0][0] > 0);
-    assert!(stream.shared_frame().is_some());
-    synth.advance()?;
-    assert_eq!(stream.shared_frame(), None);
-    assert_eq!(synth.unread_frame(), SILENCE);
-    Ok(())
-}
-
-#[test]
-fn replacing_a_voice_does_not_discard_its_queued_samples_or_adopt_its_controls() -> Result<()> {
-    let synth = Synthesizer::default();
-    let old = synth.play(held().load());
-    let heard = synth.block(&old)[159];
-    let new = synth.play(held().load());
-    new.controls(LiveControls {
-        volume: 0.,
-        ..Default::default()
-    });
-    let tail = synth.block(&old);
-    assert_eq!(tail[0], heard);
-    assert!(tail[159][0][0] < heard[0][0]);
-    assert_eq!(new.shared_frame(), Some(SILENCE));
-    synth.advance()?;
-    assert_eq!(old.shared_frame(), None);
-    assert_eq!(new.shared_frame(), Some(SILENCE));
-    Ok(())
+    replacing_a_voice_does_not_discard_its_queued_samples_or_adopt_its_controls {
+        let heard = synth.block(&stream)[159];
+        let new = synth.play(held());
+        new.controls(mute());
+        let tail = synth.block(&stream);
+    } => [
+        tail[0] => heard, tail[159][0][0] < heard[0][0],
+        new.shared_frame() => Some(SILENCE),
+        synth.next(&stream) => None,
+        new.shared_frame() => Some(SILENCE),
+    ];
 }
 
 #[test]
@@ -398,12 +302,12 @@ fn runtime_priority_covers_notes_children_macro_updates_and_restoring_authored_p
             important.program(1, [spawn(2, 0, 2), End]);
         }
         let synth = Synthesizer::default();
-        let earlier = synth.play(retry.load());
-        let important = synth.play(important.load());
+        let earlier = synth.play(retry);
+        let important = synth.play(important);
         important.controls(priority(256));
         assert!(synth.block(&important)[159][0][0] > 0);
         assert_eq!(earlier.shared_frame(), Some(SILENCE));
-        let rejected = synth.play(quiet().load());
+        let rejected = synth.play(quiet());
         assert!(synth.block(&important)[159][0][0] > 0);
         assert_eq!(rejected.shared_frame(), Some(SILENCE));
         let mut controls = [LiveControls::default(); 5];
@@ -418,14 +322,11 @@ fn runtime_priority_covers_notes_children_macro_updates_and_restoring_authored_p
         // Replacement at frame 352 releases through 511. The transport block
         // remains readable through 639, including its silent remainder.
         let tail = synth.block(&important);
-        assert!(tail[31][0][0] > 0);
-        assert!(!audible(&tail[32..]));
-        assert_eq!(important.submitted_until(), 640);
-        synth.advance()?;
-        assert_eq!(
-            important.shared_frame(),
-            None,
-            "replaced stream must complete"
+        observe!(format_args!("priority override, child={child}");
+            tail[31][0][0] > 0;
+            !audible(&tail[32..]);
+            important.submitted_until() => 640;
+            synth.next(&important) => None, "replaced stream must complete";
         );
         drop((earlier, important, rejected));
         synth.advance_by(3 * BLOCK_FRAMES);
@@ -455,13 +356,18 @@ fn stealing_uses_ages_at_the_previous_quantum_end_in_either_entry_order() -> Res
         let synth = Synthesizer::default();
         let mut streams = entries
             .into_iter()
-            .map(|loaded| synth.start_recorded(loaded, false, true))
+            .map(|loaded| synth.start(loaded, false, true))
             .collect::<Result<Vec<_>>>()?;
         if reverse {
             streams.reverse();
         }
         assert!(synth.block(&streams[2])[159][0][0] > 0);
-        let end = |n: usize| synth.take_preview(&streams[n]).unwrap().voice_lifetimes[0].end_frame;
+        let end = |n: usize| {
+            synth
+                .inspect(&streams[n], |kernel| kernel.result.take().unwrap())
+                .voice_lifetimes[0]
+                .end_frame
+        };
         assert_eq!(end(0), Some(32));
         assert_eq!(end(1), None);
     }
@@ -470,20 +376,12 @@ fn stealing_uses_ages_at_the_previous_quantum_end_in_either_entry_order() -> Res
 
 #[test]
 fn sound_effects_sustain_until_release_without_an_arrangement_deadline() -> Result<()> {
-    let envelope = EnvelopeType::Ordinary(envelope::Parameters {
-        release_ms: 2,
-        ..Default::default()
-    });
-    let mut case = tone([Envelope { envelope }, WAIT_KEY_OFF, Release, End], true);
+    let mut case = tone([envelope(0, 32767, 2), WAIT_KEY_OFF, Release, End], true);
     case.score.end_tick = 0;
-    case.sound(1, 1, FIRST_NOTE); // Incidental length must not release a sound effect.
-    let synth = Synthesizer::default();
-    let stream = synth.play(case.load());
+    // Incidental length must not release a sound effect.
+    let (synth, stream) = case.sound(1, 1, FIRST_NOTE).start();
     synth.expect_playing(&[&stream], 3 * BLOCK_FRAMES);
-    stream.controls(LiveControls {
-        release: true,
-        ..Default::default()
-    });
+    stream.controls(release());
     let start = synth.block(&stream);
     assert!(start[0][0][0] > 0 && start[159][0][0] < start[0][0][0]);
     let tail = synth.block(&stream);
@@ -493,71 +391,59 @@ fn sound_effects_sustain_until_release_without_an_arrangement_deadline() -> Resu
         "last envelope sample must finish its transport release"
     );
     assert!(!audible(&tail[end - BLOCK_FRAMES..]));
-    synth.advance()?;
-    assert_eq!(stream.shared_frame(), None);
+    assert_eq!(synth.next(&stream), None);
     Ok(())
 }
 
 #[test]
-fn finite_cues_release_their_priority_slots_before_later_quiet_cues() -> Result<()> {
+fn finite_cues_release_their_priority_slots_before_later_quiet_cues() {
     let synth = Synthesizer::default();
     for priority in [9, 9, 9, 0] {
-        let mut case = finite();
-        case.sound(
-            1,
-            u16::MAX,
-            Note {
-                priority,
-                ..FIRST_NOTE
-            },
-        );
-        let stream = synth.play(case.load());
+        let stream = synth.play(finite().sound(1, u16::MAX, FIRST_NOTE.priority(priority)));
         assert!(
             synth.block(&stream).iter().any(|frame| frame[0][0] > 0),
             "completed sounds occupied priority slots"
         );
         synth.block(&stream);
-        synth.advance()?;
-        assert_eq!(stream.shared_frame(), None);
+        assert_eq!(synth.next(&stream), None);
         synth.advance_by(BLOCK_FRAMES - 1);
     }
-    Ok(())
 }
 
-#[test]
-fn admitting_a_cue_preserves_a_dropped_cues_final_submitted_block() -> Result<()> {
-    let synth = Synthesizer::default();
-    let old = synth.play(finite().load());
-    synth.block(&old);
-    synth.advance()?;
-    assert!(old.shared_frame().unwrap()[0][0] > 0);
-    drop(old);
-    let new = synth.play(instrument([End], false).load());
-    for _ in 1..160 {
-        synth.advance()?;
-        assert!(
-            synth.unread_frame()[0][0] > 0,
-            "new admissions must preserve queued PCM"
-        );
-    }
-    synth.advance()?;
-    let _ = new.shared_frame();
-    assert_eq!(synth.unread_frame(), SILENCE);
-    Ok(())
+scenarios! {
+    setup { let (synth, stream) = finite().start(); }
+
+    macro_end_waits_for_sample_and_its_release_before_completion {
+        let first = synth.block(&stream);
+        assert!(first.iter().any(|frame| frame[0][0] > 0));
+    } => [
+        synth.block(&stream)[0][0][0] > 0, stream.shared_frame().is_some(),
+        synth.next(&stream) => None, synth.unread_frame() => SILENCE,
+    ];
+
+    admitting_a_cue_preserves_a_dropped_cues_final_submitted_block {
+        synth.block(&stream);
+        assert!(synth.next(&stream).unwrap()[0][0] > 0);
+        drop(stream);
+        let new = synth.play(instrument([End], false));
+        for frame in 1..BLOCK_FRAMES {
+            synth.advance()?;
+            assert!(synth.unread_frame()[0][0] > 0, "queued PCM lost on admission at frame {frame}");
+        }
+        let _ = synth.next(&new);
+    } => [synth.unread_frame() => SILENCE];
 }
 
 #[test]
 fn ended_looping_sample_releases_its_envelope_and_completes() {
-    let synth = Synthesizer::default();
-    let stream = synth.play(tone([wait_ms(6), End], true).load());
+    let (synth, stream) = tone([wait_ms(6), End], true).start();
     assert!(synth.block(&stream).iter().any(|frame| frame[0][0] > 0));
     let release = synth.block(&stream);
     assert!(release[0][0][0] > release[159][0][0]);
     for _ in 0..2 {
         synth.block(&stream);
     }
-    assert_eq!(stream.shared_frame(), None);
-    assert_eq!(synth.unread_frame(), SILENCE);
+    observe!(stream.shared_frame() => None, synth.unread_frame() => SILENCE);
 }
 
 #[test]
@@ -566,15 +452,8 @@ fn messages_are_delivered_after_the_current_quantum_in_either_voice_order() {
         let mut case = instrument([set(Local(0), 42), send(2), End], false);
         case.program(2, [DIRECT, message_trap(3), WAIT_FOREVER]);
         case.program(3, [receive(Global(0)), START_SAMPLE, End]);
-        *case.voices() = order
-            .map(|macro_id| Note {
-                macro_id,
-                max_voices: 2,
-                ..FIRST_NOTE
-            })
-            .into();
-        let synth = Synthesizer::default();
-        let stream = synth.play(case.load());
+        case.layers(FIRST_NOTE, order);
+        let (synth, stream) = case.start();
         let output = synth.block(&stream);
         assert!(!audible(&output[..32]));
         assert!(output[32][0][0] > 0);
@@ -596,13 +475,7 @@ fn every_exclusive_group_command_runs_in_standalone_and_shared_playback() -> Res
     let mut case = instrument(member(1), true);
     case.program(2, member(2));
     case.program(3, [wait_ms(2), kill(1), kill(2), End]);
-    *case.voices() = (1..=3)
-        .map(|macro_id| Note {
-            macro_id,
-            max_voices: 3,
-            ..FIRST_NOTE
-        })
-        .collect();
+    case.layers(FIRST_NOTE, [1, 2, 3]);
     let loaded = case.load();
     let mut standalone = Stream::new(loaded.clone(), false)?;
     let synth = Synthesizer::default();
@@ -611,11 +484,8 @@ fn every_exclusive_group_command_runs_in_standalone_and_shared_playback() -> Res
     for _ in 0..8 {
         let local = standalone.block(LiveControls::default())?;
         let block = synth.block(&shared);
-        assert_eq!(
-            local.is_some(),
-            shared.shared_frame().is_some(),
-            "different completion blocks"
-        );
+        let shared_live = shared.shared_frame().is_some();
+        assert_eq!(local.is_some(), shared_live, "different completion blocks");
         let Some(local) = local else {
             assert!(heard, "group members must play before being stopped");
             return Ok(());
@@ -627,18 +497,13 @@ fn every_exclusive_group_command_runs_in_standalone_and_shared_playback() -> Res
 }
 
 fn faulty(commands: Vec<Command>) -> Scenario {
-    let mut case = instrument(commands, false);
-    case.sound(9, u16::MAX, FIRST_NOTE);
-    case
+    instrument(commands, false).sound(9, u16::MAX, FIRST_NOTE)
 }
 
 #[test]
 fn instruction_fuel_spans_host_yields_and_a_failed_entry_does_not_stop_healthy_audio() {
     let budget = crate::music_voice::INSTRUCTION_BUDGET;
-    let restart = Jump {
-        program: 1,
-        instruction: 0,
-    };
+    let restart = jump(1, 0);
     let spin = |last| {
         let mut commands = vec![Noop; budget - 2];
         commands.extend([last, restart]);
@@ -647,20 +512,8 @@ fn instruction_fuel_spans_host_yields_and_a_failed_entry_does_not_stop_healthy_a
     let mut batch = vec![send(1); MESSAGE_BUDGET / 2 + 1];
     batch.extend([wait_ms(1), restart]);
     let mut siblings = faulty(batch);
-    *siblings.voices() = vec![
-        Note {
-            max_voices: 2,
-            ..FIRST_NOTE
-        };
-        2
-    ];
-    let mut tremolo = faulty(vec![
-        Tremolo {
-            scale: 1,
-            modulation_scale: 0,
-        },
-        WAIT_FOREVER,
-    ]);
+    siblings.layers(FIRST_NOTE, [1, 1]);
+    let mut tremolo = faulty(vec![Step::Tremolo(1, 0).build(), WAIT_FOREVER]);
     tremolo.tables.modulation.tremolo = [f32::MAX; 5];
     let exhausted = "music program 1 instruction budget exhausted";
     for (name, case, expected_error) in [
@@ -673,11 +526,9 @@ fn instruction_fuel_spans_host_yields_and_a_failed_entry_does_not_stop_healthy_a
         ),
         ("tremolo", tremolo, "nonfinite tremolo gain"),
     ] {
-        let synth = Synthesizer::default();
-        let reference = Synthesizer::default();
-        let healthy = synth.play(held().load());
-        let expected = reference.play(held().load());
-        let failed = synth.play(case.load());
+        let (synth, healthy) = held().start();
+        let (reference, expected) = held().start();
+        let failed = synth.play(case);
         for frame in 0..BLOCK_FRAMES {
             if frame == 0 {
                 expect_error(synth.advance(), expected_error);
@@ -686,40 +537,28 @@ fn instruction_fuel_spans_host_yields_and_a_failed_entry_does_not_stop_healthy_a
                 synth.advance().unwrap();
             }
             reference.advance().unwrap();
-            assert_eq!(failed.shared_frame(), None, "{name}, frame {frame}");
-            assert_eq!(
-                healthy.shared_frame(),
-                expected.shared_frame(),
-                "{name}, frame {frame}"
+            observe!(format_args!("{name}, frame {frame}");
+                failed.shared_frame() => None;
+                healthy.shared_frame() => expected.shared_frame();
             );
         }
-        let mut replacement = finite();
-        replacement.sound(9, u16::MAX, FIRST_NOTE);
-        let replacement = synth.play(replacement.load());
+        let replacement = synth.play(finite().sound(9, u16::MAX, FIRST_NOTE));
         synth.expect_playing(&[&replacement], 1);
     }
     // Exactly one full budget of finite work is allowed.
     let mut valid = vec![Noop; budget - 1];
     valid.push(End);
-    let synth = Synthesizer::default();
-    let _stream = synth.play(instrument(valid, false).load());
+    let (synth, _stream) = instrument(valid, false).start();
     synth.advance().unwrap();
 }
 
 #[test]
 fn full_recipient_does_not_block_delivery_or_charge_another_sender() {
     // Every batch fits, but the recipient retains messages across quanta.
-    let synth = Synthesizer::default();
-    let held = synth.play(held().load());
+    let (synth, held) = held().start();
     let mut commands = vec![send(1); MESSAGE_BUDGET / 2];
-    commands.extend([
-        wait_ms(1),
-        Jump {
-            program: 1,
-            instruction: 0,
-        },
-    ]);
-    let flooding = synth.play(faulty(commands).load());
+    commands.extend([wait_ms(1), jump(1, 0)]);
+    let flooding = synth.play(faulty(commands));
     let full_mailbox = "audio pending-message budget exceeded";
     expect_error(synth.advance(), full_mailbox);
     assert!(held.shared_frame().unwrap()[0][0] > 0);
@@ -731,20 +570,12 @@ fn full_recipient_does_not_block_delivery_or_charge_another_sender() {
         let mut case = tone(commands, true);
         let program = case.resources.programs.remove(&1).unwrap();
         case.program(macro_id, program);
-        case.sound(
-            id,
-            u16::MAX,
-            Note {
-                macro_id,
-                ..FIRST_NOTE
-            },
-        );
-        case
+        case.sound(id, u16::MAX, FIRST_NOTE.program(macro_id))
     };
     let mut receiver = sound(10, 1, vec![message_trap(2), WAIT_FOREVER]);
     receiver.program(2, [receive(Global(1)), WAIT_FOREVER]);
-    let receiver = synth.play(receiver.load());
-    let sender = synth.play(sound(11, 3, vec![set(Local(0), 77), send(1), WAIT_FOREVER]).load());
+    let receiver = synth.play(receiver);
+    let sender = synth.play(sound(11, 3, vec![set(Local(0), 77), send(1), WAIT_FOREVER]));
     expect_error(synth.advance(), full_mailbox);
     assert_eq!(synth.global(1), 77);
     for stream in [&held, &sender, &receiver] {
@@ -756,8 +587,12 @@ fn full_recipient_does_not_block_delivery_or_charge_another_sender() {
     let synth = Synthesizer::default();
     let mut full = vec![send(99); MESSAGE_BUDGET];
     full.push(WAIT_FOREVER);
-    let full = synth.play(sound(12, 4, full).load());
-    let later = synth.play(sound(13, 5, vec![send(99), set(Global(2), 77), WAIT_FOREVER]).load());
+    let full = synth.play(sound(12, 4, full));
+    let later = synth.play(sound(
+        13,
+        5,
+        vec![send(99), set(Global(2), 77), WAIT_FOREVER],
+    ));
     synth.expect_playing(&[&full, &later], 320);
     assert_eq!(synth.global(2), 77);
 }

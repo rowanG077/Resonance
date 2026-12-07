@@ -19,12 +19,6 @@ const BLOCK_FALL_STEP: f32 = 9.;
 const NO_BLOCK_SUPPORT: u32 = 1 << 22;
 const BLOCK_FLOOR_REACH: f32 = 60.;
 
-/// Lines and circles touch the player's radius; polygons test the player's center.
-/// Both include the authored vertical span and the player's vertical radius.
-pub fn touches_trigger(trigger: &resonance_events::Trigger, p: Point, radius: f32) -> bool {
-    trigger.touches(p, radius)
-}
-
 type Point = [f32; 3];
 type Triangle = [Point; 3];
 
@@ -79,17 +73,21 @@ impl Surface {
 #[derive(Clone, Default)]
 pub struct WalkMesh {
     triangles: Arc<[Surface]>,
-    model_floors: Vec<(u64, Point, Surface)>,
-    solids: Vec<Solid>,
-    distance_culled_models: std::collections::BTreeMap<u64, Point>,
+    models: Vec<Model>,
 }
+
+/// A moving model contributes its floors, walls and culling position together.
+/// Keep the transformed origin separate from the position used for distance culling.
 #[derive(Clone)]
-struct Solid {
-    owner: u64,
-    surface: u32,
-    planes: Vec<Plane>,
-    body_planes: Option<Vec<Plane>>,
+struct Model {
+    instance: u64,
+    origin: Point,
+    cull_from: Option<Point>,
+    floors: Vec<Surface>,
+    solids: Vec<(u32, Vec<Plane>)>,
+    body: Option<Vec<Plane>>,
 }
+
 #[derive(Default, Clone)]
 pub(super) enum PlayerFall {
     #[default]
@@ -136,13 +134,14 @@ impl WalkMesh {
             face.attributes & mask == 0
                 && height(face.triangle, point).is_some_and(|z| (z - point[2]).abs() <= 0.01)
         };
-        let &(owner, previous, _) = self
+        let model = self
             .models(point, Some(actor.instance))
-            .find(|(_, _, face)| supports(face))?;
+            .find(|m| m.floors.iter().any(supports))?;
+        let previous = model.origin;
         let platform = world
             .actors
             .values()
-            .find(|actor| actor.instance == owner && actor.model_collision.is_some())?;
+            .find(|actor| actor.instance == model.instance && actor.model_collision.is_some())?;
         let current = platform.collision_point([0.; 3]);
         if current == previous {
             return None;
@@ -293,18 +292,22 @@ impl WalkMesh {
                 center[2] += MAX_STEP_HEIGHT * 0.5;
                 half_size[2] -= MAX_STEP_HEIGHT * 0.5;
                 let end = [center[0] + delta[0], center[1] + delta[1], center[2]];
-                !self.obstacles(end, query, block.instance).any(|s| {
-                    let planes = s.body_planes.as_ref().unwrap_or(&s.planes);
-                    s.owner != player.instance
-                        && body_contact(planes.iter().copied(), center, end, half_size)
-                })
+                !self
+                    .obstacles(end, query, block.instance)
+                    .any(|(model, planes)| {
+                        let faces = model.body.as_deref().unwrap_or(planes);
+                        model.instance != player.instance
+                            && body_contact(faces.iter().copied(), center, end, half_size)
+                    })
             })
     }
 
-    fn model_contact_enabled(&self, owner: u64, point: Point) -> bool {
-        self.distance_culled_models
-            .get(&owner)
-            .is_none_or(|&origin| separation_squared(origin, point) <= 800_f32.powi(2))
+    fn models(&self, point: Point, excluding: Option<u64>) -> impl Iterator<Item = &Model> {
+        self.models.iter().filter(move |m| {
+            Some(m.instance) != excluding
+                && m.cull_from
+                    .is_none_or(|p| separation_squared(p, point) <= 800_f32.powi(2))
+        })
     }
 
     fn obstacles(
@@ -312,28 +315,20 @@ impl WalkMesh {
         point: Point,
         query: CollisionQuery,
         owner: u64,
-    ) -> impl Iterator<Item = &Solid> {
-        self.solids.iter().filter(move |s| {
-            s.owner != owner
-                && self.model_contact_enabled(s.owner, point)
-                && query.accepts(s.surface)
-        })
-    }
-
-    fn models(
-        &self,
-        point: Point,
-        excluding: Option<u64>,
-    ) -> impl Iterator<Item = &(u64, Point, Surface)> {
-        self.model_floors.iter().filter(move |(owner, _, _)| {
-            Some(*owner) != excluding && self.model_contact_enabled(*owner, point)
+    ) -> impl Iterator<Item = (&Model, &[Plane])> {
+        self.models(point, Some(owner)).flat_map(move |model| {
+            model.solids.iter().filter_map(move |(surface, planes)| {
+                query
+                    .accepts(*surface)
+                    .then_some((model, planes.as_slice()))
+            })
         })
     }
 
     fn surfaces(&self, point: Point, excluding: Option<u64>) -> impl Iterator<Item = &Surface> {
         self.models(point, excluding)
-            .map(|(_, _, face)| face)
-            .chain(self.triangles.iter())
+            .flat_map(|m| &m.floors)
+            .chain(&self.triangles[..])
     }
 
     /// Snapshot live model floors without copying the map. Hidden scenery also
@@ -347,45 +342,49 @@ impl WalkMesh {
             let Some(model) = &actor.model_collision else {
                 continue;
             };
-            let owner = actor.instance;
-            if world.model_contact_distance_cull != 0 && actor.attachment.is_none() {
-                mesh.distance_culled_models.insert(owner, actor.position);
-            }
             let planes = |g| actor.collision_triangles(g).map(Plane::triangle).collect();
-            for group in &model.solids {
-                // Solid meshes already include walking clearance. When the floor
-                // mesh describes a closed body, sweep against its physical faces.
-                // This applies to fixed barriers as well as movable blocks.
-                let body_planes = match model.floors.as_slice() {
-                    [floor] if model.solids.len() == 1 && closed_volume(floor) => {
-                        Some(planes(floor))
-                    }
-                    _ => actor
-                        .block_mesh_bounds()
-                        .map(|(low, high)| Plane::bounds(low, high).to_vec()),
-                };
-                mesh.solids.push(Solid {
-                    owner,
-                    surface: group.surface,
-                    planes: planes(group),
-                    body_planes,
-                });
-            }
-            let origin = actor.collision_point([0.; 3]);
+            // Solid meshes include walking clearance. Use the actual closed body
+            // for a swept block or fixed barrier, once for all its solids.
+            let body = match model.floors.as_slice() {
+                [floor] if model.solids.len() == 1 && closed_volume(floor) => Some(planes(floor)),
+                _ if model.solids.is_empty() => None,
+                _ => actor
+                    .block_mesh_bounds()
+                    .map(|(low, high)| Plane::bounds(low, high).to_vec()),
+            };
+            let mut floors = Vec::new();
             for group in &model.floors {
                 for triangle in actor.collision_triangles(group) {
                     let floor = Surface::new(triangle, group.surface);
                     if floor.normal[2] > 0. {
-                        mesh.model_floors.push((owner, origin, floor));
+                        floors.push(floor);
                     }
                 }
             }
+            mesh.models.push(Model {
+                instance: actor.instance,
+                origin: actor.collision_point([0.; 3]),
+                cull_from: (world.model_contact_distance_cull != 0 && actor.attachment.is_none())
+                    .then_some(actor.position),
+                floors,
+                solids: model
+                    .solids
+                    .iter()
+                    .map(|g| (g.surface, planes(g)))
+                    .collect(),
+                body,
+            });
         }
         mesh
     }
 
     pub fn new(groups: &[CollisionGroup]) -> Result<Self> {
         ensure!(!groups.is_empty(), "field has no walkable surface");
+        Self::regions(groups)
+    }
+
+    /// Attribute overlays can be empty, unlike the floor beneath them.
+    pub(super) fn regions(groups: &[CollisionGroup]) -> Result<Self> {
         let mut triangles = Vec::new();
         for group in groups {
             group.validate()?;
@@ -477,7 +476,7 @@ impl WalkMesh {
     }
     fn blocked_segment(&self, start: Point, end: Point, query: CollisionQuery, owner: u64) -> bool {
         self.obstacles(end, query, owner)
-            .any(|s| segment_contact(s.planes.iter().copied(), start, end).is_some())
+            .any(|(_, planes)| segment_contact(planes.iter().copied(), start, end).is_some())
     }
 
     pub(super) fn enemy_floor_ahead(&self, point: Point) -> bool {
@@ -827,49 +826,79 @@ mod tests {
     fn unsupported_player_over_void_does_not_start_falling() {
         let mut fall = PlayerFall::default();
         let position = [200., 200., 100.];
-        assert!(
-            square()
-                .resolve_player(position, position, &mut fall, false)
-                .is_none()
+        observe!("unsupported ground";
+            square().resolve_player(position, position, &mut fall, false).is_none();
+            matches!(fall, PlayerFall::Supported);
         );
-        assert!(matches!(fall, PlayerFall::Supported));
     }
-    #[test]
-    fn circular_trigger_uses_radius_and_vertical_span() {
-        let trigger = trigger(
-            1,
-            TriggerShape::Circle {
-                center: [0., 0., 10.],
-                radius: 20.,
-            },
-            40.,
-            None,
-        );
-        assert!(touches_trigger(&trigger, [24., 0., 10.], 5.));
-        assert!(!touches_trigger(&trigger, [20., 20., 10.], 5.));
-        assert!(!touches_trigger(&trigger, [25., 0., 10.], 5.));
-        assert!(touches_trigger(&trigger, [0., 0., 50.], 5.));
-        assert!(!touches_trigger(&trigger, [0., 0., 51.], 5.));
-        assert!(!touches_trigger(&trigger, [0., 0., 4.], 5.));
-    }
-    #[test]
-    fn triangular_triggers_use_the_polygon_instead_of_its_bounding_box() {
-        let mut trigger = trigger(
-            1,
-            TriggerShape::Triangle([[0., 0., 10.], [100., 0., 10.], [0., 100., 10.]]),
-            50.,
-            Some([18, 0, 243]),
-        );
-        for _ in 0..2 {
-            assert!(touches_trigger(&trigger, [20., 20., 10.], 5.));
-            assert!(!touches_trigger(&trigger, [80., 80., 10.], 5.));
-            assert!(!touches_trigger(&trigger, [20., 20., 61.], 5.));
-            assert!(!touches_trigger(&trigger, [20., 20., 4.], 5.));
-            if let TriggerShape::Triangle(points) = &mut trigger.shape {
-                points.reverse();
+    // Check both horizontal and vertical boundaries. Lines and circles include
+    // the actor radius, polygons use the actor center and admit either winding.
+    macro_rules! probes {
+        ($($name:ident($radius:expr) {
+            $( $($trigger:expr),+ => inside [$($hit:expr),*], outside [$($miss:expr),*];)+
+        })+) => {$(
+            #[test]
+            fn $name() {
+                $(
+                    for shape in [$($trigger),+] {
+                        let groups = [(&[$($hit),*][..], true), (&[$($miss),*][..], false)];
+                        for (points, expected) in groups {
+                            for &point in points {
+                                assert_eq!(shape.touches(point, $radius), expected, "{point:?}");
+                        }
+                        }
+                    }
+                )+
             }
+        )+};
+    }
+
+    use TriggerShape::{Circle, Line, Quad, Triangle};
+    const A: Point = [0., 0., 10.];
+    const B: Point = [100., 0., 10.];
+    const C: Point = [0., 100., 10.];
+    const D: Point = [80., 60., 20.];
+    const E: Point = [20., 60., 20.];
+    probes! {
+        circular_trigger_uses_radius_and_vertical_span(5.) {
+            trigger(1, Circle { center: A, radius: 20. }, 40., None) =>
+                inside [[24., 0., 10.], [0., 0., 50.]],
+                outside [[20., 20., 10.], [25., 0., 10.], [0., 0., 51.], [0., 0., 4.]];
+        }
+        doorway_height_does_not_expand_its_horizontal_reach(42.) {
+            trigger(3001, Line([[-540., -264., 0.], [-540., -380., 0.]]), 200., None) =>
+                inside [[-499., -320., 0.]],
+                outside [
+                    [-440., -320., 0.], [-499., -440., 0.],
+                    [-499., -320., 201.], [-499., -320., -43.]
+                ];
+        }
+        area_trigger_uses_its_polygon_and_vertical_span(42.) {
+            trigger(2002, Quad([A, B, D, E]), 200., None) =>
+                inside [[50., 30., 0.]],
+                outside [[10., 59., 10.], [50., 30., 221.], [50., 30., -33.]];
+            trigger(2002, Quad([E, D, B, A]), 200., None) => inside [[50., 30., 10.]], outside [];
+        }
+        triangular_triggers_use_the_polygon_instead_of_its_bounding_box(5.) {
+            trigger(1, Triangle([A, B, C]), 50., Some([18, 0, 243])),
+            trigger(1, Triangle([C, B, A]), 50., Some([18, 0, 243])) =>
+                inside [[20., 20., 10.]],
+                outside [[80., 80., 10.], [20., 20., 61.], [20., 20., 4.]];
         }
     }
+
+    fn ramp(surface: u32, length: f32, rise: f32) -> CollisionGroup {
+        let mut group = flat_floor(surface, [0., length], [0., length], 0.);
+        for p in &mut group.vertices[2..] {
+            p[2] = rise;
+        }
+        group
+    }
+
+    fn square() -> WalkMesh {
+        WalkMesh::new(&[ramp(96, 100., 20.)]).unwrap()
+    }
+
     #[test]
     fn walking_follows_slopes_without_horizontal_drift() {
         let mesh = square();
@@ -884,36 +913,16 @@ mod tests {
     }
     #[test]
     fn walking_climbs_and_descends_a_ramp_above_an_overlapping_floor() {
-        let mut floor = flat_floor(0, [0., 200.], [-100., 300.], 0.);
-        let ramp = CollisionGroup {
-            vertices: vec![
-                [0., 0., 0.],
-                [200., 0., 0.],
-                [200., 200., 200.],
-                [0., 200., 200.],
-            ],
-            ..floor.clone()
-        };
-        let ground = floor.clone();
-        for point in &mut floor.vertices {
-            point[2] = 300.;
-        }
-        let mesh = WalkMesh::new(&[ground, ramp, floor]).unwrap();
+        let floor = |z| flat_floor(0, [0., 200.], [-100., 300.], z);
+        let mesh = WalkMesh::new(&[floor(0.), ramp(0, 200., 200.), floor(300.)]).unwrap();
         // A step down onto the lower floor can leave the ramp within the next step's reach.
+        let at = [100., 15., -50.];
         let lower = mesh
-            .resolve_player(
-                [100., 15., -50.],
-                [100., 15., -50.],
-                &mut PlayerFall::default(),
-                false,
-            )
+            .resolve_player(at, at, &mut PlayerFall::default(), false)
             .unwrap();
-        assert_eq!(lower[2], 0.);
-        assert_eq!(
-            mesh.contact_surface(&resonance_events::Actor::new(1, lower))
-                .unwrap()
-                .height,
-            0.
+        observe!("lower floor contact";
+            lower[2] => 0.;
+            mesh.contact_surface(&resonance_events::Actor::new(1, lower)).unwrap().height => 0.;
         );
         let mut position = [100., 0., 0.];
         for direction in [1., -1.] {
@@ -925,51 +934,6 @@ mod tests {
                 position = next;
             }
         }
-    }
-    #[test]
-    fn doorway_height_does_not_expand_its_horizontal_reach() {
-        let trigger = trigger(
-            3001,
-            TriggerShape::Line([[-540., -264., 0.], [-540., -380., 0.]]),
-            200.,
-            None,
-        );
-        assert!(!touches_trigger(&trigger, [-440., -320., 0.], 42.));
-        assert!(touches_trigger(&trigger, [-499., -320., 0.], 42.));
-        assert!(!touches_trigger(&trigger, [-499., -440., 0.], 42.));
-        assert!(!touches_trigger(&trigger, [-499., -320., 201.], 42.));
-        assert!(!touches_trigger(&trigger, [-499., -320., -43.], 42.));
-    }
-    #[test]
-    fn area_trigger_uses_its_polygon_and_vertical_span() {
-        let points = [
-            [0., 0., 10.],
-            [100., 0., 10.],
-            [80., 60., 20.],
-            [20., 60., 20.],
-        ];
-        let mut trigger = trigger(2002, TriggerShape::Quad(points), 200., None);
-        assert!(touches_trigger(&trigger, [50., 30., 0.], 42.));
-        assert!(!touches_trigger(&trigger, [10., 59., 10.], 42.));
-        assert!(!touches_trigger(&trigger, [50., 30., 221.], 42.));
-        assert!(!touches_trigger(&trigger, [50., 30., -33.], 42.));
-        let mut reversed = points;
-        reversed.reverse();
-        trigger.shape = TriggerShape::Quad(reversed);
-        assert!(touches_trigger(&trigger, [50., 30., 10.], 42.));
-    }
-    fn square() -> WalkMesh {
-        WalkMesh::new(&[CollisionGroup {
-            surface: 96,
-            vertices: vec![
-                [0., 0., 0.],
-                [100., 0., 0.],
-                [100., 100., 20.],
-                [0., 100., 20.],
-            ],
-            triangles: vec![[0, 1, 2], [0, 2, 3]],
-        }])
-        .unwrap()
     }
     #[test]
     fn model_contact_distance_cull_keeps_800_boundary_attached_models_and_static_floor() {
@@ -1000,12 +964,11 @@ mod tests {
         assert_eq!(culled.surface([0., 0., 801.], 1000.).unwrap().height, -10.);
         // Exercise the existing model-solid contact path with the same large
         // owner, rather than only checking the floor's triangle selection.
-        culled.solids.push(Solid {
-            owner: world.actors[&2].instance,
-            surface: 0,
-            planes: Plane::bounds([-1000., -1., -1.], [1000., 1., 1.]).to_vec(),
-            body_planes: None,
-        });
+        assert_eq!(culled.models[0].instance, world.actors[&2].instance);
+        culled.models[0].solids.push((
+            0,
+            Plane::bounds([-1000., -1., -1.], [1000., 1., 1.]).to_vec(),
+        ));
         assert!(culled.blocked([800., 0., 0.], CollisionQuery::Player, 0));
         assert!(!culled.blocked([801., 0., 0.], CollisionQuery::Player, 0));
         world.actors.get_mut(&2).unwrap().attachment = Some(Attachment {
@@ -1060,13 +1023,8 @@ mod tests {
     fn clearance_crosses_floor_seams_without_extending_edges_or_bridging_gaps() {
         for width in [50., 3000.] {
             for angle in [0_f32, 0.61, 1.57] {
-                let rotate = |[x, y, z]: [f32; 3]| {
-                    [
-                        x * angle.cos() - y * angle.sin(),
-                        x * angle.sin() + y * angle.cos(),
-                        z,
-                    ]
-                };
+                let (sin, cos) = (angle.sin(), angle.cos());
+                let rotate = |[x, y, z]: Point| [x * cos - y * sin, x * sin + y * cos, z];
                 for gap in [0.2, 2., 3.5, 8.] {
                     let floor = |low, high, z, surface| {
                         let mut floor = flat_floor(surface, [-width, width], [low, high], z);
@@ -1078,24 +1036,20 @@ mod tests {
                     let a = floor(-200., -gap * 0.5, 0., 1);
                     let b = floor(gap * 0.5, 200., 0., 2);
                     for reverse in [false, true] {
-                        let mut groups = [a.clone(), b.clone()];
-                        if reverse {
-                            for group in &mut groups {
-                                for triangle in &mut group.triangles {
-                                    triangle.reverse();
-                                }
+                        let groups = [a.clone(), b.clone()].map(|mut group| {
+                            if reverse {
+                                group.triangles.iter_mut().for_each(|t| t.reverse());
                             }
-                        }
+                            group
+                        });
                         let mesh = WalkMesh::new(&groups).unwrap();
                         for direction in [-1., 1.] {
                             let mut position = rotate([0., -60. * direction, 0.]);
-                            let delta = rotate([0., 4. * direction, 0.]);
+                            let [dx, dy, _] = rotate([0., 4. * direction, 0.]);
                             for _ in 0..30 {
-                                position =
-                                    mesh.move_by(position, [delta[0], delta[1]], 40., |_| false);
+                                position = mesh.move_by(position, [dx, dy], 40., |_| false);
                             }
-                            let along = (-position[0] * angle.sin() + position[1] * angle.cos())
-                                * direction;
+                            let along = (-position[0] * sin + position[1] * cos) * direction;
                             if gap <= MOVEMENT_SUBSTEP {
                                 assert!((along - 60.).abs() < 0.01, "{gap} {angle} {position:?}");
                                 let surface =
@@ -1106,20 +1060,19 @@ mod tests {
                                 assert!(along < 0.);
                             }
                         }
-                        assert!(
-                            mesh.ground_surface(rotate([width + 1., -100., 0.]))
-                                .is_none()
-                        );
+                        let outside = rotate([width + 1., -100., 0.]);
+                        assert!(mesh.ground_surface(outside).is_none());
                     }
+                    let center = rotate([0.; 3]);
                     if gap > FLOOR_EDGE_TOLERANCE * 2. {
                         let barrier = floor(-gap * 0.5, gap * 0.5, 0., 1 << 19);
                         let mesh = WalkMesh::new(&[a.clone(), b, barrier]).unwrap();
-                        assert!(mesh.resolve_motion(rotate([0., 0., 0.])).is_none());
+                        assert!(mesh.resolve_motion(center).is_none());
                     }
                     if gap == 2. {
                         let incline =
                             WalkMesh::new(&[a.clone(), floor(gap * 0.5, 200., 1., 2)]).unwrap();
-                        let joined = incline.resolve_motion(rotate([0., 0., 0.])).unwrap();
+                        let joined = incline.resolve_motion(center).unwrap();
                         assert!((joined[2] - 0.5).abs() < 0.01);
                         let actor = resonance_events::Actor::new(1, joined);
                         assert!(
@@ -1134,7 +1087,7 @@ mod tests {
                     ] {
                         let mesh = WalkMesh::new(&[a.clone(), b]).unwrap();
                         if gap > FLOOR_EDGE_TOLERANCE * 2. {
-                            assert!(mesh.resolve_motion(rotate([0., 0., 0.])).is_none());
+                            assert!(mesh.resolve_motion(center).is_none());
                         }
                     }
                 }
@@ -1146,20 +1099,11 @@ mod tests {
             vertices: vec![[3., -20., 0.], [3., 0., 0.], [3., 20., 0.]],
             triangles: vec![[0, 1, 2]],
         };
-        assert!(
-            WalkMesh::new(&[floor, line])
-                .unwrap()
-                .ground_surface([1.5, 0., 0.])
-                .is_none()
-        );
+        let mesh = WalkMesh::new(&[floor, line]).unwrap();
+        assert!(mesh.ground_surface([1.5, 0., 0.]).is_none());
         // A tolerance must not extend an acute corner into a long strip.
-        assert!(
-            height(
-                [[0., 0., 0.], [3000., 0., 0.], [3000., 1., 0.]],
-                [-1., 0., 0.]
-            )
-            .is_none()
-        );
+        let corner = [[0., 0., 0.], [3000., 0., 0.], [3000., 1., 0.]];
+        assert!(height(corner, [-1., 0., 0.]).is_none());
     }
     #[test]
     fn directional_clearance_preserves_small_slides_and_movement_away() {
@@ -1169,8 +1113,7 @@ mod tests {
         assert!((end[1] - 20.4).abs() < 0.001);
         assert!((end[2] - 4.08).abs() < 0.001);
         let away = mesh.move_by(end, [-4., 0.], 10., |_| false);
-        assert_eq!(away[0], 87.);
-        assert_eq!(away[1], end[1]);
+        resonance_content::observe!(away[0] => 87., away[1] => end[1]);
     }
     #[test]
     fn actor_obstacle_is_respected_during_sweep() {

@@ -1,5 +1,6 @@
 //! Two foot-contact windows per field gait cycle.
 use super::{AnimationSource, slot};
+use crate::ScriptResult;
 use crate::{Actor, AudioCommand, EventRuntime};
 
 struct Footstep {
@@ -121,7 +122,7 @@ impl EventRuntime {
             let point = self
                 .resources
                 .attachment_point(actor, node, world.tick)
-                .map_err(anyhow::Error::msg)?;
+                .runtime()?;
             let scale = if id == world.controlled_actor {
                 world.player_size.model_scale()
             } else {
@@ -140,7 +141,7 @@ impl EventRuntime {
             let attributes = actor.ground_attributes;
             world
                 .emit_footstep(attributes, position, rotation)
-                .map_err(anyhow::Error::msg)?;
+                .runtime()?;
         }
         Ok(())
     }

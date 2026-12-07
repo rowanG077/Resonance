@@ -17,14 +17,9 @@ fn set(menu: &mut Menu, key: &str, value: i32) {
 // At tick zero the last cursor image has no bob. Recover its anchor from
 // the top-right vertex, ignoring earlier trail copies and the shadow.
 fn active_cursor(draw: &Drawing<'_>) -> [f32; 2] {
-    let (_, batch) = draw
-        .batches
-        .iter()
-        .rev()
-        .find(|((_, role, _), _)| *role == DrawRole::Cursor)
-        .unwrap();
-    let [x, y, _] = batch.positions[batch.positions.len() - 3];
-    [x + 320. - 4., ((240. - y) * 448. / 480. - 8.).round()]
+    let batch = test_support::cursor(&draw.batches, None).unwrap();
+    let [x, y] = test_support::menu_point(&batch.last().unwrap().positions[1]);
+    [x - 4., (y - 8.).round()]
 }
 
 fn select(menu: &mut Menu, row: usize, panel: i32) {
@@ -40,7 +35,7 @@ fn customize_renders_modded_labels_dropdown_and_confirmation() -> Result<()> {
     use resonance_content::localization::{Language, TextLanguage};
     use resonance_content::options::Document;
     let fixture = Fixture::load()?;
-    let mut doc: Document = fixture.files.json(options::PATH)?;
+    let mut doc: Document = fixture.resources.files.json(options::PATH)?;
     doc.options.get_mut("combined_battles").unwrap().name = "Nearby Battles".into();
     doc.confirmations
         .insert("forget_artes".into(), "Forget both kinds?".into());
@@ -52,7 +47,7 @@ fn customize_renders_modded_labels_dropdown_and_confirmation() -> Result<()> {
         },
         doc,
     )?;
-    menu.install_scripts(fixture.scripts.clone())?;
+    menu.install_scripts(fixture.scripts())?;
     set(&mut menu, "fade", 0);
     // A mod label may require a font that is only available after switching.
     let languages = |id: &str, label: &str| {
@@ -85,7 +80,7 @@ fn customize_renders_modded_labels_dropdown_and_confirmation() -> Result<()> {
     drawing.preferences = Some(&transparent);
     drawing.paint_menu_test(&menu)?;
     let backing = &drawing.batches[&(2, DrawRole::Background, FONT)];
-    assert!(backing.colors.iter().all(|color| color[3] == 1.));
+    assert!(backing.colors().iter().all(|color| color[3] == 1.));
     assert!(drawing.batches.contains_key(&(3, DrawRole::Text, FONT)));
     select(&mut menu, 13, 0);
     fixture.paint(&menu)?;
@@ -105,9 +100,12 @@ fn customize_renders_modded_labels_dropdown_and_confirmation() -> Result<()> {
 fn keymap(fixture: &Fixture) -> Result<Menu> {
     let mut menu = Menu::title_customize(
         Default::default(),
-        fixture.files.json::<options::Document>(options::PATH)?,
+        fixture
+            .resources
+            .files
+            .json::<options::Document>(options::PATH)?,
     )?;
-    menu.install_scripts(fixture.scripts.clone())?;
+    menu.install_scripts(fixture.scripts())?;
     set(&mut menu, "fade", 0);
     select(&mut menu, 6, 6);
     Ok(menu)
@@ -116,30 +114,22 @@ fn keymap(fixture: &Fixture) -> Result<Menu> {
 #[test]
 #[ignore = "requires locally cooked menus; keymap navigation, capture and CPU drawing"]
 fn keymap_scrolls_all_actions_and_records_physical_controller_axes() -> Result<()> {
-    use resonance_content::input::{AxisDirection, PhysicalInput};
+    use resonance_content::input::{AxisDirection, PhysicalInput, fixture::key};
     let fixture = Fixture::load()?;
     let mut menu = keymap(&fixture)?;
     set(&mut menu, "button", StandardAction::Skit as i32);
     menu.prime_page()?;
-    menu.drafts_mut().key_capture = Some((StandardAction::Skit, Default::default()));
-    menu.capture_physical(&Default::default());
+    let capture = |menu: &mut Menu, inputs| {
+        menu.drafts_mut().key_capture = Some((StandardAction::Skit, Default::default()));
+        crate::menu_fixture::capture(menu, &inputs);
+    };
     let axis = PhysicalInput::Axis(AxisDirection::RightUp);
-    menu.capture_physical(&[axis.clone()].into());
-    menu.capture_physical(&Default::default());
+    capture(&mut menu, [axis.clone()].into());
     let inputs = menu.customize.draft.keymap.get(StandardAction::Skit);
     assert!(inputs.contains(&axis));
-    assert!(inputs.contains(&PhysicalInput::Key("KeyZ".into())));
+    assert!(inputs.contains(&key("KeyZ")));
     let before = menu.customize.draft.keymap.clone();
-    menu.drafts_mut().key_capture = Some((StandardAction::Skit, Default::default()));
-    menu.capture_physical(&Default::default());
-    menu.capture_physical(
-        &[
-            PhysicalInput::Key("KeyA".into()),
-            PhysicalInput::Key("KeyB".into()),
-        ]
-        .into(),
-    );
-    menu.capture_physical(&Default::default());
+    capture(&mut menu, [key("KeyA"), key("KeyB")].into());
     assert!(menu.notice.as_ref().unwrap().contains("Choose one"));
     assert_eq!(menu.ui.get("menu::popup_state::opacity", 0), 32);
     assert_eq!(menu.customize.draft.keymap, before);
@@ -174,11 +164,7 @@ fn keymap_scrolls_with_one_visible_cursor() -> Result<()> {
     }
     let draw = fixture.paint(&menu)?;
     assert!((68. ..=308.).contains(&active_cursor(&draw)[1]));
-    assert!(
-        draw.batches
-            .keys()
-            .any(|key| key.2 == MaterialKey::InputIcons)
-    );
+    assert!(test_support::uses(&draw.batches, InputIcons));
     set(&mut menu, "button", 19);
     set(&mut menu, "button_first", 11);
     menu.step(Default::default());
@@ -196,7 +182,7 @@ fn keymap_scrolls_with_one_visible_cursor() -> Result<()> {
         cursor_vertices, 12,
         "keymap must publish only one cursor and its shadow"
     );
-    fixture.export_drawing(&fixture.paint(&menu)?, "RESONANCE_KEYMAP_PREVIEW")?;
+    fixture.preview(&menu, "RESONANCE_KEYMAP_PREVIEW")?;
     Ok(())
 }
 
@@ -204,7 +190,7 @@ fn keymap_scrolls_with_one_visible_cursor() -> Result<()> {
 #[ignore = "requires locally cooked menu artwork and options"]
 fn scripted_customize_positions_cursors_for_editors_and_popups() -> Result<()> {
     let fixture = Fixture::load()?;
-    let doc: options::Document = fixture.files.json(options::PATH)?;
+    let doc: options::Document = fixture.resources.files.json(options::PATH)?;
     let template = Menu::title_customize(
         resonance_content::menu_data::CustomizeSettings {
             learn_elemental_artes: true,
@@ -225,18 +211,14 @@ fn scripted_customize_positions_cursors_for_editors_and_popups() -> Result<()> {
         set(&mut menu, "fade", 0);
         select(&mut menu, row, 0);
         menu.customize.draft.learn_elemental_artes = false;
-        menu.install_scripts(fixture.scripts.clone())?;
+        menu.install_scripts(fixture.scripts())?;
         menu.prime_page()?;
         test_support::press(&mut menu, buttons, 0)?;
         let draw = fixture.paint(&menu)?;
         if let Some(anchor) = expected {
             assert_eq!(active_cursor(&draw), anchor);
         } else {
-            assert!(
-                draw.batches
-                    .keys()
-                    .any(|(plane, role, _)| *plane == 3 && *role == DrawRole::Cursor)
-            );
+            assert!(test_support::cursor(&draw.batches, 3).is_some());
         }
     }
     Ok(())

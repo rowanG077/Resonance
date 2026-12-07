@@ -4,19 +4,45 @@ use crate::{
     resources::{Key as ResourceKey, Resource},
 };
 use anyhow::{Context, Result, ensure};
+use symphonia_script::schema::{AssetSchema, Graph, Shape, TypeId};
 
 pub type Key = ResourceKey<Definition>;
 
-#[symphonia_script::asset(kind, strict, omit_none)]
-pub enum Definition {
-    Effect {
-        #[asset_schema(as = "crate::media::links::Effect")]
-        file: String,
-    },
-    Voice {
-        source: speech::Source,
-        sample_rate: Option<u32>,
-    },
+pub type Definition = resonance_audio::effect::Definition<speech::Source>;
+
+/// Schema-only checks for concrete keys. A native cue number in the same
+/// generic action slot keeps its original scalar schema.
+#[derive(serde::Serialize)]
+pub(crate) struct EffectKey<T = Key>(std::marker::PhantomData<T>);
+#[derive(serde::Serialize)]
+pub(crate) struct RecordedKey;
+
+const EFFECT: &str = "game::audio::Sound";
+const RECORDED: &str = "game::audio::RecordedVoice";
+
+impl<T: AssetSchema> AssetSchema for EffectKey<T> {
+    fn register(graph: &mut Graph) -> TypeId {
+        let slot = graph.register::<T>();
+        if slot == graph.register::<Key>() {
+            graph.declare::<Self>(|graph| Shape::StringReference {
+                string: graph.register::<Key>(),
+                family: EFFECT.into(),
+            })
+        } else if slot == graph.register::<Option<Key>>() {
+            graph.register::<Option<EffectKey>>()
+        } else {
+            slot
+        }
+    }
+}
+
+impl AssetSchema for RecordedKey {
+    fn register(graph: &mut Graph) -> TypeId {
+        graph.declare::<Self>(|graph| Shape::StringReference {
+            string: graph.register::<Key>(),
+            family: RECORDED.into(),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,87 +52,31 @@ pub enum Role {
     RecordedVoice,
 }
 
-impl Definition {
-    pub fn effect_file(&self) -> Option<&str> {
-        match self {
-            Self::Effect { file } => Some(file),
-            Self::Voice { .. } => None,
-        }
-    }
-    pub fn voice(&self) -> Option<(&speech::Source, Option<u32>)> {
-        match self {
-            Self::Voice {
-                source,
-                sample_rate,
-            } => Some((source, *sample_rate)),
-            Self::Effect { .. } => None,
-        }
-    }
-    pub fn require(&self, role: Role) -> Result<()> {
+impl Role {
+    pub fn require(self, sound: &Definition) -> Result<()> {
+        let valid = match self {
+            Self::Effect => sound.is_effect(),
+            Self::ActionVoice => true,
+            Self::RecordedVoice => sound.voice().is_some(),
+        };
         crate::resources::property(
             "$[\"kind\"]",
-            (|| {
-                ensure!(
-                    match role {
-                        Role::Effect => matches!(self, Self::Effect { .. }),
-                        Role::ActionVoice => true,
-                        Role::RecordedVoice => matches!(self, Self::Voice { .. }),
-                    },
-                    "sound does not support {role:?} playback"
-                );
-                Ok(())
-            })(),
+            valid
+                .then_some(())
+                .with_context(|| format!("sound does not support {self:?} playback")),
         )
     }
 }
 
 /// Playback roles use the actual tagged definition and its contributing source.
 pub fn require_role(library: &crate::library::Library, key: &Key, role: Role) -> Result<()> {
-    library
-        .catalogue::<Definition>()?
-        .get(key)?
-        .require(role)
-        .with_context(|| {
-            let path = key.entry_path();
-            match library.provenance(&path, "$[\"kind\"]") {
-                Some(writer) => format!("sound {key}, kind supplied by {writer}"),
-                None => format!("sound {key}"),
-            }
-        })
-}
-
-/// Attribute semantic roles to the schema's actual consumer occurrences.
-pub fn require_role_at(
-    library: &crate::library::Library,
-    document: &str,
-    prefix: &str,
-    key: &Key,
-    role: Role,
-) -> Result<()> {
-    let result = require_role(library, key, role);
-    if result.is_ok() {
-        return result;
-    }
-    let paths = library.reference_properties(document, key, prefix);
-    if let [path] = paths.as_slice() {
-        return crate::resources::property(*path, result);
-    }
-    crate::resources::property(
-        prefix,
-        result.with_context(|| {
-            let writers: Vec<_> = paths
-                .iter()
-                .map(|path| match library.provenance(document, path) {
-                    Some(writer) => format!("{path} supplied by {writer}"),
-                    None => (*path).to_owned(),
-                })
-                .collect();
-            format!(
-                "{document}: sound {key} referenced at {}",
-                writers.join(", ")
-            )
-        }),
-    )
+    role.require(library.entry(key)?).with_context(|| {
+        let path = key.entry_path();
+        match library.provenance(&path, "$[\"kind\"]") {
+            Some(writer) => format!("sound {key}, kind supplied by {writer}"),
+            None => format!("sound {key}"),
+        }
+    })
 }
 
 impl Resource for Definition {
@@ -114,7 +84,8 @@ impl Resource for Definition {
 
     fn validate(&self) -> Result<()> {
         match self {
-            Self::Effect { file } => crate::media::validate_reference(file),
+            Self::Effect(wave) => crate::media::validate_reference(&wave.audio),
+            Self::Synthesized(_) | Self::Silence(_) => Ok(()),
             Self::Voice {
                 source,
                 sample_rate,
@@ -134,24 +105,24 @@ impl Resource for Definition {
 pub fn register(registry: &mut crate::resources::Registry) -> Result<()> {
     use crate::{field_audio::document, resources::Selectors};
     registry.register::<Definition>("sounds", "assets::Sound")?;
-    registry
-        .alias_checked::<Definition>("game::audio::Sound", |sound| sound.require(Role::Effect))?;
+    registry.alias_checked::<Definition>(EFFECT, |sound| Role::Effect.require(sound))?;
+    registry.alias_checked::<Definition>(RECORDED, |sound| Role::RecordedVoice.require(sound))?;
     registry.alias_checked::<Definition>("game::audio::Voice", |sound| {
-        sound.require(Role::ActionVoice)
+        Role::ActionVoice.require(sound)
     })?;
     registry.bindings::<Definition>(
         "sound",
         "sound",
         "Sound",
         document::EFFECTS,
-        Selectors::Checked(|sound| sound.require(Role::Effect)),
+        Selectors::Checked(|sound| Role::Effect.require(sound)),
     )?;
     registry.bindings::<Definition>(
         "voice",
         "voice",
         "Voice",
         document::SPEECH,
-        Selectors::Checked(|sound| sound.require(Role::RecordedVoice)),
+        Selectors::Checked(|sound| Role::RecordedVoice.require(sound)),
     )?;
     crate::field_audio::mix::register(registry)?;
     crate::battle_audio::document::register(registry)

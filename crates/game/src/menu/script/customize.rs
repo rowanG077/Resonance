@@ -149,8 +149,8 @@ menu_record! {
     }
 }
 
-fn edit(h: &Host<'_>) -> Reply<()> {
-    h.require_update()?;
+fn edit(h: &mut Host<'_>) -> Reply<()> {
+    h.updating()?;
     let s = &h.menu.customize;
     h.require_page(
         h.menu.page() == Page::Customize
@@ -201,8 +201,7 @@ fn captions<const N: usize>(
 }
 
 menu_reads! {
-    customize::draft() => |h| {
-        let menu = h.page(Page::Customize)?;
+    customize::draft() => |menu = page(Page::Customize)| {
         let s = &menu.customize;
         let [text, audio] = s.languages();
     } -> Draft {
@@ -263,8 +262,7 @@ menu_reads! {
         description: TEXT = t.insert(description)?,
         length = length as i32, language: TEXT,
     };
-    customize::labels() => |h, t| {
-        let menu = h.page(Page::Customize)?;
+    customize::labels() => |menu = page(Page::Customize), t| {
         let data = document(menu)?;
         let s = &menu.customize;
     } -> Labels {
@@ -280,8 +278,7 @@ menu_reads! {
             None => -1,
         },
     };
-    customize::controls() => |h, t| {
-        let menu = h.page(Page::Customize)?;
+    customize::controls() => |menu = page(Page::Customize), t| {
         let data = document(menu)?;
     } -> Controls {
         actions: [TEXT; StandardAction::ALL.len()] =
@@ -304,8 +301,7 @@ menu_api! {
         let (_, applied) = s.graphics_options(option_id).ok_or("invalid graphics option")?;
         choice(h.menu, option_id, applied.unwrap_or(0), &mut h.texts)?
     };
-    customize::finish(command: FINISH) => |h| {
-        h.require_update()?;
+    customize::finish(command: FINISH) => |h = updating()| {
         h.require_page(h.menu.page() == Page::Customize)?;
         let command = Finish::try_from(command);
         let s = &mut h.menu.customize;
@@ -389,18 +385,14 @@ mod tests {
             document,
         )?;
         menu.install_scripts(scripts)?;
-        menu.ui
-            .set_instance("menu::customize_state::row", row as i32);
-        menu.ui
-            .set_instance("menu::customize_state::first", row.saturating_sub(8) as i32);
+        crate::menu_fixture::customize_row(&mut menu, row);
         menu.prime_page()?;
         for _ in 0..11 {
-            assert_eq!(menu.step(Default::default()), None);
-            assert!(
-                menu.script_frame()
-                    .is_some_and(|frame| frame.managed && frame.paint.is_some())
+            observe!("draft display";
+                menu.step(Default::default()) => None;
+                menu.script_frame().is_some_and(|frame| frame.managed && frame.paint.is_some());
+                menu.ui.get("menu::customize_state::row", 0) => row as i32;
             );
-            assert_eq!(menu.ui.get("menu::customize_state::row", 0), row as i32);
         }
         Ok(menu)
     }
@@ -426,15 +418,11 @@ mod tests {
                 menu.checkpoint = Some(Checkpoint::Field(checkpoint));
                 menu.direct = false;
             }
-            tap(&mut menu, Right, Some(ServiceCue::Navigate.raw()));
+            assert_eq!(tap(&mut menu, Right), Some(ServiceCue::Navigate.raw()));
             assert_ne!(menu.customize.draft, original);
             let cancel = press(Cancel);
             assert_eq!(menu.step(cancel), Some(ServiceCue::Error.raw()));
-            let error = menu.take_failure().expect("invalid window");
-            assert!(
-                format!("{error:#}").contains("menu dimensions"),
-                "{error:#}"
-            );
+            menu.expect_fault("menu dimensions");
             assert!(!menu.customize.committed);
             if field {
                 assert_eq!(menu.party().settings.preferences, original);
@@ -455,8 +443,7 @@ mod tests {
         menu.customize.display_mode_override = Some(DisplayMode::Fullscreen);
         let original = menu.customize.draft.clone();
         assert_eq!(menu.step(press(Right)), Some(ServiceCue::Error.raw()));
-        let error = menu.take_failure().expect("invalid volume");
-        assert!(format!("{error:#}").contains("invalid customization settings"));
+        menu.expect_fault("invalid customization settings");
         assert_eq!(menu.customize.draft, original);
         assert_eq!(menu.customize.display_mode(), DisplayMode::Fullscreen);
         assert!(menu.customize.display_preview.is_none());
@@ -468,19 +455,18 @@ mod tests {
         let mut menu = editor(4)?;
         menu.customize.draft.colors.menu[0] = 252;
         let mut expected = menu.customize.draft.clone();
-        tap(&mut menu, Accept, Some(2));
-        tap(&mut menu, Down, Some(1));
-        tap(&mut menu, Right, Some(1));
+        assert_eq!(tap(&mut menu, Accept), Some(2));
+        assert_eq!(tap(&mut menu, Down), Some(1));
+        assert_eq!(tap(&mut menu, Right), Some(1));
         expected.colors.menu[0] = 255;
         assert_eq!(menu.customize.draft, expected);
 
         let mut menu = editor(5)?;
         menu.customize.draft.volumes.music = 127;
         let mut expected = menu.customize.draft.clone();
-        tap(&mut menu, Accept, Some(2));
-        tap(&mut menu, Left, None);
-        tap(&mut menu, Up, Some(1));
-        tap(&mut menu, Right, Some(1));
+        run_steps!(|key| tap(&mut menu, key);
+            [Accept => Some(2), Left => None, Up => Some(1), Right => Some(1)];
+        );
         expected.volumes.music = 120;
         expected.stereo = !expected.stereo;
         assert_eq!(menu.customize.draft, expected);
@@ -490,26 +476,23 @@ mod tests {
     #[test]
     fn settings_confirm_display_and_arte_changes_explicitly() -> anyhow::Result<()> {
         let mut menu = editor(DISPLAY_MODE_OPTION)?;
-        tap(&mut menu, Right, Some(1));
-        assert_eq!(menu.customize.display_mode(), DisplayMode::Borderless);
-        tap(&mut menu, Down, Some(1));
-        tap(&mut menu, Accept, Some(3));
-        assert_eq!(menu.customize.display_mode(), DisplayMode::Windowed);
+        run_steps!(|key| tap(&mut menu, key);
+            [Right => Some(1)] menu.customize.display_mode() => DisplayMode::Borderless;
+            [Down => Some(1), Accept => Some(3)]
+                menu.customize.display_mode() => DisplayMode::Windowed;
+        );
 
         let mut menu = editor(LEARN_ELEMENTAL_ARTES_OPTION)?;
-        tap(&mut menu, Right, Some(1));
-        tap(&mut menu, Cancel, Some(2));
-        assert_eq!(menu.ui.get("menu::customize_state::panel", 0), -1);
-        assert_eq!(menu.ui.get("menu::customize_state::yes", 1), 0);
-        tap(&mut menu, Accept, Some(2));
-        assert!(menu.customize.draft.learn_elemental_artes);
-        tap(&mut menu, Right, Some(1));
-        tap(&mut menu, Cancel, Some(2));
-        tap(&mut menu, Up, Some(1));
-        tap(&mut menu, Accept, Some(2));
-        assert!(!menu.customize.draft.learn_elemental_artes);
-        assert_eq!(menu.ui.get("menu::customize_state::closing", 0), 1);
-        assert!(menu.customize.committed);
+        run_steps!(|key| tap(&mut menu, key);
+            [Right => Some(1), Cancel => Some(2)]
+                menu.ui.get("menu::customize_state::panel", 0) => -1;
+            [] menu.ui.get("menu::customize_state::yes", 1) => 0;
+            [Accept => Some(2)] menu.customize.draft.learn_elemental_artes;
+            [Right => Some(1), Cancel => Some(2), Up => Some(1), Accept => Some(2)]
+                !menu.customize.draft.learn_elemental_artes;
+            [] menu.ui.get("menu::customize_state::closing", 0) => 1;
+            [] menu.customize.committed;
+        );
         Ok(())
     }
 }

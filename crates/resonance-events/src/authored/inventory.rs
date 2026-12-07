@@ -1,6 +1,6 @@
 //! Party inventory and learning. Asset keys carry their full identity, including a title's owner.
 use super::*;
-use crate::party::EquipmentInventoryFull;
+use crate::party::{EquipSource, EquipmentInventoryFull};
 use resonance_content::{items, session::NARIKIRI_SLOT};
 use symphonia_constants::{EquipmentSlot, TitleLookup};
 
@@ -17,17 +17,16 @@ field_types! {
     EQUIPPED_ITEM: party::EquippedItem = enum { Empty = 0, Item(ITEM) = 1 }
 }
 
-enum EquipmentChange {
-    Equip(items::Key),
-    Unequip(usize),
-}
-
 // The imported calls discard the transaction result. Authored scripts can branch
 // on a refused swap while missing definitions still fail the event.
 fn change_equipment(
     host: &mut NativeHost<'_>,
     character: &NativeValue,
-    change: EquipmentChange,
+    change: impl FnOnce(
+        &mut crate::party::Party,
+        &resonance_content::session::SessionData,
+        usize,
+    ) -> anyhow::Result<bool>,
 ) -> Reply {
     let data = host
         .resources
@@ -37,17 +36,7 @@ fn change_equipment(
     let character = host.character(character)?;
     let party = host.party_mut()?;
     let member = party.member_index(&character)?;
-    let (slot, item) = match &change {
-        EquipmentChange::Equip(key) => {
-            let Some(kind) = data.items.get(key).ok_or("unknown item")?.equipment_kind else {
-                return answer(0);
-            };
-            let slot = party.members[member].preferred_equipment_slot(kind);
-            (slot, Some(key))
-        }
-        EquipmentChange::Unequip(slot) => (*slot, None),
-    };
-    let changed = match party.equip_slot(data, member, slot, item) {
+    let changed = match change(party, data, member) {
         Ok(changed) => changed,
         Err(error) if error.is::<EquipmentInventoryFull>() => false,
         Err(error) => return Err(error.to_string()),
@@ -69,7 +58,7 @@ fn item_limit(host: &NativeHost<'_>, key: &items::Key) -> Result<u8, String> {
         .ok_or("item definitions missing")?;
     Ok(host
         .active_party()?
-        .item_limit(data.items.get(key).ok_or("unknown item")?))
+        .item_limit(data.rules.items.get(key).ok_or("unknown item")?))
 }
 
 // The scenario primitive clamps. A typed transaction must move the entire quantity.
@@ -84,7 +73,7 @@ fn transfer_item(
         return Err("item count must be positive".into());
     }
     let item = host.resources.item(&args[0])?;
-    let stock = host.active_party()?.items.get(&item).copied().unwrap_or(0);
+    let stock = host.active_party()?.item_count(&item);
     let available = if give {
         item_limit(host, &item)?.saturating_sub(stock)
     } else {
@@ -126,10 +115,13 @@ field_api! {
 
     party::equip_item(character: CHARACTER, item: ITEM) -> Bool => |h, a, _| {
         let item = h.resources.item(&a[1])?;
-        change_equipment(h, &a[0], EquipmentChange::Equip(item))
+        change_equipment(h, &a[0], |party, data, member| {
+            party.equip(data, member, &item, EquipSource::Authored)
+        })
     };
     party::unequip_item(character: CHARACTER, slot: SLOT) -> Bool => |h, a, _| {
-        change_equipment(h, &a[0], EquipmentChange::Unequip(a[1].as_scalar()? as usize))
+        let slot = a[1].as_scalar()? as usize;
+        change_equipment(h, &a[0], |party, data, member| party.equip_slot(data, member, slot, None))
     };
     party::equipped_item(character: CHARACTER, slot: SLOT) -> EQUIPPED_ITEM => |h, a, _| {
         let slot = a[1].as_scalar()? as usize;

@@ -1,14 +1,18 @@
 //! Bind prepared normal attacks and player movement before battle entry.
 use super::model::MotionRole;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use resonance_battle::{
     ArteFamily, ControlDefinition, ControlMotions, PreparedTechnique, TechniqueCapabilities,
     TechniqueId, TechniqueTarget,
 };
-use resonance_content::{battle_profile::ProfileBody, characters::Key as CharacterKey};
+use resonance_content::requirements;
+use resonance_content::{
+    battle_rules::{Character, Normal},
+    characters::Key as CharacterKey,
+};
 
 /// Bind player locomotion, using the walk clip when a rig has no separate run clip.
-pub fn motions(model: Option<&resonance_battle::ModelDefinition>) -> Option<ControlMotions> {
+fn motions(model: Option<&resonance_battle::ModelDefinition>) -> Option<ControlMotions> {
     let motion = |clip| super::model::common_motion(model, clip);
     Some(ControlMotions {
         walk: motion(MotionRole::Walk)?,
@@ -18,18 +22,30 @@ pub fn motions(model: Option<&resonance_battle::ModelDefinition>) -> Option<Cont
     })
 }
 
+/// Bind directions in native role order so continuations and selectors share a table.
 pub fn party(
-    profile: &ProfileBody,
-    normals: [resonance_battle::NormalControl; 7],
-    motions: Option<ControlMotions>,
-) -> ControlDefinition {
-    ControlDefinition {
-        normals,
+    member: &Character,
+    model: Option<&resonance_battle::ModelDefinition>,
+    mut bind: impl FnMut(&Normal, resonance_battle::NormalAttack) -> Result<resonance_battle::ActionKey>,
+) -> Result<std::sync::Arc<ControlDefinition>> {
+    let mut normals = Vec::with_capacity(resonance_battle::NormalAttack::ALL.len());
+    for role in resonance_battle::NormalAttack::ALL {
+        let normal = &member.normal_attacks[&role];
+        normals.push(resonance_battle::NormalControl::bind(
+            normal,
+            bind(normal, role)?,
+        ));
+    }
+    let profile = &member.profile.body;
+    Ok(std::sync::Arc::new(ControlDefinition {
+        normals: normals
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("invalid normal count"))?,
         walk_speed: profile.walk_speed,
         run_speed: profile.run_speed,
         turn_ticks: profile.turn_ticks,
-        motions,
-    }
+        motions: motions(model),
+    }))
 }
 
 /// Technique metadata shared by player control, companion policy, learning and commands.
@@ -48,9 +64,8 @@ pub fn techniques(
         };
         let descriptor = catalogue.definition(key)?;
         let mut capabilities = descriptor.capabilities;
-        ensure!(
-            capabilities.target != TechniqueTarget::Unavailable,
-            "technique target is unavailable"
+        requirements!("technique target is unavailable" =>
+            capabilities.target != TechniqueTarget::Unavailable
         );
         let (maximum, ai_range) = if guard == Some(key) {
             capabilities = TechniqueCapabilities {
@@ -63,10 +78,7 @@ pub fn techniques(
             (0., [0.; 2])
         } else {
             let maximum = descriptor.action_range;
-            ensure!(
-                maximum.is_finite() && maximum > 0.,
-                "invalid technique range"
-            );
+            requirements!("invalid technique range" => maximum.is_finite(), maximum > 0.);
             let ai = match capabilities {
                 TechniqueCapabilities {
                     spell: false,
@@ -88,9 +100,8 @@ pub fn techniques(
             element: descriptor.element,
         });
     }
-    ensure!(
-        techniques.len() == actions.len(),
-        "prepared technique has no character catalogue entry"
+    requirements!("prepared technique has no character catalogue entry" =>
+        techniques.len() == actions.len()
     );
     Ok(techniques)
 }

@@ -1,6 +1,7 @@
 //! One isolated ordinary visit, cached until its source or latched input changes.
 use super::*;
 use crate::field_view::prediction::{Endpoint as CachedScene, Key, Prediction};
+use resonance_events::{Fork, OperationFork};
 
 #[derive(Default)]
 pub(crate) struct Endpoint {
@@ -42,7 +43,6 @@ pub(super) fn update(
     if prediction.alpha <= 0.
         || scene.completed.is_some()
         || scene.sim.candidate.is_none()
-        || scene.frame.is_none()
         || !scene.sim.lifecycle.prediction_available()
     {
         return;
@@ -58,13 +58,10 @@ pub(super) fn update(
         last_page,
         voice_busy,
     };
-    prediction.predict(key, || {
+    prediction.predict(key, |sources| {
         let _timer = crate::performance::smoothing_profile::Timer::start(0);
-        let (endpoint, sources) = predict(scene, &input, last_page, voice_busy)?;
-        Ok(match endpoint {
-            Some(endpoint) => CachedScene::Battle(endpoint, sources),
-            None => CachedScene::Hold(sources),
-        })
+        Ok(predict(scene, &input, last_page, voice_busy, sources)?
+            .map_or(CachedScene::Hold, CachedScene::Battle))
     });
 }
 
@@ -73,13 +70,13 @@ pub(super) fn predict(
     input: &input::Frame,
     last_page: bool,
     voice_busy: resonance_battle::ActorSet,
-) -> Result<(Option<Endpoint>, resonance_events::OperationFork)> {
-    let mut sources = resonance_events::OperationFork::default();
+    sources: &mut OperationFork,
+) -> Result<Option<Endpoint>> {
     let source = &scene.sim;
     let had_event = source.lifecycle.event().is_some();
     let mut sim = Simulation {
         core: source.core.clone(),
-        lifecycle: source.lifecycle.fork_for_prediction(&mut sources),
+        lifecycle: source.lifecycle.fork(sources),
         candidate: source.candidate.clone(),
         feedback: source.feedback.clone(),
         effects: source.effects.clone(),
@@ -88,7 +85,7 @@ pub(super) fn predict(
     };
     let mut frame = sim.step(
         input,
-        scene.frame.as_ref(),
+        &scene.frame,
         &mut Presentation { last_page },
         voice_busy,
     )?;
@@ -97,7 +94,7 @@ pub(super) fn predict(
         .context("battle result candidate was already consumed")?;
     let lifecycle = sim.lifecycle;
     if frame.outcome.is_some() || lifecycle.event().is_some() != had_event {
-        return Ok((None, sources));
+        return Ok(None);
     }
     if lifecycle.event().is_none() {
         let paused = frame.clock.feedback_paused();
@@ -108,8 +105,8 @@ pub(super) fn predict(
         battle::command::{InputKind, View},
         menu::Page,
     };
-    let menu = (lifecycle.command_input_kind() == InputKind::SharedMenu)
-        .then(|| lifecycle.command_frame())
+    let menu = (lifecycle.commands().input_kind() == InputKind::SharedMenu)
+        .then(|| lifecycle.commands().frame())
         .flatten()
         .filter(|command| {
             // Equipment previews borrow the current actor's committed loadout.
@@ -122,19 +119,16 @@ pub(super) fn predict(
                         .and_then(|current| current.editor_character())
         });
     let editor = match menu.as_ref().map(|command| &command.view) {
-        Some(View::Inventory(_)) => candidate.command_script().cloned(),
+        Some(View::Inventory(..)) => candidate.command_script().cloned(),
         Some(View::Editor(_)) => candidate.editor_frame().cloned(),
         _ => None,
     };
-    Ok((
-        Some(Endpoint {
-            menu: menu.map(Box::new),
-            editor: editor.map(Box::new),
-            event: lifecycle.into_event().map(Box::new),
-            cover: scene_cover(&frame).or_else(|| sim.core.transition().cloned()),
-            frame,
-            particles: sim.particles,
-        }),
-        sources,
-    ))
+    Ok(Some(Endpoint {
+        menu: menu.map(Box::new),
+        editor: editor.map(Box::new),
+        event: lifecycle.into_event().map(Box::new),
+        cover: scene_cover(&frame).or_else(|| sim.core.transition().cloned()),
+        frame,
+        particles: sim.particles,
+    }))
 }

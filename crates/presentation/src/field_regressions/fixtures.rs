@@ -1,6 +1,6 @@
 //! Each setup lists only what changes from the ordinary travelling party.
 use crate::field_test::Scene;
-use crate::test_support::installed_assets;
+use crate::test_support::Install;
 use anyhow::{Context, Result};
 use resonance_events::{PersistentState, ResourceLibrary, ring::SorcerersRing};
 use resonance_game::field::{FieldEntry, FieldSession};
@@ -130,14 +130,17 @@ impl StoryFixture {
         map: u32,
         configure: impl FnOnce(&mut FieldEntry) -> Result<()>,
     ) -> Result<Scene> {
-        Scene::story(&installed_assets()?, map, self.story, |entry| {
+        let package = Install::new()?.field(map)?;
+        self.prepared(&package, configure)
+    }
+    pub(super) fn prepared(
+        self,
+        package: &crate::new_game::FieldPackage,
+        configure: impl FnOnce(&mut FieldEntry) -> Result<()>,
+    ) -> Result<Scene> {
+        package.story(self.story, |entry, namespace| {
             entry.position = self.position;
             entry.heading = self.heading;
-            let namespace = entry
-                .data
-                .as_ref()
-                .and_then(|d| d.namespace.as_ref())
-                .context("fixture namespace missing")?;
             let state = &mut entry.persistent;
             let party = state.party.as_mut().unwrap();
             party.formation = self

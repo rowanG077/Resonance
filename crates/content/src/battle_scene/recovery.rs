@@ -1,6 +1,6 @@
 //! Stored-scene benefits may accompany an attack or stand alone.
 use super::PatternOrigin;
-use crate::battle_conditions::Condition;
+use crate::battle_conditions::{Buff, Condition, Cure};
 
 #[symphonia_script::asset(kind, strict, Copy, PartialEq)]
 pub enum RecoveryTargets {
@@ -59,6 +59,18 @@ pub struct Recovery {
 
 #[symphonia_script::asset(kind, strict, omit_none, Copy, PartialEq)]
 pub enum RecoveryBenefit {
+    /// An inspection binds its common effects before the recipient visit.
+    #[serde(skip)]
+    Scan {
+        location: bool,
+    },
+    /// The same status scopes and buffs apply to item effects.
+    Cure {
+        scope: Cure,
+    },
+    Grant {
+        buff: Buff,
+    },
     Hp {
         percent: u8,
         #[serde(default = "crate::defaults::enabled")]
@@ -80,11 +92,6 @@ pub enum RecoveryBenefit {
         percent: u8,
         updates: u16,
     },
-    /// Prevent enemy hit contacts without changing the recipient's action clock.
-    Invulnerable {
-        duration: u16,
-    },
-    CureAll,
     Resurrect {
         percent: u8,
     },
@@ -96,21 +103,7 @@ pub enum RecoveryBenefit {
     Revive {
         fallen_hp: u8,
     },
-    /// Multiplies physical attack and defense after ordinary stat changes.
-    PhysicalBoost {
-        percent: u8,
-        duration: u16,
-    },
     ReviveByDistance(DistanceRecovery),
-    /// Clear ailments and temporary item boosts while preserving blessings.
-    Cleanse,
-    Cure {
-        magical: bool,
-    },
-    Barrier {
-        magical: bool,
-        duration: u16,
-    },
     Stat {
         condition: Condition,
         percent: u8,
@@ -126,21 +119,35 @@ pub enum RecoveryBenefit {
     },
 }
 
+impl From<Cure> for RecoveryBenefit {
+    fn from(scope: Cure) -> Self {
+        Self::Cure { scope }
+    }
+}
+impl From<Buff> for RecoveryBenefit {
+    fn from(buff: Buff) -> Self {
+        Self::Grant { buff }
+    }
+}
+
 impl RecoveryBenefit {
     /// Prepared battle spells and authored releases share these limits.
     pub fn invalid_reason(self) -> Option<&'static str> {
         use Condition::{AttackUp, DefenseUp, LongChant, MagicAttackUp, ShortChant};
         Some(match self {
             Self::Stop { duration: 0 }
-            | Self::Invulnerable { duration: 0 }
-            | Self::PhysicalBoost { duration: 0, .. }
+            | Self::Grant {
+                buff: Buff::Invulnerable { duration: 0 } | Buff::PhysicalBoost { duration: 0, .. },
+            }
             | Self::DefenseDown {
                 duration: Some(0), ..
             }
             | Self::Stat {
                 duration: Some(0), ..
             } => "benefit duration must be positive",
-            Self::PhysicalBoost { percent: 0, .. }
+            Self::Grant {
+                buff: Buff::PhysicalBoost { percent: 0, .. },
+            }
             | Self::HpByDistance { percent: 0, .. }
             | Self::Stat { percent: 0, .. } => "benefit percent must be positive",
             Self::ReviveByDistance(DistanceRecovery {

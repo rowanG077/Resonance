@@ -19,7 +19,7 @@ pub struct Model {
     pub attachment_nodes: BTreeMap<u8, String>,
     /// Layers with their own motion clock and rig; all others use the first layer.
     pub independent_layers: BTreeSet<u16>,
-    #[serde(flatten, with = "crate::model_parts::layers")]
+    #[required]
     pub layers: Vec<crate::model_preview::PreviewPart>,
 }
 
@@ -74,23 +74,10 @@ impl Model {
 }
 
 #[symphonia_script::asset(sparse(trails, uv_animation), strict)]
-pub struct Equipment {
-    pub kind: EquipmentKind,
-    pub parts: BTreeMap<u8, Model>,
-    pub trails: BTreeMap<u8, TrailDefinition>,
-    pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
-}
-
-#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
-pub enum EquipmentKind {
-    Weapon,
-    Shield,
-}
-
-#[symphonia_script::asset(sparse(trails, uv_animation), strict)]
-pub struct WeaponDefinition {
-    pub parts: BTreeMap<u8, Model>,
-    pub trails: BTreeMap<u8, TrailDefinition>,
+#[serde(bound(deserialize = "M: Deserialize<'de>, T: Deserialize<'de>"))]
+pub struct WeaponDefinition<M = Model, T = TrailDefinition> {
+    pub parts: BTreeMap<u8, M>,
+    pub trails: BTreeMap<u8, T>,
     pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
 }
 
@@ -100,16 +87,6 @@ impl crate::resources::Resource for WeaponDefinition {
     const FAMILY: &'static str = "equipment_model";
     const ROOT: &'static str = "meshes/equipment";
     const ENTRY: &'static str = "equipment.jsonc";
-}
-
-impl From<Equipment> for WeaponDefinition {
-    fn from(equipment: Equipment) -> Self {
-        Self {
-            parts: equipment.parts,
-            trails: equipment.trails,
-            uv_animation: equipment.uv_animation,
-        }
-    }
 }
 
 /// Capture the actual selected model. Item emptiness and physical equipment kind
@@ -205,11 +182,11 @@ impl<'a> ModelLoader<'a> {
         let mut sources = crate::MotionSources::new();
         let mut motions = Vec::with_capacity(part.clips.len());
         for clip in &part.clips {
-            ensure!(
-                slots.insert((clip.animation_resource, clip.resource_slot)),
-                "duplicate battle motion slot in {path}"
-            );
-            ensure!(!cancelled(), "battle motion preparation cancelled");
+            requirements! {
+                "duplicate battle motion slot in {path}" =>
+                    slots.insert((clip.animation_resource, clip.resource_slot));
+                "battle motion preparation cancelled" => !cancelled();
+            }
             let bound = clip
                 .capture(self.snapshot.reader(&cancelled))
                 .and_then(|input| clip.bind_captured(input, &part.bone_names, &mut sources));
@@ -260,14 +237,14 @@ pub fn prepare_part(
     Ok(())
 }
 
-#[symphonia_script::asset(sparse(attachment_nodes, animations, null_motions), omit_none, strict)]
-pub struct PartyDefinition {
-    pub attachment_nodes: BTreeMap<u8, String>,
-    #[serde(flatten, with = "crate::model_parts")]
+#[symphonia_script::asset(sparse(null_motions), omit_none, strict)]
+#[serde(bound(deserialize = "B: Deserialize<'de> + Default, W: Deserialize<'de>"))]
+pub struct PartyDefinition<B = BTreeMap<u8, String>, W = crate::field::document::ModelKey> {
+    #[serde(default, rename = "attachment_nodes")]
+    pub body: B,
     pub parts: Vec<crate::ScenePart>,
-    pub animations: Vec<PartAnimations>,
     pub null_motions: BTreeSet<u16>,
-    pub wings: Option<crate::field::document::ModelKey>,
+    pub wings: Option<W>,
     pub weapon_prop: Option<WeaponProp>,
     pub victory: crate::battle_victory::document::Selection,
 }
@@ -290,9 +267,8 @@ impl crate::resources::Resource for PartyDefinition {
 
     fn validate(&self) -> Result<()> {
         if let Some(prop) = &self.weapon_prop {
-            ensure!(
-                prop.minimum_game_clears <= 100,
-                "invalid costume weapon prop clear count"
+            requirements!("invalid costume weapon prop clear count" =>
+                prop.minimum_game_clears <= 100
             );
         }
         ensure!(
@@ -306,93 +282,34 @@ impl crate::resources::Resource for PartyDefinition {
     }
 }
 
-/// A costume's body and outline normally share their complete clip bindings.
-/// Keep one declaration with explicit targets; independent parts keep their own
-/// group. No inheritance, lookup file or recursive reference is needed.
-#[symphonia_script::asset(strict)]
-pub struct PartAnimations {
-    pub parts: Vec<usize>,
-    #[serde(with = "crate::scene_clips")]
-    pub clips: Vec<crate::SceneClip>,
-}
-
-impl PartyDefinition {
-    pub fn take_model_parts(&mut self) -> Result<Vec<crate::ScenePart>> {
-        ensure!(
-            self.parts.iter().all(|part| part.clips.is_empty()),
-            "party clips belong in the costume's animations section"
-        );
-        let mut parts = std::mem::take(&mut self.parts);
-        let mut assigned = BTreeSet::new();
-        for group in &self.animations {
-            ensure!(
-                !group.parts.is_empty(),
-                "party animation group has no target parts"
-            );
-            for &index in &group.parts {
-                ensure!(
-                    assigned.insert(index),
-                    "party part {index} has multiple animation groups"
-                );
-                let part = parts
-                    .get_mut(index)
-                    .with_context(|| format!("missing party animation part {index}"))?;
-                part.clips = group.clips.clone();
-            }
-        }
-        Ok(parts)
-    }
-}
-
-/// Group complete equal binding lists after their paths have been published.
-pub fn take_part_animations(parts: &mut [crate::ScenePart]) -> Vec<PartAnimations> {
-    let mut groups = Vec::<PartAnimations>::new();
-    for (index, part) in parts.iter_mut().enumerate() {
-        let clips = std::mem::take(&mut part.clips);
-        if clips.is_empty() {
-            continue;
-        }
-        if let Some(group) = groups.iter_mut().find(|group| group.clips == clips) {
-            group.parts.push(index);
-        } else {
-            groups.push(PartAnimations {
-                parts: vec![index],
-                clips,
-            });
-        }
-    }
-    groups
-}
-
 pub fn capture_party(
     snapshot: &mut Snapshot,
     key: &PartyKey,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
-) -> Result<(crate::battle_victory::document::Selection, Party)> {
+) -> Result<Party> {
     ensure!(!cancelled(), "party preparation cancelled");
     let path = key.entry_path();
-    let mut definition = snapshot.capture_resource(key)?;
+    let definition = snapshot.capture_resource(key)?;
     crate::library::validate_path(&definition.victory.file)?;
     ensure!(
         !definition.victory.costume.is_empty(),
         "empty victory costume in {path}"
     );
-    let mut parts = definition.take_model_parts()?;
+    let mut parts = definition.parts;
     ensure!(!parts.is_empty(), "party has no model parts in {path}");
     let mut loader = ModelLoader::new(snapshot, diagnostics, cancelled);
     loader.parts(&path, &mut parts)?;
     let body = Rig::from_glb(
         &loader.snapshot.read(&parts[0].mesh, ASSET_LIMIT)?,
-        &definition.attachment_nodes,
+        &definition.body,
     )
     .with_context(|| path.clone())?;
-    ensure!(
+    requirements!("party motion is both empty and populated in {path}" =>
         parts
             .iter()
             .flat_map(|part| &part.clips)
-            .all(|clip| !definition.null_motions.contains(&clip.resource_slot)),
-        "party motion is both empty and populated in {path}"
+            .all(|clip| !definition.null_motions.contains(&clip.resource_slot))
     );
     let wings = if let Some(key) = &definition.wings {
         let path = key.entry_path();
@@ -409,13 +326,13 @@ pub fn capture_party(
     } else {
         None
     };
-    let party = Party {
+    ensure!(!cancelled(), "party preparation cancelled");
+    Ok(Party {
+        victory: definition.victory,
         body,
         parts,
         wings,
         null_motions: definition.null_motions,
         weapon_prop: definition.weapon_prop,
-    };
-    ensure!(!cancelled(), "party preparation cancelled");
-    Ok((definition.victory, party))
+    })
 }

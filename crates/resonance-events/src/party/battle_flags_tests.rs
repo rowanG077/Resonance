@@ -1,34 +1,18 @@
 //! Battle-flag instruction dispatch and persistence, without assets or devices.
-use super::tests::{data, native_runtime, roster};
-use crate::bytecode::{native, scenario};
+use super::tests::{data, roster};
+use crate::scene::{Timeline, fixture, scene};
 use crate::{EventRuntime, GameWorld, SavedProgress};
-use std::sync::Arc;
-use symphonia_script::{NativeCall, Width};
+use symphonia_script::Width;
 
 fn runtime(world: GameWorld, calls: &[(i32, i32)], wait: bool) -> EventRuntime {
-    let mut code = Vec::new();
-    if wait {
-        native(&mut code, NativeCall::YieldCommand, &[0, 1]);
+    scene! {
+        from world;
+        using fixture::resources(data());
+        main: when(wait; YieldCommand(0, 1)),
+            repeat((index, &(selector, value)) in calls.iter().enumerate();
+                ConfigureBattleRules(selector, value), save_result(0x100 + index as u16 * 4));
+        registry: &[];
     }
-    for (index, &(selector, value)) in calls.iter().enumerate() {
-        native(
-            &mut code,
-            NativeCall::ConfigureBattleRules,
-            &[selector, value],
-        );
-        // Copy the actual immediate result register to a distinct saved global.
-        code.extend([
-            0x3000,
-            0x1200,
-            0x100 + index as u16 * 4,
-            0x1200,
-            0x20,
-            0x3010,
-            0x3000,
-        ]);
-    }
-    code.push(0x20ff);
-    native_runtime(Arc::new(data()), world, scenario(&code, &[]))
 }
 
 fn world(flags: u16) -> GameWorld {
@@ -48,18 +32,9 @@ fn battle_flags_exchange_supported_values_and_return_previous_value() {
     let gameplay = world.gameplay_random;
     let events = runtime(world, &[(0, 0), (0, 8), (0, 0)], false);
     for (index, old) in [8, 0, 8].into_iter().enumerate() {
-        assert_eq!(
-            events
-                .memory()
-                .read(0x100 + index as u16 * 4, Width::S32)
-                .unwrap(),
-            old
-        );
+        assert_eq!(events.scalar(0x100 + index as u16 * 4), old);
     }
-    assert_eq!(
-        events.world.party.as_ref().unwrap().battle_rules.modifiers,
-        0
-    );
+    assert_eq!(events.party().battle_rules.modifiers, 0);
     assert_eq!(events.world.random_state, random);
     assert_eq!(events.world.gameplay_random, gameplay);
 }
@@ -90,7 +65,7 @@ fn battle_flags_reject_unsupported_inputs_atomically() {
             }),
             "{error}"
         );
-        assert_eq!(events.world.party.as_ref().unwrap().battle_rules, before);
+        assert_eq!(events.party().battle_rules, before);
         assert_eq!(events.world.random_state, random);
         assert_eq!(events.world.gameplay_random, gameplay);
     }

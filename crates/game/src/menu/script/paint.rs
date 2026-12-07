@@ -1,11 +1,10 @@
 //! A paint pass starts from scratch with a snapshot of script state,
 //! read-only gameplay queries and the drawing primitives below.
-use super::{Assets, Draw, Reply, ScriptResult, equip, painting, painting::Surface, read};
-use super::{QueryCache, Service, ServiceView, tech, ui};
-use crate::menu::stats::Projection;
-use crate::menu::{Menu, Page, equipment, techniques};
-use anyhow::{Context, Result, ensure};
-use resonance_content::{library::Library, menu_data::MenuData, session::SessionData};
+use super::QueryCache;
+use super::{Assets, Draw, Reply, ScriptResult, painting, painting::Surface};
+use anyhow::{Context, Result};
+use resonance_content::library::Library;
+use resonance_content::requirements;
 use std::{collections::BTreeMap, fmt::Write, sync::Arc};
 use symphonia_script::vm::{
     AuthoredBindings as NativeBindings, Host as VmHost, Memory, NativeResult, RunEvent, Vm,
@@ -19,6 +18,9 @@ use symphonia_script::{
     stdlib::{TEXT, TextStore},
 };
 
+pub(super) mod read;
+mod scene;
+pub use scene::{BattlePage, MenuScene};
 pub mod art;
 pub mod query;
 
@@ -57,23 +59,18 @@ pub trait Canvas: query::View {
         None
     }
 
-    scene_data!(canvas);
-
+    fn scene(&self) -> MenuScene<'_> {
+        MenuScene::Empty
+    }
     fn library(&self) -> Option<&Library> {
         None
     }
-    fn experience(&self) -> &[u32] {
-        self.session().map_or(&[], |s| s.experience.as_slice())
+    fn font(&self) -> Option<&resonance_content::font::BitmapFont> {
+        None
     }
-    fn session(&self) -> Result<&SessionData> {
-        let resources = self.menu()?.resources.as_ref().context("no session")?;
-        Ok(&resources.session)
+    fn art(&self) -> Option<&resonance_content::menu::MenuArt> {
+        None
     }
-    /// Committed stats and equipped slots can be read even when Equip is locked.
-    fn equipment(&self, _require_access: bool) -> Result<equipment::Page<'_>> {
-        anyhow::bail!("equipment is unavailable on this canvas")
-    }
-
     fn draw(&mut self, command: Draw) -> Result<()> {
         anyhow::bail!("unsupported menu command {command:?}")
     }
@@ -119,10 +116,6 @@ impl painting::Surface for Painter<'_> {
         self.canvas.draw(command).script()?;
         Ok(super::DONE)
     }
-}
-
-impl read::Read for Painter<'_> {
-    scene_data!(painter);
 }
 
 impl Painter<'_> {
@@ -256,10 +249,7 @@ pub(super) fn run_with_ui(
             }
             anyhow::Error::msg(message)
         })?;
-    ensure!(
-        outcome.event == RunEvent::Halted,
-        "menu paint cannot suspend"
-    );
+    requirements!("menu paint cannot suspend" => outcome.event == RunEvent::Halted);
     Ok(())
 }
 
@@ -268,6 +258,9 @@ pub(super) mod tests {
     use super::super::catalog::tests::{expect_error, library, main_screen, prepare};
     use super::*;
     use std::collections::BTreeMap;
+
+    const PAINT_ONCE: &str =
+        "script menu; pub task run() { game::page::paint(); await game::ui::next_tick(); }";
 
     fn run(program: Arc<Program>, canvas: &mut dyn Canvas) -> Result<()> {
         run_with_ui(
@@ -281,11 +274,8 @@ pub(super) mod tests {
 
     fn compile(source: String) -> Result<Arc<Program>> {
         let sources = BTreeMap::from([("fixture".to_owned(), source)]);
-        let compiled = symphonia_script_compiler::compile_menu_painter(
-            "fixture",
-            &sources,
-            &native_declarations(),
-        )?;
+        let compiled = symphonia_script_compiler::Target::Painter(&native_declarations())
+            .compile("fixture", &sources)?;
         Ok(Arc::new(compiled.program))
     }
 
@@ -324,18 +314,11 @@ pub(super) mod tests {
 
     #[test]
     fn declared_items_and_links_survive_frame_replay_without_a_live_menu() -> Result<()> {
-        let files = [
-            (
-                "menus/main/screen.jsonc",
-                r#"{"module":"screen","paint":"background"}"#,
-            ),
-            (
-                "scripts/screen.sym",
-                "script menu; pub task run() { game::page::paint(); await game::ui::next_tick(); }",
-            ),
-            (
-                "scripts/background.sym",
-                r#"script menu;
+        let files = menu_pack! {
+            screen "main" => "screen", "background";
+            script "screen" =>
+                PAINT_ONCE;
+            script "background" => r#"script menu;
                 use game::items::Item;
                 asset Apple: Item = "items/apple";
                 asset Orange: Item = "items/orange";
@@ -346,15 +329,12 @@ pub(super) mod tests {
                         && is_apple(Apple) && !is_apple(Orange) {
                         game::paint::cursor(1.0,1.0,game::paint::Cursor::Animated);
                     }
-                }"#,
-            ),
-            (
-                "menus/notes/screen.jsonc",
-                r#"{"module":"screen","entries":{"menus/main":{"label":"Notes","order":1}}}"#,
-            ),
-            ("items/apple/item.jsonc", r#"{"category":"gel"}"#),
-            ("items/orange/item.jsonc", r#"{"category":"gel"}"#),
-        ];
+                }"#;
+            manifest "notes" =>
+                r#"{"module":"screen","entries":{"menus/main":{"label":"Notes","order":1}}}"#;
+            file "items/apple/item.jsonc" => r#"{"category":"gel"}"#;
+            file "items/orange/item.jsonc" => r#"{"category":"gel"}"#;
+        };
         expect_error(
             prepare(&library(&files[..files.len() - 1])?),
             &["items/orange"],
@@ -376,8 +356,8 @@ pub(super) mod tests {
         struct Browser<'a>(&'a Menu);
         impl query::View for Browser<'_> {}
         impl Canvas for Browser<'_> {
-            fn menu(&self) -> Result<&Menu> {
-                Ok(self.0)
+            fn scene(&self) -> MenuScene<'_> {
+                MenuScene::Menu(self.0)
             }
         }
         for read in [
@@ -388,22 +368,15 @@ pub(super) mod tests {
             let probe = format!(
                 "script menu; use game::paint::Texture; use game::paint::Portrait; pub task run() {{ {read} }}"
             );
-            let catalog = Catalog::stock_overlay(&[
-                (
-                    "scripts/menu/load.sym",
+            let catalog = Catalog::stock_overlay(&menu_pack! {
+                script "menu/load" =>
                     r#"script menu; use game::ui; asset Child: ui::Screen = "menus/child";
-                pub task run() { let result = await ui::push(Child); }"#,
-                ),
-                (
-                    "menus/child/screen.jsonc",
-                    r#"{"module":"child","paint":"probe"}"#,
-                ),
-                (
-                    "scripts/child.sym",
-                    "script menu; pub task run() { game::page::paint(); await game::ui::next_tick(); }",
-                ),
-                ("scripts/probe.sym", &probe),
-            ])?;
+                pub task run() { let result = await ui::push(Child); }"#;
+                screen "child" => "child", "probe";
+                script "child" =>
+                    PAINT_ONCE;
+                script "probe" => &probe;
+            })?;
             let mut menu = Menu::new(Page::Slots(Mode::Load), None, false);
             menu.install_scripts(Arc::new(catalog))?;
             assert_eq!(menu.take_command(), Some(crate::menu::Command::ReadSlots));
@@ -555,14 +528,11 @@ pub(super) mod tests {
     #[test]
     fn bounds_both_script_and_canvas_work() -> Result<()> {
         let mut probe = Probe::default();
-        for (body, reason) in [
-            ("while true {}", "instruction budget"),
-            (
-                "while true { paint::cursor(1.0,1.0,paint::Cursor::Animated); }",
-                "paint call budget",
-            ),
-        ] {
+        script_faults! { |body, reason| {
             expect_error(run(program(body)?, &mut probe), &[reason]);
+        }
+            "instruction budget" => "while true {}";
+            "paint call budget" => "while true { paint::cursor(1.0,1.0,paint::Cursor::Animated); }";
         }
         assert_eq!(probe.draws.len(), super::super::MAX_COMMANDS);
         Ok(())

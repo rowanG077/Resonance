@@ -2,7 +2,7 @@
 use super::*;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The title has its own scene and media. Interactive players can use it
 /// while gameplay warms up. Replays and captures keep a fixed starting point.
@@ -32,7 +32,7 @@ pub(super) fn prepare(
         && art
             .images
             .iter()
-            .all(|image| server.is_loaded_with_dependencies(image.handle.id()));
+            .all(|image| server.is_loaded_with_dependencies(image.id()));
     if ready.0 {
         info!("Title scene and startup media ready");
     }
@@ -73,8 +73,8 @@ impl ClockGate<'_> {
                     .as_ref()
                     .is_none_or(|r| r.active.load(Ordering::Acquire)))
             && session
-                .is_none_or(|s| !s.events().battle_pending() || self.game_over.is_some() || battle)
-            && session.is_none_or(|s| s.events().world.field_transition.is_none())
+                .is_none_or(|s| !s.events.battle_pending() || self.game_over.is_some() || battle)
+            && session.is_none_or(|s| s.events.world.field_transition.is_none())
             && (session.is_some() || self.ready.0)
             && (self.boot.active() || !self.movie.active || self.movie.is_presenting())
     }
@@ -92,7 +92,7 @@ pub(super) fn advance_clock(
         if (gate.movie.active || gate.shattering())
             && let Some(session) = &mut session
         {
-            session.advance_play_time();
+            session.play_time.advance();
         }
     }
 }

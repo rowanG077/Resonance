@@ -331,23 +331,27 @@ mod tests {
         );
     }
 
-    #[test]
-    fn separate_load_segments_share_the_original_image_base() {
-        let image = Image {
+    fn split_image(offset: u64, address: u64, size: u64) -> Image {
+        Image {
             loads: vec![
                 Load {
-                    size: 0xc50958,
+                    size: offset,
                     ..Default::default()
                 },
                 Load {
-                    offset: 0xc50958,
-                    address: 0xc60958,
-                    size: 0x1033158,
+                    offset,
+                    address,
+                    size,
                     executable: true,
                 },
             ],
             id: vec![],
-        };
+        }
+    }
+
+    #[test]
+    fn separate_load_segments_share_the_original_image_base() {
+        let image = split_image(0xc50958, 0xc60958, 0x1033158);
         let maps = MemoryMaps::from_read(&b"555555550000-5555561a4000 r--p 00000000 00:00 1 /game\n5555561b0000-5555571e4000 r-xp 00c50000 00:00 1 /game\n"[..]).unwrap();
         let first = image.range(&maps.0[0], 4096).unwrap();
         let text = image.range(&maps.0[1], 4096).unwrap();
@@ -358,21 +362,7 @@ mod tests {
 
     #[test]
     fn distinguish_segments_whose_file_offsets_share_a_page() {
-        let image = Image {
-            loads: vec![
-                Load {
-                    size: 0x958,
-                    ..Default::default()
-                },
-                Load {
-                    offset: 0x958,
-                    address: 0x10958,
-                    size: 0x400,
-                    executable: true,
-                },
-            ],
-            id: vec![],
-        };
+        let image = split_image(0x958, 0x10958, 0x400);
         let maps =
             MemoryMaps::from_read(&b"555555560000-555555561000 r-xp 00000000 00:00 1 /game\n"[..])
                 .unwrap();

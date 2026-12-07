@@ -1,17 +1,21 @@
 //! Enemy choices, timing and contact rules read directly from the Steam tables.
-use super::*;
+use super::{poses::Timing, *};
+use crate::battle_callbacks::Instructions as Callback;
 use crate::{
     battle_callbacks,
     battle_enemy_projectiles::{projectile, with_model_effect},
     battle_martial::Binding,
-    battle_party_native::{HitRules, damage_kind, hit_condition},
+    battle_party_native::{
+        ContactKind, HitRules, Timeline, TrackClock, damage_kind, hit_condition, whole_clip,
+    },
     monsters::member,
 };
+use resonance_content::battle_action::Command as Op;
 use resonance_content::{
     battle_action::{
         ActionHit, AffinityNormalization, Condition, EnemyAction, EnemyActionVoices, EnemyApproach,
-        EnemyAttack, EnemyBackRow, EnemyBehavior, EnemyPolicy, EnemyPredicate, EnemyRequirements,
-        EnemyStation, EnemyWalkOverride, WeaponDrop, WeaponSlot,
+        EnemyAttack, EnemyBackRow, EnemyBehavior, EnemyChoiceId, EnemyPolicy, EnemyPredicate,
+        EnemyRequirements, EnemyStation, EnemyWalkOverride, EnemyWeapons, WeaponDrop, WeaponSlot,
     },
     battle_enemy::{Physical, WeaponVisibility, document, rules::Execution},
 };
@@ -26,7 +30,7 @@ const SELES: u32 = 0x404270;
 const PLANTIX: u32 = 0x403f80;
 
 pub(super) fn engagement(image: &PeImage) -> Result<resonance_content::battle_action::Engagement> {
-    let code = Callback(image);
+    let code = Callback(image, "enemy callback");
     Ok(resonance_content::battle_action::Engagement {
         nearby: code.load(0x4342c5)?,
         small_party_limit: code.byte(0x433291, &[0x3c])?,
@@ -47,7 +51,7 @@ pub(super) struct Callbacks {
 }
 
 pub(super) fn callbacks(image: &PeImage, package: &[u8]) -> Result<Callbacks> {
-    let code = Callback(image);
+    let code = Callback(image, "enemy callback");
     let selector = byte(section(package, 12)?, 8)?;
     let table = code.word(0x484e42, &[0x8b, 0x14, 0x8d])?;
     let dispatch = word(image.slice(table, 28 * 4)?, usize::from(selector) * 4)?;
@@ -55,8 +59,7 @@ pub(super) fn callbacks(image: &PeImage, package: &[u8]) -> Result<Callbacks> {
         (0, 0)
     } else {
         let states = code.word(dispatch + 16, &[0x8b, 0x14, 0x8d])?;
-        let callbacks = image.slice(states, 8)?;
-        (word(callbacks, 0)?, word(callbacks, 4)?)
+        image.words::<2>(states)?.into()
     };
     Ok(Callbacks {
         selector,
@@ -65,75 +68,57 @@ pub(super) fn callbacks(image: &PeImage, package: &[u8]) -> Result<Callbacks> {
     })
 }
 
-fn predicates(row: &Choice, flags: u32) -> Result<Vec<EnemyPredicate>> {
-    let count = row[51];
-    let target = half(row, 12)?;
+fn predicates(flags: u32, count: u8, target: u16) -> Result<Vec<EnemyPredicate>> {
+    use EnemyPredicate::*;
+    let has = |mask: u32| flags & mask != 0;
     // Eligibility occupies the low five bits, bits 11–24 and the top nibble.
     const ELIGIBILITY: u32 = 0xf1ff_f81f;
-    ensure!(
-        flags & !(ELIGIBILITY | 0x20 | 0x40 | 0x100 | 0x200 | 0x0200_0000) == 0,
-        "unknown enemy eligibility flags {flags:#x}"
-    );
-    ensure!(
-        flags & (0x800000 | 0x1000000) == 0 || count == 0,
-        "nonzero nearby or targeting count needs a decoder"
-    );
-    ensure!(
-        flags & 0x10000 == 0 || matches!(target, 3 | 5),
-        "enemy target state {target} needs a decoder"
-    );
-    let mut predicates = Vec::new();
-    if flags & 0x1000 != 0 {
-        ensure!(count <= i8::MAX as u8, "negative minimum enemy count");
-        predicates.push(EnemyPredicate::AlliesAtLeast(count));
+    requirements! {
+        "unknown enemy eligibility flags {flags:#x}" =>
+            !has(!(ELIGIBILITY | 0x20 | 0x40 | 0x100 | 0x200 | 0x0200_0000));
+        "nonzero nearby or targeting count needs a decoder" =>
+            !has(0x800000 | 0x1000000) || count == 0;
+        "enemy target state {target} needs a decoder" => !has(0x10000) || matches!(target, 3 | 5);
+        "negative minimum enemy count" => !has(0x1000) || count <= i8::MAX as u8;
+        "negative origin distance" => !has(0x90000000) || target <= i16::MAX as u16;
+        "negative opponent count" => !has(0xa000) || count <= i8::MAX as u8;
+        "negative maximum enemy count" => !has(0x4000) || count <= i8::MAX as u8;
     }
-    if flags & 0x40000 != 0 {
-        predicates.push(EnemyPredicate::SceneAvailable);
-    }
-    if flags & 0x800 != 0 {
-        predicates.push(EnemyPredicate::AllyAbsent(u16::from(count)));
-    }
-    if flags & 0x40000000 != 0 {
-        predicates.push(EnemyPredicate::DoNotRepeat);
-    }
-    if flags & 0x90000000 != 0 {
-        ensure!(target <= i16::MAX as u16, "negative origin distance");
-        predicates.push(EnemyPredicate::OriginDistance {
-            minimum: (flags & 0x10000000 != 0).then_some(target),
-            maximum: (flags & 0x80000000 != 0).then_some(target),
-        });
-    }
-    if flags & 0xa000 != 0 {
-        ensure!(count <= i8::MAX as u8, "negative opponent count");
-        predicates.push(EnemyPredicate::OpponentCount {
-            minimum: (flags & 0x2000 != 0).then_some(count),
-            maximum: (flags & 0x8000 != 0).then_some(count),
-        });
-    }
-    ensure!(
-        flags & 0x4000 == 0 || count <= i8::MAX as u8,
-        "negative maximum enemy count"
-    );
-    if flags & 0x10000 != 0 && target == 3 {
-        predicates.push(EnemyPredicate::TargetAttacking);
-    }
-    Ok(predicates)
+    Ok([
+        has(0x1000).then_some(AlliesAtLeast(count)),
+        has(0x40000).then_some(SceneAvailable),
+        has(0x800).then_some(AllyAbsent(count.into())),
+        has(0x40000000).then_some(DoNotRepeat),
+        has(0x90000000).then_some(OriginDistance {
+            minimum: has(0x10000000).then_some(target),
+            maximum: has(0x80000000).then_some(target),
+        }),
+        has(0xa000).then_some(OpponentCount {
+            minimum: has(0x2000).then_some(count),
+            maximum: has(0x8000).then_some(count),
+        }),
+        (has(0x10000) && target == 3).then_some(TargetAttacking),
+    ]
+    .into_iter()
+    .flatten()
+    .collect())
 }
 
 fn requirements(row: &Choice, flags: u32, code: Callback<'_>) -> Result<EnemyRequirements> {
     let count = row[51];
     let target = half(row, 12)?;
+    let has = |mask: u32| flags & mask != 0;
     let difficulty = |at| code.byte(at, &[0x80, 0xbf, 0x51, 2, 0, 0]);
     let supported = EnemyRequirements::<u16>::default().difficulty;
     let mut minimum = *supported.start();
     let mut maximum = *supported.end();
-    if flags & 4 != 0 {
+    if has(4) {
         minimum = difficulty(0x433a45)?;
     }
-    if flags & 8 != 0 {
+    if has(8) {
         minimum = minimum.max(difficulty(0x433a53)?);
     }
-    if flags & 0x20000000 != 0 {
+    if has(0x20000000) {
         maximum = difficulty(0x433a1c)?;
     }
     ensure!(minimum <= maximum, "empty enemy difficulty range");
@@ -141,21 +126,21 @@ fn requirements(row: &Choice, flags: u32, code: Callback<'_>) -> Result<EnemyReq
     // percentages, so the strictest inclusive upper bound wins.
     let mut hp_percent = None;
     for (mask, at) in [(0x100000, 0x433a71), (2, 0x433a88), (1, 0x433a9f)] {
-        if flags & mask != 0 {
+        if has(mask) {
             hp_percent = Some(code.hp_percent(at)?.min(hp_percent.unwrap_or(100)));
         }
     }
     Ok(EnemyRequirements {
         difficulty: minimum..=maximum,
         hp_percent,
-        max_enemies: (flags & 0x4000 != 0).then_some(count),
-        priority: flags & 0x80000 != 0,
-        once_per_battle: flags & 0x10 != 0,
+        max_enemies: has(0x4000).then_some(count),
+        priority: has(0x80000),
+        once_per_battle: has(0x10),
         overlimit_finisher: false,
-        target_guarding: flags & 0x10000 != 0 && target == 5,
-        followup_only: flags & 0x200000 != 0,
-        followup_requires_hit: flags & 0x400000 != 0,
-        predicates: predicates(row, flags)?,
+        target_guarding: has(0x10000) && target == 5,
+        followup_only: has(0x200000),
+        followup_requires_hit: has(0x400000),
+        predicates: predicates(flags, count, target)?,
     })
 }
 
@@ -179,8 +164,7 @@ fn choice(
         }
     } else {
         let speed = float(row, 40)?;
-        let rate = float(row, 44)?;
-        ensure!(speed > 0. && rate > 0., "invalid enemy custom approach");
+        native!(rate = float(row, 44)? => speed > 0. && rate > 0., "invalid enemy custom approach");
         EnemyApproach::Custom {
             clip: u16::from(row[48]),
             rate,
@@ -192,9 +176,8 @@ fn choice(
         .then(|| crate::battle_party_rules::target_policy(code.0, target))
         .transpose()?;
     let native_weight = row[0];
-    ensure!(
-        native_weight <= i8::MAX as u8 || requirements.priority,
-        "negative enemy action weight without priority"
+    requirements!("negative enemy action weight without priority" =>
+        native_weight <= i8::MAX as u8 || requirements.priority
     );
     let spell = technique >= FIRST_SPELL_ACTION;
     let cast = half(row, 14)?;
@@ -227,71 +210,6 @@ fn choice(
     })
 }
 
-struct Timing {
-    holds: Vec<(u16, u8)>,
-    opening_hold: u16,
-    partial: bool,
-    delayed: bool,
-}
-
-impl Timing {
-    fn new(poses: &[(u16, EnemyEvent, u8)], physical: bool) -> Result<Self> {
-        let first = poses.first();
-        let delayed = physical && first.is_none_or(|(at, _, _)| *at > 0);
-        let partial = matches!(first, Some((_, EnemyEvent::PartialPose { .. }, _)));
-        let opening_hold = match first {
-            Some((_, EnemyEvent::PartialPose { .. }, blend)) => u16::from(*blend > 0),
-            Some((0, _, blend)) => u16::from(*blend),
-            _ => u16::from(delayed),
-        };
-        let mut holds = Vec::new();
-        if partial || delayed {
-            holds.push((0, 1));
-        }
-        let mut delay = 0u16;
-        for &(at, ref event, blend) in poses {
-            if partial {
-                // Partial clips have an independent animation clock. Only body
-                // changes hold gameplay, measured before previous holds.
-                if matches!(event, EnemyEvent::PoseKeepingParts(_)) {
-                    let hold = blend.saturating_sub(1);
-                    holds.push((
-                        at.checked_sub(delay)
-                            .context("partial pose hold precedes gameplay")?,
-                        hold,
-                    ));
-                    delay = delay
-                        .checked_add(u16::from(hold))
-                        .context("partial pose hold overflow")?;
-                }
-            } else {
-                // An unblended opening still consumes one admission update.
-                let hold = if !holds.is_empty() {
-                    blend.saturating_sub(1)
-                } else if at == 0 && matches!(event, EnemyEvent::Pose(_)) {
-                    blend.max(1)
-                } else {
-                    blend
-                };
-                holds.push((at, hold));
-            }
-        }
-        Ok(Self {
-            holds,
-            opening_hold,
-            partial,
-            delayed,
-        })
-    }
-
-    fn elapsed(&self, at: u16) -> u16 {
-        elapsed(at, &self.holds)
-    }
-    fn vulnerable(&self, at: u16) -> u16 {
-        self.elapsed(at) + u16::from((self.partial || self.delayed) && at == 0)
-    }
-}
-
 pub(super) struct Decoded {
     pub actions: EnemyActions<Execution, resonance_content::sound::Key, document::Key>,
     pub weapon_visibility: BTreeMap<u8, WeaponVisibility>,
@@ -305,25 +223,19 @@ fn physical_callbacks(
     let common = bindings.martial.variant(Binding::enemy(technique))?;
     // The shared releases include the party opener. Store them once on
     // the same elapsed clock as this enemy's own attack events.
-    let mut launches = Vec::new();
-    if common.seal.is_some() || common.contact_burst.is_some() {
+    let mut callbacks = common.callbacks.clone();
+    if callbacks.seal.is_some() || callbacks.contact_burst.is_some() {
         let opening_blend =
             crate::battle_martial::opening_blends(&common.events).fold(0, u16::saturating_add);
-        launches.clone_from(&common.launches);
-        for launch in &mut launches {
+        for launch in &mut callbacks.launches {
             launch.at = timing.elapsed(launch.at.saturating_sub(opening_blend));
         }
+    } else {
+        callbacks.launches.clear();
     }
     Ok(Physical {
         arte: bindings.keys.target(u32::from(technique))?.clone(),
-        effect: common.effect,
-        skill_effects: common.skill_effects,
-        callback_hits: common.callback_hits.clone(),
-        launches,
-        landing: common.landing,
-        shockwaves: common.shockwaves.clone(),
-        contact_burst: common.contact_burst.clone(),
-        seal: common.seal,
+        callbacks,
     })
 }
 
@@ -331,69 +243,58 @@ fn physical_callbacks(
 /// follow the named arte. Each other row owns an editable track.
 pub(super) fn decode(
     data: &[u8],
-    common: &Package<'_>,
     enemy_id: u16,
-    installation: &Source,
-    bindings: &ActionBindings<'_>,
+    bindings: &mut ActionBindings<'_>,
     callbacks: Callbacks,
+    preview: &resonance_content::model_preview::ModelPreview,
 ) -> Result<Decoded> {
-    crate::monsters::metadata(data)?;
+    let installation = bindings.source;
     let name = crate::monsters::symbol(enemy_id);
     let (source, tail) = section(data, 10)?.as_chunks::<72>();
-    ensure!(
-        !source.is_empty() && tail.is_empty(),
-        "invalid enemy choices"
-    );
+    requirements!("invalid enemy choices" => !source.is_empty(), tail.is_empty());
     let policy = section(data, 12)?
         .first_chunk::<28>()
         .context("truncated enemy policy")?;
-    ensure!(
-        usize::from(policy[25]) == source.len()
-            && policy[26] <= 4
-            && policy[11] == 0
-            && policy[24] == 0
-            && policy[27] == 0,
-        "special enemy action policy needs a decoder: selector {}, reserved [{}, {}, {}], rows {}/{}, back row {}",
-        policy[8],
-        policy[11],
-        policy[24],
-        policy[27],
-        policy[25],
-        source.len(),
-        policy[26]
+    native! { le policy;
+        u8 { selector: 8, rows: 25, count: 26 }
+    }
+    let reserved = [policy[11], policy[24], policy[27]];
+    requirements! {
+        "special enemy action policy needs a decoder: selector {selector}, reserved {reserved:?}, rows {rows}/{}, back row {count}", source.len() =>
+            usize::from(rows) == source.len(), count <= 4, reserved == [0; 3]
+    }
+    let back_row = map_rows(
+        policy[16..20]
+            .iter()
+            .zip(&policy[20..24])
+            .take(usize::from(count)),
+        |(&action, &weight)| EnemyBackRow { action, weight },
     );
-    let back_row = (0..usize::from(policy[26]))
-        .map(|index| EnemyBackRow {
-            action: policy[16 + index],
-            weight: policy[20 + index],
-        })
-        .collect::<Vec<_>>();
-    let code = Callback(&installation.executable);
+    let code = Callback(&installation.executable, "enemy callback");
     let mut decoded = decision(code, enemy_id, callbacks, source.len(), back_row)?;
     let policy = &mut decoded.actions.policy;
     let local_hits = section(data, 8)?;
-    ensure!(
-        !local_hits.is_empty() && local_hits.len().is_multiple_of(28),
-        "invalid enemy hit-rule table"
+    requirements!("invalid enemy hit-rule table" =>
+        !local_hits.is_empty(), local_hits.len().is_multiple_of(28)
     );
     let contact_source = section(data, 16)?;
     let templates = member(data, 0x1c8)?.unwrap_or_default();
     if !templates.is_empty() {
         let start = word(data, 0x1c8)? as usize;
         let end = templates.len() / 400 * 400;
-        ensure!(
-            end != 0
-                && (end == templates.len()
-                    || (start + end).next_multiple_of(16) == start + templates.len()),
-            "invalid enemy projectile padding"
+        requirements!("invalid enemy projectile padding" =>
+            end != 0,
+            (end == templates.len()
+                || (start + end).next_multiple_of(16) == start + templates.len())
         );
     }
     let modifiers = member(data, 0x1dc)?;
-    let mut banks = battle_voices::EnemyBanks::default();
     let rows = &mut decoded.actions.rows;
     for (index, row) in source.iter().enumerate() {
-        let flags = word(row, 8)?;
-        let technique = half(row, 68)?;
+        native! { le row;
+            flags: u32 @ 8;
+            u16 { technique: 68, poses: 24, commands: 26, deadline: 14 }
+        }
         let mut action = choice(row, flags, technique, code)?.try_map(
             Ok,
             bindings.audio,
@@ -430,50 +331,31 @@ pub(super) fn decode(
         }
         let physical = action.physical_arte;
         let (hit, recovery_ticks) = if physical {
-            crate::battle_martial::enemy_rules(technique, common)?
+            crate::battle_martial::enemy_rules(technique, &bindings.common)?
         } else {
             (HitRules::local(local_hits), row[2])
         };
-        let poses = poses::poses(data, half(row, 24)?, bindings.inputs, &name, physical)?;
-        let timing = Timing::new(&poses, physical)?;
+        let mut timing = Timing::read(data, poses, bindings.inputs, preview, physical)?;
         let physical_track = physical
             .then(|| physical_callbacks(bindings, technique, &timing))
             .transpose()?;
-        let (raw_events, native_duration) = commands::commands(
-            data,
-            half(row, 26)?,
-            half(row, 14)?,
-            &timing.holds,
-            timing.opening_hold,
-            &bindings.keys,
-        )?;
-        // Filter inaudible terminal selectors while consuming the command list.
-        let mut events = Vec::with_capacity(raw_events.len() + poses.len());
-        let delay = u16::from(timing.delayed);
-        for (at, mut event) in raw_events {
-            match &mut event {
-                EnemyEvent::Sound(sound) => *sound = audio_effects::id(*sound)?,
-                EnemyEvent::Voice {
-                    sound: Some(Sound::Stream(stream)),
-                    ..
-                } if banks.silent(installation, *stream)? => continue,
-                _ => {}
-            }
-            events.push((at.max(delay), event));
-        }
+        let (mut events, native_duration) =
+            timing.commands(data, commands, deadline, &bindings.keys, |stream| {
+                bindings.banks.silent(installation, stream)
+            })?;
         match &mut policy.behavior {
             Some(EnemyBehavior::ReplaceWeapon {
                 action,
                 hide_at,
                 replace_at,
                 ..
-            }) if usize::from(*action) == index => {
+            }) if action.0 == index => {
                 *hide_at = timing.elapsed(*hide_at);
                 *replace_at = timing.elapsed(*replace_at);
             }
             Some(EnemyBehavior::ThreeStations {
                 action, change_at, ..
-            }) if index == usize::from(*action) => {
+            }) if index == action.0 => {
                 *change_at = timing.elapsed(*change_at);
             }
             _ => {}
@@ -483,50 +365,32 @@ pub(super) fn decode(
             .checked_sub(u16::from(physical))
             .context("empty physical enemy arte duration")?;
         if row[34] != 0 {
-            events.push((delay, EnemyEvent::Effect(row[34].into())));
+            events.push((timing.delay, EnemyEvent::Effect(row[34].into())));
         }
-        for (at, event, _) in poses {
-            let tick = if timing.partial {
-                at
-            } else {
-                timing.elapsed(at)
-            }
-            .checked_add(u16::from(matches!(event, EnemyEvent::AnimationRate(_))))
-            .context("enemy animation rate exceeds timeline limit")?;
-            events.push((tick, event));
-        }
+        timing.append_poses(&mut events)?;
         let bind_hit = |hit: &mut ActionHit| -> Result<()> {
             // Stored skills supply their own effect bank. Only resolve
             // aliases in the monster's package for local hit effects.
             if let Some(track) = &physical_track
                 && let Some(effect) = hit.effect
-                && !track.skill_effects
+                && !track.callbacks.skill_effects
             {
                 hit.effect = Some(physical_effect(data, effect)?);
             }
-            hit.sound = hit.sound.map(audio_effects::id).transpose()?;
             Ok(())
         };
-        let mut cursor = usize::from(half(row, 28)?) * 32;
+        let mut contacts = Timeline::<32>(contact_source, usize::from(half(row, 28)?));
         let mut next_contact_at = 0;
         let mut contact_delay = 0;
-        while signed(contact_source, cursor)? != -1 {
-            let contact =
-                le::chunk::<32>(contact_source, cursor).context("truncated enemy contact")?;
-            cursor += 32;
-            let authored_at = u16::try_from(signed(contact, 0)?)?;
+        while let Some((tick, contact)) = contacts.next(TrackClock::Enemy)? {
+            let authored_at = u16::try_from(tick)?;
             let contact_at = authored_at.max(next_contact_at);
             let at = contact_at + contact_delay;
-            let start = if at == 0 {
-                timing.opening_hold
-            } else {
-                timing.elapsed(at)
-            };
+            let start = timing.contact(at);
             if contact[2] == 254 {
                 let mut shot =
                     projectile(templates, modifiers, contact, hit, bindings.inputs, &name)?;
                 bind_hit(&mut shot.hit)?;
-                audio_effects::map_projectile_feedback(&mut shot.feedback)?;
                 events.push((
                     start,
                     EnemyEvent::Projectile {
@@ -538,7 +402,7 @@ pub(super) fn decode(
                 next_contact_at = contact_at + 1;
                 continue;
             }
-            let mut melee = hit.contact(contact)?;
+            let mut melee = hit.contact(contact, ContactKind::Action)?;
             let end = authored_at + melee.duration;
             melee.duration = timing
                 .elapsed(end + contact_delay)
@@ -558,8 +422,8 @@ pub(super) fn decode(
             contact_delay += 1;
         }
         if callbacks.update == SELES
-            && let Some(EnemyBehavior::ActionWeapons { actions, .. }) = &policy.behavior
-            && let Some(group @ (1 | 2)) = actions[index]
+            && let Some(EnemyBehavior::ActionWeapons(weapons)) = &policy.behavior
+            && let Some(group @ (1 | 2)) = weapons.actions[index]
         {
             let (start, end, mask, push) = if group == 1 {
                 (0x4042cd, 0x4042d7, 0x4042e2, 0x4042f4)
@@ -587,8 +451,7 @@ pub(super) fn decode(
             let offset = code.word(0x404108, &[0x8d, 0x81])? as usize;
             let template =
                 le::chunk::<400>(templates, offset).context("missing ground eruption template")?;
-            let mut hit = hit.decode(0, damage_kind(template[0x11])?, template[0x13])?;
-            hit.sound = hit.sound.map(audio_effects::id).transpose()?;
+            let hit = hit.decode(0, damage_kind(template[0x11])?, template[0x13])?;
             let member = code.byte(0x404129, &[0x80, 0xc2])?;
             let shot = |id| with_model_effect(template, id, bindings.inputs, &name);
             let definitions = Box::new([shot(member)?, shot(member + 1)?]);
@@ -616,14 +479,14 @@ pub(super) fn decode(
             ensure!(at < duration, "opponent affliction exceeds attack duration");
             events.push((
                 at,
-                EnemyEvent::AfflictOpponents {
+                EnemyEvent::Command(Op::AfflictOpponents {
                     groups: vec![
                         code.afflictions(0x4059c2, 0x405d05)?,
                         code.afflictions(0x4059f2, 0x405d68)?,
                     ],
                     value: code.byte(0x405d95, &[0x6a])? as i8,
                     dispel: code.byte(0x405cd7, &[0x6a])? != 0,
-                },
+                }),
             ));
         }
         for (at, event) in battle_callbacks::enemy_finisher(
@@ -647,7 +510,7 @@ pub(super) fn decode(
             let pose = if row[53] == 0 {
                 None
             } else {
-                Some(recovery_pose(
+                Some(whole_clip(
                     row[53],
                     code.load(0x42b27a)?,
                     code.byte(0x42b294, &[0x6a])?,
@@ -659,9 +522,9 @@ pub(super) fn decode(
             None
         };
         let recovery_pose = if physical || row[3] == 0 {
-            recovery_pose(0, code.load(0x42b31e)?, recovery_ticks, true)
+            whole_clip(0, code.load(0x42b31e)?, recovery_ticks, true)
         } else {
-            recovery_pose(row[3], float(row, 4)?, 0, false)
+            whole_clip(row[3], float(row, 4)?, 0, false)
         };
         let chain_tick = half(row, 30)?;
         let chain_at = (action.followup_chance > 0 && chain_tick <= half(row, 14)?)
@@ -693,27 +556,7 @@ pub(super) fn decode(
     Ok(decoded)
 }
 
-// Read only the operands of the known Steam callback instructions. Reject
-// other encodings before interpreting an immediate as an offset or pointer.
-#[derive(Clone, Copy)]
-struct Callback<'a>(&'a PeImage);
-
-impl<'a> Callback<'a> {
-    fn operand(self, at: u32, opcode: &[u8], size: usize) -> Result<&'a [u8]> {
-        self.0
-            .slice(at, opcode.len() + size)?
-            .strip_prefix(opcode)
-            .with_context(|| format!("enemy callback changed at {at:#x}"))
-    }
-
-    fn byte(self, at: u32, opcode: &[u8]) -> Result<u8> {
-        Ok(self.operand(at, opcode, 1)?[0])
-    }
-
-    fn word(self, at: u32, opcode: &[u8]) -> Result<u32> {
-        word(self.operand(at, opcode, 4)?, 0)
-    }
-
+impl Callback<'_> {
     fn load(self, at: u32) -> Result<f32> {
         let value = self.0.float(self.word(at, &[0xd9, 0x05])?)?;
         ensure!(value.is_finite(), "non-finite enemy constant at {at:#x}");
@@ -726,11 +569,8 @@ impl<'a> Callback<'a> {
     }
 
     fn masked_slot(self, at: u32, opcode: &[u8]) -> Result<WeaponSlot> {
-        let mask = self.byte(at, opcode)?;
-        ensure!(
-            mask.is_power_of_two(),
-            "expected a single hidden weapon slot"
-        );
+        native!(mask = self.byte(at, opcode)? =>
+            mask.is_power_of_two(), "expected a single hidden weapon slot");
         Ok(WeaponSlot(mask.trailing_zeros() as u8))
     }
 
@@ -741,11 +581,8 @@ impl<'a> Callback<'a> {
     }
 
     fn age(self, at: u32, register: u8) -> Result<u16> {
-        let age = self.byte(at, &[0x66, 0x83, register, 0xbe, 1, 0, 0])?;
-        ensure!(
-            (1..=127).contains(&age),
-            "invalid enemy action age at {at:#x}"
-        );
+        native!(age = self.byte(at, &[0x66, 0x83, register, 0xbe, 1, 0, 0])? =>
+            (1..=127).contains(&age), "invalid enemy action age at {at:#x}");
         Ok(u16::from(age))
     }
 
@@ -774,18 +611,15 @@ impl<'a> Callback<'a> {
         let count = self.word(roll, &[0xb9])?;
         ensure!((1..=4).contains(&count), "invalid affliction group size");
         read_table(0..count, |index| {
-            let store = self.operand(table + index * 12, &[0xc7, 0x44, 0x24], 5)?;
-            hit_condition(word(store, 1)?)
+            let store = self.operand::<5>(table + index * 12, &[0xc7, 0x44, 0x24])?;
+            hit_condition(word(&store, 1)?)
         })
     }
 
     // Copied motions use byte offsets into a table of 76-byte rows.
     fn motion(self, at: u32, opcode: &[u8]) -> Result<u16> {
-        let offset = self.word(at, opcode)?;
-        ensure!(
-            offset.is_multiple_of(76),
-            "unaligned enemy motion at {at:#x}"
-        );
+        native!(offset = self.word(at, opcode)? =>
+            offset.is_multiple_of(76), "unaligned enemy motion at {at:#x}");
         Ok(u16::try_from(offset / 76)?)
     }
 }
@@ -819,11 +653,10 @@ fn decision(
             let hold_ticks = code.word(0x402573, &[0x81, 0xba, 0xe0, 0x90, 0, 0])?;
             // Slash and thrust use matching arithmetic shifts. The HP floor
             // stays at half health until the same rescue timer expires.
-            ensure!(
-                reduction == code.byte(0x4024e0, &[0x66, 0xc1, 0xfe])?
-                    && code.0.slice(0x402567, 2)? == [0xd1, 0xf9]
-                    && hold_ticks == code.word(0x402549, &[0x81, 0xba, 0xe0, 0x90, 0, 0])?,
-                "inconsistent rescue modifiers"
+            requirements!("inconsistent rescue modifiers" =>
+                reduction == code.byte(0x4024e0, &[0x66, 0xc1, 0xfe])?,
+                code.0.slice(0x402567, 2)? == [0xd1, 0xf9],
+                hold_ticks == code.word(0x402549, &[0x81, 0xba, 0xe0, 0x90, 0, 0])?
             );
             policy.event_hp_hold = Some(resonance_content::battle_action::EventHpHold {
                 hold_ticks,
@@ -831,12 +664,14 @@ fn decision(
                 attack_reduction_percent: 100u8.checked_shr(reduction.into()).unwrap_or(0),
             });
             policy.behavior = Some(EnemyBehavior::ReplaceWeapon {
-                action: code.byte(0x4025b4, &[0x80, 0xbe, 0xc4, 0x17, 0, 0])?,
+                action: EnemyChoiceId(usize::from(
+                    code.byte(0x4025b4, &[0x80, 0xbe, 0xc4, 0x17, 0, 0])?,
+                )),
                 hide_at: hide - 1,
                 replace_at: replace - 1,
                 source: code.masked_slot(0x402605, &[0x80, 0xc9])?,
                 destination: code.masked_slot(0x4025ca, &[0x80, 0x8e, 0x11, 0x18, 0, 0])?,
-                disabled_action: 0,
+                disabled_action: EnemyChoiceId(0),
             });
         }
         (0x4064c0, _) => {
@@ -857,11 +692,8 @@ fn decision(
             ] {
                 let field = code.word(test, &opcode)?;
                 let mask = code.0.byte(mask)?;
-                ensure!(
-                    field >= base
-                        && field - base <= u32::from(u16::MAX) / 8
-                        && mask.is_power_of_two(),
-                    "invalid Mithos event flag"
+                requirements!("invalid Mithos event flag" =>
+                    field >= base, field - base <= u32::from(u16::MAX) / 8, mask.is_power_of_two()
                 );
                 let flag = u16::try_from((field - base) * 8 + mask.trailing_zeros())?;
                 flags.push(flag);
@@ -911,9 +743,8 @@ fn decision(
         (_, 0x401900) => {
             // Copy one motion over walk, then clear RUN_APPROACH in every choice.
             let walk = code.byte(0x401930, &[0x8d, 0x70])?;
-            ensure!(
-                walk.is_multiple_of(76) && code.0.slice(0x401950, 3)? == [0x83, 0x20, 0xbf],
-                "Botta walk override changed"
+            requirements!("Botta walk override changed" =>
+                walk.is_multiple_of(76), code.0.slice(0x401950, 3)? == [0x83, 0x20, 0xbf]
             );
             policy.walk_override = Some(EnemyWalkOverride {
                 hp_percent: code.hp_percent(0x40191e)?,
@@ -922,9 +753,8 @@ fn decision(
             });
             // The cast check runs independently of the walk change.
             if u32::from(id) == code.word(0x401975, &[0xb9])? {
-                ensure!(
-                    code.0.slice(0x4019a7, 6)? == [0x33, 0xc9, 0x66, 0x89, 0x48, 0x56],
-                    "Botta casting override changed"
+                requirements!("Botta casting override changed" =>
+                    code.0.slice(0x4019a7, 6)? == [0x33, 0xc9, 0x66, 0x89, 0x48, 0x56]
                 );
                 policy.cast_override = Some(resonance_content::battle_action::EnemyCastOverride {
                     minimum_difficulty: code.byte(0x401989, &[0x80, 0xba, 0x51, 2, 0, 0])?,
@@ -981,16 +811,16 @@ fn behavior(
             let motion_aliases = (0..motion_count)
                 .map(|clip| (clip, clip + offset))
                 .collect();
-            ensure!(
+            requirements!("unsupported enemy stage transition" =>
                 code.word(advance, &[0x81, 0x43, 0x50])? as usize
-                    == usize::from(first) * size_of::<Choice>()
-                    && first > 0
-                    && last > 0
-                    && usize::from(first) + usize::from(last) == action_count,
-                "unsupported enemy stage transition"
+                    == usize::from(first) * size_of::<Choice>(),
+                first > 0,
+                last > 0,
+                usize::from(first) + usize::from(last) == action_count
             );
-            let initial_actions = 0..first;
-            let final_actions = first..u8::try_from(action_count)?;
+            let initial_actions = EnemyChoiceId(0)..EnemyChoiceId(usize::from(first));
+            let final_actions =
+                initial_actions.end..EnemyChoiceId(usize::from(u8::try_from(action_count)?));
             if kilia {
                 let table = code.word(0x4021d0, &[0x8b, 0x04, 0xb5])?;
                 let count = usize::from(code.byte(0x4021fc, &[0x83, 0xfe])?);
@@ -1037,7 +867,9 @@ fn behavior(
         0x402b20 => {
             let side = code.load(0x402b54)?;
             EnemyBehavior::ThreeStations {
-                action: code.byte(0x402baf, &[0x80, 0xb9, 0xc4, 0x17, 0, 0])?,
+                action: EnemyChoiceId(usize::from(
+                    code.byte(0x402baf, &[0x80, 0xb9, 0xc4, 0x17, 0, 0])?,
+                )),
                 rearm_ticks: code.word(0x402b4c, &[0xbe])?,
                 change_at: code.age(0x402bb8, 0xb9)?,
                 stations: [
@@ -1074,14 +906,14 @@ fn behavior(
             for (slot, &case) in actions.iter_mut().skip(1).zip(cases) {
                 *slot = (usize::from(case) < groups.len()).then_some(case);
             }
-            EnemyBehavior::ActionWeapons {
+            EnemyBehavior::ActionWeapons(EnemyWeapons {
                 groups,
                 actions,
                 idle_group: None,
                 effect: u16::from(code.byte(0x4063b2, &[0x6a])?),
                 anchors: vec![code.anchor(0x40634f)?, code.anchor(0x4063da)?],
                 drop_on_hurt: None,
-            }
+            })
         }
         SELES => {
             let first = [code.byte(0x40429d, &[0x3c])?, code.byte(0x4042a1, &[0x3c])?];
@@ -1089,12 +921,11 @@ fn behavior(
             let mut actions = vec![Some(0); action_count];
             for (group, rows) in [(1, first), (2, second)] {
                 for row in rows {
-                    *actions
-                        .get_mut(usize::from(row))
-                        .context("missing Seles attack")? = Some(group);
+                    *lookup!(mut actions[usize::from(row)] => "missing Seles attack")? =
+                        Some(group);
                 }
             }
-            EnemyBehavior::ActionWeapons {
+            EnemyBehavior::ActionWeapons(EnemyWeapons {
                 groups: [
                     0,
                     code.byte(0x4042b8, &[0xb0])?,
@@ -1113,7 +944,7 @@ fn behavior(
                     gravity: -code.double(0x4043bf, &[0xdc, 0x25])?,
                     pitch: -90.,
                 }),
-            }
+            })
         }
         // Yggdrasill's shared update tests the monster ID before choosing
         // between a timed retreat and a permanent low-HP recoil change.
@@ -1146,18 +977,10 @@ mod tests {
     use super::*;
     #[test]
     fn enemy_scene_and_minimum_ally_flags_become_shared_predicates() -> Result<()> {
-        let mut row = [0; 72];
-        row[51] = 2;
-        let decoded = predicates(&row, 0x41000)?;
-        assert_eq!(
-            decoded,
-            vec![
-                EnemyPredicate::AlliesAtLeast(2),
-                EnemyPredicate::SceneAvailable
-            ]
+        observe!(
+            predicates(0x41000, 2, 0)? => vec![EnemyPredicate::AlliesAtLeast(2), EnemyPredicate::SceneAvailable],
+            predicates(0x1000, 255, 0).is_err(),
         );
-        row[51] = 255;
-        assert!(predicates(&row, 0x1000).is_err());
         Ok(())
     }
 }

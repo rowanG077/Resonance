@@ -1,7 +1,8 @@
 //! Repeated hammers choose their contact variant independently at each release.
-use crate::{ActionId, Battle, Element, HitElement, ProjectileDefinition, Random};
-use anyhow::{Result, ensure};
+use crate::{Element, HitElement, ProjectileDefinition, Random, action::ActionTick};
+use anyhow::Result;
 use resonance_content::battle_martial::{ProjectileCondition, ProjectileVariant};
+use resonance_content::requirements;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -34,18 +35,15 @@ impl HammerProjectile {
         for projectile in self.projectiles() {
             projectile.validate_independent_launch()?;
             if self.ring.is_some() {
-                ensure!(
-                    projectile.motion.speed.is_none()
-                        && projectile.motion.velocity_jitter == [0.; 3],
-                    "invalid hammer ring motion"
+                requirements!("invalid hammer ring motion" =>
+                    projectile.motion.speed.is_none(), projectile.motion.velocity_jitter == [0.; 3]
                 );
             }
         }
         if let Some(ring) = self.ring {
-            ensure!(
-                ring.count > 0
-                    && ring.jitter_range > 0
-                    && [
+            requirements!("invalid hammer ring" =>
+                ring.count > 0, ring.jitter_range > 0,
+                [
                         ring.angle_step,
                         ring.speed,
                         ring.speed_jitter,
@@ -53,8 +51,7 @@ impl HammerProjectile {
                         ring.lift_jitter
                     ]
                     .iter()
-                    .all(|value| value.is_finite()),
-                "invalid hammer ring"
+                    .all(|value| value.is_finite())
             );
         }
         Ok(())
@@ -90,52 +87,24 @@ impl HammerProjectile {
         &self.fallback
     }
 
-    pub(super) fn emit(
-        &self,
-        battle: &mut Battle,
-        action: ActionId,
-        sequence: &crate::action::Sequence,
-    ) -> Result<()> {
-        let owner = sequence.actor;
-        let target = sequence.target;
-        let uses = battle.action_uses(sequence);
-        let actor = battle.actor(owner)?;
+    pub(super) fn emit(&self, tick: &mut ActionTick<'_>) -> Result<()> {
+        let uses = tick.battle.action_uses(tick.sequence);
+        let actor = tick.battle.actor(tick.sequence.actor)?;
         let position = actor.position;
         let heading = actor.heading;
         let luck = actor.equipment.luck;
         let element = crate::damage::resolve_element(HitElement::Inherited, actor);
         for index in 0..self.ring.map_or(1, |ring| ring.count) {
-            let projectile = Arc::clone(self.choose(uses, luck, element, &mut battle.random));
+            let projectile = Arc::clone(self.choose(uses, luck, element, &mut tick.battle.random));
             let mut launch = crate::projectile::Launch::from(heading);
             if let Some(ring) = self.ring {
-                #[cfg(any(test, feature = "test-support"))]
-                let observed = battle
-                    .random_inputs
-                    .as_mut()
-                    .map(|inputs| {
-                        inputs.hammer_ring(
-                            crate::random_inputs::Key {
-                                clock: battle.ledger.elapsed_ticks,
-                                owner,
-                                target,
-                                action: action.0,
-                                contact: crate::random_inputs::Contact::Projectile(
-                                    battle.next_projectile,
-                                ),
-                            },
-                            index,
-                            ring,
-                        )
-                    })
-                    .transpose()?;
-                #[cfg(any(test, feature = "test-support"))]
-                let values =
-                    observed.unwrap_or_else(|| std::array::from_fn(|_| battle.random.next_u16()));
-                #[cfg(not(any(test, feature = "test-support")))]
-                let values = std::array::from_fn(|_| battle.random.next_u16());
+                let values = tick.projectile_samples(
+                    #[cfg(any(test, feature = "test-support"))]
+                    |inputs, key| inputs.hammer_ring(key, index, ring),
+                )?;
                 launch.velocity = Some(ring.velocity(index, values));
             }
-            battle.emit_at(projectile, action, owner, target, position, launch)?;
+            tick.emit(projectile, position, launch)?;
         }
         Ok(())
     }
@@ -158,7 +127,7 @@ impl HammerRing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ActionKey, ActorId, Side, action::Sequence, tests};
+    use crate::{ActionId, ActionKey, ActorId, Side, action::Sequence, tests};
 
     fn projectile(lifetime: u32) -> Arc<ProjectileDefinition> {
         Arc::new(ProjectileDefinition {
@@ -226,7 +195,7 @@ mod tests {
         actor.equipment.luck = 75;
         let mut battle = tests::prepared(vec![actor, tests::actor(Side::Enemy)], 1).finish()?;
         battle.random = Random::new(0);
-        let sequence = Sequence::new(
+        let mut sequence = Sequence::new(
             ActionKey(0),
             &Arc::new(tests::action(1)),
             ActorId(0),
@@ -252,7 +221,12 @@ mod tests {
                 jitter_range: 10,
             }),
         };
-        shots.emit(&mut battle, ActionId(1), &sequence)?;
+        shots.emit(&mut ActionTick {
+            battle: &mut battle,
+            id: ActionId(1),
+            sequence: &mut sequence,
+            cues: &mut vec![],
+        })?;
         // Seed 0 rolls 88, then [0, 2, -9] jitter, then 69 and [1, 4, -2].
         let mut emitted = battle.projectiles.values();
         let first = emitted.next().unwrap();

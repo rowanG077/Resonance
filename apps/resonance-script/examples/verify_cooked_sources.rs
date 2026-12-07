@@ -46,21 +46,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = 0;
     for path in &paths {
         let relative = path.strip_prefix(&library)?;
-        let (compiled, encoding) = resonance_script::read_scenario(path, Some(&library), None)?
-            .compile_with_encoding(&definitions)?;
+        let (compiled, encoding) =
+            resonance_script::read_scenario(path, Some(&library), None)?.compile(&definitions)?;
         if let Some(original) = &original
             && compiled != fs::read(original.join(relative).with_extension("ssb"))?
         {
             return Err(format!("native bytes differ: {}", path.display()).into());
         }
         // Binary export must retain the same meaning when read back into source.
-        let decompile = if encoding == symphonia_script::message::TextEncoding::Utf8 {
-            scenario::decompile_utf8_with_context
-        } else {
-            scenario::decompile_with_context
-        };
-        let result = decompile(&compiled, &definitions, Context::from_path(relative))
-            .map_err(|error| format!("{}: {error}", relative.display()))?;
+        let result = scenario::decompile(
+            &compiled,
+            &definitions,
+            Context::from_path(relative),
+            encoding,
+        )
+        .map_err(|error| format!("{}: {error}", relative.display()))?;
         if let Some(output) = &output {
             let target = output.join(relative);
             support::regular(&target)?;

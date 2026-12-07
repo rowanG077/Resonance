@@ -7,23 +7,25 @@ impl GameWorld {
         if let Some(handle) = actor.authored_handle {
             return Ok(handle);
         }
-        let handle = self.allocate_effect()?;
+        let handle = self.effects.allocate_effect()?;
         self.actors.get_mut(&id).unwrap().authored_handle = Some(handle);
-        self.authored_actors.insert(handle, id);
         Ok(handle)
     }
 
     pub(crate) fn actor_id(&self, handle: i32) -> Result<i32, String> {
-        self.authored_actors
-            .get(&handle)
-            .copied()
-            .filter(|id| {
-                self.actors
-                    .get(id)
-                    .is_some_and(|actor| !actor.retiring && actor.authored_handle == Some(handle))
-            })
-            .ok_or_else(|| "actor handle is stale".into())
+        resolve(&self.actors, handle)
     }
+}
+pub(crate) fn resolve(
+    actors: &std::collections::BTreeMap<i32, crate::Actor>,
+    handle: i32,
+) -> Result<i32, String> {
+    actors
+        .iter()
+        .find_map(|(&id, actor)| {
+            (!actor.retiring && actor.authored_handle == Some(handle)).then_some(id)
+        })
+        .ok_or_else(|| "actor handle is stale".into())
 }
 
 impl NativeHost<'_> {
@@ -60,18 +62,6 @@ field_api! {
     };
     #[scalar, suspends]
     actors::interact(ACTOR) => |h, a, _| {
-        let actor = a[0];
-        let key = h.actor_id(actor)? as u32;
-        let kind = symphonia_constants::EventKind::ActorInteraction;
-        let Some(entry) = h.scenario.event(kind.into(), key) else {
-            return DONE;
-        };
-        let completion = h.world.operations.begin()?;
-        h.queue_child(entry, ChildStart::Callback {
-            key,
-            actor,
-            completion: completion.clone(),
-        })?;
-        h.suspend(Wait::Complete(completion))
+        h.interact_actor(a[0], h.actor_id(a[0])? as u32)
     };
 }

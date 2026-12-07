@@ -1,27 +1,18 @@
 //! Exercise the production material system with the Salvation wing bindings.
 use super::*;
 use crate::native::MeshMaterial3d;
-use bevy::ecs::{change_detection::Tick, system::RunSystemOnce};
+use crate::test_support::TestApp;
+use bevy::ecs::change_detection::Tick;
 use resonance_events::{Actor, SavePoint, WingStyle, effect::CharacterLight};
 
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; no window or audio device"]
 fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_scene() -> Result<()>
 {
-    let root = PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").context("cooked assets")?);
     use symphonia_constants::{FieldId, FieldModelId};
-    let mut package = crate::new_game::FieldPackage::prepare(
-        &root,
-        &resonance_content::library::Library::open(&root, &[])?
-            .native_key(FieldId::TowerOfSalvation0535.into())?,
-        &mut Default::default(),
-        || false,
-    )?;
+    let install = crate::test_support::Install::new()?;
+    let mut package = install.field(FieldId::TowerOfSalvation0535.into())?;
     let manifest = &mut package.assets;
-    let script: Vec<_> = [4u16, 0, 0, 0, 0x20ff]
-        .into_iter()
-        .flat_map(u16::to_be_bytes)
-        .collect();
     manifest.parts.clear();
     manifest.doors.clear();
     manifest.ground = vec![resonance_content::field::CollisionGroup {
@@ -33,23 +24,16 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         ],
         triangles: vec![[0, 1, 2]],
     }];
-    let mut entry = resonance_game::field::FieldEntry {
-        data: Some(package.data.clone()),
-        menu_files: package.files.clone(),
-        ..Default::default()
-    };
-    entry.persistent.party = Some(resonance_events::party::Party::new(
-        &package.data,
-        Default::default(),
-    )?);
-    let mut field = FieldSession::enter(&script, manifest, entry)?;
+    let entry = crate::field_test::model_entry(&package)?;
+    let mut field = crate::field_test::unscripted(&package, entry)?;
     field.events.world = Default::default();
     // Predict the empty scene first; explicit endpoints isolate rendering from
     // gameplay scripts, physics and the wing particle emitter.
     let mut storage = resonance_game::field::PredictionBuffer::new()?;
-    let mut next = storage.predict(&field, Default::default())?;
-    let next_world = &mut next.state.as_mut().unwrap().events.world;
+    let mut next = storage.predict(&field, Default::default())?.unwrap();
+    let next_world = &mut next.events.world;
     *next_world = Default::default();
+    let manifest = &package.assets;
     let wing = |id: FieldModelId| {
         manifest
             .actors
@@ -125,24 +109,13 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
     prediction.reserve()?;
     prediction.predict(
         prediction::Key::Field(Tick::new(1), Default::default()),
-        || Ok(prediction::Endpoint::Field(next)),
+        |_| Ok(prediction::Endpoint::Field(next)),
     );
 
-    let mut app = App::new();
-    app.add_plugins((
-        MinimalPlugins,
-        AssetPlugin {
-            file_path: root.to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-    ))
-    .init_asset::<Image>()
-    .init_resource::<Applied>()
-    .init_resource::<crate::sparse_animation::affine::Locals>();
-    let server = app.world().resource::<AssetServer>();
+    let mut app = crate::field_test::pose_app(&install.root, &package)?;
+    let server = app.read_resource::<AssetServer>();
     // This fixture exercises material publication without spawning geometry,
     // but each prepared actor still needs its model layout.
-    let layout = std::sync::Arc::new(crate::model_asset::Data::default());
     let mut art = prepared_test_art(manifest, server);
     for resource in [colette, blue] {
         let mut spec = manifest
@@ -167,7 +140,7 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         art.models.insert(
             resource,
             vec![Part {
-                layout: Some(layout.clone()),
+                plan: Some(default()),
                 ..Part::fixture(spec)
             }],
         );
@@ -179,22 +152,13 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         assert_eq!(blue_material.multiply.as_ref().map(|b| b.texture), Some(0));
         Vec4::Z
     };
-    let mut meshes = Assets::<Mesh>::default();
-    let mut surfaces = Assets::<TitleSurface>::default();
-    let effects = crate::field_effects::Artwork::load(
-        manifest,
-        server,
-        &mut meshes,
-        &mut surfaces,
-        &package.files,
-        None,
-    )?;
     let mut bindings = Vec::new();
     for (&id, actor) in &field.events.world.actors {
         if id == 4 {
             continue;
         }
         let spec = &art.models[&actor.model_resource().unwrap()][0].spec;
+        let mut surfaces = app.edit_resource::<Assets<TitleSurface>>();
         let handles: Vec<_> = spec
             .materials
             .iter()
@@ -204,22 +168,13 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         let pass = if id == 5 { 1 } else { 2 };
         let mut part = ActorPart::new(id, actor, 0, pass, handles);
         part.prepared = true;
-        let entity = app
-            .world_mut()
-            .spawn((part, Transform::IDENTITY, Visibility::Inherited))
-            .id();
-        app.world_mut()
-            .get_mut::<ActorPart>(entity)
-            .unwrap()
-            .shadow_anchor = Some(entity);
+        let entity = app.spawn_node((part, Transform::IDENTITY, Visibility::Inherited));
+        app.edit_component::<ActorPart>(entity).shadow_anchor = Some(entity);
     }
     app.insert_resource(art)
-        .insert_resource(effects)
-        .insert_resource(meshes)
-        .insert_resource(surfaces)
-        .insert_resource(Session(field))
+        .insert_resource(Session::from_field(field, package.into()))
         .insert_resource(prediction);
-    app.world_mut().run_system_once(shadows::sync).unwrap();
+    app.run_once(shadows::sync);
     let mut draw = Schedule::default();
     draw.add_systems(
         (
@@ -232,7 +187,7 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
             .chain(),
     );
     for alpha in [0., 0.25, 0.5, 0.75, 1., 0.5, 0.] {
-        app.world_mut().resource_mut::<Prediction>().alpha = alpha;
+        app.edit_resource::<Prediction>().alpha = alpha;
         draw.run(app.world_mut());
         let mut shadows = app
             .world_mut()
@@ -244,43 +199,25 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
                 .scale
                 .abs_diff_eq(Vec3::new(scale, scale, 1.), 0.00001)
         );
-        let height_offset = app.world().resource::<Art>().shadows.spec.height_offset;
+        let current = app.read_resource::<Session>().field();
+        let predicted = app.read_resource::<Prediction>().field().unwrap();
+        let height_offset = app.read_resource::<Art>().shadows.spec.height_offset;
         assert!(
             (shadow.translation.z - (height_offset + 10. * alpha)).abs() < 0.00001,
             "fraction {alpha}: shadow={shadow:?}; current floor={:?}; predicted floor={:?}",
-            app.world()
-                .resource::<Session>()
-                .0
-                .collision()
-                .ground_surface([0.; 3]),
-            app.world()
-                .resource::<Prediction>()
-                .field()
-                .unwrap()
-                .collision()
-                .ground_surface([8., 0., 0.])
+            current.collision().ground_surface([0.; 3]),
+            predicted.collision().ground_surface([8., 0., 0.])
         );
-        assert!(
-            (app.world()
-                .resource::<Assets<TitleSurface>>()
-                .get(&material.0)
-                .unwrap()
-                .tint
-                .w
-                - (64. + 64. * alpha) / 255.)
-                .abs()
-                < 0.00001
-        );
-        let surfaces = app.world().resource::<Assets<TitleSurface>>();
+        let surfaces = app.read_resource::<Assets<TitleSurface>>();
+        let opacity = surfaces.get(&material.0).unwrap().tint.w;
+        assert!((opacity - (64. + 64. * alpha) / 255.).abs() < 0.00001);
         use resonance_content::CullFace;
-        assert_eq!(
-            surfaces.get(&bindings[2].1[0]).unwrap().cull,
-            if alpha > 0.5 {
-                CullFace::Front
-            } else {
-                CullFace::Back
-            }
-        );
+        let cull = if alpha > 0.5 {
+            CullFace::Front
+        } else {
+            CullFace::Back
+        };
+        assert_eq!(surfaces.get(&bindings[2].1[0]).unwrap().cull, cull);
         for (id, handles) in &bindings {
             for handle in handles {
                 let surface = surfaces.get(handle).unwrap();
@@ -298,31 +235,18 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
                 }
             }
         }
-        let field = &app.world().resource::<Session>().0;
-        assert_eq!(field.events.world.effect_tick, 127);
-        assert_eq!(field.events.world.actors[&1].position, [0.; 3]);
-        assert_eq!(field.events.world.save_points[0].glow_scale, 0.2);
+        let world = &current.events.world;
+        assert_eq!(world.effect_tick, 127);
+        assert_eq!(world.actors[&1].position, [0.; 3]);
+        assert_eq!(world.save_points[0].glow_scale, 0.2);
     }
     // Replacing an actor must not smear its old material toward the new one.
-    app.world_mut()
-        .resource_mut::<Session>()
-        .0
-        .events
-        .world
-        .actors
-        .get_mut(&1)
-        .unwrap()
-        .instance += 100;
-    app.world_mut().resource_mut::<Prediction>().alpha = 0.5;
-    app.world_mut().run_system_once(pose).unwrap();
-    assert_eq!(
-        app.world()
-            .resource::<Assets<TitleSurface>>()
-            .get(&bindings[0].1[0])
-            .unwrap()
-            .field_light
-            .x,
-        10.
-    );
+    let field = app.edit_resource::<Session>().into_inner().field_mut();
+    field.events.world.actors.get_mut(&1).unwrap().instance += 100;
+    app.edit_resource::<Prediction>().alpha = 0.5;
+    app.run_once(pose);
+    let surfaces = app.read_resource::<Assets<TitleSurface>>();
+    let first = surfaces.get(&bindings[0].1[0]).unwrap();
+    assert_eq!(first.field_light.x, 10.);
     Ok(())
 }

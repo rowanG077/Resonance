@@ -9,8 +9,10 @@ use anyhow::{Context as ContextExt, Result};
 use bevy::{
     asset::io::{
         AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, PathStream, Reader,
+        ReaderNotSeekableError, STACK_FUTURE_SIZE, SeekableReader, StackFuture,
     },
     prelude::*,
+    tasks::futures_lite::io::{AsyncRead, AsyncSeek, Cursor},
 };
 pub(super) use prefetch::{FieldPending, FieldPrefetch};
 use resonance_content::{
@@ -20,12 +22,14 @@ use resonance_content::{
     session::SessionData,
 };
 use std::{
+    io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc,
     },
+    task::{Context, Poll},
     thread::JoinHandle,
     time::Instant,
 };
@@ -78,50 +82,51 @@ fn geometry_only(part: &resonance_content::ScenePart) -> resonance_content::Scen
 
 /// The asset reader and preparation workers share the current language's inputs.
 /// Each in-flight read keeps its own immutable snapshot until it finishes.
-#[derive(Default, Clone)]
-pub(super) struct SharedCommon(Arc<RwLock<Option<Arc<startup::Common>>>>);
+pub(super) struct Published<T>(RwLock<Option<Arc<T>>>);
 
-impl SharedCommon {
-    pub fn get(&self) -> Option<Arc<startup::Common>> {
+impl<T> Default for Published<T> {
+    fn default() -> Self {
+        Self(RwLock::new(None))
+    }
+}
+impl<T> Published<T> {
+    pub fn get(&self) -> Option<Arc<T>> {
         self.0.read().unwrap().clone()
     }
 
-    pub fn install(&self, common: Arc<startup::Common>) {
-        *self.0.write().unwrap() = Some(common);
+    pub fn install(&self, value: impl Into<Option<Arc<T>>>) {
+        *self.0.write().unwrap() = value.into();
     }
 }
 
-#[derive(Resource, Clone)]
+/// A preparation can hold the installed library, while readers and render
+/// systems retain only this shared state across language changes.
+#[derive(Resource, Clone, Deref)]
 pub(super) struct Resident {
-    /// Keep startup resolution alive independently of the current scene's bytes.
     pub(super) library: Option<Library>,
     pub diagnostics: Diagnostics,
-    pub files: Arc<RwLock<Option<Arc<Files>>>>,
-    scopes: Arc<Mutex<Vec<std::sync::Weak<LoadScope>>>>,
+    #[deref]
+    shared: Arc<Residency>,
+}
+#[derive(Default)]
+pub(super) struct Residency {
+    pub files: Published<Files>,
+    scopes: Mutex<Vec<std::sync::Weak<LoadScope>>>,
     pub(crate) cache: Arc<Mutex<Cache>>,
-    pub common: SharedCommon,
-    pub active: Arc<AtomicBool>,
-    pub battle: Arc<AtomicBool>,
-    pub memory_reads: Arc<AtomicU64>,
-    pub unprepared_reads: Arc<AtomicU64>,
+    pub common: Arc<Published<startup::Common>>,
+    pub active: AtomicBool,
+    pub battle: AtomicBool,
+    pub memory_reads: AtomicU64,
+    pub unprepared_reads: AtomicU64,
 }
 impl Default for Resident {
     fn default() -> Self {
-        let common = SharedCommon::default();
+        let mut shared = Residency::default();
+        shared.common = shared.cache.lock().unwrap().common.clone();
         Self {
             library: None,
             diagnostics: Diagnostics::new(true),
-            files: Default::default(),
-            scopes: Default::default(),
-            cache: Arc::new(Mutex::new(Cache {
-                common: common.clone(),
-                ..Default::default()
-            })),
-            common,
-            active: Default::default(),
-            battle: Default::default(),
-            memory_reads: Default::default(),
-            unprepared_reads: Default::default(),
+            shared: Arc::new(shared),
         }
     }
 }
@@ -146,7 +151,8 @@ impl Resident {
     pub(super) fn clone_without_library(&self) -> Self {
         Self {
             library: None,
-            ..self.clone()
+            diagnostics: self.diagnostics.clone(),
+            shared: self.shared.clone(),
         }
     }
 
@@ -174,10 +180,7 @@ impl Resident {
         if let Some(common) = self.common.get() {
             return Ok(common.data.clone());
         }
-        let library = self.library(root)?;
-        let mut snapshot = library.snapshot();
-        resonance_content::preparation::records(&mut snapshot, &|| false)?;
-        let files = Files::from_snapshot(snapshot, || false, self.diagnostics.clone())?;
+        let files = records(&self.library(root)?, self.diagnostics.clone())?;
         Ok(Arc::new(SessionData::load(&files)?))
     }
 
@@ -193,74 +196,71 @@ impl Resident {
         let mut cache = self.cache.lock().unwrap();
         cache.previous = Arc::downgrade(&files);
         cache.audio.adopt_prepared(audio);
-        *self.files.write().unwrap() = Some(files);
+        self.files.install(files);
     }
 
     pub fn library(&self, root: &Path) -> Result<Library> {
-        if let Some(library) = &self.library {
-            return Ok(library.clone());
-        }
-        match self
-            .files
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|files| files.library())
-        {
-            Some(library) => Ok(library.clone()),
-            None => Library::open(root, &[]),
-        }
+        self.library
+            .clone()
+            .or_else(|| self.files.get()?.library().cloned())
+            .map_or_else(|| Library::open(root, &[]), Ok)
     }
 }
+
+/// The minimum snapshot used by save slots before common preparation finishes.
+pub(super) fn records(library: &Library, diagnostics: Diagnostics) -> Result<Files> {
+    let mut snapshot = library.snapshot();
+    resonance_content::preparation::records(&mut snapshot, &|| false)?;
+    Files::from_snapshot(snapshot, || false, diagnostics)
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
-    pub common: SharedCommon,
+    pub common: Arc<Published<startup::Common>>,
     pub audio: super::field_audio::Cache,
     /// The most recently captured field's bytes, while that field is still alive.
     pub previous: std::sync::Weak<Files>,
 }
-impl Cache {
-    pub(super) fn snapshot(&self, library: &Library) -> Result<Snapshot> {
-        match self.common.get() {
-            Some(common) => library.snapshot_with(&common.files),
-            None => Ok(library.snapshot()),
-        }
+impl Published<startup::Common> {
+    /// An admission uses one generation of definitions and their exact source files.
+    pub(super) fn snapshot(
+        &self,
+        library: &Library,
+    ) -> Result<(Option<Arc<startup::Common>>, Snapshot)> {
+        let common = self.get();
+        let snapshot = match &common {
+            Some(common) => library.snapshot_with(&common.files)?,
+            None => library.snapshot(),
+        };
+        Ok((common, snapshot))
     }
 }
-struct SharedReader(bevy::tasks::futures_lite::io::Cursor<Arc<[u8]>>);
-impl SharedReader {
-    fn new(bytes: Arc<[u8]>) -> Self {
-        Self(bevy::tasks::futures_lite::io::Cursor::new(bytes))
-    }
-}
-impl bevy::tasks::futures_lite::io::AsyncRead for SharedReader {
+
+struct SharedReader(Cursor<Arc<[u8]>>);
+impl AsyncRead for SharedReader {
     fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
         buffer: &mut [u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.0).poll_read(context, buffer)
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_read(cx, buffer)
     }
 }
-impl bevy::tasks::futures_lite::io::AsyncSeek for SharedReader {
+impl AsyncSeek for SharedReader {
     fn poll_seek(
-        mut self: std::pin::Pin<&mut Self>,
-        context: &mut std::task::Context<'_>,
-        position: std::io::SeekFrom,
-    ) -> std::task::Poll<std::io::Result<u64>> {
-        std::pin::Pin::new(&mut self.0).poll_seek(context, position)
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        position: io::SeekFrom,
+    ) -> Poll<io::Result<u64>> {
+        Pin::new(&mut self.0).poll_seek(cx, position)
     }
 }
 impl Reader for SharedReader {
     fn read_to_end<'a>(
         &'a mut self,
         buffer: &'a mut Vec<u8>,
-    ) -> bevy::asset::io::StackFuture<
-        'a,
-        std::io::Result<usize>,
-        { bevy::asset::io::STACK_FUTURE_SIZE },
-    > {
-        bevy::asset::io::StackFuture::from(async move {
+    ) -> StackFuture<'a, io::Result<usize>, STACK_FUTURE_SIZE> {
+        StackFuture::from(async move {
             let position = self.0.position();
             let bytes = self.0.get_ref();
             let start = position.min(bytes.len() as u64) as usize;
@@ -271,10 +271,7 @@ impl Reader for SharedReader {
         })
     }
 
-    fn seekable(
-        &mut self,
-    ) -> Result<&mut dyn bevy::asset::io::SeekableReader, bevy::asset::io::ReaderNotSeekableError>
-    {
+    fn seekable(&mut self) -> Result<&mut dyn SeekableReader, ReaderNotSeekableError> {
         Ok(self)
     }
 }
@@ -288,22 +285,13 @@ impl AssetReader for Resident {
             resonance_content::validate_asset_path(&key)
         }
         .map_err(asset_error)?;
-        let bytes = self
-            .files
-            .read()
-            .unwrap()
-            .as_ref()
-            .and_then(|files| files.read_optional(&key));
+        let bytes = self.files.get().and_then(|files| files.read_optional(&key));
         if let Some(bytes) = bytes
-            .or_else(|| {
-                self.common
-                    .get()
-                    .and_then(|common| common.files.read_optional(&key))
-            })
+            .or_else(|| self.common.get()?.files.read_optional(&key))
             .or_else(|| self.scoped_bytes(&key))
         {
             self.memory_reads.fetch_add(1, Ordering::Relaxed);
-            return Ok(SharedReader::new(bytes));
+            return Ok(SharedReader(Cursor::new(bytes)));
         }
         self.unprepared_reads.fetch_add(1, Ordering::Relaxed);
         self.diagnostics
@@ -367,17 +355,34 @@ pub(super) fn joined<T>(
         .map_err(|_| anyhow::anyhow!("{branch} preparation panicked"))?
 }
 
+/// Workers can check cancellation without owning or modifying the stop flag.
+pub(super) type Cancelled<'a> = &'a (dyn Fn() -> bool + Sync);
+
 pub(super) type Pending = Task<super::new_game::Session>;
 pub(super) type BattlePending = Task<super::battle::Package>;
 #[derive(Resource)]
 pub(super) struct Task<T: Send + 'static> {
-    receiver: Mutex<mpsc::Receiver<Result<T>>>,
     cancelled: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
+    // Joining publishes the only result. No second completion channel can
+    // race the worker's retirement. A panic still goes to the crash log.
+    worker: Mutex<Option<JoinHandle<Result<T>>>>,
     pub started: Instant,
     name: String,
 }
 impl Pending {
+    pub fn request(
+        world: &World,
+        checkpoint: Option<Vec<u8>>,
+        preferences: Option<resonance_content::menu_data::CustomizeSettings>,
+    ) -> Result<Self> {
+        Self::start(
+            world.resource::<crate::RunOptions>().assets.clone(),
+            checkpoint,
+            preferences,
+            world.resource::<Resident>(),
+        )
+    }
+
     pub fn start(
         root: PathBuf,
         checkpoint: Option<Vec<u8>>,
@@ -387,10 +392,9 @@ impl Pending {
         let library = resident.library(&root)?;
         let resident = resident.clone();
         let diagnostics = resident.diagnostics.clone();
-        Self::spawn("session start / saved checkpoint", move |stop| {
+        Self::spawn("session start / saved checkpoint", move |cancelled| {
             use super::new_game::{Session, UnplayablePosition};
             use super::saves::SceneCheckpoint;
-            let cancelled = || stop.load(Ordering::Relaxed);
             let Some(bytes) = checkpoint else {
                 return Session::capture_start(
                     &library,
@@ -415,7 +419,7 @@ impl Pending {
                 if fields.resolve(&field.field).is_ok() {
                     match Session::capture_start(
                         &library,
-                        Some(field.clone()),
+                        Some(field),
                         None,
                         &mut cache,
                         diagnostics.clone(),
@@ -436,69 +440,44 @@ impl Pending {
                     );
                 }
             }
-            let assets = saved.progress().assets()?.cloned().collect::<Vec<_>>();
-            let models = super::overworld::Package::required_models(
+            let progress = saved.progress();
+            let package = super::overworld::Selection::party(
                 &library,
-                &saved.progress().party,
-                &assets,
-            )?;
-            let package = Arc::new(super::overworld::Package::capture_for(
-                &library,
-                &mut cache,
-                None,
-                &assets,
-                &models,
-                cancelled,
-                diagnostics,
-            )?);
+                &progress.party,
+                progress.assets()?.cloned().collect(),
+            )?
+            .capture(&library, &mut cache, cancelled, diagnostics)?;
             Session::load_world_prepared(package, saved, &mut cache, cancelled)
         })
     }
 }
 pub(super) type WorldPending = Task<super::overworld::Package>;
-impl WorldPending {
-    pub fn overworld(
-        library: Library,
-        resident: &Resident,
-        cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
-        assets: Vec<symphonia_script::authored::AssetReference>,
-        models: std::collections::BTreeSet<resonance_content::overworld::document::ModelKey>,
-    ) -> Result<Self> {
-        let cache = resident.cache.clone();
-        let diagnostics = resident.diagnostics.clone();
-        Self::spawn("overworld", move |stop| {
-            let mut cache = cache.lock().unwrap();
-            super::overworld::Package::capture_for(
-                &library,
-                &mut cache,
-                cinematic.as_ref(),
-                &assets,
-                &models,
-                || stop.load(Ordering::Relaxed),
-                diagnostics,
-            )
-        })
-    }
-}
+
 impl BattlePending {
     pub fn battle(entry: super::battle::Entry, resident: &Resident) -> Result<Self> {
-        let cache = resident.cache.clone();
-        let diagnostics = resident.diagnostics.clone();
-        Self::spawn(
+        Self::cached(
             format!(
                 "battle {:?}; field {:?}; seed {}",
                 entry.setup, entry.options.field, entry.options.random_seed
             ),
-            move |stop| {
-                entry.prepare(&mut cache.lock().unwrap(), diagnostics, &|| {
-                    stop.load(Ordering::Relaxed)
-                })
-            },
+            resident,
+            move |cache, diagnostics, stop| entry.prepare(cache, diagnostics, &stop),
         )
     }
 }
 
 impl<T: Send + 'static> Task<T> {
+    pub(super) fn cached(
+        name: impl Into<String>,
+        resident: &Resident,
+        prepare: impl FnOnce(&mut Cache, Diagnostics, Cancelled<'_>) -> Result<T> + Send + 'static,
+    ) -> Result<Self> {
+        let cache = resident.cache.clone();
+        let diagnostics = resident.diagnostics.clone();
+        Self::spawn(name, move |stop| {
+            prepare(&mut cache.lock().unwrap(), diagnostics, stop)
+        })
+    }
     /// Extend the active snapshot on a worker, retaining the exact scene bytes.
     pub(super) fn media(
         name: impl Into<String>,
@@ -510,18 +489,17 @@ impl<T: Send + 'static> Task<T> {
         Self::spawn(name, move |stop| {
             let mut snapshot = library.snapshot();
             snapshot.reuse(files)?;
-            prepare(&mut snapshot, &|| stop.load(Ordering::Relaxed))
+            prepare(&mut snapshot, stop)
         })
     }
 
     pub(super) fn spawn(
         name: impl Into<String>,
-        job: impl FnOnce(Arc<AtomicBool>) -> Result<T> + Send + 'static,
+        job: impl FnOnce(Cancelled<'_>) -> Result<T> + Send + 'static,
     ) -> Result<Self> {
         let name = name.into();
         let worker_name = name.clone();
         info!(job = %name, "Starting background preparation");
-        let (send, receive) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = cancelled.clone();
         let worker = std::thread::Builder::new()
@@ -529,31 +507,33 @@ impl<T: Send + 'static> Task<T> {
             .spawn(move || {
                 let _span = info_span!("scene_preparation", job = %worker_name).entered();
                 let started = Instant::now();
-                let result = job(stop.clone()).with_context(|| format!("preparing {worker_name}"));
+                let cancelled = || stop.load(Ordering::Acquire);
+                let result = job(&cancelled).with_context(|| format!("preparing {worker_name}"));
                 let elapsed_ms = started.elapsed().as_millis();
                 match &result {
                     Ok(_) => info!(elapsed_ms, "Preparation completed"),
-                    Err(error) if stop.load(Ordering::Relaxed) => {
+                    Err(error) if cancelled() => {
                         debug!("Preparation cancelled: {error:#}")
                     }
                     Err(error) => error!(elapsed_ms, "Preparation failed: {error:#}"),
                 }
-                let _ = send.send(result);
+                result
             })?;
         Ok(Self {
-            receiver: Mutex::new(receive),
             cancelled,
-            worker: Some(worker),
+            worker: Mutex::new(Some(worker)),
             started: Instant::now(),
             name,
         })
     }
     pub fn poll(&self) -> Result<Option<Result<T>>> {
-        match self.receiver.lock().unwrap().try_recv() {
-            Ok(value) => Ok(Some(value)),
-            Err(mpsc::TryRecvError::Empty) => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("preparation worker for {} stopped after {:.3}s (possibly panicked; see crash report)", self.name, self.started.elapsed().as_secs_f64())),
+        if self.is_running() {
+            return Ok(None);
         }
+        self.join().map(Some).with_context(|| format!(
+            "preparation worker for {} stopped after {:.3}s (possibly panicked; see crash report)",
+            self.name, self.started.elapsed().as_secs_f64()
+        ))
     }
 
     /// A completed job and a stopped worker both produce terminal results.
@@ -564,23 +544,31 @@ impl<T: Send + 'static> Task<T> {
     /// CPU preparation runs independently of application and render updates.
     pub fn is_running(&self) -> bool {
         self.worker
+            .lock()
+            .unwrap()
             .as_ref()
-            .is_some_and(|worker| !worker.is_finished())
+            .is_some_and(|job| !job.is_finished())
+    }
+
+    fn join(&self) -> Option<Result<T>> {
+        let worker = self.worker.lock().unwrap().take()?;
+        worker
+            .join()
+            .inspect_err(|payload| {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string panic payload");
+                error!(job = %self.name, "Preparation worker panicked: {message}");
+            })
+            .ok()
     }
 }
 impl<T: Send + 'static> Drop for Task<T> {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Relaxed);
-        if let Some(worker) = self.worker.take()
-            && let Err(payload) = worker.join()
-        {
-            let message = payload
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| payload.downcast_ref::<&str>().copied())
-                .unwrap_or("non-string panic payload");
-            error!(job = %self.name, "Preparation worker panicked: {message}");
-        }
+        let _ = self.join();
     }
 }
 
@@ -685,42 +673,45 @@ mod tests {
     use resonance_content::diagnostics::Diagnostics;
     use std::fs;
 
+    fn worker_error(
+        name: &str,
+        job: impl FnOnce(Cancelled<'_>) -> Result<()> + Send + 'static,
+        panic: bool,
+        reason: &str,
+    ) {
+        let task = Task::spawn(name, job).unwrap();
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let error = loop {
+            match task.poll() {
+                Ok(None) => {}
+                Ok(Some(result)) if !panic => break result.unwrap_err(),
+                Err(error) if panic => break error,
+                other => panic!("unexpected worker status: {other:?}"),
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains(name), "{message}");
+        assert!(message.contains(reason), "{message}");
+    }
     #[test]
     fn failed_preparation_keeps_job_identity_and_cause() {
-        let task = Task::<()>::spawn("field 332", |_| {
-            Err(anyhow::anyhow!("missing mesh dragon.glb"))
-        })
-        .unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Some(result) = task.poll().unwrap() {
-                let error = format!("{:#}", result.unwrap_err());
-                assert!(error.contains("field 332"), "{error}");
-                assert!(error.contains("missing mesh dragon.glb"), "{error}");
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        worker_error(
+            "field 332",
+            |_| anyhow::bail!("missing mesh dragon.glb"),
+            false,
+            "missing mesh dragon.glb",
+        );
     }
-
     #[test]
     fn panicked_preparation_identifies_the_failed_job() {
-        let task = Task::<()>::spawn("battle formation 77", |_| {
-            panic!("broken battle preparation")
-        })
-        .unwrap();
-        let deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            if let Err(error) = task.poll() {
-                let error = format!("{error:#}");
-                assert!(error.contains("battle formation 77"), "{error}");
-                assert!(error.contains("stopped"), "{error}");
-                break;
-            }
-            assert!(Instant::now() < deadline);
-            std::thread::yield_now();
-        }
+        worker_error(
+            "battle formation 77",
+            |_| panic!("broken battle preparation"),
+            true,
+            "stopped",
+        );
     }
 
     #[test]
@@ -746,7 +737,7 @@ mod tests {
             };
             let mut files = Files::default();
             files.insert("prepared.bin".into(), Arc::from(b"verified".as_slice()));
-            *reader.files.write().unwrap() = Some(Arc::new(files));
+            reader.files.install(Arc::new(files));
             reader.active.store(true, Ordering::Release);
             let mut memory =
                 bevy::tasks::block_on(AssetReader::read(&reader, Path::new("prepared.bin")))

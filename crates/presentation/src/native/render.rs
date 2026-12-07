@@ -1,6 +1,8 @@
 //! Render-world half of the native frame renderer: one upload per data table,
 //! one pass per target, state changes only where consecutive draws differ.
-use super::{Draw, Frame, Material, Pass, Phase, Prepare, Source, Target as FrameTarget};
+use super::{
+    Destination, Draw, Frame, Material, Pass, Phase, Prepare, Source, Target as FrameTarget,
+};
 use crate::{field_dissolve::NativeScene, materials::SURFACE_CHANNELS};
 use bevy::{
     mesh::{MeshVertexBufferLayoutRef, PrimitiveTopology, VertexBufferLayout},
@@ -77,7 +79,7 @@ impl TargetKey {
         Self {
             samples: pass.samples,
             format,
-            depth: pass.depth,
+            depth: pass.destination != Destination::Output,
         }
     }
 
@@ -332,7 +334,7 @@ struct Target {
 struct Prepared {
     group: BindGroup,
     textures: [(TextureViewId, SamplerId); 4],
-    buffers: (BufferId, Option<BufferId>),
+    pulses: Option<BufferId>,
 }
 
 /// Keep distinct image configurations in insertion order. A lookup reuses
@@ -361,17 +363,16 @@ fn cached<K: PartialEq, V>(
 #[derive(Resource, Default)]
 struct FrameState {
     frame: Frame,
-    permutation: Vec<u32>,
     resolved: Vec<Option<Resolved>>,
     groups: Vec<Option<BindGroup>>,
 }
 
 /// Persistent GPU resources, independent of the frame being prepared and drawn.
-#[derive(Resource, Default)]
+#[derive(Resource)]
 struct Renderer {
     layouts: Layouts,
-    buffers: Option<Buffers>,
-    frame_group: Option<([BufferId; 6], BindGroup)>,
+    buffers: Buffers,
+    frame_group: Option<([BufferId; 4], BindGroup)>,
     materials: HashMap<Material, Prepared>,
     pipelines: HashMap<PipelineKey, CachedRenderPipelineId>,
     targets: HashMap<AttachmentId, Target>,
@@ -381,16 +382,16 @@ struct Renderer {
     offscreen_images: Recent<(Extent3d, TextureFormat), [NativeScene; 2]>,
     smaa: crate::anti_aliasing::NativeSmaa,
     scene_groups: Recent<(TextureViewId, TextureViewId), (BindGroup, BindGroup)>,
-    linear: Option<Sampler>,
-    repeating: Option<Sampler>,
+    linear: Sampler,
+    repeating: Sampler,
     blits: Recent<TextureViewId, BindGroup>,
     /// Panel bindings, for their current textures.
     panels: Recent<TextureViewId, BindGroup>,
-    nearest: Option<Sampler>,
+    nearest: Sampler,
     uniforms: Vec<u8>,
     /// Whether surface draws pass their material record row as an immediate;
-    /// decided on the first frame, see [`immediate_slot`].
-    immediate_slot: Option<bool>,
+    /// decided during render startup, see [`immediate_slot`].
+    immediate_slot: bool,
 }
 
 /// Surface draws pass their material record row to the fragment shader as an
@@ -428,7 +429,6 @@ pub(crate) struct GeometryStats {
 
 /// A draw with every GPU object it needs.
 struct Resolved {
-    topology: PrimitiveTopology,
     pipeline: CachedRenderPipelineId,
     vertex_buffer: Buffer,
     indices: Option<(Buffer, IndexFormat, Range<u32>)>,
@@ -451,7 +451,6 @@ pub(super) fn install(app: &mut App) {
     };
     render
         .insert_resource(shaders)
-        .init_resource::<Renderer>()
         .init_resource::<FrameState>()
         .init_resource::<Drawn>()
         .add_systems(RenderStartup, prepare_samples)
@@ -469,12 +468,10 @@ pub(crate) struct SamplePipelines {
 impl SamplePipelines {
     pub fn ready(&self, cache: &PipelineCache) -> anyhow::Result<bool> {
         for &id in &self.battle {
-            match cache.get_render_pipeline_state(id) {
-                CachedPipelineState::Ok(_) => {}
-                CachedPipelineState::Err(error) if !crate::gpu_prepare::shader_pending(error) => {
-                    anyhow::bail!("battle scene-sampling pipeline: {error}")
-                }
-                _ => return Ok(false),
+            if !crate::gpu_prepare::pipeline(cache, id)
+                .map_err(|e| anyhow::anyhow!("battle scene-sampling pipeline: {e}"))?
+            {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -482,10 +479,58 @@ impl SamplePipelines {
 }
 fn prepare_samples(
     mut commands: Commands,
-    mut renderer: ResMut<Renderer>,
+    device: Res<RenderDevice>,
     shaders: Res<Shaders>,
     cache: Res<PipelineCache>,
 ) {
+    use BufferUsages as Usage;
+    let buffers = {
+        let storage = |label, size| Growing::new(&device, label, Usage::STORAGE, size);
+        let stream = |label, stride| Growing::new(&device, label, Usage::VERTEX, stride * 16384);
+        let uniform = Usage::UNIFORM | Usage::COPY_DST;
+        Buffers {
+            uniforms: allocate(&device, "resonance/native-uniforms", uniform, UNIFORM_BYTES),
+            draws: storage("resonance/native-draws", 80 * 4096),
+            joints: storage("resonance/native-joints", 64 * 4096),
+            pulses: storage("resonance/native-refraction-pulses", PULSE_BYTES),
+            vertices: stream("resonance/native-vertices", STREAM_STRIDE),
+            ui_vertices: stream("resonance/native-ui-vertices", 60),
+            empty: allocate(&device, "resonance/native-empty", Usage::STORAGE, 256),
+        }
+    };
+
+    let linear = |address| {
+        device.create_sampler(&SamplerDescriptor {
+            address_mode_u: address,
+            address_mode_v: address,
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+            ..default()
+        })
+    };
+    let immediate_slot = immediate_slot(&device);
+    if immediate_slot {
+        info!("Native surface draws pass their material row as an immediate");
+    }
+    let mut renderer = Renderer {
+        layouts: default(),
+        buffers,
+        frame_group: None,
+        materials: default(),
+        pipelines: default(),
+        targets: default(),
+        scene: default(),
+        offscreen_images: default(),
+        smaa: default(),
+        scene_groups: default(),
+        linear: linear(AddressMode::ClampToEdge),
+        repeating: linear(AddressMode::Repeat),
+        blits: default(),
+        panels: default(),
+        nearest: device.create_sampler(&default()),
+        uniforms: default(),
+        immediate_slot,
+    };
     let mut prepare = |samples, material| {
         let target = TargetKey {
             samples,
@@ -512,6 +557,7 @@ fn prepare_samples(
     let refraction = [1, 2].map(|samples| {
         [false, true].map(|ripple| prepare(samples, Prepare::Refraction { ripple }))
     });
+    commands.insert_resource(renderer);
     commands.insert_resource(SamplePipelines {
         battle: ids,
         refraction,
@@ -591,7 +637,7 @@ struct PassTarget {
     size: Extent3d,
     key: TargetKey,
 }
-type AttachmentId = (u32, u32, u32, TextureFormat, bool);
+type AttachmentId = (u32, u32, TargetKey);
 impl PassTarget {
     fn resolve(pass: &Pass, resources: &Resources) -> Option<Self> {
         let (output, size, format) = match pass.target {
@@ -622,13 +668,7 @@ impl PassTarget {
     }
 
     fn id(&self) -> AttachmentId {
-        (
-            self.size.width,
-            self.size.height,
-            self.key.samples,
-            self.key.format,
-            self.key.depth,
-        )
+        (self.size.width, self.size.height, self.key)
     }
 
     fn texture(
@@ -871,7 +911,7 @@ impl Renderer {
                 let state = material.native_state();
                 names = state.defs;
                 buffers.push(key.mesh.as_ref()?.surface_layout(&mut names)?);
-                if self.immediate_slot == Some(true) {
+                if self.immediate_slot {
                     names.push("NATIVE_IMMEDIATE_SLOT");
                     immediate_size = IMMEDIATE_BYTES;
                 }
@@ -978,6 +1018,15 @@ impl Renderer {
         Some(id)
     }
 
+    fn image_pipeline<'r>(
+        &mut self,
+        resources: &'r Resources,
+        key: PipelineKey,
+    ) -> Option<&'r RenderPipeline> {
+        let id = self.pipeline(key, &resources.shaders, &resources.cache)?;
+        resources.cache.get_render_pipeline(id)
+    }
+
     fn image_group(
         &mut self,
         resources: &Resources,
@@ -991,13 +1040,10 @@ impl Renderer {
         };
         let device = &resources.device;
         cached(entries, 4, view.id(), || {
-            let nearest = self
-                .nearest
-                .get_or_insert_with(|| device.create_sampler(&SamplerDescriptor::default()));
             device.create_bind_group(
                 label,
                 &resources.cache.get_bind_group_layout(&self.layouts.flat),
-                &BindGroupEntries::sequential((view, &*nearest)),
+                &BindGroupEntries::sequential((view, &self.nearest)),
             )
         })
     }
@@ -1005,14 +1051,10 @@ impl Renderer {
     /// The material's textures as a bind group, rebuilt when a view changes.
     fn material(&mut self, material: &Material, resources: &Resources) -> Option<BindGroup> {
         let Resources {
-            device,
-            images,
-            fallback,
-            ..
+            images, fallback, ..
         } = resources;
-        let buffers = self.buffers.as_ref()?;
-        let uniforms = &buffers.uniforms;
-        let pulses = &buffers.pulses.buffer;
+        let uniforms = &self.buffers.uniforms;
+        let pulses = &self.buffers.pulses.buffer;
         let (_, used) = self.layouts.material(material.key);
         let mut slots = [&fallback.d2; 4];
         for i in 0..used {
@@ -1025,31 +1067,21 @@ impl Renderer {
         }
         let textures = slots.map(|s| (s.texture_view.id(), s.sampler.id()));
         let refracting = matches!(material.key, Prepare::Refraction { .. });
-        let buffers = (uniforms.id(), refracting.then(|| pulses.id()));
+        let pulse_id = refracting.then(|| pulses.id());
         if let Some(prepared) = self.materials.get(material)
             && prepared.textures == textures
-            && prepared.buffers == buffers
+            && prepared.pulses == pulse_id
         {
             return Some(prepared.group.clone());
         }
-        let repeating = refracting.then(|| {
-            self.repeating.get_or_insert_with(|| {
-                device.create_sampler(&SamplerDescriptor {
-                    address_mode_u: AddressMode::Repeat,
-                    address_mode_v: AddressMode::Repeat,
-                    mag_filter: FilterMode::Linear,
-                    min_filter: FilterMode::Linear,
-                    ..default()
-                })
-            })
-        });
+
         use BindingResource as Resource;
         let group = self
             .layouts
             .bind(material.key, resources, |input| match input {
                 TextureSlot(i) => Resource::TextureView(&slots[i].texture_view),
                 Filter(i) => Resource::Sampler(&slots[i].sampler),
-                Repeat => Resource::Sampler(repeating.as_deref().unwrap()),
+                Repeat => Resource::Sampler(&self.repeating),
                 Coverage => {
                     Resource::Buffer(binding(uniforms, COVERAGE_BASE, COVERAGE_BYTES as u64))
                 }
@@ -1061,7 +1093,7 @@ impl Renderer {
             Prepared {
                 group: group.clone(),
                 textures,
-                buffers,
+                pulses: pulse_id,
             },
         );
         Some(group)
@@ -1108,13 +1140,6 @@ fn draw(
     mut targets: Local<Vec<Option<PassTarget>>>,
     mut context: RenderContext,
 ) {
-    renderer.immediate_slot.get_or_insert_with(|| {
-        let enabled = immediate_slot(&resources.device);
-        if enabled {
-            info!("Native surface draws pass their material row as an immediate");
-        }
-        enabled
-    });
     drawn.draws.clear();
     drawn.pending = 0;
     drawn.geometry = default();
@@ -1145,7 +1170,7 @@ fn draw(
     if state.frame.passes.is_empty() {
         return;
     }
-    sort(state, &resources.meshes);
+    sort(&mut state.frame, &resources.meshes);
     let [surface_upload_bytes, ui_upload_bytes] = upload_frame(renderer, &state.frame, &resources);
     drawn.geometry = GeometryStats {
         surface_vertices: state.frame.vertices.vertices.len(),
@@ -1156,19 +1181,17 @@ fn draw(
         ui_upload_bytes,
     };
     prepare_draws(renderer, state, &targets, &resources, &mut drawn);
+    let recording = Recording {
+        state,
+        cache: &resources.cache,
+        frame_group: renderer.frame_group.as_ref().unwrap().1.clone(),
+        immediate: renderer.immediate_slot,
+    };
     let encoder = context.command_encoder();
     for (pass, target) in state.frame.passes.iter().zip(targets.drain(..)) {
         let Some(mut target) = target else { continue };
         target.redirect(pass, &resources, &mut textures, encoder);
-        draw_pass(
-            renderer,
-            state,
-            pass,
-            &target,
-            &resources,
-            &mut effects,
-            encoder,
-        );
+        recording.draw_pass(renderer, pass, &target, &resources, &mut effects, encoder);
     }
 }
 
@@ -1179,22 +1202,7 @@ fn upload_frame(renderer: &mut Renderer, frame: &Frame, resources: &Resources) -
         cache,
         ..
     } = resources;
-    use BufferUsages as Usage;
-    let buffers = renderer.buffers.get_or_insert_with(|| {
-        let storage = |label, size| Growing::new(device, label, Usage::STORAGE, size);
-        let stream = |label, stride| Growing::new(device, label, Usage::VERTEX, stride * 16384);
-        let uniform = Usage::UNIFORM | Usage::COPY_DST;
-        Buffers {
-            uniforms: allocate(device, "resonance/native-uniforms", uniform, UNIFORM_BYTES),
-            draws: storage("resonance/native-draws", 80 * 4096),
-            joints: storage("resonance/native-joints", 64 * 4096),
-            pulses: storage("resonance/native-refraction-pulses", PULSE_BYTES),
-            vertices: stream("resonance/native-vertices", STREAM_STRIDE),
-            ui_vertices: stream("resonance/native-ui-vertices", 60),
-            empty: allocate(device, "resonance/native-empty", Usage::STORAGE, 256),
-        }
-    });
-
+    let buffers = &mut renderer.buffers;
     // One upload per table.
     let data = &mut renderer.uniforms;
     data.clear();
@@ -1254,9 +1262,9 @@ fn upload_frame(renderer: &mut Renderer, frame: &Frame, resources: &Resources) -
 
     let title = frame.title_states.as_ref().unwrap_or(&buffers.empty);
     let world = frame.world_states.as_ref().unwrap_or(&buffers.empty);
+    // The device's uniform and sampler allocations cannot change. Only
+    // growing tables and independently published records need invalidation.
     let identity = [
-        buffers.uniforms.id(),
-        buffers.uniforms.id(),
         buffers.draws.buffer.id(),
         buffers.joints.buffer.id(),
         title.id(),
@@ -1297,11 +1305,7 @@ fn prepare_draws(
         resolved,
         ..
     } = state;
-    let buffers = renderer.buffers.as_ref().unwrap();
-    let streams = [
-        buffers.vertices.buffer.clone(),
-        buffers.ui_vertices.buffer.clone(),
-    ];
+
     // Materials once per frame, then every draw's pipeline and geometry.
     groups.clear();
     for material in &frame.materials {
@@ -1312,320 +1316,310 @@ fn prepare_draws(
     for (pass, target) in frame.passes.iter().zip(targets) {
         let Some(target) = target else { continue };
         for view in &frame.views[pass.views.start as usize..pass.views.end as usize] {
-            for index in view.draws.clone() {
-                let draw = &frame.draws[index as usize];
-                resolved[index as usize] = resolve(
+            for &index in &frame.order[view.draws.clone()] {
+                let draw = &frame.draws[index];
+                resolved[index] = resolve(
                     renderer,
                     draw,
                     &frame.materials[draw.material as usize],
                     view.fog.is_some(),
                     target.key,
-                    &streams,
                     resources,
                 );
             }
         }
     }
 
-    for (index, draw) in frame.draws.iter().enumerate() {
+    for &index in &frame.order {
+        let draw = &frame.draws[index];
         let (Some(item), Some(_)) = (&resolved[index], &groups[draw.material as usize]) else {
             continue;
         };
-        match resources.cache.get_render_pipeline_state(item.pipeline) {
-            CachedPipelineState::Ok(_) => {}
-            CachedPipelineState::Err(error) if !crate::gpu_prepare::shader_pending(error) => {}
-            _ => drawn.pending += 1,
+        if matches!(
+            crate::gpu_prepare::pipeline(&resources.cache, item.pipeline),
+            Ok(false)
+        ) {
+            drawn.pending += 1;
         }
         drawn.draws.push((draw.entity.into(), item.pipeline));
     }
 }
 
-fn draw_pass(
-    renderer: &mut Renderer,
-    state: &FrameState,
-    pass: &Pass,
-    target: &PassTarget,
-    resources: &Resources,
-    effects: &mut Effects,
-    encoder: &mut CommandEncoder,
-) {
-    let Resources {
-        device,
-        queue,
-        cache,
-        images,
-        ..
-    } = resources;
-    let Effects {
-        history,
-        dissolve,
-        refraction_ready,
-        smaa,
-    } = effects;
-    let attachments = renderer
-        .targets
-        .entry(target.id())
-        .or_insert_with(|| target.attachments(device))
-        .clone();
-    let depth = &attachments.depth;
-    let PassTarget { output, size, key } = target;
-    let format = &key.format;
-    let frame = &state.frame;
-    let frame_group = renderer.frame_group.as_ref().unwrap().1.clone();
-    let uniforms = renderer.buffers.as_ref().unwrap().uniforms.clone();
-    let immediate = renderer.immediate_slot == Some(true);
-    let draw_views = |render_pass: &mut wgpu::RenderPass<'_>, views, phase| {
-        encode(
-            render_pass,
-            state,
-            views,
-            &frame_group,
-            cache,
-            immediate,
-            phase,
-        )
-    };
-    let [r, g, b, a] = pass.clear;
-    let clear = wgpu::Color { r, g, b, a };
-    let dissolving = match (&pass.dissolve, history.as_mut()) {
-        // Nothing reads the kept scene before the next update, so the
-        // overlay is drawn in the scene pass instead of a second one.
-        (Some(effect), Some(history)) if !effect.keep && effect.opacity.x == 0. => {
-            history.invalidate();
-            None
-        }
-        (Some(effect), Some(history)) => Some((effect, history)),
-        _ => None,
-    };
-    let sampling = pass.particles || pass.captures;
-    let refraction = resources.samples.refraction[usize::from(pass.samples > 1)]
-        .map(|id| cache.get_render_pipeline(id));
-    let ready = dissolve
-        .as_ref()
-        .is_some_and(|pipeline| pipeline.ready(cache))
-        && refraction.iter().all(Option::is_some);
-    if ready
-        && pass.depth
-        && !pass.offscreen
-        && let Some(signal) = refraction_ready.as_deref()
-    {
-        signal.mark();
+/// Immutable frame bindings are shared by every scene, effect and overlay pass.
+struct Recording<'a> {
+    state: &'a FrameState,
+    cache: &'a PipelineCache,
+    frame_group: BindGroup,
+    immediate: bool,
+}
+impl Recording<'_> {
+    fn blit(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: &RenderPipeline, group: &BindGroup) {
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &self.frame_group, &[0, SLOT as u32]);
+        pass.set_bind_group(1, group, &[]);
+        pass.draw(0..3, 0..1);
     }
-    let refracting = pass
-        .refraction
-        .as_ref()
-        .filter(|effect| ready && state.groups[effect.material as usize].is_some());
-    let split = pass.scene_end;
-    // Both captures read the scene before any overlay, including the menu itself.
-    let capturing = frame
-        .scene_capture
-        .as_ref()
-        .filter(|_| pass.depth && !pass.offscreen);
-    let menu_capture = frame
-        .capture
-        .as_ref()
-        .filter(|_| pass.depth && !pass.offscreen);
-    let flashback = pass
-        .dissolve
-        .as_ref()
-        .and_then(|effect| effect.flashback)
-        .and_then(|mask| images.get(mask));
-    if flashback.is_none()
-        && dissolving.is_none()
-        && menu_capture.is_none()
-        && !sampling
-        && refracting.is_none()
-        && pass.smaa.is_none()
-        && capturing.is_none()
-    {
-        let mut render_pass = attachments.begin(encoder, "resonance/native", output, clear, false);
-        draw_views(&mut render_pass, pass.views.clone(), Phase::Scene);
-        if matches!(pass.target, FrameTarget::Window(_)) {
-            draw_panels(
-                renderer,
-                frame,
-                target,
-                resources,
-                &frame_group,
-                &mut render_pass,
-            );
-        }
-        return;
-    }
-    let target_key = TargetKey {
-        samples: 1,
-        format: *format,
-        depth: false,
-    };
-    let copy = renderer
-        .pipeline(target_key.image(Prepare::Blit), &resources.shaders, cache)
-        .and_then(|id| cache.get_render_pipeline(id));
-    // Scene first, into an image of its own that an effect reads or keeps.
-    let (pool, capacity) = if pass.offscreen {
-        (&mut renderer.offscreen_images, 4)
-    } else {
-        (&mut renderer.scene, 1)
-    };
-    let [scene, scratch] = cached(pool, capacity, (*size, *format), || {
-        std::array::from_fn(|_| NativeScene::new(device, *size, *format))
-    });
-    // SMAA S2x draws the scene part into a readable two-sample image and
-    // reconstructs both samples into the scene image, before the
-    // post-processing below. Until S2x is ready the frame draws plain MSAA.
-    let s2x = (pass.smaa == Some(resonance_content::menu_data::AntiAliasing::SmaaS2x)
-        && pass.samples == 2)
-        .then(|| {
-            renderer.smaa.s2x_target(
-                smaa,
-                images,
-                cache,
-                device,
-                queue,
-                UVec2::new(size.width, size.height),
-                *format,
-            )
-        })
-        .flatten();
-    {
-        // Particles and refraction read the scene's depth after its pass.
-        let keep_depth = sampling || refracting.is_some();
-        let image = s2x.as_ref().unwrap_or(&scene.view);
-        let single;
-        let target = if s2x.is_some() {
-            single = Target {
-                color: None,
-                depth: depth.clone(),
-            };
-            &single
-        } else {
-            &attachments
-        };
-        let mut render_pass =
-            target.begin(encoder, "resonance/native-scene", image, clear, keep_depth);
-        draw_views(&mut render_pass, pass.views.start..split, Phase::Scene);
-    }
-    if s2x.is_some() {
-        renderer
-            .smaa
-            .s2x_reconstruct(cache, encoder, &scene.texture);
-    }
-    // Each effect reads one completed scene. Battle samples precede field
-    // refraction; field captured meshes then read the same pre-refraction image.
-    for (phase, present) in [
-        (Phase::Particles, pass.particles),
-        (Phase::Captures, pass.captures || refracting.is_some()),
-    ] {
-        let Some(depth) = depth.as_ref().filter(|_| present) else {
-            continue;
-        };
-        let effect = refracting.filter(|_| phase == Phase::Captures);
-        if effect.is_none() && copy.is_none() {
-            continue;
-        }
-        let identity = (scene.view.id(), depth.id());
-        let (group, flat) = &*cached(&mut renderer.scene_groups, 4, identity, || {
-            let sampler = renderer.linear.get_or_insert_with(|| {
-                device.create_sampler(&SamplerDescriptor {
-                    mag_filter: FilterMode::Linear,
-                    min_filter: FilterMode::Linear,
-                    ..default()
-                })
-            });
-            let scene_group = device.create_bind_group(
-                "resonance/native-scene-sample",
-                &cache
-                    .get_bind_group_layout(&renderer.layouts.scene[usize::from(pass.samples > 1)]),
-                &BindGroupEntries::with_indices(((0, &scene.view), (1, &*sampler), (4, depth))),
-            );
-            let flat = device.create_bind_group(
-                "resonance/native-scene-copy",
-                &cache.get_bind_group_layout(&renderer.layouts.flat),
-                &BindGroupEntries::sequential((&scene.view, &*sampler)),
-            );
-            (scene_group, flat)
-        });
-        {
-            let mut render_pass = Target::default().begin(
-                encoder,
-                "resonance/native-scene-effects",
-                &scratch.view,
-                default(),
-                false,
-            );
-            render_pass.set_bind_group(0, &frame_group, &[0, SLOT as u32]);
-            if let Some(effect) = effect {
-                render_pass.set_bind_group(
-                    1,
-                    state.groups[effect.material as usize].as_ref().unwrap(),
-                    &[],
-                );
-                render_pass.set_bind_group(2, group, &[]);
-                render_pass.set_pipeline(refraction[0].unwrap());
-                render_pass.draw(0..3, 0..1);
-                render_pass.set_pipeline(refraction[1].unwrap());
-                render_pass.draw(0..6, 0..effect.pulses.len() as u32);
-            } else {
-                render_pass.set_pipeline(copy.unwrap());
-                render_pass.set_bind_group(1, flat, &[]);
-                render_pass.draw(0..3, 0..1);
-                render_pass.set_bind_group(2, group, &[]);
-            }
-            draw_views(&mut render_pass, pass.views.start..split, phase);
-        }
-        std::mem::swap(scene, scratch);
-    }
-    if let (Some(mask), Some(pipeline)) = (flashback, dissolve.as_deref())
-        && pipeline.apply_flashback(
-            cache,
+
+    fn draw_pass(
+        &self,
+        renderer: &mut Renderer,
+        pass: &Pass,
+        target: &PassTarget,
+        resources: &Resources,
+        effects: &mut Effects,
+        encoder: &mut CommandEncoder,
+    ) {
+        let Resources {
             device,
-            encoder,
-            &scene.view,
-            &mask.texture_view,
-            &scratch.view,
-        )
-    {
-        std::mem::swap(scene, scratch);
-    }
-    // Scripts may retire actors under a fade before requesting battle;
-    // the shatter keeps the last visible scene.
-    if let (Some(capture), Some((effect, history))) = (capturing, &dissolving)
-        && effect.fading_out()
-        && let Some(kept) = history.valid_texture()
-    {
-        capture.0.copy_native(kept, images, encoder);
-    }
-    let current = match (dissolve.as_deref(), dissolving) {
-        (Some(pipeline), Some((effect, history))) => {
-            if effect.opacity.x != 0. {
-                queue.write_buffer(
-                    &uniforms,
-                    DISSOLVE_BASE,
-                    bytemuck::cast_slice(&effect.opacity.to_array()),
-                );
+            queue,
+            cache,
+            images,
+            ..
+        } = resources;
+        let Effects {
+            history,
+            dissolve,
+            refraction_ready,
+            smaa,
+        } = effects;
+        let attachments = renderer
+            .targets
+            .entry(target.id())
+            .or_insert_with(|| target.attachments(device))
+            .clone();
+        let depth = &attachments.depth;
+        let PassTarget { output, size, key } = target;
+        let format = &key.format;
+        let state = self.state;
+        let frame = &state.frame;
+        let [r, g, b, a] = pass.clear;
+        let clear = wgpu::Color { r, g, b, a };
+        let dissolving = match (&pass.dissolve, history.as_mut()) {
+            // Nothing reads the kept scene before the next update, so the
+            // overlay is drawn in the scene pass instead of a second one.
+            (Some(effect), Some(history)) if !effect.keep && effect.opacity.x == 0. => {
+                history.invalidate();
+                None
             }
-            let view = history.native(
-                effect,
-                scene,
-                device,
-                cache,
-                pipeline,
-                encoder,
-                &uniforms,
-                DISSOLVE_BASE as u32,
-            );
-            let texture = if view.id() == scene.view.id() {
-                scene.texture.clone()
-            } else {
-                history.kept_texture().unwrap().clone()
-            };
-            (view, texture)
+            (Some(effect), Some(history)) => Some((effect, history)),
+            _ => None,
+        };
+        let sampling = pass.particles || pass.captures;
+        let refraction = resources.samples.refraction[usize::from(pass.samples > 1)]
+            .map(|id| cache.get_render_pipeline(id));
+        let ready = dissolve
+            .as_ref()
+            .is_some_and(|pipeline| pipeline.ready(cache))
+            && refraction.iter().all(Option::is_some);
+        if ready
+            && pass.destination == Destination::Scene
+            && let Some(signal) = refraction_ready.as_deref()
+        {
+            signal.mark();
         }
-        _ => (scene.view.clone(), scene.texture.clone()),
-    };
-    // Then SMAA, after the dissolve.
-    let current = match pass.smaa {
-        Some(mode) => {
-            if renderer.smaa.encode(
+        let refracting = pass
+            .refraction
+            .as_ref()
+            .filter(|effect| ready && state.groups[effect.material as usize].is_some());
+        let split = pass.scene_end;
+        // Both captures read the scene before any overlay, including the menu itself.
+        let capturing = frame
+            .scene_capture
+            .as_ref()
+            .filter(|_| pass.destination == Destination::Scene);
+        let menu_capture = frame
+            .capture
+            .as_ref()
+            .filter(|_| pass.destination == Destination::Scene);
+        let flashback = pass
+            .dissolve
+            .as_ref()
+            .and_then(|effect| effect.flashback)
+            .and_then(|mask| images.get(mask));
+        if flashback.is_none()
+            && dissolving.is_none()
+            && menu_capture.is_none()
+            && !sampling
+            && refracting.is_none()
+            && pass.smaa.is_none()
+            && capturing.is_none()
+        {
+            let mut render_pass =
+                attachments.begin(encoder, "resonance/native", output, clear, false);
+            self.views(&mut render_pass, pass.views.clone(), Phase::Scene);
+            if matches!(pass.target, FrameTarget::Window(_)) {
+                self.draw_panels(renderer, target, resources, &mut render_pass);
+            }
+            return;
+        }
+        let target_key = TargetKey {
+            samples: 1,
+            format: *format,
+            depth: false,
+        };
+        let copy = renderer.image_pipeline(resources, target_key.image(Prepare::Blit));
+        // Scene first, into an image of its own that an effect reads or keeps.
+        let (pool, capacity) = if pass.destination == Destination::Offscreen {
+            (&mut renderer.offscreen_images, 4)
+        } else {
+            (&mut renderer.scene, 1)
+        };
+        let [scene, scratch] = cached(pool, capacity, (*size, *format), || {
+            std::array::from_fn(|_| NativeScene::new(device, *size, *format))
+        });
+        // SMAA S2x draws the scene part into a readable two-sample image and
+        // reconstructs both samples into the scene image, before the
+        // post-processing below. Until S2x is ready the frame draws plain MSAA.
+        let s2x = (pass.smaa == Some(resonance_content::menu_data::AntiAliasing::SmaaS2x)
+            && pass.samples == 2)
+            .then(|| {
+                renderer.smaa.s2x_target(
+                    smaa,
+                    images,
+                    cache,
+                    device,
+                    queue,
+                    UVec2::new(size.width, size.height),
+                    *format,
+                )
+            })
+            .flatten();
+        {
+            // Particles and refraction read the scene's depth after its pass.
+            let keep_depth = sampling || refracting.is_some();
+            let image = s2x.as_ref().unwrap_or(&scene.view);
+            let single;
+            let target = if s2x.is_some() {
+                single = Target {
+                    color: None,
+                    depth: depth.clone(),
+                };
+                &single
+            } else {
+                &attachments
+            };
+            let mut render_pass =
+                target.begin(encoder, "resonance/native-scene", image, clear, keep_depth);
+            self.views(&mut render_pass, pass.views.start..split, Phase::Scene);
+        }
+        if s2x.is_some() {
+            renderer
+                .smaa
+                .s2x_reconstruct(cache, encoder, &scene.texture);
+        }
+        // Each effect reads one completed scene. Battle samples precede field
+        // refraction; field captured meshes then read the same pre-refraction image.
+        for (phase, present) in [
+            (Phase::Particles, pass.particles),
+            (Phase::Captures, pass.captures || refracting.is_some()),
+        ] {
+            let Some(depth) = depth.as_ref().filter(|_| present) else {
+                continue;
+            };
+            let effect = refracting.filter(|_| phase == Phase::Captures);
+            if effect.is_none() && copy.is_none() {
+                continue;
+            }
+            let identity = (scene.view.id(), depth.id());
+            let (group, flat) = &*cached(&mut renderer.scene_groups, 4, identity, || {
+                let scene_group = device.create_bind_group(
+                    "resonance/native-scene-sample",
+                    &cache.get_bind_group_layout(
+                        &renderer.layouts.scene[usize::from(pass.samples > 1)],
+                    ),
+                    &BindGroupEntries::with_indices((
+                        (0, &scene.view),
+                        (1, &renderer.linear),
+                        (4, depth),
+                    )),
+                );
+                let flat = device.create_bind_group(
+                    "resonance/native-scene-copy",
+                    &cache.get_bind_group_layout(&renderer.layouts.flat),
+                    &BindGroupEntries::sequential((&scene.view, &renderer.linear)),
+                );
+                (scene_group, flat)
+            });
+            {
+                let mut render_pass = Target::default().begin(
+                    encoder,
+                    "resonance/native-scene-effects",
+                    &scratch.view,
+                    default(),
+                    false,
+                );
+                if let Some(effect) = effect {
+                    render_pass.set_bind_group(0, &self.frame_group, &[0, SLOT as u32]);
+                    render_pass.set_bind_group(
+                        1,
+                        state.groups[effect.material as usize].as_ref().unwrap(),
+                        &[],
+                    );
+                    render_pass.set_bind_group(2, group, &[]);
+                    render_pass.set_pipeline(refraction[0].unwrap());
+                    render_pass.draw(0..3, 0..1);
+                    render_pass.set_pipeline(refraction[1].unwrap());
+                    render_pass.draw(0..6, 0..effect.pulses.len() as u32);
+                } else {
+                    self.blit(&mut render_pass, copy.unwrap(), flat);
+                    render_pass.set_bind_group(2, group, &[]);
+                }
+                self.views(&mut render_pass, pass.views.start..split, phase);
+            }
+            std::mem::swap(scene, scratch);
+        }
+        if let (Some(mask), Some(pipeline)) = (flashback, dissolve.as_deref())
+            && pipeline.apply_flashback(
+                cache,
+                device,
+                encoder,
+                &scene.view,
+                &mask.texture_view,
+                &scratch.view,
+            )
+        {
+            std::mem::swap(scene, scratch);
+        }
+        // Scripts may retire actors under a fade before requesting battle;
+        // the shatter keeps the last visible scene.
+        if let (Some(capture), Some((effect, history))) = (capturing, &dissolving)
+            && effect.fading_out()
+            && let Some(kept) = history.valid_texture()
+        {
+            capture.0.copy_native(kept, images, encoder);
+        }
+        let uniforms = &renderer.buffers.uniforms;
+        let current = match (dissolve.as_deref(), dissolving) {
+            (Some(pipeline), Some((effect, history))) => {
+                if effect.opacity.x != 0. {
+                    queue.write_buffer(
+                        uniforms,
+                        DISSOLVE_BASE,
+                        bytemuck::cast_slice(&effect.opacity.to_array()),
+                    );
+                }
+                let view = history.native(
+                    effect,
+                    scene,
+                    device,
+                    cache,
+                    pipeline,
+                    encoder,
+                    uniforms,
+                    DISSOLVE_BASE as u32,
+                );
+                let texture = if view.id() == scene.view.id() {
+                    scene.texture.clone()
+                } else {
+                    history.kept_texture().unwrap().clone()
+                };
+                (view, texture)
+            }
+            _ => (scene.view.clone(), scene.texture.clone()),
+        };
+        // Then SMAA, after the dissolve.
+        let current = if let Some(mode) = pass.smaa
+            && renderer.smaa.encode(
                 smaa,
                 mode,
                 images,
@@ -1636,94 +1630,80 @@ fn draw_pass(
                 &current.1,
                 &scratch.texture,
             ) {
-                (scratch.view.clone(), scratch.texture.clone())
-            } else {
-                current
-            }
-        }
-        None => current,
-    };
-    // Bevy copies the field camera's image once its passes are done.
-    for capture in [menu_capture, capturing.map(|c| &c.0)]
-        .into_iter()
-        .flatten()
-    {
-        capture.copy_native(&current.1, images, encoder);
-    }
-    // Then the kept image and the overlay views into the shared target.
-    let key = key.image(Prepare::Blit);
-    let blit = renderer.pipeline(key, &resources.shaders, cache);
-    let group = renderer.image_group(resources, &current.0, false);
-    let mut render_pass = attachments.begin(
-        encoder,
-        "resonance/native-overlay",
-        output,
-        wgpu::Color::BLACK,
-        false,
-    );
-    if let Some(blit) = blit.and_then(|id| cache.get_render_pipeline(id)) {
-        render_pass.set_pipeline(blit);
-        render_pass.set_bind_group(0, &frame_group, &[0, SLOT as u32]);
-        render_pass.set_bind_group(1, group, &[]);
-        render_pass.draw(0..3, 0..1);
-    }
-    draw_views(&mut render_pass, split..pass.views.end, Phase::Scene);
-}
-
-fn draw_panels(
-    renderer: &mut Renderer,
-    frame: &Frame,
-    target: &PassTarget,
-    resources: &Resources,
-    frame_group: &BindGroup,
-    render_pass: &mut wgpu::RenderPass<'_>,
-) {
-    if frame.panels.is_empty() {
-        return;
-    }
-    let size = target.size;
-    let key = target.key.image(Prepare::Panel);
-    let Some(ready) = renderer
-        .pipeline(key, &resources.shaders, &resources.cache)
-        .and_then(|id| resources.cache.get_render_pipeline(id))
-    else {
-        return;
-    };
-    for panel in &frame.panels {
-        let Some(image) = resources.images.get(panel.image) else {
-            continue;
+            (scratch.view.clone(), scratch.texture.clone())
+        } else {
+            current
         };
-        let group = renderer.image_group(resources, &image.texture_view, true);
-        let [x, y, width, height] = panel.rect;
-        let (right, bottom) = (size.width as f32, size.height as f32);
-        let (x, y) = (x.min(right), y.min(bottom));
-        let (width, height) = (width.min(right - x), height.min(bottom - y));
-        if width > 0. && height > 0. {
-            render_pass.set_pipeline(ready);
-            render_pass.set_bind_group(0, frame_group, &[0, SLOT as u32]);
-            render_pass.set_bind_group(1, group, &[]);
-            render_pass.set_viewport(x, y, width, height, 0., 1.);
-            render_pass.draw(0..3, 0..1);
+        // Bevy copies the field camera's image once its passes are done.
+        for capture in [menu_capture, capturing.map(|c| &c.0)]
+            .into_iter()
+            .flatten()
+        {
+            capture.copy_native(&current.1, images, encoder);
+        }
+        // Then the kept image and the overlay views into the shared target.
+        let key = key.image(Prepare::Blit);
+        let blit = renderer.image_pipeline(resources, key);
+        let group = renderer.image_group(resources, &current.0, false);
+        let mut render_pass = attachments.begin(
+            encoder,
+            "resonance/native-overlay",
+            output,
+            wgpu::Color::BLACK,
+            false,
+        );
+        if let Some(blit) = blit {
+            self.blit(&mut render_pass, blit, group);
+        }
+        self.views(&mut render_pass, split..pass.views.end, Phase::Scene);
+    }
+
+    fn draw_panels(
+        &self,
+        renderer: &mut Renderer,
+        target: &PassTarget,
+        resources: &Resources,
+        render_pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let frame = &self.state.frame;
+        if frame.panels.is_empty() {
+            return;
+        }
+        let size = target.size;
+        let key = target.key.image(Prepare::Panel);
+        let Some(ready) = renderer.image_pipeline(resources, key) else {
+            return;
+        };
+        for panel in &frame.panels {
+            let Some(image) = resources.images.get(panel.image) else {
+                continue;
+            };
+            let group = renderer.image_group(resources, &image.texture_view, true);
+            let [x, y, width, height] = panel.rect;
+            let (right, bottom) = (size.width as f32, size.height as f32);
+            let (x, y) = (x.min(right), y.min(bottom));
+            let (width, height) = (width.min(right - x), height.min(bottom - y));
+            if width > 0. && height > 0. {
+                render_pass.set_viewport(x, y, width, height, 0., 1.);
+                self.blit(render_pass, ready, group);
+            }
         }
     }
 }
 
 /// Finish the transparent sort of 3D views: draws without an authored order
 /// sort at the view depth of their mesh's AABB center, as in Bevy's phase.
-fn sort(state: &mut FrameState, meshes: &RenderAssets<RenderMesh>) {
-    let FrameState {
-        frame, permutation, ..
-    } = state;
+fn sort(frame: &mut Frame, meshes: &RenderAssets<RenderMesh>) {
     for view in &frame.views {
         if !view.sort {
             continue;
         }
-        let range = view.draws.start as usize..view.draws.end as usize;
         let row = view.view_from_world.row(2);
-        for (draw, record) in frame.draws[range.clone()]
-            .iter_mut()
-            .zip(&frame.records[range.clone()])
-        {
+        let draws = &mut frame.draws;
+        let order = &mut frame.order[view.draws.clone()];
+        for &index in order.iter() {
+            let draw = &mut draws[index];
+            let record = &frame.records[index];
             if draw.depth.is_nan() {
                 let center = draw
                     .mesh
@@ -1736,24 +1716,7 @@ fn sort(state: &mut FrameState, meshes: &RenderAssets<RenderMesh>) {
                 draw.depth = row.dot(Vec4::new(x, y, z, 1.));
             }
         }
-        let draws = &mut frame.draws[range.clone()];
-        let records = &mut frame.records[range];
-        permutation.clear();
-        permutation.extend(0..draws.len() as u32);
-        permutation.sort_by(|&a, &b| draws[a as usize].depth.total_cmp(&draws[b as usize].depth));
-        // Each cycle moves the CPU draw and its GPU row together. Mark visited
-        // slots as identity entries instead of cloning both full tables.
-        for start in 0..draws.len() {
-            let mut destination = start;
-            while permutation[destination] as usize != start {
-                let source =
-                    std::mem::replace(&mut permutation[destination], destination as u32) as usize;
-                draws.swap(source, destination);
-                records.swap(source, destination);
-                destination = source;
-            }
-            permutation[destination] = destination as u32;
-        }
+        order.sort_by(|&a, &b| draws[a].depth.total_cmp(&draws[b].depth));
     }
 }
 
@@ -1769,6 +1732,13 @@ impl Target {
         keep_depth: bool,
     ) -> wgpu::RenderPass<'a> {
         let Self { color, depth } = self;
+        let store = |keep| {
+            if keep {
+                StoreOp::Store
+            } else {
+                StoreOp::Discard
+            }
+        };
         encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some(label),
             color_attachments: &[Some(RenderPassColorAttachment {
@@ -1777,22 +1747,14 @@ impl Target {
                 resolve_target: color.as_ref().map(|_| &**resolve),
                 ops: Operations {
                     load: LoadOp::Clear(clear),
-                    store: if color.is_some() {
-                        StoreOp::Discard
-                    } else {
-                        StoreOp::Store
-                    },
+                    store: store(color.is_none()),
                 },
             })],
             depth_stencil_attachment: depth.as_ref().map(|view| RenderPassDepthStencilAttachment {
                 view,
                 depth_ops: Some(Operations {
                     load: LoadOp::Clear(0.),
-                    store: if keep_depth {
-                        StoreOp::Store
-                    } else {
-                        StoreOp::Discard
-                    },
+                    store: store(keep_depth),
                 }),
                 stencil_ops: None,
             }),
@@ -1801,177 +1763,188 @@ impl Target {
     }
 }
 
-/// Record the draws of consecutive views, changing state only where it differs.
-fn encode(
-    render_pass: &mut wgpu::RenderPass<'_>,
-    state: &FrameState,
-    views: Range<u32>,
-    frame_group: &BindGroup,
-    cache: &PipelineCache,
-    immediate: bool,
-    phase: Phase,
-) {
-    let FrameState {
-        frame,
-        resolved,
-        groups,
-        ..
-    } = state;
-    let mut pipeline = None;
-    let mut material = u32::MAX;
-    let mut coverage = u32::MAX;
-    let mut vertices = None;
-    let mut indices = None;
-    let mut slot = None;
-    for view_index in views {
-        let view = &frame.views[view_index as usize];
-        let offset = (view_index as u64 * 2 * SLOT) as u32;
-        render_pass.set_bind_group(0, frame_group, &[offset, offset + SLOT as u32]);
-        let mut draw_indices = view
-            .draws
-            .clone()
-            .filter(|&index| {
-                frame.materials[frame.draws[index as usize].material as usize].phase() == phase
-            })
-            .peekable();
-        while let Some(index) = draw_indices.next() {
-            let draw = &frame.draws[index as usize];
-            let (Some(item), Some(group)) =
-                (&resolved[index as usize], &groups[draw.material as usize])
-            else {
-                continue;
-            };
-            let Some(ready) = cache.get_render_pipeline(item.pipeline) else {
-                continue;
-            };
-            if pipeline != Some(item.pipeline) {
-                render_pass.set_pipeline(ready);
-                pipeline = Some(item.pipeline);
-                // Immediates need not survive a layout without them.
-                slot = None;
-            }
-            // The same record row the vertex shader reads for this instance.
-            if immediate
-                && matches!(
-                    frame.materials[draw.material as usize].key,
-                    Prepare::Surface(_)
-                )
-            {
-                let row = frame.records[index as usize].ids[0];
-                if slot != Some(row) {
-                    render_pass.set_immediates(0, bytemuck::bytes_of(&row));
-                    slot = Some(row);
+impl Recording<'_> {
+    /// Record the draws of consecutive views, changing state only where it differs.
+    fn views(&self, render_pass: &mut wgpu::RenderPass<'_>, views: Range<u32>, phase: Phase) {
+        let FrameState {
+            frame,
+            resolved,
+            groups,
+            ..
+        } = self.state;
+        let mut pipeline = None;
+        let mut material = None;
+        let mut vertices = None;
+        let mut indices = None;
+        let mut slot = None;
+        // Resolution always uses non-indexed triangle lists for streamed geometry.
+        // Even differently displaced particles can share a draw when these inputs
+        // are identical, since their offsets live in the vertices.
+        let stream = |i: usize| {
+            let draw = &frame.draws[i];
+            let range = draw.geometry.as_ref()?;
+            let item = resolved[i].as_ref()?;
+            let key = (
+                draw.material,
+                draw.coverage,
+                item.pipeline,
+                item.vertex_buffer.id(),
+                &frame.records[i],
+            );
+            range.len().is_multiple_of(3).then_some((key, range))
+        };
+        for view_index in views {
+            let view = &frame.views[view_index as usize];
+            let offset = (view_index as u64 * 2 * SLOT) as u32;
+            render_pass.set_bind_group(0, &self.frame_group, &[offset, offset + SLOT as u32]);
+            let mut draw_indices = frame.order[view.draws.clone()]
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    frame.materials[frame.draws[index].material as usize].phase() == phase
+                })
+                .peekable();
+            while let Some(index) = draw_indices.next() {
+                let draw = &frame.draws[index];
+                let (Some(item), Some(group)) = (&resolved[index], &groups[draw.material as usize])
+                else {
+                    continue;
+                };
+                let Some(ready) = self.cache.get_render_pipeline(item.pipeline) else {
+                    continue;
+                };
+                if pipeline.replace(item.pipeline) != Some(item.pipeline) {
+                    render_pass.set_pipeline(ready);
+                    // Immediates need not survive a layout without them.
+                    slot = None;
                 }
-            }
-            let ui = matches!(frame.materials[draw.material as usize].key, Prepare::Ui(_));
-            if material != draw.material || (ui && coverage != draw.coverage) {
-                if ui {
-                    let offset = (u64::from(draw.coverage) * COVERAGE_SLOT) as u32;
-                    render_pass.set_bind_group(1, group, &[offset]);
-                } else {
-                    render_pass.set_bind_group(1, group, &[]);
-                }
-                material = draw.material;
-                coverage = draw.coverage;
-            }
-            if vertices != Some(item.vertex_buffer.id()) {
-                render_pass.set_vertex_buffer(0, *item.vertex_buffer.slice(..));
-                vertices = Some(item.vertex_buffer.id());
-            }
-            let instances = index..index + 1;
-            match &item.indices {
-                Some((buffer, format, range)) => {
-                    if indices != Some(buffer.id()) {
-                        render_pass.set_index_buffer(*buffer.slice(..), *format);
-                        indices = Some(buffer.id());
+                // The same record row the vertex shader reads for this instance.
+                let key = frame.materials[draw.material as usize].key;
+                if self.immediate && matches!(key, Prepare::Surface(_)) {
+                    let row = frame.records[index].ids[0];
+                    if slot.replace(row) != Some(row) {
+                        render_pass.set_immediates(0, bytemuck::bytes_of(&row));
                     }
-                    render_pass.draw_indexed(
-                        range.clone(),
-                        item.vertex_range.start as i32,
-                        instances,
-                    );
                 }
-                None => {
-                    let mut end = item.vertex_range.end;
-                    // Streamed triangles with the same effective draw record can
-                    // share an invocation, including differently displaced scene
-                    // particles whose offsets live in their vertices.
-                    if draw.geometry.is_some()
-                        && item.topology == PrimitiveTopology::TriangleList
-                        && item.vertex_range.len().is_multiple_of(3)
-                    {
-                        while let Some(&next) = draw_indices.peek() {
-                            let next_draw = &frame.draws[next as usize];
-                            let Some(next_item) = &resolved[next as usize] else {
-                                break;
-                            };
-                            if next_draw.geometry.is_none()
-                                || next_draw.material != draw.material
-                                || next_draw.coverage != draw.coverage
-                                || next_item.pipeline != item.pipeline
-                                || next_item.topology != PrimitiveTopology::TriangleList
-                                || next_item.vertex_buffer.id() != item.vertex_buffer.id()
-                                || next_item.indices.is_some()
-                                || !next_item.vertex_range.len().is_multiple_of(3)
-                                || next_item.vertex_range.start != end
-                                || frame.records[next as usize] != frame.records[index as usize]
-                            {
-                                break;
-                            }
-                            end = next_item.vertex_range.end;
-                            draw_indices.next();
+                let binding = (draw.material, draw.coverage);
+                if material.replace(binding) != Some(binding) {
+                    let offset = matches!(key, Prepare::Ui(_))
+                        .then(|| (u64::from(draw.coverage) * COVERAGE_SLOT) as u32);
+                    render_pass.set_bind_group(1, group, offset.as_slice());
+                }
+                let id = item.vertex_buffer.id();
+                if vertices.replace(id) != Some(id) {
+                    render_pass.set_vertex_buffer(0, *item.vertex_buffer.slice(..));
+                }
+                let instance = index as u32;
+                let instances = instance..instance + 1;
+                match &item.indices {
+                    Some((buffer, format, range)) => {
+                        if indices.replace(buffer.id()) != Some(buffer.id()) {
+                            render_pass.set_index_buffer(*buffer.slice(..), *format);
                         }
+                        render_pass.draw_indexed(
+                            range.clone(),
+                            item.vertex_range.start as i32,
+                            instances,
+                        );
                     }
-                    render_pass.draw(item.vertex_range.start..end, instances);
+                    None => {
+                        let mut end = item.vertex_range.end;
+                        if let Some((batch, _)) = stream(index) {
+                            while let Some(&next) = draw_indices.peek()
+                                && let Some((key, range)) = stream(next)
+                                && range.start == end
+                                && key == batch
+                            {
+                                end = range.end;
+                                draw_indices.next();
+                            }
+                        }
+                        render_pass.draw(item.vertex_range.start..end, instances);
+                    }
                 }
             }
         }
     }
 }
-
 /// The pipeline a draw of `material` with this mesh uses in a pass.
-fn pipeline_key(
+/// Material and geometry needed to select the same pipeline during scene
+/// preparation and live drawing. UI uses a fixed layout without a mesh asset.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DrawRecipe {
+    pub mesh: Option<AssetId<Mesh>>,
     material: Prepare,
-    mesh: Option<&RenderMesh>,
-    skinned: bool,
     streamed: bool,
     fog: bool,
-    target: TargetKey,
-) -> PipelineKey {
-    let surface = matches!(material, Prepare::Surface(_));
-    let sampled = matches!(material, Prepare::SceneSample { .. });
-    PipelineKey {
-        mesh: if matches!(material, Prepare::Ui(_)) || (sampled && streamed) {
-            None
-        } else {
-            mesh.map(|mesh| MeshKey {
-                layout: mesh.layout.clone(),
-                topology: mesh.primitive_topology(),
-                skinned: surface
-                    && skinned
-                    && !streamed
-                    && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
-                    && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT),
-                streamed: surface && streamed,
-                fog: surface && fog,
-                strip_index_format: match mesh.primitive_topology() {
-                    PrimitiveTopology::LineStrip | PrimitiveTopology::TriangleStrip => {
-                        mesh.index_format()
-                    }
-                    _ => None,
-                },
-            })
-        },
-        target: TargetKey {
-            samples: if sampled {
-                if target.samples > 1 { 2 } else { 1 }
+}
+impl DrawRecipe {
+    pub fn new(
+        mesh: impl Into<Option<AssetId<Mesh>>>,
+        material: impl Into<Prepare>,
+        streamed: bool,
+        fog: bool,
+    ) -> Self {
+        Self {
+            mesh: mesh.into(),
+            material: material.into(),
+            streamed,
+            fog,
+        }
+    }
+
+    fn key(
+        self,
+        meshes: &RenderAssets<RenderMesh>,
+        skinned: bool,
+        target: TargetKey,
+    ) -> Option<(PipelineKey, Option<&RenderMesh>)> {
+        let Self {
+            mesh,
+            material,
+            streamed,
+            fog,
+        } = self;
+        let mesh = match mesh {
+            Some(id) => Some(meshes.get(id)?),
+            None => None,
+        };
+        let surface = matches!(material, Prepare::Surface(_));
+        let sampled = matches!(material, Prepare::SceneSample { .. });
+        let key = PipelineKey {
+            mesh: if matches!(material, Prepare::Ui(_)) || (sampled && streamed) {
+                None
             } else {
-                target.samples
+                mesh.map(|mesh| MeshKey {
+                    layout: mesh.layout.clone(),
+                    topology: mesh.primitive_topology(),
+                    skinned: surface
+                        && skinned
+                        && !streamed
+                        && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_INDEX)
+                        && mesh.layout.0.contains(Mesh::ATTRIBUTE_JOINT_WEIGHT),
+                    streamed: surface && streamed,
+                    fog: surface && fog,
+                    strip_index_format: match mesh.primitive_topology() {
+                        PrimitiveTopology::LineStrip | PrimitiveTopology::TriangleStrip => {
+                            mesh.index_format()
+                        }
+                        _ => None,
+                    },
+                })
             },
-            depth: target.depth && !sampled,
-            ..target
-        },
-        material,
+            target: TargetKey {
+                samples: if sampled {
+                    if target.samples > 1 { 2 } else { 1 }
+                } else {
+                    target.samples
+                },
+                depth: target.depth && !sampled,
+                ..target
+            },
+            material,
+        };
+        Some((key, mesh))
     }
 }
 
@@ -1979,45 +1952,36 @@ fn pipeline_key(
 /// scene pass; `None` until its mesh is uploaded.
 /// Skinned layouts are prepared skinned, as their draws are; without an
 /// explicit sample count the current scene pass's is used.
-pub(crate) fn prepare_pipeline(
-    world: &mut World,
-    request: &crate::gpu_prepare::Request,
-) -> Option<CachedRenderPipelineId> {
-    let format = crate::renderer::SCENE_COLOR_FORMAT;
-    world.resource_scope(|world, mut renderer: Mut<Renderer>| {
-        let meshes = world.resource::<RenderAssets<RenderMesh>>();
-        let mesh = match request.mesh {
-            Some(id) => Some(meshes.get(id)?),
-            None => None,
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct Preparer<'w> {
+    renderer: ResMut<'w, Renderer>,
+    frame: Res<'w, FrameState>,
+    shaders: Res<'w, Shaders>,
+}
+
+impl Preparer<'_> {
+    pub(crate) fn prepare(
+        &mut self,
+        request: &crate::gpu_prepare::Request,
+        observer: &crate::gpu_prepare::Observer,
+    ) -> Option<CachedRenderPipelineId> {
+        let (recipe, samples) = *request;
+        let samples = samples.unwrap_or_else(|| {
+            self.frame
+                .frame
+                .passes
+                .iter()
+                .find(|pass| pass.destination == Destination::Scene)
+                .map_or(1, |pass| pass.samples)
+        });
+        let target = TargetKey {
+            samples,
+            format: crate::renderer::SCENE_COLOR_FORMAT,
+            depth: true,
         };
-        let frame = &world.resource::<FrameState>().frame;
-        let scene = frame
-            .passes
-            .iter()
-            .find(|pass| pass.depth && !pass.offscreen);
-        let samples = request
-            .samples
-            .or_else(|| scene.map(|pass| pass.samples))
-            .unwrap_or(1);
-        let fog = request.view == crate::gpu_prepare::View::Field;
-        let key = pipeline_key(
-            request.material,
-            mesh,
-            true,
-            request.streamed,
-            fog,
-            TargetKey {
-                samples,
-                format,
-                depth: true,
-            },
-        );
-        renderer.pipeline(
-            key,
-            world.resource::<Shaders>(),
-            world.resource::<PipelineCache>(),
-        )
-    })
+        let (key, _) = recipe.key(&observer.meshes, true, target)?;
+        self.renderer.pipeline(key, &self.shaders, &observer.cache)
+    }
 }
 
 fn resolve(
@@ -2026,7 +1990,6 @@ fn resolve(
     material: &Material,
     fog: bool,
     target: TargetKey,
-    streams: &[Buffer; 2],
     resources: &Resources,
 ) -> Option<Resolved> {
     let Resources {
@@ -2036,19 +1999,18 @@ fn resolve(
         cache,
         ..
     } = resources;
-    let mesh = match draw.mesh {
-        Some(id) => Some(meshes.get(id)?),
-        None => None,
-    };
-    let streamed = draw.geometry.is_some();
-    let key = pipeline_key(material.key, mesh, draw.skinned, streamed, fog, target);
+    let recipe = DrawRecipe::new(draw.mesh, material.key, draw.geometry.is_some(), fog);
+    let (key, mesh) = recipe.key(meshes, draw.skinned, target)?;
     let pipeline = renderer.pipeline(key, shaders, cache)?;
     if let Some(range) = &draw.geometry {
-        let stream = &streams[usize::from(draw.mesh.is_none())];
+        let stream = if draw.mesh.is_none() {
+            &renderer.buffers.ui_vertices
+        } else {
+            &renderer.buffers.vertices
+        };
         return Some(Resolved {
-            topology: PrimitiveTopology::TriangleList,
             pipeline,
-            vertex_buffer: stream.clone(),
+            vertex_buffer: stream.buffer.clone(),
             indices: None,
             vertex_range: range.clone(),
         });
@@ -2073,7 +2035,6 @@ fn resolve(
         RenderMeshBufferInfo::NonIndexed => None,
     };
     Some(Resolved {
-        topology: mesh.primitive_topology(),
         pipeline,
         vertex_buffer,
         indices,

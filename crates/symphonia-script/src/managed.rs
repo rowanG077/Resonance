@@ -5,55 +5,47 @@ use crate::{
 };
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Builtin {
-    Len,
-    Keys,
-    Values,
-    Contains,
-    Push,
-    Insert,
-    Remove,
-    Lowercase,
-    Uppercase,
-    Replace,
-    Split,
-    Join,
-    ToString,
-}
-impl Builtin {
-    pub fn resolve(name: &str) -> Option<Self> {
-        Some(match name {
-            "std::len" => Self::Len,
-            "std::map::keys" => Self::Keys,
-            "std::map::values" => Self::Values,
-            "std::map::contains" | "std::list::contains" | "std::string::contains" => {
-                Self::Contains
+// A builtin's aliases must share the same stack effect at compile and run time.
+macro_rules! builtins {
+    ($($name:ident($count:literal) => $($path:literal)|+;)*) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Builtin { $($name,)* }
+        impl Builtin {
+            pub fn resolve(name: &str) -> Option<Self> {
+                match name {
+                    $($($path)|+ => Some(Self::$name),)*
+                    _ => None,
+                }
             }
-            "std::list::push" => Self::Push,
-            "std::map::insert" | "std::list::insert" => Self::Insert,
-            "std::map::remove" | "std::list::remove" => Self::Remove,
-            "std::string::lowercase" => Self::Lowercase,
-            "std::string::uppercase" => Self::Uppercase,
-            "std::string::replace" => Self::Replace,
-            "std::string::split" => Self::Split,
-            "std::string::join" => Self::Join,
-            "std::to_string" => Self::ToString,
-            _ => return None,
-        })
-    }
+            pub fn arguments(self) -> usize {
+                match self { $(Self::$name => $count,)* }
+            }
+        }
+    };
+}
+
+builtins! {
+    Len(1) => "std::len";
+    Keys(1) => "std::map::keys";
+    Values(1) => "std::map::values";
+    Contains(2) => "std::map::contains" | "std::list::contains" | "std::string::contains";
+    Push(2) => "std::list::push";
+    Insert(3) => "std::map::insert" | "std::list::insert";
+    Remove(2) => "std::map::remove" | "std::list::remove";
+    Lowercase(1) => "std::string::lowercase";
+    Uppercase(1) => "std::string::uppercase";
+    Replace(3) => "std::string::replace";
+    Split(2) => "std::string::split";
+    Join(2) => "std::string::join";
+    ToString(1) => "std::to_string";
+}
+
+impl Builtin {
     pub fn is_import(name: &str) -> bool {
         matches!(
             name,
             "std" | "std::map" | "std::list" | "std::string" | "std::map::new"
         ) || Self::resolve(name).is_some()
-    }
-    pub fn arguments(self) -> usize {
-        match self {
-            Self::Insert | Self::Replace => 3,
-            Self::Contains | Self::Push | Self::Remove | Self::Split | Self::Join => 2,
-            _ => 1,
-        }
     }
 }
 #[derive(Clone, Debug)]
@@ -81,14 +73,6 @@ pub enum Instruction {
     List(u16),
     Record(u32),
     Index,
-    ReadPath {
-        local: u16,
-        path: u32,
-    },
-    WritePath {
-        local: u16,
-        path: u32,
-    },
     Project(TypeId),
     Construct(TypeId),
     Check(TypeId),
@@ -119,24 +103,25 @@ impl crate::Program {
 }
 
 impl Module {
+    pub(crate) fn valid_path(&self, local: u16, path: u32) -> bool {
+        let local_slot = |slot: u16| usize::from(slot) < crate::authored::LOCAL_SLOT_LIMIT;
+        local_slot(local)
+            && self.paths.get(path as usize).is_some_and(|path| {
+                path.iter().all(|step| match step {
+                    PathStep::Project(ty) => self.graph.contains(*ty),
+                    PathStep::Member(Selector::Index(slot)) => local_slot(*slot),
+                    PathStep::Member(Selector::Field(_)) => true,
+                })
+            })
+    }
+
     /// Check every index that will be dereferenced at execution, including
     /// selectors that read dynamic member keys from a local.
     pub(crate) fn accepts(&self, op: Instruction) -> bool {
         use Instruction::*;
-        let local_slot = |slot: u16| usize::from(slot) < crate::authored::LOCAL_SLOT_LIMIT;
         match op {
             Literal(index) => (index as usize) < self.literals.len(),
             Record(index) => (index as usize) < self.records.len(),
-            ReadPath { local, path } | WritePath { local, path } => {
-                local_slot(local)
-                    && self.paths.get(path as usize).is_some_and(|path| {
-                        path.iter().all(|step| match step {
-                            PathStep::Project(ty) => self.graph.contains(*ty),
-                            PathStep::Member(Selector::Index(slot)) => local_slot(*slot),
-                            PathStep::Member(Selector::Field(_)) => true,
-                        })
-                    })
-            }
             NumericUnary { ty, .. }
             | NumericBinary { ty, .. }
             | Project(ty)

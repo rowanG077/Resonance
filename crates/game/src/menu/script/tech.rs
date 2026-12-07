@@ -1,7 +1,7 @@
 //! Gameplay queries and transactions for the field and battle Tech editors.
 //! Slots refer to the current roster. Arte handles refer to the menu catalogue.
 use super::{read::Read, *};
-use crate::menu::techniques::{ArteRow, Cast, Edit, EditResult, Page as TechPage, Recording};
+use crate::menu::techniques::{Cast, Edit, EditResult, Recording, Roster};
 use resonance_content::arte::{TechniqueTarget, document::Key as ArteKey};
 use resonance_events::party::TechniqueShortcut;
 
@@ -26,51 +26,35 @@ const RECORDING: Type = variants!(
 // A pass uses the same ordered handles for rows, shortcuts and related artes.
 pub(super) type Cache = std::collections::BTreeMap<usize, Vec<u16>>;
 
-fn rows<'a>(page: TechPage<'_>, index: usize, cache: &'a mut Cache) -> &'a [u16] {
+fn rows<'a>(page: Roster<'_>, index: usize, cache: &'a mut Cache) -> &'a [u16] {
     cache
         .entry(index)
         .or_insert_with(|| page.technique_rows(index).map(|row| row.id).collect())
 }
 
-fn arte_key(page: TechPage<'_>, id: i32) -> Reply<&ArteKey> {
-    page.data
+fn arte_key(page: Roster<'_>, id: i32) -> Reply<&ArteKey> {
+    page.data()
         .arte_ui_key(id.try_into().map_err(|_| "invalid Tech arte")?)
         .ok_or_else(|| "invalid Tech arte".into())
 }
 
-impl Host<'_> {
-    pub(super) fn require_tech(&self) -> Reply<()> {
-        self.require_service(Service::Tech)?;
-        reject!(
-            self.menu.in_battle() != self.combat.is_some(),
-            "missing battle Tech context"
-        );
-        Ok(())
-    }
-
-    pub(super) fn tech_page(&mut self) -> Reply<(TechPage<'_>, &mut Cache)> {
-        self.require_tech()?;
-        Ok((self.menu.tech_page_for(self.combat), &mut self.cache.tech))
-    }
-}
-
-fn update<'a>(h: &'a mut Host<'_>) -> Reply<TechPage<'a>> {
-    h.require_edit()?;
+fn update<'a>(h: &'a mut Host<'_>) -> Reply<Roster<'a>> {
+    h.editing()?;
     reject!(
-        h.menu.needs_physical_capture() || h.menu.scripts.edit.is_some(),
+        h.menu.needs_physical_capture() || h.effects.edit.is_some(),
         "finish the current Tech transaction first"
     );
-    h.roster()
+    h.roster(Service::Tech)
 }
 
-fn member(page: TechPage<'_>, slot: i32) -> Reply<usize> {
+fn member(page: Roster<'_>, slot: i32) -> Reply<usize> {
     page.member_index(slot as usize).script()
 }
 
 pub(super) fn stage_edit(h: &mut Host<'_>, edit: Edit) -> Reply<Option<EditResult>> {
     let battle = h.menu.in_battle();
     if battle
-        && (h.menu.scripts.edit.is_some()
+        && (h.effects.edit.is_some()
             || matches!(edit, Edit::FieldForget { .. } | Edit::FieldCast { .. }))
     {
         return Err("invalid battle Tech transaction".into());
@@ -79,7 +63,7 @@ pub(super) fn stage_edit(h: &mut Host<'_>, edit: Edit) -> Reply<Option<EditResul
     let resources = menu.resources.as_ref().ok_or("missing Tech data")?.clone();
     let binding = matches!(edit, Edit::TransferBinding(_));
     let pending = battle.then(|| edit.clone());
-    let result = match edit.apply_to_party(menu.party_mut(), &resources.data) {
+    let result = match edit.apply_to_party(menu.party_mut(), &resources.session.rules) {
         Ok(result) => result,
         Err(error) => {
             if binding {
@@ -91,10 +75,10 @@ pub(super) fn stage_edit(h: &mut Host<'_>, edit: Edit) -> Reply<Option<EditResul
         }
     };
     // A battle tick accepts one edit. Its live effects wait for layout.
-    if let Some(edit) = pending {
-        menu.scripts.edit = Some(edit);
-    }
     menu.party_changed |= result.changed;
+    if battle {
+        h.effects.edit = pending;
+    }
     Ok(Some(result))
 }
 
@@ -110,8 +94,7 @@ menu_reads! {
         name: TEXT = t.insert(&text.name)?,
         description: TEXT = t.insert(&text.description)?,
     };
-    tech::roster(position) => |h| {
-        let (page, cache) = h.tech()?;
+    tech::roster(position) => |(page, cache) = tech()| {
         let slot = position as usize;
         let index = member(page, position)?;
         // Battle actor order may differ from field formation order.
@@ -125,27 +108,26 @@ menu_reads! {
         shortcut_count = page.shortcut_count(slot) as i32,
         count = rows(page, index, cache).len() as i32,
     };
-    tech::arte(position, row: usize) => |h| {
-        let (page, cache) = h.tech()?;
+    tech::arte(position, row: usize) => |(page, cache) = tech()| {
         let index = member(page, position)?;
         let Some(&id) = rows(page, index, cache).get(row) else {
             // Missing rows carry handle zero and Cast::Unavailable.
             return values(Arte::default());
         };
         let key = arte_key(page, id.into())?;
-        let row = ArteRow { id, key, tech: &page.data.techniques[key] };
+        let tech = &page.data().techniques[key];
         let actor = &page.party.members[index];
+        let status = page.availability(actor, key);
     } -> Arte {
-        id, learned: Bool = actor.active_arte(key),
-        can_forget: Bool = !page.battle() && actor.can_forget_technique(key, row.tech),
-        cast: CAST = page.cast(index, &row) as i32, rank = row.tech.rank,
+        id, learned: Bool = status.learned,
+        can_forget: Bool = !page.battle() && actor.can_forget_technique(key, tech),
+        cast: CAST = status.cast as i32, rank = tech.rank,
         disabled: Bool = actor.disabled_techniques.contains(key),
-        ready: Bool = page.ready(index, id),
-        available: Bool = page.available(index, id),
-        target: TARGET = row.tech.target as i32,
+        ready: Bool = status.ready,
+        available: Bool = status.available,
+        target: TARGET = tech.target as i32,
     };
-    tech::binding(owner, caster: usize, arte) -> BINDING => |h| {
-        let page = h.roster()?;
+    tech::binding(owner, caster: usize, arte) -> BINDING => |page = roster(Service::Tech)| {
         let id = arte.try_into().map_err(|_| "invalid binding arte")?;
         if id == 0 {
             return scalar(Binding::Empty as i32);
@@ -159,8 +141,7 @@ menu_reads! {
             Some(_) => Binding::Conflict,
         }) as i32
     };
-    tech::assignment(owner, slot: usize) => |h| {
-        let (page, cache) = h.tech()?;
+    tech::assignment(owner, slot: usize) => |(page, cache) = tech()| {
         let index = member(page, owner)?;
         let Some((caster, key)) = page.party.members[index].shortcut_ref(slot) else {
             let missing: Assignment = [-1, 0, -1];
@@ -168,41 +149,38 @@ menu_reads! {
         };
         // An assist can belong to a party member outside the battle roster.
         let member = page.party.member_index(caster)?;
-        let id = page.data.arte_ui_handle(key).script()?;
+        let id = page.data().arte_ui_handle(key).script()?;
         let row = rows(page, member, cache).iter().position(|&n| n == id);
     } -> Assignment {
         member = member as i32, arte = id,
         row = row.map_or(-1, |n| n as i32),
     };
-    tech::details(member: usize, arte) => |h| {
-        let page = h.roster()?;
+    tech::details(member: usize, arte) => |page = roster(Service::Tech)| {
         let actor = page.party.members.get(member).ok_or("invalid Tech caster")?;
         let key = arte_key(page, arte)?;
         let uses = actor.doll_progress.as_ref().map_or(&actor.technique_uses, |d| &d.uses);
     } -> Details {
-        element = page.data.techniques[key].element,
+        element = page.data().techniques[key].element,
         cost = page.arte_cost(member, key).map_or(-1, |n| n as i32),
         uses = uses.get(key).copied().unwrap_or(0) as i32,
         doll: Bool = actor.doll_progress.is_some(),
     };
-    tech::related(position, arte, row: usize) -> I32 => |h| {
-        let (page, cache) = h.tech()?;
+    tech::related(position, arte, row: usize) -> I32 => |(page, cache) = tech()| {
         let rows = rows(page, member(page, position)?, cache);
         let key = arte_key(page, arte)?;
-        let mut related = page.data.techniques[key].alternatives.iter()
-            .filter_map(|id| page.data.arte_ui_handle(id).ok()).filter(|id| rows.contains(id));
+        let mut related = page.data().techniques[key].alternatives.iter()
+            .filter_map(|id| page.data().arte_ui_handle(id).ok()).filter(|id| rows.contains(id));
         related.nth(row).unwrap_or_default()
     };
-    tech::recording() -> RECORDING => |h, t| {
-        let page = h.roster()?;
-        let recording = match page.binding {
+    tech::recording() -> RECORDING => |page = roster(Service::Tech), t| {
+        let recording = match page.binding() {
             Recording::Idle => [0, 0, 0],
             Recording::Capturing { .. } => [1, 0, 0],
             Recording::Recorded => [2, 0, 0],
             Recording::Conflict(pending) => [
                 3,
                 page.party.member_index(&pending.previous.character)? as i32,
-                page.data.arte_ui_handle(&pending.previous.technique).script()?.into(),
+                page.data().arte_ui_handle(&pending.previous.technique).script()?.into(),
             ],
             Recording::Rejected(message) => [4, t.insert(message)?, 0],
         };
@@ -253,12 +231,12 @@ menu_api! {
         let page = update(h)?;
         let caster = member(page, caster)?;
         let actor = &page.party.members[caster];
-        reject!(op == 2 && matches!(page.binding, Recording::Conflict(_)),
+        reject!(op == 2 && matches!(page.binding(), Recording::Conflict(_)),
             "finish the pending arte binding first");
         let row = page.active_arte(caster, arte).filter(|r| op != 2 || page.available(caster, r.id));
         let Some(row) = row else {
             if op == 2 {
-                let reason = page.data.label("tech_combo_learn").script()?;
+                let reason = page.data().label("tech_combo_learn").script()?;
                 h.menu.drafts_mut().arte_binding = Recording::Rejected(reason.to_owned());
             }
             return scalar(false);
@@ -294,7 +272,7 @@ menu_api! {
         let Some(row) = page.active_arte(member, arte) else {
             return scalar(ServiceCue::Error.raw());
         };
-        let target = match page.cast(member, &row) {
+        let target = match page.availability(&page.party.members[member], row.key).cast {
             Cast::Ally | Cast::Party if (target as usize) < page.party_count() => Some(target as usize),
             Cast::Immediate if target == -1 => None,
             _ => return scalar(ServiceCue::Error.raw()),
@@ -304,7 +282,7 @@ menu_api! {
             // The battle owns admission and closing. A rejected queue leaves the
             // script running with the same target so the player can try again.
             h.stage_service(Service::Tech)?;
-            h.menu.scripts.edit = Some(Edit::BattleCast { member, technique, target });
+            h.effects.edit = Some(Edit::BattleCast { member, technique, target });
             return scalar(ServiceCue::Confirm.raw());
         }
         let edit = Edit::FieldCast {
@@ -328,17 +306,21 @@ menu_api! {
 }
 #[cfg(test)]
 mod tests {
-    mod stock {
-        use crate as resonance_game;
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common/tech.rs"));
-    }
     use super::*;
+    use crate::common::tech::{Focus, TestTech};
     use crate::menu_fixture::{arte, fixture};
+    use resonance_content::input::PhysicalInput;
     use resonance_content::menu_data::TechniqueUse;
     use resonance_events::input::Button::{
         self, Accept, Cancel, Down, NextPage, Right, Ring, Start,
     };
-    use stock::{Focus, TestTech};
+    use std::collections::BTreeSet;
+
+    #[track_caller]
+    fn record(menu: &mut Menu, held: &BTreeSet<PhysicalInput>) {
+        crate::menu_fixture::capture(menu, held);
+        assert_eq!(menu.step(Default::default()), None);
+    }
 
     impl Catalog {
         pub(crate) fn arte_bindings_demo() -> anyhow::Result<Self> {
@@ -365,8 +347,8 @@ mod tests {
     }
 
     fn page_with(mut catalog: Catalog) -> anyhow::Result<Menu> {
-        let (session, mut data, mut party) = fixture();
-        catalog.library = session.namespace.clone();
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         party.settings.battle_controls = [0, 2, 2, 1];
         party.members[1].hp = 0;
         party.members[5].hp = 10;
@@ -378,7 +360,8 @@ mod tests {
             tech.tp = 2;
             tech.alternatives = vec![arte(12)];
         }
-        let mut menu = field_menu(Page::Tech, (session, data, party), Some(Arc::new(catalog)));
+        catalog.library = Some(session.namespace.clone());
+        let mut menu = field_menu(Page::Tech, (session, party), Some(Arc::new(catalog)));
         assert!(menu.open_techniques());
         menu.prime_page()?;
         assert!(
@@ -449,43 +432,30 @@ mod tests {
         party.members[1].hp = 100;
         party.members[1].ailments.curse = true;
         let mut menu = trace(menu, &[Down, Down, Down, Down, Accept, Right, Accept])?;
-        assert_eq!(
-            (
-                menu.tech_focus(),
-                menu.ui.get("menu::tech_state::assist", -1)
-            ),
-            (Focus::AssistList, 1)
+        run_steps!(|key| menu.step(press(key));
+            [] menu.tech_focus() => Focus::AssistList;
+            [] menu.ui.get("menu::tech_state::assist", -1) => 1;
+            [Button::Menu => Some(ServiceCue::Error.raw())] menu.tech_focus() => Focus::AssistList;
         );
-        assert_eq!(
-            menu.step(press(Button::Menu)),
-            Some(ServiceCue::Error.raw())
-        );
-        assert_eq!(menu.tech_focus(), Focus::AssistList);
         let party = menu.party_mut();
         party.members[1].ailments.curse = false;
         let before = [party.members[0].tp, party.members[1].tp];
         let expected = menu.selected_technique().unwrap();
-        assert_eq!(expected.character, menu.party().members[1].character);
-        assert_eq!(
-            menu.step(press(Button::Menu)),
-            Some(ServiceCue::Confirm.raw())
+        run_steps!(|key| menu.step(press(key));
+            [] expected.character => menu.party().members[1].character;
+            [Button::Menu => Some(ServiceCue::Confirm.raw())] menu.tech_focus() => Focus::Target;
+            [Accept] menu.party_changed;
         );
-        assert_eq!(menu.tech_focus(), Focus::Target);
-        menu.step(press(Accept));
-        assert!(menu.party_changed);
         let members = &menu.party().members;
         assert!(members[0].hp > 10);
         assert_eq!(members[0].tp, before[0]);
         assert_eq!(members[1].tp, before[1] - 2);
         let menu = trace(menu, &[Cancel, Accept])?;
-        assert_eq!(
-            (
-                menu.tech_focus(),
-                menu.ui.get("menu::tech_state::character", -1)
-            ),
-            (Focus::Shortcuts, 0)
+        observe!("return to owner";
+            menu.tech_focus() => Focus::Shortcuts;
+            menu.ui.get("menu::tech_state::character", -1) => 0;
+            menu.party().members[0].shortcut(4) => Some(expected);
         );
-        assert_eq!(menu.party().members[0].shortcut(4), Some(expected));
         Ok(())
     }
 
@@ -497,10 +467,7 @@ mod tests {
         let mut menu = scripted_page(true)?;
         for held in [&combo, &[Key("Tab".into())].into(), &[abort].into()] {
             menu = trace(menu, &[Accept])?;
-            assert!(menu.capture_physical(&Default::default()));
-            assert!(menu.capture_physical(held));
-            assert!(menu.capture_physical(&Default::default()));
-            assert_eq!(menu.step(Default::default()), None);
+            record(&mut menu, held);
             assert!(!menu.needs_physical_capture());
             assert_eq!(menu.tech_focus(), Focus::List);
             let binding = menu.party().members[0].recorded_bindings().next().unwrap();
@@ -511,13 +478,7 @@ mod tests {
 
     #[test]
     fn recorded_chord_replacement_can_be_declined_or_transferred() -> anyhow::Result<()> {
-        use resonance_content::input::PhysicalInput;
-        let record = |menu: &mut super::Menu| {
-            assert!(menu.capture_physical(&Default::default()));
-            assert!(menu.capture_physical(&[PhysicalInput::Button("Other(9)".into())].into()));
-            assert!(menu.capture_physical(&Default::default()));
-            assert_eq!(menu.step(Default::default()), None);
-        };
+        let held = [PhysicalInput::Button("Other(9)".into())].into();
         // The same arte can occupy several logical slots as well as a
         // recorded chord. Transferring that chord must leave both slots alone.
         let mut menu = scripted_page(true)?;
@@ -528,31 +489,25 @@ mod tests {
             owner.set_active_shortcuts(slots.clone());
         }
         let mut menu = trace(menu, &[Accept])?;
-        assert_eq!(menu.step(press(NextPage)), None);
-        assert_eq!(menu.character, 0);
-        record(&mut menu);
+        resonance_content::observe!(menu.step(press(NextPage)) => None, menu.character => 0);
+        record(&mut menu, &held);
         assert_eq!(menu.ui.get("menu::tech_state::message", 0), 1);
         assert_eq!(menu.party().members[0].recorded_bindings().count(), 1);
         assert_eq!(menu.party().members[0].active_shortcuts(), slots);
         let mut menu = trace(menu, &[NextPage, Accept])?;
-        record(&mut menu);
+        record(&mut menu, &held);
         // The second controller may reuse the button. Only moving it between
         // two commands on this controller requires confirmation.
         assert_eq!(menu.ui.get("menu::tech_state::message", 0), 1);
         let first = menu.selected_technique().unwrap();
         let mut menu = trace(menu, &[Down, Accept])?;
         let second = menu.selected_technique().unwrap();
-        record(&mut menu);
-        assert_eq!(
-            (menu.tech_focus(), menu.ui.get("menu::tech_state::yes", -1)),
-            (Focus::ReplaceBinding, 0)
-        );
+        record(&mut menu, &held);
+        assert_eq!(menu.tech_focus(), Focus::ReplaceBinding);
+        assert_eq!(menu.ui.get("menu::tech_state::yes", -1), 0);
         let declined = trace(menu.clone(), &[Accept])?;
-        let chord = &declined.party().members[0]
-            .recorded_bindings()
-            .next()
-            .unwrap()
-            .chord;
+        let owner = &declined.party().members[0];
+        let chord = &owner.recorded_bindings().next().unwrap().chord;
         assert_eq!(
             declined.party().arte_binding_target(1, chord).as_ref(),
             Some(&first)
@@ -564,12 +519,11 @@ mod tests {
                 .remove_recorded_binding(&first.character, &first.technique)
         );
         let stale = trace(stale, &[Down, Accept])?;
-        assert_eq!(stale.tech_focus(), Focus::BindingError);
-        assert!(matches!(
-            stale.drafts().arte_binding,
-            Recording::Rejected(_)
-        ));
-        assert_eq!(stale.party().members[1].recorded_bindings().count(), 0);
+        observe!("stale confirmation";
+            stale.tech_focus() => Focus::BindingError;
+            matches!(stale.drafts().arte_binding, Recording::Rejected(_));
+            stale.party().members[1].recorded_bindings().count() => 0;
+        );
         let transferred = trace(menu, &[Down, Accept])?;
         assert_eq!(
             transferred.party().arte_binding_target(1, chord),

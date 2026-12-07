@@ -60,7 +60,7 @@ mod tests {
     use super::*;
     use crate::{
         MenuInput, TitleSession,
-        menu::script::{Catalog, TitleController},
+        menu::script::{Catalog, External},
     };
 
     #[test]
@@ -81,10 +81,10 @@ mod tests {
             clock.advance();
         }
         let mut title = TitleSession::default();
-        let mut controller = TitleController::open(Catalog::stock()?, title, Default::default())?;
+        let mut controller = External::open_title(Catalog::stock()?, title, Default::default())?;
         for _ in 0..53 {
             clock.advance();
-            controller.advance(&mut title, MenuInput::default(), Default::default(), None)?;
+            controller.advance_title(&mut title, MenuInput::default(), Default::default(), None)?;
         }
         assert_eq!((clock.tick(), title.tick), (128, 53));
         let next_title = TitleSession::default();

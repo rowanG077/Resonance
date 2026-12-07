@@ -6,15 +6,14 @@ mod sprites;
 use crate::prelude::*;
 use crate::{
     battle_effect_media,
-    battle_effect_recipes::{self, NativeBank},
+    battle_effect_recipes::NativeBank,
     battle_scene_package::{self as scene, member},
     compression, native_archive,
     rel::Rel,
     world_texture,
 };
 use resonance_content::battle_effect::{
-    EffectOperation, ScheduledEvent, declaration::Declaration, document::Definition,
-    visual::ParticleTexture,
+    EffectOperation, ScheduledEvent, document::Definition, visual::ParticleTexture,
 };
 use resonance_content::battle_model::document::Model;
 use resonance_formats::texture;
@@ -64,7 +63,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     let body = member(grand_fall, 12)?.context("missing Grand Fall model")?;
     let name = BattleSkillId::GrandFall.resource_name().unwrap();
     let bank: Definition = assets.load(&format!("battle/skills/{name}/effects.jsonc"))?;
-    let art = bank.artwork.context("missing Grand Fall artwork")?;
+    let art = bank.art.context("missing Grand Fall artwork")?;
     let model = art
         .models
         .get(&0)
@@ -131,7 +130,7 @@ fn spell(assets: &Path, output: &Path, id: BattleSequenceId, package: &[u8]) -> 
         )?;
         textures += 1;
     }
-    let art = bank.artwork.as_mut().context("missing spell artwork")?;
+    let art = bank.art.as_mut().context("missing spell artwork")?;
     for (&slot, model) in &mut art.models {
         let slot = usize::from(slot);
         if slot >= 10 {
@@ -258,24 +257,19 @@ fn particles(
         }
     }
 
-    let art = bank.artwork.as_mut().context("missing effect artwork")?;
+    let art = bank.art.as_mut().context("missing effect artwork")?;
     let mixed = bank.programs.iter().flatten().any(visual);
     let target = if mixed {
         // Keep the original atlas for the remaining Steam emitters.
         7
     } else {
-        bank.templates.clear();
+        bank.actors.clear();
         bank.template_names.clear();
         art.textures.clear();
         slot
     };
-    let mut strides = BTreeSet::new();
-    let mut requested = BTreeSet::new();
-    for ((source_slot, stride), selectors) in native.palette_requests(&programs)? {
-        ensure!(source_slot == slot, "nonlocal effect atlas");
-        strides.insert(stride);
-        requested.extend(selectors.into_iter().map(|selector| (stride, selector)));
-    }
+    let recipes = native.recipes(programs, &[])?;
+    let requested = recipes.requests(slot)?;
     let unpacked;
     let tpl = if atlas.starts_with(&[0, 0x20, 0xaf, 0x30]) {
         atlas
@@ -283,34 +277,8 @@ fn particles(
         unpacked = compression::decode(atlas)?;
         &unpacked
     };
-    let (textures, palettes, files) = scene::atlas(tpl, owner, target, &strides, &requested)?;
+    let (textures, palettes, files) = scene::atlas(tpl, owner, target, &requested)?;
     art.textures.insert(target, textures);
-    let (names, templates) =
-        battle_effect_recipes::name_programs(&native, &mut programs, &[], |actor, declaration| {
-            if let Declaration::Particle { visual, .. } = declaration
-                && let ParticleTexture::Atlas {
-                    slot, palette_set, ..
-                } = &mut visual.texture
-            {
-                *slot = target;
-                *palette_set = palettes[&native.actor(actor)?[6]];
-            }
-            Ok(())
-        })?;
-    let first = bank.templates.len();
-    bank.templates.extend(templates);
-    for name in names {
-        bank.template_names
-            .push(if mixed { format!("disc-{name}") } else { name });
-    }
-    for (steam, mut disc) in bank.programs.iter_mut().zip(programs) {
-        for event in &mut disc {
-            if let EffectOperation::Spawn { particle, .. } = &mut event.operation {
-                *particle = u8::try_from(first + usize::from(*particle))?;
-            }
-        }
-        steam.extend(disc);
-        steam.sort_by_key(|event| event.at);
-    }
+    recipes.publish(bank, Some((target, &palettes)))?;
     Ok(files)
 }

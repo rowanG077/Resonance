@@ -43,7 +43,7 @@ pub(crate) fn enemy(
     };
     let donor = native_key(inputs, document::MODELS, alternate)?;
     let wing = bank
-        .artwork
+        .art
         .as_mut()
         .and_then(|art| art.models.get_mut(&0))
         .context("missing battle wings")?;
@@ -99,9 +99,8 @@ fn replace(
             .multiply
             .as_mut()
             .context("missing wing multiply")?;
-        ensure!(
-            (color.texture, multiply.texture) == (0, 1),
-            "unexpected wing texture order"
+        requirements!("unexpected wing texture order" =>
+            (color.texture, multiply.texture) == (0, 1)
         );
         if swap_pages {
             std::mem::swap(&mut color.texture, &mut multiply.texture);

@@ -1345,7 +1345,7 @@ class ArteTraceTests(unittest.TestCase):
     def test_authored_uv_sums_preserve_ranges_and_shared_draws(self):
         terms = [dict(min=1, max=97, step=32, draw=1),
                  dict(min=0, max=96, step=32, draw=2)]
-        birth = dict(sums=[dict(field=dict(kind="uv", axis=0), terms=terms)])
+        birth = dict(uv=[terms, None, None, None])
         bank = dict(declarations=[bytes(24)], roots=[100], metadata=dict(programs=[[
             dict(operation=dict(kind="spawn", particle=0, birth=birth))]]))
         live = bytearray(24)
@@ -1364,7 +1364,7 @@ class ArteTraceTests(unittest.TestCase):
         rectangle = struct.pack(">4H", 1, 161, 30, 30)
         bank["declarations"] = [raw]
         bank["uv_descriptors"] = bytes([4, 0]) + rectangle
-        birth["uv"] = [dict(min=97, max=97)]
+        birth["uv"] = [dict(min=97, max=97), terms, None, None]
         live = raw[:24]
         live[8:16] = rectangle
         self.assertEqual(bridge.declaration_matches(bank, live, 100, initialized=True, age=1), [0])

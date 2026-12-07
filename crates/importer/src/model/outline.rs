@@ -1,5 +1,6 @@
 //! Reconstruct a missing character shell from the body in bind space.
 use super::{Mesh, Model};
+use crate::prelude::map_rows;
 use glam::Vec3;
 use std::collections::HashMap;
 
@@ -37,35 +38,31 @@ pub(super) fn positions(model: &Model) -> Vec<Vec<[f32; 3]>> {
             }
         }
     }
-    meshes
-        .iter()
-        .map(|mesh| {
-            // The untextured attachment triangles mark sockets in both layers.
-            if mesh.positions.len() == 3
-                && mesh.texcoords.is_empty()
-                && mesh.node.is_some_and(|node| {
-                    super::attachment_marker(&model.rig.nodes[usize::from(node)].name)
-                })
-            {
-                return mesh.positions.clone();
-            }
-            let smooth = body_surface(mesh);
-            mesh.positions
-                .iter()
-                .zip(&mesh.normals)
-                .map(|(&position, &normal)| {
-                    let shading_normal = Vec3::from_array(normal).normalize_or_zero();
-                    let displacement = if smooth {
-                        normals
-                            .get(&key(mesh, position))
-                            .and_then(|n| n.try_normalize())
-                            .unwrap_or(shading_normal)
-                    } else {
-                        shading_normal * 0.5
-                    };
-                    (Vec3::from_array(position) + displacement).to_array()
-                })
-                .collect()
-        })
-        .collect()
+    map_rows(meshes.iter(), |mesh| {
+        // The untextured attachment triangles mark sockets in both layers.
+        if mesh.positions.len() == 3
+            && mesh.texcoords.is_empty()
+            && mesh.node.is_some_and(|node| {
+                super::attachment_marker(&model.rig.nodes[usize::from(node)].name)
+            })
+        {
+            return mesh.positions.clone();
+        }
+        let smooth = body_surface(mesh);
+        map_rows(
+            mesh.positions.iter().zip(&mesh.normals),
+            |(&position, &normal)| {
+                let shading_normal = Vec3::from_array(normal).normalize_or_zero();
+                let displacement = if smooth {
+                    normals
+                        .get(&key(mesh, position))
+                        .and_then(|n| n.try_normalize())
+                        .unwrap_or(shading_normal)
+                } else {
+                    shading_normal * 0.5
+                };
+                (Vec3::from_array(position) + displacement).to_array()
+            },
+        )
+    })
 }

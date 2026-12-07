@@ -1,5 +1,6 @@
 //! Current typed observations. Canonical metadata copies belong to external evidence.
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{
     self as content,
     battle_action::EnemyEvent,
@@ -92,9 +93,8 @@ pub fn observe(root: &Path, read: impl FnOnce(&mut Snapshot) -> Result<Value>) -
     let library = Library::open(root, &[])?;
     let mut snapshot = library.snapshot();
     let mut value = read(&mut snapshot)?;
-    ensure!(
-        inputs(root)? == before,
-        "metadata source generation changed during observation"
+    requirements!("metadata source generation changed during observation" =>
+        inputs(root)? == before
     );
     let files = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
     let media = files.bindings().collect::<BTreeMap<_, _>>();
@@ -173,8 +173,7 @@ pub fn enemy(snapshot: &mut Snapshot, original: u8) -> Result<Value> {
             captured.actions.iter().collect::<BTreeMap<_, _>>()
         )?,
         "motion_slots": motion_slots,
-        "body": captured.artwork.as_ref().map(|artwork| &artwork.source),
-        "preview": captured.artwork.as_ref().map(|artwork| &artwork.preview),
+        "body": captured.artwork,
     }))
 }
 pub fn rules(snapshot: &mut Snapshot, domain: Domain) -> Result<Value> {

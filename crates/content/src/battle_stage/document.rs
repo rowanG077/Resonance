@@ -55,14 +55,10 @@ pub struct Layer<J = String> {
 impl<J> Definition<Layer<J>> {
     pub(super) fn validate_layers(&self) -> Result<()> {
         let primary = self.layers.first().context("empty battle stage")?;
-        ensure!(
-            self.layers.len() <= usize::from(u8::MAX) + 1,
-            "too many arena layers"
-        );
-        ensure!(
-            !primary.foreground,
-            "the primary arena layer must be a background"
-        );
+        requirements! {
+            "too many arena layers" => self.layers.len() <= usize::from(u8::MAX) + 1;
+            "the primary arena layer must be a background" => !primary.foreground;
+        }
         Ok(())
     }
 }
@@ -80,11 +76,11 @@ pub fn capture(
     let mut names = BTreeSet::new();
     let mut primary_joints: Option<Vec<String>> = None;
     let stage = definition.try_map(|mut layer| -> Result<_> {
-        ensure!(!cancelled(), "arena preparation cancelled");
-        ensure!(
-            !layer.name.trim().is_empty() && names.insert(layer.name.clone()),
-            "empty or duplicate arena layer name"
-        );
+        requirements! {
+            "arena preparation cancelled" => !cancelled();
+            "empty or duplicate arena layer name" =>
+                !layer.name.trim().is_empty(), names.insert(layer.name.clone());
+        }
         let context = format!("{path} layer {}", layer.name);
         crate::battle_model::document::prepare_part(&mut layer.model, snapshot.reader(cancelled))
             .with_context(|| context.clone())?;
@@ -92,9 +88,8 @@ pub fn capture(
             ensure!(!cancelled(), "arena preparation cancelled");
             diagnostics.attempt(&context, snapshot.read(texture, ASSET_LIMIT))?;
         }
-        ensure!(
-            layer.animation_rate.is_none() || layer.model.animation.is_some(),
-            "{context}: animation rate without a clip"
+        requirements!("{context}: animation rate without a clip" =>
+            layer.animation_rate.is_none() || layer.model.animation.is_some()
         );
         let layer = layer.try_map(|joint| -> Result<u16> {
             let joints = primary_joints

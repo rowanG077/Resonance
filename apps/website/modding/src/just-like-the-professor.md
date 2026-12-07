@@ -37,8 +37,8 @@ You have up to 30 seconds of free control to use the prompt. If you miss
 it, reload a save from before taking the temple teleporter.
 
 The original temple scripts need no reference to this skit. To move it
-to another room, change
-`notification.location.field` and check who is travelling together there.
+to another room, change the `fields` list under `notification.condition.all`
+and check who is travelling together there.
 
 ## Make the first exchange play
 

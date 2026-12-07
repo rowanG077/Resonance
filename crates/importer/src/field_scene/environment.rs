@@ -3,6 +3,7 @@
 use super::controllers::Callback;
 use crate::field_settings::path;
 use crate::pe::Image;
+use crate::prelude::read_rows;
 use anyhow::Result;
 use resonance_content::field::{EnvironmentDefaults, EnvironmentDocument};
 use serde_json::{Value, json};
@@ -20,18 +21,8 @@ fn sprite_uv(image: &Image, at: u32, [w, h]: [f32; 2]) -> Result<[f32; 4]> {
 }
 
 pub(crate) fn defaults(image: &Image, particles: [f32; 2]) -> Result<EnvironmentDefaults> {
-    let wind = Callback {
-        image,
-        address: 0x4eab70,
-    };
-    let snow = Callback {
-        image,
-        address: 0x4efde0,
-    };
-    let draw = Callback {
-        image,
-        address: 0x595c20,
-    };
+    let at = |address| Callback { image, address };
+    let (wind, snow, draw) = (at(0x4eab70), at(0x4efde0), at(0x595c20));
     let snow_uv = [
         draw.number(0xc7)? / particles[0],
         draw.number(0x10b)? / particles[1],
@@ -71,7 +62,7 @@ pub(crate) fn defaults(image: &Image, particles: [f32; 2]) -> Result<Environment
             "sprite":{"texture":path("particles"),"uv":snow_uv}
         },
         "wind":{
-            "count":u16::from(image.byte(wind.address + 0x11)?) + 1,
+            "count":image.small(wind.address + 0x11)? + 1,
             "first":[-wind.number(0x26)?,0.,-wind.number(0x5f)?],
             "step":[-1. / wind.number(0x18)?,0.,-1. / wind.number(0x4a)?]
         }
@@ -80,18 +71,15 @@ pub(crate) fn defaults(image: &Image, particles: [f32; 2]) -> Result<Environment
 
 fn fire(callback: &Callback<'_>) -> Result<Vec<Value>> {
     // Each fire emitter has an integer size and a three-component position.
-    (0x06..0x78)
-        .step_by(0x26)
-        .map(|start| {
-            let size = callback.image.byte(callback.address + start + 13)?;
-            let position = [
-                callback.number(start)?,
-                callback.number(start + 14)?,
-                callback.number(start + 24)?,
-            ];
-            Ok(json!({"kind":"fire","position":position,"size":size}))
-        })
-        .collect()
+    read_rows((0x06..0x78).step_by(0x26), |start| {
+        let size = callback.image.byte(callback.address + start + 13)?;
+        let position = [
+            callback.number(start)?,
+            callback.number(start + 14)?,
+            callback.number(start + 24)?,
+        ];
+        Ok(json!({"kind":"fire","position":position,"size":size}))
+    })
 }
 
 fn drifting(callback: &Callback<'_>) -> Result<Value> {
@@ -101,48 +89,25 @@ fn drifting(callback: &Callback<'_>) -> Result<Value> {
     // Offsets locate the frame mask, random X, lifetime and packed RGBA.
     // The X expression is origin - (rand() & mask) * scale, or a signed
     // multiplier alone. Sylvarant Base also picks a random Z by shifting.
-    let (period, x, timer, rgba, y, z, size, velocity) = match callback.address {
-        0x4e7e90 => (
-            0x57,
-            0xb5,
-            0xc6,
-            0xe0,
-            n(0xf3)?,
-            n(0xea)?,
-            [n(0xfc)?, n(0x105)?],
-            [n(0x10e)?, n(0x113)?, 0.],
-        ),
-        0x4e8f20 => (
-            0x57,
-            0xb5,
-            0xc6,
-            0xe0,
-            n(0xea)?,
-            n(0xf3)?,
-            [n(0xfc)?, n(0x105)?],
-            [0., n(0x10e)?, 0.],
-        ),
-        0x4e9040 => (
-            0x13a,
-            0x195,
-            0x19f,
-            0x1b9,
-            n(0x1c3)?,
-            n(0x1cc)?,
-            [n(0x1d5)?, n(0x1de)?],
-            [n(0x1e7)?, n(0x1f0)?, 0.],
-        ),
-        0x4e9a00 => (
-            0xd9,
-            0x132,
-            0x168,
-            0x187,
-            n(0x14a)?,
-            word(0x15c)? as f32,
-            [n(0x181)?, n(0x191)?],
-            [0., n(0x19a)?, 0.],
-        ),
+    // Town and ruins use the same position, size and velocity operands.
+    // Two variants swap Y/Z or omit the horizontal velocity term.
+    let [period, x, timer, rgba, first, size_at] = match callback.address {
+        0x4e7e90 | 0x4e8f20 => [0x57, 0xb5, 0xc6, 0xe0, 0xea, 0xfc],
+        0x4e9040 => [0x13a, 0x195, 0x19f, 0x1b9, 0x1c3, 0x1d5],
+        0x4e9a00 => [0xd9, 0x132, 0x168, 0x187, 0x14a, 0x181],
         _ => unreachable!(),
+    };
+    let (y, z) = match callback.address {
+        0x4e7e90 => (n(first + 9)?, n(first)?),
+        0x4e9a00 => (n(first)?, word(0x15c)? as f32),
+        _ => (n(first)?, n(first + 9)?),
+    };
+    let height = size_at + if callback.address == 0x4e9a00 { 16 } else { 9 };
+    let size = [n(size_at)?, n(height)?];
+    let velocity = match callback.address {
+        0x4e7e90 => [n(height + 9)?, n(height + 14)?, 0.],
+        0x4e9040 => [n(height + 9)?, n(height + 18)?, 0.],
+        _ => [0., n(height + 9)?, 0.],
     };
     let scale = i32::from(byte(x + 5)? as i8);
     let (origin, dx) = if byte(x + 6)? == 0xb9 {

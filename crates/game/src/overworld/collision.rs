@@ -1,6 +1,7 @@
 //! Terrain queries preserve source face order and the ship's water-only overlap rule.
 use super::{Position, TileCoordinate};
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{
     field::CollisionGroup,
     overworld::{CollisionSettings, TILE_SIZE, TerrainSurface},
@@ -97,6 +98,9 @@ pub struct Terrain {
     settings: CollisionSettings,
 }
 impl Terrain {
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
     pub fn new(
         tiles: impl IntoIterator<Item = (TileCoordinate, Mesh)>,
         settings: CollisionSettings,
@@ -129,9 +133,8 @@ impl Terrain {
     }
 
     fn collect(&self, origin: Position, radius: f32, camera: bool) -> Result<Query<'_>> {
-        ensure!(
-            radius.is_finite() && radius > 0. && radius < TILE_SIZE / 2.,
-            "invalid world terrain query radius"
+        requirements!("invalid world terrain query radius" =>
+            radius.is_finite(), radius > 0., radius < TILE_SIZE / 2.
         );
         let p = origin.local();
         // A radius below half a tile can reach only one neighbor per axis.
@@ -274,9 +277,8 @@ impl Query<'_> {
     /// One native movement update: proposed heading, then +60°, then -60°.
     /// A rejected move still resolves vertical correction from containing faces.
     pub fn motion(&self, distance: f32, heading: f32, mode: Mode) -> Result<Motion> {
-        ensure!(
-            distance.is_finite() && distance >= 0. && heading.is_finite(),
-            "invalid world motion"
+        requirements!("invalid world motion" =>
+            distance.is_finite(), distance >= 0., heading.is_finite()
         );
         let heading = heading.rem_euclid(TAU);
         for angle in [heading, heading + FRAC_PI_3, heading - FRAC_PI_3] {

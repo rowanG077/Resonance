@@ -96,13 +96,11 @@ pub struct MonsterStats {
 
 impl Data {
     fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.name.is_empty()
-                && (1..=16).contains(&self.statistics.len())
-                && self.statistics[0].hp > 0
-                && self.drop_chances.iter().all(|chance| *chance <= 100)
-                && self.steal_chance <= 100,
-            "invalid monster record"
+        requirements!("invalid monster record" =>
+            !self.name.is_empty(),
+            (1..=16).contains(&self.statistics.len()),
+            self.statistics[0].hp > 0, self.drop_chances.iter().all(|chance| *chance <= 100),
+            self.steal_chance <= 100
         );
         Ok(())
     }

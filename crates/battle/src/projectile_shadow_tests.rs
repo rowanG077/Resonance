@@ -1,8 +1,10 @@
 use super::*;
+use crate::tests::scenario::Step::Pause;
 use crate::{
     Battle, BattleFrame, Side,
     tests::{actor, attack, prepare_actors, scenario::Step::Tick},
 };
+use resonance_content::scenarios;
 use std::sync::Arc;
 
 fn battle() -> Battle {
@@ -54,33 +56,34 @@ fn observe(frame: &BattleFrame, id: ProjectileId) -> f32 {
     x
 }
 
-#[test]
-fn projectile_shadow_draw_birth_and_expiry_keep_current_simulation() -> Result<()> {
-    for hit_stop in [0, 20] {
-        let mut battle = battle();
-        battle.actors[0].hit_stop = hit_stop;
-        let id = launch(&mut battle, 10., [2., 0.], 3., Some(1))?;
-        assert_eq!(observe(&battle.idle()?, id), 5.);
-        let last = battle.idle()?;
-        assert_eq!(last.projectile_shadows.len(), 1);
-        assert_eq!(observe(&last, id), 7.);
-        assert!(battle.projectiles[&id].retiring);
-        assert_eq!(
-            battle.snapshot().projectile_shadows,
-            last.projectile_shadows
-        );
-        let removed = battle.idle()?;
-        assert!(removed.projectiles.is_empty());
-        assert!(removed.projectile_shadows.is_empty());
-        assert!(battle.idle()?.projectile_shadows.is_empty());
+crate::tests::scenario::commands! {
+    projectile_shadow_draw_birth_and_expiry_keep_current_simulation(battle = battle();
+        hit_stop in [0, 20]
+    ) {
+        {
+            battle.actors[0].hit_stop = hit_stop;
+            let id = launch(battle, 10., [2., 0.], 3., Some(1))?;
+        } => [observe(&battle.idle()?, id) => 5.];
+        Tick -> last => [
+            last.projectile_shadows.len() => 1,
+            observe(&last, id) => 7.,
+            battle.projectiles[&id].retiring,
+            battle.snapshot().projectile_shadows => last.projectile_shadows,
+        ];
+        Tick -> removed => [
+            removed.projectiles.is_empty(),
+            removed.projectile_shadows.is_empty(),
+            battle.idle()?.projectile_shadows.is_empty(),
+        ];
     }
-    Ok(())
 }
 
-#[test]
-fn projectile_shadow_draw_pause_entry_hold_and_resume_sample_without_motion() -> Result<()> {
-    for selecting in [false, true] {
-        let mut battle = battle();
+resonance_content::scenarios! {
+    setup { let mut battle = battle(); }
+
+    projectile_shadow_draw_pause_entry_hold_and_resume_sample_without_motion(
+        selecting in [false, true]
+    ) {
         let id = launch(&mut battle, 10., [2., 0.], 0., None)?;
         battle.idle()?;
         let current = battle.projectiles[&id].frame.position;
@@ -92,7 +95,7 @@ fn projectile_shadow_draw_pause_entry_hold_and_resume_sample_without_motion() ->
                 control.target.held = true;
                 battle.step(control.into())?
             } else {
-                battle.step_paused()?
+                battle.play(Pause)?
             };
             assert_eq!(observe(&frame, id), current[0]);
             assert_eq!(frame.projectiles[0].position, current);
@@ -104,17 +107,14 @@ fn projectile_shadow_draw_pause_entry_hold_and_resume_sample_without_motion() ->
             observe(frame, id)
         })?;
     }
-    Ok(())
-}
 
-#[test]
-fn projectile_shadow_draw_ground_admission_uses_completed_record() -> Result<()> {
-    for (height, velocity, visible) in [
-        (3., -2., [true, false]),
-        (2., -2., [true, false]),
-        (-3., 2., [false, true]),
-    ] {
-        let mut battle = battle();
+    projectile_shadow_draw_ground_admission_uses_completed_record(
+        (height, velocity, visible) in [
+            (3., -2., [true, false]),
+            (2., -2., [true, false]),
+            (-3., 2., [false, true]),
+        ]
+    ) {
         launch(&mut battle, height, [0., velocity], 0., None)?;
         battle.trace(
             visible.map(|shown| (Tick, shown.then_some(1.1))),
@@ -126,23 +126,19 @@ fn projectile_shadow_draw_ground_admission_uses_completed_record() -> Result<()>
             },
         )?;
     }
-    Ok(())
 }
 
-#[test]
-fn projectiles_and_shadows_have_no_shared_object_capacity() -> Result<()> {
-    let mut battle = battle();
-    for _ in 0..500 {
-        launch(&mut battle, 10., [0.; 2], 0., None)?;
+scenarios! {
+    projectiles_and_shadows_have_no_shared_object_capacity(battle = battle()) {
+        {
+            for _ in 0..500 {
+                launch(battle, 10., [0.; 2], 0., None)?;
+            }
+            let frame = battle.idle()?;
+        } => [
+            frame.projectiles.len() => 500,
+            frame.projectile_shadows.len() => 500,
+            frame.projectiles.iter().all(|projectile| projectile.shadow.is_some()),
+        ];
     }
-    let frame = battle.idle()?;
-    assert_eq!(frame.projectiles.len(), 500);
-    assert_eq!(frame.projectile_shadows.len(), 500);
-    assert!(
-        frame
-            .projectiles
-            .iter()
-            .all(|projectile| projectile.shadow.is_some())
-    );
-    Ok(())
 }

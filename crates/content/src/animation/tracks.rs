@@ -68,10 +68,9 @@ impl NodeTrack {
         self.bind.validate()?;
         if let Some(keys) = &self.visibility {
             keys.validate(false)?;
-            ensure!(
-                keys.interpolation == Interpolation::Step
-                    && keys.values.iter().all(|v| matches!(v[0], 0. | 1.)),
-                "invalid animated visibility"
+            requirements!("invalid animated visibility" =>
+                keys.interpolation == Interpolation::Step,
+                keys.values.iter().all(|v| matches!(v[0], 0. | 1.))
             );
         }
         for channel in [&self.translation, &self.scale].into_iter().flatten() {
@@ -118,10 +117,7 @@ impl Track {
     }
 
     pub fn sample(&self, frame: f32, bind: Transform) -> Result<Transform> {
-        ensure!(
-            self.nodes.len() == 1,
-            "a transform chain requires affine sampling"
-        );
+        requirements!("a transform chain requires affine sampling" => self.nodes.len() == 1);
         self.nodes[0].sample(frame / super::FRAME_HZ, bind)
     }
 
@@ -167,9 +163,8 @@ impl Motion {
             .enumerate()
             .map(|(bone, reference)| {
                 let mut node = if let Some(track) = tracks[bone] {
-                    ensure!(
-                        track.nodes.len() == 1 && track.nodes[0].bind == Transform::default(),
-                        "relative motion must use flat identity nodes"
+                    requirements!("relative motion must use flat identity nodes" =>
+                        track.nodes.len() == 1, track.nodes[0].bind == Transform::default()
                     );
                     (*track.nodes[0]).clone()
                 } else {
@@ -207,27 +202,25 @@ impl Motion {
     }
 
     pub(super) fn check_frame(&self, frame: f32) -> Result<()> {
-        ensure!(
-            frame.is_finite() && frame >= 0. && frame <= self.duration_frames,
-            "motion frame outside clip"
+        requirements!("motion frame outside clip" =>
+            frame.is_finite(), frame >= 0., frame <= self.duration_frames
         );
         Ok(())
     }
 
     // Validation yields the actual joint lookup used for writing or rebasing.
     pub(super) fn indexed(&self, count: usize) -> Result<Vec<Option<&Track>>> {
-        ensure!(
-            self.duration_frames.is_finite() && self.duration_frames >= 0.,
-            "invalid animation duration"
+        requirements!("invalid animation duration" =>
+            self.duration_frames.is_finite(), self.duration_frames >= 0.
         );
         let mut bones = vec![None; count.min(u16::MAX as usize + 1)];
         for track in &self.tracks {
-            ensure!(
-                usize::from(track.bone) < count
-                    && bones[usize::from(track.bone)].replace(track).is_none(),
-                "duplicate or missing animation joint"
-            );
-            ensure!(!track.nodes.is_empty(), "empty animation transform chain");
+            requirements! {
+                "duplicate or missing animation joint" =>
+                    usize::from(track.bone) < count,
+                    bones[usize::from(track.bone)].replace(track).is_none();
+                "empty animation transform chain" => !track.nodes.is_empty();
+            }
             for node in &track.nodes {
                 node.validate()?;
             }
@@ -269,29 +262,23 @@ impl<const N: usize> Channel<N> {
     }
 
     pub fn validate(&self, rotation: bool) -> Result<()> {
-        ensure!(
-            !self.times.is_empty()
-                && self.times.iter().all(|t| t.is_finite() && *t >= 0.)
-                && self.times.windows(2).all(|t| t[0] < t[1]),
-            "invalid glTF animation times"
+        requirements!("invalid glTF animation times" =>
+            !self.times.is_empty(), self.times.iter().all(|t| t.is_finite() && *t >= 0.),
+            self.times.windows(2).all(|t| t[0] < t[1])
         );
         let stride = self.stride();
-        ensure!(
-            self.values.len() == self.times.len() * stride
-                && self.values.iter().flatten().all(|v| v.is_finite()),
-            "invalid glTF animation values"
-        );
-        ensure!(
-            stride == 1 || self.times.len() >= 2,
-            "cubic animation requires two keys"
-        );
+        requirements! {
+            "invalid glTF animation values" =>
+                self.values.len() == self.times.len() * stride,
+                self.values.iter().flatten().all(|v| v.is_finite());
+            "cubic animation requires two keys" => stride == 1 || self.times.len() >= 2;
+        }
         if rotation {
             ensure!(N == 4, "rotation needs four components");
             for value in self.values.iter().skip(stride / 2).step_by(stride) {
                 let length: f32 = value.iter().map(|v| v * v).sum();
-                ensure!(
-                    (length - 1.).abs() < 0.001,
-                    "animation quaternion must have unit length"
+                requirements!("animation quaternion must have unit length" =>
+                    (length - 1.).abs() < 0.001
                 );
             }
         }
@@ -347,10 +334,7 @@ impl<const N: usize> Channel<N> {
         };
         if rotation {
             let length = value.iter().map(|v| v * v).sum::<f32>().sqrt();
-            ensure!(
-                length.is_finite() && length > 0.,
-                "invalid interpolated quaternion"
-            );
+            requirements!("invalid interpolated quaternion" => length.is_finite(), length > 0.);
             value.iter_mut().for_each(|v| *v /= length);
         }
         Ok(value)

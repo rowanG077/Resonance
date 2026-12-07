@@ -180,14 +180,7 @@ impl State {
             });
             let mut y = 354.;
             // First living member names each group, in formation order.
-            let mut groups = vec![None; enemy_group_count(enemies)];
-            for enemy in enemies {
-                let actor = &frame.actors[enemy.actor.index()];
-                if actor.available() && actor.hp > 0 {
-                    groups[usize::from(enemy.group)].get_or_insert(enemy);
-                }
-            }
-            let living = groups.into_iter().flatten();
+            let living = combat::living_groups(enemies, frame, None).map(|(enemy, _)| enemy);
             let page = living
                 .clone()
                 .position(|e| Some(e.group) == selected_group)
@@ -240,10 +233,7 @@ fn opening_roster(
     const FADE: u64 = 40;
     // Skip ordinary combat frames without traversing the formation.
     if frame.update >= HOLD + FADE + STAGGER * enemies.len() as u64
-        || !enemies.iter().any(|e| {
-            let actor = &frame.actors[e.actor.index()];
-            actor.available() && actor.hp > 0
-        })
+        || !enemies.iter().any(|e| e.alive(frame))
     {
         return Ok(());
     }
@@ -314,6 +304,8 @@ fn backdrop(batch: &mut Batch, [x, y, w, h]: [f32; 4], colors: [[u8; 4]; 4], edg
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::fixtures::actor_id;
+    use resonance_content::observe;
 
     #[test]
     #[ignore = "requires the dialogue font"]
@@ -333,7 +325,7 @@ mod tests {
         .enumerate()
         {
             enemies.push(EnemyHud {
-                actor: ActorId::from_index(slot)?,
+                actor: actor_id(slot),
                 group,
                 name: name.into(),
                 icon: None,
@@ -362,8 +354,8 @@ mod tests {
             let [u, v, _, _] = font.glyphs[&c].rect;
             [u as f32, v as f32]
         });
-        assert!(initial.uv.iter().step_by(4).copied().eq(glyphs));
-        let glyph_x = |index: usize| initial.positions[index * 4 + 3][0] + 320.;
+        assert!(initial.iter().map(|q| q.uv[0]).eq(glyphs));
+        let glyph_x = |index: usize| initial[index].positions[3][0] + 320.;
         let second_row = "Black Bat2".len();
         for (start, name) in [(0, "Black Bat"), (second_row, "Cardinal Knight")] {
             let width = bitmap_text::width(&font, name, 20., bitmap_text::Spacing::Font)?;
@@ -376,10 +368,9 @@ mod tests {
         );
         frame.update = 121;
         let (_, leaving) = draw(&frame)?;
-        assert_eq!(leaving.positions[0][0], initial.positions[0][0] + 28.);
-        assert_eq!(
-            leaving.positions[4 * second_row],
-            initial.positions[4 * second_row]
+        observe!(
+            leaving[0].positions[0][0] => initial[0].positions[0][0] + 28.,
+            leaving[second_row].positions[0] => initial[second_row].positions[0],
         );
         frame.update = 168;
         assert!(draw(&frame)?.0.is_empty());
@@ -409,8 +400,7 @@ mod tests {
             input.tick = tick;
             state.advance(input, 13);
         }
-        assert_eq!(state.presented, [-224., 512.]);
-        assert_eq!(state.sample(0.5), [-216., 504.]);
+        observe!(state.presented => [-224., 512.], state.sample(0.5) => [-216., 504.]);
         for tick in 12..=25 {
             input.tick = tick;
             state.advance(input, 13);

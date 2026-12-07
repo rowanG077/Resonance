@@ -31,13 +31,8 @@ impl Batch {
         skew: f32,
         colors: [[u8; 4]; 4],
     ) {
-        let start = self.positions.len();
-        self.quad(rect, uv, [1.; 4]);
-        self.positions[start][0] += skew;
-        self.positions[start + 1][0] += skew;
-        for (vertex, color) in [0, 1, 3, 2].into_iter().zip(colors) {
-            self.colors[start + vertex] = hud_color(color);
-        }
+        let [tl, tr, bl, br] = colors.map(hud_color);
+        self.gradient(rect, uv, [tl, tr, br, bl], skew);
     }
 
     /// A colored strip with separately feathered edges and optional slant.
@@ -227,8 +222,8 @@ mod tests {
         let font = fixtures::font("1", 32, 10, 20);
         let mut batch = Batch::default();
         glyphs(&mut batch, &font, "11", [0., 0.], [10., 10.], [128; 4]).unwrap();
-        assert_eq!(batch.positions[1][0] - batch.positions[0][0], 5.);
-        assert_eq!(batch.positions[0][1] - batch.positions[2][1], 10.);
-        assert_eq!(batch.positions[4][0] - batch.positions[0][0], 10.);
+        assert_eq!(batch[0].positions[1][0] - batch[0].positions[0][0], 5.);
+        assert_eq!(batch[0].positions[0][1] - batch[0].positions[2][1], 10.);
+        assert_eq!(batch[1].positions[0][0] - batch[0].positions[0][0], 10.);
     }
 }

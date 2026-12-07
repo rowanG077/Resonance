@@ -2,34 +2,27 @@
 use super::*;
 use action::Command;
 use anyhow::ensure;
-use resonance_battle::{
-    AttackOrigin, PreparedAttack, UnisonPlacement, UnisonRole, VoicePriority, WeaponSlot,
-};
+use resonance_battle::{AttackOrigin, PreparedAttack, UnisonRole, VoicePriority, WeaponSlot};
+use resonance_content::battle_action::Command as Op;
 use resonance_content::battle_scene::UnisonTrack;
 use resonance_content::battle_unison::{Callback, Feedback, Origin, TemporaryWeapons};
+use resonance_content::requirements;
 
 fn origin(value: Origin, follow: bool) -> Result<AttackOrigin> {
-    let finite = |v: [f32; 3]| -> Result<_> {
-        ensure!(v.into_iter().all(f32::is_finite), "invalid Unison offset");
-        Ok(v)
-    };
-    let origin = crate::battle::normal::bind_variants!(&value, Origin=>AttackOrigin;
-        values []
-        records [
-            TargetAimHeight { minimum_height => {
-                ensure!(minimum_height.is_finite(), "invalid Unison height clamp");
-                *minimum_height
-            }},
-            TargetRootOffset { offset => finite(*offset)?, rotated },
-            TargetAimOffset { offset => finite(*offset)?, rotated },
-            WorldOffset { offset => finite(*offset)?, rotated },
-        ]
-        Origin::ActorRoot => return Ok(AttackOrigin::ActorRoot),
-        Origin::ActorAim => return Ok(AttackOrigin::ActorAim),
-        Origin::TargetRoot => return Ok(AttackOrigin::TargetRoot),
-        Origin::TargetAim => return Ok(AttackOrigin::TargetAim),
-        Origin::World(position) => AttackOrigin::World(finite(*position)?),
-    );
+    use resonance_content::battle_action::finite;
+    let origin: AttackOrigin = value.try_map(|()| Err(anyhow::anyhow!("unbound Unison joint")))?;
+    match origin {
+        AttackOrigin::World(offset)
+        | AttackOrigin::TargetRootOffset { offset, .. }
+        | AttackOrigin::TargetAimOffset { offset, .. }
+        | AttackOrigin::WorldOffset { offset, .. } => {
+            ensure!(finite(offset), "invalid Unison offset")
+        }
+        AttackOrigin::TargetAimHeight { minimum_height } => {
+            ensure!(minimum_height.is_finite(), "invalid Unison height clamp")
+        }
+        _ => return Ok(origin),
+    }
     ensure!(
         !follow,
         "Unison offset effects cannot follow an unshifted anchor"
@@ -52,11 +45,12 @@ pub(super) fn prepare(
         return Ok(None);
     }
     let scene = resources
-        .unison_scenes
+        .scenes
+        .unison
         .get(&combination.scene)
         .cloned()
         .context("uncaptured Unison scene")?;
-    let bank = scene.bank.as_ref();
+    let bank = scene.bank.as_deref();
     let scene = &scene.choreography;
     let mut roles: [Vec<UnisonRole>; 2] = Default::default();
     for (index, role) in execution.roles.iter().enumerate() {
@@ -109,11 +103,7 @@ pub(super) fn prepare(
             add_forward_feedback(role, &mut attack)?;
             if actor.form.is_none()
                 && let Some(voice) = &role.opening_voice
-                && let Some(sound) = resources.voices.absolute_keyed(
-                    actor.source(),
-                    Some(voice),
-                    &mut resources.sound,
-                )?
+                && let Some(sound) = resources.voice(actor.source, Some(voice))?
             {
                 let voice = AttackEvent::Voice {
                     sound,
@@ -131,10 +121,7 @@ pub(super) fn prepare(
                 action: resources
                     .definitions
                     .insert(ActionDefinition::attack(attack, 0)),
-                placement: role.placement.map(|p| UnisonPlacement {
-                    direction: p.direction,
-                    distance: p.distance,
-                }),
+                placement: role.placement,
                 visible: role.visible,
                 temporary_weapons,
             });
@@ -188,27 +175,26 @@ fn prepare_callbacks(
             Some(track) => action::elapsed(track, tick)?,
             None => tick,
         };
-        ensure!(
-            at <= end_at,
-            "authored Unison callback exceeds participant duration"
-        );
+        requirements!("authored Unison callback exceeds participant duration" => at <= end_at);
         Ok(at)
     };
     for (tick, callback) in &role.events {
         let command = match callback {
             Callback::Ordinary(event) => Command::Ordinary(event.clone()),
-            Callback::HideWeapons { slots } => Command::Prepared(AttackEvent::WeaponVisibility(
-                slots
-                    .iter()
-                    .map(|&slot| (Some(WeaponSlot(slot)), false))
-                    .collect(),
-            )),
+            Callback::HideWeapons { slots } => {
+                Command::Prepared(AttackEvent::Command(Op::WeaponVisibility(
+                    slots
+                        .iter()
+                        .map(|&slot| (Some(WeaponSlot(slot)), false))
+                        .collect(),
+                )))
+            }
             Callback::Feedback(feedback) => Command::Prepared(feedback_event(*feedback)),
             Callback::PositionFromTarget { height, retreat } => {
-                Command::Prepared(AttackEvent::PositionFromTarget {
+                Command::Prepared(AttackEvent::Command(Op::PositionFromTarget {
                     height: *height,
                     retreat: *retreat,
-                })
+                }))
             }
             Callback::Effect { .. }
             | Callback::CommonEffect { .. }
@@ -242,11 +228,11 @@ fn add_forward_feedback(role: &Role, attack: &mut PreparedAttack) -> Result<()> 
         .events
         .iter()
         .filter_map(|(at, event)| match event {
-            AttackEvent::TraverseTarget { .. } => Some(*at),
-            AttackEvent::Move {
+            AttackEvent::Command(Op::TraverseTarget { .. }) => Some(*at),
+            AttackEvent::Command(Op::Move {
                 forward: Some(speed),
                 ..
-            } if *speed > 0. => Some(*at),
+            }) if *speed > 0. => Some(*at),
             _ => None,
         })
         .min()
@@ -397,21 +383,23 @@ fn projectile(
         .context("missing combination projectile")?;
     // Callback hit rules are independent of projectile template selectors.
     let rule = row.hit(Some(usize::from(rule)))?;
-    let hit = resources
-        .prepared
-        .native_hit(rule, resources.recoil, resources.sound, bank)?;
+    let hit =
+        resources
+            .prepared
+            .native_hit(rule, &resources.rules.recoil, resources.sound, bank)?;
     let banks: &[(u8, &EffectResource)] = match bank {
         Some(bank) => &[(0, bank), (6, bank), (1, &resources.techniques)],
         None => &[(1, &resources.techniques)],
     };
     resources
         .prepared
-        .projectile(resources.files, &row.projectile, hit, rule.cooldown, banks)
+        .projectile(resources.files, &row.projectile, hit, banks)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::normal::timeline;
     use resonance_content::{battle_action::ActionPose, battle_normal::Event};
     use serde_json::json;
 
@@ -464,7 +452,7 @@ mod tests {
         }))?;
         let mut attack = PreparedAttack::new(30);
         for (at, speed) in [(2, -1.), (18, 2.), (16, 1.)] {
-            let event: Event = Event::Forward(speed);
+            let event: Event = Event::Command(Op::forward(speed));
             attack
                 .events
                 .push((at, crate::battle::normal::movement_event(&event)?));
@@ -486,26 +474,23 @@ mod tests {
         }))?;
         let track = UnisonTrack {
             duration: 30,
-            events: vec![(0, pose(4)), (8, Event::Forward(5.))],
+            events: vec![(0, pose(4)), (8, Event::Command(Op::forward(5.)))],
             ..Default::default()
         };
-        let dash = Event::TraverseTarget {
+        let dash = Event::Command(Op::TraverseTarget {
             duration: 10,
             clearance: 12.,
             max_distance: 100.,
-        };
+        });
         let commands = form_commands(&role, &track, vec![(0, pose(0)), (16, dash)])?;
         let mut attack = PreparedAttack::new(track.duration);
         attack.events = movement(commands)?;
         add_forward_feedback(&role, &mut attack)?;
-        assert!(matches!(
-            attack.events.as_slice(),
-            [
-                (9, AttackEvent::UnisonFeedback { duration: 2, .. }),
-                (16, AttackEvent::TraverseTarget { .. }),
-                (16, AttackEvent::UnisonFeedback { duration: 4, .. }),
-            ]
-        ));
+        timeline!(attack.events;
+            9 => AttackEvent::UnisonFeedback { duration: 2, .. },
+            16 => AttackEvent::Command(Op::TraverseTarget { .. }),
+            16 => AttackEvent::UnisonFeedback { duration: 4, .. },
+        );
         Ok(())
     }
 
@@ -525,18 +510,18 @@ mod tests {
                 unreachable!()
             };
             // Stand in for a prepared projectile without requiring a scene bank.
-            Ok(vec![AttackEvent::Braking(0.5); usize::from(*duration)])
+            Ok(vec![
+                AttackEvent::Command(Op::Braking(0.5));
+                usize::from(*duration)
+            ])
         })?;
         commands.sort_by_key(|(at, _)| *at);
-        assert!(matches!(
-            commands.as_slice(),
-            [
-                (4, Command::Prepared(AttackEvent::Braking(0.5))),
-                (5, Command::Prepared(AttackEvent::UnisonFeedback { .. })),
-                (5, Command::Prepared(AttackEvent::Braking(0.5))),
-                (5, Command::Ordinary(Event::Braking(0.25))),
-            ]
-        ));
+        timeline!(commands;
+            4 => Command::Prepared(AttackEvent::Command(Op::Braking(0.5))),
+            5 => Command::Prepared(AttackEvent::UnisonFeedback { .. }),
+            5 => Command::Prepared(AttackEvent::Command(Op::Braking(0.5))),
+            5 => Command::Ordinary(Event::Command(Op::Braking(0.25))),
+        );
         Ok(())
     }
 
@@ -546,8 +531,8 @@ mod tests {
             "source": {"phases":{"characters/first":0}}, "visible":true,
             "events":[
                 [5,{"hide_weapons":{"slots":[0]}}],
-                [5,{"ordinary":{"weapon_visibility":{"slot":0,"visible":true}}}],
-                [6,{"ordinary":{"weapon_visibility":{"slot":0,"visible":true}}}],
+                [5,{"ordinary":{"weapon_visibility":[[0,true]]}}],
+                [6,{"ordinary":{"weapon_visibility":[[0,true]]}}],
                 [6,{"hide_weapons":{"slots":[0]}}]
             ]
         }))?;
@@ -562,7 +547,7 @@ mod tests {
             let expected = [(5, false), (5, true), (6, true), (6, false)];
             assert_eq!(events.len(), expected.len());
             for ((at, event), (tick, visible)) in events.into_iter().zip(expected) {
-                let AttackEvent::WeaponVisibility(slots) = event else {
+                let AttackEvent::Command(Op::WeaponVisibility(slots)) = event else {
                     panic!("expected weapon visibility")
                 };
                 assert_eq!((at, slots[0].1), (tick + delay, visible));
@@ -571,14 +556,11 @@ mod tests {
         // The form replaces ordinary rig visibility, retaining both scene commands.
         let mut commands = form_commands(&role, &track, track.events.clone())?;
         commands.sort_by_key(|(at, _)| *at);
-        assert!(matches!(
-            commands.as_slice(),
-            [
-                (0, Command::Ordinary(Event::Pose(_))),
-                (9, Command::Prepared(AttackEvent::WeaponVisibility(_))),
-                (10, Command::Prepared(AttackEvent::WeaponVisibility(_)))
-            ]
-        ));
+        timeline!(commands;
+            0 => Command::Ordinary(Event::Pose(_)),
+            9 => Command::Prepared(AttackEvent::Command(Op::WeaponVisibility(_))),
+            10 => Command::Prepared(AttackEvent::Command(Op::WeaponVisibility(_))),
+        );
         Ok(())
     }
 }

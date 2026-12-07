@@ -1,6 +1,7 @@
 //! Read the little-endian member directory of a Steam PAC.
 use super::{archive::u32, pe};
-use crate::prelude::lookup;
+use crate::prelude::read_rows;
+use crate::prelude::{lookup, native, requirements, terminated};
 use anyhow::{Context, Result, ensure};
 use std::{borrow::Cow, ops::Range};
 
@@ -49,11 +50,8 @@ impl<'a> Package<'a> {
     pub fn parse(data: impl Into<Cow<'a, [u8]>>) -> Result<Self> {
         let data = data.into();
         let bytes = data.as_ref();
-        let count = u32(bytes, 0)? as usize;
-        ensure!(
-            (1..=65536).contains(&count),
-            "invalid Steam package member count"
-        );
+        native!(archive bytes; count: offset @ 0 =>
+            (1..=65536).contains(&count), "invalid Steam package member count");
         let end = 4 + count * 4;
         let table = lookup!(bytes[4..end] => "truncated Steam package directory")?;
         let members = spans(
@@ -76,15 +74,11 @@ impl<'a> Package<'a> {
     pub fn reference(&self, index: usize) -> Result<Option<&str>> {
         self.member(index)?
             .map(|bytes| {
-                let end = bytes
-                    .iter()
-                    .position(|&b| b == 0)
-                    .context("unterminated PAC reference")?;
-                ensure!(
-                    bytes[end..].iter().all(|&b| b == 0 || b == 0xfe),
-                    "unexpected bytes after PAC reference"
+                let raw = terminated(bytes, "unterminated PAC reference")?;
+                requirements!("unexpected bytes after PAC reference" =>
+                    bytes[raw.len()..].iter().all(|&b| b == 0 || b == 0xfe)
                 );
-                let name = std::str::from_utf8(&bytes[..end])?;
+                let name = std::str::from_utf8(raw)?;
                 crate::source::validate_name(name)?;
                 Ok(name)
             })
@@ -129,9 +123,8 @@ impl<'a> Package<'a> {
 
 /// Scene files contain an unordered, fixed-size table of absolute pointers.
 pub(crate) fn scene_member(bytes: &[u8], field: usize) -> Result<Option<&[u8]>> {
-    ensure!(
-        bytes.len() >= 0x1b0 && (4..0x1b0).contains(&field) && field.is_multiple_of(4),
-        "invalid scene pointer directory"
+    requirements!("invalid scene pointer directory" =>
+        bytes.len() >= 0x1b0, (4..0x1b0).contains(&field), field.is_multiple_of(4)
     );
     let start = pe::word(bytes, field)? as usize;
     if start == 0 {
@@ -141,13 +134,7 @@ pub(crate) fn scene_member(bytes: &[u8], field: usize) -> Result<Option<&[u8]>> 
         (0x1b0..bytes.len()).contains(&start),
         "scene member pointer exceeds package"
     );
-    let end = bytes[4..0x1b0]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&raw| u32::from_le_bytes(raw) as usize)
-        .filter(|&at| at > start)
-        .min()
+    let end = crate::native_archive::next_offset(&bytes[4..0x1b0], start, u32::from_le_bytes)
         .unwrap_or(bytes.len());
     Ok(Some(
         lookup!(bytes[start..end] => "scene member exceeds package")?,
@@ -162,27 +149,22 @@ pub(crate) fn scene_reference(bytes: &[u8], field: usize) -> Result<Option<&str>
 
 /// DPDF filename pointers are relative to each pointer's own position.
 pub(crate) fn dependencies(bytes: &[u8]) -> Result<Vec<String>> {
-    ensure!(
-        bytes.get(..4) == Some(b"DPDF"),
-        "missing Steam dependency directory"
-    );
+    requirements!("missing Steam dependency directory" => bytes.get(..4) == Some(b"DPDF"));
     let table = 4usize
         .checked_add(u32(bytes, 4)? as usize)
         .context("dependency table overflow")?;
-    let count = u32(bytes, 8)? as usize;
-    ensure!(
-        table >= 12 && count <= 65536,
-        "invalid dependency directory"
-    );
+    native!(archive bytes; count: offset @ 8 =>
+        table >= 12 && count <= 65536, "invalid dependency directory");
     let end = table
         .checked_add(count * 4)
         .context("dependency directory overflow")?;
-    lookup!(bytes[table..end] => "truncated dependency directory")?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(index, &raw)| {
+    read_rows(
+        lookup!(bytes[table..end] => "truncated dependency directory")?
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate(),
+        |(index, &raw)| {
             let pointer = table + index * 4;
             let at = pointer
                 .checked_add(u32::from_le_bytes(raw) as usize)
@@ -191,8 +173,8 @@ pub(crate) fn dependencies(bytes: &[u8]) -> Result<Vec<String>> {
             let name = crate::pe::string(bytes, at)?;
             crate::source::validate_name(name)?;
             Ok(name.to_owned())
-        })
-        .collect()
+        },
+    )
 }
 
 #[cfg(test)]

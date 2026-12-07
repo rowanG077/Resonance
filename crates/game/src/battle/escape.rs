@@ -6,15 +6,15 @@ use resonance_content::menu_data::MenuData;
 use resonance_events::party::Party;
 
 /// Admitted equipment grants the escape bonus regardless of owner availability.
-pub(super) fn magic_mist(
+pub(super) fn magic_mist<'a>(
     party: &Party,
     menus: &MenuData,
-    characters: impl IntoIterator<Item = resonance_content::characters::Key>,
+    characters: impl IntoIterator<Item = &'a resonance_content::characters::Key>,
 ) -> Result<bool> {
     let mut active = false;
     for character in characters {
         let member = party
-            .member(&character)
+            .member(character)
             .context("missing Escape party member")?;
         for key in member.equipment.iter().flatten() {
             let item = menus.items.get(key).context("missing Escape equipment")?;
@@ -24,9 +24,9 @@ pub(super) fn magic_mist(
     Ok(active)
 }
 
-pub fn prepare(
+pub fn prepare<'a>(
     voices: &voice::Resolver<'_>,
-    roster: impl Iterator<Item = (ActorId, ModelSource)> + Clone,
+    roster: impl Iterator<Item = (ActorId, &'a ModelSource)> + Clone,
     party: &Party,
     menus: &MenuData,
     allowed: bool,
@@ -48,11 +48,13 @@ pub fn prepare(
     let actors = roster
         .filter(|(_, source)| matches!(source, ModelSource::Party(_)))
         .map(|(actor, source)| {
+            let lines = voices.available_voices(source)?;
+            let mut bind = |key| voices.line(key, &mut sound);
             Ok(EscapeActorDefinition {
                 actor,
-                request: voices.select(source.clone(), |v| v.escape_request.clone(), &mut sound)?,
-                success: voices.select(source.clone(), |v| v.escape_success.clone(), &mut sound)?,
-                cancel: voices.select(source.clone(), |v| v.escape_cancel.clone(), &mut sound)?,
+                request: bind(lines.and_then(|v| v.escape_request.as_ref()))?,
+                success: bind(lines.and_then(|v| v.escape_success.as_ref()))?,
+                cancel: bind(lines.and_then(|v| v.escape_cancel.as_ref()))?,
             })
         })
         .collect::<Result<_>>()?;

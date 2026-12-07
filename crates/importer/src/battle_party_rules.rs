@@ -96,13 +96,15 @@ fn companion_tactics(
 /// The hidden commands are selected by the executable, outside the learning table.
 fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rules::Finisher>> {
     use crate::techniques::source_key as arte;
-    use battle_rules::{Finisher, FinisherCondition::*, FinisherTrigger::*};
+    use battle_rules::{
+        CastReplacementTrigger::*, Finisher, FinisherCondition::*, FinisherTrigger::*,
+        MartialTrigger::*,
+    };
 
     let uses = |at| -> Result<u16> {
         let compare = image.slice(at, 5)?;
-        ensure!(
-            compare[..3] == [0x66, 0x83, 0xf8] && compare[4] == 0x7c,
-            "finisher training check changed at {at:#x}"
+        requirements!("finisher training check changed at {at:#x}" =>
+            compare[..3] == [0x66, 0x83, 0xf8], compare[4] == 0x7c
         );
         Ok(u16::from(compare[3]))
     };
@@ -117,41 +119,48 @@ fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rule
                 _ => None,
             },
             minimum_story: None,
+            item: None,
             learn_on_victory: None,
         })
     };
-    let cast = |output, input, uses| rule(output, OverlimitCast { input, uses });
+    let cast = |output, input: resonance_content::arte::document::Key, uses| {
+        rule(
+            output,
+            Cast {
+                required_uses: [(input.clone(), uses)].into(),
+                input,
+                payment: SpendOverlimit,
+            },
+        )
+    };
     let learned_cast =
         |output, input, check| cast(image.word(output)?, arte(image.word(input)?)?, uses(check)?);
     let attack = |output, input, uses, condition| {
         rule(
             output,
-            OverlimitAttack {
+            Martial(Overlimit {
                 input,
                 uses,
                 condition,
-            },
+            }),
         )
     };
     Ok(match owner {
         PartyCharacterId::Colette => {
             let input = arte(image.word(0x4259ff)?)?;
             // After both training checks, Steam tests the low bits of the roll for zero.
-            let one_in = u16::from(image.byte(0x425a3b)?) + 1;
-            ensure!(
-                one_in.is_power_of_two(),
-                "unknown Holy Judgment chance mask"
-            );
+            native!(one_in = image.small(0x425a3b)? + 1 =>
+                one_in.is_power_of_two(), "unknown Holy Judgment chance mask");
             vec![rule(
                 image.word(0x425a67)?,
-                ChanceCast {
+                Cast {
                     required_uses: [
                         (input.clone(), uses(0x425a0a)?),
                         (arte(image.word(0x425a11)?)?, uses(0x425a1c)?),
                     ]
                     .into(),
                     input,
-                    one_in,
+                    payment: Chance { one_in },
                 },
             )?]
         }
@@ -208,12 +217,11 @@ fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rule
         )?],
         PartyCharacterId::Lloyd => vec![rule(
             image.word(0x476083)?,
-            Buttons {
+            Martial(Buttons {
                 hp_below_percent: image.byte(0x47607b)?,
                 weapon: Some(crate::items::source_key(image.word(0x47604e)?)?),
-                item: None,
                 unless_equipped: None,
-            },
+            }),
         )?],
         PartyCharacterId::Kratos => {
             // The inventory test indexes the party's item counts directly.
@@ -221,18 +229,19 @@ fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rule
                 .word(0x47609c)?
                 .checked_sub(0xf5d)
                 .context("invalid finisher item offset")?;
-            vec![rule(
+            let mut finisher = rule(
                 image.word(0x4760cc)?,
-                Buttons {
+                Martial(Buttons {
                     hp_below_percent: image.byte(0x4760b6)?,
                     weapon: None,
-                    item: Some(crate::items::source_key(ring)?),
                     unless_equipped: Some((
                         characters::source_key(image.byte(0x4760be)?.into())?,
                         crate::items::source_key(image.word(0x4760d8)?)?,
                     )),
-                },
-            )?]
+                }),
+            )?;
+            finisher.item = Some(crate::items::source_key(ring)?);
+            vec![finisher]
         }
         _ => Vec::new(),
     })
@@ -240,21 +249,16 @@ fn finishers(image: &PeImage, owner: PartyCharacterId) -> Result<Vec<battle_rule
 
 fn chant(image: &PeImage) -> Result<Vec<(u16, ActionPose)>> {
     let rows = image.slice(0x8e9dc8, 48)?;
-    ensure!(
-        half(rows, 36)? == 0xfffe && rows[38..].iter().all(|&v| v == 0),
-        "invalid chant termination"
+    requirements!("invalid chant termination" =>
+        half(rows, 36)? == 0xfffe, rows[38..].iter().all(|&v| v == 0)
     );
     read_rows(
         rows[..36].as_chunks::<12>().0.iter().enumerate(),
         |(index, row)| {
             let mut pose = crate::battle_party_native::action_pose(row)?;
-            ensure!(
-                row[4..6] == [0, 0]
-                    && row[6] & !0x40 == 8
-                    && row[7] == 255
-                    && pose.rate > 0.
-                    && pose.repeat == (index == 2),
-                "unsupported chant pose"
+            requirements!("unsupported chant pose" =>
+                row[4..6] == [0, 0], row[6] & !0x40 == 8, row[7] == 255,
+                pose.rate > 0., pose.repeat == (index == 2)
             );
             let tick = half(row, 0)?
                 .checked_add(index as u16)
@@ -321,20 +325,15 @@ fn steam_combat_rules_preserve_party_limits_and_weapon_rigs() {
     );
     for owner in PartyCharacterId::ALL {
         let settings = combat(owner);
-        assert_eq!(settings.automatic_spell_charge, owner != Genis);
-        assert_eq!(settings.dagger_reach, matches!(owner, Zelos | Kratos));
-        assert_eq!(
-            settings.arte_chain_limit,
-            settings.dagger_reach.then_some(3)
+        observe!(
+            settings.automatic_spell_charge => owner != Genis,
+            settings.dagger_reach => matches!(owner, Zelos | Kratos),
+            settings.arte_chain_limit => settings.dagger_reach.then_some(3),
         );
     }
-    assert_eq!(
-        combat(Genis).weapon_attachment,
-        WeaponAttachment::LinkedString { motion_offset: 60 }
-    );
-    assert_eq!(
-        combat(Sheena).weapon_attachment,
-        WeaponAttachment::PairedCards
+    observe!(
+        combat(Genis).weapon_attachment => WeaponAttachment::LinkedString { motion_offset: 60 },
+        combat(Sheena).weapon_attachment => WeaponAttachment::PairedCards,
     );
 }
 
@@ -353,11 +352,8 @@ pub(crate) fn cook(
     let columns = recoil::strategy_defaults(image)?;
     let mut death_voice_pairs = Vec::new();
     for index in 0..7u32 {
-        let code = image.slice(0x4310c3 + index * 8, 8)?;
-        ensure!(
-            code[..4] == [0xc7, 0x44, 0x24, 0x20 + index as u8 * 4],
-            "death voice pairs changed"
-        );
+        native!(code = image.slice(0x4310c3 + index * 8, 8)? =>
+            code[..4] == [0xc7, 0x44, 0x24, 0x20 + index as u8 * 4], "death voice pairs changed");
         for &[first, second] in code[4..].as_chunks::<2>().0 {
             death_voice_pairs.push([
                 characters::source_key(first.into())?,
@@ -388,7 +384,7 @@ pub(crate) fn cook(
         );
     }
     ensure!(
-        image.slice(0x4659ad, 8)? == [0x0f, 0xb7, 0x3c, 0x55, 0x50, 0x91, 0x91, 0],
+        image.matches(0x4659ad, &[0x0f, 0xb7, 0x3c, 0x55, 0x50, 0x91, 0x91, 0])?,
         "elemental contact table changed"
     );
     let impact = image.slice(0x919150, 20)?;
@@ -398,7 +394,7 @@ pub(crate) fn cook(
     .try_into()
     .unwrap();
     ensure!(
-        image.slice(0x488ea9, 7)? == [0x8d, 0x04, 0x85, 0x5c, 0x93, 0x91, 0],
+        image.matches(0x488ea9, &[0x8d, 0x04, 0x85, 0x5c, 0x93, 0x91, 0])?,
         "item offset table changed"
     );
     // The party item table stores nine consecutive Z/Y/X vectors.
@@ -424,9 +420,8 @@ pub(crate) fn cook(
     let contacts = [
         slash, slash, blunt, blunt, blunt, slash, slash, blunt, slash,
     ];
-    ensure!(
-        records.len() == PartyCharacterId::ALL.len() && casting.len() == records.len(),
-        "incomplete party profiles"
+    requirements!("incomplete party profiles" =>
+        records.len() == PartyCharacterId::ALL.len(), casting.len() == records.len()
     );
     for (original, (profile, casting_voices)) in PartyCharacterId::ALL
         .into_iter()

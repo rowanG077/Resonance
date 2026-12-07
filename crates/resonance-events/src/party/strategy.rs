@@ -75,7 +75,7 @@ impl Party {
         let owner = self
             .members
             .get(member)
-            .filter(|member| definition.characters.contains(&member.character))
+            .filter(|member| definition.contains(&member.character))
             .ok_or("strategy is unavailable for this character")?;
         let mut orders = if let Some(index) = preset {
             if index >= data.presets.len() {

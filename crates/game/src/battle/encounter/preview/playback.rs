@@ -247,14 +247,7 @@ impl Timeline {
             let events = frame.cues.len();
             if let Some(cast) = &self.cast {
                 for index in 0..events {
-                    if let Cue::Casting {
-                        actor,
-                        source,
-                        phase,
-                        ..
-                    } = frame.cues[index]
-                        && let Some(cues) = cast.resolve(&frame, actor, source, phase, None)
-                    {
+                    if let Some(cues) = cast.resolve(&frame, &frame.cues[index], None) {
                         frame.cues.extend(cues.sound);
                         frame.cues.extend(cues.voice);
                         frame.cues.extend(cues.effect);

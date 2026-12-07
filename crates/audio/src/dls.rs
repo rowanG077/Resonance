@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 
 pub(crate) const LOG_MAXIMUM: i32 = 193 << 16;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Tables {
     #[serde(with = "crate::package::array")]
     pub attenuation: [u16; 194],
@@ -21,15 +21,7 @@ impl Tables {
 
     pub(crate) fn level(&self, logarithmic: i32) -> i32 {
         let position = LOG_MAXIMUM - logarithmic.clamp(0, LOG_MAXIMUM);
-        let index = (position >> 16) as usize;
-        let initial = i32::from(self.attenuation[index]);
-        let target = i32::from(
-            *self
-                .attenuation
-                .get(index + 1)
-                .unwrap_or(&self.attenuation[index]),
-        );
-        (initial << 16) + (target - initial) * (position & 65535)
+        crate::volume::table_gain(&self.attenuation, position as u32)
     }
 
     pub(crate) fn logarithmic(&self, value: i32) -> i32 {
@@ -61,9 +53,7 @@ pub struct Parameters {
 
 /// Typed instrument envelope, before note-dependent time scaling.
 #[cfg_attr(test, derive(PartialEq))]
-#[derive(
-    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy)]
 pub struct Definition {
     #[serde(flatten)]
     pub timing: Timing,
@@ -72,9 +62,7 @@ pub struct Definition {
 }
 
 #[cfg_attr(test, derive(PartialEq))]
-#[derive(
-    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy)]
 pub struct Timing {
     pub attack_timecents: i32,
     pub decay_timecents: i32,
@@ -174,34 +162,37 @@ mod tests {
         assert_eq!(slow.decay_frames, u64::from(crate::SOURCE_RATE));
         assert_eq!(slow.release_frames, frames_from_millis(493).unwrap());
         assert!(timing.resolve(193, 128, 99).is_err());
-        let wide = Timing {
-            attack_timecents: 1_600_000_000,
-            attack_velocity_scale: 1_600_000_000,
-            ..timing
+        let attack = |start, scale, velocity| {
+            let t = Timing {
+                attack_timecents: start,
+                attack_velocity_scale: scale,
+                ..timing
+            };
+            t.resolve(193, velocity, 0).map(|p| p.attack_frames)
         };
-        assert!(
-            wide.resolve(193, 127, 0).unwrap().attack_frames
-                > wide.resolve(193, 0, 0).unwrap().attack_frames
-        );
-        assert!(
-            Timing {
-                attack_timecents: i32::MAX,
-                attack_velocity_scale: i32::MAX,
-                ..timing
-            }
-            .resolve(193, 127, 0)
-            .is_err()
-        );
+        let wide = |velocity| attack(1_600_000_000, 1_600_000_000, velocity).unwrap();
+        assert!(wide(127) > wide(0));
+        assert!(attack(i32::MAX, i32::MAX, 127).is_err());
         assert_eq!(
-            Timing {
-                attack_timecents: i32::MIN,
-                ..timing
-            }
-            .resolve(193, 127, 0)
-            .unwrap()
-            .attack_frames,
+            attack(i32::MIN, timing.attack_velocity_scale, 127).unwrap(),
             0
         );
+    }
+
+    fn envelope(
+        tables: &Tables,
+        attack_frames: u64,
+        decay_frames: u64,
+        sustain: u16,
+        release_frames: u64,
+    ) -> Envelope<'_> {
+        let p = Parameters {
+            attack_frames,
+            decay_frames,
+            sustain,
+            release_frames,
+        };
+        Envelope::new(p, tables).unwrap()
     }
 
     #[test]
@@ -210,16 +201,7 @@ mod tests {
         tables.attenuation =
             std::array::from_fn(|i| ((193 - i).pow(2) * 32767 / 193usize.pow(2)) as u16);
         tables.validate().unwrap();
-        let mut env = Envelope::new(
-            Parameters {
-                attack_frames: 0,
-                decay_frames: 386,
-                sustain: 96,
-                release_frames: 386,
-            },
-            &tables,
-        )
-        .unwrap();
+        let mut env = envelope(&tables, 0, 386, 96, 386);
         let mut previous = 32767;
         for frame in 0..194 {
             let gain = env.next_gain();
@@ -244,19 +226,12 @@ mod tests {
     #[test]
     fn release_during_attack_preserves_current_gain_between_control_boundaries() {
         let tables = tables();
+        let attack = frames_from_millis(4).unwrap();
+        let release = frames_from_millis(8).unwrap();
         for elapsed in [1, 31, 33, 80] {
-            let mut env = Envelope::new(
-                Parameters {
-                    attack_frames: frames_from_millis(4).unwrap(),
-                    decay_frames: 0,
-                    sustain: 193,
-                    release_frames: frames_from_millis(8).unwrap(),
-                },
-                &tables,
-            )
-            .unwrap();
-            env.0
-                .expect_release(elapsed, frames_from_millis(8).unwrap());
+            envelope(&tables, attack, 0, 193, release)
+                .0
+                .expect_release(elapsed, release);
         }
     }
 }

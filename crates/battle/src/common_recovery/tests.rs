@@ -1,6 +1,7 @@
 use super::*;
+use crate::tests::scenario::Step::Pause;
 use crate::{
-    Actor, ActorAvailability, Side,
+    Actor, ActorAvailability, RecoveryKind, Side,
     conditions::{Condition, Conditions},
     tests::{actor, prepare_actors},
 };
@@ -36,54 +37,51 @@ impl Actor {
 }
 
 fn battle() -> Battle {
-    prepare_actors(vec![actor(Side::Party), actor(Side::Enemy)], 17)
+    prepare_actors([Side::Party, Side::Enemy], 17)
         .finish()
         .unwrap()
 }
 
-#[test]
-fn flat_recovery_has_an_independent_budget_and_stops_at_full_hp() -> Result<()> {
-    let mut battle = battle();
-    let owner = &mut battle.actors[0];
-    owner.equipment.max_hp = 1000;
-    owner.hp = 99;
-    owner.equipment.recovery.common.low_hp = true;
-    owner.equipment.recovery.common.last_hit = true;
-    battle.runtime[0].recovery.last_hit_recovery = 2;
-    let random = battle.random.state();
-    for expected in [100, 101] {
-        battle.advance_actor_common(0, &mut vec![])?;
-        assert_eq!(battle.actors[0].hp, expected);
+resonance_content::scenarios! {
+    setup { let mut battle = battle(); }
+    flat_recovery_has_an_independent_budget_and_stops_at_full_hp {
+        let owner = &mut battle.actors[0];
+        owner.equipment.max_hp = 1000;
+        owner.hp = 99;
+        owner.equipment.recovery.common.low_hp = true;
+        owner.equipment.recovery.common.last_hit = true;
+        battle.runtime[0].recovery.last_hit_recovery = 2;
+        let random = battle.random.state();
+        for expected in [100, 101] {
+            battle.advance_actor_common(0, &mut vec![])?;
+            assert_eq!(battle.actors[0].hp, expected);
+        }
+        assert_eq!(battle.runtime[0].recovery.last_hit_recovery, 1);
+        battle.actors[0].hp = 1000;
+        for _ in 0..4 {
+            battle.advance_actor_common(0, &mut vec![])?;
+        }
+        assert_eq!(battle.actors[0].hp, 1000);
+        assert_eq!(battle.runtime[0].recovery.last_hit_recovery, 0);
+        assert_eq!(battle.random.state(), random);
     }
-    assert_eq!(battle.runtime[0].recovery.last_hit_recovery, 1);
-    battle.actors[0].hp = 1000;
-    for _ in 0..4 {
-        battle.advance_actor_common(0, &mut vec![])?;
-    }
-    assert_eq!(battle.actors[0].hp, 1000);
-    assert_eq!(battle.runtime[0].recovery.last_hit_recovery, 0);
-    assert_eq!(battle.random.state(), random);
-    Ok(())
-}
 
-#[test]
-fn self_cure_removes_ailments_at_its_interval_and_restarts_the_clock() -> Result<()> {
-    let mut battle = battle();
-    battle.actors[0].equipment.recovery.common.self_cure = true;
-    battle.actors[0].conditions = Conditions::from_base(Condition::Paralysis.into());
-    for _ in 1..SELF_CURE_INTERVAL {
+    self_cure_removes_ailments_at_its_interval_and_restarts_the_clock {
+        battle.actors[0].equipment.recovery.common.self_cure = true;
+        battle.actors[0].conditions = Conditions::from_base(Condition::Paralysis.into());
+        for _ in 1..SELF_CURE_INTERVAL {
+            battle.advance_actor_common(0, &mut vec![])?;
+        }
+        let active = battle.actors[0].conditions.base();
+        assert!(active.contains(Condition::Paralysis));
+        let mut cues = vec![];
+        battle.advance_actor_common(0, &mut cues)?;
+        assert!(battle.actors[0].conditions.base().is_empty());
+        assert!(cues.contains(&Cue::SelfCured { actor: ActorId(0) }));
+        assert_eq!(battle.runtime[0].recovery.self_cure_updates, 0);
         battle.advance_actor_common(0, &mut vec![])?;
+        assert_eq!(battle.runtime[0].recovery.self_cure_updates, 1);
     }
-    let active = battle.actors[0].conditions.base();
-    assert!(active.contains(Condition::Paralysis));
-    let mut cues = vec![];
-    battle.advance_actor_common(0, &mut cues)?;
-    assert!(battle.actors[0].conditions.base().is_empty());
-    assert!(cues.contains(&Cue::SelfCured { actor: ActorId(0) }));
-    assert_eq!(battle.runtime[0].recovery.self_cure_updates, 0);
-    battle.advance_actor_common(0, &mut vec![])?;
-    assert_eq!(battle.runtime[0].recovery.self_cure_updates, 1);
-    Ok(())
 }
 
 #[test]
@@ -117,34 +115,31 @@ fn idle_recovery_requires_consecutive_idle_updates_and_stacks_equipped_traits() 
     )
 }
 
-#[test]
-fn menus_pause_recovery_and_equipment_changes_preserve_progress() -> Result<()> {
-    let mut battle = battle();
-    battle.runtime[0].recovery = CommonRecoveryState {
-        idle_updates: 119,
-        self_cure_updates: 299,
-        last_hit_updates: 1,
-        last_hit_recovery: 9,
-        last_hit_damage: 19,
-    };
-    let before = battle.runtime[0].recovery;
-    battle.step_paused()?;
-    assert_eq!(battle.runtime[0].recovery, before);
-    let mut replacement = actor(Side::Party);
-    replacement.equipment.recovery.common.idle_tp = true;
-    crate::tests::equip(&mut battle, ActorId(0), replacement)?;
-    assert_eq!(battle.runtime[0].recovery, before);
-    assert!(battle.actors[0].equipment.recovery.common.idle_tp);
-    Ok(())
-}
+resonance_content::scenarios! {
+    setup { let mut battle = battle(); }
+    menus_pause_recovery_and_equipment_changes_preserve_progress {
+        battle.runtime[0].recovery = CommonRecoveryState {
+            idle_updates: 119,
+            self_cure_updates: 299,
+            last_hit_updates: 1,
+            last_hit_recovery: 9,
+            last_hit_damage: 19,
+        };
+        let before = battle.runtime[0].recovery;
+        battle.play(Pause)?;
+        assert_eq!(battle.runtime[0].recovery, before);
+        let mut replacement = actor(Side::Party);
+        replacement.equipment.recovery.common.idle_tp = true;
+        crate::tests::equip(&mut battle, ActorId(0), replacement)?;
+        assert_eq!(battle.runtime[0].recovery, before);
+        assert!(battle.actors[0].equipment.recovery.common.idle_tp);
+    }
 
-#[test]
-fn enemy_idle_recovery_restores_hp_and_tp() -> Result<()> {
-    let mut battle = battle();
-    battle.actors[1].equipment.recovery.common.idle_hp_tp = true;
-    battle.actors[1].tp = 0;
-    battle.runtime[1].recovery.idle_updates = 119;
-    battle.advance_common_ex_recovery(1, true, &mut vec![]);
-    assert_eq!(battle.actors[1].vitals(), (51, 1));
-    Ok(())
+    enemy_idle_recovery_restores_hp_and_tp {
+        battle.actors[1].equipment.recovery.common.idle_hp_tp = true;
+        battle.actors[1].tp = 0;
+        battle.runtime[1].recovery.idle_updates = 119;
+        battle.advance_common_ex_recovery(1, true, &mut vec![]);
+        assert_eq!(battle.actors[1].vitals(), (51, 1));
+    }
 }

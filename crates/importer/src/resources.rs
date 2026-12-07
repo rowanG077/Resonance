@@ -7,11 +7,8 @@ pub(crate) struct Resources {
 
 impl Resources {
     pub fn read(source: &Source) -> Result<Self> {
-        let image = source.executable.as_ref();
-        ensure!(
-            image.matches(0x578a6c, &[0x83, 0xff, 13])?,
-            "unknown global bank count"
-        );
+        native!(image = source.executable.as_ref() =>
+            image.matches(0x578a6c, &[0x83, 0xff, 13])?, "unknown global bank count");
         let mut entries = BTreeMap::new();
         for index in 0..13u32 {
             let at = 0x5788b6 + index * 28 + if index == 11 { 4 } else { 0 };

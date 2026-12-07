@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use glam::Vec3;
+use resonance_content::requirements;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -24,15 +25,13 @@ pub struct WeaponFlightDefinition {
 
 impl WeaponFlightDefinition {
     pub(crate) fn validate(&self) -> Result<()> {
-        self.hit.reaction.validate()?;
-        ensure!(
-            self.slot.is_primary()
-                && finite(self.origin)
-                && positive(self.speed)
-                && positive(self.return_speed)
-                && self.direction_y.is_finite()
-                && positive(self.radius),
-            "invalid detached weapon flight"
+        self.hit.recoil.validate()?;
+        requirements!("invalid detached weapon flight" =>
+            self.slot.is_primary(),
+            finite(self.origin),
+            positive(self.speed), positive(self.return_speed),
+            self.direction_y.is_finite(),
+            positive(self.radius)
         );
         Ok(())
     }
@@ -158,8 +157,7 @@ impl crate::Battle {
             // Release already sampled its origin. Returning without an attachment
             // uses the same pre-movement placement as a modeled hand.
             if flight.age > 0 && flight.age >= flight.definition.outbound_ticks {
-                flight.fallback_hand =
-                    self.actors[owner.index()].local_point(flight.definition.origin);
+                flight.fallback_hand = self.actors[owner].local_point(flight.definition.origin);
             }
         }
     }
@@ -187,7 +185,7 @@ impl crate::Battle {
         {
             return;
         }
-        let actor = &self.actors[owner.index()];
+        let actor = &self.actors[owner];
         let flight = Flight::new(definition, action, actor);
         self.weapon_flights.insert(key, flight);
     }

@@ -21,10 +21,9 @@ pub struct Node {
 
 impl ModelBehaviorBinding {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.module.split("::").all(crate::script_identifier)
-                && crate::script_identifier(&self.function),
-            "invalid model behavior entry"
+        requirements!("invalid model behavior entry" =>
+            self.module.split("::").all(crate::script_identifier),
+            crate::script_identifier(&self.function)
         );
         Ok(())
     }
@@ -33,41 +32,6 @@ impl ModelBehaviorBinding {
 const NODE: Type = Type::Handle("model::Node");
 const INSTRUCTION_BUDGET: u32 = 10_000;
 
-#[repr(u8)]
-enum Native {
-    Translation,
-    Scale,
-    Node,
-    Elevation,
-    Flag,
-}
-impl Native {
-    const fn declaration(self) -> NativeDeclaration {
-        let (name, parameters, result): (_, &[Type], _) = match self {
-            Self::Translation => (
-                "model::set_translation",
-                &[Type::F32, Type::F32, Type::F32],
-                None,
-            ),
-            Self::Scale => (
-                "model::set_scale",
-                &[NODE, Type::F32, Type::F32, Type::F32],
-                None,
-            ),
-            Self::Node => ("model::node", &[Type::String], Some(NODE)),
-            Self::Elevation => ("model::elevation", &[], Some(Type::F32)),
-            Self::Flag => ("game::story::flag", &[Type::I32], Some(Type::Bool)),
-        };
-        NativeDeclaration {
-            name,
-            opcode: self as u16,
-            parameters,
-            result,
-            suspends: false,
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PoseOverrides {
     pub translation: Option<[f32; 3]>,
@@ -75,9 +39,8 @@ pub struct PoseOverrides {
 }
 
 struct ModelHost<'a> {
-    nodes: &'a [Vec<Node>],
+    behavior: &'a PreparedBehavior,
     names: &'a [String],
-    elevation: f32,
     flags: &'a dyn Fn(u16) -> bool,
     pose: PoseOverrides,
 }
@@ -87,43 +50,47 @@ fn vector(arguments: &[i32]) -> [f32; 3] {
     std::array::from_fn(|i| f32::from_bits(arguments[i] as u32))
 }
 
+// These functions are synchronous and each returns at most one word.
+// The declaration order supplies the script opcodes, starting at zero.
+macro_rules! model_api {
+    ($($name:literal($($ty:expr),*) -> $result:expr => |$host:ident, $args:ident| $body:expr;)+) => {
+        AuthoredBindings::<Self>::new()
+            $(.function($name, &[$($ty),*], $result, false, |$host, $args, _| {
+                Ok(NativeResult::Continue($body))
+            }))+
+    };
+}
+
 impl Host for ModelHost<'_> {
-    const AUTHORED_NATIVES: AuthoredBindings<Self> = AuthoredBindings::<Self>::new()
-        .register_typed(Native::Translation.declaration(), |host, args, _| {
+    const AUTHORED_NATIVES: AuthoredBindings<Self> = model_api! {
+        "model::set_translation"(Type::F32, Type::F32, Type::F32) -> None => |host, args| {
             host.pose.translation = Some(vector(args));
-            Ok(NativeResult::Continue(None))
-        })
-        .register_typed(Native::Scale.declaration(), |host, args, _| {
-            let targets = usize::try_from(args[0])
-                .ok()
-                .and_then(|i| host.nodes.get(i))
-                .ok_or("invalid model node handle")?;
+            None
+        };
+        "model::set_scale"(NODE, Type::F32, Type::F32, Type::F32) -> None => |host, args| {
+            let targets = host.behavior.nodes.get(args[0] as usize).ok_or("invalid model node handle")?;
             let scale = vector(&args[1..]);
             for &node in targets {
                 host.pose.scales.insert(node, scale);
             }
-            Ok(NativeResult::Continue(None))
-        })
-        .register_typed(Native::Node.declaration(), |host, args, _| {
+            None
+        };
+        "model::node"(Type::String) -> Some(NODE) => |host, args| {
             // The VM validates this string index against the same interned table.
             let index = args[0] as usize;
-            if host.nodes[index].is_empty() {
-                return Err(format!(
-                    "unknown or ambiguous model node {:?}",
-                    host.names[index]
-                ));
+            if host.behavior.nodes[index].is_empty() {
+                return Err(format!("unknown or ambiguous model node {:?}", host.names[index]));
             }
-            Ok(NativeResult::Continue(Some(args[0])))
-        })
-        .register_typed(Native::Elevation.declaration(), |host, _, _| {
-            Ok(NativeResult::Continue(
-                Some(host.elevation.to_bits() as i32),
-            ))
-        })
-        .register_typed(Native::Flag.declaration(), |host, args, _| {
+            Some(args[0])
+        };
+        "model::elevation"() -> Some(Type::F32) => |host, _args| {
+            Some(host.behavior.elevation.to_bits() as i32)
+        };
+        "game::story::flag"(Type::I32) -> Some(Type::Bool) => |host, args| {
             let flag = u16::try_from(args[0]).map_err(|_| "invalid story flag")?;
-            Ok(NativeResult::Continue(Some(i32::from((host.flags)(flag)))))
-        });
+            Some(i32::from((host.flags)(flag)))
+        };
+    };
 }
 
 pub fn native_declarations() -> Vec<NativeDeclaration> {
@@ -133,19 +100,29 @@ pub fn native_declarations() -> Vec<NativeDeclaration> {
 /// Names remain verbatim except `#` escaping and occurrence suffixes for duplicates.
 /// Both cooking and preparation use these keys; ambiguous bare names never resolve.
 pub fn node_names(bones: &[String]) -> Vec<String> {
-    bones
-        .iter()
-        .enumerate()
-        .map(|(index, bone)| {
-            let name = bone.replace('#', "##");
-            if bones.iter().filter(|other| *other == bone).count() > 1 {
-                let occurrence = bones[..index].iter().filter(|other| *other == bone).count();
-                format!("{name}#{occurrence}")
-            } else {
-                name
-            }
-        })
-        .collect()
+    let mut names = Vec::with_capacity(bones.len());
+    let mut counts = BTreeMap::new();
+    for bone in bones {
+        *counts.entry(bone).or_insert(0) += 1;
+    }
+    for (bone, index) in occurrences(bones) {
+        let name = bone.replace('#', "##");
+        names.push(if counts[bone] == 1 {
+            name
+        } else {
+            format!("{name}#{index}")
+        });
+    }
+    names
+}
+
+fn occurrences(bones: &[String]) -> impl Iterator<Item = (&String, usize)> {
+    let mut next = BTreeMap::new();
+    bones.iter().map(move |bone| {
+        let index = next.entry(bone).or_insert(0);
+        *index += 1;
+        (bone, *index - 1)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -166,14 +143,10 @@ impl PreparedBehavior {
         preview.validate()?;
         let module =
             symphonia_script_compiler::compile(&binding.module, sources, &native_declarations())?;
-        ensure!(
-            module.kind == ScriptKind::Model,
-            "model behavior requires `script model;`"
-        );
-        ensure!(
-            module.assets.is_empty(),
-            "model behavior has unsupported assets"
-        );
+        requirements! {
+            "model behavior requires `script model;`" => module.kind == ScriptKind::Model;
+            "model behavior has unsupported assets" => module.program.assets().is_empty();
+        }
         let authored = module
             .program
             .authored()
@@ -194,36 +167,25 @@ impl PreparedBehavior {
         );
         let primary = &preview.parts[0].scene.bone_names;
         let names = node_names(primary);
-        let mut keys = BTreeMap::<&str, Vec<&str>>::new();
-        for (bone, key) in primary.iter().zip(&names) {
-            keys.entry(bone).or_default().push(key);
-        }
-        let mut named = BTreeMap::<&str, Vec<Node>>::new();
-        for (part, model) in preview
-            .parts
-            .iter()
-            .enumerate()
-            .filter(|(_, part)| part.attached_to.is_none())
-        {
-            let mut occurrences = BTreeMap::new();
-            for (bone, name) in model.scene.bone_names.iter().enumerate() {
-                let occurrence = occurrences.entry(name).or_insert(0);
-                if let Some(key) = keys
-                    .get(name.as_str())
-                    .and_then(|keys| keys.get(*occurrence))
-                {
+        let keys: BTreeMap<_, _> = occurrences(primary).zip(&names).collect();
+        let mut named = BTreeMap::<_, Vec<Node>>::new();
+        for (part, model) in preview.parts.iter().enumerate() {
+            if model.attached_to.is_some() {
+                continue;
+            }
+            for (bone, id) in occurrences(&model.scene.bone_names).enumerate() {
+                if let Some(key) = keys.get(&id) {
                     named.entry(*key).or_default().push(Node {
                         part: part.try_into()?,
                         bone: bone.try_into()?,
                     });
                 }
-                *occurrence += 1;
             }
         }
         let nodes = authored
             .strings
             .iter()
-            .map(|name| named.remove(name.as_str()).unwrap_or_default())
+            .map(|name| named.remove(name).unwrap_or_default())
             .collect();
         let entry = function.entry;
         Ok(Self {
@@ -237,13 +199,12 @@ impl PreparedBehavior {
     /// Fresh output prevents prior conditions leaking between instances or ticks.
     pub fn evaluate(&self, flags: impl Fn(u16) -> bool) -> Result<PoseOverrides> {
         let mut host = ModelHost {
-            nodes: &self.nodes,
+            behavior: self,
             names: &self
                 .program
                 .authored()
                 .context("expected authored model behavior")?
                 .strings,
-            elevation: self.elevation,
             flags: &flags,
             pose: Default::default(),
         };
@@ -267,9 +228,8 @@ impl PreparedBehavior {
                     None => anyhow::anyhow!(error),
                 }
             })?;
-        ensure!(
-            matches!(outcome.event, RunEvent::Halted),
-            "model behavior unexpectedly suspended"
+        requirements!("model behavior unexpectedly suspended" =>
+            matches!(outcome.event, RunEvent::Halted)
         );
         Ok(host.pose)
     }

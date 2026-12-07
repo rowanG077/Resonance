@@ -52,7 +52,10 @@ impl Appearance {
         frame: &mut BattleFrame,
         paused: bool,
         actor_ticks: &[u16],
-        link_colors: &std::collections::BTreeMap<resonance_battle::ActionKey, [u8; 3]>,
+        actions: &std::collections::BTreeMap<
+            resonance_battle::ActionKey,
+            resonance_game::battle::feedback::ActionFeedback,
+        >,
     ) {
         let combat = frame.recognized_result.is_none() && frame.outcome.is_none();
         self.colors
@@ -66,7 +69,7 @@ impl Appearance {
                 self.colors[index].advance(
                     actor,
                     model.tint,
-                    frame.paused_actors.contains(&model.actor),
+                    frame.paused_actors.contains(model.actor),
                 );
             }
         }
@@ -99,7 +102,7 @@ impl Appearance {
                         self.colors[actor.index()].pending_flash = Some(color);
                     }
                     Cue::TechniqueLinked { actor, action } => {
-                        if let Some(&color) = link_colors.get(&action) {
+                        if let Some(color) = actions.get(&action).and_then(|action| action.flash) {
                             self.colors[actor.index()].pending_pulse = Some((color, 1));
                         }
                     }
@@ -220,34 +223,18 @@ pub(crate) fn outline(actor: &Actor, combat: bool, update: u64, alpha: u8) -> [u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_battle::{BattleResult, ModelFrame, WeaponFrame};
+    use resonance_battle::BattleResult;
 
     #[test]
     fn appearance_follows_conditions_targets_holds_and_results_without_changing_actors() {
-        let mut actors = vec![crate::test_support::actor(Side::Party, 100, 20)];
-        actors.extend((0..2).map(|_| crate::test_support::actor(Side::Enemy, 100, 20)));
-        actors[0].control = Control::Manual;
-        let core = crate::test_support::prepare_battle(actors)
+        use crate::battle::fixtures::{actor_id, model, roster, weapon};
+        let mut frame = roster([Side::Party, Side::Enemy, Side::Enemy])
             .unwrap()
-            .finish()
-            .unwrap();
-        let mut frame = core.snapshot();
-        let ids: Vec<_> = core.actor_ids().collect();
-        frame.models = ids
-            .iter()
-            .map(|&actor| ModelFrame {
-                tint: [0; 4],
-                resource: resonance_battle::ResourceId(0),
-                blend_weight: 0.,
-                world: [[0.; 4]; 4],
-                particle_world: [[0.; 4]; 4],
-                ..crate::battle::fixtures::model(actor)
-            })
-            .collect();
-        frame.weapons.push(WeaponFrame {
-            resource: resonance_battle::ResourceId(1),
-            ..crate::battle::fixtures::weapon(ids[0])
-        });
+            .snapshot();
+        let ids = [0, 1, 2].map(actor_id);
+        frame.actors[0].control = Control::Manual;
+        frame.models = ids.map(model).into();
+        frame.weapons.push(weapon(ids[0]));
         frame.targets[0] = Some(ids[1]);
         frame.actors[1].conditions =
             resonance_battle::conditions::Conditions::new(resonance_battle::conditions::Layers {
@@ -258,64 +245,53 @@ mod tests {
         let actors = frame.actors.clone();
         let mut appearance = Appearance::default();
         let action = resonance_battle::ActionKey(0);
-        let link_colors = std::collections::BTreeMap::from([(action, [40, 40, 112])]);
+        let mut linked_arte =
+            resonance_game::battle::feedback::ActionFeedback::new(resonance_battle::TechniqueId(0));
+        linked_arte.flash = Some([40, 40, 112]);
+        let link_colors = std::collections::BTreeMap::from([(action, linked_arte)]);
+        let neutral = [40, 50, 60, 173];
+        let linked = [40, 40, 112, 173];
         let mut render = |frame: &mut BattleFrame, paused| {
             // Each publication arrives with fresh base colors from model playback.
             for model in &mut frame.models {
                 model.tint = if model.actor == ids[0] {
-                    [40, 50, 60, 173]
+                    neutral
                 } else {
                     [64, 64, 64, 173]
                 };
             }
             appearance.advance(frame, paused, &[31; 3], &link_colors);
+            assert_eq!(frame.weapons[0].tint, frame.models[0].tint);
+            frame.models[0].tint
         };
         frame.cues.push(Cue::TechniqueLinked {
             actor: ids[0],
             action,
         });
-        render(&mut frame, false);
-        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        assert_eq!(render(&mut frame, false), neutral);
         frame.cues.clear();
-        render(&mut frame, true);
-        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
-        render(&mut frame, false);
-        assert_eq!(frame.models[0].tint, [40, 40, 112, 173]);
-        assert_eq!(frame.weapons[0].tint, frame.models[0].tint);
-        render(&mut frame, true);
-        assert_eq!(frame.models[0].tint, [40, 40, 112, 173]);
-        render(&mut frame, false);
-        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        assert_eq!(render(&mut frame, true), neutral);
+        assert_eq!(render(&mut frame, false), linked);
+        assert_eq!(render(&mut frame, true), linked);
+        assert_eq!(render(&mut frame, false), neutral);
         frame.cues.push(Cue::ActorPulse {
             actor: ids[0],
             color: [192, 64, 64],
             deferred: true,
         });
-        render(&mut frame, false);
-        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        assert_eq!(render(&mut frame, false), neutral);
         frame.cues.clear();
-        frame.paused_actors.push(ids[0]);
+        frame.paused_actors.insert(ids[0]);
         frame.actors[0].hit_stop = 6;
         for _ in 0..2 {
-            render(&mut frame, false);
-            assert_eq!(frame.models[0].tint, [192, 64, 64, 173]);
-            assert_eq!(frame.weapons[0].tint, frame.models[0].tint);
+            assert_eq!(render(&mut frame, false), [192, 64, 64, 173]);
         }
-        render(&mut frame, false);
-        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        assert_eq!(render(&mut frame, false), neutral);
         frame.paused_actors.clear();
         frame.actors[0].hit_stop = 0;
-        frame.cues.push(Cue::ActorFlash {
-            actor: ids[0],
-            color: [192, 128, 128],
-        });
-        frame.cues.push(Cue::ActorFlash {
-            actor: ids[1],
-            color: [112, 40, 40],
-        });
-        render(&mut frame, false);
-        assert_eq!(frame.models[0].tint, [192, 128, 128, 173]);
-        assert_eq!(frame.weapons[0].tint, frame.models[0].tint);
+        let flash = |actor, color| Cue::ActorFlash { actor, color };
+        frame.cues = [flash(ids[0], [192, 128, 128]), flash(ids[1], [112, 40, 40])].into();
+        assert_eq!(render(&mut frame, false), [192, 128, 128, 173]);
         assert_eq!(frame.models[1].tint, [32, 64, 32, 173]);
         assert_eq!(frame.models[2].material, ModelMaterial::RedChannel);
         let held = frame.models.clone();
@@ -328,15 +304,13 @@ mod tests {
             render(&mut frame, false);
         }
         assert_eq!(frame.models[0].tint, [172, 108, 108, 173]);
-        frame.paused_actors.push(ids[0]);
-        render(&mut frame, false);
-        assert_eq!(frame.models[0].tint, [172, 108, 108, 173]);
+        frame.paused_actors.insert(ids[0]);
+        assert_eq!(render(&mut frame, false), [172, 108, 108, 173]);
         frame.paused_actors.clear();
         for _ in 0..132 {
             render(&mut frame, false);
         }
         assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
-        assert_eq!(frame.weapons[0].tint, frame.models[0].tint);
         frame.target_selector = Some(ids[0]);
         frame.targets[0] = Some(ids[2]);
         render(&mut frame, true);
@@ -344,22 +318,17 @@ mod tests {
         assert_eq!(frame.models[2].tint, [64, 64, 64, 173]);
         assert_eq!(frame.actors, actors);
         frame.target_selector = None;
-        frame.cues.push(Cue::ActorFlash {
-            actor: ids[0],
-            color: [128, 192, 128],
-        });
+        frame.cues.push(flash(ids[0], [128, 192, 128]));
         frame.actors[2].time_stop = 0;
         render(&mut frame, false);
         assert_eq!(frame.models[1].tint, [27, 54, 27, 173]);
         assert_eq!(frame.models[2].tint, [64, 64, 64, 173]);
         frame.recognized_result = Some(BattleResult::Victory);
-        render(&mut frame, true);
-        assert_eq!(frame.models[0].tint, [128, 192, 128, 173]);
+        assert_eq!(render(&mut frame, true), [128, 192, 128, 173]);
         for _ in 0..142 {
             render(&mut frame, false);
         }
         assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
-        assert_eq!(frame.weapons[0].tint, frame.models[0].tint);
         frame.actors[0].overlimit = resonance_battle::OverLimit::active(100).unwrap();
         assert_eq!(outline(&frame.actors[0], true, 2, 173), [128, 0, 0, 86]);
         assert_eq!(outline(&frame.actors[0], false, 2, 173), [0, 0, 0, 86]);

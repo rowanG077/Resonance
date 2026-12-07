@@ -39,6 +39,7 @@ mod tests {
     #[test]
     fn wind_keeps_bounded_history_and_observes_live_settings() {
         let mut world = GameWorld::default();
+        let history = crate::projectile::CHAIN_HISTORY_TICKS as usize;
         let recipe = FieldWind {
             gate: EnvironmentGate::SettingNonzero(7),
             first: [0., 1.8, -0.8],
@@ -53,16 +54,10 @@ mod tests {
             world.effect_tick = tick;
             wind(&mut world, Some(&recipe));
         }
-        assert_eq!(
-            world.environment_wind.len(),
-            crate::projectile::CHAIN_HISTORY_TICKS as usize
-        );
-        assert!(
-            world
-                .environment_wind
-                .values()
-                .all(|v| v[0] == 0. && (1.8..=4.).contains(&v[1]) && (-1.9..=-0.8).contains(&v[2]))
-        );
+        assert_eq!(world.environment_wind.len(), history);
+        for &[x, y, z] in world.environment_wind.values() {
+            assert!(x == 0. && (1.8..=4.).contains(&y) && (-1.9..=-0.8).contains(&z));
+        }
         let last = world.environment_wind[&world.tick];
         world.texture_bindings.insert(7, 0);
         for _ in 0..40 {
@@ -70,9 +65,6 @@ mod tests {
             wind(&mut world, Some(&recipe));
             assert_eq!(world.environment_wind[&world.tick], last);
         }
-        assert_eq!(
-            world.environment_wind.len(),
-            crate::projectile::CHAIN_HISTORY_TICKS as usize
-        );
+        assert_eq!(world.environment_wind.len(), history);
     }
 }

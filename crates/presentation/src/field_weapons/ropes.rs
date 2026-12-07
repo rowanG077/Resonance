@@ -1,6 +1,9 @@
 //! Kendama strings use the same camera-facing segments as battle rendering.
 use super::*;
-use crate::native::MeshMaterial3d;
+use crate::{
+    materials::{GeometryData, GeometryMesh},
+    native::MeshMaterial3d,
+};
 use crate::{sparse_animation::affine::Helper, weapon_geometry::Vertices};
 
 #[allow(clippy::too_many_arguments)]
@@ -8,15 +11,15 @@ pub(crate) fn render(
     mut commands: Commands,
     state: State,
     prediction: Res<super::super::field_view::Prediction>,
-    cache: Res<EquipmentCache>,
     mut roots: Query<(Entity, &mut Instance)>,
     mut transforms: ParamSet<(Helper, ResMut<Locals>)>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    layout: Res<GeometryMesh>,
+    mut data: Local<Vertices>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut orders: Query<&mut DrawOrder>,
     mut visibility: Query<&mut Visibility, Without<Instance>>,
 ) {
-    let world = &state.get().events.world;
+    let world = &state.events.world;
     let Some(camera) = &world.field_camera else {
         return;
     };
@@ -28,18 +31,17 @@ pub(crate) fn render(
             if !root.prepared {
                 continue;
             }
-            let layer = &cache.equipment[&root.item].layers[root.layer];
-            if layer.art.spec.outline_color.is_some() {
+            let Some(bones) = root
+                .choreography
+                .as_ref()
+                .and_then(|map| map.string.as_ref())
+            else {
                 continue;
-            }
-            let names = &layer.art.spec.bone_names;
-            if !names.iter().any(|n| n == "SP_himo01") {
-                continue;
-            }
+            };
             let Some(chain) = root.playback.binding.0.get(..10) else {
                 continue;
             };
-            let mut data = Vertices::default();
+            data.clear();
             let mut visible = false;
             let distance = helper
                 .compute_global_transform(entity)
@@ -64,14 +66,9 @@ pub(crate) fn render(
                 }
             }
             if let Some(actor) = world.field_model_actor(root.actor) {
-                visible = !layer.art.spec.material_nodes.iter().flatten().any(|&n| {
-                    (names[usize::from(n)].starts_with("SP_himo")
-                        || names[usize::from(n)] == "obj_gen000_tama")
-                        && actor
-                            .appearance
-                            .hidden_nodes
-                            .contains(&root.choreography.as_ref().unwrap().bones[usize::from(n)])
-                });
+                visible = !bones
+                    .iter()
+                    .any(|bone| actor.appearance.hidden_nodes.contains(bone));
             }
             let source = root
                 .materials
@@ -94,50 +91,42 @@ pub(crate) fn render(
             let order = root
                 .geometry
                 .first()
-                .and_then(|(_, e)| orders.get(*e).ok())
+                .and_then(|draw| orders.get(draw.entity).ok())
                 .copied();
-            let mesh = data.mesh();
-            let draw = if let Some((draw, handle, material)) = &root.rope {
-                if let Some(mut current) = meshes.get_mut(handle) {
-                    *current = mesh;
-                }
-                if let Some(mut current) = surfaces.get_mut(material) {
-                    *current = surface;
-                }
-                *draw
-            } else {
-                let handle = meshes.add(mesh);
-                let material = surfaces.add(surface);
+            let next = crate::field_view::visibility(visible);
+            let actor = root.actor;
+            let (draw, geometry, material) = root.rope.get_or_insert_with(|| {
+                let geometry = GeometryData::default();
+                let material = surfaces.add(surface.clone());
                 let draw = commands
                     .spawn((
-                        Mesh3d(handle.clone()),
-                        crate::field_view::ActorGeometry(root.actor),
+                        Mesh3d(layout.0.clone()),
+                        geometry.clone(),
+                        crate::field_view::ActorGeometry(actor),
                         MeshMaterial3d(material.clone()),
                         ChildOf(entity),
-                        Transform::default(),
-                        Visibility::Inherited,
+                        next,
                         bevy::camera::visibility::NoFrustumCulling,
                     ))
                     .id();
-                root.rope = Some((draw, handle, material));
-                draw
-            };
+                (draw, geometry, material)
+            });
+            geometry.replace_if_changed(data.iter().copied());
+            let draw = *draw;
+            if let Some(mut current) = surfaces.get_mut(&*material)
+                && *current != surface
+            {
+                *current = surface;
+            }
             if let Some(order) = order {
                 if let Ok(mut current) = orders.get_mut(draw) {
-                    *current = order;
+                    current.set_if_neq(order);
                 } else {
                     commands.entity(draw).insert(order);
                 }
             }
-            let next = if visible {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            };
             if let Ok(mut current) = visibility.get_mut(draw) {
-                *current = next;
-            } else {
-                commands.entity(draw).insert(next);
+                current.set_if_neq(next);
             }
             draws.push(draw);
         }

@@ -55,7 +55,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     let local = LOCAL_MODEL_RESOURCES.start;
     for (id, key) in [
         (feather, models.target(feather)?),
-        (local, actors.native_models.target(local)?),
+        (local, actors.local_target(local)?),
     ] {
         // The first UV set fits Steam's full mip chain. The second UV set
         // scrolls the disc's opacity mask independently of the feathers.

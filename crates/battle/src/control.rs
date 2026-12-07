@@ -1,7 +1,9 @@
 //! Player input, action chaining and target selection.
+#[cfg(test)]
+use crate::PreparedBattle;
 use crate::action_selection::{BufferedAction, InputIntent};
 use crate::state::ActorTask;
-use crate::{ActionId, Activity, ActorId, Battle, Control, Cue, MotionBinding, PreparedBattle};
+use crate::{ActionId, Activity, ActorId, Battle, Control, Cue, MotionBinding};
 use crate::{
     ActionKey, Actor,
     BattlePhase::Combat,
@@ -13,7 +15,7 @@ use crate::{
     ground_control::GroundVisit,
 };
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use resonance_content::requirements;
 mod combo;
 
 /// Local input ownership, independent of party formation and character identity.
@@ -91,6 +93,16 @@ state_record! {
         pub target_step: i8,
         /// Horizontal stick edge while choosing the recipient of a support spell.
         pub cast_target_step: i8,
+    }
+}
+
+impl ControlInput {
+    pub(crate) fn for_actor(inputs: &[Self], actor: ActorId) -> Self {
+        inputs
+            .iter()
+            .copied()
+            .find(|i| i.actor == actor)
+            .unwrap_or_else(|| Self::neutral(actor))
     }
 }
 
@@ -181,7 +193,7 @@ pub enum Locomotion {
 pub(crate) struct PendingTechnique {
     pub action: ActionKey,
     pub target: Option<ActorId>,
-    pub issuer: Option<ControllerPort>,
+    pub issuer: ControllerPort,
     /// The form's approach choice, including an ordinary dive, until descent.
     pub dive_selection: Option<ActionKey>,
 }
@@ -265,64 +277,23 @@ impl Controller {
     }
 }
 
-impl PreparedBattle {
-    pub(crate) fn validate_actor_controls(&self) -> Result<()> {
-        for (i, setup) in self.resources.actor_setup.iter().enumerate() {
-            let Some(control) = &setup.control else {
-                ensure!(
-                    setup.disabled_techniques.is_empty(),
-                    "disabled techniques require a controller"
-                );
-                continue;
-            };
-            let valid = |id: &ActorId| id.index() < self.actors.len();
-            ensure!(
-                i < self.actors.len() && self.targets.get(i).is_some_and(valid),
-                "invalid prepared control actor"
-            );
-            let actor = &self.actors[i];
-            ensure!(
-                actor.side == Party && matches!(actor.control, Manual | SemiAuto | Auto),
-                "normal controls require a party actor"
-            );
-            ensure!(
-                actor.side != self.actors[self.targets[i].index()].side,
-                "control target must be an opponent"
-            );
-            let (walk, run) = (control.walk_speed, control.run_speed);
-            ensure!(
-                control.turn_ticks != 0
-                    && walk.is_finite()
-                    && walk > 0.
-                    && run.is_finite()
-                    && run >= walk,
-                "invalid prepared control movement"
-            );
-            for (kind, normal) in NormalAttack::ALL.into_iter().zip(control.normals) {
-                ensure!(
-                    normal.continuation.directions & 0x80 == 0,
-                    "invalid normal continuation"
-                );
-                let (min, max) = (normal.minimum_reach, normal.reach);
-                ensure!(
-                    min.is_finite() && max.is_finite() && min >= 0. && max > min,
-                    "invalid prepared normal selector"
-                );
-                let action = self.resources.actions.get(normal.action);
-                ensure!(
-                    action.is_some_and(|a| matches!(
-                        a.execution,
-                        crate::ActionExecution::Attack(_)
-                    ) && a.tp_cost == 0
-                        && a.normal == Some(kind)),
-                    "normal selector needs a zero-cost attack of the matching kind"
-                );
+impl ControlDefinition {
+    pub(crate) fn validate(&self, actions: &crate::ActionDefinitions) -> Result<()> {
+        let (walk, run) = (self.walk_speed, self.run_speed);
+        requirements!("invalid prepared control movement" =>
+            self.turn_ticks != 0, walk.is_finite(), walk > 0., run.is_finite(), run >= walk
+        );
+        for (kind, normal) in NormalAttack::ALL.into_iter().zip(self.normals) {
+            let (min, max) = (normal.minimum_reach, normal.reach);
+            requirements! {
+                "invalid normal continuation" => normal.continuation.directions & 0x80 == 0;
+                "invalid prepared normal selector" =>
+                    min.is_finite(), max.is_finite(), min >= 0., max > min;
+                "normal selector needs a zero-cost attack of the matching kind" =>
+                    actions.get(normal.action).is_some_and(|a|
+                        matches!(a.execution, crate::ActionExecution::Attack(_))
+                            && a.tp_cost == 0 && a.normal == Some(kind));
             }
-            let bound = |key: &ActionKey| setup.techniques.iter().any(|row| row.action == *key);
-            ensure!(
-                setup.disabled_techniques.iter().all(bound),
-                "disabled technique is outside the actor's prepared capacity"
-            );
         }
         Ok(())
     }
@@ -333,21 +304,25 @@ impl Battle {
         self.target_selector.is_some() || self.command_target.is_some()
     }
 
-    pub(crate) fn admit_target_selector(&mut self, inputs: &[ControlInput]) {
+    pub(crate) fn admit_target_selector(&mut self) {
         const TARGET_SELECT_HOLD_TICKS: u16 = 10;
-        if self.phase() != Combat || self.is_paused() {
-            return;
+        if self.phase() == Combat && !self.is_paused() {
+            // The physical sample resets the counter to zero on release.
+            self.target_selector = self.actor_ids().find(|&id| {
+                let a = &self.actors[id];
+                a.available()
+                    && a.time_stop == 0
+                    && a.control != Auto
+                    && self
+                        .controller(id)
+                        .is_some_and(|c| c.target_ticks >= TARGET_SELECT_HOLD_TICKS)
+            });
         }
-        let selector = self.actor_ids().find(|&actor| {
-            let owner = &self.actors[actor.index()];
-            self.controller(actor)
-                .is_some_and(|c| c.target_ticks >= TARGET_SELECT_HOLD_TICKS)
-                && owner.available()
-                && owner.time_stop == 0
-                && owner.control != Auto
-                && inputs.iter().any(|i| i.actor == actor && i.target.held)
-        });
-        self.target_selector = selector;
+    }
+
+    /// A fighter owns at most one action. Direct queries need no global sequence scan.
+    pub(crate) fn actor_sequence(&self, actor: ActorId) -> Option<(&ActionId, &Sequence)> {
+        self.runtime.get(actor.index())?.task().action()
     }
 
     pub(crate) fn controller(&self, actor: ActorId) -> Option<&Controller> {
@@ -375,7 +350,7 @@ impl Battle {
         if live.control_label_ticks != 0 {
             self.set_control_mode(actor, next)?;
         }
-        let live = &mut self.actors[actor.index()];
+        let live = &mut self.actors[actor];
         live.control_label_ticks = 60;
         Ok(live.control)
     }
@@ -385,7 +360,7 @@ impl Battle {
     /// callback visit.
     pub fn set_control_mode(&mut self, actor: ActorId, mode: Control) -> Result<()> {
         self.validate_control_mode(actor, mode)?;
-        self.actors[actor.index()].control = mode;
+        self.actors[actor].control = mode;
         Ok(())
     }
 
@@ -393,19 +368,14 @@ impl Battle {
         ensure!(mode != Enemy, "Tech cannot assign enemy control");
         let i = actor.index();
         let live = self.actors.get(i).context("invalid Tech control actor")?;
-        ensure!(live.side == Party, "Tech actor is not a party member");
-        ensure!(
-            self.phase() == Combat,
-            "Tech mode edit requires active combat"
-        );
-        ensure!(
-            self.controller(actor).is_some(),
-            "Tech actor has no live controller"
-        );
+        requirements! {
+            "Tech actor is not a party member" => live.side == Party;
+            "Tech mode edit requires active combat" => self.phase() == Combat;
+            "Tech actor has no live controller" => self.controller(actor).is_some();
+        }
         let setup = self.prepared.actor_setup.get(i);
-        ensure!(
-            mode != Auto || setup.is_some_and(|s| s.companion.is_some()),
-            "Tech Auto mode has no prepared companion policy"
+        requirements!("Tech Auto mode has no prepared companion policy" =>
+            mode != Auto || setup.is_some_and(|s| s.companion.is_some())
         );
         Ok(())
     }
@@ -413,32 +383,24 @@ impl Battle {
     /// Reassign formation slots without moving actor identities or interrupting
     /// their actions. Control modes and formation offsets belong to the slots.
     pub fn reorder_party(&mut self, order: &[ActorId]) -> Result<()> {
-        ensure!(
-            self.command_admission_allowed(),
-            "party reorder requires ordinary combat"
-        );
+        requirements!("party reorder requires ordinary combat" => self.command_admission_allowed());
         let party = self.actors.iter().filter(|a| a.side == Party);
         let mut slots: Vec<_> = party
             .map(|a| (a.control_slot, a.control, a.movement.steering.home_offset))
             .collect();
         slots.sort_by_key(|&(port, _, _)| port.index());
-        ensure!(
-            (1..=crate::PARTY_CAPACITY).contains(&order.len()) && order.len() == slots.len(),
-            "party reorder differs from roster"
+        requirements!("party reorder differs from roster" =>
+            (1..=crate::PARTY_CAPACITY).contains(&order.len()), order.len() == slots.len()
         );
         for (slot, &actor) in order.iter().enumerate() {
-            ensure!(
-                !order[..slot].contains(&actor),
-                "duplicate party reorder actor"
-            );
-            ensure!(
-                slots[slot].0.index() == slot,
-                "invalid party controller slots"
-            );
+            requirements! {
+                "duplicate party reorder actor" => !order[..slot].contains(&actor);
+                "invalid party controller slots" => slots[slot].0.index() == slot;
+            }
             self.validate_control_mode(actor, slots[slot].1)?;
         }
         for (&actor, (port, mode, offset)) in order.iter().zip(slots) {
-            let actor = &mut self.actors[actor.index()];
+            let actor = &mut self.actors[actor];
             actor.control = mode;
             actor.control_slot = port;
             actor.movement.steering.home_offset = offset;
@@ -460,16 +422,15 @@ impl Battle {
 
     /// Sample physical hold duration once per input frame, including paused frames.
     pub(crate) fn sample_target_holds(&mut self, inputs: &[ControlInput]) {
-        for (index, state) in self.runtime.iter_mut().enumerate() {
-            let Some(control) = &mut state.control else {
-                continue;
-            };
-            let input = inputs.iter().find(|input| input.actor.index() == index);
-            control.target_ticks = match input.filter(|input| input.target.held) {
-                None => 0,
-                Some(input) if input.target.pressed => 1,
-                Some(_) => control.target_ticks.saturating_add(1),
-            };
+        for id in self.actor_ids() {
+            if let Some(c) = self.controller_mut(id) {
+                let button = ControlInput::for_actor(inputs, id).target;
+                c.target_ticks = match (button.held, button.pressed) {
+                    (false, _) => 0,
+                    (true, true) => 1,
+                    _ => c.target_ticks.saturating_add(1),
+                };
+            }
         }
     }
 
@@ -479,11 +440,11 @@ impl Battle {
             let id = input.actor;
             // The prepared input binding survives the combat controller's retirement at results.
             let setup = self.prepared.actor_setup.get(id.index());
-            ensure!(
-                setup.is_some_and(|s| s.control.is_some()),
-                "input requires a prepared player controller"
-            );
-            ensure!(!seen.contains(id), "duplicate battle controller input");
+            requirements! {
+                "input requires a prepared player controller" =>
+                    setup.is_some_and(|s| s.control.is_some());
+                "duplicate battle controller input" => !seen.contains(id);
+            }
             seen.insert(id);
             let edges = [
                 input.target_step,
@@ -491,16 +452,15 @@ impl Battle {
                 input.horizontal_pressed,
                 input.vertical_pressed,
             ];
-            ensure!(
-                edges.into_iter().all(|v| (-1..=1).contains(&v)),
-                "invalid battle direction input"
+            requirements!("invalid battle direction input" =>
+                edges.into_iter().all(|v| (-1..=1).contains(&v))
             );
         }
         Ok(())
     }
 
     /// The caller has already checked that this actor has a controller.
-    pub(crate) fn controls_for(&self, index: usize) -> &ControlDefinition {
+    pub(crate) fn controls_for(&self, index: ActorId) -> &ControlDefinition {
         self.prepared.actor_setup[index]
             .control
             .as_deref()
@@ -508,37 +468,32 @@ impl Battle {
     }
 
     /// Select commands for an active actor; the actor update owns movement.
-    pub(crate) fn control_actor(
-        &mut self,
-        actor: ActorId,
-        input: ControlInput,
-        cues: &mut Vec<Cue>,
-    ) -> Result<()> {
+    pub(crate) fn control_actor(&mut self, input: ControlInput, cues: &mut Vec<Cue>) -> Result<()> {
+        let actor = input.actor;
         let index = actor.index();
         // Ordinary escape retains targeting and accepts commands from an active jump.
-        let escape_targeting = self.ordinary_escape_ending() && self.actors[index].side == Party;
+        let escape_targeting = self.ordinary_escape_ending() && self.actors[actor].side == Party;
         if !escape_targeting
             && self.phase() != Combat
             && self.terminal.result != Some(crate::BattleResult::Victory)
         {
             return Ok(());
         }
-        if self.runtime[index].control.is_none() {
+        let Some(controller) = self.controller_mut(actor) else {
             return Ok(());
-        }
-
-        let target = self.runtime[index].target;
-        if (!self.actors[target.index()].available() || self.target_excluded(target))
+        };
+        controller.combo_input = input;
+        let target = self.runtime[actor].target;
+        if (!self.actors[target].available() || self.target_excluded(target))
             && !self.recovering_opponent(actor, target)
             && let Some(target) = self.nearest_target(actor, None)
         {
-            self.runtime[index].set_target(target);
+            self.runtime[actor].set_target(target);
         }
-        self.runtime[index].control.as_mut().unwrap().combo_input = input;
         let visit = self.ground_visit(actor);
-        if self.actors[index].control == Auto {
+        if self.actors[actor].control == Auto {
             if visit == Some(GroundVisit::Stopping) {
-                self.actors[index].input = InputIntent::default();
+                self.actors[actor].input = InputIntent::default();
             }
             if !escape_targeting
                 && let Some(id) = input.assigned_arte
@@ -551,40 +506,37 @@ impl Battle {
         if !escape_targeting && self.try_button_finisher(input, cues)? {
             return Ok(());
         }
-        if escape_targeting {
-            if self.escape_jump_commands(actor) {
-                self.player_control(input, cues)?;
+        match visit {
+            Some(visit) if !escape_targeting => self.sample_ground(visit, input, cues),
+            _ if !escape_targeting || self.escape_jump_commands(actor) => {
+                self.player_control(input, cues)?
             }
-        } else if let Some(visit) = visit {
-            self.sample_ground(visit, input, cues);
-        } else {
-            // Jump and Guard are the only other tasks that sample player commands.
-            self.player_control(input, cues)?;
+            _ => {}
         }
         if let Some((caster, technique)) = input.assigned_assist {
             self.consume_assist_input(actor, caster, technique, cues)?;
         }
         if input.target.released
-            && let Some(target) = self.nearest_target(actor, Some(self.runtime[index].target))
+            && let Some(target) = self.nearest_target(actor, Some(self.runtime[actor].target))
             && let Some(changed) = self.set_player_target(actor, target, true)
         {
             cues.push(changed);
             if self.activity(actor) == Activity::Taunting {
                 self.refresh_selector_facing(actor, target);
             } else if visit.is_some() {
-                self.actors[index].input.face_target = true;
+                self.actors[actor].input.face_target = true;
             }
         }
         if !escape_targeting
-            && let Some(visit) = visit.filter(|visit| visit.accepts(&self.actors[index]))
+            && let Some(visit) = visit.filter(|visit| visit.accepts(&self.actors[actor]))
         {
             if visit != GroundVisit::Free {
                 self.set_task(index, ActorTask::None);
-                let action = self.actors[index].input.action;
+                let action = self.actors[actor].input.action;
                 if !action
                     .is_some_and(|candidate| self.player_ground_attack(actor, candidate.action))
                 {
-                    self.actors[index].movement.locomotion = Locomotion::Idle;
+                    self.actors[actor].movement.locomotion = Locomotion::Idle;
                 }
             }
             self.execute_ground_command(actor, cues)?;
@@ -594,14 +546,15 @@ impl Battle {
 
     /// Actor actions and casts wait for the same facing rule before advancing.
     pub(crate) fn face_active_action(&mut self, actor: ActorId) -> bool {
-        let i = actor.index();
-        let Some((_, action)) = self.runtime[i].task().action() else {
+        let Some(((_, action), ticks)) = self.runtime[actor]
+            .task()
+            .action()
+            .zip(self.prepared.actor_setup[actor].turn_ticks())
+        else {
             return true;
         };
-        let Some(ticks) = self.prepared.actor_setup[i].turn_ticks() else {
-            return true;
-        };
-        let owner = &mut self.actors[i];
+
+        let owner = &mut self.actors[actor];
         !owner.available()
             || !action.running()
             || owner.movement.turning_disabled
@@ -609,7 +562,7 @@ impl Battle {
             || face(owner, owner.movement.direction, 180. / f32::from(ticks))
     }
 
-    pub(crate) fn apply_locomotion(&mut self, i: usize, motion: Locomotion) {
+    pub(crate) fn apply_locomotion(&mut self, i: ActorId, motion: Locomotion) {
         use Locomotion::*;
         let speeds = self.prepared.actor_setup[i].control.as_deref().unwrap();
         let control = self.runtime[i].control.as_mut().unwrap();
@@ -633,7 +586,7 @@ impl Battle {
         self.control_motion(i, motion)
     }
 
-    pub(crate) fn control_motion(&mut self, i: usize, motion: Locomotion) {
+    pub(crate) fn control_motion(&mut self, i: ActorId, motion: Locomotion) {
         use Locomotion::*;
         let previous = std::mem::replace(&mut self.actors[i].movement.locomotion, motion);
         if previous == motion || motion == Idle {
@@ -642,17 +595,13 @@ impl Battle {
         let Some(clips) = self.controls_for(i).motions else {
             return;
         };
-        let actor = ActorId(i as u8);
+        let actor = i;
         let rate = MOVEMENT_PLAYBACK_RATE;
         match motion {
             Walk => self.movement_pose(actor, Some(clips.walk), rate, WALK_BLEND_TICKS, true),
             Run => self.movement_pose(actor, Some(clips.run), rate, RUN_BLEND_TICKS, true),
             Stop => {
-                let pose = crate::Pose {
-                    rate,
-                    blend: STOP_BLEND_TICKS,
-                    ..Default::default()
-                };
+                let pose = crate::Pose::new(0., rate, false, STOP_BLEND_TICKS);
                 self.request_pose(actor, Some(clips.stop), pose);
             }
             Idle | Action => unreachable!(),
@@ -660,7 +609,8 @@ impl Battle {
     }
 
     pub(crate) fn update_control_stop(&mut self, index: usize, already_stopping: bool) -> bool {
-        if self.activity(ActorId(index as u8)) != Activity::Idle
+        let id = ActorId(index as u8);
+        if self.activity(id) != Activity::Idle
             || self.runtime[index].control.is_none()
             || self.actors[index].movement.locomotion != Locomotion::Stop
         {
@@ -673,13 +623,12 @@ impl Battle {
         actor.movement.integrate(&mut actor.position);
         // Entering the stop pose retains this visit's running momentum.
         let stopped = already_stopping && actor.movement.brake(actor.position[1], Activity::Idle);
-        let pose_finished = self.stop_finished(ActorId(index as u8), true);
+        let pose_finished = self.stop_finished(id, true);
         if stopped && pose_finished {
             self.actors[index].movement.locomotion = Locomotion::Idle;
             // The completed stop binds idle, then initializes ordinary control
             // on its next visit before accepting another ground command.
             self.defer_idle(index);
-            let id = ActorId(index as u8);
             self.request_common(id, crate::CommonPose::Idle);
             self.controller_mut(id).unwrap().resume_ground_input();
         }
@@ -766,72 +715,54 @@ impl Battle {
         released: bool,
         port: ControllerPort,
     ) -> Result<()> {
-        let index = actor.index();
         let state = self.actor(actor)?;
-        ensure!(
-            self.phase() == Combat
-                && state.side == crate::Side::Enemy
-                && state.available()
-                && state.movement.flying
-                && self.activity(actor) == Activity::Idle
-                && self.runtime[index].control.is_none()
-                && matches!(stick, -127 | 0 | 127)
-                && (!released || stick == 0),
-            "invalid idle flying enemy input"
+        requirements!("invalid idle flying enemy input" =>
+            self.phase() == Combat, state.side == crate::Side::Enemy, state.available(),
+            state.movement.flying, self.activity(actor) == Activity::Idle,
+            self.runtime[actor].control.is_none(), matches!(stick, -127 | 0 | 127),
+            (!released || stick == 0)
         );
-        let definition = self.prepared.actor_setup[index]
+        let definition = self.prepared.actor_setup[actor]
             .enemy_decision
             .as_ref()
             .context("fixture input requires an enemy movement profile")?;
-        let speed = self.runtime[index]
+        let speed = self.runtime[actor]
             .enemy_walk_override
             .unwrap_or(definition.walk_speed);
         let turn = 180. / f32::from(definition.turn_ticks);
         let walk_motion = definition.walk_motion;
-        let state = &mut self.actors[index];
-        let locomotion = if stick == 0 {
-            Locomotion::Idle
-        } else {
+        let state = &mut self.actors[actor];
+        let moving = stick != 0;
+        let locomotion = if moving {
             Locomotion::Walk
+        } else {
+            Locomotion::Idle
         };
-        let changed = state.movement.locomotion != locomotion;
-        state.movement.locomotion = locomotion;
+        let changed = std::mem::replace(&mut state.movement.locomotion, locomotion) != locomotion;
         state.control = if released { Enemy } else { Manual };
         state.control_slot = port;
-        state.movement.forward = if stick == 0 {
-            0.
-        } else {
-            state.walk_speed(speed, state.body.scale, state.conditions.effective())
-        };
-        if stick != 0 {
+        if moving {
             let direction = [f32::from(stick.signum()), 0., 0.];
             state.movement.direction = direction;
-            state.facing_direction = direction;
+            state.walk(speed);
             // Manual flight turns even while its ordinary hover is settling.
             let heading = direction[0].atan2(direction[2]).to_degrees();
             state.heading = turn_heading(state.heading, heading, turn, false, None).0;
+        } else {
+            state.movement.forward = 0.;
         }
-        // Physical enemy input also selects its ordinary movement pose. Without
-        // these transitions an action blends from an uninterrupted idle clock,
-        // even though the fixture actually walked and returned to idle first.
+        // An action must blend from the pose reached by physical input.
         if changed {
-            if locomotion == Locomotion::Walk {
-                let rate = state.motion_rate(MOVEMENT_PLAYBACK_RATE, state.conditions.effective());
-                self.request_pose(
+            if moving {
+                self.movement_pose(
                     actor,
                     walk_motion,
-                    crate::Pose {
-                        rate,
-                        repeat: true,
-                        blend: 4,
-                        ..Default::default()
-                    },
+                    MOVEMENT_PLAYBACK_RATE,
+                    RUN_BLEND_TICKS,
+                    true,
                 );
             } else {
-                self.model_requests.push(crate::ModelRequest::Common {
-                    actor,
-                    pose: crate::CommonPose::Idle,
-                });
+                self.request_common(actor, crate::CommonPose::Idle);
             }
         }
         Ok(())
@@ -842,54 +773,50 @@ pub(crate) fn snap_heading(actor: &mut Actor, direction: [f32; 3]) {
     face(actor, direction, 0.);
 }
 
-/// Advance rendered heading toward desired facing without changing movement direction.
+/// Tracking starts a fresh turn. Ground commands retain the heading sampled
+/// at the start of locomotion through pursuit and attack selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Turn {
+    Tracking,
+    Locomotion,
+    Pursuit,
+    SelectedNormal,
+}
+
 pub(crate) fn face(actor: &mut Actor, direction: [f32; 3], step: f32) -> bool {
-    face_toward(actor, direction, step, false, None, None)
+    Turn::Tracking.toward(actor, direction, step)
 }
 
-/// Ground movement and its selected normal share the turn already in progress.
-pub(crate) fn face_ground(
-    actor: &mut Actor,
-    direction: [f32; 3],
-    step: f32,
-    locomotion: bool,
-) -> bool {
-    let origin = actor.movement.ground_turn_origin.unwrap_or(actor.heading);
-    face_toward(actor, direction, step, locomotion, Some(origin), None)
-}
-
-pub(crate) fn face_selected_normal(actor: &mut Actor, direction: [f32; 3], step: f32) -> bool {
-    if actor.control != SemiAuto {
-        return face_ground(actor, direction, step, false);
+impl Turn {
+    pub(crate) fn toward(self, actor: &mut Actor, direction: [f32; 3], step: f32) -> bool {
+        if direction[0].hypot(direction[2]) <= f32::EPSILON {
+            return true;
+        }
+        actor.facing_direction = direction;
+        let motion = &mut actor.movement;
+        if step != 0. && (motion.turning_disabled || !motion.hover_ready()) {
+            return false;
+        }
+        let origin =
+            (self != Self::Tracking).then_some(motion.ground_turn_origin.unwrap_or(actor.heading));
+        // Semi-Auto uses this measured bearing on the final turn step.
+        let radians = direction[0].atan2(direction[2]);
+        let wanted = if self == Self::SelectedNormal && actor.control == SemiAuto {
+            radians * 57.295_79
+        } else {
+            radians.to_degrees()
+        };
+        let (heading, ready) = turn_heading(
+            actor.heading,
+            wanted,
+            step,
+            self == Self::Locomotion,
+            origin,
+        );
+        motion.ground_turn_origin = origin.filter(|_| !ready);
+        actor.heading = heading;
+        ready
     }
-    // A selected normal can start one update earlier or later when its target
-    // lies on the final turn step. Use the measured ground attack bearing.
-    const DEGREES_PER_RADIAN: f32 = 57.295_79;
-    let goal = direction[0].atan2(direction[2]) * DEGREES_PER_RADIAN;
-    let origin = actor.movement.ground_turn_origin.unwrap_or(actor.heading);
-    face_toward(actor, direction, step, false, Some(origin), Some(goal))
-}
-
-fn face_toward(
-    actor: &mut Actor,
-    direction: [f32; 3],
-    step: f32,
-    running: bool,
-    ground_origin: Option<f32>,
-    goal: Option<f32>,
-) -> bool {
-    if direction[0].hypot(direction[2]) <= f32::EPSILON {
-        return true;
-    }
-    actor.facing_direction = direction;
-    if step != 0. && (actor.movement.turning_disabled || !actor.movement.hover_ready()) {
-        return false;
-    }
-    let wanted = goal.unwrap_or_else(|| direction[0].atan2(direction[2]).to_degrees());
-    let (heading, ready) = turn_heading(actor.heading, wanted, step, running, ground_origin);
-    actor.movement.ground_turn_origin = ground_origin.filter(|_| !ready);
-    actor.heading = heading;
-    ready
 }
 
 pub(crate) fn capsule_gap(actor: &Actor, target: &Actor) -> f32 {

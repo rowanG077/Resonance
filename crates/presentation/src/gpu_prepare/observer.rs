@@ -19,6 +19,21 @@ use std::{
     },
 };
 
+type Policy<'a> = Option<(&'a resonance_content::diagnostics::Diagnostics, &'a str)>;
+
+/// Only terminal shader failures are errors. Retryable imports and queued
+/// pipelines count as pending for both visible draws and direct preparation.
+pub(crate) fn pipeline(
+    cache: &PipelineCache,
+    id: CachedRenderPipelineId,
+) -> Result<bool, &bevy::shader::ShaderCacheError> {
+    match cache.get_render_pipeline_state(id) {
+        CachedPipelineState::Ok(_) => Ok(true),
+        CachedPipelineState::Err(error) if !shader_pending(error) => Err(error),
+        _ => Ok(false),
+    }
+}
+
 /// Bevy retries these states when the shader or one of its imports arrives.
 pub(crate) fn shader_pending(error: &bevy::shader::ShaderCacheError) -> bool {
     use bevy::shader::ShaderCacheError;
@@ -34,13 +49,7 @@ pub(crate) struct Shared(pub Arc<Mutex<Report>>);
 impl Shared {
     /// Register an independently owned preparation with the render observer.
     pub(crate) fn new(world: &World) -> Self {
-        let shared = Self::default();
-        world.resource::<crate::gpu_prepare::Registry>().watch(
-            &shared.0,
-            |report| report,
-            |report, _, observer| observer.render(report, None),
-        );
-        shared
+        Self(super::track(world, super::draws))
     }
 }
 
@@ -81,6 +90,26 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    pub(crate) fn ready(&self, scope: &str) -> anyhow::Result<bool> {
+        if let Some(error) = &self.error {
+            anyhow::bail!("{scope}: {error}");
+        }
+        Ok(self.completed.load(Ordering::Acquire))
+    }
+
+    /// Shared startup batches can be polled while sibling stages are still
+    /// working. Completed batches remain valid past the admission deadline.
+    pub(crate) fn waiting(
+        &self,
+        since: std::time::Instant,
+        scope: &str,
+    ) -> anyhow::Result<Option<bool>> {
+        if self.ready(scope)? {
+            return Ok(Some(true));
+        }
+        anyhow::ensure!(since.elapsed().as_secs() < 120, "{scope} timed out");
+        Ok(self.armed.then_some(false))
+    }
     /// Keep prepared assets and pipelines, but wait for a fresh submission.
     /// Earlier GPU callbacks retain their old completion token.
     pub(crate) fn restart_submission(&mut self, armed: bool) {
@@ -89,11 +118,7 @@ impl Report {
         self.completed = Arc::new(AtomicBool::new(false));
     }
 
-    pub(crate) fn failure(
-        &mut self,
-        error: String,
-        policy: Option<(&resonance_content::diagnostics::Diagnostics, &str)>,
-    ) -> bool {
+    pub(crate) fn failure(&mut self, error: String, policy: Policy<'_>) -> bool {
         if let Some((diagnostics, scope)) = policy
             && diagnostics
                 .report(scope, anyhow::anyhow!(error.clone()))
@@ -105,12 +130,7 @@ impl Report {
             false
         }
     }
-    fn failed_draw(
-        &mut self,
-        entity: MainEntity,
-        error: String,
-        policy: Option<(&resonance_content::diagnostics::Diagnostics, &str)>,
-    ) -> bool {
+    fn failed_draw(&mut self, entity: MainEntity, error: String, policy: Policy<'_>) -> bool {
         let tolerated = self.failure(error, policy);
         if tolerated {
             self.expected.remove(&entity);
@@ -122,9 +142,11 @@ impl Report {
 #[derive(SystemParam)]
 pub(crate) struct Observer<'w> {
     pub cache: Res<'w, PipelineCache>,
+    pub samples: Option<Res<'w, crate::native::render::SamplePipelines>>,
+    pub resident: Option<Res<'w, crate::loading::Resident>>,
     device: Res<'w, RenderDevice>,
     queue: Res<'w, RenderQueue>,
-    meshes: Res<'w, RenderAssets<RenderMesh>>,
+    pub meshes: Res<'w, RenderAssets<RenderMesh>>,
     images: Res<'w, RenderAssets<GpuImage>>,
     /// Draws of the native frame renderer.
     native: Option<Res<'w, crate::native::Drawn>>,
@@ -143,22 +165,15 @@ impl Observer<'_> {
     }
 
     pub fn failed(&self, report: &Report) -> Option<String> {
-        report.pipelines.iter().find_map(|&pipeline| {
-            match self.cache.get_render_pipeline_state(pipeline) {
-                CachedPipelineState::Err(error) if !shader_pending(error) => {
-                    Some(error.to_string())
-                }
-                _ => None,
-            }
-        })
+        report
+            .pipelines
+            .iter()
+            .find_map(|&id| pipeline(&self.cache, id).err())
+            .map(ToString::to_string)
     }
 
     /// Pipeline failures follow the requesting scene's existing diagnostic policy.
-    pub fn render(
-        &self,
-        report: &mut Report,
-        policy: Option<(&resonance_content::diagnostics::Diagnostics, &str)>,
-    ) {
+    pub fn render(&self, report: &mut Report, policy: Policy<'_>) {
         if !report.armed
             || report.completed.load(Ordering::Acquire)
             || !report.requests.is_empty()
@@ -171,14 +186,16 @@ impl Observer<'_> {
             return;
         }
         if report.direct {
+            let mut ready = true;
             let failed: Vec<_> = report
                 .pipelines
                 .iter()
-                .filter_map(|&id| match self.cache.get_render_pipeline_state(id) {
-                    CachedPipelineState::Err(error) if !shader_pending(error) => {
-                        Some((id, error.to_string()))
+                .filter_map(|&id| match pipeline(&self.cache, id) {
+                    Ok(done) => {
+                        ready &= done;
+                        None
                     }
-                    _ => None,
+                    Err(error) => Some((id, error.to_string())),
                 })
                 .collect();
             for (id, error) in failed {
@@ -188,12 +205,7 @@ impl Observer<'_> {
                     return;
                 }
             }
-            if !report.pipelines.iter().all(|&id| {
-                matches!(
-                    self.cache.get_render_pipeline_state(id),
-                    CachedPipelineState::Ok(_)
-                )
-            }) {
+            if !ready {
                 return;
             }
         }
@@ -211,48 +223,40 @@ impl Observer<'_> {
     }
 
     /// Active battles still observe shader replacement failures after admission.
-    pub fn watch(
-        &self,
-        report: &mut Report,
-        policy: Option<(&resonance_content::diagnostics::Diagnostics, &str)>,
-    ) {
+    pub fn watch(&self, report: &mut Report, policy: Policy<'_>) {
         self.observe(report, policy, false);
     }
 
-    fn observe(
-        &self,
-        report: &mut Report,
-        policy: Option<(&resonance_content::diagnostics::Diagnostics, &str)>,
-        collect_ready: bool,
-    ) {
-        let mut ready = HashSet::new();
+    fn observe(&self, report: &mut Report, policy: Policy<'_>, collect_ready: bool) {
+        // Resolve directly against the expected set. Multiple views can use
+        // the same entity and only one of them needs a completed pipeline.
+        let mut pending = collect_ready.then(|| report.expected.clone());
         let native = self
             .native
             .iter()
             .flat_map(|native| native.draws.iter().copied());
-        for (entity, pipeline) in native {
+        for (entity, id) in native {
             if !report.expected.contains(&entity) {
                 continue;
             }
-            report.pipelines.insert(pipeline);
-            match self.cache.get_render_pipeline_state(pipeline) {
-                CachedPipelineState::Ok(_) if collect_ready => {
-                    ready.insert(entity);
-                }
-                CachedPipelineState::Err(error) if !shader_pending(error) => {
-                    if report.failed_draw(entity, error.to_string(), policy) {
-                        report.pipelines.remove(&pipeline);
-                    } else {
+            report.pipelines.insert(id);
+            match pipeline(&self.cache, id) {
+                Ok(false) => continue,
+                Ok(true) => (),
+                Err(error) => {
+                    if !report.failed_draw(entity, error.to_string(), policy) {
                         return;
                     }
+                    report.pipelines.remove(&id);
                 }
-                _ => {}
+            }
+            if let Some(pending) = &mut pending {
+                pending.remove(&entity);
             }
         }
-        if collect_ready {
-            ready.retain(|entity| report.expected.contains(entity));
-            report.seen = ready.len();
-            report.pending = report.expected.difference(&ready).copied().collect();
+        if let Some(pending) = pending {
+            report.seen = report.expected.len() - pending.len();
+            report.pending = pending;
         }
     }
 
@@ -273,10 +277,6 @@ impl Observer<'_> {
         self.queue
             .on_submitted_work_done(move || completed.store(true, Ordering::Release));
     }
-}
-
-pub(crate) fn rendered(shared: Res<Shared>, observer: Observer) {
-    observer.render(&mut shared.0.lock().unwrap(), None);
 }
 
 #[cfg(test)]

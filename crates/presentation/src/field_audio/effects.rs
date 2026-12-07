@@ -1,13 +1,10 @@
 //! A weak lookup for immutable, validated cues owned by scenes or startup.
-use super::{EffectDefinition, PreparedEffect};
+use super::{Cache, PreparedEffect};
 use anyhow::Result;
-use resonance_audio::package::SampleCache;
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-};
+use resonance_content::sound::Definition;
+use std::sync::{Arc, Weak};
 
-type Key = (String, [[u32; 5]; 2]);
+pub(super) type Key = (Vec<u8>, [[u32; 5]; 2]);
 
 struct Input {
     path: String,
@@ -19,10 +16,10 @@ struct Input {
 mod tests {
     use super::*;
     use crate::field_audio::fixtures::fixture;
-    use resonance_audio::effect::Definition;
+
     use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
 
-    const PATH: &str = "audio/sounds/test-cue/recipe.jsonc";
+    const PATH: &str = "audio/sounds/test-cue/sound.jsonc";
     const SHARED: &str = "audio/effects/programs/shared/program.jsonc";
     const SAMPLE: &str = "audio/instruments/test.flac";
     const REVERBS: [[f32; 5]; 2] = [[0.5, 0.5, 1., 0.5, 0.]; 2];
@@ -33,12 +30,12 @@ mod tests {
         reverbs: [[f32; 5]; 2],
     ) -> Result<(Arc<PreparedEffect>, Files)> {
         let mut snapshot = library.snapshot();
-        let effect = cache.prepare(
-            PATH,
-            reverbs,
-            &mut |path, limit| snapshot.read(path, limit),
-            &mut SampleCache::default(),
-        )?;
+        cache.samples = Default::default();
+        let key = resonance_content::sound::Key::new("audio/sounds/test-cue")?;
+        let sound = snapshot.capture_resource(&key)?;
+        let effect = cache.prepare_effect(&sound, reverbs, &mut |path, limit| {
+            snapshot.read(path, limit)
+        })?;
         Ok((
             effect,
             Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?,
@@ -57,10 +54,9 @@ mod tests {
         owners.push(files);
         let (same, files) = prepare(&mut cache, &library, REVERBS)?;
         owners.push(files);
-        assert!(Arc::ptr_eq(&previous, &same));
-        assert_eq!(
-            owners[0].keys().collect::<Vec<_>>(),
-            owners[1].keys().collect::<Vec<_>>()
+        resonance_content::observe!(
+            Arc::ptr_eq(&previous, &same),
+            owners[0].keys().collect::<Vec<_>>() => owners[1].keys().collect::<Vec<_>>(),
         );
         for edit in 0..4 {
             match edit {
@@ -119,66 +115,57 @@ mod tests {
         Ok(())
     }
 }
-struct Entry {
+pub(super) struct Entry {
     inputs: Vec<Input>,
     prepared: Weak<PreparedEffect>,
 }
 
-#[derive(Default)]
-pub(super) struct Cache {
-    entries: BTreeMap<Key, Entry>,
-    #[cfg(test)]
-    hits: usize,
+impl Entry {
+    pub(super) fn live(&self) -> bool {
+        self.prepared.strong_count() > 0 && self.inputs.iter().all(|i| i.bytes.strong_count() > 0)
+    }
+
+    fn reuse(
+        &self,
+        read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
+    ) -> Result<Option<Arc<PreparedEffect>>> {
+        let Some(prepared) = self.prepared.upgrade() else {
+            return Ok(None);
+        };
+        // Replay in discovery order. An edit may remove subsequent dependencies.
+        for input in &self.inputs {
+            let Some(previous) = input.bytes.upgrade() else {
+                return Ok(None);
+            };
+            if !resonance_content::same_bytes(&previous, &read(&input.path, input.limit)?) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(prepared))
+    }
 }
 
 impl Cache {
-    pub fn prune(&mut self) {
-        self.entries.retain(|_, entry| {
-            entry.prepared.strong_count() > 0
-                && entry
-                    .inputs
-                    .iter()
-                    .all(|input| input.bytes.strong_count() > 0)
-        });
-    }
-
-    pub fn adopt(&mut self, other: Self) {
-        self.entries.extend(other.entries);
-        self.prune();
-    }
-
-    pub fn prepare(
+    pub(super) fn prepare_effect(
         &mut self,
-        path: &str,
+        sound: &Definition,
         reverbs: [[f32; 5]; 2],
         read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
-        samples: &mut SampleCache,
     ) -> Result<Arc<PreparedEffect>> {
-        let key = (path.to_owned(), reverbs.map(|row| row.map(f32::to_bits)));
-        if let Some(entry) = self.entries.get(&key)
-            && let Some(prepared) = entry.prepared.upgrade()
+        // The snapshot already captured the cue. Equivalent aliases can share PCM
+        // while edits must change the lookup before we replay nested reads.
+        let key = (
+            serde_json::to_vec(sound)?,
+            reverbs.map(|row| row.map(f32::to_bits)),
+        );
+        if let Some(entry) = self.effects.get(&key)
+            && let Some(prepared) = entry.reuse(read)?
         {
-            let mut matches = true;
-            // Replay reads in discovery order. Stop at the first edit: a changed
-            // recipe may no longer refer to the old recipe's later dependencies.
-            for input in &entry.inputs {
-                let Some(previous) = input.bytes.upgrade() else {
-                    matches = false;
-                    break;
-                };
-                let current = read(&input.path, input.limit)?;
-                if !resonance_content::same_bytes(&previous, &current) {
-                    matches = false;
-                    break;
-                }
+            #[cfg(test)]
+            {
+                self.effect_hits += 1;
             }
-            if matches {
-                #[cfg(test)]
-                {
-                    self.hits += 1;
-                }
-                return Ok(prepared);
-            }
+            return Ok(prepared);
         }
         let mut inputs: Vec<Input> = Vec::new();
         let mut tracked = |path: &str, limit| {
@@ -194,22 +181,18 @@ impl Cache {
             }
             Ok(bytes)
         };
-        let definition = EffectDefinition::read(path, &mut tracked)?;
-        let prepared = Arc::new(definition.prepare_in(Some(reverbs), &mut tracked, samples)?);
-        {
-            self.entries.insert(
-                key,
-                Entry {
-                    inputs,
-                    prepared: Arc::downgrade(&prepared),
-                },
-            );
-        }
+        let prepared = Arc::new(sound.clone().prepare_in(
+            Some(reverbs),
+            &mut tracked,
+            &mut self.samples,
+        )?);
+        self.effects.insert(
+            key,
+            Entry {
+                inputs,
+                prepared: Arc::downgrade(&prepared),
+            },
+        );
         Ok(prepared)
-    }
-
-    #[cfg(test)]
-    pub fn hits(&self) -> usize {
-        self.hits
     }
 }

@@ -109,19 +109,19 @@ impl Preferences {
             // Mirror the save in memory so update() sees no edit on load. The save
             // stores the T/S choice, but only the learned variants reveal elemental
             // learning. Recompute for each slot and use the defaults for New Game.
-            let restored = session.events().world.party.as_ref().filter(|_| !new_game);
+            let restored = session.events.world.party.as_ref().filter(|_| !new_game);
             self.settings.learn_both_arte_paths = restored.map_or(defaults.both_paths, |party| {
                 party.settings.preferences.learn_both_arte_paths
             });
             self.settings.learn_elemental_artes = restored.map_or(defaults.elemental, |party| {
-                party.settings.preferences.learn_elemental_artes
-                    || session.data().rules.as_ref().is_some_and(|rules| {
-                        party
-                            .members
-                            .iter()
-                            .flat_map(|m| &m.techniques)
-                            .any(|id| rules.techniques[id].elemental)
-                    })
+                party.settings.preferences.learn_elemental_artes || {
+                    let rules = &session.data().rules;
+                    party
+                        .members
+                        .iter()
+                        .flat_map(|m| &m.techniques)
+                        .any(|id| rules.techniques[id].elemental)
+                }
             });
         }
         let apply = |party: &mut resonance_events::party::Party| {
@@ -145,7 +145,7 @@ impl Preferences {
                 party.forget_opposite_path_artes();
             }
         };
-        if let Some(party) = &mut session.events_mut().world.party {
+        if let Some(party) = &mut session.events.world.party {
             apply(party);
         }
         if let Some(menu) = session.menu_mut()
@@ -164,7 +164,7 @@ pub(crate) fn update(world: &mut World) {
     };
     let Some(settings) = world
         .get_resource::<Session>()
-        .and_then(|session| session.events().world.party.as_ref())
+        .and_then(|session| session.events.world.party.as_ref())
         .map(|party| preferences.global_settings(&party.settings.preferences))
     else {
         return;
@@ -199,15 +199,14 @@ mod input_tests {
         let root = tempfile::tempdir()?;
         let path = root.path().join("config.toml");
         let mut preferences = Preferences::load(path.clone())?;
-        assert_eq!(preferences.settings.text_language, "english");
-        assert_eq!(preferences.settings.audio_language, "english");
-        assert_eq!(preferences.settings.display_mode, DisplayMode::Windowed);
-        assert_eq!(preferences.settings.resolution, [640, 480]);
-        assert!(!preferences.settings.vsync);
-        assert!(!preferences.settings.experimental_high_fps);
-        assert_eq!(
-            preferences.settings.graphics_backend,
-            GraphicsBackend::Automatic
+        resonance_content::observe!(
+            preferences.settings.text_language => "english",
+            preferences.settings.audio_language => "english",
+            preferences.settings.display_mode => DisplayMode::Windowed,
+            preferences.settings.resolution => [640, 480],
+            !preferences.settings.vsync,
+            !preferences.settings.experimental_high_fps,
+            preferences.settings.graphics_backend => GraphicsBackend::Automatic,
         );
         for (index, anti_aliasing) in resonance_content::menu_data::AntiAliasing::ALL
             .into_iter()

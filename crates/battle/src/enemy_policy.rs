@@ -1,82 +1,32 @@
 //! Persistent enemy behavior independent of the selected attack.
-#[cfg(test)]
-use crate::ResourceId;
 use crate::{
-    Activity, Actor, ActorId, Battle, Cue, EnemyChoiceId, ModelRequest as Model, PreparedBattle,
-    WeaponSlot, enemy_transformation::State as Stage, state::ActorTask,
+    Activity, Actor, ActorId, Battle, Cue, EnemyChoiceId, ModelRequest as Model, WeaponSlot,
+    enemy_transformation::State as Stage, state::ActorTask,
 };
-use EnemyBehavior::*;
-use anyhow::{Context, Result, ensure};
+#[cfg(test)]
+use crate::{PreparedBattle, ResourceId};
+use anyhow::{Context, Result};
+use resonance_content::battle_action::EnemyBehavior::*;
+use resonance_content::requirements;
 use resonance_content::{
     animation::Matrix,
     battle_action::{EnemyStation, WeaponDrop},
 };
 use std::{ops::Range, sync::Arc};
 
-#[derive(Debug, Clone)]
-pub enum EnemyBehavior {
-    HealthRecoil {
-        hp_percent: u8,
-        knockdown_immune: bool,
-        clear_pending_on_hit: bool,
-    },
-    /// Leave when either the health threshold or elapsed gameplay time is reached.
-    Retreat {
-        hp_percent: u8,
-        after_ticks: u32,
-    },
-    /// Permanently change choices and clear selected restrictions.
-    HealthStage {
-        hp_percent: u8,
-        motion_aliases: Vec<(u16, Option<u16>)>,
-        release: resonance_content::battle_action::StageRelease,
-        initial_station: EnemyStation,
-        initial_actions: Range<EnemyChoiceId>,
-        final_actions: Range<EnemyChoiceId>,
-    },
-    CarriedAnimationRate {
-        slot: WeaponSlot,
-        rate: f32,
-    },
-    ReplaceWeapon {
-        action: EnemyChoiceId,
-        hide_at: u32,
-        replace_at: u32,
-        source: WeaponSlot,
-        destination: WeaponSlot,
-        disabled_action: EnemyChoiceId,
-    },
-    /// Show the selected attack's weapons and hide them on leaving the attack.
-    ActionWeapons {
-        groups: Vec<Vec<Arc<crate::WeaponDefinition>>>,
-        actions: Vec<Option<u8>>,
-        idle_group: Option<u8>,
-        effect: crate::EffectAppearance,
-        anchors: Vec<crate::MeleeAnchor>,
-        drop_on_hurt: Option<(WeaponDrop, crate::MeleeAnchor)>,
-    },
-    ThreeStations {
-        action: EnemyChoiceId,
-        rearm_ticks: u64,
-        stations: [EnemyStation; 3],
-        change_at: u32,
-    },
-    ModelParts {
-        bone_scales: Vec<(u16, [f32; 3])>,
-    },
-    Transformation {
-        reveal_hp_percent: u8,
-        revealed_bones: Vec<u16>,
-        reveal_armor: Option<u8>,
-        airborne_hp_percent: u8,
-        airborne_recover_in_air: bool,
-        airborne_walk_speed: f32,
-        airborne_motions: Vec<(u16, Option<u16>)>,
-        hover_height: f32,
-        initial_actions: Range<EnemyChoiceId>,
-        final_actions: Range<EnemyChoiceId>,
-    },
-}
+pub type EnemyWeapons = resonance_content::battle_action::EnemyWeapons<
+    Arc<crate::WeaponDefinition>,
+    crate::EffectAppearance,
+    crate::MeleeAnchor,
+    (WeaponDrop, crate::MeleeAnchor),
+>;
+
+pub type EnemyBehavior = resonance_content::battle_action::EnemyBehavior<
+    Option<u16>,
+    Vec<(u16, [f32; 3])>,
+    Vec<u16>,
+    EnemyWeapons,
+>;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct State {
@@ -95,146 +45,124 @@ struct DroppedWeapon {
     vertical_speed: f32,
 }
 
-impl PreparedBattle {
-    pub(crate) fn validate_enemy_behaviors(&self) -> Result<()> {
-        for setup in &self.resources.actor_setup {
-            if let Some(decision) = &setup.enemy_decision
-                && let Some(behavior) = &decision.behavior
-            {
-                behavior.validate(decision.choices.len())?;
-            }
+pub(crate) fn validate(behavior: &EnemyBehavior, count: usize) -> Result<()> {
+    let positive = |x: f32| x.is_finite() && x > 0.;
+    let station =
+        |s: &EnemyStation| s.heading.is_finite() && s.position.iter().all(|v| v.is_finite());
+    let stages = |a: &Range<EnemyChoiceId>, b: &Range<EnemyChoiceId>| {
+        !a.is_empty()
+            && !b.is_empty()
+            && a.end.0 <= count
+            && b.end.0 <= count
+            && (a.end <= b.start || b.end <= a.start)
+    };
+    match behavior {
+        HealthRecoil { hp_percent, .. } => {
+            requirements!("invalid enemy recoil threshold" => *hp_percent <= 100);
         }
-        Ok(())
-    }
-}
-
-impl EnemyBehavior {
-    fn validate(&self, count: usize) -> Result<()> {
-        let positive = |x: f32| x.is_finite() && x > 0.;
-        let station =
-            |s: &EnemyStation| s.heading.is_finite() && s.position.iter().all(|v| v.is_finite());
-        let stages = |a: &Range<EnemyChoiceId>, b: &Range<EnemyChoiceId>| {
-            !a.is_empty()
-                && !b.is_empty()
-                && a.end.0 <= count
-                && b.end.0 <= count
-                && (a.end <= b.start || b.end <= a.start)
-        };
-        let (valid, message) = match self {
-            HealthRecoil { hp_percent, .. } => {
-                (*hp_percent <= 100, "invalid enemy recoil threshold")
-            }
-            Retreat {
-                hp_percent,
-                after_ticks,
-            } => (
-                *hp_percent <= 100 && *after_ticks > 0,
-                "invalid enemy retreat threshold",
-            ),
-            HealthStage {
-                hp_percent,
-                initial_station,
-                initial_actions,
-                final_actions,
-                ..
-            } => (
-                *hp_percent <= 100
-                    && station(initial_station)
-                    && stages(initial_actions, final_actions),
-                "invalid enemy health stage",
-            ),
-            CarriedAnimationRate { rate, .. } => {
-                (positive(*rate), "invalid carried animation rate")
-            }
-            ReplaceWeapon {
-                action,
-                disabled_action,
-                source,
-                destination,
-                hide_at,
-                replace_at,
-            } => (
-                action.0 < count
-                    && disabled_action.0 < count
-                    && source != destination
-                    && hide_at < replace_at,
-                "invalid enemy weapon replacement",
-            ),
-            ThreeStations {
-                action,
-                rearm_ticks,
-                change_at,
-                stations,
-            } => (
-                action.0 < count
-                    && *rearm_ticks > 0
-                    && *change_at > 0
-                    && stations.iter().all(station),
-                "invalid enemy station behavior",
-            ),
-            ActionWeapons {
-                groups,
-                actions,
-                idle_group,
-                anchors,
-                drop_on_hurt,
-                ..
-            } => {
-                let drop_ok = drop_on_hurt.is_none_or(|(d, _)| {
-                    d.slot.is_primary()
-                        && d.hp_percent <= 100
-                        && positive(d.upward_speed)
-                        && positive(-d.gravity)
-                        && d.pitch.is_finite()
-                });
-                let bound = actions
-                    .iter()
-                    .flatten()
-                    .chain(idle_group)
-                    .all(|&g| usize::from(g) < groups.len());
-                let weapons = groups.iter().all(|group| {
-                    let mut occupied = [false; WeaponSlot::PRIMARY.len()];
-                    !group.is_empty()
-                        && group.iter().all(|w| {
-                            w.slot.is_some_and(|s| {
-                                s.is_primary()
-                                    && !std::mem::replace(&mut occupied[usize::from(s.0)], true)
-                            })
+        Retreat {
+            hp_percent,
+            after_ticks,
+        } => {
+            requirements!("invalid enemy retreat threshold" =>
+                *hp_percent <= 100, *after_ticks > 0
+            );
+        }
+        HealthStage {
+            hp_percent,
+            initial_station,
+            initial_actions,
+            final_actions,
+            ..
+        } => {
+            requirements!("invalid enemy health stage" =>
+                *hp_percent <= 100, station(initial_station),
+                stages(initial_actions, final_actions)
+            );
+        }
+        CarriedAnimationRate { rate, .. } => {
+            requirements!("invalid carried animation rate" => positive(*rate));
+        }
+        ReplaceWeapon {
+            action,
+            disabled_action,
+            source,
+            destination,
+            hide_at,
+            replace_at,
+        } => {
+            requirements!("invalid enemy weapon replacement" =>
+                action.0 < count, disabled_action.0 < count,
+                source != destination, hide_at < replace_at
+            );
+        }
+        ThreeStations {
+            action,
+            rearm_ticks,
+            change_at,
+            stations,
+        } => {
+            requirements!("invalid enemy station behavior" =>
+                action.0 < count, *rearm_ticks > 0, *change_at > 0, stations.iter().all(station)
+            );
+        }
+        ActionWeapons(EnemyWeapons {
+            groups,
+            actions,
+            idle_group,
+            anchors,
+            drop_on_hurt,
+            ..
+        }) => {
+            let drop_ok = drop_on_hurt.is_none_or(|(d, _)| {
+                d.slot.is_primary()
+                    && d.hp_percent <= 100
+                    && positive(d.upward_speed)
+                    && positive(-d.gravity)
+                    && d.pitch.is_finite()
+            });
+            let bound = actions
+                .iter()
+                .flatten()
+                .chain(idle_group)
+                .all(|&g| usize::from(g) < groups.len());
+            let weapons = groups.iter().all(|group| {
+                let mut occupied = [false; WeaponSlot::PRIMARY.len()];
+                !group.is_empty()
+                    && group.iter().all(|w| {
+                        w.slot.is_some_and(|s| {
+                            s.is_primary()
+                                && !std::mem::replace(&mut occupied[usize::from(s.0)], true)
                         })
-                });
-                (
-                    actions.len() == count && !anchors.is_empty() && drop_ok && bound && weapons,
-                    "invalid enemy action weapon groups",
-                )
-            }
-            ModelParts { bone_scales } => {
-                let mut dimensions = bone_scales.iter().flat_map(|(_, scale)| scale);
-                (
-                    dimensions.all(|v| v.is_finite() && *v >= 0.),
-                    "invalid enemy part scale",
-                )
-            }
-            Transformation {
-                reveal_hp_percent,
-                airborne_hp_percent,
-                airborne_walk_speed,
-                hover_height,
-                initial_actions,
-                final_actions,
-                ..
-            } => (
-                *reveal_hp_percent <= 100
-                    && airborne_hp_percent <= reveal_hp_percent
-                    && positive(*airborne_walk_speed)
-                    && hover_height.is_finite()
-                    && *hover_height >= 0.
-                    && stages(initial_actions, final_actions),
-                "invalid enemy transformation",
-            ),
-        };
-        ensure!(valid, "{message}");
-        Ok(())
+                    })
+            });
+            requirements!("invalid enemy action weapon groups" =>
+                actions.len() == count, !anchors.is_empty(), drop_ok, bound, weapons
+            );
+        }
+        ModelParts { bone_scales } => {
+            let mut dimensions = bone_scales.iter().flat_map(|(_, scale)| scale);
+            requirements!("invalid enemy part scale" =>
+                dimensions.all(|v| v.is_finite() && *v >= 0.)
+            );
+        }
+        Transformation {
+            reveal_hp_percent,
+            airborne_hp_percent,
+            airborne_walk_speed,
+            hover_height,
+            initial_actions,
+            final_actions,
+            ..
+        } => {
+            requirements!("invalid enemy transformation" =>
+                *reveal_hp_percent <= 100, airborne_hp_percent <= reveal_hp_percent,
+                positive(*airborne_walk_speed), hover_height.is_finite(), *hover_height >= 0.,
+                stages(initial_actions, final_actions)
+            );
+        }
     }
+    Ok(())
 }
 
 impl Actor {
@@ -259,7 +187,7 @@ impl Battle {
         let Some(behavior) = &decision.behavior else {
             return Ok(());
         };
-        // Only weapon replacement and station changes observe attack substeps before contact resolution.
+        // Only weapon replacement and station changes see pre-contact attack substeps.
         let extra = self.action_substep.is_some();
         if extra && !matches!(behavior, ReplaceWeapon { .. } | ThreeStations { .. }) {
             return Ok(());
@@ -322,10 +250,10 @@ impl Battle {
             } if combat && state.transformation != Stage::Shifted => {
                 owner.take_station(initial_station)
             }
-            ActionWeapons {
+            ActionWeapons(EnemyWeapons {
                 drop_on_hurt: Some((drop, anchor)),
                 ..
-            } => {
+            }) => {
                 if let Some(falling) = &mut state.dropped_weapon {
                     let y = &mut falling.world[3][1];
                     if *y <= 0. {
@@ -370,13 +298,13 @@ impl Battle {
                 let Some(age) = age_of(*action) else {
                     return Ok(());
                 };
-                if age == *hide_at {
+                if age == u32::from(*hide_at) {
                     models.push(Model::Weapon {
                         actor,
                         slot: Some(*destination),
                         visible: false,
                     });
-                } else if age == *replace_at {
+                } else if age == u32::from(*replace_at) {
                     models.push(Model::MoveWeapon {
                         actor,
                         source: *source,
@@ -391,14 +319,15 @@ impl Battle {
                 stations,
                 change_at,
             } => {
-                if !extra && self.update.is_multiple_of(*rearm_ticks) {
+                if !extra && self.update.is_multiple_of(u64::from(*rearm_ticks)) {
                     runtime.used_enemy_choices.retain(|id| id != action);
                 }
                 // Common behavior sees the completed tick before contact commits.
                 // A held tick repeats the transition through hit stop.
                 if (!extra || action_advanced)
-                    && age_of(*action)
-                        .is_some_and(|age| age + u32::from(action_advanced) == *change_at)
+                    && age_of(*action).is_some_and(|age| {
+                        age + u32::from(action_advanced) == u32::from(*change_at)
+                    })
                 {
                     state.station = (state.station + 1) % stations.len();
                 }
@@ -414,14 +343,14 @@ impl Battle {
             let Some(decision) = &setup.enemy_decision else {
                 continue;
             };
-            let Some(ActionWeapons {
+            let Some(ActionWeapons(EnemyWeapons {
                 groups,
                 actions,
                 idle_group,
                 effect,
                 anchors,
                 ..
-            }) = &decision.behavior
+            })) = &decision.behavior
             else {
                 continue;
             };
@@ -470,120 +399,98 @@ impl Battle {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::{ActionKey, ActionRequest, BattleClock, BattleInput, Models, Side};
-    use resonance_content::animation::{Bone, Skeleton, Transform};
-    use std::{collections::BTreeMap, sync::Arc};
+    use crate::{
+        ActionKey, BattleClock, Side,
+        tests::{actor, models, scenario::Step::Tick},
+    };
+    use resonance_content::animation::{Bone, Skeleton, Transform, multiply, transform_point};
+    use std::sync::Arc;
+
+    pub(crate) fn opponent(enemy: Actor, ticks: &[u16], behavior: EnemyBehavior) -> PreparedBattle {
+        let mut prepared = crate::tests::prepared([actor(Side::Party), enemy], ticks[0]);
+        for &duration in &ticks[1..] {
+            prepared
+                .resources
+                .actions
+                .insert(crate::tests::action(duration));
+        }
+        for i in 0..ticks.len() {
+            crate::tests::assign_action(&mut prepared, 1, ActionKey(i));
+        }
+        prepared.resources.enemy_mut(1).behavior = Some(behavior);
+        prepared
+    }
+
+    /// Re-enter via construction so authored stations take effect before the opening frame.
+    pub(crate) fn restage(prepared: PreparedBattle) -> Result<PreparedBattle> {
+        let actors = prepared
+            .actors
+            .into_iter()
+            .zip(prepared.resources.actor_setup);
+        PreparedBattle::new(actors.collect(), prepared.resources.actions, 1)
+    }
 
     #[test]
     fn station_change_uses_the_completed_action_tick_and_holds_through_hit_stop() -> Result<()> {
         let owner = ActorId(1);
-        let mut prepared = crate::tests::prepared(
-            vec![
-                crate::tests::actor(Side::Party),
-                crate::tests::actor(Side::Enemy),
-            ],
-            20,
-        );
-        prepared.actors[0].position = [-300., 0., 0.];
-        let changing = prepared.resources.actions.insert(crate::tests::action(20));
-        for action in [ActionKey(0), changing] {
-            crate::tests::assign_action(&mut prepared, owner.index(), action);
-        }
+        let changing = ActionKey(1);
         let stations = [100., 200., 300.].map(|x| EnemyStation {
             position: [x, 0., 0.],
             heading: 0.,
         });
-        prepared.resources.actor_setup[owner.index()]
-            .enemy_decision
-            .as_mut()
-            .unwrap()
-            .behavior = Some(EnemyBehavior::ThreeStations {
+        let behavior = ThreeStations {
             action: EnemyChoiceId(1),
             rearm_ticks: 900,
             stations,
             change_at: 3,
-        });
-        let prepared = crate::PreparedBattle::new(
-            prepared
-                .actors
-                .into_iter()
-                .zip(prepared.resources.actor_setup)
-                .collect(),
-            prepared.resources.actions,
-            1,
-        )?;
-        assert_eq!(
-            prepared.actors[owner.index()].position,
-            stations[0].position
-        );
-        let mut battle = prepared.finish()?;
-        battle.step(BattleInput::default())?;
-        battle.start_admitted_action(
-            ActionRequest {
-                actor: owner,
-                action: changing,
-                target: ActorId(0),
-            },
-            &mut Vec::new(),
-        )?;
-        let step = |battle: &mut Battle, age: u32, station: usize| -> Result<()> {
-            battle.step(BattleInput::default())?;
-            let (_, sequence) = battle.runtime[owner.index()].task().action().unwrap();
-            assert_eq!(sequence.age, age);
-            assert_eq!(
-                battle.actors[owner.index()].position,
-                stations[station].position
-            );
-            Ok(())
         };
-        step(&mut battle, 1, 0)?;
+        let mut prepared = opponent(actor(Side::Enemy), &[20, 20], behavior);
+        prepared.actors[0].position = [-300., 0., 0.];
+        let prepared = restage(prepared)?;
+        assert_eq!(prepared.actors[owner].position, stations[0].position);
+        let mut battle = prepared.finish()?;
+        battle.idle()?;
+        battle.start_admitted_action(owner.request(changing, ActorId(0)), &mut Vec::new())?;
+        let trace = |battle: &mut Battle, visits: &[(u32, usize)]| {
+            let rows = visits
+                .iter()
+                .map(|&(age, slot)| (Tick, (age, stations[slot].position)));
+            battle.trace(rows, |b, _| {
+                (
+                    b.actor_sequence(owner).unwrap().1.age,
+                    b.actors[owner].position,
+                )
+            })
+        };
+        trace(&mut battle, &[(1, 0)])?;
         let mut hasted = battle.clone();
-        hasted.actors[owner.index()].haste = crate::ActionRate::new(100, 1);
-        step(&mut hasted, 3, 1)?;
-        step(&mut hasted, 4, 1)?;
-        step(&mut battle, 2, 0)?;
-        battle.actors[owner.index()].hit_stop = 2;
-        step(&mut battle, 2, 0)?;
-        step(&mut battle, 2, 0)?;
-        step(&mut battle, 3, 1)?;
-        battle.actors[owner.index()].hit_stop = 2;
-        step(&mut battle, 3, 2)?;
-        step(&mut battle, 3, 0)?;
-        step(&mut battle, 4, 0)?;
+        hasted.actors[owner].haste = crate::ActionRate::new(100, 1);
+        trace(&mut hasted, &[(3, 1), (4, 1)])?;
+        trace(&mut battle, &[(2, 0)])?;
+        for visits in [[(2, 0), (2, 0), (3, 1)], [(3, 2), (3, 0), (4, 0)]] {
+            battle.actors[owner].hit_stop = 2;
+            trace(&mut battle, &visits)?;
+        }
         Ok(())
     }
 
     #[test]
     fn broken_weapon_moves_the_spare_and_keeps_its_contacts_for_the_next_attack() -> Result<()> {
         let owner = ActorId(1);
-        let mut prepared = crate::tests::prepared(
-            vec![
-                crate::tests::actor(Side::Party),
-                crate::tests::actor(Side::Enemy),
-            ],
-            20,
-        );
-        let next = prepared.resources.actions.insert(crate::tests::action(20));
-        let mut break_action = crate::tests::action(173);
-        crate::tests::attack_mut(&mut break_action).recovery = 30;
-        let breaking = prepared.resources.actions.insert(break_action);
-        for action in [ActionKey(0), next, breaking] {
-            crate::tests::assign_action(&mut prepared, owner.index(), action);
-        }
-        prepared.resources.actor_setup[owner.index()]
-            .enemy_decision
-            .as_mut()
-            .unwrap()
-            .behavior = Some(EnemyBehavior::ReplaceWeapon {
+        let next = ActionKey(1);
+        let breaking = ActionKey(2);
+        let behavior = ReplaceWeapon {
             action: EnemyChoiceId(2),
             hide_at: 57,
             replace_at: 158,
             source: WeaponSlot(1),
             destination: WeaponSlot(0),
             disabled_action: EnemyChoiceId(0),
-        });
+        };
+        let mut prepared = opponent(actor(Side::Enemy), &[20, 20, 173], behavior);
+        prepared.attack_mut(breaking.0).recovery = 30;
         let mut battle = prepared.finish()?;
         let bone = |name: &str, x| Bone {
             name: name.into(),
@@ -597,63 +504,44 @@ mod tests {
         };
         let mut model = crate::tests::model_definition(7, [(0, 100.)]);
         model.skeleton.bones.push(bone("hand", 20.));
-        for (slot, resource, attachment, bones) in [
-            (0, 8, 1, vec![bone("at00_near", 10.), bone("at00_far", 20.)]),
-            (
-                1,
-                9,
-                0,
-                vec![
-                    bone("root", 0.),
-                    bone("at00_tip", 70.),
-                    bone("at00_tip", 120.),
-                ],
-            ),
-        ] {
-            model.weapons.push(Arc::new(crate::WeaponDefinition::new(
-                WeaponSlot(slot),
-                attachment,
-                vec![crate::WeaponLayerDefinition {
-                    resource: ResourceId(resource),
-                    skeleton: Skeleton { bones },
-                    motions: BTreeMap::new(),
-                    playback: crate::WeaponPlayback::Rigid,
-                    secondary_motion: vec![],
-                    texture_animation: None,
-                }],
-                vec![],
-            )?));
+        let first = vec![bone("at00_near", 10.), bone("at00_far", 20.)];
+        let spare = vec![
+            bone("root", 0.),
+            bone("at00_tip", 70.),
+            bone("at00_tip", 120.),
+        ];
+        for (slot, attachment, bones) in [(0, 1, first), (1, 0, spare)] {
+            let mut layer = model.rigid_layer(slot);
+            layer.skeleton = Skeleton { bones };
+            let weapon =
+                crate::WeaponDefinition::new(WeaponSlot(slot), attachment, vec![layer], vec![])?;
+            model.weapons.push(Arc::new(weapon));
         }
         let anchors = model.contact_group_anchors(0);
         assert_eq!(anchors.len(), 2);
-        let anchor = anchors[0];
-        battle.set_models(Models::new(
-            battle.actors(),
-            vec![None, Some(Arc::new(model))],
-            BTreeMap::new(),
-            resonance_content::diagnostics::Diagnostics::new(true),
-        )?);
-        battle.start_admitted_action(
-            ActionRequest {
-                actor: owner,
-                action: breaking,
-                target: ActorId(0),
-            },
-            &mut Vec::new(),
-        )?;
-        let step = |battle: &mut Battle| -> Result<crate::BattleFrame> {
-            let mut frame = battle.step(BattleInput::default())?;
-            battle.advance_models(&mut frame, BattleClock::Running, false)?;
-            Ok(frame)
+        battle.set_models(models(battle.actors(), [None, Some(Arc::new(model))])?);
+        battle.start_admitted_action(owner.request(breaking, ActorId(0)), &mut Vec::new())?;
+        let check_spare = |b: &Battle, frame: &crate::BattleFrame| -> Result<()> {
+            assert_eq!(frame.weapons.len(), 1);
+            let weapon = &frame.weapons[0];
+            resonance_content::observe!(
+                (weapon.slot, weapon.resource) => (Some(WeaponSlot(0)), ResourceId(9)),
+                weapon.visible,
+            );
+            for (&anchor, x) in anchors.iter().zip([70., 120.]) {
+                let expected = transform_point(weapon.world, [x, 0., 0.]);
+                assert_eq!(b.models().unwrap().anchor(owner, anchor)?, expected);
+            }
+            Ok(())
         };
         for age in 0..=240 {
             if age == 157 {
                 let mut hasted = battle.clone();
-                hasted.actors[owner.index()].haste = crate::ActionRate::new(100, 1);
-                assert_eq!(step(&mut hasted)?.weapons.len(), 1);
+                hasted.actors[owner].haste = crate::ActionRate::new(100, 1);
+                assert_eq!(hasted.model_step(Tick, false)?.weapons.len(), 1);
                 assert!(!hasted.enemy_behavior_allows_choice(owner, EnemyChoiceId(0)));
             }
-            let frame = step(&mut battle)?;
+            let frame = battle.model_step(Tick, false)?;
             if age < 158 {
                 assert_eq!(frame.weapons.len(), 2);
                 assert_eq!(frame.weapons[0].resource, ResourceId(8));
@@ -661,30 +549,9 @@ mod tests {
                 assert!(frame.weapons[1].visible);
                 assert!(battle.enemy_behavior_allows_choice(owner, EnemyChoiceId(0)));
             } else {
-                assert_eq!(frame.weapons.len(), 1);
-                let replacement = &frame.weapons[0];
-                assert_eq!(
-                    (replacement.slot, replacement.resource),
-                    (Some(WeaponSlot(0)), ResourceId(9))
-                );
-                assert!(replacement.visible);
-                assert_eq!(
-                    replacement.world,
-                    resonance_content::animation::multiply(
-                        frame.models[0].world,
-                        frame.models[0].bones[1],
-                    ),
-                );
-                let expected =
-                    resonance_content::animation::transform_point(replacement.world, [70., 0., 0.]);
-                assert_eq!(battle.models().unwrap().anchor(owner, anchor)?, expected);
-                assert_eq!(
-                    battle.models().unwrap().anchor(owner, anchors[1])?,
-                    resonance_content::animation::transform_point(
-                        replacement.world,
-                        [120., 0., 0.]
-                    ),
-                );
+                check_spare(&battle, &frame)?;
+                let body = &frame.models[0];
+                assert_eq!(frame.weapons[0].world, multiply(body.world, body.bones[1]));
                 assert!(!battle.enemy_behavior_allows_choice(owner, EnemyChoiceId(0)));
             }
             if age >= 173 {
@@ -695,34 +562,10 @@ mod tests {
             }
         }
         assert_eq!(battle.activity(owner), Activity::Idle);
-        battle.start_admitted_action(
-            ActionRequest {
-                actor: owner,
-                action: next,
-                target: ActorId(0),
-            },
-            &mut Vec::new(),
-        )?;
+        battle.start_admitted_action(owner.request(next, ActorId(0)), &mut Vec::new())?;
         for _ in 0..=20 {
-            let mut frame = step(&mut battle)?;
-            assert_eq!(frame.weapons.len(), 1);
-            assert_eq!(
-                (frame.weapons[0].slot, frame.weapons[0].resource),
-                (Some(WeaponSlot(0)), ResourceId(9))
-            );
-            assert!(frame.weapons[0].visible);
-            let expected = resonance_content::animation::transform_point(
-                frame.weapons[0].world,
-                [70., 0., 0.],
-            );
-            assert_eq!(battle.models().unwrap().anchor(owner, anchor)?, expected);
-            assert_eq!(
-                battle.models().unwrap().anchor(owner, anchors[1])?,
-                resonance_content::animation::transform_point(
-                    frame.weapons[0].world,
-                    [120., 0., 0.]
-                ),
-            );
+            let mut frame = battle.model_step(Tick, false)?;
+            check_spare(&battle, &frame)?;
             let weapons = frame.weapons.clone();
             battle.advance_models(&mut frame, BattleClock::Held, false)?;
             assert_eq!(frame.weapons, weapons);

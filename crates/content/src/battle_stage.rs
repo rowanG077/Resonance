@@ -46,77 +46,65 @@ impl Stage {
     /// Validate the resource structure independently of runtime presentation support.
     pub fn validate(&self) -> Result<()> {
         self.validate_layers()?;
-        ensure!(
+        requirements!("invalid battle stage transform" =>
             self.light_position
                 .iter()
                 .chain(&self.chain_acceleration)
                 .chain(&self.translation)
                 .chain([&self.yaw_degrees, &self.camera_pitch_offset])
-                .all(|v| v.is_finite()),
-            "invalid battle stage transform"
+                .all(|v| v.is_finite())
         );
         if let Some(fog) = &self.fog {
-            ensure!(
-                fog.start.is_finite() && fog.end.is_finite() && fog.end > fog.start,
-                "invalid stage fog range"
+            requirements!("invalid stage fog range" =>
+                fog.start.is_finite(), fog.end.is_finite(), fog.end > fog.start
             );
         }
         for (slot, layer) in self.layers.iter().enumerate() {
-            ensure!(
-                layer.joint.is_none_or(|bone| slot != 0
-                    && usize::from(bone) < self.layers[0].model.scene.bone_names.len()),
-                "missing or invalid stage scenery attachment"
-            );
-            ensure!(
-                layer.minimum_alpha.is_none() || self.fade_step > 0,
-                "invalid stage scenery fading"
-            );
-            ensure!(
-                layer
-                    .animation_rate
-                    .is_none_or(|rate| layer.model.animation.is_some()
-                        && rate.is_finite()
-                        && rate >= 0.),
-                "missing or invalid stage animation rate"
-            );
+            requirements! {
+                "missing or invalid stage scenery attachment" =>
+                    layer.joint.is_none_or(|bone| slot != 0
+                        && usize::from(bone) < self.layers[0].model.scene.bone_names.len());
+                "invalid stage scenery fading" =>
+                    layer.minimum_alpha.is_none() || self.fade_step > 0;
+                "missing or invalid stage animation rate" =>
+                    layer
+                        .animation_rate
+                        .is_none_or(|rate| layer.model.animation.is_some()
+                            && rate.is_finite()
+                            && rate >= 0.);
+            }
             let mut textures = BTreeSet::new();
             for animation in &layer.texture_animations {
-                ensure!(
-                    textures.insert(animation.texture) && animation.interval > 0,
-                    "invalid stage texture animation target or interval"
-                );
-                ensure!(
-                    match animation.motion {
-                        TextureMotion::Scroll { velocity } =>
-                            velocity.iter().all(|v| v.is_finite()),
-                        TextureMotion::Atlas { frames } => frames > 0,
-                    },
-                    "invalid stage texture motion"
-                );
+                requirements! {
+                    "invalid stage texture animation target or interval" =>
+                        textures.insert(animation.texture), animation.interval > 0;
+                    "invalid stage texture motion" =>
+                        match animation.motion {
+                            TextureMotion::Scroll { velocity } =>
+                                velocity.iter().all(|v| v.is_finite()),
+                            TextureMotion::Atlas { frames } => frames > 0,
+                        };
+                }
             }
             let layer = &layer.model;
             let scene = &layer.scene;
-            ensure!(
-                scene.autoplay == layer.animation.is_some()
-                    && scene.texture_animations.is_empty()
-                    && layer.attached_to.is_none()
-                    && layer.uv_offsets.is_empty()
-                    && !scene.secondary_motion.has_active_chains(),
-                "unsupported animated battle stage layer {slot}"
-            );
-            ensure!(
-                scene.translation.iter().all(|v| v.is_finite())
-                    && scene.materials.iter().all(|m| m
+            requirements! {
+                "unsupported animated battle stage layer {slot}" =>
+                    scene.autoplay == layer.animation.is_some(),
+                    scene.texture_animations.is_empty(),
+                    layer.attached_to.is_none(), layer.uv_offsets.is_empty(),
+                    !scene.secondary_motion.has_active_chains();
+                "invalid battle stage layer {slot}" =>
+                    scene.translation.iter().all(|v| v.is_finite()),
+                    scene.materials.iter().all(|m| m
                         .color
                         .iter()
                         .chain(&m.multiply)
-                        .all(|b| b.texture < scene.textures.len())),
-                "invalid battle stage layer {slot}"
-            );
+                        .all(|b| b.texture < scene.textures.len()));
+            }
             layer.selected_clip()?;
-            ensure!(
-                scene.clips.len() == usize::from(layer.animation.is_some()),
-                "unexpected stage animation clips"
+            requirements!("unexpected stage animation clips" =>
+                scene.clips.len() == usize::from(layer.animation.is_some())
             );
             for clip in &scene.clips {
                 crate::animation::validate_reference(&clip.motion)?;

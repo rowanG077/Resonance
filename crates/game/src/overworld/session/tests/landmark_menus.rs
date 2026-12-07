@@ -1,9 +1,5 @@
 use super::*;
-use crate::{
-    menu::script::Catalog,
-    overworld::{Prepared, package, scripts::Programs},
-};
-use resonance_content::{overworld::landmarks::LocationEvent, preparation, prepared::Files};
+use resonance_content::{preparation, prepared::Files};
 use resonance_events::Outcome;
 use std::fs;
 
@@ -55,7 +51,7 @@ fn landmark_session(details: &str, direction: u8) -> Result<Session> {
         Ok(())
     })?;
     let initial = start_in(landmarks, &library)?;
-    let package = package::test_prepared(&initial.assets)?;
+    let package = initial.assets.prepared.clone();
     let mut snapshot = library.metadata_snapshot()?;
     let mut sources = resonance_script_content::modules();
     sources.extend(preparation::scripts(&mut snapshot, &|| false)?);
@@ -68,46 +64,44 @@ fn landmark_session(details: &str, direction: u8) -> Result<Session> {
     let definition = package.definition;
     let programs = Programs::prepare((*package.program).clone(), &definition.landmarks, &sources)?;
     let prepared = Prepared::with_scripts(definition, files, package.resources, programs, catalog)?;
-    let persistent = initial.events.persistent_state()?;
-    let assets = prepared.assets(initial.assets.world, &persistent)?;
-    let mut scene = Session::enter(assets, state(Mount::Foot), persistent, Default::default())?;
+    let mut scene = initial.entered(&prepared)?;
     scene.start_event(Contact {
         key: location(1),
         direction,
         blocked: false,
     })?;
-    scene.step(Input::default())?;
+    scene.idle()?;
     Ok(scene)
 }
 
 #[test]
 fn landmark_receives_its_typed_reply_only_on_the_next_event_tick() -> Result<()> {
     let mut scene = landmark_session(DETAILS, 3)?;
-    scene.step(Input::default())?;
-    let operation = scene.menus.caller.as_ref().unwrap().operation.clone();
+    scene.idle()?;
+    let operation = scene.caller.as_ref().unwrap().operation.clone();
     assert!(!scene.menu.as_ref().unwrap().at_save_point);
     assert!(scene.checkpoint().is_err());
-    let prepared = package::test_prepared(&scene.assets)?;
+    let prepared = scene.assets.prepared.clone();
     assert!(scene.change_language(&prepared).is_err());
 
-    let mut cancelled = scene.fork_for_prediction(&mut Default::default());
-    cancelled.menus.caller.as_ref().unwrap().operation.cancel();
-    cancelled.step(Input::default())?;
+    let mut cancelled = scene.fork(&mut Default::default());
+    cancelled.caller.as_ref().unwrap().operation.cancel();
+    cancelled.idle()?;
     assert!(cancelled.menu.is_none() && cancelled.player_has_control());
-    cancelled.step(Input::default())?;
-    assert!(!cancelled.events.world.event_flags.contains(&42));
+    cancelled.idle()?;
+    assert!(!cancelled.world().event_flags.contains(&42));
 
     let tick = scene.events.tick();
-    let mut predicted = scene.fork_for_prediction(&mut Default::default());
+    let mut predicted = scene.fork(&mut Default::default());
     for world in [&mut predicted, &mut scene] {
         assert!(operation.is_pending());
-        world.step(Input::default())?;
-        assert!(world.menu.is_none() && world.menus.caller.is_none());
+        world.idle()?;
+        assert!(world.menu.is_none() && world.caller.is_none());
         assert_eq!(world.events.tick(), tick);
         assert!(!world.player_has_control());
-        assert!(!world.events.world.event_flags.contains(&42));
-        world.step(Input::default())?;
-        assert!(world.events.world.event_flags.contains(&42));
+        assert!(!world.world().event_flags.contains(&42));
+        world.idle()?;
+        assert!(world.world().event_flags.contains(&42));
         assert!(world.player_has_control());
     }
     assert_eq!(operation.progress().outcome, Some(Outcome::Completed(None)));
@@ -117,32 +111,30 @@ fn landmark_receives_its_typed_reply_only_on_the_next_event_tick() -> Result<()>
 #[test]
 fn landmark_menu_faults_retire_the_task_without_choosing_zero() -> Result<()> {
     let mut scene = landmark_session(DETAILS, 0)?;
-    let mut missing = scene.fork_for_prediction(&mut Default::default());
-    Arc::make_mut(&mut missing.assets).menu_scripts = Some(Default::default());
-    assert!(missing.step(Input::default()).is_err());
+    let mut missing = scene.fork(&mut Default::default());
+    missing.menu_scripts(Default::default());
+    assert!(missing.idle().is_err());
     assert!(missing.player_has_control());
 
-    scene.step(Input::default())?;
-    let operation = scene.menus.caller.as_ref().unwrap().operation.clone();
-    let mut broken = scene.fork_for_prediction(&mut Default::default());
+    scene.idle()?;
+    let operation = scene.caller.as_ref().unwrap().operation.clone();
+    let mut broken = scene.fork(&mut Default::default());
     broken.menu.as_mut().unwrap().recover_render_failure();
-    broken.step(Input::default())?;
+    broken.idle()?;
     assert!(broken.menu.is_none() && broken.player_has_control());
     assert!(operation.is_pending());
-    let mut prediction = scene.fork_for_prediction(&mut Default::default());
-    assert!(
-        resonance_content::diagnostics::speculative(|| prediction.step(Input::default())).is_err()
-    );
+    let mut prediction = scene.fork(&mut Default::default());
+    assert!(resonance_content::diagnostics::speculative(|| prediction.idle()).is_err());
     assert!(prediction.menu.is_none() && prediction.player_has_control());
     assert!(operation.is_pending());
-    assert!(!scene.assets.files.diagnostics().has_errors());
-    scene.step(Input::default())?;
+    assert!(!scene.assets.menu.files.diagnostics().has_errors());
+    scene.idle()?;
     assert!(scene.menu.is_none() && scene.player_has_control());
-    assert!(scene.assets.files.diagnostics().has_errors());
+    assert!(scene.assets.menu.files.diagnostics().has_errors());
     assert_eq!(operation.progress().outcome, Some(Outcome::Cancelled));
-    scene.step(Input::default())?;
-    assert!(!scene.events.world.event_flags.contains(&0));
-    assert!(scene.events.world.menu_request.is_none());
+    scene.idle()?;
+    assert!(!scene.world().event_flags.contains(&0));
+    assert!(scene.world().menu_request.is_none());
     Ok(())
 }
 

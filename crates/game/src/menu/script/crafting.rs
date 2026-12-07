@@ -24,34 +24,33 @@ impl<'a> ServiceView<'a> {
 }
 
 menu_reads! {
-    crafting::recipe(row) => |h| {
-        let (resources, recipe, status) = h.service_view()?.crafting_recipe(row)?;
-        let item = resources.data.item_ui_handle(&recipe.result).script()?;
+    crafting::recipe(row) =>
+        |(resources, recipe, status) = service_view().crafting_recipe(row)| {
+        let item = resources.session.rules.item_ui_handle(&recipe.result).script()?;
     } -> Recipe {
         result = item,
         ingredients = number(recipe.ingredients.len())?,
         status: RESULT = status as i32,
     };
-    crafting::ingredient(row, index: usize) => |h| {
-        let (resources, recipe, _) = h.service_view()?.crafting_recipe(row)?;
+    crafting::ingredient(row, index: usize) =>
+        |(resources, recipe, _) = service_view().crafting_recipe(row)| {
         let (key, &count) = recipe.ingredients.iter().nth(index)
             .ok_or("unknown crafting ingredient")?;
-        let id = resources.data.item_ui_handle(key).script()?;
+        let id = resources.session.rules.item_ui_handle(key).script()?;
     } -> Ingredient {
         id, required = count,
     };
 }
 
 menu_api! {
-    crafting::craft(row) -> RESULT => |h| {
-        h.require_writable()?;
+    crafting::craft(row) -> RESULT => |h = writable()| {
         let (_, _, status) = h.service_view()?.crafting_recipe(row)?;
         reject!(
-            matches!(h.menu.scripts.field_request, Request::Craft(_)),
+            matches!(h.effects.order, Request::Craft(_)),
             "multiple crafting requests in one tick"
         );
         if status == Check::Ready {
-            h.menu.scripts.field_request = Request::Craft(row as usize);
+            h.effects.order = Request::Craft(row as usize);
         }
         status as i32
     };

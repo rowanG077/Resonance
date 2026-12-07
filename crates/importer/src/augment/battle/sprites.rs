@@ -68,7 +68,7 @@ impl Sprite {
             .iter()
             .position(|key| key == name)
             .with_context(|| format!("missing particle {name}"))?;
-        let declaration = &mut bank.templates[index];
+        let declaration = &mut bank.actors[index];
         let ParticleTexture::Atlas {
             slot, palette_set, ..
         } = declaration.particle_visual()?.texture
@@ -76,7 +76,7 @@ impl Sprite {
             bail!("missing atlas for {name}")
         };
         let target = &mut declaration.template_mut()?.state;
-        let textures = &mut bank.artwork.as_mut().context("missing artwork")?.textures;
+        let textures = &mut bank.art.as_mut().context("missing artwork")?.textures;
         let atlas = textures
             .get(&slot)
             .and_then(|layers| layers.first())
@@ -107,14 +107,10 @@ impl Sprite {
             Ok(world_texture::tpl_pixels(tpl, index, offset, tail, false)?.remove(0))
         };
         let rgb = layer(0)?;
-        let alpha = layer(1)?;
-        ensure!(
-            rgb.width == alpha.width
-                && rgb.height == alpha.height
-                && left + cols <= rgb.width
+        native!(alpha = layer(1)? =>
+            rgb.width == alpha.width && rgb.height == alpha.height && left + cols <= rgb.width
                 && top + rows <= rgb.height,
-            "sprite {name} exceeds atlas"
-        );
+            "sprite {name} exceeds atlas");
         let mut pixels = Vec::new();
         for row in top..top + rows {
             for col in left..left + cols {

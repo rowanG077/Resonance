@@ -15,7 +15,7 @@ pub(super) fn cook(source: &Source, output: &Path, models: &document::ModelMappi
             "npc_all_b359_OBJ000.TOMDLB_D",
         ),
         (
-            actors.native_models.target(LOCAL_MODEL_RESOURCES.start)?,
+            actors.local_target(LOCAL_MODEL_RESOURCES.start)?,
             "ela_d05_b000_OBJ000.TOMDLB_D",
         ),
     ] {
@@ -26,9 +26,8 @@ pub(super) fn cook(source: &Source, output: &Path, models: &document::ModelMappi
         let [material] = part.materials.as_mut_slice() else {
             bail!("unexpected feather materials in {key}");
         };
-        ensure!(
-            part.textures.len() == 1 && material.multiply.is_none(),
-            "unexpected feather stages in {key}"
+        requirements!("unexpected feather stages in {key}" =>
+            part.textures.len() == 1, material.multiply.is_none()
         );
         // The feather controller scrolls texture 1 on all three passes.
         let mut binding = material.color.clone().context("missing feather sampler")?;
@@ -48,10 +47,7 @@ fn sparkle_mask(source: &Source) -> Result<Vec<u8>> {
     // Blue Sparkle Wings repeats the motif in red. Map its 24–255 range
     // to the original mask's 126–255 opacity, leaving feather RGB untouched.
     let mut image = ui_images::read(source, "NPC_ALL_B357_PIC000_PIC000.totexb_d")?;
-    ensure!(
-        image.dimensions() == (64, 64),
-        "unexpected wing sparkle sheet"
-    );
+    requirements!("unexpected wing sparkle sheet" => image.dimensions() == (64, 64));
     for pixel in image.pixels_mut() {
         let intensity = f32::from(pixel[0].saturating_sub(24)) / 231.;
         *pixel = image::Rgba([255, 255, 255, 126 + (intensity * 129.).round() as u8]);

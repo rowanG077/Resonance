@@ -1,6 +1,6 @@
 use super::cases::Combat;
 use super::*;
-use crate::{Control, HitProtection, ProtectionMode, Side, tests::actor};
+use crate::{Control, HitProtection, ProtectionMode, Side};
 
 fn armored() -> Combat {
     let mut c = Combat::stunning(8);
@@ -25,8 +25,7 @@ fn item_armor_blocks_reaction_and_stun_while_preserving_damage() {
         assert_eq!(hit.protection, HitProtection::Armored);
         assert_eq!(hit.guard, GuardResult::None);
         assert!(!c.target.guard.active);
-        assert!(c.respond(hit, &actor(Side::Enemy), c.incoming).is_none());
-        c.expect_no_stun(hit);
+        c.expect_no_response(hit, Side::Enemy);
         assert_eq!(c.target.reaction, before);
         assert_eq!(c.target.movement, movement);
     }

@@ -26,7 +26,7 @@ fn complete_bank_resets_name_storage_slots_and_preserve_every_call_and_width() {
             ])
             .omits(&["StairTransferPending"]);
         result.occurrences("native::clear_event_bit(", 50);
-        assert_eq!(result.identities.len(), 50);
+        result.total(50);
         for (slot, id) in result.ids().enumerate() {
             assert_eq!(id.native, "bank_reset::clear_event_bit");
             assert_eq!(id.parameter, format!("bit[{slot}]"));
@@ -48,10 +48,7 @@ fn flag_slot_is_a_checked_single_literal_constructor() {
          result = u16(flag_slot(1700, 49)); result = s32(flag_slot(1800, 0));",
     );
     let literal = source("native::clear_event_bit(153); result = u16(1749); result = s32(1800);");
-    assert_eq!(
-        scenario::compile("slot", &annotated, definitions()).unwrap(),
-        scenario::compile("slot", &literal, definitions()).unwrap()
-    );
+    assert_eq!(assemble("slot", &annotated), assemble("slot", &literal));
     reject_expressions(&[
         "flag_slot(-1, 0)",
         "flag_slot(150, -1)",
@@ -82,10 +79,10 @@ fn incomplete_or_interrupted_clears_do_not_establish_whole_bank_resets() {
         ),
         bank_clear_body(623),
     ] {
-        let result = render_body(Unspecified, &body).omits(&["flag_slot("]);
-        assert!(!result.ids().any(|id| id.native.starts_with("bank_reset::")));
+        let result = render_plain(&body).omits(&["flag_slot("]);
+        result.matching(0, |id| id.native.starts_with("bank_reset::"));
     }
-    render_body(Unspecified, &format!("goto reset; reset: {full}")).shows(&["flag_slot("]);
+    render_plain(&format!("goto reset; reset: {full}")).shows(&["flag_slot("]);
 }
 
 #[test]
@@ -330,7 +327,7 @@ fn scoped_indexed_flag_families_keep_field_context_and_arithmetic() {
             );
         } else {
             assert!(uses.is_empty());
-            assert!(!result.source.contains("BlockTransferPending"));
+            result.occurrences("BlockTransferPending", 0);
         }
     }
 }
@@ -355,16 +352,10 @@ fn bound_before_is_one_constant_push_with_checked_signed_arithmetic() {
         result = 2147483646;
         result = (500 + 499);",
     );
-    let bytes = scenario::compile("bounds", &text, definitions()).unwrap();
-    assert_eq!(
-        bytes,
-        scenario::compile("reference", &reference, definitions()).unwrap()
-    );
+    let bytes = assemble("bounds", &text);
+    assert_eq!(bytes, assemble("reference", &reference));
     let formatted = symphonia_script_compiler::format("bounds", &text).unwrap();
-    assert_eq!(
-        scenario::compile("bounds", &formatted, definitions()).unwrap(),
-        bytes
-    );
+    assert_eq!(assemble("bounds", &formatted), bytes);
     reject_expressions(&[
         "bound_before(-2147483648)",
         "bound_before(2147483648)",
@@ -379,7 +370,7 @@ fn bound_before_is_one_constant_push_with_checked_signed_arithmetic() {
 
 #[test]
 fn bound_before_names_only_stage_upper_bounds_and_preserves_snapshot_reads() {
-    let result = render_body(Unspecified, "result = (globals[story::GlobalId::Story] <= s32(12802999));
+    let result = render_plain("result = (globals[story::GlobalId::Story] <= s32(12802999));
         result = (12802999 >= globals[story::GlobalId::Story]);
         result = (globals[story::GlobalId::Story] < 12802999);
         result = (globals[story::GlobalId::Story] == 12802999);
@@ -402,11 +393,7 @@ fn bound_before_names_only_stage_upper_bounds_and_preserves_snapshot_reads() {
             "ColetteAngelProgress] <= 12802999",
             "ColetteAngelProgress] <= story::ColetteAngelStage::VoicelessEligibilityLowerBound",
         ]);
-    assert!(
-        result
-            .ids()
-            .any(|id| id.native == "memory::snapshot32" && id.value == 12802999 && id.symbolic)
-    );
+    result.any(|id| id.native == "memory::snapshot32" && id.value == 12802999 && id.symbolic);
 }
 
 #[test]

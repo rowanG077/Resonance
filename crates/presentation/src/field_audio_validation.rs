@@ -168,7 +168,7 @@ impl Playback {
     }
 
     #[cfg(test)]
-    pub(crate) fn next_output_sample(&mut self) -> Option<f32> {
+    pub(crate) fn next_output_frame(&mut self) -> Option<[f32; 2]> {
         self.frames.next()
     }
 
@@ -191,49 +191,46 @@ mod tests {
     use resonance_events::AudioCommand;
     use std::sync::atomic::Ordering;
 
-    #[test]
-    fn finish_consumes_queued_long_voice_and_retires_music_and_effects() -> Result<()> {
-        let mut assets = Assets::silent(Diagnostics::new(true));
-        assets.voice_gains.fill(1.);
-        let length = RATE as usize * 12;
-        test_insert_voice(&mut assets, 7, recorded_voice(vec![12000; length], 1));
-        test_insert_music(&mut assets, 0, test_music(), None);
-        test_insert_sound(&mut assets, 1, test_score());
-        let mut playback = Playback::with_assets(Arc::new(assets));
-        // Admit at a non-block boundary so queued playback must reach the mixer.
-        playback.drain(1)?;
-        let (voice, complete) = tracked_voice(7);
-        for command in [play(0), test_sound(1, Some(0)), voice] {
-            playback.control.send(command)?;
+    resonance_content::scenarios! {
+        setup { let mut assets = Assets::silent(Diagnostics::new(true)); }
+        finish_consumes_queued_long_voice_and_retires_music_and_effects {
+            assets.voice_gains.fill(1.);
+            let length = RATE as usize * 12;
+            assets.add_voice(7, recorded_voice(vec![12000; length], 1));
+            assets.add_music(0, test_music(), None);
+            assets.add_sound(1, test_score());
+            let mut playback = Playback::with_assets(Arc::new(assets));
+            // Admit at a non-block boundary so queued playback must reach the mixer.
+            playback.drain(1)?;
+            let (voice, complete) = tracked_voice(7);
+            for command in [play(0), test_sound(1, Some(0)), voice] {
+                playback.control.send(command)?;
+            }
+            playback.finish()?;
+            assert!(complete.load(Ordering::Acquire));
+            assert!(playback.frames.voice.is_none());
+            assert!(playback.frames.music.is_none() && playback.frames.sounds.is_empty());
+            assert!(playback.frames.frame >= length as u64);
+            assert!(playback.frames.frame < length as u64 + u64::from(RATE));
+            assert!(playback.peak > 0.);
         }
-        playback.finish()?;
-        assert!(complete.load(Ordering::Acquire));
-        assert!(playback.frames.voice.is_none());
-        assert!(playback.frames.music.is_none() && playback.frames.sounds.is_empty());
-        assert!(playback.frames.frame >= length as u64);
-        assert!(playback.frames.frame < length as u64 + u64::from(RATE));
-        assert!(playback.peak > 0.);
-        Ok(())
-    }
 
-    #[test]
-    fn finish_renders_delayed_reverb_after_sources_are_gone() -> Result<()> {
-        let mut assets = Assets::silent(Diagnostics::new(true));
-        assets.reverbs = [[0.7, 1., 0.05, 0.6, 0.1]; 2];
-        let mut playback = Playback::with_assets(Arc::new(assets));
-        playback
-            .frames
-            .synth
-            .release([[0; 2], [100000, -100000], [0; 2]], 0);
-        assert!(playback.frames.sounds.is_empty() && playback.frames.voice.is_none());
-        playback.finish()?;
-        assert!(
-            playback.peak > 0.,
-            "queued auxiliary return was never rendered"
-        );
-        assert!(playback.frames.studio.is_silent());
-        assert_eq!(playback.frames.frame()?.unwrap(), [0.; 2]);
-        Ok(())
+        finish_renders_delayed_reverb_after_sources_are_gone {
+            assets.reverbs = [[0.7, 1., 0.05, 0.6, 0.1]; 2];
+            let mut playback = Playback::with_assets(Arc::new(assets));
+            playback
+                .frames
+                .synth
+                .release([[0; 2], [100000, -100000], [0; 2]], 0);
+            assert!(playback.frames.sounds.is_empty() && playback.frames.voice.is_none());
+            playback.finish()?;
+            assert!(
+                playback.peak > 0.,
+                "queued auxiliary return was never rendered"
+            );
+            assert!(playback.frames.studio.is_silent());
+            assert_eq!(playback.frames.frame()?.unwrap(), [0.; 2]);
+        }
     }
 
     #[test]

@@ -23,8 +23,9 @@ windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 
 [features]
 media-export = ["resonance-formats/flac-encode"]
-test-support = []
+test-support = ["symphonia-script/test-support"]
 
 [dev-dependencies]
+symphonia-script = { workspace = true, features = ["test-support"] }
 resonance-formats = { workspace = true, features = ["flac-encode"] }
 tempfile = "3"

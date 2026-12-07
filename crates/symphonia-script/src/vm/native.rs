@@ -221,12 +221,12 @@ impl<H> AuthoredBindings<H> {
             self.next_free < self.entries.len(),
             "native binding table is full"
         );
-        NativeDeclaration {
-            name,
-            opcode: self.next_free as u16,
-            parameters,
-            result,
-            suspends,
+        let declaration =
+            NativeDeclaration::function(name, self.next_free as u16, parameters, result);
+        if suspends {
+            declaration.suspending()
+        } else {
+            declaration
         }
     }
 
@@ -335,25 +335,12 @@ pub trait Host: Sized {
         Err("typed screen calls are unavailable".into())
     }
     /// Admit a child of the currently running task. The host owns scheduling.
-    fn spawn(&mut self, _function: u16, _arguments: &[i32]) -> Result<i32, String> {
+    fn spawn_values(&mut self, _function: u16, _arguments: &[NativeValue]) -> Result<i32, String> {
         Err("this host does not support child tasks".into())
     }
-    fn spawn_values(&mut self, function: u16, arguments: &[NativeValue]) -> Result<i32, String> {
-        self.spawn(
-            function,
-            &arguments
-                .iter()
-                .map(NativeValue::as_scalar)
-                .collect::<Result<Vec<_>, _>>()?,
-        )
-    }
     /// Consume a completed owned child, or report a pending join. Completion
-    /// later reaches the same VM through `complete_task`.
-    fn join(&mut self, _handle: i32) -> Result<Option<Vec<i32>>, String> {
+    /// later reaches the same VM through `complete_task_values`.
+    fn join_values(&mut self, _handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
         Err("this host does not support child task joins".into())
-    }
-    fn join_values(&mut self, handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
-        self.join(handle)
-            .map(|values| values.map(|values| values.into_iter().map(NativeValue::from).collect()))
     }
 }

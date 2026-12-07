@@ -33,10 +33,7 @@ use anyhow::{Context as ContextExt, Result};
 #[cfg(test)]
 use bevy::render::render_resource::TextureFormat;
 use bevy::{
-    camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
-    prelude::*,
-    render::render_resource::TextureUsages,
-    window::ExitCondition,
+    camera::RenderTarget, prelude::*, render::render_resource::TextureUsages, window::ExitCondition,
 };
 use resonance_content::{HEIGHT, TitleAssets, WIDTH};
 use resonance_game::clock::PresentationClock;
@@ -92,7 +89,6 @@ pub use field_audio::record_field_audio;
 mod field_audit;
 mod field_events;
 pub use field_events::check_field_events;
-mod field_capture;
 mod field_dissolve;
 mod field_effects;
 mod field_model_particles;
@@ -125,16 +121,13 @@ pub use overworld::{Probe as OverworldProbe, capture_overworld};
 mod saves;
 pub use saves::{
     CheckpointRecordingOptions, CheckpointReplay, SaveOptions, prepare_checkpoint_fixture,
-    prepare_overworld_test_fixture, record_battle, record_checkpoint, record_checkpoint_window,
-    record_new_game, run_menu_probe, run_overworld_field_probe, run_title_load_probe,
+    prepare_overworld_test_fixture, run_menu_probe, run_overworld_field_probe,
+    run_title_load_probe,
 };
 mod new_game_capture;
 mod performance;
 mod secondary_motion;
-pub use performance::{
-    PerformanceOptions, ScenarioBenchmark, run_frame_benchmark, run_movie_probe,
-    run_offscreen_benchmark, run_offscreen_title, run_window_benchmark, run_window_probe,
-};
+pub use performance::{PerformanceOptions, PerformanceProbe, run_movie_probe};
 mod playthrough;
 mod scene;
 mod screenshot;
@@ -191,6 +184,17 @@ impl RunOptions {
         }
     }
 
+    fn scenario(root: &std::path::Path, saves: SaveOptions, capture: Option<PathBuf>) -> Self {
+        Self {
+            reveal: saves.load.is_none(),
+            saves,
+            capture,
+            skip_intro: true,
+            record_title_ticks: 0,
+            ..Self::probe(root)
+        }
+    }
+
     fn headless(&self) -> bool {
         self.capture.is_some() || self.record_playthrough.is_some()
     }
@@ -213,31 +217,38 @@ struct Clock(PresentationClock);
 struct TitleActive;
 #[derive(Resource)]
 struct Events(resonance_events::EventRuntime);
-#[derive(Resource)]
+
+/// Immutable slot order from the authored artwork. The paint program and the
+/// render entities reference this same table even after language replacement.
+#[derive(Resource, Default)]
 struct Art {
-    manifest: TitleAssets,
-    images: Vec<TitleImage>,
-}
-#[derive(Clone, Default)]
-struct TitleImage {
-    handle: Handle<Image>,
-    size: [u32; 2],
+    slots: Vec<resonance_game::menu::script::paint::query::TitleSlot>,
+    images: Vec<Handle<Image>>,
 }
 #[derive(Component)]
-struct TitleQuad {
-    index: usize,
-    row: Option<usize>,
-    selected_index: Option<usize>,
-    top: f32,
-}
+struct TitleQuad(usize);
 
 impl Art {
-    fn textures(
-        manifest: &TitleAssets,
-    ) -> impl Iterator<Item = &resonance_content::font::UiTexture> {
-        manifest
-            .iter()
-            .flat_map(|art| std::iter::once(&art.image).chain(art.selected_image.iter()))
+    fn new(manifest: &TitleAssets, images: Vec<Handle<Image>>) -> Self {
+        use resonance_game::menu::script::paint::query::TitleSlot;
+        let mut index = 0;
+        let mut slots = Vec::with_capacity(manifest.len());
+        for art in manifest {
+            let selected = index + i32::from(art.selected_image.is_some());
+            slots.push(TitleSlot {
+                count: manifest.len() as i32,
+                row: art.choice.map_or(-1, |choice| choice.row() as i32),
+                top: art.top,
+                images: [index, selected],
+                sizes: [
+                    &art.image,
+                    art.selected_image.as_ref().unwrap_or(&art.image),
+                ]
+                .map(|texture| [texture.width as f32, texture.height as f32]),
+            });
+            index = selected + 1;
+        }
+        Self { slots, images }
     }
 
     fn quads(
@@ -245,27 +256,21 @@ impl Art {
         mesh: Handle<Mesh>,
         text: &mut Assets<TitleText>,
     ) -> Vec<(Mesh2d, MeshMaterial2d<TitleText>, Transform, TitleQuad)> {
-        let mut quads = Vec::with_capacity(self.manifest.len());
-        let mut index = 0;
-        for artwork in &self.manifest {
-            let selected_index = artwork.selected_image.as_ref().map(|_| index + 1);
-            quads.push((
-                Mesh2d(mesh.clone()),
-                MeshMaterial2d(text.add(TitleText {
-                    source: self.images[index].handle.clone(),
-                    opacity_pulse: Vec4::ZERO,
-                })),
-                Transform::from_xyz(0., 0., 1.),
-                TitleQuad {
-                    index,
-                    row: artwork.choice.map(|choice| choice.row()),
-                    selected_index,
-                    top: artwork.top,
-                },
-            ));
-            index += 1 + usize::from(selected_index.is_some());
-        }
-        quads
+        self.slots
+            .iter()
+            .enumerate()
+            .map(|(index, slot)| {
+                (
+                    Mesh2d(mesh.clone()),
+                    MeshMaterial2d(text.add(TitleText {
+                        source: self.images[slot.images[0] as usize].clone(),
+                        opacity_pulse: Vec4::ZERO,
+                    })),
+                    Transform::from_xyz(0., 0., 1.),
+                    TitleQuad(index),
+                )
+            })
+            .collect()
     }
 }
 
@@ -320,15 +325,7 @@ impl PendingInput {
     }
 }
 
-pub fn run(options: RunOptions) -> Result<()> {
-    run_with_performance(options, PerformanceOptions::default())
-}
-
-pub fn run_with_performance(options: RunOptions, performance: PerformanceOptions) -> Result<()> {
-    run_with_display(options, performance, None)
-}
-
-pub fn run_with_display(
+pub fn run(
     options: RunOptions,
     performance: PerformanceOptions,
     resolution: Option<Resolution>,
@@ -363,6 +360,25 @@ pub fn run_with_display(
         }
     };
     failures.finish(result)
+}
+
+/// Drive asynchronous plugin initialization before starting a manual frame loop.
+fn finish_plugins(
+    app: &mut App,
+    seconds: u64,
+    timeout: &str,
+    configure: impl FnOnce(&mut App),
+) -> Result<()> {
+    let began = Instant::now();
+    while app.plugins_state() == bevy::app::PluginsState::Adding {
+        anyhow::ensure!(began.elapsed().as_secs() < seconds, "{timeout}");
+        bevy::tasks::tick_global_task_pools_on_main_thread();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    configure(app);
+    app.finish();
+    app.cleanup();
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -692,8 +708,7 @@ fn setup(
 fn setup_title(
     mut commands: Commands,
     server: Res<AssetServer>,
-    mut art: ResMut<Art>,
-    scene: Res<title_field::Scene>,
+    mut scene: ResMut<title_field::Scene>,
     events: Res<Events>,
     mut images: ResMut<Assets<Image>>,
     mut field: ResMut<FieldAssets>,
@@ -707,29 +722,40 @@ fn setup_title(
     let source = targets.source.clone();
     let size = display.0;
     targets.spawn_overlay(&mut commands, -3);
-    movie::setup(
+    let quad = meshes.add(Rectangle::new(1., 1.));
+    let mut artwork = |source, opacity_pulse| {
+        (
+            Mesh2d(quad.clone()),
+            MeshMaterial2d(text.add(TitleText {
+                source,
+                opacity_pulse,
+            })),
+        )
+    };
+    let (image, scale) = movie.surface(&mut images, size);
+    targets.intro(
         &mut commands,
-        &mut images,
-        &mut meshes,
-        &mut text,
-        &mut movie,
-        source.clone(),
-        size,
+        3,
+        false,
+        (movie::MovieSurface, artwork(image, Vec4::X), scale),
+        movie::MovieCamera,
     );
-    boot::setup(
-        &mut commands,
-        &server,
-        &mut meshes,
-        &mut text,
-        &mut boot,
-        source.clone(),
-    );
-    art.images = Art::textures(&art.manifest)
-        .map(|image| TitleImage {
-            handle: server.load(image.path.clone()),
-            size: [image.width, image.height],
-        })
+    if let Some(image) = boot.load(&server) {
+        targets.intro(
+            &mut commands,
+            4,
+            true,
+            (boot::LogoQuad, artwork(image, Vec4::ZERO)),
+            boot::BootCamera,
+        );
+    }
+    let manifest = std::mem::take(&mut scene.art);
+    let handles = manifest
+        .iter()
+        .flat_map(|art| art.images())
+        .map(|path| server.load(path.to_owned()))
         .collect();
+    let art = Art::new(&manifest, handles);
     commands.spawn((
         Camera3d {
             depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT
@@ -747,8 +773,8 @@ fn setup_title(
         FieldCamera,
     ));
     field.load(&scene.assets, &events.0, &server, &mut commands);
-    let quad = meshes.add(Rectangle::new(1., 1.));
     commands.spawn_batch(art.quads(quad, &mut text));
+    commands.insert_resource(art);
 }
 
 #[allow(clippy::too_many_arguments)] // Readiness, movie handoff, and audio asset ownership.
@@ -846,12 +872,9 @@ fn gather_input(
     use input::PhysicalState;
     use resonance_content::input::StandardAction::*;
     let map = input::active_keymap(None, None, preferences.as_deref());
-    let mut physical = PhysicalState::keyboard(&input);
-    for pad in &gamepads {
-        physical.merge(&PhysicalState::gamepad(pad));
-    }
+    let physical = PhysicalState::devices(&input, &gamepads);
     let sample = |test: fn(&PhysicalState, &_, _) -> bool| {
-        let active = |a, b| test(&physical, &map, a) || test(&physical, &map, b);
+        let active = |a, b| test(&physical, map, a) || test(&physical, map, b);
         let up = active(MoveUp, OrderUp);
         let down = active(MoveDown, OrderCancel);
         let accept = active(Confirm, Start);

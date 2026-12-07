@@ -17,11 +17,12 @@ pub(crate) fn localized(
     stage: &Path,
     font: &BitmapFont,
 ) -> Result<()> {
+    let bindings: NativeBindings<movie::Definition> = english.load(movie::BINDINGS)?;
     for id in CAPTIONED {
-        let key: movie::Key = authoring::native_key(english, movie::BINDINGS, id)?;
-        let mut movie: movie::Definition = english.entry(&key)?;
+        let key = bindings.target(id)?;
+        let mut movie = english.entry(key)?;
         movie.subtitles = Some(dialogue::subtitles(source, font, id)?);
-        stage.publish(&key, &movie)?;
+        stage.publish(key, &movie)?;
     }
     Ok(())
 }
@@ -141,11 +142,9 @@ fn split(mut input: impl BufRead, mut video: impl Write) -> Result<Tracks> {
         // USM lengths and offsets exclude the eight-byte chunk prefix.
         let size = u32::from_be_bytes(header[4..8].try_into()?) as usize;
         let start = usize::from(u16::from_be_bytes(header[8..10].try_into()?));
-        let padding = usize::from(u16::from_be_bytes(header[10..12].try_into()?));
-        ensure!(
+        native!(padding = usize::from(u16::from_be_bytes(header[10..12].try_into()?)) =>
             start >= 24 && start + padding <= size && size <= 16 * 1024 * 1024,
-            "invalid USM chunk"
-        );
+            "invalid USM chunk");
         packet.resize(size - 24, 0);
         input.read_exact(&mut packet)?;
         let payload = &packet[start - 24..size - 24 - padding];
@@ -169,18 +168,16 @@ fn split(mut input: impl BufRead, mut video: impl Write) -> Result<Tracks> {
                     1 => &mut tracks.japanese,
                     channel => bail!("unknown USM soundtrack {channel}"),
                 };
-                ensure!(
-                    track.len() + payload.len() <= 64 * 1024 * 1024,
-                    "oversized USM soundtrack"
+                requirements!("oversized USM soundtrack" =>
+                    track.len() + payload.len() <= 64 * 1024 * 1024
                 );
                 track.extend_from_slice(payload);
             }
             _ => {}
         }
     }
-    ensure!(
-        video_end && tracks.pictures != 0 && !tracks.audio.is_empty(),
-        "incomplete USM movie"
+    requirements!("incomplete USM movie" =>
+        video_end, tracks.pictures != 0, !tracks.audio.is_empty()
     );
     Ok(tracks)
 }

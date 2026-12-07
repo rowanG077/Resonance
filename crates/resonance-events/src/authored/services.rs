@@ -40,9 +40,11 @@ field_api! {
         DONE
     };
     #[suspends]
-    field::wait_ticks(duration: Type::Ticks) => |h, a, _| h.wait_ticks(a[0].as_scalar()? as u32);
+    field::wait_ticks(duration: Type::Ticks) => |h, a, _| {
+        h.wait_ticks(a[0].as_scalar()? as u32, "field wait clock overflow")
+    };
     #[suspends]
-    field::next_update() => |h, _, _| h.wait_ticks(1);
+    field::next_update() => |h, _, _| h.wait_ticks(1, "field wait clock overflow");
     #[suspends]
     field::notice(body: Type::Message) => |h, a, _| h.notice(a, 0);
     text::character(character: CHARACTER) -> Type::TextReference {
@@ -160,7 +162,7 @@ field_api! {
     };
     story::global(index: I32) -> I32 => |_, a, m| {
         let address = symphonia_script::scenario::global_address(i64::from(a[0].as_scalar()?)).ok_or("invalid story global index")?;
-        answer(m.read(address, symphonia_script::Width::S32).map_err(|e| e.to_string())?)
+        answer(m.read(address, symphonia_script::Width::S32).script()?)
     };
     story::named_flag(name: Type::String) -> Bool => |h, a, _| {
         let name = h.script_string(a[0].as_scalar()?)?;

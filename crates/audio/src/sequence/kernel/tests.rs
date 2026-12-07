@@ -6,14 +6,8 @@ use crate::data::{
 };
 use crate::fixtures::*;
 
-const MONOPHONIC: Note = Note {
-    priority: 9,
-    ..NOTE
-};
-const POLYPHONIC: Note = Note {
-    max_voices: 255,
-    ..MONOPHONIC
-};
+const MONOPHONIC: Note = NOTE.priority(9);
+const POLYPHONIC: Note = MONOPHONIC.polyphony(255);
 
 fn prepare(voice: &mut Voice<'_>, controls: &mut Controls) {
     let mut budget = crate::music_voice::INSTRUCTION_BUDGET;
@@ -47,7 +41,7 @@ fn event(tick: u32, channel: u8, kind: EventKind) -> Event {
 
 #[test]
 fn controller_operands_preserve_fraction_clamp_and_lfo_read_only_semantics() {
-    use crate::data::{Arithmetic, Controller::*, Operand, Variable::Controller as Register};
+    use crate::data::{Controller::*, Variable::Controller as Register};
     let cases = [
         (Paired(7), 7001, 7001),
         (Paired(10), 8193, 8193),
@@ -60,12 +54,7 @@ fn controller_operands_preserve_fraction_clamp_and_lfo_read_only_semantics() {
         .map(|(controller, value, _)| set(Register(controller), value))
         .to_vec();
     for (index, (controller, _, _)) in cases.into_iter().enumerate() {
-        commands.push(Calculate {
-            destination: Global(index as u8),
-            operation: Arithmetic::Add,
-            left: Register(controller),
-            right: Operand::Constant(0),
-        });
+        commands.push(copy_register(Global(index as u8), Register(controller)));
     }
     commands.push(End);
     let case = fixture(commands);
@@ -125,7 +114,7 @@ fn macro_mailboxes_deliver_every_message_in_order_and_wake_a_trap_once() {
 
 #[test]
 fn macro_arithmetic_saturates_signed_values_and_validates_registers_and_branches() {
-    use crate::data::{Arithmetic::*, Comparison, Operand};
+    use crate::data::{Arithmetic::*, Comparison};
     for (operation, left, right, expected) in [
         (Add, 32767, 1, 32767),
         (Add, -32768, -1, -32768),
@@ -141,19 +130,8 @@ fn macro_arithmetic_saturates_signed_values_and_validates_registers_and_branches
     }
     for command in [
         set(Global(16), 1),
-        Calculate {
-            destination: Local(0),
-            operation: Add,
-            left: Local(16),
-            right: Operand::Constant(0),
-        },
-        Branch {
-            comparison: Comparison::Less,
-            left: Local(0),
-            right: Local(1),
-            invert: true,
-            instruction: 1,
-        },
+        copy_register(Local(0), Local(16)),
+        Step::Branch(Comparison::Less, Local(0), Local(1), true, 1).build(),
     ] {
         assert!(
             fixture([command]).resources.validate().is_err(),
@@ -176,7 +154,7 @@ fn allocation_priority_ages_and_authored_updates_take_effect() {
     let deadline = crate::volume::frames_from_millis(10).unwrap().div_ceil(32) * 32;
     let initial_age = voice.allocation_priority().1;
     for frame in 0..=deadline {
-        crate::music_voice::test_frame(&mut voice, Controls::default()).unwrap();
+        voice.step().unwrap();
         if frame == 160 {
             assert!(voice.allocation_priority().1 < initial_age);
         }
@@ -198,7 +176,7 @@ fn age_periods_decay_monotonically_to_their_native_frame_endpoints() {
         let frames = crate::volume::frames_from_millis(u64::from(milliseconds)).unwrap();
         let mut previous = voice.allocation_priority().1;
         for frame in 0..frames.max(160) {
-            crate::music_voice::test_frame(&mut voice, Controls::default()).unwrap();
+            voice.step().unwrap();
             let age = voice.allocation_priority().1;
             assert!(age <= previous);
             if milliseconds == 0 {
@@ -304,12 +282,13 @@ fn sequence_pause_retires_notes_preserves_cursor_and_resumes_on_the_shared_clock
         .into();
     let loaded = case.load();
     let mut kernel = Kernel::new(&loaded, false, shared::Control::default(), false)?;
-    let advance = |kernel: &mut Kernel<'_>, quanta| -> Result<()> {
+    let mut block = silent_block();
+    let mut advance = |kernel: &mut Kernel<'_>, quanta| -> Result<()> {
         for _ in 0..quanta {
             kernel.prepare_controls(LiveControls::default())?;
             kernel.next_quantum()?;
             if kernel.frame.is_multiple_of(160) {
-                kernel.finish_block(&mut [SILENCE; 160]);
+                kernel.finish_block(&mut block);
             }
         }
         Ok(())

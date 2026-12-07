@@ -23,45 +23,26 @@ fn model(
     marker: Option<u8>,
 ) -> Result<()> {
     let owner = key.as_str();
-    let package = source.package(resource)?;
-    ensure!(
-        matches!(package.len(), 1 | 19),
-        "unexpected world visual package"
-    );
+    native!(package = source.package(resource)? =>
+        matches!(package.len(), 1 | 19), "unexpected world visual package");
     let motion = if package.len() == 19 {
         package.reference(2)?.map(|name| (0, name))
     } else {
         None
     };
     let body = package.name(0, "world visual has no body")?;
-    let (mut part, native) =
-        preview_model::part(source, library, body, owner, "body", motion.as_slice())?;
-    part.autoplay = !part.clips.is_empty();
-    for (mesh, material) in native
-        .meshes
-        .iter()
-        .filter(|mesh| !mesh.indices.is_empty())
-        .zip(&mut part.materials)
-    {
+    let (mut part, native, _) =
+        source
+            .model(library, owner)
+            .part(body, "body", motion.as_slice())?;
+    for ((_, record), material) in native.draws().zip(&mut part.materials) {
         if marker.is_some() {
-            material.alpha_cutoff =
-                native.materials.records[usize::from(mesh.material)].alpha_cutoff()?;
+            material.alpha_cutoff = record.alpha_cutoff()?;
         } else {
             material.depth_write = false;
         }
     }
-    library.publish(
-        key,
-        &document::Model {
-            parts: vec![part],
-            rider: None,
-            marker_presentation: match marker {
-                Some(1) => document::MarkerPresentation::Portal,
-                Some(17) => document::MarkerPresentation::FieldPoint,
-                _ => Default::default(),
-            },
-        },
-    )
+    publish_model(library, key, vec![part], None, marker)
 }
 
 pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result<()> {

@@ -135,13 +135,6 @@ impl ScenarioInput {
             _ => None,
         }
     }
-
-    fn travel(&self) -> Option<u32> {
-        match self.steps.get(self.index) {
-            Some(Step::Travel { map }) => Some(*map),
-            _ => None,
-        }
-    }
 }
 
 pub(super) fn install_cursor(app: &mut App, steps: Vec<Step>, pad: Option<Entity>) -> Result<()> {
@@ -183,6 +176,22 @@ pub(super) fn install_cursor(app: &mut App, steps: Vec<Step>, pad: Option<Entity
     Ok(())
 }
 
+/// Live recorders run at different schedule boundaries, but publish and
+/// advance the same cursor. A failed observer must stop the application.
+pub(super) fn observe_live(
+    mode: &'static str,
+    mut observe: impl FnMut(&mut World, &mut ScenarioInput) -> Result<()>,
+) -> impl FnMut(&mut World) {
+    move |world| {
+        let result = world
+            .resource_scope(|world, mut cursor: Mut<ScenarioInput>| observe(world, &mut cursor));
+        if let Err(error) = result {
+            error!("{mode} replay: {error:#}");
+            world.write_message(AppExit::error());
+        }
+    }
+}
+
 /// Run the ordinary input cursor on the wall clock; capture steps only mark the stream.
 pub(crate) fn install_benchmark_replay(
     app: &mut App,
@@ -200,27 +209,36 @@ pub(crate) fn install_benchmark_replay(
     let capture_workload = std::env::var_os("RESONANCE_BENCH_CAPTURE").is_some();
     // Service the boundary immediately after its acknowledged native update.
     // Last can observe one or more later catch-up ticks in the same render.
-    app.add_systems(FixedPostUpdate, (move |world: &mut World| {
-        let result = (|| -> Result<()> {
-            let _ = settle_cursor(world);
-            ensure!(!world.resource::<ScenarioInput>().failed, "benchmark replay input failed");
-            while let Some(map) = world.resource::<ScenarioInput>().travel() {
-                let mut session = world.resource_mut::<crate::new_game::Session>();
-                let field = session.data().namespace.as_ref().context("missing replay library")?.native_key(map)?;
-                let events = session.events_mut();
-                let resources = events.resources().clone();
-                events.world.request_destination(resonance_events::SceneDestination::Field {
-                    field, position: [-100., -100., 0.], heading: 0.,
-                }, &resources).map_err(anyhow::Error::msg)?;
-                world.resource_mut::<ScenarioInput>().index += 1;
-                let _ = settle_cursor(world);
-            }
-            while let Some(name) = world.resource::<ScenarioInput>().capture().map(str::to_owned) {
-                let battle = world.get_resource::<crate::battle::Owner>();
-                serde_json::to_writer(&mut markers, &serde_json::json!({
+    let observe = observe_live("Benchmark", move |world, cursor| {
+        cursor.resolve(world);
+        ensure!(!cursor.failed, "benchmark replay input failed");
+        while let Some(Step::Travel { map }) = cursor.steps.get(cursor.index) {
+            let mut session = world.resource_mut::<crate::new_game::Session>();
+            let field = session.data().namespace.native_key(*map)?;
+            let events = &mut session.events;
+            let resources = events.resources().clone();
+            events
+                .world
+                .request_destination(
+                    resonance_events::SceneDestination::Field {
+                        field,
+                        position: [-100., -100., 0.],
+                        heading: 0.,
+                    },
+                    &resources,
+                )
+                .map_err(anyhow::Error::msg)?;
+            cursor.index += 1;
+            cursor.resolve(world);
+        }
+        while let Some(name) = cursor.capture() {
+            let battle = world.get_resource::<crate::battle::Owner>();
+            serde_json::to_writer(
+                &mut markers,
+                &serde_json::json!({
                     "name":name, "elapsed_seconds":crate::performance::elapsed_seconds(world).unwrap_or_else(||began.elapsed().as_secs_f64()),
                     "boundary":"fixed_post_update",
-                    "updates":world.resource::<ScenarioInput>().updates,
+                    "updates":cursor.updates,
                     "scene":recording_scene(world)?,
                     "battle":battle.and_then(|owner| owner.replay_phase())
                         .map(|(encounter, phase, tick)| serde_json::json!({
@@ -228,46 +246,43 @@ pub(crate) fn install_benchmark_replay(
                         })),
                     "model_particles":battle.and_then(|owner| owner.model_particle_stats()),
                     "battle_diagnostic":battle.and_then(|owner| owner.diagnostic()),
-                }))?;
-                markers.write_all(b"\n")?;
-                // `shot*` markers add validation images at chosen points of the workload.
-                if capture_workload && (name == "measure_begin" || name.starts_with("shot")) {
-                    use bevy::{camera::RenderTarget, render::view::screenshot::{Screenshot, ScreenshotCaptured}};
-                    let target = &world.resource::<crate::Framebuffer>().0;
-                    let screenshot = match target {
-                        RenderTarget::Image(image) => Screenshot::image(image.handle.clone()),
-                        _ => Screenshot::primary_window(),
-                    };
-                    let path = if name == "measure_begin" {
-                        output.join("workload.png")
-                    } else {
-                        output.join(format!("{name}.png"))
-                    };
-                    world.spawn(screenshot).observe(move |event: On<ScreenshotCaptured>| {
-                        crate::screenshot::write(&event.image, &path, None).expect("benchmark validation image");
-                    });
-                }
-                world.resource_mut::<ScenarioInput>().index += 1;
-                let _ = settle_cursor(world);
+                }),
+            )?;
+            markers.write_all(b"\n")?;
+            // `shot*` markers add validation images at chosen points of the workload.
+            if capture_workload && (name == "measure_begin" || name.starts_with("shot")) {
+                use bevy::{camera::RenderTarget, render::view::screenshot::Screenshot};
+                let screenshot = match &world.resource::<crate::Framebuffer>().0 {
+                    RenderTarget::Image(image) => Screenshot::image(image.handle.clone()),
+                    _ => Screenshot::primary_window(),
+                };
+                let stem = if name == "measure_begin" {
+                    "workload"
+                } else {
+                    name
+                };
+                let delivery = Delivery::Required("benchmark validation image");
+                world
+                    .spawn(screenshot)
+                    .observe(delivery.to(output.join(format!("{stem}.png"))));
             }
-            if world.resource::<ScenarioInput>().complete() {
-                markers.flush()?;
-                finish_live(world, &output, &completed, None)?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            error!("Benchmark replay: {error:#}");
-            world.write_message(AppExit::error());
+            cursor.index += 1;
+            cursor.resolve(world);
         }
-    }).after(scenario_consumed));
+        if cursor.complete() {
+            markers.flush()?;
+            finish_live(world, cursor.updates, &output, &completed, None)?;
+        }
+        Ok(())
+    });
+    app.add_systems(FixedPostUpdate, observe.after(scenario_consumed));
     Ok(())
 }
 
-pub(super) fn settle_cursor(world: &mut World) -> Option<usize> {
-    world.resource_scope(|world, mut input: Mut<ScenarioInput>| {
-        while !input.failed {
-            match input.settle(world) {
+impl ScenarioInput {
+    fn resolve(&mut self, world: &mut World) -> Option<usize> {
+        while !self.failed {
+            match self.settle(world) {
                 Ok(keys) => return keys,
                 Err(error) => {
                     if world
@@ -276,22 +291,25 @@ pub(super) fn settle_cursor(world: &mut World) -> Option<usize> {
                             diagnostics.0.report("native scenario", error).is_ok()
                         })
                     {
-                        input.index += 1;
-                        input.elapsed = 0;
+                        self.index += 1;
+                        self.elapsed = 0;
                     } else {
-                        input.failed = true;
+                        self.failed = true;
                         world.write_message(AppExit::error());
                     }
                 }
             }
         }
         None
-    })
+    }
+}
+pub(super) fn settle_cursor(world: &mut World) -> Option<usize> {
+    world.resource_scope(|world, mut input: Mut<ScenarioInput>| input.resolve(world))
 }
 
 fn scenario_input(world: &mut World) {
-    let next_keys = settle_cursor(world);
     world.resource_scope(|world, mut input: Mut<ScenarioInput>| {
+        let next_keys = input.resolve(world);
         let phase = match scene::phase(world) {
             Ok(phase) => phase,
             Err(error) => {

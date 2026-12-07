@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::TestApp;
 use crate::test_support::gpu;
 use crate::{menu_backdrop, native::MeshMaterial2d};
 use bevy::{asset::RenderAssetUsages, camera::RenderTarget};
@@ -8,11 +9,11 @@ fn wait(app: &mut App, message: &str, ready: impl Fn(&App) -> bool) {
 }
 
 fn renderer(app: &App) -> &Renderer {
-    app.sub_app(RenderApp).world().resource::<Renderer>()
+    app.sub_app(RenderApp).read_resource::<Renderer>()
 }
 
 fn frame_state(app: &App) -> &FrameState {
-    app.sub_app(RenderApp).world().resource::<FrameState>()
+    app.sub_app(RenderApp).read_resource::<FrameState>()
 }
 
 #[test]
@@ -21,14 +22,11 @@ fn strip_meshes_render_with_both_index_formats_and_without_indices() {
     use bevy::{camera::visibility::NoFrustumCulling, mesh::Indices};
     let mut app = gpu::app(default());
     let scene = gpu::scene(&mut app, 64, 64);
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<crate::TitleSurface>>()
-        .add(crate::TitleSurface {
-            tint: Vec4::ONE,
-            constant_color: true,
-            ..default()
-        });
+    let material = app.add_asset(crate::TitleSurface {
+        tint: Vec4::ONE,
+        constant_color: true,
+        ..default()
+    });
     let mesh = gpu::square(&mut app, 2.);
     app.world_mut().spawn((
         Mesh3d(mesh.clone()),
@@ -44,30 +42,17 @@ fn strip_meshes_render_with_both_index_formats_and_without_indices() {
     ));
     crate::test_support::finish_app(&mut app).unwrap();
 
-    for (topology, indices) in [
-        (
-            PrimitiveTopology::TriangleList,
-            Some(Indices::U16(vec![0, 1, 2, 2, 1, 3])),
-        ),
-        (
-            PrimitiveTopology::TriangleStrip,
+    use PrimitiveTopology::{LineStrip, TriangleList, TriangleStrip};
+    let triangles = (TriangleList, Some(Indices::U16(vec![0, 1, 2, 2, 1, 3])));
+    let strips = [TriangleStrip, LineStrip].into_iter().flat_map(|topology| {
+        [
             Some(Indices::U16(vec![0, 1, 2, 3])),
-        ),
-        (
-            PrimitiveTopology::TriangleStrip,
             Some(Indices::U32(vec![0, 1, 2, 3])),
-        ),
-        (PrimitiveTopology::TriangleStrip, None),
-        (
-            PrimitiveTopology::LineStrip,
-            Some(Indices::U16(vec![0, 1, 2, 3])),
-        ),
-        (
-            PrimitiveTopology::LineStrip,
-            Some(Indices::U32(vec![0, 1, 2, 3])),
-        ),
-        (PrimitiveTopology::LineStrip, None),
-    ] {
+            None,
+        ]
+        .map(|indices| (topology, indices))
+    });
+    for (topology, indices) in std::iter::once(triangles).chain(strips) {
         let index_format = indices.as_ref().map(|indices| match indices {
             Indices::U16(_) => IndexFormat::Uint16,
             Indices::U32(_) => IndexFormat::Uint32,
@@ -85,8 +70,7 @@ fn strip_meshes_render_with_both_index_formats_and_without_indices() {
         if let Some(indices) = indices {
             geometry.insert_indices(indices);
         }
-        app.world_mut()
-            .resource_mut::<Assets<Mesh>>()
+        app.edit_resource::<Assets<Mesh>>()
             .insert(mesh.id(), geometry)
             .unwrap();
         wait(&mut app, "strip pipeline not ready", |app| {
@@ -122,41 +106,40 @@ fn caches_release_retired_images_and_obsolete_attachments() {
     let scene = gpu::scene(&mut app, 64, 64);
     let offscreen = gpu::target(&mut app, 32, 32);
     crate::test_support::finish_app(&mut app).unwrap();
-    let camera = app
-        .world_mut()
-        .spawn((
-            Camera2d,
-            crate::anti_aliasing::SceneMsaa,
-            Msaa::Sample4,
-            RenderTarget::Image(scene.clone().into()),
-        ))
-        .id();
-    let preview = app
-        .world_mut()
-        .spawn((
-            Camera2d,
-            Msaa::Off,
-            crate::native::Offscreen,
-            RenderTarget::Image(offscreen.into()),
-        ))
-        .id();
+    let camera = app.spawn_node((
+        Camera2d,
+        crate::anti_aliasing::SceneMsaa,
+        Msaa::Sample4,
+        RenderTarget::Image(scene.clone().into()),
+    ));
+    let preview = app.spawn_node((
+        Camera2d,
+        Msaa::Off,
+        crate::native::Offscreen,
+        RenderTarget::Image(offscreen.into()),
+    ));
     let source = gpu::target(&mut app, 16, 16);
     let old = source.id();
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<menu_backdrop::Material>>()
-        .add(menu_backdrop::Material::visible(source));
+    let material = app.add_asset(menu_backdrop::Material::visible(source));
     let mesh = gpu::square(&mut app, 20.);
-    let quad = app
-        .world_mut()
-        .spawn((Mesh2d(mesh), MeshMaterial2d(material.clone())))
-        .id();
+    let quad = app.spawn_node((Mesh2d(mesh), MeshMaterial2d(material.clone())));
     let old_key = Material::image(Prepare::Backdrop, old);
     wait(&mut app, "backdrop not prepared", |app| {
         renderer(app).materials.contains_key(&old_key)
     });
     assert_eq!(renderer(&app).targets.len(), 2);
-    let preview_key = (32, 32, 1, TextureFormat::Bgra8Unorm, true);
+    let attachment = |size, samples| {
+        (
+            size,
+            size,
+            TargetKey {
+                samples,
+                format: TextureFormat::Bgra8Unorm,
+                depth: true,
+            },
+        )
+    };
+    let preview_key = attachment(32, 1);
     let preview_depth = renderer(&app).targets[&preview_key]
         .depth
         .as_ref()
@@ -173,19 +156,12 @@ fn caches_release_retired_images_and_obsolete_attachments() {
     assert_eq!(renderer(&app).materials[&old_key].group.id(), group);
     let mut render_only = Image::new_target_texture(16, 16, TextureFormat::Bgra8Unorm, None);
     render_only.asset_usage = RenderAssetUsages::RENDER_WORLD;
-    let source = app
-        .world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(render_only);
+    let source = app.add_asset(render_only);
     let current = source.id();
-    *app.world_mut()
-        .resource_mut::<Assets<menu_backdrop::Material>>()
-        .get_mut(&material)
-        .unwrap() = menu_backdrop::Material::visible(source);
+    *app.edit_asset(&material) = menu_backdrop::Material::visible(source);
     wait(&mut app, "retired backdrop still cached", |app| {
         app.sub_app(RenderApp)
-            .world()
-            .resource::<RenderAssets<GpuImage>>()
+            .read_resource::<RenderAssets<GpuImage>>()
             .get(old)
             .is_none()
             && !renderer(app).materials.contains_key(&old_key)
@@ -196,9 +172,7 @@ fn caches_release_retired_images_and_obsolete_attachments() {
         renderer(app).materials.contains_key(&current_key)
     });
     let group = renderer(&app).materials[&current_key].group.id();
-    app.world_mut()
-        .resource_mut::<Assets<Image>>()
-        .remove(current);
+    app.edit_resource::<Assets<Image>>().remove(current);
     for _ in 0..3 {
         app.update();
     }
@@ -208,14 +182,13 @@ fn caches_release_retired_images_and_obsolete_attachments() {
     // the concurrently used offscreen depth image keeps its identity.
     for (size, samples) in [(128, 4), (128, 1), (64, 4)] {
         gpu::resize(&mut app, &scene, UVec2::splat(size));
-        app.world_mut()
-            .resource_mut::<crate::anti_aliasing::AntiAliasingSettings>()
+        app.edit_resource::<crate::anti_aliasing::AntiAliasingSettings>()
             .0 = if samples == 4 {
             resonance_content::menu_data::AntiAliasing::Msaa4
         } else {
             resonance_content::menu_data::AntiAliasing::Off
         };
-        let key = (size, size, samples, TextureFormat::Bgra8Unorm, true);
+        let key = attachment(size, samples);
         wait(&mut app, "obsolete render attachments retained", |app| {
             renderer(app).targets.len() == 2 && renderer(app).targets.contains_key(&key)
         });

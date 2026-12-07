@@ -288,13 +288,11 @@ mod tests {
         let mut guard = actor(4);
         guard.enemy.as_mut().unwrap().alerted = true;
         update(&mut guard, player);
-        assert_eq!(guard.position, [0.; 3]);
-        assert_eq!(guard.target_heading, 90.);
+        resonance_content::observe!(guard.position => [0.; 3], guard.target_heading => 90.);
         guard.face(180.);
         guard.enemy.as_mut().unwrap().alert_response = 1;
         update(&mut guard, player);
-        assert_eq!(guard.target_heading, 180.);
-        assert_eq!(guard.position, [0.; 3]);
+        resonance_content::observe!(guard.target_heading => 180., guard.position => [0.; 3]);
         guard.face(90.);
         guard.enemy.as_mut().unwrap().alert_response = 2;
         update(&mut guard, player);

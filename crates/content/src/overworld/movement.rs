@@ -1,4 +1,4 @@
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 /// A minimum flight floor above geometry absent from the terrain collision mesh.
 #[symphonia_script::asset(strict, PartialEq)]
@@ -48,15 +48,14 @@ pub struct CollisionSettings {
 }
 impl CollisionSettings {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
+        requirements!("invalid world collision extent" =>
             [
-                self.radius,
-                self.ground_probe_half_extent,
-                self.ship_probe_half_extent
-            ]
-            .into_iter()
-            .all(|v| v.is_finite() && v > 0. && v < super::TILE_SIZE / 2.),
-            "invalid world collision extent"
+                    self.radius,
+                    self.ground_probe_half_extent,
+                    self.ship_probe_half_extent
+                ]
+                .into_iter()
+                .all(|v| v.is_finite() && v > 0. && v < super::TILE_SIZE / 2.)
         );
         Ok(())
     }
@@ -131,45 +130,35 @@ impl MovementParameters {
             self.heading_quantization,
             self.camera_yaw_quantization,
         ];
-        ensure!(
-            values
-                .into_iter()
-                .chain(distances.into_iter().flatten())
-                .all(|v| v.is_finite() && v > 0. && v <= 10000.),
-            "invalid world movement parameter"
-        );
-        ensure!(
-            self.mounted_stick_divisor <= self.foot_stick_divisor
-                && self.flight_acceleration_ticks >= 1.
-                && self.ship_acceleration_ticks >= 1.
-                && self.zoom_transition_ticks >= 1.
-                && self.pitch_step <= self.pitch_limit
-                && self.flight_turn_step <= self.turn_limit
-                && self.ship_turn_step <= self.turn_limit
-                && self.flight_clearance < self.maximum_altitude
-                && self.minimum_lift_step <= self.lift_step
-                && self.descent_easing_height < self.flight_clearance
-                && distances.iter().all(|pair| pair[0] < pair[1]),
-            "inconsistent world movement limits"
-        );
+        requirements! {
+            "invalid world movement parameter" =>
+                values
+                    .into_iter()
+                    .chain(distances.into_iter().flatten())
+                    .all(|v| v.is_finite() && v > 0. && v <= 10000.);
+            "inconsistent world movement limits" =>
+                self.mounted_stick_divisor <= self.foot_stick_divisor,
+                self.flight_acceleration_ticks >= 1., self.ship_acceleration_ticks >= 1.,
+                self.zoom_transition_ticks >= 1., self.pitch_step <= self.pitch_limit,
+                self.flight_turn_step <= self.turn_limit, self.ship_turn_step <= self.turn_limit,
+                self.flight_clearance < self.maximum_altitude,
+                self.minimum_lift_step <= self.lift_step,
+                self.descent_easing_height < self.flight_clearance,
+                distances.iter().all(|pair| pair[0] < pair[1]);
+        }
         // Turning subtracts from speed. All supported turn values must leave a
         // nonnegative maximum, including the slower foot divisor during takeoff.
         let speed = self.stick_maximum / self.foot_stick_divisor;
-        ensure!(
-            self.flight_speed_multiplier * speed >= self.turn_limit / self.flight_bank_divisor
-                && self.ship_speed_multiplier * speed >= self.turn_limit * self.altitude_per_pitch,
-            "world turning can produce a negative speed"
+        requirements!("world turning can produce a negative speed" =>
+            self.flight_speed_multiplier * speed >= self.turn_limit / self.flight_bank_divisor,
+            self.ship_speed_multiplier * speed >= self.turn_limit * self.altitude_per_pitch
         );
         for zones in [&self.flight_zones.sylvarant, &self.flight_zones.tethe_alla] {
             for zone in zones {
-                ensure!(
-                    zone.position.into_iter().all(f32::is_finite)
-                        && zone.radius.is_finite()
-                        && zone.radius > 0.
-                        && zone.height.is_finite()
-                        && zone.height > 0.
-                        && zone.height + self.flight_clearance <= self.maximum_altitude,
-                    "invalid flight zone clearance"
+                requirements!("invalid flight zone clearance" =>
+                    zone.position.into_iter().all(f32::is_finite), zone.radius.is_finite(),
+                    zone.radius > 0., zone.height.is_finite(), zone.height > 0.,
+                    zone.height + self.flight_clearance <= self.maximum_altitude
                 );
             }
         }

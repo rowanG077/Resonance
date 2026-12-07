@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use resonance_battle::{ActorId, Battle, BattleFrame};
 use resonance_content::{battle_action::EventHpHold, battle_event::Scene};
 use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, party::Party};
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 use symphonia_script::Program;
 use symphonia_script::vm::Memory;
 
@@ -41,15 +41,12 @@ impl Prepared {
             resonance_events::battle_event::State::new(resonance_battle::VERTICAL_FOV_DEGREES)
                 .map_err(anyhow::Error::msg)?,
         );
-        Ok(Playback {
-            events: EventRuntime::with_state(
-                self.program.clone(),
-                self.resources.clone(),
-                world,
-                Memory::default(),
-            )?,
-            dialogue: BTreeMap::new(),
-        })
+        Ok(Playback::new(EventRuntime::with_state(
+            self.program.clone(),
+            self.resources.clone(),
+            world,
+            Memory::default(),
+        )?))
     }
 }
 
@@ -69,44 +66,22 @@ impl Plan {
     }
 }
 
-pub struct Playback {
-    pub events: EventRuntime,
-    pub dialogue: BTreeMap<u8, crate::dialogue::DialoguePlayer>,
-}
-impl Playback {
-    fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
-        Self {
-            events: self.events.fork_for_prediction(fork),
-            dialogue: self
-                .dialogue
-                .iter()
-                .map(|(&slot, player)| (slot, player.fork_for_prediction(fork)))
-                .collect(),
-        }
+resonance_events::scene_state! {
+    pub struct Playback {
+        pub events: EventRuntime = events => fork,
+        pub dialogue: crate::dialogue::Players => fork,
     }
+    fn new(events: EventRuntime) -> Self;
+}
+
+impl Playback {
     fn step(&mut self, confirm: bool) -> Result<()> {
         use resonance_events::input::{Button, Buttons};
         let buttons = Buttons::default().with(Button::Accept, confirm);
         self.events.world.input.sample(buttons, buttons);
         self.events.step()?;
         let world = &mut self.events.world;
-        for (&slot, request) in &world.dialogue {
-            if request.operation.is_pending()
-                && self
-                    .dialogue
-                    .get(&slot)
-                    .is_none_or(|player| player.operation.id() != request.operation.id())
-            {
-                let speed = world.party.as_ref().map_or(3, |party| {
-                    u16::from(party.settings.preferences.message_speed)
-                });
-                self.dialogue.insert(
-                    slot,
-                    crate::dialogue::DialoguePlayer::new(request, speed)?.with_voice_feedback(true),
-                );
-            }
-        }
-        crate::dialogue::step_requests(world, &mut self.dialogue, confirm, confirm)?;
+        crate::dialogue::step_scene(world, &mut self.dialogue, confirm, confirm, true)?;
         ensure!(
             world.battle_request.is_none(),
             "nested battle event request"
@@ -125,14 +100,20 @@ impl Playback {
     }
 }
 
+/// The opening and rescue run the same playback protocol. Only a pending
+/// rescue has a deadline or can change resource ownership.
+#[derive(Clone)]
+struct Rescue {
+    program: Prepared,
+    party: Arc<Party>,
+    start: Trigger,
+}
+
 #[derive(Clone, Copy)]
-enum Phase {
-    Opening,
-    Combat,
-    RescueTransition,
-    RescueReady,
-    Rescue,
-    Finished,
+enum Trigger {
+    CombatTick(u32),
+    Dissolve,
+    Ready,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,49 +130,41 @@ pub(super) enum Visit {
     Transition,
 }
 
-/// One opening, one timed interruption, then uninterrupted ordinary combat.
-pub(super) struct Sequence {
-    phase: Phase,
-    pub(super) playback: Option<Playback>,
-    rescue: Option<Prepared>,
-    rescue_ticks: u32,
-    party: Party,
-    boss: ActorId,
-    hold: EventHpHold,
-    pub(super) scenes: Vec<Arc<Scene>>,
-    pub(super) formation: Vec<[f32; 3]>,
-    reserve: Option<ActorId>,
-    audio: Vec<resonance_events::AudioCommand>,
-    dissolve: u8,
+resonance_events::scene_state! {
+    /// One opening, one timed interruption, then uninterrupted ordinary combat.
+    pub(super) struct Sequence {
+        pub(super) playback: Option<Playback> = Some(opening) => fork,
+        rescue: Option<Rescue> = Some(rescue) => clone,
+        boss: ActorId = boss => copy,
+        hold: EventHpHold = hold => copy,
+        pub(super) scenes: Vec<Arc<Scene>> = scenes => clone,
+        pub(super) formation: Vec<[f32; 3]> =
+            battle.actors().iter().map(|actor| actor.position).collect() => clone,
+        reserve: Option<ActorId> = reserve => copy,
+        audio: Vec<resonance_events::AudioCommand> => clone,
+        dissolve: u8 => copy,
+    }
+    fn ready(
+        opening: Playback,
+        rescue: Rescue,
+        (boss, hold): (ActorId, EventHpHold),
+        scenes: Vec<Arc<Scene>>,
+        reserve: Option<ActorId>,
+        battle: &Battle,
+    ) -> Self;
 }
+
 impl Sequence {
     // Starting a different event changes resource and operation ownership.
     pub(super) fn prediction_available(&self) -> bool {
-        !matches!(self.phase, Phase::RescueReady)
-    }
-    pub(super) fn fork_for_prediction(&self, fork: &mut resonance_events::OperationFork) -> Self {
-        Self {
-            phase: self.phase,
-            playback: self
-                .playback
-                .as_ref()
-                .map(|playback| playback.fork_for_prediction(fork)),
-            rescue: self.rescue.clone(),
-            rescue_ticks: self.rescue_ticks,
-            party: self.party.clone(),
-            boss: self.boss,
-            hold: self.hold,
-            scenes: self.scenes.clone(),
-            formation: self.formation.clone(),
-            reserve: self.reserve,
-            audio: self.audio.clone(),
-            dissolve: self.dissolve,
-        }
+        self.rescue
+            .as_ref()
+            .is_none_or(|rescue| !matches!(rescue.start, Trigger::Ready))
     }
     pub(super) fn new(
         plan: Plan,
         party: Party,
-        (boss, hold): (ActorId, EventHpHold),
+        boss: (ActorId, EventHpHold),
         battle: &Battle,
     ) -> Result<Self> {
         let scenes = [&plan.opening.scene, &plan.rescue.scene]
@@ -215,20 +188,13 @@ impl Sequence {
         } else {
             None
         };
-        Ok(Self {
-            phase: Phase::Opening,
-            playback: Some(plan.opening.enter(&party)?),
-            rescue: Some(plan.rescue),
-            rescue_ticks: plan.rescue_ticks,
-            party,
-            boss,
-            hold,
-            scenes,
-            reserve,
-            formation: battle.actors().iter().map(|actor| actor.position).collect(),
-            audio: Vec::new(),
-            dissolve: 0,
-        })
+        let opening = plan.opening.enter(&party)?;
+        let rescue = Rescue {
+            program: plan.rescue,
+            party: Arc::new(party),
+            start: Trigger::CombatTick(plan.rescue_ticks),
+        };
+        Ok(Self::ready(opening, rescue, boss, scenes, reserve, battle))
     }
 
     pub(super) fn apply_view(&self, frame: &mut BattleFrame) -> Result<()> {
@@ -248,7 +214,7 @@ impl Sequence {
     }
 
     pub(super) fn restores_formation(&self) -> bool {
-        matches!(self.phase, Phase::Finished)
+        self.rescue.is_none() && self.playback.is_none()
     }
 
     pub(super) fn step(&mut self, battle: &mut Battle, confirm: bool) -> Result<Visit> {
@@ -279,40 +245,30 @@ impl Sequence {
 
     /// Event completion publishes an ordinary held view before combat resumes.
     fn advance(&mut self, combat_ticks: u32, confirm: bool) -> Result<Visit> {
-        if matches!(self.phase, Phase::Combat) && combat_ticks >= self.rescue_ticks {
-            self.phase = Phase::RescueTransition;
-            return Ok(Visit::Transition);
-        }
-        if matches!(self.phase, Phase::RescueTransition) {
-            self.phase = Phase::RescueReady;
-            return Ok(Visit::Transition);
-        }
-        if matches!(self.phase, Phase::RescueReady) {
-            let prepared = self
-                .rescue
-                .take()
-                .context("battle rescue was already consumed")?;
-            self.playback = Some(prepared.enter(&self.party)?);
-            self.phase = Phase::Rescue;
-            return Ok(Visit::Enter);
-        }
         if let Some(playback) = &mut self.playback {
-            let entering = matches!(self.phase, Phase::Rescue) && playback.events.tick() == 0;
+            let entering = self.rescue.is_none() && playback.events.tick() == 0;
             playback.step(confirm)?;
-            if playback.finished() {
-                self.audio.append(&mut playback.events.world.audio_commands);
-                self.playback = None;
-                self.phase = match self.phase {
-                    Phase::Opening => Phase::Combat,
-                    Phase::Rescue => Phase::Finished,
-                    _ => unreachable!(),
-                };
-                return Ok(Visit::Return);
+            if !playback.finished() {
+                return Ok(Visit::Event { entering });
             }
-            Ok(Visit::Event { entering })
-        } else {
-            Ok(Visit::Combat)
+            self.audio.append(&mut playback.events.world.audio_commands);
+            self.playback = None;
+            return Ok(Visit::Return);
         }
+        let Some(rescue) = &mut self.rescue else {
+            return Ok(Visit::Combat);
+        };
+        rescue.start = match rescue.start {
+            Trigger::CombatTick(deadline) if combat_ticks < deadline => return Ok(Visit::Combat),
+            Trigger::CombatTick(_) => Trigger::Dissolve,
+            Trigger::Dissolve => Trigger::Ready,
+            Trigger::Ready => {
+                self.playback = Some(rescue.program.enter(&rescue.party)?);
+                self.rescue = None;
+                return Ok(Visit::Enter);
+            }
+        };
+        Ok(Visit::Transition)
     }
 }
 
@@ -337,15 +293,7 @@ fn apply_view(events: &EventRuntime, frame: &mut BattleFrame) -> Result<()> {
     let view = stage.camera.frame();
     let eye = resonance_events::battle_event::battle_position(view.eye);
     let focus = resonance_events::battle_event::battle_position(view.target);
-    let direction: [f32; 3] = std::array::from_fn(|axis| eye[axis] - focus[axis]);
-    let horizontal = direction[0].hypot(direction[2]);
-    frame.camera = Some(resonance_battle::CameraPose {
-        eye,
-        focus,
-        pitch: direction[1].atan2(horizontal).to_degrees(),
-        yaw: direction[2].atan2(direction[0]).to_degrees(),
-        radius: horizontal.hypot(direction[1]),
-    });
+    frame.camera = Some(resonance_battle::CameraPose::looking_at(eye, focus));
     frame.camera_fov_degrees = Some(view.vertical_fov_degrees);
     frame.camera_shot = None;
     Ok(())

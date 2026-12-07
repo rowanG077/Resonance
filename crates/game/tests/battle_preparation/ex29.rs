@@ -38,7 +38,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     member.disabled_techniques.clear();
     let (assets, prepared) = fixture.prepare_formation(&party, 1)?;
     assert_eq!(
-        assets.catalogue.definition(&arte)?.element,
+        assets.rules.techniques.definition(&arte)?.element,
         Some(Element::Fire)
     );
 
@@ -95,7 +95,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     orient.stick = [30, 0];
     active.step(BattleInput::from(orient))?;
     ensure!(
-        active.actors()[actor.index()]
+        active.actors()[actor]
             .movement
             .direction
             .iter()
@@ -121,7 +121,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
             !active.is_diagnostic(),
             "fault-tolerant battle hid a cast failure"
         );
-        if active.actors()[actor.index()].stored_spell.is_some() {
+        if active.actors()[actor].stored_spell.is_some() {
             ensure!(
                 frame.cues.iter().any(|cue| matches!(
                     cue,
@@ -138,8 +138,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
             );
             let feedback = prepared
                 .feedback
-                .casting
-                .get(&action)
+                .cast(action)
                 .context("stored spell feedback")?;
             assert_eq!(feedback.stored_effect.resource, common.resource);
             assert_eq!(feedback.stored_effect.member, 50);
@@ -151,7 +150,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
         ) || active.casting_remaining(actor) == Some(0);
     }
     ensure!(
-        active.actors()[actor.index()].stored_spell == Some(action),
+        active.actors()[actor].stored_spell == Some(action),
         "dormant EX29 Fire Ball never reached the retained-spell store callback"
     );
     Ok(())

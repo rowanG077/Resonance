@@ -14,19 +14,16 @@ pub(super) struct Playing {
 }
 
 pub(super) fn update(
-    state: State,
+    state: Option<State>,
     pads: Query<Entity, With<Gamepad>>,
     time: Res<Time>,
     mut playing: Local<Playing>,
     mut requests: MessageWriter<GamepadRumbleRequest>,
 ) {
-    let field = state.checkpoint.as_ref().map(|s| &s.0).or_else(|| {
-        state
-            .live
-            .as_ref()
-            .filter(|s| s.is_field() && s.ready_for_field && s.audio.is_none())
-            .map(|s| s.field())
-    });
+    let field = state
+        .as_ref()
+        .filter(|s| s.is_field() && s.ready_for_field && s.audio.is_none())
+        .map(|s| s.field());
     let desired = field
         .filter(|f| !f.menu_is_open() && f.active_skit.is_none())
         .and_then(|f| {

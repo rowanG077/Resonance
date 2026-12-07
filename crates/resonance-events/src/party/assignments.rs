@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn directional_assist_and_recorded_bindings_round_trip_together() {
-        let (data, _, mut party) = fixture();
+        let (data, mut party) = fixture();
         party
             .assign_arte_binding(0, arte(3), keys(["F11"]))
             .unwrap();
@@ -369,13 +369,12 @@ mod tests {
         let mut loaded: Party = serde_json::from_value(saved.clone()).unwrap();
         loaded.recover(&data).unwrap();
         let member = &loaded.members[0];
-        assert_eq!(member.arte_bindings.len(), 4);
-        assert_eq!(member.arte_bindings, party.members[0].arte_bindings);
-        assert_eq!(member.active_shortcuts(), slots);
-        assert_eq!(member.assist_shortcuts(), [None, Some(assist.clone())]);
-        assert_eq!(
-            member.recorded_bindings().next().unwrap().chord,
-            keys(["F11"])
+        resonance_content::observe!(
+            member.arte_bindings.len() => 4,
+            member.arte_bindings => party.members[0].arte_bindings,
+            member.active_shortcuts() => slots,
+            member.assist_shortcuts() => [None, Some(assist.clone())],
+            member.recorded_bindings().next().unwrap().chord => keys(["F11"]),
         );
 
         for (field, array) in [
@@ -390,7 +389,7 @@ mod tests {
 
     #[test]
     fn edits_by_slot_and_by_chord_address_the_same_assignment() {
-        let (data, _, mut party) = fixture();
+        let (data, mut party) = fixture();
         let up = InputChord::shortcut(1).unwrap();
         let target = target(1, 3);
         assert!(party.assign_arte_binding(0, arte(3), up.clone()).unwrap());
@@ -414,7 +413,7 @@ mod tests {
     #[test]
     fn remapped_recordings_must_be_disambiguated_before_replacement() -> Result<(), String> {
         use resonance_content::input::StandardAction;
-        let (data, _, mut party) = fixture();
+        let (data, mut party) = fixture();
         let chord = |name| keys([name, "KeyK"]);
         party.assign_arte_binding(0, arte(1), chord("KeyJ"))?;
         party.assign_arte_binding(0, arte(2), chord("KeyW"))?;
@@ -442,7 +441,7 @@ mod tests {
 
     #[test]
     fn named_chords_are_unique_per_member_and_only_assist_slots_have_casters() {
-        let (data, _, mut party) = fixture();
+        let (data, mut party) = fixture();
         let up = InputChord::shortcut(1).unwrap();
         party.assign_arte_binding(0, arte(3), up).unwrap();
         let mut binding = party.members[0].arte_bindings[0].clone();
@@ -460,7 +459,7 @@ mod tests {
 
     #[test]
     fn doll_bindings_replace_only_the_wearers_directional_chords() {
-        let (_, _, mut party) = fixture();
+        let (_, mut party) = fixture();
         for (arte_id, slot) in [(1, 1), (2, 5)] {
             let input = InputChord::shortcut(slot).unwrap();
             party.assign_arte_binding(0, arte(arte_id), input).unwrap();
@@ -476,11 +475,10 @@ mod tests {
         let doll = party.members[0].doll_progress.take().unwrap();
         let mut invalid = serde_json::to_value(doll).unwrap();
         invalid["shortcuts"] = json!([null, arte(4), null, null]);
-        assert!(serde_json::from_value::<DollProgress>(invalid).is_err());
-        assert_eq!(
-            party.members[0].active_shortcuts(),
-            [None, Some(arte(1)), None, None]
+        resonance_content::observe!(
+            serde_json::from_value::<DollProgress>(invalid).is_err(),
+            party.members[0].active_shortcuts() => [None, Some(arte(1)), None, None],
+            party.members[0].shortcut(5).unwrap().technique => arte(2),
         );
-        assert_eq!(party.members[0].shortcut(5).unwrap().technique, arte(2));
     }
 }

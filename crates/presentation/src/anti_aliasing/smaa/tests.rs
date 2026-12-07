@@ -1,5 +1,6 @@
 use super::*;
 use crate::native::{MeshMaterial2d, MeshMaterial3d};
+use crate::test_support::TestApp;
 use crate::test_support::gpu;
 
 /// SMAA (or S2x) on the native frame: a white quad over a red clear, a green
@@ -7,7 +8,7 @@ use crate::test_support::gpu;
 /// sizes retaining their GPU resources. Returns false when the adapter does
 /// not support `mode`.
 fn render_native_scene(mode: AntiAliasing) -> anyhow::Result<bool> {
-    use bevy::camera::{RenderTarget, visibility::RenderLayers};
+    use bevy::camera::visibility::RenderLayers;
     const SIZE: u32 = 96;
     let mut app = gpu::app(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
     app.add_plugins(super::super::AntiAliasingPlugin);
@@ -17,74 +18,53 @@ fn render_native_scene(mode: AntiAliasing) -> anyhow::Result<bool> {
         std::time::Duration::ZERO,
     ));
     app.update();
-    let caps = app
-        .world()
-        .resource::<super::super::AntiAliasingCapabilities>();
+    let caps = app.read_resource::<super::super::AntiAliasingCapabilities>();
     if !caps.supports(mode) {
         return Ok(false);
     }
-    app.world_mut()
-        .resource_mut::<super::super::AntiAliasingSettings>()
-        .0 = mode;
-    let white = gpu::rgba(&mut app, 1, 1, vec![255; 4]);
-    app.world_mut().spawn((
+    app.edit_resource::<super::super::AntiAliasingSettings>().0 = mode;
+    let white = gpu::white(&mut app);
+    app.spawn_node((
         Camera3d::default(),
-        RenderTarget::Image(target.clone().into()),
-        Camera {
-            clear_color: Color::srgb(1., 0., 0.).into(),
-            ..default()
-        },
+        gpu::view(&target, 0, Color::srgb(1., 0., 0.).into()),
     ));
     // Preview and reflection cameras can keep sizes different from the scene
     // after a live resolution change. Both remain active under the menu.
     let offscreen_sizes = [UVec2::new(80, 64), UVec2::splat(48)];
     for (index, size) in offscreen_sizes.into_iter().enumerate() {
         let image = gpu::target(&mut app, size.x, size.y);
-        app.world_mut().spawn((
+        app.spawn_node((
             Camera3d::default(),
-            RenderTarget::Image(image.into()),
+            gpu::view(&image, -10 + index as isize, default()),
             crate::native::Offscreen,
-            Camera {
-                order: -10 + index as isize,
-                ..default()
-            },
         ));
     }
     let mesh = gpu::square(&mut app, 1.);
     // The glow material draws its texture with a fourfold gain: white.
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<crate::glow::GlowMaterial>>()
-        .add(crate::glow::GlowMaterial {
-            texture: white.clone(),
-        });
-    app.world_mut().spawn((
+    let material = app.add_asset(crate::glow::GlowMaterial {
+        texture: white.clone(),
+    });
+    app.spawn_node((
         Mesh3d(mesh),
         MeshMaterial3d(material),
         Transform::from_xyz(0., 0., -2.).with_rotation(Quat::from_rotation_z(0.31)),
     ));
     let glyph = gpu::square(&mut app, 12.);
-    let green = app
-        .world_mut()
-        .resource_mut::<Assets<crate::menu_backdrop::Material>>()
-        .add(crate::menu_backdrop::Material::visible(white).with_cover(Vec4::new(0., 1., 0., 1.)));
+    let green = app.add_asset(
+        crate::menu_backdrop::Material::visible(white).with_cover(Vec4::new(0., 1., 0., 1.)),
+    );
     let ui_layer = RenderLayers::layer(1);
-    app.world_mut().spawn((
+    app.spawn_node((
         Mesh2d(glyph),
         MeshMaterial2d(green),
         Transform::from_xyz(-32., 32., 0.),
         ui_layer.clone(),
     ));
-    app.world_mut().spawn((
+    app.spawn_node((
         Camera2d,
         Msaa::Off,
-        RenderTarget::Image(target.clone().into()),
+        gpu::view(&target, 1, ClearColorConfig::None),
         ui_layer,
-        Camera {
-            order: 1,
-            clear_color: ClearColorConfig::None,
-            ..default()
-        },
     ));
     for size in [UVec2::splat(SIZE), UVec2::new(128, 80)] {
         gpu::resize(&mut app, &target, size);
@@ -167,9 +147,7 @@ fn render_native_scene(mode: AntiAliasing) -> anyhow::Result<bool> {
             }
         }
     }
-    app.world_mut()
-        .resource_mut::<super::super::AntiAliasingSettings>()
-        .0 = AntiAliasing::Off;
+    app.edit_resource::<super::super::AntiAliasingSettings>().0 = AntiAliasing::Off;
     app.update();
     anyhow::ensure!(
         crate::native::render::smaa(&app).unwrap().0.is_empty(),

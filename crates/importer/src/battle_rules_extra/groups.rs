@@ -3,8 +3,8 @@ use crate::{battle_audio, battle_voices, characters, prelude::*};
 use resonance_content::{
     battle_rules::Formation,
     battle_victory::{
-        Availability, Condition, GROUP_COUNT, RandomGate, Requirements,
-        document::{GROUPS, NamedGroup, NamedSelection},
+        Availability, Condition, GROUP_COUNT, Group, RandomGate, Requirements, SelectionRule,
+        document::GROUPS,
     },
 };
 
@@ -154,11 +154,10 @@ fn requirements(
             // reuse the byte at group / 8 with different bit masks.
             ([0x8a, 0x87, _, _, _, _, 0xa8, mask] | [0xa8, mask], 0x74) => {
                 if test[0] == 0x8a {
-                    let byte = word(test, 2)?;
-                    ensure!(
-                        (0x1bf8..0x1c00).contains(&byte),
-                        "invalid victory history offset"
-                    );
+                    native! { le test;
+                        byte: u32 @ 2 =>
+                            (0x1bf8..0x1c00).contains(&byte), "invalid victory history offset";
+                    }
                     history = Some((byte - 0x1bf8) * 8);
                 }
                 ensure!(mask.is_power_of_two(), "invalid victory history mask");
@@ -188,11 +187,8 @@ fn ordinary(
         .position(|w| w[..6] == [0x83, 0xc4, 0x10, 0x85, 0xc0, 0x74])
         .context("missing victory participant check")?
         + 7;
-    let body = &code[start..];
-    ensure!(
-        usize::from(code[start - 1]) == body.len(),
-        "victory participant branch changed"
-    );
+    native!(body = &code[start..] =>
+        usize::from(code[start - 1]) == body.len(), "victory participant branch changed");
     let (leader, body) = if let [0x8a, register, 0x22, 0x13, 0, 0, tail @ ..] = body {
         let compare: &[u8] = match register {
             0x83 => &[0x24, 15, 0x3c],
@@ -203,10 +199,7 @@ fn ordinary(
         let Some([n, 0x75, skip, rest @ ..]) = tail.strip_prefix(compare) else {
             bail!("unrecognized victory leader check for group {id}");
         };
-        ensure!(
-            usize::from(*skip) == rest.len(),
-            "victory leader branch changed"
-        );
+        requirements!("victory leader branch changed" => usize::from(*skip) == rest.len());
         (Some(*n), rest)
     } else {
         (None, body)
@@ -219,9 +212,8 @@ fn ordinary(
         .context("missing victory draw")?;
     let draw = &body[call..];
     let next = end - u32::try_from(draw.len())? + 5;
-    ensure!(
-        next.wrapping_add(word(draw, 1)?) == 0x467eb0 && usize::from(draw[8]) + 9 == draw.len(),
-        "victory draw changed for group {id}"
+    requirements!("victory draw changed for group {id}" =>
+        next.wrapping_add(word(draw, 1)?) == 0x467eb0, usize::from(draw[8]) + 9 == draw.len()
     );
     let mask = u16::from(match draw[5..7] {
         [0xa8, mask] => mask,
@@ -274,11 +266,8 @@ fn correct_requirements(id: u8, rules: &mut Requirements) -> Result<()> {
 }
 
 pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
-    let load = image.slice(0x482229, 7)?;
-    ensure!(
-        load[..3] == [0x8d, 0x0c, 0xcd],
-        "victory speech table consumer changed"
-    );
+    native!(load = image.slice(0x482229, 7)? =>
+        load[..3] == [0x8d, 0x0c, 0xcd], "victory speech table consumer changed");
     let rows = image.slice(word(load, 3)?, (usize::from(GROUP_COUNT) + 1) * 8)?;
     let rows = rows.as_chunks::<8>().0;
     let sound = battle_audio::sound_keys(library)?;
@@ -298,11 +287,8 @@ pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
                 .windows(5)
                 .position(|w| w[0] == 0xb0 && w[2..] == [0x5b, 0x5d, 0xc3])
                 .context("missing victory group return")?;
-            let id = code[at + 1];
-            ensure!(
-                (1..=GROUP_COUNT).contains(&id),
-                "invalid victory group {id}"
-            );
+            native!(id = code[at + 1] =>
+                (1..=GROUP_COUNT).contains(&id), "invalid victory group {id}");
             let (branch, rest) = code.split_at(at + 5);
             code = rest;
             let (leader, requirements, selection) = if encounter {
@@ -321,7 +307,7 @@ pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
                 (
                     None,
                     Requirements::default(),
-                    NamedSelection::Encounter {
+                    SelectionRule::Encounter {
                         priority,
                         formations: vec![key.clone()],
                     },
@@ -333,20 +319,14 @@ pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
                 (
                     leader,
                     requirements,
-                    NamedSelection::Ordinary {
-                        priority,
-                        gate: gate.into(),
-                    },
+                    SelectionRule::Ordinary { priority, gate },
                 )
             };
             priority += 1;
             let row = &rows[usize::from(id)];
-            let count = usize::from(row[3]);
-            ensure!(
-                (1..=4).contains(&count),
-                "invalid victory participants for {id}"
-            );
-            let group = NamedGroup {
+            native!(count = usize::from(row[3]) =>
+                (1..=4).contains(&count), "invalid victory participants for {id}");
+            let group = Group {
                 id,
                 character: name(row[4])?,
                 voice: battle_voices::sound(u32::from(half(row, 0)?))?
@@ -357,13 +337,10 @@ pub(super) fn cook(image: &PeImage, library: &Path) -> Result<()> {
                 requirements,
                 selection,
             };
-            group.clone().prepare()?;
+            group.validate()?;
             declare!(groups, id => group, "duplicate victory group {id}");
         }
     }
-    ensure!(
-        groups.len() == usize::from(GROUP_COUNT),
-        "incomplete victory selection"
-    );
+    requirements!("incomplete victory selection" => groups.len() == usize::from(GROUP_COUNT));
     library.save(GROUPS, &groups.into_values().collect::<Vec<_>>())
 }

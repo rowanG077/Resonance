@@ -15,20 +15,14 @@ pub(crate) fn stage(
 }
 
 pub(crate) fn files(root: &Path) -> Result<Vec<String>> {
-    let mut names = Vec::new();
-    output::inspect_files(root, &mut |path| names.push(path.to_owned()))?;
-    names
-        .into_iter()
-        .map(|path| {
-            let name = path
-                .strip_prefix(root)?
-                .to_str()
-                .context("invalid translation path")?
-                .replace('\\', "/");
-            library::validate_path(&name)?;
-            Ok(name)
-        })
-        .collect()
+    read_rows(root.files()?, |path| {
+        let name = path
+            .to_str()
+            .context("invalid translation path")?
+            .replace('\\', "/");
+        library::validate_path(&name)?;
+        Ok(name)
+    })
 }
 
 fn publish(language: Language, root: &Path, stage: &Path) -> Result<()> {
@@ -69,9 +63,8 @@ pub(crate) fn publish_json(
     if changes.is_empty() {
         return Ok(());
     }
-    ensure!(
-        changes.get("").is_none_or(Value::is_string) && !path.starts_with("bindings/"),
-        "localized resource identities changed in {path}"
+    requirements!("localized resource identities changed in {path}" =>
+        changes.get("").is_none_or(Value::is_string), !path.starts_with("bindings/")
     );
     root.save(localization::path(language, path), &changes)
 }

@@ -4,8 +4,6 @@ use crate::{field_effects, field_view::SharedShadows, gpu_prepare, materials::Ti
 
 pub(super) struct Warm {
     report: gpu_prepare::Shared,
-    images: Vec<Handle<Image>>,
-    bindings: Vec<(Handle<Mesh>, Handle<TitleSurface>)>,
     since: Instant,
 }
 
@@ -28,80 +26,55 @@ impl Warm {
             let mut surfaces = world.resource_mut::<Assets<TitleSurface>>();
             Ok::<_, anyhow::Error>((
                 field_effects::Shared::new(
-                    &defaults.settings,
+                    defaults,
                     &server,
                     &mut meshes,
                     &mut surfaces,
                     &common.files,
                 )?,
                 SharedShadows::new(
-                    &defaults.settings.contact_shadow,
+                    &defaults.contact_shadow,
                     &server,
                     &mut meshes,
                     &mut surfaces,
                 ),
             ))
         })?;
-        let images = effects
-            .images()
-            .chain(std::iter::once(shadows.image()))
-            .cloned()
-            .collect();
-        let bindings = effects
-            .bindings()
-            .chain(std::iter::once(shadows.binding()))
-            .collect();
         world.insert_resource(effects);
         world.insert_resource(shadows);
         Ok(Some(Self {
             report: gpu_prepare::Shared::new(world),
-            images,
-            bindings,
             since: Instant::now(),
         }))
     }
 
     pub(super) fn update(&mut self, world: &mut World) -> Result<bool> {
         let mut report = self.report.0.lock().unwrap();
-        if let Some(error) = &report.error {
-            anyhow::bail!("shared field graphics: {error}");
-        }
-        if report.completed.load(Ordering::Acquire) {
-            return Ok(true);
-        }
-        anyhow::ensure!(
-            self.since.elapsed().as_secs() < 120,
-            "shared field graphics timed out"
-        );
-        if report.armed {
-            return Ok(false);
-        }
-        let server = world.resource::<AssetServer>();
-        let images = world.resource::<Assets<Image>>();
-        let mut ready = true;
-        for image in &self.images {
-            ready &= crate::field_view::image_ready(server, images, image)?;
-        }
-        if !ready {
-            return Ok(false);
+        if let Some(ready) = report.waiting(self.since, "shared field graphics")? {
+            return Ok(ready);
         }
         let samples = world
             .query_filtered::<&Msaa, With<crate::FieldCamera>>()
             .single(world)
             .map_or(1, Msaa::samples);
-        for (mesh, material) in &self.bindings {
-            report.prepare(
-                crate::gpu_prepare::View::Field,
-                mesh.id(),
-                world
-                    .resource::<Assets<TitleSurface>>()
-                    .get(material)
-                    .expect("prepared field material"),
-                false,
-                Some(samples),
-            );
+        let effects = world.resource::<field_effects::Shared>();
+        let shadows = world.resource::<SharedShadows>();
+        let textures = || effects.images().chain([shadows.image()]);
+        let server = world.resource::<AssetServer>();
+        let images = world.resource::<Assets<Image>>();
+        let mut ready = true;
+        for image in textures() {
+            ready &= crate::field_view::image_ready(server, images, image)?;
         }
-        report.images.extend(self.images.iter().map(Handle::id));
+        if !ready {
+            return Ok(false);
+        }
+        let surfaces = world.resource::<Assets<TitleSurface>>();
+        for (mesh, material) in effects.bindings().chain([shadows.binding()]) {
+            let surface = surfaces.get(&material).expect("prepared field material");
+            report.field(mesh.id(), surface, samples);
+        }
+        report.images.extend(textures().map(Handle::id));
         report.armed = true;
         Ok(false)
     }

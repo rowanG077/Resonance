@@ -236,6 +236,24 @@ pub struct NativeDeclaration {
     pub suspends: bool,
 }
 impl NativeDeclaration {
+    pub const fn function(
+        name: &'static str,
+        opcode: u16,
+        parameters: &'static [Type],
+        result: Option<Type>,
+    ) -> Self {
+        Self {
+            name,
+            opcode,
+            parameters,
+            result,
+            suspends: false,
+        }
+    }
+    pub const fn suspending(mut self) -> Self {
+        self.suspends = true;
+        self
+    }
     pub fn is_screen_call(&self) -> bool {
         matches!(self.name, "game::ui::push" | "game::ui::open")
             && self.suspends
@@ -306,17 +324,13 @@ impl<'a> NativeCatalog<'a> {
                         "collection '{name}' has an invalid element or accessor collision"
                     ));
                 }
-                let valid_count = by_name.get(count).is_some_and(|native| {
-                    !native.suspends
-                        && native.parameters == [ty]
-                        && native.result == Some(Type::I32)
-                });
-                let valid_get = by_name.get(get).is_some_and(|native| {
-                    !native.suspends
-                        && native.parameters == [ty, Type::I32]
-                        && native.result == Some(*element)
-                });
-                if !valid_count || !valid_get {
+                let accessor = |name: &str, params: &[Type], result: Type| {
+                    by_name.get(name).is_some_and(|d| {
+                        !d.suspends && d.parameters == params && d.result == Some(result)
+                    })
+                };
+                if !accessor(count, &[ty], Type::I32) || !accessor(get, &[ty, Type::I32], *element)
+                {
                     return Err(format!(
                         "collection '{name}' requires count(collection) -> i32 and get(collection, i32) -> element without suspension"
                     ));
@@ -352,7 +366,8 @@ pub fn validate_natives(
     Ok(NativeCatalog::new(natives)?.types)
 }
 
-fn identifier(name: &str) -> bool {
+/// A single script identifier, including each component of a module path.
+pub fn identifier(name: &str) -> bool {
     !name.is_empty()
         && name.bytes().enumerate().all(|(index, byte)| {
             byte == b'_' || byte.is_ascii_alphabetic() || index > 0 && byte.is_ascii_digit()
@@ -459,6 +474,11 @@ impl SourceLocation {
         }
     }
 
+    /// Bind a failed precondition to this token without allocating in the usual case.
+    pub fn require(&self, valid: bool, message: &str) -> Result<(), Diagnostic> {
+        if valid { Ok(()) } else { self.reject(message) }
+    }
+
     pub fn reject<T>(&self, message: impl Into<String>) -> Result<T, Diagnostic> {
         Err(self.error(message))
     }
@@ -507,7 +527,7 @@ impl ValueLayout {
     ) -> Result<Option<usize>, String> {
         let mut types = BTreeMap::new();
         let mut valid_ids = true;
-        let width = self.measure::<true, _>(0, &mut |layout, depth| -> Result<(), String> {
+        let width = self.measure(0, &mut |layout, depth| -> Result<(), String> {
             if depth >= CALL_FRAME_LIMIT {
                 return Err("excessively nested parameter layout".into());
             }
@@ -524,44 +544,34 @@ impl ValueLayout {
     }
 
     pub fn slots(&self) -> Option<usize> {
-        let Ok(width) =
-            self.measure::<false, _>(0, &mut |_, _| Ok::<_, std::convert::Infallible>(()));
+        let Ok(width) = self.measure(0, &mut |_, _| Ok::<_, std::convert::Infallible>(()));
         width
     }
 
-    // Admission must still diagnose malformed later fields after a width has overflowed.
-    fn measure<const CHECK_ALL: bool, E>(
+    // Structural admission diagnoses malformed later fields even if a width
+    // overflows. Width-only queries use the same traversal with a no-op visitor.
+    fn measure<E>(
         &self,
         depth: usize,
         visit: &mut impl FnMut(&Self, usize) -> Result<(), E>,
     ) -> Result<Option<usize>, E> {
         visit(self, depth)?;
-        let mut child = |layout: &Self| layout.measure::<CHECK_ALL, E>(depth + 1, visit);
+        let mut child = |ty: &Self| ty.measure(depth + 1, visit);
         Ok(match self {
             Self::Managed(_) => Some(1),
             Self::Scalar(ty) => Some(ty.slots()),
-            Self::Sequence(fields) => {
-                let mut total = Some(0_usize);
-                for field in fields {
-                    total = total.zip(child(field)?).and_then(|(a, b)| a.checked_add(b));
-                    if !CHECK_ALL && total.is_none() {
-                        break;
-                    }
-                }
-                total
-            }
             Self::Array { element, len } => {
-                child(element)?.and_then(|width| width.checked_mul(usize::from(*len)))
+                child(element)?.and_then(|n| n.checked_mul((*len).into()))
             }
-            Self::Variants(variants) => {
-                let mut largest = (!variants.is_empty()).then_some(0_usize);
-                for variant in variants.values() {
-                    largest = largest.zip(child(variant)?).map(|(a, b)| a.max(b));
-                    if !CHECK_ALL && largest.is_none() {
-                        break;
-                    }
+            Self::Sequence(fields) => fields.iter().try_fold(Some(0usize), |sum, ty| {
+                Ok(sum.zip(child(ty)?).and_then(|(a, b)| a.checked_add(b)))
+            })?,
+            Self::Variants(cases) => {
+                let mut largest = (!cases.is_empty()).then_some(0usize);
+                for case in cases.values() {
+                    largest = largest.zip(child(case)?).map(|(a, b)| a.max(b));
                 }
-                largest.and_then(|width| width.checked_add(1))
+                largest.and_then(|n| n.checked_add(1))
             }
         })
     }
@@ -662,7 +672,7 @@ impl ScreenInterface {
     pub fn validate(&self) -> Result<(), String> {
         // A request and its screen key occupy at most 64 slots together.
         for (ty, limit) in [(&self.request, 63), (&self.result, VALUE_SLOT_LIMIT)] {
-            let width = ty.layout.measure::<true, _>(0, &mut |layout, depth| {
+            let width = ty.layout.measure(0, &mut |layout, depth| {
                 if depth >= CALL_FRAME_LIMIT {
                     return Err("excessively nested screen interface".to_owned());
                 }

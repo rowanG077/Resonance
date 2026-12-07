@@ -1,9 +1,10 @@
 //! Pedestal lights follow sampled arcs, then the player receives a final glow.
 use super::{
-    BillboardEffect, DrawSlots, Fade, NEUTRAL_TINT,
-    emission::{ArcPath, normalized, sprite},
+    Batch, BillboardEffect, Fade, NEUTRAL_TINT,
+    emission::{ArcPath, ParticleRandom, normalized, sprite},
 };
-use crate::{GameWorld, Operation};
+use crate::{Actor, Operation, world::random};
+use std::collections::BTreeMap;
 
 const LIGHTS: usize = 7;
 const TRANSFER_TICKS: u32 = 60;
@@ -20,44 +21,45 @@ struct Light {
     active: bool,
 }
 
+scene_state! {
 #[derive(Debug, Clone)]
 pub(crate) struct Transfer {
-    station: i32,
-    player: i32,
-    born: u32,
+    station: i32 = station,
+    player: i32 = player,
+    // Let the interaction start before launching its lights.
+    born: u32 = tick + 2,
     lights: Vec<Light>,
-    pub operation: Operation,
+    pub operation: Operation = operation,
+}
+pub fn new(station: i32, player: i32, operation: Operation, tick: u32) -> Self;
 }
 impl Transfer {
-    pub fn new(station: i32, player: i32, operation: Operation, tick: u32) -> Self {
-        Self {
-            station,
-            player,
-            // Let the interaction start before launching its lights.
-            born: tick + 2,
-            lights: Vec::new(),
-            operation,
-        }
-    }
-
-    pub fn update(&mut self, world: &mut GameWorld, slots: &mut DrawSlots) -> Result<(), String> {
-        if !self.operation.is_pending() || world.tick < self.born {
+    pub fn update(
+        &mut self,
+        actors: &BTreeMap<i32, Actor>,
+        clock: u32,
+        rng: &mut u32,
+        slots: &mut Batch<'_>,
+    ) -> Result<(), String> {
+        if !self.operation.is_pending() || slots.tick < self.born {
             return Ok(());
         }
-        let (Ok(station), Ok(player)) = (world.actor_id(self.station), world.actor_id(self.player))
-        else {
+        let (Ok(station), Ok(player)) = (
+            crate::authored::actors::resolve(actors, self.station),
+            crate::authored::actors::resolve(actors, self.player),
+        ) else {
             return self.operation.complete(None);
         };
-        let mut target = world.actors[&player].position;
+        let mut target = actors[&player].position;
         target[2] += PLAYER_HEIGHT;
-        let [r, g, b] = world.actors[&station].script_tint;
-        let age = world.tick - self.born;
+        let [r, g, b] = actors[&station].script_tint;
+        let age = slots.tick - self.born;
         if age >= TRANSFER_TICKS + AFTERGLOW_TICKS {
             return self.operation.complete(None);
         }
         if age == 0 {
-            let mut source = world.actors[&station].position;
-            source[2] += (world.effect_tick as f32).to_radians().sin() * 10. + 150.;
+            let mut source = actors[&station].position;
+            source[2] += (clock as f32).to_radians().sin() * 10. + 150.;
             let delta: [f32; 3] = std::array::from_fn(|i| target[i] - source[i]);
             let away = normalized([-delta[0], -delta[1], 0.]);
             let (fan, forward) = FAN_TILT.to_radians().sin_cos();
@@ -71,7 +73,7 @@ impl Transfer {
                         away[1] * forward + away[0] * fan * sin,
                         fan * cos,
                     ];
-                    let speed = 2.33 + (world.random() & 15) as f32 / 64.;
+                    let speed = 2.33 + rng.sample(16) / 64.;
                     Light {
                         path: ArcPath::new(source, delta, speed, |i, direction| {
                             (launch[i] - direction) * speed * CURVATURE
@@ -81,12 +83,12 @@ impl Transfer {
                     }
                 })
                 .collect();
-            slots.emit(world, self.glow(source, [r, g, b, 128], 12., -4.))?;
+            slots.emit(self.glow(source, [r, g, b, 128], 12., -4.))?;
         } else {
             for light in self.lights.iter_mut().filter(|light| light.active) {
-                world.random();
+                random(rng);
                 if age == 2 {
-                    world.random();
+                    random(rng);
                 }
                 light.position = light.path.at(age.min(light.path.duration));
                 // Even a zero-width trail occupies its place among blended lights.
@@ -95,7 +97,7 @@ impl Transfer {
                 trail.operation = Some(self.operation.clone());
                 trail.rgba[3] = 255;
                 trail.fade = Fade::Linear(-10.);
-                slots.emit(world, trail)?;
+                slots.emit(trail)?;
                 light.active = age < TRANSFER_TICKS
                     && ((light.position[0] - target[0]).powi(2)
                         + (light.position[1] - target[1]).powi(2))
@@ -106,12 +108,18 @@ impl Transfer {
         Ok(())
     }
 
-    pub fn draw(&self, world: &mut GameWorld, slots: &mut DrawSlots) -> Result<(), String> {
+    pub fn draw(
+        &self,
+        actors: &BTreeMap<i32, Actor>,
+        clock: u32,
+        rng: &mut u32,
+        slots: &mut Batch<'_>,
+    ) -> Result<(), String> {
         if !self.operation.is_pending() || self.lights.is_empty() {
             return Ok(());
         }
-        let station = world.actor_id(self.station)?;
-        let [r, g, b] = world.actors[&station].script_tint;
+        let station = crate::authored::actors::resolve(actors, self.station)?;
+        let [r, g, b] = actors[&station].script_tint;
         for (index, light) in self
             .lights
             .iter()
@@ -129,12 +137,11 @@ impl Transfer {
                 sprite.rgba[3] = alpha;
                 sprite.fade = Fade::Linear(fade);
                 if image == super::STAR_SPRITE {
-                    sprite.rotation[2] =
-                        if index % 2 == 0 { -4. } else { 4. } * world.effect_tick as f32;
+                    sprite.rotation[2] = if index % 2 == 0 { -4. } else { 4. } * clock as f32;
                 }
-                slots.emit(world, sprite)?;
+                slots.emit(sprite)?;
             }
-            if world.effect_tick.is_multiple_of(4) {
+            if clock.is_multiple_of(4) {
                 for (speed, rgba) in [
                     (-0.02, [NEUTRAL_TINT, NEUTRAL_TINT, NEUTRAL_TINT, 128]),
                     (-3., [r, g, b, 128]),
@@ -144,18 +151,18 @@ impl Transfer {
                     halo.operation = Some(self.operation.clone());
                     halo.fade = Fade::Linear(0.);
                     halo.rgba = rgba;
-                    halo.rotation[2] = world.random() as f32;
+                    halo.rotation[2] = random(rng) as f32;
                     halo.velocity[2] = speed;
-                    slots.emit(world, halo)?;
+                    slots.emit(halo)?;
                 }
             }
         }
-        if world.tick - self.born == TRANSFER_TICKS {
-            let player = world.actor_id(self.player)?;
-            let mut target = world.actors[&player].position;
+        if slots.tick - self.born == TRANSFER_TICKS {
+            let player = crate::authored::actors::resolve(actors, self.player)?;
+            let mut target = actors[&player].position;
             target[2] += PLAYER_HEIGHT;
-            slots.emit(world, self.glow(target, [r, g, b, 255], 12., -8.))?;
-            slots.emit(world, self.glow(target, [255, 255, 255, 128], 6., -4.))?;
+            slots.emit(self.glow(target, [r, g, b, 255], 12., -8.))?;
+            slots.emit(self.glow(target, [255, 255, 255, 128], 6., -4.))?;
         }
         Ok(())
     }

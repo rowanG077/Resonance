@@ -84,7 +84,8 @@ pub fn append_mesh(
     json!({"name":mesh.name,"primitives":primitives})
 }
 
-fn bounds(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+/// Axis-aligned bounds for positions. Empty meshes have zero extent at the origin.
+pub fn bounds(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     let mut min = [f32::INFINITY; 3];
     let mut max = [f32::NEG_INFINITY; 3];
     for point in points {
@@ -180,10 +181,31 @@ pub fn float_attribute<const N: usize>(
     accessors: &mut Vec<Value>,
     data: &[[f32; N]],
 ) -> usize {
+    let index = float_accessor(buffer, views, accessors, data);
+    views.last_mut().unwrap()["target"] = json!(VERTEX_BUFFER);
+    if N == 1 {
+        // Keep the vertex writer's historical spelling for single-value vectors.
+        accessors[index]["type"] = json!("VEC1");
+    }
+    index
+}
+
+/// Write tightly packed floats. Animation channels and timelines have no vertex target.
+pub fn float_accessor<const N: usize>(
+    buffer: &mut Vec<u8>,
+    views: &mut Vec<Value>,
+    accessors: &mut Vec<Value>,
+    data: &[[f32; N]],
+) -> usize {
     let offset = append_floats(buffer, data.iter().flatten().copied());
     let view = views.len();
-    views.push(json!({"buffer":0,"byteOffset":offset,"byteLength":std::mem::size_of_val(data),"target":VERTEX_BUFFER}));
+    views.push(json!({"buffer":0, "byteOffset":offset, "byteLength":std::mem::size_of_val(data)}));
     let accessor = accessors.len();
-    accessors.push(json!({"bufferView":view,"componentType":FLOAT,"count":data.len(),"type":format!("VEC{N}")}));
+    let kind = if N == 1 {
+        "SCALAR".into()
+    } else {
+        format!("VEC{N}")
+    };
+    accessors.push(json!({"bufferView":view,"componentType":FLOAT,"count":data.len(),"type":kind}));
     accessor
 }

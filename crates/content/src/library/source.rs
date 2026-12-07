@@ -3,7 +3,7 @@ use super::*;
 
 /// Read independent paths concurrently. Keep results and errors in input
 /// order so that scheduling cannot affect the assembled library.
-pub(super) fn read_paths<P: Send + Default, T: Send>(
+pub(super) fn read_paths<P: Send, T: Send>(
     paths: impl Iterator<Item = P>,
     read: impl Fn(P) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
@@ -12,19 +12,27 @@ pub(super) fn read_paths<P: Send + Default, T: Send>(
 
 /// Each worker takes a batch and fills its slots. Keep both error precedence
 /// and publication order independent of the order in which the jobs complete.
-pub(crate) fn ordered<P: Send + Default, T: Send>(
+pub(crate) fn ordered<P: Send, T: Send>(
     paths: impl Iterator<Item = P>,
     (threshold, max_workers, batch_size): (usize, usize, usize),
     panic: &'static str,
     read: impl Fn(P) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
-    let mut jobs: Vec<_> = paths.map(|path| (path, None)).collect();
+    // Most scene loads and small layer scans can run straight through
+    // the iterator. A parallel slot consumes its input exactly once.
+    if paths.size_hint().1.is_some_and(|count| count < threshold) {
+        return paths.map(read).collect();
+    }
+    let mut jobs: Vec<_> = paths.map(|path| (Some(path), None)).collect();
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(max_workers)
         .min(jobs.len().div_ceil(batch_size));
     if jobs.len() < threshold || workers < 2 {
-        return jobs.into_iter().map(|(path, _)| read(path)).collect();
+        return jobs
+            .into_iter()
+            .map(|(path, _)| read(path.unwrap()))
+            .collect();
     }
     // Claim a prefix in input order. On failure, finish earlier batches
     // so the first reported error is deterministic and abandon the tail.
@@ -34,7 +42,7 @@ pub(crate) fn ordered<P: Send + Default, T: Send>(
             break;
         };
         for (path, result) in batch {
-            if result.insert(read(std::mem::take(path))).is_err() {
+            if result.insert(read(path.take().unwrap())).is_err() {
                 pending.lock().unwrap().take();
                 return;
             }
@@ -96,9 +104,8 @@ impl Source {
 
     pub fn memory(name: impl Into<String>, files: BTreeMap<String, Arc<[u8]>>) -> Result<Self> {
         let name = name.into();
-        ensure!(
-            !name.trim().is_empty() && !name.chars().any(char::is_control),
-            "invalid in-memory source name"
+        requirements!("invalid in-memory source name" =>
+            !name.trim().is_empty(), !name.chars().any(char::is_control)
         );
         for path in files.keys() {
             validate_path(path)?;
@@ -113,7 +120,7 @@ impl Source {
         }
     }
 
-    pub(super) fn visit_entries(
+    pub(crate) fn visit_entries(
         &self,
         mut visit: impl FnMut(&str, bool) -> Result<()>,
     ) -> Result<()> {
@@ -160,7 +167,7 @@ impl Source {
     }
 
     /// Inspect a private file in an unpublished mod, with the same checks as gameplay.
-    #[cfg(feature = "media-export")]
+    #[cfg(any(test, feature = "media-export"))]
     pub(crate) fn read_media(&self, path: &str) -> Result<Arc<[u8]>> {
         self.open(path)?
             .with_context(|| format!("missing media file {path}"))?

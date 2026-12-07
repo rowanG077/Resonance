@@ -37,7 +37,7 @@ pub fn prepare(
                 }
                 row.contact.radius = volume.radius;
                 row.contact.height = volume.height;
-                row.contact.recoil_direction = volume.recoil_direction;
+                row.contact.hit = volume.recoil_direction;
             }
             row.lifetime = rule.lifetime.or(row.lifetime);
             row.motion.turn = rule.turn.or(row.motion.turn);

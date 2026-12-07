@@ -1,10 +1,11 @@
 //! Exercise the real mod folders through the offscreen field renderer. A
 //! changing clock or cursor alone must not count as a moving character.
 use super::scenario::Scenario;
+use crate::test_support::observe;
 use anyhow::{Context, Result, ensure};
 use bevy::prelude::Image;
 use resonance_events::input::Button;
-use resonance_game::menu::{Menu, script::Draw};
+use resonance_game::menu::Menu;
 use std::{
     collections::VecDeque,
     fs::File,
@@ -12,58 +13,97 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::mpsc::Receiver,
-    time::Instant,
 };
 
-fn menu(scenario: &Scenario) -> &Menu {
-    scenario.session().menu().expect("expected an open menu")
-}
+impl Scenario {
+    fn menu(&self) -> &Menu {
+        self.session().menu().expect("expected an open menu")
+    }
 
-// Hold the current pose while any incoming members and weapons load.
-fn settle(scenario: &mut Scenario) -> Result<()> {
-    let start = Instant::now();
-    loop {
-        scenario.update()?;
-        if crate::menu_scene::ready(scenario.app.world())? {
-            break;
+    fn settle_menu(&mut self) -> Result<()> {
+        // Keep the current pose while any incoming members and weapons load.
+        crate::test_support::until(60, 0, "menu scene assets never became ready", || {
+            self.update()?;
+            Ok(crate::menu_scene::ready(self.app.world())?.then_some(()))
+        })?;
+        // Let queued uploads and the offscreen camera reach the output pass.
+        self.advance(6)
+    }
+
+    fn capture_menu(&mut self, name: &str) -> Result<image::RgbImage> {
+        self.settle_menu()?;
+        let path = std::env::var_os("RESONANCE_MENU_CAPTURE_DIR").map(PathBuf::from);
+        if let Some(dir) = &path {
+            std::fs::create_dir_all(dir)?
         }
-        ensure!(
-            start.elapsed().as_secs() < 60,
-            "menu scene assets never became ready"
-        );
+        self.capture(path.map(|dir| dir.join(name)))
     }
-    // Let queued uploads and the offscreen camera reach the output pass.
-    scenario.advance(6)
-}
 
-fn capture(scenario: &mut Scenario, name: &str) -> Result<Vec<u8>> {
-    settle(scenario)?;
-    let receive = scenario.request_screenshot();
-    let image = scenario.read_screenshot(receive)?;
-    if let Some(dir) = std::env::var_os("RESONANCE_MENU_CAPTURE_DIR") {
-        std::fs::create_dir_all(&dir)?;
-        crate::screenshot::write(&image, &Path::new(&dir).join(name), None)?;
+    fn visit(
+        &mut self,
+        buttons: &[Button],
+        ticks: usize,
+        key: &str,
+        field_tick: u32,
+    ) -> Result<&mut Self> {
+        self.select(buttons, ticks)?;
+        observe!(key;
+            self.menu().script_key().unwrap().as_str() => key;
+            self.session().events.tick() => field_tick;
+        );
+        Ok(self)
     }
-    Ok(image.try_into_dynamic()?.to_rgb8().into_raw())
+
+    fn lineup(&self, range: Range<usize>) -> Result<()> {
+        let menu = self.menu();
+        let selection = menu
+            .script_frame()
+            .and_then(|frame| frame.viewport())
+            .filter(|view| view.panel)
+            .context("missing party viewport in menu panel")?;
+        let actors = selection.scene.members.iter().map(|actor| &actor.who);
+        observe!("visible party";
+            menu.ui.get("menu::main_state::first", 0) => range.start as i32;
+            actors.eq(&menu.party().formation[range]);
+        );
+        Ok(())
+    }
+
+    fn full_party(&mut self) -> Result<()> {
+        let menu = self
+            .session_mut()
+            .menu_mut()
+            .context("missing player menu")?;
+        assert_eq!(menu.script_key().unwrap().as_str(), "menus/main");
+        // Populate this visit's checkpoint without touching any save or import.
+        let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
+        party.formation = party
+            .members
+            .iter()
+            .take(8)
+            .map(|m| m.character.clone())
+            .collect();
+        self.tick(3)?;
+        self.lineup(0..4)
+    }
 }
 
 fn changed_pixels(
-    first: &[u8],
-    second: &[u8],
-    width: usize,
-    columns: Range<usize>,
-    rows: Range<usize>,
+    first: &image::RgbImage,
+    second: &image::RgbImage,
+    columns: Range<u32>,
+    rows: Range<u32>,
 ) -> usize {
-    let mut changed = 0;
-    for y in rows {
-        for x in columns.clone() {
-            let i = (y * width + x) * 3;
-            if (i..i + 3).any(|c| first[c].abs_diff(second[c]) > 16) {
-                changed += 1;
-            }
-        }
-    }
-    changed
+    rows.flat_map(|y| columns.clone().map(move |x| (x, y)))
+        .filter(|&(x, y)| {
+            let before = first.get_pixel(x, y).0;
+            let after = second.get_pixel(x, y).0;
+            before
+                .into_iter()
+                .zip(after)
+                .any(|(a, b)| a.abs_diff(b) > 16)
+        })
+        .count()
 }
 
 fn open(resolution: &str, layers: &[&str]) -> Result<Scenario> {
@@ -77,22 +117,14 @@ fn open(resolution: &str, layers: &[&str]) -> Result<Scenario> {
     scenario.enter_playable_field()?;
     if layers.contains(&"journal") {
         let world = &mut scenario.session_mut().field_mut().events.world;
-        world.event_records.insert(
-            0,
-            resonance_events::EventRecord {
-                value: 1,
-                extra: 0,
-                tick: 0,
-                level: None,
-                recorded_at: None,
-            },
-        );
+        world
+            .event_records
+            .insert(0, crate::field_ui::fixture::record(0));
         world
             .event_flags
             .insert(symphonia_constants::StoryFlag::FirstSwordDancerDefeated.raw());
     }
-    scenario.press(Button::Menu)?;
-    scenario.tick(20)?;
+    scenario.select(&[Button::Menu], 20)?;
     Ok(scenario)
 }
 
@@ -123,144 +155,84 @@ fn stock_tech_shortcuts_and_auto_grid_render_in_the_field() -> Result<()> {
             }
         }
     }
-    let mut previous = Vec::new();
+    let mut previous = image::RgbImage::default();
     for (button, focus, columns, name) in [
         (Accept, SHORTCUTS, 1, "shortcuts.png"),
         (Down, LIST, 1, "select.png"),
         (NextPage, LIST, 2, "auto.png"),
     ] {
         for key in [Accept, button] {
-            scene.press(key)?;
-            scene.tick(1)?;
+            scene.select(&[key], 1)?;
         }
         if focus == SHORTCUTS {
             scene.tick(24)?;
         }
-        let menu = menu(&scene);
+        let menu = scene.menu();
         assert_eq!(menu.page(), Page::Tech);
         assert_eq!(menu.ui.get("menu::tech_state::focus", -1), focus);
         assert_eq!(menu.ui.get("menu::tech_state::columns", 0), columns);
         assert!(!menu.needs_physical_capture());
-        let current = capture(&mut scene, name)?;
+        let current = scene.capture_menu(name)?;
         assert!(current != previous, "unchanged Tech page at {name}");
         previous = current;
     }
     Ok(())
 }
 
-fn lineup(scenario: &Scenario, range: Range<usize>) -> Result<()> {
-    let menu = menu(scenario);
-    let panel = menu
-        .script_frame()
-        .unwrap()
-        .panel
-        .as_ref()
-        .context("missing party panel")?;
-    let scene = panel
-        .iter()
-        .find_map(|draw| match draw {
-            Draw::Scene(s) => Some(s),
-            _ => None,
-        })
-        .context("missing party viewport")?;
-    assert_eq!(
-        menu.ui.get("menu::main_state::first", 0),
-        range.start as i32
-    );
-    assert!(
-        scene
-            .members
-            .iter()
-            .map(|actor| &actor.who)
-            .eq(&menu.party().formation[range])
-    );
-    Ok(())
-}
-
-fn full_party(scenario: &mut Scenario) -> Result<()> {
-    let menu = scenario
-        .session_mut()
-        .menu_mut()
-        .context("missing player menu")?;
-    assert_eq!(menu.script_key().unwrap().as_str(), "menus/main");
-    // Populate this visit's checkpoint without touching any save or import.
-    let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
-    party.formation = party
-        .members
-        .iter()
-        .take(8)
-        .map(|m| m.character.clone())
-        .collect();
-    scenario.tick(3)?;
-    lineup(scenario, 0..4)
-}
-
 #[test]
 #[ignore = "requires imported assets and a native GPU; run serially"]
 fn animated_party_and_event_journal_share_a_live_field_menu() -> Result<()> {
     let mut scenario = open("1280x720", &["journal", "animated-party"])?;
-    let before = scenario.session().field().events.tick();
-    lineup(&scenario, 0..3)?;
-    let first = capture(&mut scenario, "party.png")?;
+    let before = scenario.session().events.tick();
+    scenario.lineup(0..3)?;
+    let first = scenario.capture_menu("party.png")?;
     assert_eq!(first.len(), 1280 * 720 * 3);
     scenario.tick(37)?;
-    let second = capture(&mut scenario, "party-idle.png")?;
+    let second = scenario.capture_menu("party-idle.png")?;
     for actor in 0..3 {
         let start = 160 + actor * 320 + 45;
         let end = 160 + (actor + 1) * 320 - 45;
-        let changed = changed_pixels(&first, &second, 1280, start..end, 225..428);
+        let changed = changed_pixels(&first, &second, start..end, 225..428);
         ensure!(
             changed > 20,
             "actor {actor} rendered no idle motion ({changed} pixels)"
         );
     }
     use Button::{Accept, Cancel, Down, Right, Start};
-    let visit = |scene: &mut Scenario, buttons: &[Button], ticks, key: &str| -> Result<()> {
-        for &button in buttons {
-            scene.press(button)?;
-        }
-        scene.tick(ticks)?;
-        assert_eq!(menu(scene).script_key().unwrap().as_str(), key);
-        assert_eq!(scene.session().field().events.tick(), before);
-        Ok(())
-    };
     // Both destinations share Synopsis's original command in the first row.
-    for _ in 0..4 {
-        scenario.press(Right)?;
-    }
-    visit(&mut scenario, &[Accept], 3, "menus/journal")?;
-    let chooser = capture(&mut scenario, "journal-index.png")?;
-    visit(&mut scenario, &[Accept], 20, "menus/synopsis")?;
-    let synopsis = capture(&mut scenario, "synopsis.png")?;
-    visit(&mut scenario, &[Cancel], 20, "menus/journal")?;
-    visit(
-        &mut scenario,
-        &[Down, Accept],
-        3,
-        "menus/journal/sidequests",
-    )?;
-    let quests = capture(&mut scenario, "journal.png")?;
-    visit(&mut scenario, &[Start], 2, "menus/journal/pin")?;
-    let pin = capture(&mut scenario, "journal-pin.png")?;
+    let choose = [Right, Right, Right, Right, Accept];
+    let chooser = scenario
+        .visit(&choose, 3, "menus/journal", before)?
+        .capture_menu("journal-index.png")?;
+    let synopsis = scenario
+        .visit(&[Accept], 20, "menus/synopsis", before)?
+        .capture_menu("synopsis.png")?;
+    scenario.visit(&[Cancel], 20, "menus/journal", before)?;
+    let quests = scenario
+        .visit(&[Down, Accept], 3, "menus/journal/sidequests", before)?
+        .capture_menu("journal.png")?;
+    let pin = scenario
+        .visit(&[Start], 2, "menus/journal/pin", before)?
+        .capture_menu("journal-pin.png")?;
     // The field is paused. Outside the 4:3 canvas the chooser dims Main,
     // while both child screens must match the stock Synopsis backdrop.
     for margin in [0..160, 1120..1280] {
-        let changed = |image| changed_pixels(&synopsis, image, 1280, margin.clone(), 0..720);
+        let changed =
+            |image: &image::RgbImage| changed_pixels(&synopsis, image, margin.clone(), 0..720);
         assert!(changed(&chooser) > 10_000, "undimmed margin {margin:?}");
         assert_eq!(changed(&quests), 0, "quest list margin {margin:?}");
         assert_eq!(changed(&pin), 0, "pin prompt margin {margin:?}");
     }
-    visit(&mut scenario, &[Accept], 2, "menus/journal/sidequests")?;
-    capture(&mut scenario, "journal-pinned.png")?;
-    visit(&mut scenario, &[Cancel], 2, "menus/journal")?;
-    scenario.press(Cancel)?;
-    scenario.tick(2)?;
-    full_party(&mut scenario)?;
-    capture(&mut scenario, "active.png")?;
-    scenario.press(Button::NextPage)?;
-    scenario.tick(3)?;
-    lineup(&scenario, 4..8)?;
-    capture(&mut scenario, "reserve.png")?;
+    scenario
+        .visit(&[Accept], 2, "menus/journal/sidequests", before)?
+        .capture_menu("journal-pinned.png")?;
+    scenario.visit(&[Cancel], 2, "menus/journal", before)?;
+    scenario.select(&[Cancel], 2)?;
+    scenario.full_party()?;
+    scenario.capture_menu("active.png")?;
+    scenario.select(&[Button::NextPage], 3)?;
+    scenario.lineup(4..8)?;
+    scenario.capture_menu("reserve.png")?;
     Ok(())
 }
 
@@ -268,29 +240,25 @@ fn animated_party_and_event_journal_share_a_live_field_menu() -> Result<()> {
 #[ignore = "requires imported assets and a native GPU; run serially"]
 fn character_manager_renders_selected_member_from_main() -> Result<()> {
     let mut scene = open("1280x960", &["character-manager"])?;
-    let index = menu(&scene)
+    let index = scene
+        .menu()
         .main_entries()
         .position(|(_, label)| label == "Characters")
         .context("missing Characters command")?;
     for _ in 0..index {
-        scene.press(Button::Right)?;
-        scene.tick(1)?;
+        scene.select(&[Button::Right], 1)?;
     }
-    let mut sheet = |button, name: &str| -> Result<_> {
-        scene.press(button)?;
-        scene.tick(2)?;
-        let menu = menu(&scene);
-        assert_eq!(
-            menu.script_key().unwrap().as_str(),
-            "menus/character-manager"
-        );
-        capture(&mut scene, name)
+    let before = scene.session().events.tick();
+    let mut sheet = |button, name: &str| {
+        scene
+            .visit(&[button], 2, "menus/character-manager", before)?
+            .capture_menu(name)
     };
     let first = sheet(Button::Accept, "character-manager.png")?;
     let next = sheet(Button::NextPage, "character-manager-next.png")?;
 
     // Sample the painted face above the name, away from the counter and cursor.
-    let changed = changed_pixels(&first, &next, 1280, 120..380, 110..230);
+    let changed = changed_pixels(&first, &next, 120..380, 110..230);
     ensure!(changed > 1000, "portrait did not change ({changed} pixels)");
     Ok(())
 }
@@ -328,21 +296,20 @@ fn write_frame(scenario: &mut Scenario, receive: Receiver<Image>, file: &mut Fil
 #[ignore = "requires imported assets and a native GPU; run serially"]
 fn animated_party_1080p60() -> Result<()> {
     let mut scenario = open("1920x1080", &["animated-party"])?;
-    full_party(&mut scenario)?;
-    settle(&mut scenario)?;
+    scenario.full_party()?;
+    scenario.settle_menu()?;
     let Some(path) = std::env::var_os("RESONANCE_MENU_VIDEO") else {
         let previews = std::env::var_os("RESONANCE_MENU_CAPTURE_DIR").map(PathBuf::from);
         for (page, range) in [("active", 0..4), ("reserve", 4..8)] {
             if range.start != 0 {
-                scenario.press(Button::NextPage)?;
-                scenario.tick(3)?;
-                settle(&mut scenario)?;
+                scenario.select(&[Button::NextPage], 3)?;
+                scenario.settle_menu()?;
             }
-            lineup(&scenario, range)?;
+            scenario.lineup(range)?;
             if let Some(dir) = &previews {
                 let path = dir.join(format!("{page}.png"));
                 ensure!(!path.exists(), "capture already exists: {}", path.display());
-                capture(&mut scenario, &format!("{page}.png"))?;
+                scenario.capture_menu(&format!("{page}.png"))?;
             }
         }
         return Ok(());
@@ -351,7 +318,7 @@ fn animated_party_1080p60() -> Result<()> {
     let mut file = File::create_new(path)?;
     let mut pending = VecDeque::new();
     let snapshot = |s: &Scenario| {
-        let menu = menu(s);
+        let menu = s.menu();
         (
             menu.tick,
             menu.page(),
@@ -371,7 +338,7 @@ fn animated_party_1080p60() -> Result<()> {
             } else {
                 scenario.tick(1)?;
             }
-            settle(&mut scenario)?;
+            scenario.settle_menu()?;
             pending.push_back(scenario.request_screenshot());
             scenario.update()?;
         } else {
@@ -380,11 +347,11 @@ fn animated_party_1080p60() -> Result<()> {
         }
         assert_eq!(snapshot(&scenario).0, initial.0 + frame as u32 + 1);
         match frame {
-            180 | 660 => lineup(&scenario, 4..8)?,
-            270 | 899 => lineup(&scenario, 0..4)?,
-            525 => lineup(&scenario, 1..5)?,
-            567 => lineup(&scenario, 2..6)?,
-            609 => lineup(&scenario, 3..7)?,
+            180 | 660 => scenario.lineup(4..8)?,
+            270 | 899 => scenario.lineup(0..4)?,
+            525 => scenario.lineup(1..5)?,
+            567 => scenario.lineup(2..6)?,
+            609 => scenario.lineup(3..7)?,
             _ => {}
         }
         // Readbacks may arrive out of order. Limit outstanding GPU requests

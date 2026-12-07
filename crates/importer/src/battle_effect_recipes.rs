@@ -4,7 +4,7 @@
 use crate::prelude::*;
 use edits::EditState;
 use resonance_content::battle_effect::{
-    EffectOperation, ModelParent, ParticleBirth, ScheduledEvent, UvAnimation, UvChange,
+    EffectOperation, ModelParent, ParticleBirth, ParticleBlend, ScheduledEvent,
     declaration::Declaration,
     document::{Definition, STUN_BIRD},
     visual::{Orientation, ParticleShape, ParticleTexture},
@@ -29,15 +29,61 @@ pub(crate) fn modifier_layout(opcode: u16) -> Result<(usize, usize)> {
     })
 }
 
-struct Row<'a>(&'a [u8]);
+/// Keep source records borrowed. Only render flags differ between declaration
+/// variants. Both editions store the per-update RGBA increments and decrements
+/// once. Doubling them makes sword arcs disappear halfway through their lifetime.
+#[derive(Clone, Copy)]
+pub(crate) enum Row<'a> {
+    Disc(&'a [u8]),
+    Actor(&'a [u8; 360], u32),
+    Uv(&'a [u8; 12]),
+}
 
-impl Row<'_> {
+impl std::ops::Index<usize> for Row<'_> {
+    type Output = u8;
+    fn index(&self, at: usize) -> &u8 {
+        &self.tail(at)[0]
+    }
+}
+
+impl<'a> Row<'a> {
+    // All layout coordinates in the compiler are relative to the compact
+    // actor. Steam expands flags at 20 and aligns UV coordinates at 4.
+    fn tail(&self, at: usize) -> &'a [u8] {
+        match self {
+            Self::Disc(row) => &row[at..],
+            Self::Actor(row, _) => &row[at + if at >= 24 { 8 } else { 0 }..],
+            Self::Uv(row) => &row[at + if at >= 2 { 2 } else { 0 }..],
+        }
+    }
+
     fn short(&self, at: usize) -> i16 {
-        i16::from_be_bytes(self.0[at..at + 2].try_into().unwrap())
+        let bytes = self.tail(at)[..2].try_into().unwrap();
+        match self {
+            Self::Disc(_) => i16::from_be_bytes(bytes),
+            _ => i16::from_le_bytes(bytes),
+        }
     }
 
     fn word(&self, at: usize) -> u32 {
-        u32::from_be_bytes(self.0[at..at + 4].try_into().unwrap())
+        if let Self::Actor(_, flags) = self
+            && at == 20
+        {
+            return *flags;
+        }
+        let bytes = self.tail(at)[..4].try_into().unwrap();
+        match self {
+            Self::Disc(_) => u32::from_be_bytes(bytes),
+            _ => u32::from_le_bytes(bytes),
+        }
+    }
+
+    fn empty(&self) -> bool {
+        self[50] == 255
+            && self.word(20) == 0
+            && self.tail(0)[..20] == [0; 20]
+            && self.tail(24)[..26] == [0; 26]
+            && self.tail(51).iter().all(|&b| b == 0)
     }
 
     fn float(&self, at: usize) -> f32 {
@@ -61,30 +107,6 @@ fn shift_lifetime(birth: &mut ParticleBirth, delta: f32) {
         range.min += delta;
         range.max += delta;
     }
-}
-
-/// Collect native spawn selectors before each owner's declaration policy runs.
-fn palette_selectors(programs: &[Vec<ScheduledEvent>]) -> BTreeMap<u8, BTreeSet<u8>> {
-    let mut used = BTreeMap::<u8, BTreeSet<u8>>::new();
-    for event in programs.iter().flatten() {
-        if let EffectOperation::Spawn {
-            particle,
-            palette,
-            birth,
-            ..
-        } = &event.operation
-        {
-            let selectors = used.entry(*particle).or_default();
-            selectors.extend(palette);
-            for range in [birth.palette, birth.alpha_palette].into_iter().flatten() {
-                selectors.extend(
-                    range.min.round().clamp(0., 255.) as u8
-                        ..=range.max.round().clamp(0., 255.) as u8,
-                );
-            }
-        }
-    }
-    used
 }
 
 /// The six pools need not be stored in directory order. A shared start
@@ -151,12 +173,11 @@ pub struct Command {
     pub operand: u16,
 }
 
-/// Disc banks borrow their big-endian records. The Steam reader supplies
-/// converted records directly, without fabricating a disc file and offsets.
+/// Commands share one timeline while declarations and UV records borrow the source.
 pub struct NativeBank<'a> {
     pub modifiers: Cow<'a, [u8]>,
-    pub actors: Cow<'a, [u8]>,
-    pub uv: Cow<'a, [u8]>,
+    pub actors: Vec<Row<'a>>,
+    pub uv: Vec<Row<'a>>,
     pub commands: Vec<Command>,
     /// Command indices, in native program order.
     pub roots: Vec<usize>,
@@ -164,10 +185,7 @@ pub struct NativeBank<'a> {
 
 impl<'a> NativeBank<'a> {
     pub(crate) fn read(bytes: &'a [u8]) -> Result<Self> {
-        ensure!(
-            bytes.starts_with(b"ef1\0") && bytes.len() >= 20,
-            "invalid effect bank"
-        );
+        requirements!("invalid effect bank" => bytes.starts_with(b"ef1\0"), bytes.len() >= 20);
         let offsets: &[[u8; 2]; 6] = bytes[8..20].as_chunks::<2>().0.try_into()?;
         let pools = Pools::split(
             bytes,
@@ -178,18 +196,14 @@ impl<'a> NativeBank<'a> {
         let actors = pools.actors;
         let remainder = actors.len() % 352;
         let tail = &actors[actors.len() - remainder..];
-        ensure!(
-            remainder <= 4 && (tail.iter().all(|&byte| byte == 0) || tail == [255, 255, 0, 0]),
-            "misaligned effect actor pool"
+        requirements!("misaligned effect actor pool" =>
+            remainder <= 4, (tail.iter().all(|&byte| byte == 0) || tail == [255, 255, 0, 0])
         );
         let actors = &actors[..actors.len() - remainder];
         let uv = pools.uv;
         ensure!(uv.len().is_multiple_of(10), "misaligned effect UV pool");
         let count = usize::from(bytes[4]);
-        let roots = pools
-            .roots
-            .get(..count * 2)
-            .context("effect program table is truncated")?;
+        let roots = lookup!(pools.roots[..count * 2] => "effect program table is truncated")?;
         let commands = pools
             .commands
             .as_chunks::<6>()
@@ -198,12 +212,12 @@ impl<'a> NativeBank<'a> {
             .map(|row| {
                 let opcode = row[2];
                 let mut argument = row[3];
-                let mut operand = Row(row).short(4) as u16;
+                let mut operand = Row::Disc(row).short(4) as u16;
                 if opcode == 252 {
                     (argument, operand) = (operand as u8, u16::from(argument));
                 }
                 Command {
-                    age: Row(row).short(0),
+                    age: Row::Disc(row).short(0),
                     opcode,
                     argument,
                     operand,
@@ -218,16 +232,20 @@ impl<'a> NativeBank<'a> {
             .collect();
         Ok(Self {
             modifiers: bytes.into(),
-            actors: actors.into(),
-            uv: uv.into(),
+            actors: actors.chunks_exact(352).map(Row::Disc).collect(),
+            uv: uv.chunks_exact(10).map(Row::Disc).collect(),
             commands,
             roots,
         })
     }
 
-    pub(crate) fn actor(&self, index: u8) -> Result<&[u8]> {
+    pub(crate) fn actor_count(&self) -> usize {
+        self.actors.len()
+    }
+
+    pub(crate) fn actor(&self, index: u8) -> Result<&Row<'a>> {
         self.actors
-            .get(usize::from(index) * 352..(usize::from(index) + 1) * 352)
+            .get(usize::from(index))
             .context("effect actor is absent")
     }
 
@@ -235,38 +253,54 @@ impl<'a> NativeBank<'a> {
         particle::read(self.actor(index)?, &self.uv)
     }
 
-    /// Exact atlas requests shared by stored scene and skill programs.
-    pub(crate) fn palette_requests(
+    /// Keep a controller we cannot decode as a whole-program marker.
+    pub(crate) fn decode(&self, bones: &[String], include: &[u8]) -> Result<Definition> {
+        let programs = (0..self.roots.len())
+            .map(|index| {
+                self.program(index, Some(bones)).unwrap_or_else(|error| {
+                    vec![ScheduledEvent {
+                        at: 0,
+                        operation: EffectOperation::Unsupported {
+                            reason: format!("effect program {index}: {error:#}"),
+                        },
+                    }]
+                })
+            })
+            .collect();
+        let mut bank: Definition = Default::default();
+        self.recipes(programs, include)?.publish(&mut bank, None)?;
+        Ok(bank)
+    }
+
+    /// Resolve each selected actor once. Preserve source order for naming and
+    /// aliases, and hold the original strides until the atlas writer binds them.
+    pub(crate) fn recipes(
         &self,
-        programs: &[Vec<ScheduledEvent>],
-    ) -> Result<BTreeMap<(u8, u8), BTreeSet<u8>>> {
-        let mut requested = BTreeMap::<(u8, u8), BTreeSet<u8>>::new();
-        for (actor, mut selectors) in palette_selectors(programs) {
-            let row = self.actor(actor)?;
-            let declaration = particle::read(row, &self.uv)?;
-            let Declaration::Particle { visual, template } = declaration else {
-                ensure!(
-                    matches!(declaration, Declaration::ModelParticle { .. }),
-                    "effect declaration {actor}: unsupported declaration"
-                );
-                continue;
-            };
-            if let ParticleTexture::Atlas { slot, .. } = visual.texture {
-                selectors.extend(template.state.palettes);
-                if let Some(UvAnimation::Frames { frames, .. }) = &template.uv_animation {
-                    for frame in frames {
-                        if let UvChange::Palette { index } = frame.change {
-                            selectors.insert(index);
-                        }
-                    }
-                }
-                requested
-                    .entry((slot, row[6]))
-                    .or_default()
-                    .extend(selectors);
-            }
-        }
-        Ok(requested)
+        programs: Vec<Vec<ScheduledEvent>>,
+        include: &[u8],
+    ) -> Result<Recipes> {
+        let used = programs
+            .iter()
+            .flatten()
+            .filter_map(|event| match event.operation {
+                EffectOperation::Spawn { particle, .. } => Some(particle),
+                _ => None,
+            })
+            .chain(include.iter().copied())
+            .collect::<BTreeSet<_>>();
+        let actors = read_rows(used, |actor| {
+            let row = self
+                .actor(actor)
+                .with_context(|| format!("effect actor {actor}, kind 255"))?;
+            let declaration = particle::read(row, &self.uv)
+                .with_context(|| format!("effect actor {actor}, kind {}", row[0]))?;
+            Ok((actor, row[6], declaration))
+        })?;
+        Ok(Recipes {
+            programs,
+            actors,
+            stun_bird: include.contains(&19),
+        })
     }
 
     pub(crate) fn simple_program(&self, index: usize) -> Result<Vec<ScheduledEvent>> {
@@ -279,11 +313,8 @@ impl<'a> NativeBank<'a> {
         bones: Option<&[String]>,
     ) -> Result<Vec<(u32, Command, bool)>> {
         let start = *self.roots.get(index).context("effect program is absent")?;
-        let mut rows = self
-            .commands
-            .get(start..)
-            .context("effect command root exceeds bank")?
-            .iter();
+        let mut rows =
+            lookup!(self.commands[start..] => "effect command root exceeds bank")?.iter();
         let mut at = 0;
         let mut events = Vec::new();
         loop {
@@ -358,13 +389,13 @@ impl<'a> NativeBank<'a> {
                 },
                 0..=251 => {
                     let actor = self.actor(command)?;
-                    if actor[50] == 255 && actor[..50].iter().chain(&actor[51..]).all(|&b| b == 0) {
+                    if actor.empty() {
                         continue;
                     }
                     if actor[0] == 22 {
                         EffectOperation::Shake {
-                            duration: u32::try_from(Row(actor).short(16))?,
-                            amplitude: Row(actor).word(20),
+                            duration: u32::try_from(actor.short(16))?,
+                            amplitude: actor.word(20),
                         }
                     } else if matches!(actor[0], 24 | 25) {
                         match particle::read(actor, &self.uv)? {
@@ -375,11 +406,11 @@ impl<'a> NativeBank<'a> {
                             _ => unreachable!(),
                         }
                     } else {
-                        ensure!(
-                            argument < 128,
-                            "unsupported effect origin selector {argument} for actor {command}"
-                        );
-                        ensure!(actor[0] != 0, "effect spawn refers to an empty actor");
+                        requirements! {
+                            "unsupported effect origin selector {argument} for actor {command}" =>
+                                argument < 128;
+                            "effect spawn refers to an empty actor" => actor[0] != 0;
+                        }
                         // Each member of a bone group replays the same edits on the
                         // preceding birth. Unwritten scalar fields start and remain
                         // absent. An explicit write matching the template still counts.
@@ -403,12 +434,12 @@ impl<'a> NativeBank<'a> {
                             self.birth_edits(actor, operand, &mut birth, &mut state, inherited)?;
                         shift_lifetime(&mut birth, 1.);
                         if actor[0] == 3
-                            && matches!(blend.unwrap_or(actor[1]), 1 | 2)
+                            && matches!(blend.map_or(actor[1], |m| m as u8), 1 | 2)
                             && let Some(animation) = &mut birth.animation
                         {
                             animation.frame += animation.rate;
                         }
-                        let flags = Row(actor).word(20);
+                        let flags = actor.word(20);
                         if flags & 0x20000 != 0 {
                             birth.model_parent = Some(ModelParent {
                                 spawn: *retained_spawns.get(usize::from(actor[141])).context(
@@ -439,10 +470,9 @@ impl<'a> NativeBank<'a> {
 
 fn label(declaration: &Declaration) -> String {
     let blend = |mode| match mode {
-        0 => "alpha",
-        1 => "additive",
-        2 => "subtractive",
-        _ => "effect",
+        ParticleBlend::Alpha => "alpha",
+        ParticleBlend::Additive => "additive",
+        ParticleBlend::Subtractive => "subtractive",
     };
     let visual = match declaration {
         Declaration::ModelParticle { visual, .. } => {
@@ -478,87 +508,116 @@ fn label(declaration: &Declaration) -> String {
     format!("{}-{facing}{shape}", blend(visual.blend))
 }
 
-pub(crate) fn name_programs(
-    bank: &NativeBank<'_>,
-    programs: &mut [Vec<ScheduledEvent>],
-    include: &[u8],
-    mut bind: impl FnMut(u8, &mut Declaration) -> Result<()>,
-) -> Result<(Vec<String>, Vec<Declaration>)> {
-    // Walk the sorted source IDs once, replacing each placeholder with its
-    // interned index. Duplicate declarations still retain all source aliases.
-    let mut remap = BTreeMap::new();
-    remap.extend(include.iter().map(|&id| (id, 0)));
-    for event in programs.iter().flatten() {
-        if let EffectOperation::Spawn { particle, .. } = event.operation {
-            remap.insert(particle, 0);
-        }
-    }
-    let mut templates = Vec::new();
-    let mut names = Vec::new();
-    let mut counts = BTreeMap::<String, usize>::new();
-    let stun_bird = include.contains(&19);
-    for (&actor, target) in &mut remap {
-        let row = bank
-            .actor(actor)
-            .with_context(|| format!("effect actor {actor}, kind 255"))?;
-        let mut declaration = particle::read(row, &bank.uv)
-            .with_context(|| format!("effect actor {actor}, kind {}", row[0]))?;
-        bind(actor, &mut declaration)?;
-        let special = stun_bird && actor == 19;
-        if !special && let Some(index) = templates.iter().position(|old| old == &declaration) {
-            *target = u8::try_from(index)?;
-            continue;
-        }
-        let base = if special {
-            STUN_BIRD.to_string()
-        } else {
-            label(&declaration)
-        };
-        let number = counts.entry(base.clone()).or_default();
-        *number += 1;
-        names.push(if *number == 1 {
-            base
-        } else {
-            format!("{base}-{number}")
-        });
-        *target = u8::try_from(templates.len())?;
-        templates.push(declaration);
-    }
-    for event in programs.iter_mut().flatten() {
-        if let EffectOperation::Spawn { particle, .. } = &mut event.operation {
-            *particle = remap[particle];
-        }
-    }
-    Ok((names, templates))
+pub(crate) struct Recipes {
+    programs: Vec<Vec<ScheduledEvent>>,
+    actors: Vec<(u8, u8, Declaration)>,
+    stun_bird: bool,
 }
+impl Recipes {
+    /// Disc atlas pages are keyed by palette stride and selector. Preserve
+    /// strides with no explicit selectors to request default sliding windows.
+    pub(crate) fn requests(&self, source_slot: u8) -> Result<BTreeMap<u8, BTreeSet<u8>>> {
+        let mut requested = BTreeMap::<u8, BTreeSet<u8>>::new();
+        let mut strides = [None; 256];
+        for (actor, stride, declaration) in &self.actors {
+            let Declaration::Particle { visual, template } = declaration else {
+                ensure!(
+                    matches!(declaration, Declaration::ModelParticle { .. }),
+                    "effect declaration {actor}: unsupported declaration"
+                );
+                continue;
+            };
+            if let ParticleTexture::Atlas { slot, .. } = visual.texture {
+                ensure!(source_slot == slot, "nonlocal effect atlas");
+                strides[usize::from(*actor)] = Some(*stride);
+                requested
+                    .entry(*stride)
+                    .or_default()
+                    .extend(template.palettes().flatten());
+            }
+        }
+        for event in self.programs.iter().flatten() {
+            if let EffectOperation::Spawn {
+                particle,
+                palette,
+                birth,
+                ..
+            } = &event.operation
+                && let Some(stride) = strides[usize::from(*particle)]
+            {
+                let selectors = requested.entry(stride).or_default();
+                selectors.extend(palette);
+                for range in [birth.palette, birth.alpha_palette].into_iter().flatten() {
+                    selectors.extend(range.selectors());
+                }
+            }
+        }
+        Ok(requested)
+    }
 
-/// Bind palette strides before interning declarations. A controller we cannot
-/// decode leaves an explicit whole-program marker instead of a partial effect.
-pub fn decode_effect_bank(
-    bank: &NativeBank<'_>,
-    bones: &[String],
-    include: &[u8],
-    mut bind: impl FnMut(u8, &mut Declaration) -> Result<()>,
-) -> Result<Definition> {
-    let mut programs = (0..bank.roots.len())
-        .map(|index| match bank.program(index, Some(bones)) {
-            Ok(program) => program,
-            Err(error) => vec![ScheduledEvent {
-                at: 0,
-                operation: EffectOperation::Unsupported {
-                    reason: format!("effect program {index}: {error:#}"),
-                },
-            }],
-        })
-        .collect::<Vec<_>>();
-    let (template_names, templates) =
-        name_programs(bank, &mut programs, include, |actor, declaration| {
-            bind(bank.actor(actor)?[6], declaration)
-        })?;
-    Ok(Definition {
-        programs,
-        template_names,
-        templates,
-        artwork: None,
-    })
+    /// Bind palette strides before interning declarations. A disc overlay
+    /// appends local names and events without disturbing resident indices.
+    pub(crate) fn publish(
+        self,
+        bank: &mut Definition,
+        disc: Option<(u8, &BTreeMap<u8, u8>)>,
+    ) -> Result<()> {
+        let first = bank.actors.len();
+        let mut remap = [0; 256];
+        let mut counts = BTreeMap::<String, usize>::new();
+        for (actor, stride, mut declaration) in self.actors {
+            if let Declaration::Particle { visual, .. } = &mut declaration
+                && let ParticleTexture::Atlas {
+                    slot, palette_set, ..
+                } = &mut visual.texture
+            {
+                if let Some((target, sets)) = disc {
+                    *slot = target;
+                    *palette_set = sets[&stride];
+                } else {
+                    *palette_set = stride;
+                }
+            }
+            let target = &mut remap[usize::from(actor)];
+            let special = self.stun_bird && actor == 19;
+            if !special
+                && let Some(index) = bank.actors[first..]
+                    .iter()
+                    .position(|old| old == &declaration)
+            {
+                *target = u8::try_from(first + index)?;
+                continue;
+            }
+            let mut name = if special {
+                STUN_BIRD.to_string()
+            } else {
+                label(&declaration)
+            };
+            let number = counts.entry(name.clone()).or_default();
+            *number += 1;
+            if *number > 1 {
+                name = format!("{name}-{number}");
+            }
+            if first != 0 {
+                name = format!("disc-{name}");
+            }
+            *target = u8::try_from(bank.actors.len())?;
+            bank.template_names.push(name);
+            bank.actors.push(declaration);
+        }
+        for (index, mut program) in self.programs.into_iter().enumerate() {
+            for event in &mut program {
+                if let EffectOperation::Spawn { particle, .. } = &mut event.operation {
+                    *particle = remap[usize::from(*particle)];
+                }
+            }
+            if let Some(steam) = bank.programs.get_mut(index) {
+                steam.extend(program);
+                steam.sort_by_key(|event| event.at);
+            } else {
+                bank.programs.push(program);
+            }
+        }
+        Ok(())
+    }
 }

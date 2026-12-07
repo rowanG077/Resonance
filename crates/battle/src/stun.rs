@@ -25,11 +25,7 @@ pub(crate) fn roll(
     hit: HitResult,
     draw: impl FnOnce(u16) -> anyhow::Result<u16>,
 ) -> anyhow::Result<bool> {
-    if target.hp == 0
-        || hit.suppresses_reaction()
-        || target.time_stop != 0
-        || matches!(hit.guard, crate::GuardResult::Blocked { .. })
-    {
+    if target.hp == 0 || hit.suppresses_reaction() || target.time_stop != 0 || hit.blocked() {
         return Ok(false);
     }
     let chance = chance_percent(owner, target, chance);
@@ -61,15 +57,14 @@ impl Battle {
     }
 
     fn begin_stun(&mut self, id: ActorId, cues: &mut Vec<Cue>, extra: u32) {
-        let index = id.index();
         self.interrupt_actor(id, cues);
-        let actor = &mut self.actors[index];
+        let actor = &mut self.actors[id];
 
         actor.reaction.protection = Default::default();
         actor.reaction.armor.threshold = 0;
         let remaining = duration(&actor.conditions) + extra;
         self.set_task(
-            index,
+            id.index(),
             ActorTask::Stunned {
                 remaining,
                 struggle_ticks: 0,
@@ -78,17 +73,16 @@ impl Battle {
     }
 
     pub(crate) fn enter_sleep(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
-        let index = id.index();
-        match self.runtime[index].task() {
+        match self.runtime[id].task() {
             ActorTask::Sleeping => return,
             ActorTask::Hurt { .. } => {}
             _ => self.begin_hurt(id, 0, cues),
         }
-        self.set_task(index, ActorTask::Sleeping);
+        self.set_task(id.index(), ActorTask::Sleeping);
     }
 
     pub(crate) fn advance_sleep(&mut self, id: ActorId) -> bool {
-        if self.actors[id.index()].conditions.sleeping() {
+        if self.actors[id].conditions.sleeping() {
             self.advance_incapacitated_body(id);
         } else {
             self.enter_idle(id);
@@ -105,8 +99,7 @@ impl Battle {
         contacts: &crate::contact::Contacts,
         cues: &mut Vec<Cue>,
     ) -> bool {
-        let index = id.index();
-        let actor = &mut self.actors[index];
+        let actor = &mut self.actors[id];
         let grounded = !actor.airborne();
         // A fresh direction accelerates this update and the next one.
         let struggle_ticks =
@@ -122,7 +115,7 @@ impl Battle {
             remaining = 1;
         }
         self.set_task(
-            index,
+            id.index(),
             ActorTask::Stunned {
                 remaining,
                 struggle_ticks,
@@ -130,34 +123,23 @@ impl Battle {
         );
         if remaining == 0 {
             self.interrupt_actor(id, cues);
-            self.set_task(index, ActorTask::AFTER_HIT);
+            self.set_task(id.index(), ActorTask::AFTER_HIT);
             // Clear the birds now; commands and the idle pose resume next update.
-            if let Some(models) = &mut self.models {
-                models.preserve_pose_through(id, self.update + 1);
-            }
+            self.hold_pose(id);
         } else if remaining.is_multiple_of(40)
             && let Some(sound) = self.prepared.stun_sound
         {
-            cues.push(Cue::Sound {
-                actor: id,
-                sound,
-                position: self.actors[index].audio_position(),
-                priority: 1,
-            });
+            cues.push(Cue::sound(id, sound, self.actors[id].audio_position(), 1));
         }
         self.advance_incapacitated_body(id);
         true
     }
 
     fn advance_incapacitated_body(&mut self, id: ActorId) {
-        let actor = &mut self.actors[id.index()];
-        if !actor.airborne() {
-            self.model_requests.push(crate::ModelRequest::Common {
-                actor: id,
-                pose: crate::CommonPose::Stunned,
-            });
+        if !self.actors[id].airborne() {
+            self.request_common(id, crate::CommonPose::Stunned);
         }
-        actor.advance_recoil(crate::Activity::Stunned);
+        self.actors[id].advance_recoil(crate::Activity::Stunned);
     }
 }
 

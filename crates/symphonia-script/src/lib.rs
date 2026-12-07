@@ -9,9 +9,11 @@ mod native;
 pub use native::NativeCall;
 mod program;
 pub mod scenario;
+#[cfg(any(test, feature = "test-support"))]
+mod scenarios;
 pub mod semantics;
 pub mod stdlib;
-pub use program::{Op, Program, ProgramError, Width};
+pub use program::{Op, Place, Program, ProgramError, Width};
 
 pub const GQSEAF_VM_CONSTANTS: &str = include_str!("../data/GQSEAF/vm_constants.json");
 

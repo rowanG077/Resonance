@@ -2,15 +2,13 @@
 use super::*;
 use symphonia_script::{
     managed::{self, Instruction as M, PathStep, Selector},
-    schema::{Field, Graph, Shape, Tag, TypeId, Variant as Case},
+    schema::{Field, Tag, Variant as Case},
     value::Value,
 };
 
 pub(super) fn profile(graph: &Graph, root: TypeId, at: &Location) -> Checked<managed::Module> {
     graph.check().map_err(|error| at.error(error))?;
-    if !graph.contains(root) {
-        return at.reject("unknown asset root type");
-    }
+    at.require(graph.contains(root), "unknown asset root type")?;
     let mut graph = graph.clone();
     macro_rules! primitives {($($name:literal=>$ty:ty),* $(,)?)=>{$(let id=graph.register::<$ty>();graph.alias($name,id).map_err(|error|at.error(error))?;)*};}
     primitives!("i8"=>i8,"i16"=>i16,"i32"=>i32,"i64"=>i64,"u8"=>u8,"u16"=>u16,"u32"=>u32,"u64"=>u64,"f32"=>f32,"f64"=>f64,"bool"=>bool,"string"=>String,"()"=>());
@@ -58,9 +56,6 @@ impl Compiler<'_> {
         &self.output.managed.as_ref().unwrap().graph
     }
 
-    pub(super) fn metadata_get(&self, id: TypeId) -> Shape {
-        self.graph().shape(id).clone()
-    }
     pub(super) fn define_record(&mut self, name: String, fields: Vec<(String, Ty)>) {
         let Some(module) = &mut self.output.managed else {
             self.records.insert(name, fields);
@@ -70,10 +65,7 @@ impl Compiler<'_> {
         let id = graph.exports()[&name];
         let fields = fields
             .into_iter()
-            .map(|(name, ty)| {
-                let Ty::Managed(ty) = ty else { unreachable!() };
-                Field::required(name, ty)
-            })
+            .map(|(name, ty)| Field::required(name, ty.id()))
             .collect();
         graph.define(id, Shape::Record(fields));
     }
@@ -89,14 +81,7 @@ impl Compiler<'_> {
         let mut cases = Vec::with_capacity(variants.len());
         for v in variants {
             let path = format!("{qualified}::{}", v.name);
-            let fields: Vec<_> = v
-                .payload
-                .into_iter()
-                .map(|ty| match ty {
-                    Ty::Managed(id) => id,
-                    _ => unreachable!(),
-                })
-                .collect();
+            let fields: Vec<_> = v.payload.into_iter().map(Ty::id).collect();
             let ty = match fields.as_slice() {
                 [] => unit,
                 [ty] => *ty,
@@ -132,9 +117,10 @@ impl Compiler<'_> {
         let Some(module) = &self.output.managed else {
             return Ok(());
         };
-        if self.modules[root].kind != ScriptKind::Assets {
-            return at.reject("metadata entry requires script assets");
-        }
+        at.require(
+            self.modules[root].kind == ScriptKind::Assets,
+            "metadata entry requires script assets",
+        )?;
         let name = format!("{root}::patch");
         let function = signatures
             .get(&name)
@@ -151,60 +137,24 @@ impl Compiler<'_> {
         module.graph.check().map_err(|error| at.error(error))
     }
     pub(super) fn same(&self, expected: &Ty, actual: &Ty, at: &Location) -> Checked {
-        if let (Ty::Managed(a), Ty::Managed(b)) = (expected, actual) {
-            fn fits(
-                g: &Graph,
-                a: TypeId,
-                b: TypeId,
-                seen: &mut BTreeSet<(TypeId, TypeId)>,
-            ) -> bool {
-                let a = g.resolve_alias(a);
-                let b = g.resolve_alias(b);
-                if g.assignable(a, b) || !seen.insert((a, b)) {
-                    return true;
-                }
-                match (&g.get(a).shape, &g.get(b).shape) {
-                    (Shape::Integer { .. }, Shape::Integer { .. })
-                    | (Shape::Float(_), Shape::Integer { .. } | Shape::Float(_)) => true,
-                    (Shape::List { element: a, len: x }, Shape::List { element: b, len: y }) => {
-                        (x.is_none() || x == y) && fits(g, *a, *b, seen)
-                    }
-                    (Shape::Option(a), Shape::Option(b)) => fits(g, *a, *b, seen),
-                    (Shape::Option(a), _) => fits(g, *a, b, seen),
-                    (
-                        Shape::Enum {
-                            tag: Tag::Untagged,
-                            variants,
-                        },
-                        _,
-                    ) => variants
-                        .iter()
-                        .any(|variant| fits(g, variant.ty, b, &mut seen.clone())),
-                    (Shape::Map { key: a, value: x }, Shape::Map { key: b, value: y }) => {
-                        a == b && fits(g, *x, *y, seen)
-                    }
-                    _ => false,
-                }
-            }
-            if fits(self.graph(), *a, *b, &mut BTreeSet::new()) {
-                return Ok(());
-            }
+        if let (Ty::Managed(target), Ty::Managed(source)) = (expected, actual)
+            && self.graph().assignable(*target, *source)
+        {
+            return Ok(());
         }
         same(expected, actual, at)
     }
+    fn primitive(&self, native: Ty, name: &str) -> Ty {
+        self.output
+            .managed
+            .as_ref()
+            .map_or(native, |m| Ty::Managed(m.graph.exports()[name]))
+    }
     pub(super) fn boolean(&self) -> Ty {
-        if self.output.managed.is_some() {
-            Ty::Managed(self.named_id("bool"))
-        } else {
-            BOOL
-        }
+        self.primitive(BOOL, "bool")
     }
     pub(super) fn integer(&self) -> Ty {
-        if self.output.managed.is_some() {
-            Ty::Managed(self.named_id("i64"))
-        } else {
-            INT
-        }
+        self.primitive(INT, "i64")
     }
 }
 impl Body<'_, '_> {
@@ -235,12 +185,8 @@ impl Body<'_, '_> {
         Ok(Ty::Managed(ty))
     }
     pub(super) fn integer_literal(&mut self, value: i32, at: &Location) -> Checked {
-        if self.compiler.output.managed.is_some() {
-            self.metadata_literal(value.into(), self.compiler.named_id("i64"), at)?;
-        } else {
-            self.emit(Op::Push(value), at);
-        }
-        Ok(())
+        self.word_literal(value, self.compiler.integer(), at)
+            .map(drop)
     }
     pub(super) fn metadata_number(
         &mut self,
@@ -299,7 +245,7 @@ impl Body<'_, '_> {
                     .as_ref()
                     .map(|ty| self.compiler.ty(owner, ty, at))
                     .transpose()?;
-                let scopes = std::mem::replace(&mut self.scopes, vec![Scope::default()]);
+                let scopes = std::mem::take(&mut self.scopes);
                 let module = std::mem::replace(&mut self.source_module, owner);
                 let result = self.expr(&binding.value, hint.as_ref().or(expected));
                 self.source_module = module;
@@ -373,7 +319,7 @@ impl Body<'_, '_> {
 
     /// The same access either reads from the stack right now or captures a path
     /// into a mutable local. A dynamic key always evaluates exactly once.
-    fn access(
+    pub(super) fn access(
         &mut self,
         id: TypeId,
         target: &Expr,
@@ -406,7 +352,7 @@ impl Body<'_, '_> {
                 self.typed(index, ty)?;
                 if let Some(path) = &mut path {
                     let slot = self.reserve(&Ty::Managed(ty), at)?;
-                    self.emit(Op::StoreLocal(slot), at);
+                    self.emit(Op::Write(Place::Local, slot), at);
                     path.push(PathStep::Member(Selector::Index(slot)));
                 }
                 child
@@ -418,56 +364,36 @@ impl Body<'_, '_> {
         }
         Ok(child)
     }
-    pub(super) fn metadata_read(&mut self, expr: &Expr, parent: &Expr) -> Checked<Ty> {
-        let id = self.expr(parent, None)?.managed(&expr.at)?;
-        self.access(id, expr, &expr.at, None).map(Ty::Managed)
-    }
-    pub(super) fn metadata_assign(
-        &mut self,
-        mut target: &Expr,
-        operator: &str,
-        value: &Expr,
-        at: &Location,
-    ) -> Checked {
+    pub(super) fn metadata_place(&mut self, mut target: &Expr, at: &Location) -> Checked<Local> {
         let mut members = Vec::new();
         while let E::Field(parent, _) | E::Index(parent, _) = &target.kind {
             members.push(target);
             target = parent;
         }
-        let local = match &target.kind {
+        let mut local = match &target.kind {
             E::Name(name) => self.find_local(name).filter(|l| l.mutable),
             _ => None,
         }
         .ok_or_else(|| at.error("assignment needs a mutable local"))?;
         let mut id = local.ty.managed(at)?;
-        let local = local.base;
-        let mut selectors = Vec::new();
-        for member in members.into_iter().rev() {
-            id = self.access(id, member, at, Some(&mut selectors))?;
-        }
-        let (load, store) = if selectors.is_empty() {
-            (Op::LoadLocal(local), Op::StoreLocal(local))
-        } else {
+        if !members.is_empty() {
+            let mut selectors = Vec::new();
+            for member in members.into_iter().rev() {
+                id = self.access(id, member, at, Some(&mut selectors))?;
+            }
             let paths = &mut self.managed().paths;
-            let path = paths.len() as u32;
+            local.place = Place::Path(paths.len() as u32);
             paths.push(selectors);
-            (
-                M::ReadPath { local, path }.into(),
-                M::WritePath { local, path }.into(),
-            )
-        };
-        self.assign_slot(&Ty::Managed(id), operator, value, load, store, at)
+            local.ty = Ty::Managed(id);
+        }
+        Ok(local)
     }
     pub(super) fn metadata_record_literal(
         &mut self,
-        name: &str,
+        id: TypeId,
         fields: &[(String, Expr)],
         at: &Location,
     ) -> Checked<Ty> {
-        let ty = self
-            .compiler
-            .require_named_type(self.source_module, name, at)?;
-        let id = ty.managed(at)?;
         let declared = self.graph().fields(id);
         let mut seen = BTreeSet::new();
         for (name, value) in fields {
@@ -490,7 +416,7 @@ impl Body<'_, '_> {
         records.push(fields.iter().map(|(name, _)| name.clone()).collect());
         self.emit(M::Record(layout), at);
         self.emit(M::Construct(id), at);
-        Ok(ty)
+        Ok(Ty::Managed(id))
     }
     pub(super) fn metadata_call(
         &mut self,
@@ -499,23 +425,6 @@ impl Body<'_, '_> {
         expected: Option<&Ty>,
         at: &Location,
     ) -> Checked<Option<Ty>> {
-        if matches!(name, "Some" | "Option::Some") {
-            if args.len() != 1 {
-                return at.reject("Some requires one argument");
-            }
-            let hint = match expected {
-                Some(Ty::Managed(id)) => match self.compiler.metadata_get(*id) {
-                    Shape::Option(inner) => Some(Ty::Managed(inner)),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let inner = self.expr(&args[0], hint.as_ref())?.managed(at)?;
-            let id = self
-                .compiler
-                .add_shape(format!("option:{}", inner.0), Shape::Option(inner));
-            return Ok(Some(Ty::Managed(id)));
-        }
         for candidate in self.compiler.candidates(self.source_module, name) {
             if let Some(Ty::Managed(id)) =
                 self.compiler
@@ -525,17 +434,16 @@ impl Body<'_, '_> {
                 return Ok(Some(ty));
             }
             if candidate == "std::map::new" {
-                if !args.is_empty() {
-                    return at.reject("map::new takes no arguments");
-                }
+                at.require(args.is_empty(), "map::new takes no arguments")?;
                 let Some(Ty::Managed(id)) = expected else {
                     return at.reject("map::new requires a typed context");
                 };
-                if !matches!(self.compiler.metadata_get(*id), Shape::Map { .. }) {
+                if !matches!(self.graph().shape(*id), Shape::Map { .. }) {
                     return at.reject("map::new requires a map type");
                 }
-                self.metadata_literal(serde_json::json!({}), *id, at)?;
-                return Ok(Some(Ty::Managed(*id)));
+                return self
+                    .metadata_literal(serde_json::json!({}), *id, at)
+                    .map(Some);
             }
             if let Some(builtin) = managed::Builtin::resolve(&candidate) {
                 return self.metadata_builtin(builtin, args, expected, at).map(Some);
@@ -550,28 +458,26 @@ impl Body<'_, '_> {
         args: &[Expr],
         at: &Location,
     ) -> Checked<Option<Ty>> {
-        match self.compiler.metadata_get(id) {
+        match self.graph().shape(id) {
             Shape::Integer { .. }
             | Shape::Float(_)
             | Shape::Bool
             | Shape::String
             | Shape::Reference { .. }
             | Shape::Json => {
-                if args.len() != 1 {
-                    return at.reject("scalar conversion requires one argument");
-                }
+                at.require(args.len() == 1, "scalar conversion requires one argument")?;
                 self.expr(&args[0], None)?;
                 self.emit(M::Check(id), at);
             }
             Shape::Variant { .. } => {
                 let payload = self.graph().payload(id).unwrap();
-                match self.graph().shape(payload).clone() {
+                match self.graph().shape(payload) {
                     Shape::Unit if args.is_empty() => {
                         return self.unit_variant(id, payload, at).map(Some);
                     }
                     Shape::Tuple(fields) if fields.len() == args.len() => {
-                        for (arg, ty) in args.iter().zip(&fields) {
-                            self.typed(arg, *ty)?;
+                        for (arg, ty) in args.iter().zip(fields.clone()) {
+                            self.typed(arg, ty)?;
                         }
                         self.emit(M::List(array_length(args.len(), at)?), at);
                     }
@@ -595,9 +501,10 @@ impl Body<'_, '_> {
         at: &Location,
     ) -> Checked<Ty> {
         use managed::Builtin::*;
-        if args.len() != builtin.arguments() {
-            return at.reject("wrong collection argument count");
-        }
+        at.require(
+            args.len() == builtin.arguments(),
+            "wrong collection argument count",
+        )?;
         let collection_hint = matches!(builtin, Push | Insert | Remove)
             .then_some(expected)
             .flatten();
@@ -633,9 +540,7 @@ impl Body<'_, '_> {
                 } else {
                     let types: BTreeSet<_> =
                         g.fields(first).into_iter().map(|field| field.ty).collect();
-                    if types.len() != 1 {
-                        return at.reject("record values require one field type");
-                    }
+                    at.require(types.len() == 1, "record values require one field type")?;
                     *types.first().unwrap()
                 };
                 if map.is_none() && !matches!(shape, Shape::Record(_)) {
@@ -690,9 +595,7 @@ impl Body<'_, '_> {
                 }
             }
             Join => {
-                if element != Some(string) {
-                    return at.reject("join requires a list of strings");
-                }
+                at.require(element == Some(string), "join requires a list of strings")?;
                 self.typed(&args[1], string)?;
                 string
             }

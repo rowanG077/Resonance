@@ -1,9 +1,17 @@
 use super::*;
 use crate::field::tests::{menu_session, press, timeline};
 use resonance_content::diagnostics::Diagnostics;
+use resonance_events::Fork;
 use resonance_events::input::Button::*;
 use symphonia_constants::SessionCommand;
 use symphonia_script::NativeCall;
+
+fn table(field: &FieldSession) -> &Casino {
+    let Some(Service::Casino(casino)) = &field.service else {
+        panic!("missing casino")
+    };
+    casino
+}
 
 fn open(game: i32, script: Option<&str>) -> Result<FieldSession> {
     let mut field = menu_session(
@@ -20,7 +28,7 @@ fn open(game: i32, script: Option<&str>) -> Result<FieldSession> {
             .set_global(known_global_address(id) / 4, value)?;
     }
     field.step(Default::default())?;
-    assert!(field.casino.as_ref().unwrap().scripts.is_some());
+    assert!(table(&field).scripts.is_some());
     Ok(field)
 }
 
@@ -56,10 +64,10 @@ fn casino_menu_settles_a_timed_hand_and_five_line_spin() -> Result<()> {
         } else {
             field.step(press(Up))?;
             field.step(press(Cancel))?;
-            assert_eq!(field.casino.as_ref().unwrap().chips, 500);
+            assert_eq!(table(&field).chips, 500);
         }
         field.step(press(Menu))?;
-        assert_eq!(field.casino.as_ref().unwrap().chips, 500 - stake);
+        assert_eq!(table(&field).chips, 500 - stake);
         let mut rng = resonance_events::GameplayRandom::new(seed);
         field.events.world.gameplay_random = rng;
         let hold = if game == 0 {
@@ -74,11 +82,9 @@ fn casino_menu_settles_a_timed_hand_and_five_line_spin() -> Result<()> {
         for _ in 0..draws {
             rng.next_u32();
         }
-        assert_eq!(field.events.world.gameplay_random, rng);
-        assert_eq!(
-            balance(&field)?,
-            500,
-            "only settlement updates the script balance"
+        observe!("unsettled round";
+            field.events.world.gameplay_random => rng;
+            balance(&field)? => 500, "only settlement updates the script balance";
         );
         timeline! { exits, field.step(press(Cancel)) => [balance(&field)? => result]; }
         assert_resumed(&mut field)?;
@@ -103,9 +109,9 @@ fn only_unplayed_stakes_are_refunded_on_script_return() -> Result<()> {
         }
     "#;
     let mut field = open(1, Some(controller))?;
-    let caller = field.menus.caller.as_ref().unwrap().operation.clone();
+    let caller = field.caller.as_ref().unwrap().operation.clone();
     field.step(press(Menu))?;
-    let mut refund = field.fork_for_prediction(&mut Default::default());
+    let mut refund = field.fork(&mut Default::default());
     refund.step(press(Cancel))?;
     assert_eq!(balance(&refund)?, 500);
     assert_resumed(&mut refund)?;

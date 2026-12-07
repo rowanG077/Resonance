@@ -1,18 +1,52 @@
 use super::*;
 
+impl Fighter<'_> {
+    pub(super) fn entry_setup(
+        &self,
+        loadout: &Loadout,
+        resource: ResourceId,
+        random: &mut Random,
+    ) -> Result<Setup> {
+        let input = self.input;
+        let character = &input.character;
+        let member = self.member;
+        let health = (i32::from(member.hp), loadout.attributes.max_hp);
+        let initial = entry::initial_playback(
+            random,
+            &self.assets.rules.party.entry,
+            &self.settings.profile.body,
+            resonance_battle::Side::Party,
+            &input.motions,
+            health,
+            member.ailments.petrified,
+        )
+        .with_context(|| format!("initial playback for character {character:?}"));
+        let initial = self
+            .assets
+            .files
+            .diagnostics()
+            .attempt("party entry pose", initial)?;
+        Ok(Setup {
+            position: input.position,
+            heading: 0.,
+            model: initial.map(|initial| model::ModelSetup::new(resource, initial)),
+        })
+    }
+}
+
 impl Assets {
     pub(super) fn prepare_party<'a>(
         &'a self,
-        menus: &'a MenuData,
         options: &PrepareOptions,
         art: &mut Artwork<'_>,
         cosmetic_random: &mut Random,
         sound: &mut ResolveSound<'_>,
-    ) -> Result<PartySetup<'a>> {
+    ) -> Result<Roster<'a>> {
         let party = &self.party;
-        let table = &self.party_profiles;
+        let table = self.rules.party.as_ref();
         let mut rows = Vec::with_capacity(self.party_actors.len() + self.enemies.spawns.len());
         let mut performances = Vec::new();
+        let mut actors = Vec::with_capacity(self.party_actors.len());
         // A transformed Colette uses the form's voice and rig, even after gaining wings.
         let colette_transformed = self
             .party_actors
@@ -30,73 +64,25 @@ impl Assets {
         let mut event_bodies = BTreeMap::new();
         let mut postures = Vec::new();
         let mut ex_sources = BTreeMap::new();
+        let victory = self.enemies.settings.celebrate.then_some(&self.victory);
+        let rules = self.party_rules(options.devils_arms_unlocked, victory);
         for (slot, input) in self.party_actors.iter().enumerate() {
             let character = input.character.clone();
-            let settings = table.member(&character)?;
+            let mut fighter = self.fighter(slot)?;
+            let settings = fighter.settings;
             let profile = &settings.profile.body;
-            let member = &party.members[input.member];
+            let member = fighter.member;
             let native_role = input.role;
             let original = native_role.filter(|_| member.battle_form().is_none());
-            let loadout = battle::party::profile_loadout(menus, member, settings.combat)?;
-            for key in member.equipped_ex(&menus.ex_skills) {
-                for &effect in &menus.ex_skills.skills[key].effects {
-                    ex_sources.entry(effect).or_insert(key);
-                }
-            }
-            let motions = &input.motions;
-            let initial = self.files.diagnostics().attempt(
-                "party entry pose",
-                entry::initial_playback(
-                    cosmetic_random,
-                    &table.entry,
-                    profile,
-                    resonance_battle::Side::Party,
-                    motions,
-                    (i32::from(member.hp), loadout.attributes.max_hp),
-                    member.ailments.petrified,
-                )
-                .with_context(|| format!("initial playback for character {character:?}")),
-            )?;
-            let resource = art.resource();
-            let setup = battle::party::Setup {
-                position: input.position,
-                heading: 0.,
-                model: initial.map(|initial| model::ModelSetup::new(resource, initial)),
-            };
-            let mut prepared = self.prepare_party_member(
-                menus,
-                slot,
-                loadout,
-                setup,
-                options.devils_arms_unlocked,
-                art.next,
-                self.enemies.settings.celebrate.then_some(&self.victory),
-            )?;
-            let costume = self.select_costume_prop(slot, &mut prepared, cosmetic_random)?;
-            let mut primary = PrimaryWeapons::default();
-            if let Some(body) = &prepared.model
-                && !input.weapon_models.is_empty()
-            {
-                if let Some(source) = &input.form_weapon {
-                    primary.record(&body.weapons, source);
-                }
-                for (item, weapons) in &prepared.equipment {
-                    if let Some((source, _)) = attachment(&input.equipment[item]) {
-                        primary.record(weapons, source);
-                    }
-                }
-                if let Some((weapons, source)) = costume.as_ref().zip(input.costume_weapon.as_ref())
-                {
-                    primary.record(weapons, source);
-                }
-            }
+            let resource = art.next;
+            let start = art.models.len();
+            let mut prepared = fighter.prepare(Placement::Entry(cosmetic_random), art, &rules)?;
             if let Some(eyes) = original.and_then(|role| {
                 resonance_content::appearance::forced_face(role.into(), options.colette_state)
             }) && let Some(model) = &mut prepared.model
             {
                 Arc::make_mut(model).forced_eye_frame = Some(eyes);
             }
-            art.next = prepared.next_resource;
             // Keep the story model's own face, costume and equipped weapons.
             // Its clips are bound from the event scripts after preparation.
             let native_body = if let Some((source, profile, attachment)) =
@@ -116,28 +102,31 @@ impl Assets {
                     attachment: *attachment,
                 };
                 let (mut native, body) = rig.body(&self.files, BTreeMap::new(), &actor, setup)?;
+                let combat_end = art.models.len();
                 let combat_trails = art.render_trails.len();
-                for (slot, shield) in [(0, false), (5, true)] {
+                for (slot, fitting) in [(0, Fitting::Weapon), (5, Fitting::Shield)] {
                     if let Some(item) = &member.equipment[slot]
                         && let Some((weapon, _)) = input
                             .equipment
                             .get(item)
                             .and_then(|gear| super::attachment(gear))
                     {
-                        let parts = rig.equipment(art, weapon, shield)?;
-                        Arc::make_mut(&mut native).weapons.extend(parts);
+                        let parts = rig.fit(art, weapon, fitting)?;
+                        native.weapons.extend(parts);
                     }
                 }
                 // Story clips use the native equipment without combat trails.
                 art.render_trails.truncate(combat_trails);
-                event_bodies.insert(character.clone(), (profile.model_scale, native));
+                event_bodies.insert(character.clone(), (profile.model_scale, Arc::new(native)));
                 art.models.push(body);
-                art.models.last_mut()
+                // Story models are published before this slot's combat models.
+                let count = art.models.len() - combat_end;
+                art.models[start..].rotate_right(count);
+                art.models.get_mut(start + count - 1)
             } else if member.battle_form().is_some() {
                 None
             } else {
-                prepared
-                    .models
+                art.models[start..]
                     .iter_mut()
                     .find(|body| body.resource == resource)
             };
@@ -155,8 +144,6 @@ impl Assets {
             if self.events.is_some() && native_role == Some(Character::Kratos) {
                 prepared.actor.availability = resonance_battle::ActorAvailability::Absent;
             }
-            art.models.append(&mut prepared.models);
-            art.render_trails.append(&mut prepared.render_trails);
             let strategy = table.target_strategy(&character, member.strategy[0])?;
             let member = prepared;
             for performance in member.performances {
@@ -173,40 +160,56 @@ impl Assets {
                 member.character.clone(),
                 member.model.as_deref(),
             )?);
+            for (effect, key) in member.effects {
+                ex_sources.entry(effect).or_insert(key);
+            }
+            let id = fighter.id;
+            actors.push((id, member.character));
             rows.push(ActorRow {
-                id: ActorId::from_index(slot)?,
+                id,
                 actor: member.actor,
-                owner: Owner::Party(Fighter {
-                    input,
-                    primary,
-                    skills: Default::default(),
-                    temporary: Default::default(),
-                    equipment: member.equipment,
-                    techniques: BTreeMap::new(),
-                }),
+                owner: Owner::Party(fighter),
                 profile,
                 strategy,
-                quick_item: member.loadout.quick_item,
-                model: member.model,
                 setup: resonance_battle::ActorSetup {
-                    extended_overlimit: member.loadout.extended_overlimit,
                     floating_backstep: original == Some(Character::Colette) && colette_has_wings,
-                    arte_chain_limit: member.loadout.arte_chain_limit,
-                    spell_charge: member.loadout.spell_charge,
-                    aerial_spells: member.loadout.aerial_spells,
-                    ..Default::default()
+                    ..member.setup
                 },
+                model: member.model,
             });
         }
 
-        Ok(PartySetup {
+        let results = battle::results::Setup {
+            enemies: Vec::with_capacity(self.enemies.spawns.len()),
+            species_history: party.battles.species_history,
+            formation_drops: self.enemies.formation_drops.clone(),
+            level_difference: 0,
+            actors,
+            formation: self.setup.formation()?.clone(),
+            formation_count: self.setup.formations()?.len(),
+            hunting_symbol: options.hunting_symbol.clone(),
+            style: self.enemies.settings,
+            lineups: self.lineups.clone(),
+            fixed_result_view: self.stage.fixed_result_view,
+            story: options
+                .story
+                .try_into()
+                .context("negative battle story progress")?,
+            colette_state,
+            victory_story_flags: options.victory_story_flags,
+            devils_arms_unlocked: options.devils_arms_unlocked,
+            groups: Vec::new(),
+            performances,
+            postures,
+            victory_voices: BTreeMap::new(),
+        };
+        Ok(Roster {
             rows,
             event_bodies,
             ex_sources,
-            performances,
-            postures,
-            colette_state,
             angel_progress,
+            results,
+            passive_effects: Vec::new(),
         })
     }
 
@@ -214,49 +217,28 @@ impl Assets {
         &'a self,
         options: &PrepareOptions,
         art: &mut Artwork<'_>,
-        rows: &mut Vec<ActorRow<'a>>,
-        enemy_banks: &BTreeMap<u8, EffectResource>,
+        roster: &mut Roster<'a>,
+        enemy_banks: &[EffectResource],
         random: &mut Random,
         cosmetic_random: &mut Random,
-    ) -> Result<EnemySetup> {
-        let mut passive_effects = Vec::new();
+    ) -> Result<()> {
+        let rows = &mut roster.rows;
+        let results = &mut roster.results;
         let mut enemy_resources = BTreeMap::new();
-        let mut result_enemies = Vec::new();
-        let mut species_history = self.party.battles.species_history;
         let mut enemy_entry_rows = Vec::new();
         for (spawn_index, spawn) in self.enemies.spawns.iter().enumerate() {
-            let input = &self.enemy_inputs[spawn.resource];
+            let input = &self.enemies.resources[spawn.resource];
             let enemy_slot = input.slot;
-            let enemy = &self.enemies.resources[spawn.resource];
+            let enemy = &input.resource;
             let monster = &enemy.monster;
             let source = &input.definition;
             let resource = *enemy_resources
                 .entry(enemy_slot)
                 .or_insert_with(|| art.resource());
-            let prepared =
-                self.prepare_enemy_member(spawn_index, resource, art.next, cosmetic_random)?;
-            art.next = prepared.next_resource;
-            for model in prepared.models {
-                if let Some(existing) = art
-                    .models
-                    .iter_mut()
-                    .find(|existing| existing.resource == model.resource)
-                {
-                    match (&mut existing.instances, model.instances) {
-                        (
-                            render::RenderInstances::Fixed(total),
-                            render::RenderInstances::Fixed(count),
-                        ) => *total += count,
-                        _ => anyhow::bail!("duplicate particle render resource"),
-                    }
-                } else {
-                    art.models.push(model);
-                }
-            }
-            art.render_trails.extend(prepared.render_trails);
+            let prepared = self.enemy_member(spawn_index, resource, art, cosmetic_random)?;
             let id = ActorId::from_index(rows.len())?;
             let mut actor = prepared.actor;
-            species_history.record(actor.species);
+            results.species_history.record(actor.species);
             for rule in &source.actions.policy.normalize_affinities {
                 if rule
                     .flags
@@ -274,7 +256,7 @@ impl Assets {
             }
             let model = prepared.model;
             enemy_entry_rows.push(source.entry_row);
-            result_enemies.push(battle::results::PreparedEnemy {
+            results.enemies.push(battle::results::PreparedEnemy {
                 actor: id,
                 level: actor.equipment.stats.level,
                 grade: monster.grade,
@@ -287,17 +269,19 @@ impl Assets {
                 )?,
             });
             let appearance = |member| EffectAppearance {
-                resource: enemy_banks[&enemy_slot].resource,
+                resource: enemy_banks[spawn.resource].resource,
                 member,
             };
             let mut passive = |member, interval, idle_only, weapon| {
-                passive_effects.push(resonance_battle::PassiveEffect {
-                    actor: id,
-                    appearance: appearance(member),
-                    interval,
-                    idle_only,
-                    weapon,
-                })
+                roster
+                    .passive_effects
+                    .push(resonance_battle::PassiveEffect {
+                        actor: id,
+                        appearance: appearance(member),
+                        interval,
+                        idle_only,
+                        weapon,
+                    })
             };
             let profile = &source.profile;
             for effect in &profile.passive_effects {
@@ -324,7 +308,6 @@ impl Assets {
                     variant: spawn.variant,
                     weapon_groups: prepared.weapon_groups,
                 },
-                quick_item: false,
                 profile: &profile.body,
                 strategy: source
                     .target_strategy
@@ -341,7 +324,7 @@ impl Assets {
         }
         // All targets use the same history, including every spawn in this encounter.
         for row in rows.iter_mut() {
-            row.actor.species_encounters = species_history.count(row.actor.species);
+            row.actor.species_encounters = results.species_history.count(row.actor.species);
         }
         let enemy_positions = super::super::placement::enemy_positions(
             &self.enemies.spawns,
@@ -362,12 +345,7 @@ impl Assets {
                 / rows.len() as i32
         };
         let (party, enemies) = rows.split_at(self.party_actors.len());
-        let level_difference = (average(party) - average(enemies)).clamp(-8, 8) as i8;
-        Ok(EnemySetup {
-            enemies: result_enemies,
-            species_history,
-            passive_effects,
-            level_difference,
-        })
+        results.level_difference = (average(party) - average(enemies)).clamp(-8, 8) as i8;
+        Ok(())
     }
 }

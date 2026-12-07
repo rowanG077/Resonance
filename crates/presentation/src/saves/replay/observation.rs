@@ -68,7 +68,7 @@ pub(super) fn menu_observation(
     let Some(resources) = &menu.resources else {
         return Ok(result);
     };
-    let data = &resources.data;
+    let data = &resources.session.rules;
     let arte = |handle| {
         data.arte_ui_key(handle)
             .cloned()
@@ -99,11 +99,11 @@ pub(super) fn menu_observation(
             let session = &resources.session;
             let member = menu.member_index();
             let counts = (0..slot_count(session, false))
-                .map(|slot| equipment_items_for(party, session, data, member, slot, false).len());
+                .map(|slot| equipment_items_for(party, data, member, slot, false).len());
             result["equipment_counts"] = to_value(counts.collect::<Vec<_>>())?;
         }
         Page::Tech => {
-            let page = menu.tech_page();
+            let page = menu.roster();
             let mut choices = Vec::new();
             let mut available = Vec::new();
             for slot in 0..page.party_count() {
@@ -115,10 +115,14 @@ pub(super) fn menu_observation(
             result["tech_unison_available"] = to_value(available)?;
         }
         Page::Unison => {
-            let page = menu.unison_page();
+            let page = menu.roster();
             let mut choices = Vec::new();
-            for slot in 0..page.party_count() {
-                choices.push(page.arte_ids(slot).map(&arte).collect::<Result<Vec<_>>>()?);
+            for slot in 0..page.unison_count() {
+                choices.push(
+                    page.unison_artes(slot)
+                        .map(&arte)
+                        .collect::<Result<Vec<_>>>()?,
+                );
             }
             result["unison_choices"] = to_value(choices)?;
         }
@@ -197,8 +201,7 @@ pub(super) fn observe(
             .map(|prompt|serde_json::json!({"opacity":prompt.opacity,"text_opacity":prompt.text_opacity})))?;
         capture["skit_prompt"] = serde_json::to_value(field.skit_prompt())?;
         capture["shop"] = field
-            .shop
-            .as_ref()
+            .shop()
             .map(|shop| shop_observation(shop, scene.party.as_ref()))
             .transpose()?
             .unwrap_or(serde_json::Value::Null);

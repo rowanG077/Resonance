@@ -55,12 +55,14 @@ A full import builds a new `local/steam-assets` library before replacing the
 old one. Allow space for both copies. Keep imported game files private and
 put your edits in separate mods under `local/mods`.
 
-The [smaller asset layout](https://github.com/rowanG077/Resonance/blob/main/docs/asset-catalogues.md)
-requires a fresh import.
+If you imported an earlier [asset format](https://github.com/rowanG077/Resonance/blob/main/docs/asset-catalogues.md),
+run a full Steam import for format 161. A focused import leaves old definitions
+in place.
 The importer preserves an existing `local/mods/000100-ghost-wolf` folder.
 Move it outside `local/mods` before importing to get the current example
 and keep any edits. If you use the optional GameCube enhancements, regenerate
-that mod too.
+that mod too. Check any other mods against the new definitions before playing.
+You can keep your saves.
 
 ## Install a mod
 

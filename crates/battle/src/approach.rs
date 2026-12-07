@@ -9,11 +9,12 @@ use crate::{
     Side::Party,
     TechniqueTarget,
     companion::PositionStrategy::HoldPosition,
-    control::{self, PendingTechnique},
+    control::{self, PendingTechnique, Turn},
     distance,
 };
 use Origin::*;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
+use resonance_content::requirements;
 /// Retreat begins braking inside the arena's physical boundary.
 const RETREAT_STOP_RADIUS: f32 = 765.;
 
@@ -38,13 +39,10 @@ impl ApproachParameters {
         180. / f32::from(self.turn_ticks)
     }
     fn validate(self, enemy: bool) -> Result<()> {
-        ensure!(
-            self.range().iter().all(|v| v.is_finite() && *v >= 0.)
-                && (enemy || self.maximum > self.minimum)
-                && self.speed.is_finite()
-                && self.speed > 0.
-                && self.turn_ticks > 0,
-            "invalid approach parameters"
+        requirements!("invalid approach parameters" =>
+            self.range().iter().all(|v| v.is_finite() && *v >= 0.),
+            (enemy || self.maximum > self.minimum), self.speed.is_finite(), self.speed > 0.,
+            self.turn_ticks > 0
         );
         Ok(())
     }
@@ -184,6 +182,20 @@ impl Battle {
         self.begin_approach(request.actor, opponent, command)
     }
 
+    /// Queued and replayed orders change the live target only after movement accepts them.
+    pub(crate) fn order_approach(
+        &mut self,
+        id: ActorId,
+        target: ActorId,
+        command: ApproachCommand,
+    ) -> Result<bool> {
+        let accepted = self.begin_approach(id, target, command)?;
+        if accepted {
+            self.set_decision_target(id, target)?;
+        }
+        Ok(accepted)
+    }
+
     pub(crate) fn begin_approach(
         &mut self,
         actor: ActorId,
@@ -195,7 +207,7 @@ impl Battle {
         let owner = self.actor(actor)?;
         let (action, parameters, mut origin, action_target, selection) = match command {
             Ground(candidate) => {
-                let control = self.prepared.actor_setup[i]
+                let control = self.prepared.actor_setup[actor]
                     .control
                     .as_ref()
                     .context("queued command has no controller")?;
@@ -203,7 +215,7 @@ impl Battle {
                 (candidate.action, p, Ordinary, None, None)
             }
             InFlight(candidate, selection) => {
-                let p = self.controls_for(i).approach(candidate.range);
+                let p = self.controls_for(actor).approach(candidate.range);
                 (candidate.action, p, Jump, None, selection)
             }
             Directed(action, mut p, recipient) => {
@@ -237,10 +249,7 @@ impl Battle {
             .actions
             .get(action)
             .context("unprepared approach action")?;
-        ensure!(
-            self.actor(target)?.side != owner.side,
-            "invalid approach target"
-        );
+        requirements!("invalid approach target" => self.actor(target)?.side != owner.side);
         let enemy = owner.control == Enemy;
         parameters.validate(enemy)?;
         let outgoing = owner.movement.locomotion;
@@ -276,13 +285,13 @@ impl Battle {
             origin,
         };
         self.select_weapon_trail_palette(actor, action);
-        let runtime = &mut self.runtime[i];
+        let runtime = &mut self.runtime[actor];
         runtime.combo = Default::default();
         if let Some(control) = &mut runtime.control {
             control.attack_target = target;
             control.run_ticks = 0;
         }
-        let owner = &mut self.actors[i];
+        let owner = &mut self.actors[actor];
         if !owner.movement.flying && !owner.airborne() {
             owner.movement.gravity = crate::movement::GRAVITY;
         }
@@ -307,17 +316,16 @@ impl Battle {
     }
 
     fn start_approach_motion(&mut self, actor: ActorId, approach: Approach, gap: f32) {
-        let i = actor.index();
         let p = approach.parameters;
-        let owner = &self.actors[i];
+        let owner = &self.actors[actor];
         if matches!(owner.control, Auto | Enemy) {
             // A fresh approach starts toward its destination, not along a previous retreat.
             let toward = distance::planar_direction(
-                self.actors[approach.target.index()].position,
+                self.actors[approach.target].position,
                 owner.position,
                 owner.facing_direction,
             );
-            self.actors[i].move_and_face(orient(toward, gap < p.minimum));
+            self.actors[actor].move_and_face(orient(toward, gap < p.minimum));
         }
         self.movement_pose(
             actor,
@@ -332,7 +340,7 @@ impl Battle {
         self.set_task(index, ActorTask::None);
 
         if self.runtime[index].control.is_some() {
-            self.control_motion(index, Locomotion::Stop);
+            self.control_motion(ActorId(index as u8), Locomotion::Stop);
         } else {
             self.enter_idle(ActorId(index as u8));
         }
@@ -341,8 +349,7 @@ impl Battle {
     /// A weapon swap or enchantment can change the arte even on the last turn.
     /// Keep a finisher chosen on input and adopt player reach once if ordered mid-run.
     fn refresh_reach(&mut self, actor: ActorId, a: &mut Approach, gap: f32, ordered: bool) -> bool {
-        let i = actor.index();
-        let control = self.actors[i].control;
+        let control = self.actors[actor].control;
         let autonomous = matches!(a.origin, TargetRequest) && control == Auto && !ordered;
         if matches!(a.origin, Jump)
             || !matches!(control, Auto | SemiAuto)
@@ -369,9 +376,9 @@ impl Battle {
             self.selection_technique(actor, row)
         };
         if row.capabilities.target == TechniqueTarget::Enemy
-            && self.prepared.actor_setup[i].uses_elemental_range(&row)
+            && self.prepared.actor_setup[actor].uses_elemental_range(&row)
         {
-            let range = effective.approach_reach(&self.actors[i], autonomous);
+            let range = effective.approach_reach(&self.actors[actor], autonomous);
             if range != a.parameters.range() {
                 [a.parameters.minimum, a.parameters.maximum] = range;
                 if !a.parameters.contains(gap) {
@@ -400,15 +407,15 @@ impl Battle {
             });
             return Ok(false);
         }
-        if !self.actors[i].available() {
+        if !self.actors[actor].available() {
             self.interrupt_actor(actor, cues);
             return Ok(false);
         }
-        if self.actors[i].hit_stop > 0 {
+        if self.actors[actor].hit_stop > 0 {
             return Ok(true);
         }
         let item = self.has_pending_item(actor);
-        if item || self.actors[i].input.motion == GroundMotion::Stop {
+        if item || self.actors[actor].input.motion == GroundMotion::Stop {
             let stride = !item && self.pursuing_ground_normal(i);
             if stride {
                 self.move_approach(actor, a, self.approach_body_gap(actor, a.target))?;
@@ -418,7 +425,7 @@ impl Battle {
         }
 
         let entry = a.entry_pending;
-        let owner = &self.actors[i];
+        let owner = &self.actors[actor];
         let control = owner.control;
         let party = owner.side == Party;
         // Semi-Auto reselects normals during the run, after the outgoing
@@ -426,8 +433,7 @@ impl Battle {
         let running = owner.movement.locomotion == Locomotion::Run;
         let running_semi = control == SemiAuto && !entry && !jump && running;
         if party && (control == Auto || running_semi) {
-            self.advance_ai_approach(actor)?;
-            a = self.approach_for(i).unwrap();
+            a = self.advance_ai_approach(actor)?;
         }
         let order = self
             .queued_technique(actor)
@@ -446,14 +452,14 @@ impl Battle {
             return Ok(false);
         }
         if let Some(target) = target.filter(|_| support.is_none()) {
-            self.runtime[i].set_target(target);
+            self.runtime[actor].set_target(target);
             a.target = target;
         } else if let Some(target) = self
             .target(actor)
             .filter(|&id| self.target_available(actor, id))
         {
             a.target = target;
-        } else if !self.actors[a.target.index()].available() {
+        } else if !self.actors[a.target].available() {
             self.cancel_approach(i);
             return Ok(false);
         }
@@ -473,14 +479,14 @@ impl Battle {
             a.retreating = false;
         }
         a.retreating |= a.range_required && enemy && gap < p.minimum;
-        let mut in_range = a.within_range(&self.actors[i], gap);
+        let mut in_range = a.within_range(&self.actors[actor], gap);
         let walking = enemy && a.range_required && (!in_range || running);
         if enemy && entry {
             // Finish the outgoing idle hover before taking an enemy stride.
             self.advance_hover(i, true);
             if walking {
                 let direction = orient(self.direction_to(i, a.target), a.retreating);
-                let owner = &mut self.actors[i];
+                let owner = &mut self.actors[actor];
                 owner.move_and_face(direction);
                 control::face(owner, direction, p.turn());
                 self.continue_approach(i, a);
@@ -513,9 +519,9 @@ impl Battle {
         if walking {
             // Complete the stride, then compare its original gap with the new speed.
             self.move_approach(actor, a, gap)?;
-            in_range |= a.retreating && gap > p.minimum - self.actors[i].movement.forward;
+            in_range |= a.retreating && gap > p.minimum - self.actors[actor].movement.forward;
         }
-        let owner = &self.actors[i];
+        let owner = &self.actors[actor];
         let airborne = !owner.ground_commands();
         let selected_ground = matches!(a.origin, SelectedPlayerGround);
         let keep_direction = selected_ground
@@ -538,11 +544,11 @@ impl Battle {
             return Ok(true);
         }
         let direction = if keep_direction {
-            self.actors[i].movement.direction
+            self.actors[actor].movement.direction
         } else {
             self.direction_to(i, a.target)
         };
-        let owner = &mut self.actors[i];
+        let owner = &mut self.actors[actor];
         owner.movement.locomotion = Locomotion::Action;
         if walking {
             if !a.retreating {
@@ -575,7 +581,7 @@ impl Battle {
             };
             self.advance_hover(i, false);
             if !stopped
-                || !self.actors[i].movement.hover_ready()
+                || !self.actors[actor].movement.hover_ready()
                 || !(flying || self.stop_finished(actor, true))
             {
                 return Ok(true);
@@ -589,19 +595,19 @@ impl Battle {
         if entry && party {
             return Ok(true);
         }
-        let owner = &mut self.actors[i];
+        let owner = &mut self.actors[actor];
         let selected_normal = selected_ground && normal;
         if !(control == Manual && !selected_normal
             || owner.movement.turning_disabled
             || party && owner.airborne())
         {
             owner.movement.direction = direction;
-            let face = if selected_normal {
-                control::face_selected_normal
+            let turn = if selected_normal {
+                Turn::SelectedNormal
             } else {
-                control::face
+                Turn::Tracking
             };
-            if !face(owner, direction, p.turn()) {
+            if !turn.toward(owner, direction, p.turn()) {
                 return Ok(true);
             }
         }
@@ -635,18 +641,18 @@ impl Battle {
     ) -> Result<bool> {
         let i = actor.index();
         let p = a.parameters;
-        let semi = self.actors[i].control == SemiAuto;
+        let semi = self.actors[actor].control == SemiAuto;
         let normal = semi && self.prepared.actions[a.action].normal.is_some();
         let direction = self.direction_to(i, a.target);
         if !a.entry_pending {
             if normal {
                 // The last running stride and the chosen normal each turn once.
                 self.move_approach(actor, a, gap)?;
-                let owner = &mut self.actors[i];
+                let owner = &mut self.actors[actor];
                 owner.movement.direction = direction;
-                control::face_ground(owner, direction, p.turn(), false);
+                Turn::Pursuit.toward(owner, direction, p.turn());
             } else {
-                let owner = &mut self.actors[i];
+                let owner = &mut self.actors[actor];
                 owner.movement.integrate(&mut owner.position);
                 // A final retreating stride still aims at the target.
                 if p.minimum > 0. {
@@ -672,19 +678,19 @@ impl Battle {
                 a.origin = SelectedPlayerGround;
                 a.range_required = false;
                 self.continue_approach(i, a);
-                self.actors[i].movement.locomotion = Locomotion::Action;
+                self.actors[actor].movement.locomotion = Locomotion::Action;
             }
         }
         if !a.entry_pending {
             return Ok(true);
         }
-        let owner = &mut self.actors[i];
+        let owner = &mut self.actors[actor];
         if semi && (!in_range || matches!(a.origin, SelectedPlayerGround)) {
             owner.movement.direction = orient(direction, a.range_required && gap < p.minimum);
             owner.facing_direction = direction;
         }
         if normal && outgoing == Locomotion::Action {
-            control::face_ground(owner, owner.facing_direction, p.turn(), false);
+            Turn::Pursuit.toward(owner, owner.facing_direction, p.turn());
             owner.recoil_step(Activity::Guarding);
         } else {
             if outgoing != Locomotion::Stop && !in_range {
@@ -731,7 +737,7 @@ impl Battle {
         }
         let normal = self.prepared.actions[a.action].normal.is_some();
         if normal {
-            let runtime = &mut self.runtime[i];
+            let runtime = &mut self.runtime[actor];
             runtime.set_target(a.target);
             runtime.control.as_mut().unwrap().attack_target = a.target;
             runtime.combo = Default::default();
@@ -739,20 +745,20 @@ impl Battle {
         self.start_selected_action(request, a.finisher, cues)?;
         // A form's replacement starts its traversal immediately. A jump normal
         // holds its initial height while direct aerial artes keep moving.
-        if a.finisher.is_some() && self.prepared.actor_setup[i].battle_form {
+        if a.finisher.is_some() && self.prepared.actor_setup[actor].battle_form {
             return Ok(false);
         }
         let jump_normal = matches!(a.origin, Jump) && normal;
         Ok(!(selected && !normal)
             && matches!(self.prepared.actions[a.action].execution, Attack(_))
             && !self.enemy_physical_arte(actor, a.action)
-            && (jump_normal || !(self.actors[i].side == Party && airborne)))
+            && (jump_normal || !(self.actors[actor].side == Party && airborne)))
     }
 
     fn move_approach(&mut self, actor: ActorId, a: Approach, gap: f32) -> Result<()> {
         let i = actor.index();
         let direction = self.direction_to(i, a.target);
-        let owner = &self.actors[i];
+        let owner = &self.actors[actor];
         let p = a.parameters;
         let enemy = owner.control == Enemy;
         let destination = if gap < p.minimum && (a.retreating || !enemy) {
@@ -761,8 +767,8 @@ impl Battle {
             self.actor_start_centers[a.target.index()]
         };
         let destination = self.steer_approach(actor, a.target, destination)?;
-        let owner = &mut self.actors[i];
-        let speed = self.runtime[i].enemy_walk_override;
+        let owner = &mut self.actors[actor];
+        let speed = self.runtime[actor].enemy_walk_override;
         owner.movement.locomotion = if speed.is_some() {
             Locomotion::Walk
         } else {
@@ -778,7 +784,7 @@ impl Battle {
             owner.movement.steer(desired)
         };
         if ground && self.prepared.actions[a.action].normal.is_some() {
-            control::face_ground(owner, facing, p.turn(), false);
+            Turn::Pursuit.toward(owner, facing, p.turn());
         } else {
             control::face(owner, facing, p.turn());
         }
@@ -803,46 +809,45 @@ impl Battle {
         actor: ActorId,
         cues: &mut Vec<Cue>,
     ) -> Option<u8> {
-        if !crate::conditions::paralysis_controller_roll(
-            &self.actors[actor.index()],
-            &mut self.random,
-        ) {
+        if !crate::conditions::paralysis_controller_roll(&self.actors[actor], &mut self.random) {
             return None;
         }
         self.clear_technique_command(actor);
         Some(self.begin_paralysis(actor, cues))
     }
 
+    #[cfg(test)]
     pub(crate) fn approach_normal(&self, actor: ActorId) -> Option<crate::NormalAttack> {
         let approach = self.approach_for(actor.index())?;
         self.prepared.actions[approach.action].normal
     }
 
-    pub(crate) fn reselect_approach_normal(
-        &mut self,
-        actor: ActorId,
-        selector: crate::NormalAttack,
-    ) -> Result<()> {
-        let index = actor.index();
-        let normal = self.prepared.actor_setup[index]
-            .control
-            .as_ref()
-            .context("approach needs controls")?
-            .normals[selector as usize];
-        let Some(mut approach) = self.approach_for(index) else {
-            anyhow::bail!("missing approach");
-        };
-        let owner = &self.actors[index];
-        let minimum = if owner.control == Auto {
-            normal.minimum_reach
-        } else {
-            0.
-        };
-        approach.action = normal.action;
-        [approach.parameters.minimum, approach.parameters.maximum] =
-            owner.weapon_range([minimum, normal.reach]);
-        self.set_task(index, ActorTask::Approach(approach));
-        Ok(())
+    /// Re-evaluate the normal against the current target height and equipment.
+    /// The rest of the movement visit observes the same command as the actor task.
+    pub(crate) fn advance_ai_approach(&mut self, id: ActorId) -> Result<Approach> {
+        let mut a = self.approach_for(id.index()).context("missing approach")?;
+        let setup = &self.prepared.actor_setup[id];
+        if setup.companion.is_some()
+            && let Some(previous) = self.prepared.actions[a.action].normal
+            && let Some(next) = self.next_approach_normal(id, previous)?
+        {
+            let controls = self.prepared.actor_setup[id]
+                .control
+                .as_ref()
+                .context("approach needs controls")?;
+            let normal = controls.normals[next as usize];
+            let owner = &self.actors[id];
+            let minimum = if owner.control == Auto {
+                normal.minimum_reach
+            } else {
+                0.
+            };
+            a.action = normal.action;
+            [a.parameters.minimum, a.parameters.maximum] =
+                owner.weapon_range([minimum, normal.reach]);
+            self.set_task(id.index(), ActorTask::Approach(a));
+        }
+        Ok(a)
     }
 }
 

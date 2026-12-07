@@ -1,16 +1,7 @@
-//! Typed scenario observations shared by the field, menu and battle tests.
-//! Each assertion reports the case or input row and the exact expression that differed.
+//! Import both test macros together via the shared integration test module.
 macro_rules! observe {
-    ($context:expr; $($actual:expr $(=> $expected:expr)? $(, $reason:literal)?;)+) => {{
-        $(observe!(@check $context, $actual $(=> $expected)? $(, $reason)?);)+
-    }};
-    (@check $context:expr, $actual:expr => $expected:expr $(, $reason:literal)?) => {
-        assert_eq!($actual, $expected, "{} checking {}{}", $context,
-            stringify!($actual), concat!($(" - ", $reason)?));
-    };
-    (@check $context:expr, $actual:expr $(, $reason:literal)?) => {
-        assert!($actual, "{} checking {}{}", $context,
-            stringify!($actual), concat!($(" - ", $reason)?));
+    ($($checks:tt)+) => {
+        resonance_content::observe!($($checks)+)
     };
 }
 

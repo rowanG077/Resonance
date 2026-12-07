@@ -83,22 +83,13 @@ fn toon_ramp(library: &Path) -> Result<()> {
 }
 
 fn face_cycle(bytes: &[u8], limit: u8) -> Result<Vec<u8>> {
-    ensure!(
-        bytes.len() >= 8 && bytes.len().is_multiple_of(4),
-        "invalid face cycle"
-    );
-    let end = bytes.len() - 4;
-    ensure!(
-        bytes[end..] == [0xfd, 0, 1, 0],
-        "invalid face cycle terminator"
-    );
+    requirements!("invalid face cycle" => bytes.len() >= 8, bytes.len().is_multiple_of(4));
+    native!(end = bytes.len() - 4 =>
+        bytes[end..] == [0xfd, 0, 1, 0], "invalid face cycle terminator");
     let mut frames = Vec::new();
     for row in bytes[..end].chunks_exact(4) {
-        let duration = u16::from_le_bytes([row[2], row[3]]);
-        ensure!(
-            row[0] < limit && row[1] == 0 && duration <= 1022,
-            "invalid face frame"
-        );
+        native!(duration = u16::from_le_bytes([row[2], row[3]]) =>
+            row[0] < limit && row[1] == 0 && duration <= 1022, "invalid face frame");
         frames.extend(std::iter::repeat_n(
             row[0],
             (usize::from(duration) / 2 + 1) * 2,
@@ -118,23 +109,14 @@ fn save_point(source: &Source, image: &PeImage) -> Result<SavePointText> {
     let tutorial = text(0x8d7e10)?;
     let unlock = text(0x8d7e40)?;
     let mut no_gem = text(0x8d7e70)?;
-    let names = image.word(0x8ced28 + slot * 4)?;
-    let item = image.word(0x8d73dc)?;
+    native!(pe image; u32 { names: 0x8ced28 + slot * 4, item: 0x8d73dc });
     let name = bank.menu(image.word(names + item * 4)?, encoding_rs::WINDOWS_1252)?;
-    no_gem.0.extend([
-        TextSpan::Text {
-            text: " ".into(),
-            color: 0,
-        },
-        TextSpan::Text {
-            text: name,
-            color: 5,
-        },
-        TextSpan::Text {
-            text: ".".into(),
-            color: 0,
-        },
-    ]);
+    no_gem.0.extend(
+        [(" ", 0), (&name, 5), (".", 0)].map(|(text, color)| TextSpan::Text {
+            text: text.into(),
+            color,
+        }),
+    );
     Ok(SavePointText {
         tutorial,
         unlock,

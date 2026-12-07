@@ -31,8 +31,8 @@ pub mod sequence;
 pub mod stream;
 pub mod volume;
 
-#[cfg(test)]
-mod fixtures;
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixtures;
 
 mod release;
 pub use release::RELEASE_FRAMES;

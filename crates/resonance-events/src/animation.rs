@@ -18,25 +18,28 @@ pub mod slot {
     pub const EVENT_WALK: u16 = AnimationSlot::EventWalk.raw();
     pub const EVENT_RUN: u16 = AnimationSlot::EventRun.raw();
 }
+scene_state! {
 #[derive(Debug, Clone)]
 pub struct Animation {
-    pub resource: u32,
+    pub resource: u32 = resource,
     pub source: AnimationSource,
     /// Position and rate use nominal 60-Hz cooked animation ticks.
     pub start_frame: f32,
-    pub rate: f32,
+    pub rate: f32 = 1.,
     /// A script pause retains speed independently of ambient/event ownership.
     pub paused_rate: Option<f32>,
     pub loop_start: f32,
     pub blend_ticks: u32,
-    pub duration_ticks: u32,
-    pub slot: u16,
-    pub start_tick: u32,
+    pub duration_ticks: u32 = duration_ticks,
+    pub slot: u16 = slot,
+    pub start_tick: u32 = tick,
     /// Last seek/rate update; changing speed does not restart a cross-fade.
-    pub phase_tick: u32,
-    pub repeat: bool,
+    pub phase_tick: u32 = tick,
+    pub repeat: bool = true,
     pub paused_at: Option<u32>,
     pub paused_ticks: u32,
+}
+pub fn new(resource: u32, slot: u16, duration_ticks: u32, tick: u32) -> Self;
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -46,25 +49,6 @@ pub enum AnimationSource {
     Resource,
 }
 impl Animation {
-    pub fn new(resource: u32, slot: u16, duration_ticks: u32, tick: u32) -> Self {
-        Self {
-            resource,
-            source: AnimationSource::Model,
-            slot,
-            duration_ticks,
-            start_tick: tick,
-            phase_tick: tick,
-            start_frame: 0.,
-            rate: 1.,
-            paused_rate: None,
-            loop_start: 0.,
-            blend_ticks: 0,
-            repeat: true,
-            paused_at: None,
-            paused_ticks: 0,
-        }
-    }
-
     pub fn matches(&self, clip: &resonance_content::SceneClip, owner: u32) -> bool {
         clip.resource_slot == self.slot
             && match (self.source, clip.animation_resource) {
@@ -110,9 +94,21 @@ impl Animation {
         self.start_frame = sample;
         self.phase_tick = self.animation_tick(tick);
     }
+    /// A native wait uses the remembered script rate even when paused.
+    /// Authored playback queries use the current rate.
+    pub(crate) fn reached_endpoint(&self, tick: u32, rate: f32) -> bool {
+        let frame = self.elapsed(tick, 0);
+        if rate < 0. {
+            frame <= 0.
+        } else {
+            frame >= self.duration_ticks as f32
+        }
+    }
+    pub(crate) fn hold_pose(&mut self, tick: u32) {
+        self.seek(self.sample(tick, 0, self.duration_ticks as f32), tick);
+    }
     pub fn script_pause(&mut self, paused: bool, tick: u32) {
-        let position = self.sample(tick, 0, self.duration_ticks as f32);
-        self.seek(position, tick);
+        self.hold_pose(tick);
         if paused {
             self.paused_rate.get_or_insert(self.rate);
             self.rate = 0.;
@@ -124,12 +120,8 @@ impl Animation {
         self.paused_rate.unwrap_or(self.rate)
     }
     pub fn set_script_rate(&mut self, rate: f32, tick: u32) {
-        self.seek(self.sample(tick, 0, self.duration_ticks as f32), tick);
-        if let Some(paused) = &mut self.paused_rate {
-            *paused = rate;
-        } else {
-            self.rate = rate;
-        }
+        self.hold_pose(tick);
+        *self.paused_rate.as_mut().unwrap_or(&mut self.rate) = rate;
     }
     pub(crate) fn set_paused(&mut self, paused: bool, tick: u32) {
         let previous = tick.saturating_sub(1);
@@ -156,13 +148,16 @@ mod tests {
         clip.start_frame = 10.;
         clip.rate = -2.;
         clip.loop_start = 20.;
-        assert_eq!(clip.sample(5, 0, 100.), 0.);
-        assert_eq!(clip.sample(6, 0, 100.), 98.);
-        assert_eq!(clip.sample(55, 0, 100.), 0.);
-        assert_eq!(clip.sample(106, 0, 100.), 98.);
-        clip.repeat = false;
-        assert_eq!(clip.sample(6, 0, 100.), 0.);
-        assert_eq!(clip.sample(106, 0, 100.), 0.);
+        for repeat in [true, false] {
+            clip.repeat = repeat;
+            for (tick, wrapped) in [(5, 0.), (6, 98.), (55, 0.), (106, 98.)] {
+                assert_eq!(
+                    clip.sample(tick, 0, 100.),
+                    if repeat { wrapped } else { 0. },
+                    "tick {tick}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -170,8 +165,7 @@ mod tests {
         let mut clip = Animation::new(1, 12, 100, 0);
         clip.script_pause(true, 10);
         clip.set_script_rate(2., 20);
-        assert_eq!(clip.script_rate(), 2.);
-        assert_eq!(clip.sample(30, 0, 100.), 10.);
+        resonance_content::observe!(clip.script_rate() => 2., clip.sample(30, 0, 100.) => 10.);
         clip.script_pause(false, 30);
         assert_eq!(clip.sample(35, 0, 100.), 20.);
         clip.script_pause(false, 35);

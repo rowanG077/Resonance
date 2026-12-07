@@ -3,20 +3,21 @@
 pub(super) use crate::audio::PCM_SPEC;
 use crate::audio_output::{PlaybackSettings, Player as AudioPlayer};
 use crate::{audio::Feedback, new_game::Session};
-use resonance_audio::playback::{ChannelCount, Decodable, SampleRate, Source};
+use resonance_audio::playback::{Decodable, Source};
+use resonance_content::requirements;
 
 #[cfg(test)]
-use crate::audio::fixtures::{Package, broken_score, rejected, score_data};
+use crate::audio::fixtures::{Overlay, broken_score, rejected, score_data};
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
 pub use record::record_field_audio;
-#[cfg(test)]
-use resonance_audio::package::Loaded;
 use resonance_audio::{
     BLOCK_FRAMES, CONTROL_FRAMES, CONTROLS_PER_BLOCK,
-    effect::{Definition as EffectDefinition, Prepared as PreparedEffect, Stream},
+    effect::{Prepared as PreparedEffect, Stream},
+    flac::{Format, Reader as FlacReader},
+    recording::Page,
     reverb::Studio,
-    sequence::{BusFrame, LiveControls, shared::Synthesizer},
+    sequence::{BusFrame, LiveControls, add_frame, shared::Synthesizer},
     volume::Fade,
 };
 use resonance_content::field_audio::{
@@ -32,7 +33,7 @@ use resonance_game::clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -71,8 +72,6 @@ mod music;
 #[cfg(test)]
 mod named_tests;
 pub(crate) mod preview;
-mod voices;
-use music::MusicPlayer;
 #[path = "field_audio_record.rs"]
 mod record;
 #[path = "field_audio_validation.rs"]
@@ -80,37 +79,19 @@ pub(super) mod validation;
 #[cfg(test)]
 #[path = "field_voice_tests.rs"]
 mod voice_tests;
+mod voices;
 
 const RATE: u32 = resonance_audio::SOURCE_RATE;
 const COMMAND_CAPACITY: usize = 512;
 #[derive(Clone)]
 pub(super) struct Clip {
     bytes: Arc<[u8]>,
-    pcm: Arc<[i16]>,
-    samples: usize,
+    page: Arc<Page>,
     rate: u32,
-    channels: usize,
 }
 impl Clip {
-    fn capture(
-        voice: &resonance_content::field_audio::Voice,
-        bytes: Arc<[u8]>,
-    ) -> Result<Arc<Self>> {
-        voice.validate()?;
-        let count = voice.frames as usize * usize::from(voice.channels);
-        ensure!(
-            bytes.len() <= count * 2 + 1024 * 1024,
-            "voice exceeds size limit: {}",
-            voice.path
-        );
-        Ok(Arc::new(Self::prepare(bytes, voice)?))
-    }
-
-    fn silence(
-        clock: resonance_content::field_audio::speech::Clock,
-        rate: Option<u32>,
-    ) -> Result<Self> {
-        clock.validate()?;
+    fn silence(clock: Format, rate: Option<u32>) -> Result<Self> {
+        clock.validate_speech()?;
         let rate = rate.unwrap_or(clock.sample_rate);
         ensure!(
             resonance_content::field_audio::VOICE_RATES.contains(&rate),
@@ -118,71 +99,65 @@ impl Clip {
         );
         Ok(Self {
             bytes: Arc::from([]),
-            pcm: Arc::from([]),
-            samples: clock.frames as usize * usize::from(clock.channels),
+            page: Arc::new(Page::resident(clock, Vec::new())),
             rate,
-            channels: usize::from(clock.channels),
         })
     }
+
+    /// Check the selected file against its owner's clock before allocating PCM.
+    fn decode(bytes: Arc<[u8]>, clock: impl FnOnce(Format) -> Result<u32>) -> Result<Self> {
+        let reader = FlacReader::from_bytes(&bytes)?;
+        let spec = reader.format();
+        let rate = clock(spec)?;
+        let pcm = reader.decode(spec.samples()?)?;
+        Ok(Self {
+            bytes,
+            page: Arc::new(Page::resident(spec, pcm)),
+            rate,
+        })
+    }
+
     pub(super) fn prepare(
         bytes: Arc<[u8]>,
         voice: &resonance_content::field_audio::Voice,
     ) -> Result<Self> {
-        let reader = resonance_content::flac::Reader::from_bytes(&bytes)?;
-        let spec = reader.format();
-        ensure!(
-            spec.channels == voice.channels
-                && spec.sample_rate == voice.source_sample_rate
-                && spec.frames == voice.frames,
-            "FLAC clip format differs from metadata"
-        );
-        let samples = voice.frames as usize * usize::from(voice.channels);
-        let pcm = reader.decode(samples)?.into();
-        Ok(Self {
-            bytes,
-            pcm,
-            samples,
-            rate: voice.sample_rate,
-            channels: usize::from(voice.channels),
+        Self::decode(bytes, |spec| {
+            requirements!("FLAC clip format differs from metadata" =>
+                spec.channels == voice.channels, spec.sample_rate == voice.source_sample_rate,
+                spec.frames == voice.frames
+            );
+            Ok(voice.sample_rate)
         })
     }
-
-    fn sample_count(&self) -> usize {
-        self.samples
+    fn channels(&self) -> usize {
+        usize::from(self.page.format.channels)
     }
 
     fn duration_frames(&self) -> u64 {
-        ((self.sample_count() / self.channels) as u64 * u64::from(RATE))
-            .div_ceil(u64::from(self.rate))
+        (u64::from(self.page.format.frames) * u64::from(RATE)).div_ceil(u64::from(self.rate))
     }
-
     fn duration_ticks(&self) -> u32 {
-        let seconds = self.sample_count() as f64 / self.channels as f64 / f64::from(self.rate);
+        let seconds = f64::from(self.page.format.frames) / f64::from(self.rate);
         (seconds * resonance_game::clock::UPDATE_HZ).ceil() as u32
     }
-
-    fn value(&self, sample: usize) -> i16 {
-        self.pcm.get(sample).copied().unwrap_or(0)
-    }
-
     pub(super) fn sample(
         &self,
-        position: u64,
+        mut position: u64,
         denominator: u32,
         pan: [f32; 2],
     ) -> Option<[f32; 2]> {
-        let index = (position / u64::from(denominator)) as usize;
-        let count = self.sample_count() / self.channels;
-        if index >= count {
-            return None;
-        }
-        let fraction = (position % u64::from(denominator)) as f32 / denominator as f32;
+        let pcm = self.page.frame(&mut position, denominator, None)?;
         Some(std::array::from_fn(|channel| {
-            let source = channel.min(self.channels - 1);
-            let a = f32::from(self.value(index * self.channels + source));
-            let b = f32::from(self.value((index + 1).min(count - 1) * self.channels + source));
-            (a + (b - a) * fraction) / 32768.0 * pan[channel]
+            pcm[channel] / 32768.0 * pan[channel]
         }))
+    }
+    #[cfg(test)]
+    fn sample_count(&self) -> usize {
+        self.page.format.samples().unwrap()
+    }
+    #[cfg(test)]
+    fn value(&self, sample: usize) -> i16 {
+        self.page.pcm.get(sample).copied().unwrap_or(0)
     }
 }
 #[derive(Clone)]
@@ -219,12 +194,18 @@ fn script_audio<'a>(
         .collect()
 }
 
+/// One weak index shared across scenes and startup. Keys reflect inputs to the
+/// decoder, so aliases reuse PCM without keeping retired banks alive.
 #[derive(Default)]
 pub(super) struct Cache {
-    recordings: crate::audio::recording::Cache,
+    recordings: crate::audio::recording::Recordings,
     samples: resonance_audio::package::SampleCache,
-    effects: effects::Cache,
-    voices: voices::Cache,
+    effects: BTreeMap<effects::Key, effects::Entry>,
+    voices: BTreeMap<(String, Option<u32>), Weak<Clip>>,
+    #[cfg(test)]
+    effect_hits: usize,
+    #[cfg(test)]
+    voice_hits: usize,
 }
 
 #[derive(Clone)]
@@ -233,11 +214,23 @@ pub(super) enum PreparedSound {
     Stream(Arc<Clip>),
 }
 
-// Readiness checks and playback bind against the same numeric selectors.
-// The queued command remains intact until its owning bank is active.
-enum CueTarget<'a> {
-    Preload,
-    Play(&'a mut Frames),
+/// Borrow selectors from the active bank or the command. Admission may look
+/// up missing resources without constructing playback or consuming a token.
+enum SelectedCue<'a> {
+    Music(&'a music_resource::Key, bool),
+    Effect(SoundCue<&'a sound::Key>, Option<u8>, bool),
+    Control,
+    Voice(&'a sound::Key, sound::Role, Option<u32>),
+}
+
+/// Select with a borrowed key, then retain only a bound program and the
+/// controls which survive suspension. Slot and repeat belong to the request.
+#[derive(Clone)]
+struct SoundCue<S = Arc<PreparedEffect>> {
+    source: S,
+    pan: u8,
+    volume: u8,
+    battle_entry: bool,
 }
 
 impl PreparedSound {
@@ -314,7 +307,14 @@ impl Cache {
             if let Some(recording) = common.files.diagnostics().preload(
                 &format!("common battle music {id}"),
                 cancelled,
-                || self.recordings.capture(snapshot, &music.file, cancelled),
+                || {
+                    crate::audio::Recording::cached(
+                        &mut self.recordings,
+                        snapshot,
+                        &music.file,
+                        cancelled,
+                    )
+                },
             )? {
                 recordings.push(recording);
             }
@@ -323,12 +323,12 @@ impl Cache {
     }
     #[cfg(test)]
     pub(crate) fn effect_cache_hits(&self) -> usize {
-        self.effects.hits()
+        self.effect_hits
     }
 
     #[cfg(test)]
     pub(crate) fn voice_cache_hits(&self) -> usize {
-        self.voices.hits()
+        self.voice_hits
     }
 
     pub(crate) fn warm_sounds<'a>(
@@ -342,10 +342,7 @@ impl Cache {
         for key in keys {
             ensure!(!cancelled(), "common battle audio preparation cancelled");
             let sound = common.audio.capture_sound(key, snapshot)?;
-            let kind = match sound {
-                sound::Definition::Effect { .. } => "sound",
-                sound::Definition::Voice { .. } => "speech",
-            };
+            let kind = if sound.is_effect() { "sound" } else { "speech" };
             if let Some(prepared) = common.files.diagnostics().preload(
                 &format!("common battle {kind} {key}"),
                 cancelled,
@@ -371,22 +368,25 @@ impl Cache {
             snapshot.read(path, limit)
         };
         match sound {
-            sound::Definition::Effect { file } => self
-                .effects
-                .prepare(file, reverbs, &mut read, &mut self.samples)
-                .map(PreparedSound::Score)
-                .with_context(|| format!("audio resource {key}: {file}")),
             sound::Definition::Voice { source, .. } => self
-                .voices
-                .prepare(sound, snapshot.reader(cancelled))
+                .prepare_voice(sound, snapshot.reader(cancelled))
                 .map(PreparedSound::Stream)
                 .with_context(|| format!("speech {key}: {source:?}")),
+            _ => self
+                .prepare_effect(sound, reverbs, &mut read)
+                .map(PreparedSound::Score)
+                .with_context(|| format!("audio resource {key}")),
         }
     }
     pub(crate) fn adopt_prepared(&mut self, other: Self) {
-        self.recordings.adopt(other.recordings);
-        self.effects.adopt(other.effects);
-        self.voices.adopt(other.voices);
+        self.recordings.extend(other.recordings);
+        self.effects.extend(other.effects);
+        self.voices.extend(other.voices);
+        self.prune_sounds();
+    }
+    fn prune_sounds(&mut self) {
+        self.effects.retain(|_, effect| effect.live());
+        self.voices.retain(|_, clip| clip.strong_count() > 0);
     }
 
     /// Prepare an editable bank from the same snapshot as its field. All nested
@@ -507,17 +507,15 @@ impl Cache {
         let reverbs = assets.reverbs;
         ensure!(!cancelled(), "audio preparation cancelled");
         self.samples.prune();
-        self.effects.prune();
-        self.voices.prune();
+        self.prune_sounds();
         let mut music_sources = BTreeMap::new();
         let mut sounds = BTreeMap::new();
         for (id, music) in resolved.music {
             let path = music.file;
             ensure!(!cancelled(), "audio preparation cancelled");
-            let prepared = self
-                .recordings
-                .capture(snapshot, &path, cancelled)
-                .with_context(|| format!("music resource {id}: {path}"));
+            let prepared =
+                crate::audio::Recording::cached(&mut self.recordings, snapshot, &path, cancelled)
+                    .with_context(|| format!("music resource {id}: {path}"));
             ensure!(!cancelled(), "audio preparation cancelled");
             music_sources.insert(
                 id.clone(),
@@ -586,124 +584,87 @@ impl Assets {
     pub(super) fn missing_commands(&self, commands: &[AudioCommand]) -> Vec<AudioResource> {
         commands
             .iter()
-            .filter_map(|command| self.dispatch(command, CueTarget::Preload).ok()?)
+            .filter_map(|command| {
+                let (key, role) = match self.select(command).ok()? {
+                    SelectedCue::Music(key, _) => {
+                        return (!self.named_music.contains_key(key))
+                            .then(|| AudioResource::Music(key.clone()));
+                    }
+                    SelectedCue::Effect(cue, ..) => (cue.source, sound::Role::Effect),
+                    SelectedCue::Control => return None,
+                    SelectedCue::Voice(key, role, _) => (key, role),
+                };
+                (!self.named_sounds.get(key).is_some_and(|s| s.supports(role)))
+                    .then(|| AudioResource::Sound(key.clone(), Some(role)))
+            })
             .collect()
     }
 
-    fn dispatch(
-        &self,
-        command: &AudioCommand,
-        target: CueTarget<'_>,
-    ) -> Result<Option<AudioResource>> {
+    fn select<'a>(&'a self, command: &'a AudioCommand) -> Result<SelectedCue<'a>> {
         use AudioCommand::*;
         use NamedAudioCommand as NamedCue;
-        use sound::Role::{ActionVoice, Effect, RecordedVoice};
-        let music = |target, key: &music_resource::Key, background| {
-            let CueTarget::Play(frames) = target else {
-                return Ok((!self.named_music.contains_key(key))
-                    .then(|| AudioResource::Music(key.clone())));
-            };
-            frames.play_music(Some(self.music_source(key)?), background)?;
-            Ok(None)
-        };
-        let effect =
-            |target, key: &sound::Key, pan, volume, slot: Option<u8>, repeat: bool, entry| {
-                let sound = self.named_sounds.get(key).and_then(PreparedSound::effect);
-                let CueTarget::Play(frames) = target else {
-                    return Ok(sound
-                        .is_none()
-                        .then(|| AudioResource::Sound(key.clone(), Some(Effect))));
-                };
-                ensure!(
-                    pan < 128 && volume < 128 && (!repeat || slot.is_some()),
-                    "invalid cue controls"
-                );
-                let score = sound.with_context(|| format!("sound {key} is not prepared"))?;
-                frames.start_sound(
-                    BoundSound::new(score.clone(), pan, volume, entry),
-                    slot,
-                    repeat,
-                )?;
-                Ok(None)
-            };
-        let native = |target, id: i16, pan, volume, slot, repeat| {
-            let key = self.bindings.sounds.target(id as u32)?;
-            effect(
-                target,
-                key,
+        use sound::Role::{ActionVoice, RecordedVoice};
+        let native = |id, pan, volume| -> Result<_> {
+            Ok(SoundCue {
+                source: self.bindings.sounds.target(id as u32)?,
                 pan,
                 volume,
-                slot,
-                repeat,
-                id == ServiceCue::BattleEntry as i16,
-            )
+                battle_entry: id == ServiceCue::BattleEntry as i16,
+            })
         };
-        let (key, role, rate) = match *command {
+        Ok(match *command {
             Music(cmd @ (MusicCommand::Play(id) | MusicCommand::PlayJingle(id))) => {
                 let key = self.bindings.music.target(i16::try_from(id)? as u32)?;
-                return music(target, key, matches!(cmd, MusicCommand::Play(_)));
+                SelectedCue::Music(key, matches!(cmd, MusicCommand::Play(_)))
             }
-            Named(NamedCue::Music {
-                music: ref key,
-                mode,
-            }) => {
-                return music(target, key, mode == MusicMode::Background);
+            Named(NamedCue::Music { ref music, mode }) => {
+                SelectedCue::Music(music, mode == MusicMode::Background)
             }
             Sound {
                 id,
                 pan,
                 volume,
                 slot,
-            } => return native(target, id, pan, volume, slot, false),
+            } => SelectedCue::Effect(native(id, pan, volume)?, slot, false),
             RepeatSound {
                 id,
                 pan,
                 volume,
                 slot,
-            } => return native(target, id, pan, volume, Some(slot), true),
+            } => SelectedCue::Effect(native(id, pan, volume)?, Some(slot), true),
             Named(NamedCue::Sound {
                 ref sound,
                 pan,
                 volume,
                 slot,
                 repeat,
-            }) => {
-                return effect(target, sound, pan, volume, slot, repeat, false);
+            }) => SelectedCue::Effect(
+                SoundCue {
+                    source: sound,
+                    pan,
+                    volume,
+                    battle_entry: false,
+                },
+                slot,
+                repeat,
+            ),
+            Voice { resource, .. } => {
+                SelectedCue::Voice(self.bindings.voices.target(resource)?, RecordedVoice, None)
             }
-            Voice { resource, .. } => (self.bindings.voices.target(resource)?, RecordedVoice, None),
             Named(NamedCue::Voice {
                 ref sound,
                 sample_rate,
                 ..
-            }) => (
-                sound,
-                if sample_rate.is_some() {
+            }) => {
+                let role = if sample_rate.is_some() {
                     RecordedVoice
                 } else {
                     ActionVoice
-                },
-                sample_rate,
-            ),
-            _ if matches!(target, CueTarget::Preload) => return Ok(None),
-            _ => anyhow::bail!("missing playback selector"),
-        };
-        let sound = self.named_sounds.get(key);
-        let CueTarget::Play(frames) = target else {
-            return Ok((!sound.is_some_and(|s| s.supports(role)))
-                .then(|| AudioResource::Sound(key.clone(), Some(role))));
-        };
-        let source = sound
-            .with_context(|| format!("voice {key} is not prepared"))?
-            .voice(&frames.synth, role, rate)?;
-        let (token, operation) = voice_token(command);
-        frames.stop_voice()?;
-        frames.voice = Some(FieldVoice {
-            source,
-            frame: 0,
-            completion: token.cloned(),
-            lease: operation.cloned(),
-        });
-        Ok(None)
+                };
+                SelectedCue::Voice(sound, role, sample_rate)
+            }
+            _ => SelectedCue::Control,
+        })
     }
 
     fn silent(diagnostics: Diagnostics) -> Self {
@@ -912,7 +873,7 @@ fn voice_token(
 impl Message {
     fn completion(&self) -> Option<&Arc<AtomicBool>> {
         match self {
-            Self::Battle(_, battle::Command::Voice { complete, .. }) => Some(complete),
+            Self::Battle(_, battle::Command::Voice { channel, .. }) => Some(&channel.complete),
             Self::Script(command) => voice_token(command).0,
             _ => None,
         }
@@ -936,6 +897,20 @@ fn finish_failed(result: Result<()>, completion: Option<Arc<AtomicBool>>) -> Res
 /// command must never block the next command from reaching the mixer.
 #[derive(Resource, Default)]
 pub(super) struct Trace(pub Vec<serde_json::Value>);
+// Only publish an accepted change. A full command queue leaves the previous
+// value in place so the same control can retry independently on the next poll.
+macro_rules! setting {
+    ($name:ident, $field:ident, $send:ident, $ty:ty) => {
+        fn $name(&mut self, value: $ty) -> Result<()> {
+            if self.$field != value {
+                self.enqueue(Message::$send(value))?;
+                self.$field = value;
+            }
+            Ok(())
+        }
+    };
+}
+
 impl Control {
     pub(super) fn set_skipping(&self, skipping: bool) -> Result<()> {
         let state = &self.feedback.state;
@@ -994,36 +969,18 @@ impl Control {
         self.in_field = true;
         Ok(())
     }
-    fn stereo(&mut self, stereo: bool) -> Result<()> {
-        if self.stereo != stereo {
-            self.enqueue(Message::Stereo(stereo))?;
-            self.stereo = stereo;
-        }
-        Ok(())
-    }
+    setting!(stereo, stereo, Stereo, bool);
+    setting!(set_levels, levels, Levels, [u8; 3]);
+    // Music keeps advancing while muted. Movie completion restores gain over two seconds.
+    setting!(movie, movie_active, Movie, bool);
     fn levels(&mut self, levels: [u8; 3]) -> Result<()> {
-        ensure!(
-            levels.iter().all(|&v| v <= 127),
-            "invalid field volume settings"
-        );
-        if self.levels != levels {
-            self.enqueue(Message::Levels(levels))?;
-            self.levels = levels;
-        }
-        Ok(())
+        requirements!("invalid field volume settings" => levels.iter().all(|&v| v <= 127));
+        self.set_levels(levels)
     }
     fn send(&self, command: AudioCommand) -> Result<()> {
         let message = Message::Script(command);
         let token = message.completion().cloned();
         finish_failed(self.enqueue(message), token).context("audio request")
-    }
-    fn movie(&mut self, active: bool) -> Result<()> {
-        if active != self.movie_active {
-            // Music keeps advancing while muted; movie completion restores its gain over two seconds.
-            self.enqueue(Message::Movie(active))?;
-            self.movie_active = active;
-        }
-        Ok(())
     }
     fn running(&self) -> Result<std::sync::MutexGuard<'_, Option<String>>> {
         let error = self
@@ -1100,13 +1057,11 @@ impl ScorePlayer {
         }))
     }
     fn mix(&mut self, buses: &mut BusFrame) -> bool {
-        let frame = self.stream.shared_frame();
-        if self.stream.shared_control_boundary() {
+        let playing = self.stream.mix(buses);
+        if self.controls.release && self.stream.shared_control_boundary() {
             self.controls.release = false;
         }
-        let Some(frame) = frame else { return false };
-        mix_buses(buses, frame);
-        true
+        playing
     }
 }
 
@@ -1127,17 +1082,10 @@ fn retain_active<T>(
     result
 }
 
-fn mix_buses(target: &mut BusFrame, source: BusFrame) {
-    for (out, value) in target
-        .iter_mut()
-        .flatten()
-        .zip(source.into_iter().flatten())
-    {
-        *out += value;
-    }
-}
 struct Music {
-    player: MusicPlayer,
+    player: resonance_audio::recording::Player,
+    gains: [f32; 128],
+    end: Option<u64>,
     key: music_resource::Key,
     fade: Fade,
 }
@@ -1169,27 +1117,28 @@ impl FieldVoice {
         }
     }
 }
-#[derive(Clone)]
-struct BoundSound {
-    prepared: Arc<PreparedEffect>,
-    battle_entry: bool,
-    pan: u8,
-    volume: u8,
-}
-
-impl BoundSound {
-    fn new(prepared: Arc<PreparedEffect>, pan: u8, volume: u8, battle_entry: bool) -> Self {
-        Self {
-            pan: prepared.initial_pan(pan),
-            prepared,
-            battle_entry,
-            volume,
-        }
+impl SoundCue<&sound::Key> {
+    fn bind(self, bank: &Assets, slot: Option<u8>, repeat: bool) -> Result<SoundCue> {
+        requirements!("invalid cue controls" =>
+            self.pan < 128, self.volume < 128, (!repeat || slot.is_some())
+        );
+        let key = self.source;
+        let prepared = bank
+            .named_sounds
+            .get(key)
+            .and_then(PreparedSound::effect)
+            .with_context(|| format!("sound {key} is not prepared"))?;
+        Ok(SoundCue {
+            source: prepared.clone(),
+            pan: prepared.initial_pan(self.pan),
+            volume: self.volume,
+            battle_entry: self.battle_entry,
+        })
     }
 }
 
 // Slots 0 through 4 belong to the script. Spatial ambience manages slots 5 and 6.
-type SoundBindings = [Option<BoundSound>; 5];
+type SoundBindings = [Option<SoundCue>; 5];
 
 pub(super) struct Frames {
     synth: Synthesizer,
@@ -1212,8 +1161,6 @@ pub(super) struct Frames {
     master: Fade,
     movie_active: bool,
     frame: u64,
-    channel: usize,
-    output: [f32; 2],
     stereo: bool,
     levels: [u8; 3],
 }
@@ -1317,22 +1264,45 @@ impl Frames {
             AudioCommand::StopVoice => self.stop_voice()?,
             // The cooker resolves unique owners across all eight native event banks.
             AudioCommand::SelectBank(bank) => ensure!(bank < 8, "invalid event sound bank {bank}"),
-            cue => {
-                self.assets.clone().dispatch(&cue, CueTarget::Play(self))?;
-            }
+            cue => match self.assets.select(&cue)? {
+                SelectedCue::Music(key, background) => {
+                    self.play_music(Some(self.assets.music_source(key)?), background)?
+                }
+                SelectedCue::Control => anyhow::bail!("missing playback selector"),
+                SelectedCue::Effect(cue, slot, repeat) => {
+                    let bound = cue.bind(&self.assets, slot, repeat)?;
+                    self.start_sound(bound, slot, repeat)?;
+                }
+                SelectedCue::Voice(key, role, rate) => {
+                    let source = self
+                        .assets
+                        .named_sounds
+                        .get(key)
+                        .with_context(|| format!("voice {key} is not prepared"))?
+                        .voice(&self.synth, role, rate)?;
+                    let (token, operation) = voice_token(&cue);
+                    self.stop_voice()?;
+                    self.voice = Some(FieldVoice {
+                        source,
+                        frame: 0,
+                        completion: token.cloned(),
+                        lease: operation.cloned(),
+                    });
+                }
+            },
         }
         Ok(())
     }
 
-    fn start_sound(&mut self, cue: BoundSound, slot: Option<u8>, repeat: bool) -> Result<()> {
-        let mut player = ScorePlayer::new(cue.prepared.clone(), &self.synth)?;
+    fn start_sound(&mut self, cue: SoundCue, slot: Option<u8>, repeat: bool) -> Result<()> {
+        let mut player = ScorePlayer::new(cue.source.clone(), &self.synth)?;
         player.effect = true;
         player.volume = f32::from(cue.volume) / 127.;
         player.controls.pan = Some(cue.pan);
         player.controls.priority = cue.battle_entry.then_some(u16::from(u8::MAX - 1));
         player.battle_entry = cue.battle_entry;
         player.slot = slot.map(u16::from);
-        player.repeat = repeat.then(|| cue.prepared.clone());
+        player.repeat = repeat.then(|| cue.source.clone());
         if let Some(slot) = player.slot {
             self.replace_sound_slot(slot, (!repeat).then_some(cue));
         }
@@ -1344,12 +1314,14 @@ impl Frames {
             != selected.as_ref().map(|source| &source.key)
         {
             self.music = if let Some(source) = &selected {
-                let player = MusicPlayer::recording(&source.recording)?;
+                let player = source.recording.start()?;
                 if let Some(parameters) = source.reverb {
                     self.studio.set_music_reverb(parameters)?;
                 }
                 Some(Music {
                     key: source.key.clone(),
+                    gains: source.recording.gains,
+                    end: None,
                     player,
                     fade: Fade::new(0., 1., 100)?,
                 })
@@ -1362,7 +1334,7 @@ impl Frames {
         }
         Ok(())
     }
-    fn replace_sound_slot(&mut self, slot: u16, cue: Option<BoundSound>) {
+    fn replace_sound_slot(&mut self, slot: u16, cue: Option<SoundCue>) {
         if let Some(binding) = self.sound_bindings.get_mut(usize::from(slot)) {
             *binding = cue;
         }
@@ -1421,31 +1393,17 @@ impl Frames {
         self.advance_scores(f32::from(levels[1]) / 127., voice_level)?;
         // A failed cue must not consume an unrelated recording's next block.
         if let Some(music) = &mut self.music
-            && self.frame.is_multiple_of(BLOCK_FRAMES as u64)
-        {
-            let scene = self.battle.as_ref().and_then(|b| b.scene_music(levels[0]));
-            let gains = music
-                .player
-                .gains(self.master, music.fade, levels[0], scene);
-            music
-                .player
-                .prepare(gains, self.frame, &mut self.music_block)
-                .with_context(|| format!("music {}", music.key))?;
-        }
-        if self
-            .music
-            .as_ref()
-            .is_some_and(|music| music.player.finished(self.frame))
+            && !music
+                .advance(
+                    self.frame,
+                    &mut self.music_block,
+                    self.master,
+                    levels[0],
+                    self.battle.as_ref(),
+                )
+                .with_context(|| format!("music {}", music.key))?
         {
             self.music = None;
-        }
-        if let Some(music) = &mut self.music {
-            music.fade.advance(1);
-            if self.battle.as_ref().is_some_and(|state| state.stop_music())
-                && music.fade.value() == 0.
-            {
-                self.music = None;
-            }
         }
         self.master.advance(1);
         let buses = self.mix_scores()?;
@@ -1472,7 +1430,7 @@ impl Frames {
             let position = *frame * u64::from(clip.rate);
             *frame += 1;
             // Center mono speech at equal-power stereo gain. Stereo speech retains its own pan.
-            let gain = if clip.channels == 1 {
+            let gain = if clip.channels() == 1 {
                 std::f32::consts::FRAC_1_SQRT_2
             } else {
                 1.
@@ -1580,9 +1538,9 @@ impl Frames {
         }
         // Read after every player so submitted PCM and release tails reach
         // the shared studio exactly once, including after a player stops.
-        mix_buses(&mut buses, self.synth.unread_frame());
+        add_frame(&mut buses, self.synth.unread_frame());
         // A stopped or paused stream still owns the PCM it submitted for this block.
-        mix_buses(
+        add_frame(
             &mut buses,
             self.stream_block[self.frame as usize % BLOCK_FRAMES],
         );
@@ -1595,31 +1553,14 @@ fn block_gains(fade: Fade) -> [f32; CONTROLS_PER_BLOCK] {
     std::array::from_fn(|quantum| fade.value_at((quantum * CONTROL_FRAMES) as u64))
 }
 impl Iterator for Frames {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        if self.channel == 0 {
-            match self.frame() {
-                Ok(Some(frame)) => self.output = frame,
-                Ok(None) => return None,
-                Err(error) => {
-                    self.retire(format!("audio mixer: {error:#}"));
-                    return None;
-                }
-            }
-        }
-        let sample = self.output[self.channel];
-        self.channel ^= 1;
-        Some(sample)
+    type Item = [f32; 2];
+    fn next(&mut self) -> Option<Self::Item> {
+        self.frame()
+            .inspect_err(|error| self.retire(format!("audio mixer: {error:#}")))
+            .ok()?
     }
 }
-impl Source for Frames {
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(2).unwrap()
-    }
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(RATE).unwrap()
-    }
-}
+impl Source for Frames {}
 impl Decodable for FieldSource {
     type Decoder = Frames;
     fn decoder(&self) -> Frames {
@@ -1646,8 +1587,6 @@ impl Decodable for FieldSource {
             master: Fade::new(1.0, 1.0, 0).unwrap(),
             movie_active: false,
             frame: 0,
-            channel: 0,
-            output: [0.; 2],
             stereo: true,
             levels: [127; 3],
         }
@@ -1678,7 +1617,7 @@ pub(super) fn update(world: &mut World) {
     }
     if let Err(error) = prepare_handoff(world) {
         if let Some(mut session) = world.get_resource_mut::<Session>() {
-            session.events_mut().cancel();
+            session.events.cancel();
         }
         crate::diagnostics::fatal(world, "field audio adapter", error);
     }
@@ -1688,7 +1627,7 @@ pub(super) fn update(world: &mut World) {
 // before any cues. A partial queue admission remains retryable on Control.
 fn synchronize_settings(world: &mut World) -> Result<()> {
     let owner = world.resource::<Session>();
-    let party = owner.events().world.party.as_ref();
+    let party = owner.events.world.party.as_ref();
     let stereo = party.is_none_or(|p| p.settings.preferences.stereo);
     let mut levels = party.map_or([127; 3], |p| p.field_audio_levels());
     // Music previews while editing. New cues and stereo use the committed
@@ -1770,7 +1709,7 @@ fn flush_commands(world: &mut World) -> Result<()> {
     control.check()?;
     // Empty polls must not invalidate predictions. Read the committed batch
     // in place and keep the first rejected cue and all successors for retry.
-    let events = world.resource::<Session>().events();
+    let events = &world.resource::<Session>().events;
     let commands = &events.world.audio_commands;
     if commands.is_empty() {
         return Ok(());
@@ -1795,7 +1734,7 @@ fn flush_commands(world: &mut World) -> Result<()> {
         world.resource_mut::<Trace>().0.extend(records);
     }
     let mut session = world.resource_mut::<Session>();
-    session.events_mut().world.audio_commands.drain(..admitted);
+    session.events.world.audio_commands.drain(..admitted);
     if result.is_ok() {
         session.retire_skit_media();
     }
@@ -1910,12 +1849,11 @@ fn explicit_silence_preserves_clock_without_allocating_pcm() -> Result<()> {
         channels: 2,
     };
     let clip = Clip::silence(clock, Some(32028))?;
-    assert_eq!(
-        (clip.sample_count(), clip.rate, clip.channels),
-        (128000, 32028, 2)
+    resonance_content::observe!(
+        (clip.sample_count(), clip.rate, clip.channels()) => (128000, 32028, 2),
+        clip.bytes.is_empty(),
+        (clip.value(0), clip.value(127999)) => (0, 0),
+        Clip::silence(clock, Some(0)).is_err(),
     );
-    assert!(clip.bytes.is_empty());
-    assert_eq!((clip.value(0), clip.value(127999)), (0, 0));
-    assert!(Clip::silence(clock, Some(0)).is_err());
     Ok(())
 }

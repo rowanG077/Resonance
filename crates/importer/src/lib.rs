@@ -23,6 +23,8 @@ mod battle_environments;
 mod battle_equipment;
 mod battle_event_media;
 mod battle_event_scripts;
+#[cfg(test)]
+mod battle_fixtures;
 mod battle_martial;
 mod battle_normal;
 mod battle_party_mappings;
@@ -75,7 +77,6 @@ mod game_over;
 mod input_prompts;
 mod items;
 mod le;
-mod legacy_motion;
 mod localization;
 mod media;
 mod menu_art;
@@ -90,6 +91,7 @@ mod modding_examples;
 mod model;
 mod monsters;
 mod movies;
+mod native;
 mod native_archive;
 pub mod output;
 mod package;
@@ -116,14 +118,10 @@ mod translations;
 mod ui_images;
 mod world;
 mod world_actors;
-mod world_cinematics;
-mod world_definition;
-mod world_encounters;
 mod world_gpl;
 mod world_landmarks;
 mod world_markers;
 mod world_motion;
-mod world_terrain_collision;
 mod world_texture;
 
 use crate::prelude::{NativeBindings, Stage};
@@ -146,7 +144,7 @@ pub fn cook_all(installation: &Path, output: &Path) -> Result<()> {
 }
 
 const TABLE_PASSES: usize = 11;
-const ALL_PASSES: usize = TABLE_PASSES + 51;
+const ALL_PASSES: usize = TABLE_PASSES + 49;
 
 /// Keep progress, error context, and the converter that owns each pass
 /// together. Extra inputs follow the common source and staging directory.
@@ -269,15 +267,12 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
     passes! { heading(source, output);
         monsters::catalogue() => "Monster Book records", "Monster Book";
         figurines::catalogue() => "figurine records", "figurine catalogue";
-        character_models::cook() -> party =>
+        character_models::cook() -> mut models =>
             "party models and field motions", "party models and field motions";
-        field_models::cook(party) -> mut models => "shared field models", "shared field models";
+        field_models::cook(&mut models) => "shared field models", "shared field models";
         field_settings::cook() => "shared field settings", "field settings";
-        field_core::cook(output, None) -> (fields, _) =>
-            "field scripts and collision", "field scripts and collision";
-        field_scene::cook(&fields) => "field scenery and cameras", "field scenery and cameras";
-        field_actors::cook(&mut models, &fields) =>
-            "field actors and animation bindings", "field actors";
+        field_actors::cook(&mut models) -> fields =>
+            "field scripts, collision, scenery, actors and motion", "field resources";
         figurines::models(&models.resources) => "figurine previews", "figurine previews";
         startup::cook() => "boot logos and title artwork", "startup artwork";
         skits::cook() => "skit catalogue and scenarios", "skit catalogue";
@@ -311,7 +306,7 @@ fn cook_source(source: &source::Source, output: &Path) -> Result<()> {
             "victory tracks and battle event owners", "battle presentation rules";
         battle_rules_extra::cook_events() => "battle event scripts and actors", "battle events";
         world_landmarks::cook() => "world landmarks and guideposts", "world landmarks";
-        world::cook() => "world terrain, travel and cinematics", "world owners";
+        world::cook(&models) => "world terrain, travel and cinematics", "world owners";
     }
     heading("localized text and artwork");
     localization::cook(source, output, &font)?;

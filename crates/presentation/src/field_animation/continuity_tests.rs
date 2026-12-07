@@ -1,44 +1,18 @@
 //! Field controllers can retain the displayed pose or rebuild it from rest.
 use super::*;
-use crate::field_test::Scene;
 use resonance_content::animation::Skeleton;
 
 pub(super) fn rig(skeleton: &Skeleton) -> Rig {
     let mut world = World::new();
-    Rig::new(
-        skeleton
-            .bones
-            .iter()
-            .map(|bone| {
-                let rest = Transform {
-                    translation: Vec3::from_array(bone.bind.translation),
-                    rotation: Quat::from_array(bone.bind.rotation),
-                    scale: Vec3::from_array(bone.bind.scale),
-                };
-                (world.spawn_empty().id(), rest)
-            })
-            .collect(),
-    )
+    let root = world.spawn_empty().id();
+    Rig::new(crate::sparse_animation::Binding::spawn(&mut world, root, skeleton, None).0)
 }
 
 #[test]
 #[ignore = "requires locally cooked Triet seal; no devices"]
 fn triet_barrier_stays_raised_between_its_open_and_close_animations() -> anyhow::Result<()> {
-    let root = std::path::PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
-    let package = Scene::prepare(&root, 221)?;
-    let mut entry = resonance_game::field::FieldEntry {
-        available_fields: package.files.catalogue()?.clone(),
-        ..Default::default()
-    };
-    entry.persistent.party = Some(resonance_events::party::Party::new(
-        &package.data,
-        Default::default(),
-    )?);
-    entry
-        .persistent
-        .memory
-        .write(0x40, symphonia_script::Width::S32, 1_302_200)?;
-    let mut scene = Scene::enter(&package, entry)?;
+    let package = crate::test_support::Install::new()?.field(221)?;
+    let mut scene = package.story(1_302_200, |_, _| Ok(()))?;
     let barrier = package.assets.model_bindings[&0xffee_000b];
     let spec = &package
         .assets
@@ -47,11 +21,9 @@ fn triet_barrier_stays_raised_between_its_open_and_close_animations() -> anyhow:
         .find(|a| a.resource == barrier)
         .unwrap()
         .parts[0];
-    let skeleton = Skeleton::from_glb(&package.files.read(&spec.mesh)?)?;
-    let model = Part {
-        motions: spec.prepared_motion_snapshot().unwrap(),
-        ..Part::fixture(spec.clone())
-    };
+    let skeleton = Skeleton::from_glb(&package.menu.files.read(&spec.mesh)?)?;
+    let model = Part::fixture(spec.clone());
+    assert_eq!(model.motions.len(), spec.clips.len());
     let mut rig = rig(&skeleton);
     let tube = usize::from(skeleton.bone("TUBE25").unwrap());
     let cylinder = usize::from(skeleton.bone("CYLINDER02").unwrap());

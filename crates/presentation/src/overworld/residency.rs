@@ -14,78 +14,50 @@ pub(crate) struct Stats {
     wakes: u64,
 }
 #[derive(Component)]
-struct Managed;
-#[derive(Component)]
-struct Sleeping {
-    dormant: Dormant,
-    meshes: usize,
-}
+pub(super) struct Managed;
 
-type InstanceVisibility = (
-    Entity,
-    &'static super::Instance,
-    &'static Visibility,
-    Has<Sleeping>,
+type VisibilityChange = (
+    With<super::Instance>,
+    Or<(Changed<Visibility>, Without<Managed>)>,
 );
-type VisibilityChange = Or<(Changed<Visibility>, Without<Managed>)>;
-
-pub(super) struct HiddenState {
-    instances: QueryState<InstanceVisibility, VisibilityChange>,
-    sleeping: QueryState<&'static Sleeping, With<super::Instance>>,
-    changes: Vec<(Entity, bool, bool)>,
-}
-impl FromWorld for HiddenState {
-    fn from_world(world: &mut World) -> Self {
-        Self {
-            instances: world.query_filtered(),
-            sleeping: world.query_filtered(),
-            changes: Vec::new(),
-        }
-    }
-}
+pub(super) type HiddenState<'s> = (
+    &'s mut QueryState<(Entity, &'static Visibility, Has<Dormant>), VisibilityChange>,
+    &'s mut QueryState<&'static Dormant, With<super::Instance>>,
+    Local<'s, Vec<(Entity, bool, bool)>>,
+);
 
 /// Keep invisible variants out of skin/bounds/visibility queries, without
 /// discarding their entities, authored hierarchy or resident GPU resources.
-pub(super) fn sync_hidden(world: &mut World, mut state: Local<HiddenState>) {
-    if world.contains_resource::<super::warm::Draws>() || !world.contains_resource::<super::Art>() {
-        return;
+pub(super) fn sync_hidden(world: &mut World, state: HiddenState) {
+    if !world.contains_resource::<super::warm::Draws>() && world.contains_resource::<super::Art>() {
+        sync_hidden_inner(world, state);
     }
-    sync_hidden_inner(world, &mut state);
 }
-fn sync_hidden_inner(world: &mut World, state: &mut HiddenState) {
-    state.changes.clear();
-    state.changes.extend(
-        state
-            .instances
-            .iter(world)
-            .map(|(entity, _, visibility, sleeping)| {
-                (entity, *visibility == Visibility::Hidden, sleeping)
-            }),
-    );
+fn sync_hidden_inner(world: &mut World, (instances, dormant, mut changes): HiddenState) {
+    changes.extend(instances.iter(world).map(|(entity, visibility, sleeping)| {
+        (entity, *visibility == Visibility::Hidden, sleeping)
+    }));
     let mut parks = 0;
     let mut wakes = 0;
-    for (root, hidden, sleeping) in state.changes.drain(..) {
+    for (root, hidden, sleeping) in changes.drain(..) {
         if hidden && !sleeping {
             let dormant = Dormant::suspend(world, std::iter::once(root));
-            let meshes = dormant.mesh_count();
-            world.entity_mut(root).insert(Sleeping { dormant, meshes });
+            world.entity_mut(root).insert(dormant);
             parks += 1;
         } else if !hidden && sleeping {
             world
                 .entity_mut(root)
-                .take::<Sleeping>()
+                .take::<Dormant>()
                 .unwrap()
-                .dormant
                 .resume(world);
             wakes += 1;
         }
         world.entity_mut(root).insert(Managed);
     }
-    let (roots, meshes) = state
-        .sleeping
+    let (roots, meshes) = dormant
         .iter(world)
         .fold((0, 0), |(roots, meshes), sleeping| {
-            (roots + 1, meshes + sleeping.meshes)
+            (roots + 1, meshes + sleeping.mesh_count())
         });
     let mut stats = world.resource_mut::<Stats>();
     stats.sleeping_roots = roots;
@@ -128,22 +100,16 @@ fn suspend_roots(world: &mut World) {
         return;
     }
     for root in roots {
-        let mut pending: Vec<Entity> = world
-            .get::<Children>(root)
-            .map(|children| children.iter().collect())
-            .unwrap_or_default();
-        let mut descendants = Vec::with_capacity(pending.len());
-        while let Some(entity) = pending.pop() {
-            if let Some(children) = world.get::<Children>(entity) {
-                pending.extend(children.iter());
-            }
-            descendants.push(entity);
-        }
-        for &entity in &descendants {
-            world
-                .entity_mut(entity)
-                .insert(bevy::ecs::entity_disabling::Disabled);
-        }
+        let descendants: Vec<_> = world
+            .query::<&Children>()
+            .query(world)
+            .iter_descendants(root)
+            .collect();
+        world.insert_batch(
+            descendants
+                .iter()
+                .map(|&entity| (entity, bevy::ecs::entity_disabling::Disabled)),
+        );
         world.entity_mut(root).insert(Suspended(descendants));
     }
     world.resource_mut::<Suspension>().0 = true;
@@ -172,30 +138,27 @@ fn resume_roots(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::MeshMaterial3d;
-    use bevy::{camera::visibility::DynamicSkinnedMeshBounds, mesh::skinning::SkinnedMesh};
+    use crate::scene::residency::tests::SkinnedDraw;
+    use crate::test_support::TestApp;
+    use bevy::mesh::skinning::SkinnedMesh;
 
     #[test]
     fn suspended_world_leaves_queries_until_resumed_with_roots_and_hierarchy_intact() {
         let mut world = World::new();
         world.init_resource::<Suspension>();
-        let hidden = world
-            .spawn((
-                super::super::WorldRoot,
-                Transform::IDENTITY,
-                Visibility::Hidden,
-            ))
-            .id();
-        let shown = world
-            .spawn((
-                super::super::WorldRoot,
-                Transform::IDENTITY,
-                Visibility::Inherited,
-            ))
-            .id();
-        let bone = world.spawn((Transform::IDENTITY, ChildOf(hidden))).id();
-        let leaf = world.spawn((Transform::IDENTITY, ChildOf(bone))).id();
-        let visible_child = world.spawn((Transform::IDENTITY, ChildOf(shown))).id();
+        let hidden = world.spawn_node((
+            super::super::WorldRoot,
+            Transform::IDENTITY,
+            Visibility::Hidden,
+        ));
+        let shown = world.spawn_node((
+            super::super::WorldRoot,
+            Transform::IDENTITY,
+            Visibility::Inherited,
+        ));
+        let bone = world.spawn_node((Transform::IDENTITY, ChildOf(hidden)));
+        let leaf = world.spawn_node((Transform::IDENTITY, ChildOf(bone)));
+        let visible_child = world.spawn_node((Transform::IDENTITY, ChildOf(shown)));
         let mut transforms = world.query::<(Entity, &Transform)>();
         assert_eq!(transforms.iter(&world).count(), 5);
 
@@ -210,13 +173,11 @@ mod tests {
         assert_eq!(world.get::<Suspended>(hidden).map(|s| s.0.len()), Some(2));
 
         resume_roots(&mut world);
-        assert!(!world.resource::<Suspension>().0);
-        assert_eq!(transforms.iter(&world).count(), 5);
-        assert!(world.get::<Suspended>(hidden).is_none());
-        assert!(
-            world
-                .get::<bevy::ecs::entity_disabling::Disabled>(leaf)
-                .is_none()
+        resonance_content::observe!(
+            !world.resource::<Suspension>().0,
+            transforms.iter(&world).count() => 5,
+            world.get::<Suspended>(hidden).is_none(),
+            world.get::<bevy::ecs::entity_disabling::Disabled>(leaf).is_none(),
         );
     }
 
@@ -224,59 +185,41 @@ mod tests {
     fn invisible_variant_wakes_with_its_current_pose_and_original_gpu_assets() {
         let mut world = World::new();
         world.init_resource::<Stats>();
-        let mut meshes = Assets::<Mesh>::default();
-        let mesh = meshes.add(Mesh::from(Rectangle::new(1., 1.)));
-        let mut materials = Assets::<WorldSurface>::default();
-        let material = materials.add(WorldSurface::default());
-        let mut bindposes = Assets::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>::default();
-        let inverse_bindposes = bindposes.add(
-            bevy::mesh::skinning::SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]),
+        let graph = SkinnedDraw::spawn(
+            &mut world,
+            Mesh::from(Rectangle::new(1., 1.)),
+            Visibility::Inherited,
         );
-        let root = world
-            .spawn((
-                super::super::WorldRoot,
-                Transform::IDENTITY,
-                Visibility::Hidden,
-            ))
-            .id();
-        let bone = world
-            .spawn((Transform::from_xyz(1., 2., 3.), ChildOf(root)))
-            .id();
-        let draw = world
-            .spawn((
-                Mesh3d(mesh.clone()),
-                MeshMaterial3d(material.clone()),
-                SkinnedMesh {
-                    inverse_bindposes: inverse_bindposes.clone(),
-                    joints: vec![bone],
+        let SkinnedDraw {
+            root, bone, draw, ..
+        } = graph;
+        world.entity_mut(root).insert((
+            super::super::WorldRoot,
+            super::super::Instance {
+                role: super::super::Role {
+                    model: super::super::Model::Actor(1),
+                    placement: super::super::Placement::Single,
+                    marker: super::super::MarkerPresentation::Plain,
+                    character: None,
                 },
-                DynamicSkinnedMeshBounds,
-                Visibility::Inherited,
-                ViewVisibility::default(),
-                ChildOf(bone),
-            ))
-            .id();
-        world.entity_mut(root).insert(super::super::Instance {
-            resource: None,
-            model: super::super::Model::Actor(1),
-            part: 0,
-            placement: super::super::Placement::Single,
-            materials: vec![material.clone()],
-            draws: vec![(draw, 0)],
-            motion_draws: vec![],
-            clip: Some((0, 0)),
-            render: super::super::interpolation::Cache {
-                bones: crate::sparse_animation::Binding(vec![(bone, Transform::IDENTITY)]).clip(),
-                ..default()
+                part: 0,
+                materials: vec![graph.material.clone()],
+                draws: vec![(draw, 0)],
+                motion_draws: vec![],
+                clip: Some((0, 0)),
+                render: super::super::interpolation::Cache {
+                    bones: crate::sparse_animation::Binding(vec![(bone, Transform::IDENTITY)])
+                        .clip(),
+                    ..default()
+                },
             },
-        });
-        let mut hidden = HiddenState::from_world(&mut world);
-        sync_hidden_inner(&mut world, &mut hidden);
+        ));
+        world.run_system_cached(sync_hidden_inner).unwrap();
         assert_eq!(world.resource::<Stats>().sleeping_meshes, 1);
-        assert!(world.get::<Sleeping>(root).is_some());
+        assert!(world.get::<Dormant>(root).is_some());
         assert!(world.get::<SkinnedMesh>(draw).is_none());
         world.clear_trackers();
-        sync_hidden_inner(&mut world, &mut hidden);
+        world.run_system_cached(sync_hidden_inner).unwrap();
         assert_eq!(
             world.resource::<Stats>().parks,
             1,
@@ -295,46 +238,26 @@ mod tests {
             world.clear_trackers();
             // The visibility owner publishes current state before waking.
             let transform = Transform::from_xyz(epoch as f32 * 30., 4., 8.);
-            *world.get_mut::<Transform>(root).unwrap() = transform;
-            *world.get_mut::<Transform>(bone).unwrap() = Transform::from_xyz(1., epoch as f32, 3.);
-            *world.get_mut::<Visibility>(root).unwrap() = Visibility::Inherited;
-            sync_hidden_inner(&mut world, &mut hidden);
-            assert!(world.get::<Sleeping>(root).is_none());
-            assert_eq!(*world.get::<Transform>(root).unwrap(), transform);
-            assert_eq!(
-                world.get::<Transform>(bone).unwrap().translation.y,
-                epoch as f32
-            );
-            assert_eq!(world.get::<Mesh3d>(draw).unwrap().0.id(), mesh.id());
-            assert_eq!(
-                world
-                    .get::<MeshMaterial3d<WorldSurface>>(draw)
-                    .unwrap()
-                    .0
-                    .id(),
-                material.id()
-            );
-            assert_eq!(world.get::<SkinnedMesh>(draw).unwrap().joints, [bone]);
-            assert_eq!(
-                world
-                    .get::<SkinnedMesh>(draw)
-                    .unwrap()
-                    .inverse_bindposes
-                    .id(),
-                inverse_bindposes.id()
-            );
-            assert!(world.get::<ViewVisibility>(draw).is_some());
-            assert_eq!(world.get::<ChildOf>(draw).unwrap().parent(), bone);
+            *world.edit_component::<Transform>(root) = transform;
+            *world.edit_component::<Transform>(bone) = Transform::from_xyz(1., epoch as f32, 3.);
+            *world.edit_component::<Visibility>(root) = Visibility::Inherited;
+            world.run_system_cached(sync_hidden_inner).unwrap();
+            resonance_content::observe! {format_args!("waking epoch {epoch}");
+                world.get::<Dormant>(root).is_none();
+                *world.component::<Transform>(root) => transform;
+                world.component::<Transform>(bone).translation.y => epoch as f32;
+            }
+            graph.check(&world);
             world.clear_trackers();
-            *world.get_mut::<Visibility>(root).unwrap() = Visibility::Hidden;
-            sync_hidden_inner(&mut world, &mut hidden);
+            *world.edit_component::<Visibility>(root) = Visibility::Hidden;
+            world.run_system_cached(sync_hidden_inner).unwrap();
             assert_eq!(world.resource::<Stats>().sleeping_meshes, 1);
             assert!(world.get::<Mesh3d>(draw).is_none());
         }
         assert_eq!(world.resource::<Stats>().parks, 4);
         assert_eq!(world.resource::<Stats>().wakes, 3);
-        assert!(meshes.contains(mesh.id()));
-        assert!(materials.contains(material.id()));
-        assert!(bindposes.contains(inverse_bindposes.id()));
+        world.asset(&graph.mesh);
+        world.asset(&graph.material);
+        world.asset(&graph.inverse);
     }
 }

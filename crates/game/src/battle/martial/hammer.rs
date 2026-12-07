@@ -14,7 +14,7 @@ impl Resources<'_> {
         hammer: Hammer,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
-        let mut row = self.projectiles.member(hammer.member)?.clone();
+        let mut row = self.rules.projectiles.member(hammer.member)?.clone();
         let feedback = Some(ProjectileFeedback {
             effect: hammer.impact_effect,
             sound: hammer.impact_sound,
@@ -45,7 +45,7 @@ impl Resources<'_> {
                 opening_hit,
             } => {
                 row.bindings.spawn_offset = *offset;
-                let opening = self.projectiles.member(*opening_member)?;
+                let opening = self.rules.projectiles.member(*opening_member)?;
                 let opening = self.martial_projectile(opening, opening_hit, None, None)?;
                 (
                     Some(HammerRing {

@@ -102,61 +102,51 @@ impl crate::resources::Resource for Landmark {
     resource_paths!("world_location", "world/locations", "location.jsonc");
 
     fn validate(&self) -> Result<()> {
-        ensure!(
-            (0.0..WORLD_WIDTH).contains(&self.position[0])
-                && (0.0..WORLD_DEPTH).contains(&self.position[1])
-                && self.height.is_none_or(f32::is_finite)
-                && self.radius.is_finite()
-                && (0.0..3200.0).contains(&self.radius)
-                && !self.name.is_empty(),
-            "invalid world location geometry or name"
+        requirements!("invalid world location geometry or name" =>
+            (0.0..WORLD_WIDTH).contains(&self.position[0]),
+            (0.0..WORLD_DEPTH).contains(&self.position[1]),
+            self.height.is_none_or(f32::is_finite), self.radius.is_finite(),
+            (0.0..3200.0).contains(&self.radius),
+            !self.name.is_empty()
         );
         if let Some(floor) = self.flight_floor {
-            ensure!(
+            requirements!("invalid landmark flight floor" =>
                 [floor.margin, floor.height]
                     .into_iter()
-                    .all(|v| v.is_finite() && v > 0.),
-                "invalid landmark flight floor"
+                    .all(|v| v.is_finite() && v > 0.)
             );
         }
         if let Some(clearance) = self.ship_camera_clearance {
-            ensure!(
+            requirements!("invalid landmark ship camera clearance" =>
                 [
-                    clearance.near_margin,
-                    clearance.far_margin,
-                    clearance.height
-                ]
-                .into_iter()
-                .all(|v| v.is_finite() && v > 0.)
-                    && clearance.near_margin < clearance.far_margin,
-                "invalid landmark ship camera clearance"
+                        clearance.near_margin,
+                        clearance.far_margin,
+                        clearance.height
+                    ]
+                    .into_iter()
+                    .all(|v| v.is_finite() && v > 0.),
+                clearance.near_margin < clearance.far_margin
             );
         }
         if let Some(AirborneContact::Height { tolerance }) = self.airborne {
-            ensure!(
-                tolerance.is_finite() && tolerance > 0.,
-                "invalid airborne contact height tolerance"
+            requirements!("invalid airborne contact height tolerance" =>
+                tolerance.is_finite(), tolerance > 0.
             );
         }
         if let Some(LocationEvent::Task { function }) = &self.event {
-            ensure!(
-                !function.is_empty() && function.contains("::"),
-                "world task needs a qualified function name"
+            requirements!("world task needs a qualified function name" =>
+                !function.is_empty(), function.contains("::")
             );
         }
         if let Some(battle) = &self.battle {
-            ensure!(
-                battle.flags.iter().all(|flag| *flag < 4096),
-                "invalid location battle flag"
+            requirements!("invalid location battle flag" =>
+                battle.flags.iter().all(|flag| *flag < 4096)
             );
         }
         if let Some(post) = &self.guidepost {
             post.validate()?;
         }
-        ensure!(
-            self.entry_overrides.len() <= 8,
-            "too many landmark entry overrides"
-        );
+        requirements!("too many landmark entry overrides" => self.entry_overrides.len() <= 8);
         for entry in &self.entry_overrides {
             entry.validate()?;
         }
@@ -226,11 +216,10 @@ impl EntryOverride {
         );
         match self.placement {
             EntryPlacement::Fixed { position } => {
-                ensure!(
-                    (0. ..WORLD_WIDTH).contains(&position[0])
-                        && (0. ..WORLD_DEPTH).contains(&position[1])
-                        && position[2].is_finite(),
-                    "invalid fixed entry position"
+                requirements!("invalid fixed entry position" =>
+                    (0. ..WORLD_WIDTH).contains(&position[0]),
+                    (0. ..WORLD_DEPTH).contains(&position[1]),
+                    position[2].is_finite()
                 );
             }
             EntryPlacement::LandmarkCenter { height } => {
@@ -323,9 +312,8 @@ impl Guidepost {
             .chain(self.unlock_flags.iter().map(|flag| flag.get()))
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.name.is_empty() && self.flags().all(|flag| flag < 4096),
-            "invalid world guidepost"
+        requirements!("invalid world guidepost" =>
+            !self.name.is_empty(), self.flags().all(|flag| flag < 4096)
         );
         Ok(())
     }

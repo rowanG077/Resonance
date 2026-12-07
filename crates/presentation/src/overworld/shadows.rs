@@ -21,9 +21,9 @@ pub(super) fn is_anchor(model: &Model, placement: &Placement) -> bool {
 }
 
 pub(super) fn casts(instance: &Instance) -> bool {
-    matches!(instance.placement, Placement::Enemy(_))
+    matches!(instance.role.placement, Placement::Enemy(_))
         || matches!(
-            instance.model,
+            instance.role.model,
             Model::Character(..) | RHEAIRD | SHIP | NOISHE | TREASURE
         )
 }
@@ -37,8 +37,10 @@ pub(super) fn update_range(
     instance: &Instance,
     layers: &mut Query<&mut RenderLayers>,
 ) {
-    let position = match &instance.placement {
-        Placement::Landmark(id) if instance.model == TREASURE => scene.landmarks.get(id).copied(),
+    let position = match &instance.role.placement {
+        Placement::Landmark(id) if instance.role.model == TREASURE => {
+            scene.landmarks.get(id).copied()
+        }
         Placement::Enemy(slot) => scene
             .session
             .enemies
@@ -130,7 +132,8 @@ fn follow(
         anchors
             .iter()
             .find_map(|(instance, transform, visibility)| {
-                (instance.model == model && *visibility != Visibility::Hidden).then_some(transform)
+                (instance.role.model == model && *visibility != Visibility::Hidden)
+                    .then_some(transform)
             })
     });
     let active = anchor.is_some() && field.iter().any(|camera| camera.is_active);

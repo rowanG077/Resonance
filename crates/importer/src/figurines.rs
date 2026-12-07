@@ -1,7 +1,7 @@
 //! Native collection entries reuse converted NPC bodies and shared preview parts.
 use crate::figurine_media;
 use crate::prelude::*;
-use crate::{model, preview_model, resources::Resources};
+use crate::{model, resources::Resources};
 use resonance_content::{
     figurine::{self, Figurine},
     menu_data::FIGURINES_PATH,
@@ -15,11 +15,8 @@ fn count(image: &PeImage) -> Result<usize> {
         image.matches(0x56d3b1, &[0x81, 0xfe])?,
         "unsupported figurine bound"
     );
-    let count = image.word(0x56d3b3)? as usize;
-    ensure!(
-        count == COUNT,
-        "unsupported figurine count {count}, expected {COUNT}"
-    );
+    native!(pe image; count: offset @ 0x56d3b3 =>
+        count == COUNT, "unsupported figurine count {count}, expected {COUNT}");
     Ok(count)
 }
 
@@ -60,8 +57,7 @@ fn preview_key(name: &str) -> Result<model_preview::Key> {
 pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
     let menu = source.menu()?;
     let captions = menu.directory(0x8b9628)?;
-    let mut bindings = Vec::new();
-    for id in 0..u16::try_from(count(menu.image)?)? {
+    let bindings = read_rows(0..u16::try_from(count(menu.image)?)?, |id| {
         let row = menu.image.slice(0x8b9640 + u32::from(id) * 80, 80)?;
         let (symbol, _) = identity(id)?;
         let key = figurine::Key::new(format!("figurines/{symbol}"))?;
@@ -71,8 +67,8 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
             preview: preview_key(symbol)?,
         };
         library.publish(&key, &record)?;
-        bindings.push((u32::from(id), key));
-    }
+        Ok((u32::from(id), key))
+    })?;
     let title = menu.caption(menu.directory(0x8b943c)?, 4)?;
     library.save(figurine::BINDINGS, &NativeBindings::new(bindings)?)?;
     library.save(FIGURINES_PATH, &figurine::Labels { title })
@@ -86,19 +82,15 @@ struct Converted {
 pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> Result<()> {
     let image = source.executable.as_ref();
     // The preview hides this family before applying each figurine's overrides.
-    let accessory_prefix = image.pointer(0x511997)?;
-    ensure!(
-        accessory_prefix == "kk",
-        "unknown figurine accessory prefix"
-    );
+    native!(pe image; accessory_prefix: pointer @ 0x511997 =>
+        accessory_prefix == "kk", "unknown figurine accessory prefix");
     let mut converted = BTreeMap::<&str, Converted>::new();
     for id in 0..count(image)? {
         let row = image.slice(0x8b9640 + id as u32 * 80, 80)?;
         let (symbol, original) = identity(id as u16)?;
         let owner = format!("meshes/figurines/{symbol}");
         eprintln!("  Figurine model: {owner} ({id})");
-        let resource = word(row, 8)?;
-        ensure!((resource as i32) >= 0, "figurine {id} has no model");
+        native!(le row; resource: u32 @ 8 => (resource as i32) >= 0, "figurine {id} has no model");
         let name = resources
             .loaded(resource)
             .with_context(|| format!("figurine {id} model {resource:#x}"))?;
@@ -114,13 +106,9 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
                     .flatten()
                     .next();
                 let motion = idle.map(|name| (0, name));
-                let (mut preview, native) = preview_model::cook(
-                    source,
-                    library,
-                    [body, outline],
-                    &owner,
-                    motion.as_slice(),
-                )?;
+                let (mut preview, native) = source
+                    .model(library, &owner)
+                    .preview([body, outline], motion.as_slice())?;
                 preview.hidden_geometry = native.rig.hidden_geometry(Some(accessory_prefix));
                 entry.insert(Converted {
                     preview,
@@ -138,10 +126,8 @@ pub(crate) fn models(source: &Source, library: &Path, resources: &Resources) -> 
             let (rows, offsets) = base.appearance.as_ref().unwrap();
             if *rows > 1 {
                 ensure!(appearance < *rows, "figurine {id} appearance exceeds atlas");
-                preview.parts[0].uv_offsets = offsets
-                    .iter()
-                    .map(|uv| uv.map(|v| v * appearance as f32))
-                    .collect();
+                preview.parts[0].uv_offsets =
+                    map_rows(offsets, |uv| uv.map(|v| v * appearance as f32));
             }
         }
         let mut hidden: BTreeSet<_> = preview.hidden_geometry.into_iter().collect();
@@ -184,11 +170,7 @@ fn appearance_offsets(
         }
     }
     let body = &preview.parts[0].scene;
-    let sizes = materials
-        .textures
-        .iter()
-        .map(|t| t.size)
-        .collect::<Vec<_>>();
+    let sizes = map_rows(&materials.textures, |t| t.size);
     if selected.is_empty() {
         selected.extend(
             sizes
@@ -201,24 +183,19 @@ fn appearance_offsets(
     ensure!(selected.len() == 1, "ambiguous figurine body atlas");
     let selected = *selected.first().unwrap();
     let [width, height] = sizes[selected];
-    ensure!(
-        width == 256 && matches!(height, 256 | 512 | 1024),
-        "unsupported figurine body atlas"
+    requirements!("unsupported figurine body atlas" =>
+        width == 256, matches!(height, 256 | 512 | 1024)
     );
     let rows = height / 256;
-    let offsets = body
-        .materials
-        .iter()
-        .map(|material| {
-            let shift = |binding: &Option<resonance_content::TextureBinding>| {
-                if binding.as_ref().is_some_and(|b| b.texture == selected) {
-                    1. / rows as f32
-                } else {
-                    0.
-                }
-            };
-            [0., shift(&material.color), 0., shift(&material.multiply)]
-        })
-        .collect();
+    let offsets = map_rows(&body.materials, |material| {
+        let shift = |binding: &Option<resonance_content::TextureBinding>| {
+            if binding.as_ref().is_some_and(|b| b.texture == selected) {
+                1. / rows as f32
+            } else {
+                0.
+            }
+        };
+        [0., shift(&material.color), 0., shift(&material.multiply)]
+    });
     Ok((rows, offsets))
 }

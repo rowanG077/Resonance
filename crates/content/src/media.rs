@@ -124,36 +124,28 @@ impl Binding {
                 self.source.is_empty(),
                 "silent media must contain only a clock"
             );
-            return clock.validate();
+            return clock.validate_speech();
         }
         let path = self.source.as_str();
         validate_path(path)?;
-        ensure!(
-            path.starts_with("_packed/") && !path.split('/').any(|p| p.starts_with('.')),
-            "expected a private media source under _packed/"
-        );
-        ensure!(
-            matches!(self.extension(), "glb" | "flac" | "ktx2"),
-            "unsupported source {}",
-            self.source
-        );
+        requirements! {
+            "expected a private media source under _packed/" =>
+                path.starts_with("_packed/"), !path.split('/').any(|p| p.starts_with('.'));
+            "unsupported source {}", self.source => matches!(self.extension(), "glb" | "flac" | "ktx2");
+        }
         if let Some(clip) = self.clip() {
-            ensure!(
-                self.extension() == "glb"
-                    && !clip.trim().is_empty()
-                    && !clip.contains('#')
-                    && !clip.chars().any(char::is_control),
-                "invalid GLB clip {clip:?}"
+            requirements!("invalid GLB clip {clip:?}" =>
+                self.extension() == "glb",
+                !clip.trim().is_empty(), !clip.contains('#'), !clip.chars().any(char::is_control)
             );
         }
         if let Some([x, y, w, h]) = self.region() {
-            ensure!(
-                self.extension() == "ktx2"
-                    && w > 0
-                    && h > 0
-                    && x.checked_add(w).is_some()
-                    && y.checked_add(h).is_some(),
-                "invalid sprite rectangle"
+            requirements!("invalid sprite rectangle" =>
+                self.extension() == "ktx2",
+                w > 0,
+                h > 0,
+                x.checked_add(w).is_some(),
+                y.checked_add(h).is_some()
             );
         }
         Ok(())
@@ -206,11 +198,10 @@ pub fn validate_reference(reference: &str) -> Result<()> {
         return validate_name(reference);
     }
     validate_path(reference)?;
-    ensure!(
+    requirements!("use a bank#member reference for {reference}" =>
         !["media/", "_packed/"]
             .iter()
-            .any(|p| reference.starts_with(p)),
-        "use a bank#member reference for {reference}"
+            .any(|p| reference.starts_with(p))
     );
     Ok(())
 }
@@ -220,6 +211,11 @@ pub fn validate_reference(reference: &str) -> Result<()> {
 pub trait Reader {
     fn read(&mut self, path: &str) -> Result<Arc<[u8]>>;
     fn resolve(&mut self, name: &str) -> Result<Binding>;
+    /// Optional source of already decoded metadata. Evidence and arbitrary
+    /// callback readers supply their own bytes without a library.
+    fn admissions(&self) -> Option<&crate::library::Library> {
+        None
+    }
 }
 
 impl<T: Reader + ?Sized> Reader for &mut T {
@@ -228,6 +224,9 @@ impl<T: Reader + ?Sized> Reader for &mut T {
     }
     fn resolve(&mut self, name: &str) -> Result<Binding> {
         (**self).resolve(name)
+    }
+    fn admissions(&self) -> Option<&crate::library::Library> {
+        (**self).admissions()
     }
 }
 
@@ -266,6 +265,9 @@ impl Reader for crate::library::Snapshot {
     fn resolve(&mut self, name: &str) -> Result<Binding> {
         self.resolve(name)
     }
+    fn admissions(&self) -> Option<&crate::library::Library> {
+        Some(self.library())
+    }
 }
 
 impl Reader for &crate::prepared::Files {
@@ -274,6 +276,9 @@ impl Reader for &crate::prepared::Files {
     }
     fn resolve(&mut self, name: &str) -> Result<Binding> {
         crate::prepared::Files::resolve(self, name)
+    }
+    fn admissions(&self) -> Option<&crate::library::Library> {
+        self.library()
     }
 }
 
@@ -288,6 +293,9 @@ impl crate::library::Snapshot {
             fn resolve(&mut self, name: &str) -> Result<Binding> {
                 ensure!(!(self.1)(), "asset preparation cancelled");
                 self.0.resolve(name)
+            }
+            fn admissions(&self) -> Option<&crate::library::Library> {
+                self.0.admissions()
             }
         }
         Checked(self, cancelled)

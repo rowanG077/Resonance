@@ -1,6 +1,8 @@
 //! Startup owns a fixed set of real model bindings. Each mutable live material
 //! is leased exclusively; encounter misses cannot expand the pool.
 use super::*;
+#[cfg(test)]
+use resonance_content::requirements;
 use std::collections::HashMap;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -114,14 +116,11 @@ impl ResidentModels {
     pub(crate) fn check_returned(&self, surfaces: &Assets<TitleSurface>) -> Result<()> {
         let pool = self.0.lock().unwrap();
         for slot in pool.entries.values().flatten() {
-            ensure!(
-                Arc::strong_count(slot) == 1,
-                "resident model binding still leased"
-            );
-            ensure!(
-                surfaces.get(&slot.handle) == Some(&slot.baseline),
-                "resident model appearance was not reset"
-            );
+            requirements! {
+                "resident model binding still leased" => Arc::strong_count(slot) == 1;
+                "resident model appearance was not reset" =>
+                    surfaces.get(&slot.handle) == Some(&slot.baseline);
+            }
         }
         Ok(())
     }
@@ -130,6 +129,7 @@ impl ResidentModels {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use resonance_content::observe;
 
     #[test]
     fn leases_are_exclusive_and_reset_all_mutable_appearance_state() {
@@ -141,8 +141,7 @@ mod tests {
         assert!(resident.acquire(&baseline, &mut surfaces).is_none());
         resident.finish_startup();
         let (handle, lease) = resident.acquire(&baseline, &mut surfaces).unwrap();
-        assert_eq!(handle, original);
-        assert!(resident.acquire(&baseline, &mut surfaces).is_none());
+        observe!(handle => original, resident.acquire(&baseline, &mut surfaces).is_none());
         let mut surface = surfaces.get_mut(&handle).unwrap();
         surface.tint = Vec4::ZERO;
         surface.uv_offsets = Vec4::ONE;
@@ -156,8 +155,7 @@ mod tests {
         surfaces.get_mut(&handle).unwrap().red_channel = true;
         drop(lease);
         let (reused, lease) = resident.acquire(&baseline, &mut surfaces).unwrap();
-        assert_eq!(reused, original);
-        assert_eq!(surfaces.get(&reused), Some(&baseline));
+        observe!(reused => original, surfaces.get(&reused) => Some(&baseline));
         let changed = TitleSurface {
             uv_offsets: Vec4::ONE,
             ..baseline

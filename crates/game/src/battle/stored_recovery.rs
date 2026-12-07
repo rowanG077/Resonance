@@ -2,8 +2,7 @@
 use super::{ActionResources, EffectResource, stored_spells};
 use anyhow::{Context, Result};
 use resonance_battle::{
-    PreparedSpell, RecoveryTargets, SpellBenefit, SpellEffect, SpellEffectPlacement, SpellRecovery,
-    SpellStartup,
+    PreparedSpell, RecoveryTargets, SpellEffect, SpellEffectPlacement, SpellRecovery, SpellStartup,
 };
 use resonance_content::battle_scene::{RecipientEffect, Recovery, RecoveryOrigin};
 
@@ -30,7 +29,7 @@ pub(super) fn timeline(
             at,
             duration: 1,
             targets: recipient(aim),
-            benefits: vec![source.into()],
+            benefits: vec![source],
             effect: None,
             effect_placement: Default::default(),
             flash: None,
@@ -81,11 +80,11 @@ pub(super) fn attach(
                 _ => SpellEffectPlacement::Scene([0.; 3]),
             };
             spell.effects.push(SpellEffect {
-                at: INITIALIZATION,
-                appearance,
+                tick: INITIALIZATION,
+                member: appearance,
                 placement,
                 deferred: true,
-                captured_heading_offset: Some(0.),
+                heading_offset: Some(0.),
             });
         }
         if let Some(ring) = rule.ring {
@@ -110,12 +109,6 @@ pub(super) fn attach(
             .recipient
             .map(|source| resources.recipient_effect(source, techniques, common, Some(bank)))
             .transpose()?;
-        let benefits: Vec<_> = rule
-            .benefits
-            .iter()
-            .copied()
-            .map(SpellBenefit::Recovery)
-            .collect();
         for &tick in &rule.ticks {
             let at = INITIALIZATION
                 .checked_add(tick)
@@ -126,7 +119,7 @@ pub(super) fn attach(
             spell.recovery.push(SpellRecovery {
                 at,
                 duration: rule.duration,
-                benefits: benefits.clone(),
+                benefits: rule.benefits.clone(),
                 targets: rule.targets,
                 effect_placement: rule.placement,
                 effect: effect.map(|appearance| (appearance, Default::default())),
@@ -134,7 +127,7 @@ pub(super) fn attach(
             });
         }
     }
-    spell.effects.sort_by_key(|event| event.at);
+    spell.effects.sort_by_key(|event| event.tick);
     spell.recovery.sort_by_key(|pulse| pulse.at);
     Ok(())
 }
@@ -142,7 +135,7 @@ pub(super) fn attach(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::battle::pattern_spells::tests::{cooked_scene, prepare_cooked};
+    use crate::battle::pattern_spells::tests::{Cooked, Entry};
     use resonance_content::battle_scene::RecoveryBenefit;
     const SCENE: u16 = 279;
 
@@ -168,7 +161,7 @@ mod tests {
             assert_eq!(pulses.len(), 1);
             let pulse = &pulses[0];
             assert_eq!((pulse.at, pulse.duration, pulse.targets), (4, 1, targets));
-            assert_eq!(pulse.benefits, [SpellBenefit::Recovery(shared)]);
+            assert_eq!(pulse.benefits, [shared]);
         }
         Ok(())
     }
@@ -215,9 +208,7 @@ mod tests {
         }
         assert!(matches!(
             spell.recovery[1].benefits.as_slice(),
-            [SpellBenefit::Recovery(RecoveryBenefit::Stop {
-                duration: 300
-            })]
+            [RecoveryBenefit::Stop { duration: 300 }]
         ));
         let area = [Recovery {
             targets: RecoveryTargets::Area {
@@ -236,18 +227,13 @@ mod tests {
     #[test]
     #[ignore = "requires cooked Fairy Circle at RESONANCE_TEST_ASSETS"]
     fn fairy_circle_prepares_healing_attack_and_four_moving_emitters() -> Result<()> {
-        let (files, selected) = cooked_scene(SCENE)?;
-        let mut resources = ActionResources::default();
-        let spell = prepare_cooked(&files, &selected, &mut resources)?;
-        assert_eq!(spell.effect_paths.len(), 4);
-        assert!(
-            spell
-                .effect_paths
-                .iter()
-                .all(|path| path.at == 61 && path.positions.len() == 361)
+        let mut fixture = Cooked::load(SCENE)?;
+        let spell = fixture.compile(Entry::Scene)?;
+        observe!("recovery effect paths";
+            spell.effect_paths.len() => 4;
+            spell.effect_paths.iter().all(|path| path.at == 61 && path.positions.len() == 361);
         );
-        use RecoveryBenefit::{Cleanse, Hp, Stat};
-        use SpellBenefit::Recovery as Op;
+        use RecoveryBenefit::{Cure, Hp, Stat};
         let [pulse] = spell.recovery.as_slice() else {
             panic!("expected one Fairy Circle pulse")
         };
@@ -258,18 +244,19 @@ mod tests {
         assert!(matches!(
             pulse.benefits.as_slice(),
             [
-                Op(Hp {
+                Hp {
                     percent: 75,
                     lucky: true
-                }),
-                Op(Cleanse),
-                Op(Stat { .. }),
-                Op(Stat { .. }),
-                Op(Stat { .. })
+                },
+                Cure {
+                    scope: resonance_content::battle_conditions::Cure::Ailments
+                },
+                Stat { .. },
+                Stat { .. },
+                Stat { .. }
             ]
         ));
-        assert_eq!(spell.projectiles.len(), 1);
-        assert_eq!(spell.projectiles[0].at, 253);
+        resonance_content::observe!(spell.projectiles.len() => 1, spell.projectiles[0].at => 253);
         // A direct enemy spell with this mix of pulses and damage still
         // announces the attack's element when aimed at an opponent.
         use crate::battle::enemy::projectile_threat;
@@ -283,11 +270,6 @@ mod tests {
         );
         assert_eq!(projectile_threat(Aim::SelfTarget, &spell), None);
         assert_eq!(projectile_threat(Aim::Ally, &spell), None);
-        resources.prepare_effects(
-            &Default::default(),
-            &mut |_| Ok(None),
-            &resonance_content::diagnostics::Diagnostics::new(true),
-        )?;
-        Ok(())
+        fixture.check_effects()
     }
 }

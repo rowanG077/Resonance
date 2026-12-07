@@ -1,5 +1,5 @@
 //! Equipment customization recipes and vendor labels.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::collections::BTreeMap;
 pub mod document;
 resource_paths!(Recipe as RecipeKey; "crafting-recipe", "crafting/recipes", "recipe.jsonc");
@@ -55,28 +55,23 @@ impl Vendor {
 }
 impl Data {
     pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
-        ensure!(
-            self.labels.texts().all(|s| !s.is_empty()),
-            "missing crafting labels"
-        );
+        requirements!("missing crafting labels" => self.labels.texts().all(|s| !s.is_empty()));
         for (key, recipe) in &self.recipes {
-            ensure!(
-                items.contains_key(&recipe.result)
-                    && recipe
-                        .ingredients
-                        .iter()
-                        .all(|(item, count)| items.contains_key(item) && *count > 0),
-                "invalid crafting recipe {key}"
+            requirements!("invalid crafting recipe {key}" =>
+                items.contains_key(&recipe.result),
+                recipe
+                    .ingredients
+                    .iter()
+                    .all(|(item, count)| items.contains_key(item) && *count > 0)
             );
         }
         for (key, vendor) in &self.vendors {
-            ensure!(
-                !vendor.name.is_empty()
-                    && vendor
-                        .recipes
-                        .keys()
-                        .all(|recipe| self.recipes.contains_key(recipe)),
-                "invalid crafting vendor {key}"
+            requirements!("invalid crafting vendor {key}" =>
+                !vendor.name.is_empty(),
+                vendor
+                    .recipes
+                    .keys()
+                    .all(|recipe| self.recipes.contains_key(recipe))
             );
         }
         Ok(())

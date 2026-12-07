@@ -67,23 +67,16 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
         }
     }
     let techniques = source.directory(0x8b8890)?;
-    let player = source.caption(techniques, 25)?;
-    ensure!(
-        player.matches('1').count() == 1,
-        "unrecognized Unison player caption"
-    );
+    native!(player = source.caption(techniques, 25)? =>
+        player.matches('1').count() == 1, "unrecognized Unison player caption");
     let player = player.replace('1', "%d");
     for index in 2..=4 {
-        ensure!(
-            source.caption(techniques, 24 + index)? == player.replace("%d", &index.to_string()),
-            "inconsistent Unison player captions"
+        requirements!("inconsistent Unison player captions" =>
+            source.caption(techniques, 24 + index)? == player.replace("%d", &index.to_string())
         );
     }
     labels.insert("unison_player".into(), player);
-    ensure!(
-        labels.len() == 98,
-        "incomplete native menu presentation labels"
-    );
+    requirements!("incomplete native menu presentation labels" => labels.len() == 98);
     labels.extend(menu_labels::engine(language)?.presentation);
     let inventory = source.directory(0x8b943c)?;
     let prompt = source.caption(inventory, 38)?;

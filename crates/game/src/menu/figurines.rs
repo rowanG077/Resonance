@@ -10,15 +10,12 @@ impl Menu {
             .filter_map(move |key| Some((key, records?.get(key).ok()?)))
     }
 
-    pub(super) fn figurine_entries(&self) -> Vec<(&Key, &Figurine)> {
-        let mut entries: Vec<_> = self.owned_figurines().collect();
-        entries.sort_by_key(|(key, record)| (record.number, *key));
-        entries
+    pub(super) fn figurine_entries(&self) -> impl Iterator<Item = (&Key, &Figurine)> {
+        ordered(self.owned_figurines(), |(key, record)| {
+            (record.number, *key)
+        })
     }
     pub fn figurine_records(&self) -> Vec<&Figurine> {
-        self.figurine_entries()
-            .into_iter()
-            .map(|(_, record)| record)
-            .collect()
+        self.figurine_entries().map(|(_, record)| record).collect()
     }
 }

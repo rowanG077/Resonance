@@ -1,6 +1,8 @@
 //! Page, text-reveal, and input behavior shared by live UI and silent records.
-use crate::field::scene_state;
 use anyhow::{Result, ensure};
+use resonance_content::random::Random;
+use resonance_content::requirements;
+use resonance_events::scene_state;
 use resonance_events::{
     AudioCommand, GameWorld, Operation,
     dialogue::{Choice, Dialogue, DialogueStatus, ResolvedMessage, TextToken, flags},
@@ -25,6 +27,7 @@ pub struct Glyph {
     pub input_glyph: Option<u8>,
     pub color: [u8; 3],
     flashing: bool,
+    alpha: u8,
     pub delay: u16,
     pub followed_by_control: bool,
 }
@@ -61,10 +64,7 @@ impl Page {
     pub fn set_number(&mut self, value: i32) -> Result<()> {
         if let Some(range) = &self.number {
             let text = format!("{value:0width$}", width = range.len());
-            ensure!(
-                text.len() == range.len(),
-                "number exceeds dialogue digit field"
-            );
+            requirements!("number exceeds dialogue digit field" => text.len() == range.len());
             for (glyph, character) in self.glyphs[range.clone()].iter_mut().zip(text.chars()) {
                 glyph.character = character;
             }
@@ -82,7 +82,7 @@ enum WindowPhase {
 scene_state! {
 #[derive(Clone)]
 pub struct DialoguePlayer {
-    pub operation: Operation = dialogue.operation.clone() => handle,
+    pub operation: Operation = dialogue.operation.clone() => fork,
     pub pages: Vec<Page> = pages => clone,
     pub page: usize => copy,
     pub visible: usize => copy,
@@ -90,21 +90,22 @@ pub struct DialoguePlayer {
     pub persistent: bool = dialogue.persistent() => copy,
     phase: WindowPhase = if instant { WindowPhase::Text } else { WindowPhase::Opening(0) } => copy,
     auto_pages: bool = dialogue.flags & flags::AUTO_PAGES != 0 => copy,
-    auto_close_ticks: u16 = if dialogue.flags & flags::TIMED != 0 { TIMED_WINDOW_TICKS } else { 0 } => copy,
+    auto_close_ticks: u16 = if dialogue.flags & flags::TIMED != 0 {
+        TIMED_WINDOW_TICKS
+    } else { 0 } => copy,
     delay: u16 => copy,
     voice_cursor: usize => copy,
     played_voice: bool => copy,
     voice_remaining: u32 => copy,
     voice_feedback: bool => copy,
     // Predictions wait on their own copy of voice acknowledgement state.
-    voice_completion: Option<Arc<AtomicBool>> => acknowledgement,
+    voice_completion: Option<Arc<AtomicBool>> => fork,
     voice_durations: Arc<BTreeMap<u32, u32>> => clone,
-    glyph_alpha: Vec<u8> => clone,
     instant_glyphs: bool = instant => copy,
     // Text animation must not consume gameplay randomness.
-    color_random: resonance_content::random::Random = resonance_content::random::Random::new(dialogue.operation.id()) => clone,
+    color_random: Random = Random::new(dialogue.operation.id()) => clone,
 }
-fn begin(dialogue: &Dialogue, pages: Vec<Page>, instant: bool)
+fn begin(dialogue: &Dialogue, pages: Vec<Page>, instant: bool) -> Self;
 }
 
 impl DialoguePlayer {
@@ -132,6 +133,17 @@ impl DialoguePlayer {
     pub fn fully_revealed(&self) -> bool {
         self.visible == self.current().glyphs.len()
     }
+    /// A foreground page whose last glyph has appeared. Player input can
+    /// still be gated by the window animation or by a pending choice.
+    pub fn readable(&self) -> bool {
+        !self.closed && !self.persistent && self.fully_revealed()
+    }
+
+    /// Automated playback waits for spoken text to finish before advancing.
+    pub fn finished_page(&self) -> bool {
+        self.readable() && self.voice_finished()
+    }
+
     pub fn new(dialogue: &Dialogue, default_delay: u16) -> Result<Self> {
         let instant = dialogue.flags & flags::INSTANT != 0;
         Ok(Self::begin(
@@ -183,16 +195,17 @@ impl DialoguePlayer {
             && (self.visible < glyphs.len()
                 || glyphs
                     .iter()
-                    .zip(&self.glyph_alpha)
-                    .rfind(|(glyph, _)| glyph.character != '\n')
+                    .rfind(|glyph| glyph.character != '\n')
                     // Input sees the opacity update after drawing; stored glyph
                     // opacity is the value presented during this update.
-                    .is_none_or(|(_, alpha)| alpha.saturating_add(GLYPH_ALPHA_STEP) == 255))
+                    .is_none_or(|glyph| glyph.alpha.saturating_add(GLYPH_ALPHA_STEP) == 255))
     }
     /// Glyph opacity continues rising after text readiness, so a choice can appear
     /// before the final glyph becomes opaque enough to dismiss.
     pub fn glyph_alpha(&self, index: usize) -> u8 {
-        self.glyph_alpha.get(index).copied().unwrap_or(0)
+        self.current().glyphs[..self.visible]
+            .get(index)
+            .map_or(0, |g| g.alpha)
     }
     /// Move the speaker’s mouth through text reveal and until its voice finishes.
     pub fn is_talking(&self) -> bool {
@@ -249,8 +262,8 @@ impl DialoguePlayer {
             }
             WindowPhase::Text | WindowPhase::Closed => {}
         }
-        for alpha in &mut self.glyph_alpha {
-            *alpha = alpha.saturating_add(GLYPH_ALPHA_STEP);
+        for glyph in &mut self.pages[self.page].glyphs[..self.visible] {
+            glyph.alpha = glyph.alpha.saturating_add(GLYPH_ALPHA_STEP);
         }
         // Automatic page breaks and presses use the same last-glyph opacity check.
         let ready = self.fully_revealed() && self.accepts_input();
@@ -275,31 +288,29 @@ impl DialoguePlayer {
             }
             self.page += 1;
             self.visible = 0;
-            self.glyph_alpha.clear();
             self.delay = 0;
             self.voice_cursor = 0;
         } else {
-            while self.visible < self.current().glyphs.len() {
-                let glyph = &self.current().glyphs[self.visible];
+            for glyph in &mut self.pages[self.page].glyphs[self.visible..] {
                 if glyph.character == '\n' {
-                    self.visible += 1;
-                    continue;
-                }
-                if self.delay > 0 {
-                    self.delay -= 1;
-                    break;
-                }
-                self.delay = if accelerate && !self.auto_pages && glyph.delay > 0 {
-                    1
+                    glyph.alpha = 255;
                 } else {
-                    glyph.delay
-                };
+                    if self.delay > 0 {
+                        self.delay -= 1;
+                        break;
+                    }
+                    glyph.alpha = if self.instant_glyphs { 255 } else { 0 };
+                    self.delay = if accelerate && !self.auto_pages {
+                        glyph.delay.min(1)
+                    } else {
+                        glyph.delay
+                    };
+                }
                 self.visible += 1;
             }
         }
         let mut flashing_color = None;
-        let glyphs = &mut self.pages[self.page].glyphs;
-        for glyph in glyphs.iter_mut() {
+        for glyph in &mut self.pages[self.page].glyphs {
             if glyph.flashing {
                 glyph.color = *flashing_color.get_or_insert_with(|| {
                     let [r, g, b, _] = self.color_random.next_u32().to_le_bytes();
@@ -308,14 +319,6 @@ impl DialoguePlayer {
             } else {
                 flashing_color = None;
             }
-        }
-        for glyph in &glyphs[self.glyph_alpha.len()..self.visible] {
-            self.glyph_alpha
-                .push(if self.instant_glyphs || glyph.character == '\n' {
-                    255
-                } else {
-                    0
-                });
         }
         let mut voices = Vec::new();
         while let Some(&(position, action)) = self.current().voices.get(self.voice_cursor) {
@@ -359,7 +362,7 @@ pub type Players = BTreeMap<u8, DialoguePlayer>;
 /// After dispatch, instant field requests appear in the same frame. Only
 /// replaced requests get a tick, so existing players keep their clocks.
 pub(crate) enum Sync {
-    Scene,
+    Scene(bool),
     Field(bool),
     Instant(bool),
 }
@@ -395,16 +398,17 @@ pub(crate) fn sync_requests(
         // Only field playback waits for an opening actor and receives real voice timing.
         if !request.operation.is_pending()
             || instant && request.flags & flags::INSTANT == 0
-            || !matches!(mode, Sync::Scene) && request.opening_actor.is_some()
+            || !matches!(mode, Sync::Scene(_)) && request.opening_actor.is_some()
         {
             continue;
         }
-        let mut player = DialoguePlayer::new(request, delay)?;
-        if let Sync::Field(feedback) | Sync::Instant(feedback) = mode {
-            player = player
+        let player = DialoguePlayer::new(request, delay)?;
+        let mut player = match mode {
+            Sync::Scene(feedback) => player.with_voice_feedback(feedback),
+            Sync::Field(feedback) | Sync::Instant(feedback) => player
                 .with_voice_durations(world.voice_durations.clone())
-                .with_voice_feedback(feedback);
-        }
+                .with_voice_feedback(feedback),
+        };
         if instant {
             audio.extend(player.step_with_choice(false, false, world.choices.get(&slot))?);
             request.status = player.status();
@@ -422,7 +426,17 @@ pub fn step_requests(
     confirm: bool,
     accelerate: bool,
 ) -> Result<()> {
-    sync_requests(world, players, Sync::Scene)?;
+    step_scene(world, players, confirm, accelerate, false)
+}
+
+pub(crate) fn step_scene(
+    world: &mut GameWorld,
+    players: &mut Players,
+    confirm: bool,
+    accelerate: bool,
+    voice_feedback: bool,
+) -> Result<()> {
+    sync_requests(world, players, Sync::Scene(voice_feedback))?;
     let focus = players.iter().find_map(|(&slot, player)| {
         let request = &world.dialogue[&slot];
         let waiting_for_timeout =
@@ -475,6 +489,7 @@ pub fn pages(message: &ResolvedMessage, default_delay: u16) -> Result<Vec<Page>>
         input_glyph: None,
         color: [255; 3],
         flashing: false,
+        alpha: 0,
         delay: default_delay,
         followed_by_control: false,
     };
@@ -720,8 +735,7 @@ mod tests {
             player.step(false, false).unwrap().as_slice(),
             [AudioCommand::Voice { resource: 7, .. }]
         ));
-        assert_eq!(player.visible, 1);
-        assert!(player.is_talking());
+        resonance_content::observe!(player.visible => 1, player.is_talking());
         // The dismissal update draws the page, the operation completes four ticks later.
         timeline! {
             9, player.step(false, false);

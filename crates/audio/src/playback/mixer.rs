@@ -1,5 +1,5 @@
 use super::{Clock, NativeFrame, Speed, clock::duration};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use std::{
     collections::VecDeque,
     sync::{
@@ -116,11 +116,7 @@ impl Handle {
     }
     pub fn audible_frames(&self) -> u64 {
         let audible = self.shared.transport.clock.audible().0;
-        let spans = self
-            .shared
-            .timeline
-            .lock()
-            .expect("audio timeline poisoned");
+        let spans = self.shared.spans();
         let Some(span) = spans.iter().rev().find(|s| s.start <= audible) else {
             return 0;
         };
@@ -160,16 +156,12 @@ struct Playing {
 
 impl Playing {
     fn read(&mut self) -> Result<Option<[f32; 2]>> {
-        let Some(left) = self.source.next() else {
+        let Some([left, right]) = self.source.next() else {
             if !self.source.is_pending() {
                 self.state.set(ENDED, true);
             }
             return Ok(None);
         };
-        let right = self
-            .source
-            .next()
-            .context("incomplete stereo source frame")?;
         ensure!(
             left.is_finite() && right.is_finite(),
             "nonfinite source PCM"
@@ -237,6 +229,23 @@ impl Control {
             .map_err(|_| anyhow::anyhow!("audio source queue is full or stopped"))?;
         Ok(handle)
     }
+    /// Initialize decoders on the mixer worker, including scene previews.
+    pub fn attach(
+        &self,
+        paused: bool,
+        asset: impl super::Decodable + Send + 'static,
+    ) -> Result<Handle> {
+        self.play(paused, move || {
+            use super::Source as _;
+            let source = asset.decoder();
+            ensure!(
+                source.sample_rate().get() == super::SOURCE_RATE,
+                "source must be cooked to the native stereo mix rate"
+            );
+            Ok(Box::new(source))
+        })
+    }
+
     pub fn play(
         &self,
         paused: bool,
@@ -297,10 +306,9 @@ impl Mixer {
             }
             let start = state.at.max(self.frame);
             let offset = (start - self.frame).min(output.len() as u64) as usize;
-            let dest = &mut output[offset..];
             let rate = state.rate.load(Acquire);
             let mut consumed = 0;
-            for frame in dest {
+            for frame in &mut output[offset..] {
                 let (samples, read) = playing.sample(rate)?;
                 if read == 0 {
                     break;
@@ -334,10 +342,14 @@ impl Shared {
         }
     }
 
+    fn spans(&self) -> std::sync::MutexGuard<'_, VecDeque<Span>> {
+        self.timeline.lock().expect("audio timeline poisoned")
+    }
+
     fn publish(&self, start: u64, rate: u64, consumed: u64) {
         let source = self.rendered_units.load(Relaxed);
         let source_end = source + consumed;
-        let mut spans = self.timeline.lock().expect("audio timeline poisoned");
+        let mut spans = self.spans();
         // The committed source endpoint already accounts for fractional frames.
         // Merge only if extending the old rate to this start lands exactly there.
         if let Some(last) = spans.back_mut()

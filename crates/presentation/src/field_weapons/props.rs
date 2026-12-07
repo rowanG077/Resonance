@@ -36,12 +36,11 @@ fn staged_weapons_match_the_grip_and_leave_unrelated_props_alone() {
         "PRE000_AXE_OUTLINE_BASE01",
     ]
     .map(String::from);
-    assert_eq!(local_grip(axe, &original, &held), Some(Grip::Held(1)));
-    assert_eq!(
-        local_grip(axe, &original, &split),
-        Some(Grip::Breakable { base: 1, shard: 0 })
+    resonance_content::observe!(
+        local_grip(axe, &original, &held) => Some(Grip::Held(1)),
+        local_grip(axe, &original, &split) => Some(Grip::Breakable { base: 1, shard: 0 }),
+        local_grip(axe, &original, &split[..2]) => None,
     );
-    assert_eq!(local_grip(axe, &original, &split[..2]), None);
     let cylinders = ["CYLINDER01", "CYLINDER02"].map(String::from);
     let unrelated = ["KI00_BONE01", "CYLINDER01", "CYLINDER02"].map(String::from);
     assert_eq!(local_grip(Model::RaineStaff, &cylinders, &unrelated), None);

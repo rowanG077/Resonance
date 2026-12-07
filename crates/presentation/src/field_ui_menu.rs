@@ -12,10 +12,10 @@ use resonance_content::{
     input::PhysicalInput,
     items::{Entry as Item, Key as ItemKey},
     menu::{MenuArt, MenuTexture, Sprite, WindowArt},
-    menu_data::{MenuSpan, MenuText},
+    menu_data::MenuSpan,
 };
+use resonance_game::field::Service as FieldService;
 use resonance_game::menu::script::paint::{art as paint_art, menu_label};
-use resonance_game::menu::stats::Projection as Stats;
 use resonance_game::menu::{
     Menu, Page,
     script::{Frame as ScriptFrame, paint::Interpolation},
@@ -25,7 +25,9 @@ use resonance_game::menu::{
 mod blit;
 #[path = "field_ui_menu/canvas.rs"]
 mod canvas;
-use canvas::{Canvas, Owner};
+use canvas::Canvas;
+pub(super) use resonance_game::menu::script::paint::BattlePage;
+use resonance_game::menu::script::paint::MenuScene as Owner;
 #[cfg(test)]
 #[path = "field_ui_menu/casino.rs"]
 mod casino;
@@ -60,6 +62,7 @@ mod status;
 #[cfg(test)]
 #[path = "field_ui_menu/strategy_tests.rs"]
 mod strategy_tests;
+#[cfg(test)]
 #[path = "field_ui_menu/techniques.rs"]
 mod techniques;
 #[cfg(test)]
@@ -77,7 +80,7 @@ mod world_map;
 const SCROLL_DOWN: usize = 16;
 const SCROLL_UP: usize = 17;
 const FONT: MaterialKey = MaterialKey::Font;
-pub(super) fn model_preview_depth() -> f32 {
+pub(crate) fn model_preview_depth() -> f32 {
     // Catalogue models are drawn after the page's panel, text and item icons.
     DepthBand::Field.at(1, Content.depth() + 0.5)
 }
@@ -122,12 +125,19 @@ impl DrawRole {
         }
     }
 }
-#[derive(Clone, Copy)]
-pub(super) enum DepthBand {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum DepthBand {
     Field,
     Battle,
 }
 impl DepthBand {
+    pub(crate) fn layers(self) -> RenderLayers {
+        match self {
+            Self::Field => RenderLayers::default(),
+            Self::Battle => RenderLayers::layer(crate::battle_view::LAYER),
+        }
+    }
+
     pub(super) fn at(self, plane: usize, order: f32) -> f32 {
         let base = match self {
             Self::Field => 100.,
@@ -147,29 +157,28 @@ pub(crate) enum Source<'a> {
 }
 
 impl<'a> Source<'a> {
-    pub(super) fn menu(self) -> Option<&'a Menu> {
+    pub(super) fn live(self) -> Option<&'a resonance_game::Live> {
         match self {
-            Self::Title(menu) => menu,
-            Self::Field(field) => field.menu.as_ref(),
-            Self::World(world, _) => world.menu.as_ref(),
+            Self::Title(_) => None,
+            Self::Field(s) => Some(s),
+            Self::World(s, _) => Some(s),
         }
     }
 
-    fn script(self) -> Option<&'a ScriptFrame> {
-        if let Some(menu) = self.menu() {
-            return menu.script_frame();
+    fn owner(self) -> Owner<'a> {
+        match self {
+            Self::Title(menu) => menu.map_or(Owner::Empty, Owner::Menu),
+            Self::World(s, _) => s.menu.as_ref().map_or(Owner::Empty, Owner::Menu),
+            Self::Field(s) => Owner::live(s),
         }
-        let Self::Field(field) = self else {
-            return None;
-        };
-        field.events.world.party.as_ref()?;
-        field
-            .shop
-            .as_ref()
-            .and_then(|s| s.scripts.as_ref())
-            .or_else(|| field.crafting.as_ref()?.scripts.as_ref())
-            .or_else(|| field.casino.as_ref()?.scripts.as_ref())?
-            .frame()
+    }
+
+    pub(super) fn menu(self) -> Option<&'a Menu> {
+        self.owner().player_menu()
+    }
+
+    fn script(self) -> Option<&'a ScriptFrame> {
+        self.owner().script()
     }
 
     pub(super) fn at_endpoint(
@@ -209,6 +218,31 @@ enum ActivePage {
 }
 
 impl ActivePage {
+    fn owner(owner: Owner<'_>, time: MenuFrame<'_>) -> Option<Self> {
+        Some(match owner {
+            Owner::Menu(menu) => match Self::for_menu(menu) {
+                Self::Menu(Page::Main) if time.closing_system => Self::Menu(Page::System),
+                page => page,
+            },
+            Owner::Battle(page) => match page {
+                BattlePage::Editor(menu, _) if page.kind() == Page::Main => {
+                    Self::Script(menu.script_instance())
+                }
+                _ => Self::Menu(page.kind()),
+            },
+            Owner::Service(service, _) => Self::service(service),
+            Owner::Empty => return None,
+        })
+    }
+
+    fn service(service: &FieldService) -> Self {
+        match service {
+            FieldService::Shop(_) => Self::Shop,
+            FieldService::Crafting(_) => Self::Crafting,
+            FieldService::Casino(_) => Self::Casino,
+        }
+    }
+
     fn for_menu(menu: &Menu) -> Self {
         if menu.script_frame().is_some_and(|frame| !frame.themed()) {
             Self::Script(menu.script_instance())
@@ -231,11 +265,11 @@ fn menu_repeat(spec: &MenuArt, index: usize, repeat: bool) -> [bool; 2] {
     // Border strips tile along their length, but must not wrap the opaque
     // outer edge into the transparent inner edge across their width.
     for window in spec.windows.values() {
-        if let Some(slices) = window.slices {
-            if slices[1..=2].contains(&index) {
+        if let Some(slices) = window.frame {
+            if slices[0..2].contains(&index) {
                 return [repeat, false];
             }
-            if slices[3..=4].contains(&index) {
+            if slices[2..4].contains(&index) {
                 return [false, repeat];
             }
         }
@@ -270,24 +304,26 @@ fn rendered(draws: Option<Res<MenuDraws>>, observer: crate::gpu_prepare::Observe
     }
 }
 impl MenuDraws {
+    /// Headless tests emulate only the renderer's completion callback.
+    #[cfg(test)]
+    pub(crate) fn complete(&self) {
+        self.set_complete(true);
+    }
+    #[cfg(test)]
+    pub(crate) fn set_complete(&self, ready: bool) {
+        self.0
+            .lock()
+            .unwrap()
+            .completed
+            .store(ready, std::sync::atomic::Ordering::Release);
+    }
     fn ready(&self) -> Result<bool> {
         let report = self.0.lock().unwrap();
-        if let Some(error) = &report.error {
-            anyhow::bail!("menu GPU draw failed: {error}");
-        }
-        Ok(report.armed && report.completed.load(std::sync::atomic::Ordering::Acquire))
+        Ok(report.ready("menu GPU draw failed")? && report.armed)
     }
 }
 
-#[derive(Clone)]
-struct MenuMaterial {
-    image: Handle<Image>,
-    sampling: Handle<Image>,
-    size: [u32; 2],
-    material: Handle<Surface>,
-}
-
-impl MenuMaterial {
+impl AtlasBinding {
     fn canvas(
         &self,
         band: DepthBand,
@@ -302,138 +338,68 @@ impl MenuMaterial {
         );
         // Sliding pages must submit their initially offscreen layers before
         // the draw fence lets the opening animation advance.
-        let layers = match band {
-            DepthBand::Field => RenderLayers::default(),
-            DepthBand::Battle => RenderLayers::layer(crate::battle_view::LAYER),
-        };
         commands
             .entity(layer.entity)
-            .insert((layers, bevy::camera::visibility::NoFrustumCulling));
+            .insert((band.layers(), bevy::camera::visibility::NoFrustumCulling));
         layer
-    }
-
-    fn bind(surface: &Surface, size: [u32; 2], material: Handle<Surface>) -> Self {
-        Self {
-            image: surface.source.clone(),
-            sampling: surface.sampling.clone(),
-            size,
-            material,
-        }
-    }
-
-    fn install(
-        surfaces: &mut Assets<Surface>,
-        surface: Surface,
-        size: [u32; 2],
-        previous: Option<&Self>,
-    ) -> Self {
-        // Existing canvases in the field and battle both retain this handle.
-        let material = if let Some(old) = previous
-            && let Some(mut slot) = surfaces.get_mut(&old.material)
-        {
-            *slot = surface;
-            old.material.clone()
-        } else {
-            surfaces.add(surface)
-        };
-        Self::bind(surfaces.get(&material).unwrap(), size, material)
     }
 }
 
-pub(super) struct MenuAssets<'a> {
-    pub server: &'a AssetServer,
-    pub materials: &'a mut Assets<Surface>,
-    pub font: (&'a Handle<Surface>, &'a Arc<BitmapFont>),
-    pub dialogue: &'a Arc<DialogueArt>,
+#[derive(Clone)]
+pub(super) struct Skin {
+    pub font: Arc<BitmapFont>,
+    pub dialogue: Arc<DialogueArt>,
     pub inputs: input_icons::Prepared,
-    pub resident: &'a super::resident::Resident,
+}
+
+impl Skin {
+    pub(super) fn read(
+        library: &Library,
+        read: &impl Fn(&str) -> Result<Vec<u8>>,
+        server: &AssetServer,
+    ) -> Result<Self> {
+        let (dialogue, font) = dialogue_art(library, read)?;
+        Ok(Self {
+            font,
+            dialogue,
+            inputs: input_icons::prepare(read, server)?,
+        })
+    }
 }
 
 // All scenes use the same prepared language. Only the screenshot rows and
 // live animation state belong to an individual menu.
 #[derive(Clone)]
-struct MenuSheets {
-    font: Arc<BitmapFont>,
-    dialogue: Arc<DialogueArt>,
+pub(super) struct MenuSheets {
+    server: AssetServer,
+    resident: std::sync::Weak<std::sync::Mutex<super::resident::Inventory>>,
+    canvases: Arc<std::sync::OnceLock<BTreeMap<(DepthBand, DrawKey), Layer>>>,
+    skin: Skin,
     library: Library,
-    spec: MenuArt,
-    materials: BTreeMap<MaterialKey, MenuMaterial>,
-    input_atlas: Arc<Atlas>,
+    spec: Arc<MenuArt>,
+    materials: BTreeMap<MaterialKey, AtlasBinding>,
+    samplers: BTreeMap<[bool; 2], Handle<Image>>,
 }
 
-type Screenshots = BTreeMap<usize, (Arc<[u8]>, MenuMaterial)>;
+type Screenshots = BTreeMap<usize, (Arc<[u8]>, AtlasBinding)>;
 
 impl MenuSheets {
-    /// Startup and language changes bind the same logical slots. Only startup
-    /// leaves image decoding to the AssetServer. Reuse a live canvas's handle
-    /// when a replacement needs a different texture or sampling mode.
-    fn install(
-        &mut self,
-        images: MenuImages,
-        previous: Option<&MenuArt>,
-        server: &AssetServer,
-        surfaces: &mut Assets<Surface>,
-        mut add: impl FnMut(Image) -> Handle<Image>,
-    ) {
-        let images = images.upload(&mut add);
-        let mut samplers = BTreeMap::from([(
-            [true; 2],
-            self.materials[&MaterialKey::Cursor].sampling.clone(),
-        )]);
-        self.materials.retain(
-            |key, _| !matches!(key, Texture(index) if !self.spec.textures.contains_key(index)),
-        );
-        for (&index, texture) in &self.spec.textures {
-            let key = Texture(index);
-            let mut prior = self.materials.get_mut(&key);
-            let repeat = menu_repeat(&self.spec, index, texture.repeat);
-            let old = previous.and_then(|spec| Some((spec, spec.textures.get(&index)?)));
-            let same_sampler =
-                old.is_some_and(|(spec, old)| menu_repeat(spec, index, old.repeat) == repeat);
-            let replacement = images.get(&texture.path);
-            if same_sampler
-                && old.is_some_and(|(_, old)| old.opaque == texture.opaque)
-                && let Some(material) = prior.as_mut()
-                && replacement.is_none_or(|image| *image == material.image)
-            {
-                material.size = [texture.width, texture.height];
-                continue;
-            }
-            let image = replacement
-                .or_else(|| prior.as_ref().map(|old| &old.image))
-                .cloned()
-                .unwrap_or_else(|| {
-                    assert!(previous.is_none(), "new image was not prepared");
-                    menu_image(server, texture.path.clone(), texture.repeat)
-                });
-            let sampling = match prior.as_ref().filter(|_| same_sampler) {
-                Some(old) => old.sampling.clone(),
-                None => samplers
-                    .entry(repeat)
-                    .or_insert_with(|| add(menu_sampler(repeat)))
-                    .clone(),
-            };
-            let surface = Surface {
-                sampling,
-                opaque: texture.opaque,
-                interpolation: UiInterpolation::Centroid,
-                ..Surface::plain(image)
-            };
-            let material = MenuMaterial::install(
-                surfaces,
-                surface,
-                [texture.width, texture.height],
-                prior.as_deref(),
-            );
-            self.materials.insert(key, material);
-        }
+    pub(super) fn layers(&self) -> impl Iterator<Item = &Layer> {
+        self.canvases
+            .get()
+            .into_iter()
+            .flat_map(|layers| layers.values())
+    }
+
+    fn canvas(&self, band: DepthBand, key: DrawKey) -> Option<&Layer> {
+        self.canvases.get()?.get(&(band, key))
     }
 
     fn material<'a>(
         &'a self,
         key: MaterialKey,
         screenshots: &'a Screenshots,
-    ) -> Option<&'a MenuMaterial> {
+    ) -> Option<&'a AtlasBinding> {
         match key {
             Screenshot(row) => screenshots.get(&row).map(|(_, m)| m),
             _ => self.materials.get(&key),
@@ -443,20 +409,37 @@ impl MenuSheets {
 
 #[derive(Resource)]
 pub(crate) struct MenuArtwork {
-    server: AssetServer,
     sheets: Arc<MenuSheets>,
     screenshots: Screenshots,
     pending_screenshots: bool,
     resolution: Resolution,
     draws: MenuDraws,
     resident_motion: bool,
-    experience: Arc<[u32]>,
     prompt_device: PromptDevice,
     pub(super) layers: BTreeMap<DrawKey, Layer>,
     band: DepthBand,
     active_page: Option<ActivePage>,
     animation: MenuAnimation,
-    resident: std::sync::Weak<std::sync::Mutex<super::resident::Inventory>>,
+}
+
+#[cfg(test)]
+impl MenuArtwork {
+    /// Publish only the images the selected page draws. Unused art stays unavailable.
+    pub(crate) fn upload(&self, images: &mut Assets<Image>) -> Result<()> {
+        for image in self.drawn_images() {
+            images.insert(image.id(), Image::default())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn assert_hidden(&self, world: &World) {
+        for layer in self.layers.values() {
+            resonance_content::observe!(
+                !layer.visible,
+                world.get::<Visibility>(layer.entity) => Some(&Visibility::Hidden),
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -485,17 +468,6 @@ impl super::Artwork {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum BattlePage<'a> {
-    // The controller has returned its draft to the battle. All editor reads
-    // borrow that same roster, regardless of which script is painting it.
-    Editor(&'a Menu, resonance_game::menu::techniques::Page<'a>),
-    Items(
-        &'a resonance_game::battle::command::ListFrame,
-        &'a resonance_content::menu_data::MenuData,
-    ),
-}
-
 #[derive(Default)]
 pub(super) struct BattleScripts<'a> {
     pub viewer: Option<&'a crate::menu_scene::Viewer>,
@@ -504,13 +476,9 @@ pub(super) struct BattleScripts<'a> {
     pub next_editor: Option<&'a ScriptFrame>,
 }
 
-impl BattlePage<'_> {
-    fn kind(&self) -> Page {
-        match self {
-            Self::Editor(menu, _) => menu.page(),
-            Self::Items(..) => Page::Items,
-        }
-    }
+#[cfg(test)]
+fn battle_editor(menu: &Menu) -> BattlePage<'_> {
+    BattlePage::Editor(menu, menu.roster())
 }
 
 fn interpolate_batches(batches: &mut DrawBatches, next: &DrawBatches, alpha: f32) {
@@ -519,31 +487,6 @@ fn interpolate_batches(batches: &mut DrawBatches, next: &DrawBatches, alpha: f32
             batch.interpolate(target, alpha);
         }
     }
-}
-
-fn interpolation<'a, 'b>(
-    from: Option<&'a ScriptFrame>,
-    to: Option<&'b ScriptFrame>,
-    alpha: f32,
-) -> (Option<Interpolation<'b>>, Option<Interpolation<'a>>) {
-    let Some((a, b)) = from
-        .zip(to)
-        .filter(|(a, b)| a.instance == b.instance && a.paint.is_some() && a.paint == b.paint)
-    else {
-        return (None, None);
-    };
-    (
-        Some(Interpolation {
-            other: &b.ui,
-            alpha,
-            reverse: false,
-        }),
-        Some(Interpolation {
-            other: &a.ui,
-            alpha,
-            reverse: true,
-        }),
-    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -555,6 +498,41 @@ struct MenuFrame<'a> {
     prediction: Option<Interpolation<'a>>,
     // The last System tick closes its panel as the shared main page starts sliding.
     closing_system: bool,
+}
+
+impl<'a> MenuFrame<'a> {
+    /// Each endpoint samples the other tick of the same script. Slides and
+    /// cursor trails still interpolate when a replacement has no paint task.
+    fn pair<'b>(
+        mut self,
+        from: Option<&'a ScriptFrame>,
+        to: Option<&'b ScriptFrame>,
+        alpha: f32,
+    ) -> (MenuFrame<'b>, Self)
+    where
+        'a: 'b,
+    {
+        self.interpolating = true;
+        let mut current: MenuFrame<'b> = self;
+        self.tick = self.tick.wrapping_add(1);
+        if let Some((a, b)) = from.zip(to)
+            && a.instance == b.instance
+            && a.paint.is_some()
+            && a.paint == b.paint
+        {
+            current.prediction = Some(Interpolation {
+                other: &b.ui,
+                alpha,
+                reverse: false,
+            });
+            self.prediction = Some(Interpolation {
+                other: &a.ui,
+                alpha,
+                reverse: true,
+            });
+        }
+        (current, self)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -618,27 +596,90 @@ impl MenuAnimation {
         }
     }
 }
-// A sheet can have several logical coordinate systems, but only one upload.
-// Material slots own the crop dimensions and samplers.
-pub(super) struct MenuImages {
+/// Keep the selected layout and its checked image sources together until
+/// the main thread can install the entire menu. One upload may supply several
+/// logical sizes, crops and samplers.
+pub(super) struct PreparedMenu {
+    spec: MenuArt,
+    startup: bool,
     retained: BTreeMap<String, Handle<Image>>,
     decoded: BTreeMap<String, Image>,
 }
 
-impl MenuImages {
+impl PreparedMenu {
+    /// Startup and language changes bind the same logical slots. Only startup
+    /// leaves image decoding to the AssetServer. Reuse a live canvas's handle
+    /// when a replacement needs a different texture or sampling mode.
+    fn install(
+        self,
+        create: impl FnOnce(MenuArt) -> MenuSheets,
+        surfaces: &mut Assets<Surface>,
+        mut add: impl FnMut(Image) -> Handle<Image>,
+    ) -> Arc<MenuSheets> {
+        let startup = self.startup;
+        let (spec, images) = self.upload(&mut add);
+        let mut sheets = create(spec);
+        sheets.materials.retain(
+            |key, _| !matches!(key, Texture(index) if !sheets.spec.textures.contains_key(index)),
+        );
+        for (&index, texture) in &sheets.spec.textures {
+            let key = Texture(index);
+            let previous = sheets.materials.get(&key);
+            let source = images
+                .get(&texture.path)
+                .or_else(|| previous.map(|m| &m.image))
+                .cloned()
+                .unwrap_or_else(|| {
+                    assert!(startup, "new image was not prepared");
+                    menu_image(&sheets.server, texture.path.clone(), texture.repeat)
+                });
+            let repeat = menu_repeat(&sheets.spec, index, texture.repeat);
+            let sampling = sheets
+                .samplers
+                .entry(repeat)
+                .or_insert_with(|| add(menu_sampler(repeat)));
+            let surface = Surface {
+                sampling: sampling.clone(),
+                opaque: texture.opaque,
+                interpolation: UiInterpolation::Centroid,
+                ..Surface::plain(source)
+            };
+
+            sheets.materials.insert(
+                key,
+                AtlasBinding::install(surfaces, surface, texture.size, previous),
+            );
+        }
+        Arc::new(sheets)
+    }
+
+    pub(super) fn read<B: AsRef<[u8]>>(
+        mut spec: MenuArt,
+        library: &Library,
+        diagnostics: &Diagnostics,
+        formats: CompressedImageFormats,
+        retained: Option<RetainedImages<'_>>,
+        read: impl Fn(&str) -> Result<B>,
+    ) -> Result<Self> {
+        spec.prepare_resources(&read, library)?;
+        spec.validate_structure()?;
+        let items = library.catalogue::<Item>()?;
+        Self::prepare(spec, items.iter(), diagnostics, formats, retained, read)
+    }
+
     fn prepare<'a, B: AsRef<[u8]>>(
-        art: &mut MenuArt,
+        mut art: MenuArt,
         items: impl Iterator<Item = (&'a ItemKey, &'a Item)>,
         diagnostics: &Diagnostics,
         formats: bevy::image::CompressedImageFormats,
-        retained: Option<RetainedImages>,
+        retained: Option<RetainedImages<'_>>,
         read: impl Fn(&str) -> Result<B>,
     ) -> Result<Self> {
         let loaded: BTreeMap<_, _> = retained
             .iter()
             .flat_map(|slots| slots.values())
             .filter(|(_, image)| image.path().is_none())
-            .map(|(texture, image)| (texture.path.clone(), image.clone()))
+            .map(|&(texture, image)| (texture.path.clone(), image.clone()))
             .collect();
         let mut decoded = BTreeMap::new();
         let mut decode = |path: &str| -> Result<()> {
@@ -655,6 +696,7 @@ impl MenuImages {
         art.prepare_doll_portraits(items, diagnostics, &mut decode)?;
         // At startup the AssetServer loads the remaining sheets. Redirects need
         // the same optional-page policy even when a doll no longer uses a sheet.
+        let startup = retained.is_none();
         if let Some(retained) = retained {
             let mut failed = Vec::new();
             for (&slot, texture) in &art.textures {
@@ -662,10 +704,8 @@ impl MenuImages {
                     .get(&slot)
                     .filter(|(old, _)| old.path == texture.path);
                 if !MenuArt::optional_image(slot) {
-                    if prior.is_none_or(|(old, _)| {
-                        old.width != texture.width || old.height != texture.height
-                    }) {
-                        validate_ui_size(&texture.path, [texture.width, texture.height])?;
+                    if prior.is_none_or(|(old, _)| old.size != texture.size) {
+                        validate_ui_size(&texture.path, texture.size)?;
                     }
                     if prior.is_none() {
                         decode(&texture.path)?;
@@ -682,7 +722,9 @@ impl MenuImages {
                 art.font.take_if(|(index, _)| *index == slot);
             }
         }
-        Ok(MenuImages {
+        Ok(Self {
+            spec: art,
+            startup,
             retained: loaded,
             decoded,
         })
@@ -691,42 +733,27 @@ impl MenuImages {
     fn upload(
         mut self,
         mut add: impl FnMut(Image) -> Handle<Image>,
-    ) -> BTreeMap<String, Handle<Image>> {
+    ) -> (MenuArt, BTreeMap<String, Handle<Image>>) {
         self.retained.extend(
             self.decoded
                 .into_iter()
                 .map(|(path, image)| (path, add(image))),
         );
-        self.retained
+        (self.spec, self.retained)
     }
 }
 
 // Only a matching slot can keep an asynchronous AssetServer binding.
 // A path by itself is no guarantee that another slot has loaded it.
-type RetainedImages = BTreeMap<usize, (MenuTexture, Handle<Image>)>;
+type RetainedImages<'a> = BTreeMap<usize, (&'a MenuTexture, &'a Handle<Image>)>;
 
-pub(super) fn prepare_menu_art<B: AsRef<[u8]>>(
-    art: &mut MenuArt,
-    library: &Library,
-    diagnostics: &Diagnostics,
-    formats: bevy::image::CompressedImageFormats,
-    retained: Option<RetainedImages>,
-    read: impl Fn(&str) -> Result<B>,
-) -> Result<MenuImages> {
-    art.prepare_resources(&read, library)?;
-    art.validate_structure()?;
-    let items = library.catalogue::<Item>()?;
-    MenuImages::prepare(art, items.iter(), diagnostics, formats, retained, read)
-}
-
-impl MenuArtwork {
-    pub(super) fn retained_images(&self, changed_media: &BTreeSet<String>) -> RetainedImages {
-        self.sheets
-            .spec
+impl MenuSheets {
+    pub(super) fn retained_images(&self, changed_media: &BTreeSet<String>) -> RetainedImages<'_> {
+        self.spec
             .textures
             .iter()
             .filter_map(|(&slot, texture)| {
-                let material = self.sheets.materials.get(&Texture(slot))?;
+                let material = self.materials.get(&Texture(slot))?;
                 // Preserve pending and live path-bound images for the language loader.
                 let image = &material.image;
                 (!changed_media.contains(&texture.path)
@@ -735,85 +762,69 @@ impl MenuArtwork {
                             self.server.get_load_state(image.id()),
                             Some(bevy::asset::LoadState::Failed(_))
                         )))
-                .then(|| (slot, (texture.clone(), image.clone())))
+                .then_some((slot, (texture, image)))
             })
             .collect()
     }
 
     pub(super) fn change_language(
-        &mut self,
+        &self,
         world: &mut World,
         library: &Library,
-        menu: MenuArt,
-        images: MenuImages,
+        menu: PreparedMenu,
         (font, dialogue, input_atlas): (&Arc<BitmapFont>, &Arc<DialogueArt>, Arc<Atlas>),
         dialogue_images: &BTreeMap<usize, Handle<Image>>,
-    ) {
+    ) -> Arc<Self> {
+        let mut next = Self {
+            skin: Skin {
+                font: font.clone(),
+                dialogue: dialogue.clone(),
+                inputs: input_icons::Prepared {
+                    atlas: input_atlas,
+                    image: self.skin.inputs.image.clone(),
+                },
+            },
+            library: library.clone(),
+            ..self.clone()
+        };
         let cursor = &dialogue.cursor;
-        let mut materials = self.sheets.materials.clone();
-        if let Some(material) = materials.get_mut(&InputIcons) {
-            material.size = input_atlas.size;
-        }
         for (key, slot, size) in [
-            (FONT, FONT_ATLAS, [font.width, font.height]),
+            (InputIcons, None, next.skin.inputs.atlas.size),
+            (FONT, Some(FONT_ATLAS), [font.width, font.height]),
             (
                 MaterialKey::Cursor,
-                CURSOR_ATLAS,
+                Some(CURSOR_ATLAS),
                 [cursor.width, cursor.height],
             ),
         ] {
-            let Some(material) = materials.get_mut(&key) else {
+            let Some(material) = next.materials.get_mut(&key) else {
                 continue;
             };
             material.size = size;
-            if let Some(image) = dialogue_images.get(&slot) {
-                if material.sampling == material.image {
-                    material.sampling = image.clone();
-                }
-                material.image = image.clone();
-                if let Some(mut surface) = world
-                    .resource_mut::<Assets<Surface>>()
-                    .get_mut(&material.material)
-                {
-                    surface.rebind(image, &material.sampling);
-                }
+            if let Some(image) = slot.and_then(|slot| dialogue_images.get(&slot)) {
+                material.redirect(&mut world.resource_mut(), Some(image.clone()), None);
             }
         }
-        let mut sheets = MenuSheets {
-            font: font.clone(),
-            dialogue: dialogue.clone(),
-            library: library.clone(),
-            spec: menu,
-            materials,
-            input_atlas,
-        };
         ui_assets(world, |surfaces, assets| {
-            sheets.install(
-                images,
-                Some(&self.sheets.spec),
-                &self.server,
+            menu.install(
+                |spec| Self {
+                    spec: Arc::new(spec),
+                    ..next
+                },
                 surfaces,
                 |image| assets.add(image),
-            );
-        });
-        self.sheets = Arc::new(sheets);
+            )
+        })
     }
+}
 
-    pub(super) fn copy_language(&mut self, common: &Self) {
-        self.sheets.clone_from(&common.sheets);
-        self.screenshots.clone_from(&common.screenshots);
-    }
-
-    pub(super) fn warm_canvases(
-        &self,
-        resident: &super::resident::Resident,
-        world: &mut World,
-    ) -> Result<bool> {
+impl MenuArtwork {
+    pub(super) fn warm_canvases(&self, world: &mut World) -> Result<bool> {
         let mut unavailable = BTreeSet::new();
         {
             let images = world.resource::<Assets<Image>>();
             let server = world.resource::<AssetServer>();
-            for (key, material) in self.materials() {
+            for (&key, material) in &self.sheets.materials {
                 match crate::field_view::image_ready(server, images, &material.image) {
                     // Optional pages validate their images when selected. Keep
                     // their declarations, but omit failed preload bindings.
@@ -830,29 +841,24 @@ impl MenuArtwork {
                 }
             }
         }
-        let mut inventory = resident.0.lock().unwrap();
-        if !inventory.menus.is_empty() {
-            return Ok(true);
-        }
-        let bindings = self.canvas_bindings();
-        for band in [DepthBand::Field, DepthBand::Battle] {
-            for &(plane, role, texture) in &bindings {
+        self.sheets.canvases.get_or_init(|| {
+            let mut layers = BTreeMap::new();
+            for key @ (plane, role, texture) in self.canvas_bindings() {
                 if unavailable.contains(&texture) {
                     continue;
                 }
-                let Some(material) = self.sheets.materials.get(&texture) else {
-                    continue;
-                };
-                let layer = material.canvas(band, plane, role, &mut world.commands());
-                world
-                    .commands()
-                    .entity(layer.entity)
-                    .insert(super::resident::Canvas);
-                inventory
-                    .menus
-                    .insert((band as u8, plane, role, texture), layer);
+                let material = &self.sheets.materials[&texture];
+                for band in [DepthBand::Field, DepthBand::Battle] {
+                    let mut commands = world.commands();
+                    let layer = material.canvas(band, plane, role, &mut commands);
+                    commands
+                        .entity(layer.entity)
+                        .insert(super::resident::Canvas);
+                    layers.insert((band, key), layer);
+                }
             }
-        }
+            layers
+        });
         Ok(true)
     }
 
@@ -874,16 +880,15 @@ impl MenuArtwork {
             roles.insert((MenuGlyph, Texture(*slot)));
         }
         for window in art.windows.values() {
-            roles.extend(window.patterns.iter().map(|&i| (Background, Texture(i))));
+            roles.extend(window.patterns().iter().map(|&i| (Background, Texture(i))));
             roles.extend(window.heading.map(|i| (Frame(0), Texture(i))));
             roles.extend(window.cursor.map(|i| (DrawRole::Cursor, Texture(i))));
-            if let Some(slices) = window.slices {
+            if let Some(slices) = window.frame {
                 roles.extend(
                     slices
                         .into_iter()
                         .enumerate()
-                        .skip(1)
-                        .map(|(piece, i)| (Frame(piece as u8), Texture(i))),
+                        .map(|(piece, i)| (Frame(piece as u8 + 1), Texture(i))),
                 );
             }
         }
@@ -904,24 +909,9 @@ impl MenuArtwork {
         bindings
     }
 
-    pub(super) fn fresh(&self, experience: Arc<[u32]>) -> Self {
-        Self::new(
-            self.server.clone(),
-            self.sheets.clone(),
-            experience,
-            self.resident.clone(),
-        )
-    }
-    fn new(
-        server: AssetServer,
-        sheets: Arc<MenuSheets>,
-        experience: Arc<[u32]>,
-        resident: std::sync::Weak<std::sync::Mutex<super::resident::Inventory>>,
-    ) -> Self {
+    fn new(sheets: Arc<MenuSheets>) -> Self {
         Self {
-            server,
             sheets,
-            experience,
             screenshots: Default::default(),
             pending_screenshots: false,
             resolution: Default::default(),
@@ -932,20 +922,27 @@ impl MenuArtwork {
             band: DepthBand::Field,
             active_page: None,
             animation: Default::default(),
-            resident,
         }
     }
     pub(super) fn resident(&self) -> Option<super::resident::Resident> {
-        self.resident.upgrade().map(super::resident::Resident)
+        self.sheets
+            .resident
+            .upgrade()
+            .map(super::resident::Resident)
     }
-    pub(super) fn experience(&self) -> Arc<[u32]> {
-        self.experience.clone()
+    pub(super) fn fresh(&self) -> Self {
+        Self::new(self.sheets.clone())
     }
-    pub(super) fn prepared_inputs(&self) -> input_icons::Prepared {
-        input_icons::Prepared {
-            atlas: self.sheets.input_atlas.clone(),
-            image: self.input_image().clone(),
-        }
+    pub(super) fn use_sheets(&mut self, common: &Arc<MenuSheets>) {
+        self.sheets.clone_from(common);
+        self.screenshots.clear();
+    }
+    pub(super) fn dialogue_style<'a>(
+        &'a self,
+        world: &'a GameWorld,
+        resolution: Resolution,
+    ) -> DialogueDraw<'a> {
+        DialogueDraw::new(world, resolution, self.skin(), Some(self))
     }
 
     pub(super) fn choice_cursor(&self, window: u8) -> Option<(&Handle<Image>, [u32; 2])> {
@@ -962,7 +959,7 @@ impl MenuArtwork {
     }
 
     /// GameCube and earlier menu documents omit the world prompts.
-    pub(super) fn world_label(&self, key: &str, fallback: &'static str) -> &str {
+    fn world_label(&self, key: &str, fallback: &'static str) -> &str {
         self.sheets
             .spec
             .labels
@@ -970,7 +967,50 @@ impl MenuArtwork {
             .map_or(fallback, String::as_str)
     }
 
-    fn map_material(&self, slot: usize) -> Result<&MenuMaterial> {
+    pub(super) fn world_prompt<'a>(
+        &self,
+        session: &'a resonance_game::overworld::Session,
+        text: &resonance_content::session::GameText,
+    ) -> Result<Option<std::borrow::Cow<'a, str>>> {
+        use resonance_game::overworld::{Prompt::*, World::Sylvarant};
+        let Some(prompt) = session.prompt() else {
+            return Ok(None);
+        };
+        let message = match prompt {
+            Enter { name, .. } => return Ok(Some(name.as_str().into())),
+            ChangeWorld {
+                destination: Sylvarant,
+            } => self
+                .world_label("world_to_sylvarant", "Go to Sylvarant?")
+                .to_owned(),
+            ChangeWorld { .. } => self
+                .world_label("world_to_tethe_alla", "Go to Tethe'alla?")
+                .to_owned(),
+            Guidepost { name } => self
+                .world_label(
+                    "world_guidepost",
+                    "Long-range Mode is now available in\n%s.",
+                )
+                .replace("%s", name),
+            Item { item, received } => {
+                let template = if *received {
+                    self.world_label("world_item", "Obtained %s.")
+                } else {
+                    self.world_label(
+                        "world_item_full",
+                        "Found %s,\nbut you cannot carry any more.",
+                    )
+                };
+                template.replace(
+                    "%s",
+                    text.items.get(item).context("world item name missing")?,
+                )
+            }
+        };
+        Ok(Some(message.into()))
+    }
+
+    fn map_material(&self, slot: usize) -> Result<&AtlasBinding> {
         self.sheets
             .materials
             .get(&Texture(slot))
@@ -1008,62 +1048,45 @@ impl MenuArtwork {
     }
 
     pub fn action_label(&self, action: resonance_game::field::FieldAction) -> Result<&str> {
-        use resonance_game::field::FieldAction;
-        self.label(match action {
-            FieldAction::Enter => "go_in",
-            FieldAction::Talk => "talk",
-            FieldAction::Shop => "shop",
-            FieldAction::Examine => "examine",
-            FieldAction::Open => "open",
-            FieldAction::Push => "push",
-            FieldAction::Pull => "pull",
-            FieldAction::Operate => "operate",
-            FieldAction::Switch => "switch",
-            FieldAction::Climb => "climb",
-            FieldAction::Descend => "descend",
-            FieldAction::Jump => "jump",
-            FieldAction::Hit => "hit",
-            FieldAction::Read => "read",
-            FieldAction::Rest => "rest",
-            FieldAction::Eat => "eat",
-            FieldAction::Leave => "go_out",
-            FieldAction::Move => "move",
-            FieldAction::Grab => "grab",
-            FieldAction::Question => "question",
-            FieldAction::Exclamation => "exclamation",
-            FieldAction::Save => "save",
-            FieldAction::Warp => "warp",
-        })
+        self.label(action.label())
+    }
+
+    pub(super) fn skin(&self) -> &Skin {
+        &self.sheets.skin
     }
 
     pub(super) fn load(
         read: impl Fn(&str) -> Result<Vec<u8>>,
         library: &Library,
-        experience: Arc<[u32]>,
         diagnostics: &Diagnostics,
-        MenuAssets {
-            server,
-            materials,
-            font: (material, font),
-            dialogue,
-            inputs,
-            resident,
-        }: MenuAssets<'_>,
+        (skin, font_layer): (Skin, Option<&Handle<Surface>>),
+        (server, materials, resident): (&AssetServer, &mut Assets<Surface>, &Resident),
     ) -> Result<Self> {
         let formats = {
             let inventory = resident.0.lock().unwrap();
             if let Some(common) = &inventory.menu {
-                return Ok(common.fresh(experience));
+                return Ok(Self::new(common.clone()));
             }
             inventory.texture_formats
         };
-        let mut spec = MenuArt::selected(read("ui/menu.jsonc")?, library, diagnostics)?;
-        let images = prepare_menu_art(&mut spec, library, diagnostics, formats, None, &read)?;
-        let input_atlas = inputs.atlas;
-        let input = MenuMaterial::install(
+        let spec = MenuArt::selected(read("ui/menu.jsonc")?, library, diagnostics)?;
+        let menu = PreparedMenu::read(spec, library, diagnostics, formats, None, &read)?;
+        let Skin {
+            font,
+            dialogue,
+            inputs,
+        } = &skin;
+        let material = font_layer.cloned().unwrap_or_else(|| {
+            materials.add(Surface::plain(menu_image(
+                server,
+                font.texture.clone(),
+                true,
+            )))
+        });
+        let input = AtlasBinding::install(
             materials,
-            Surface::plain(inputs.image),
-            input_atlas.size,
+            Surface::plain(inputs.image.clone()),
+            inputs.atlas.size,
             None,
         );
         let cursor = &dialogue.cursor;
@@ -1071,32 +1094,31 @@ impl MenuArtwork {
             sampling: server.add(menu_sampler([true; 2])),
             ..Surface::plain(menu_image(server, cursor.path.clone(), true))
         };
-        let cursor = MenuMaterial::install(materials, surface, [cursor.width, cursor.height], None);
+        let cursor = AtlasBinding::install(materials, surface, [cursor.width, cursor.height], None);
         let surface = materials
-            .get(material)
+            .get(&material)
             .context("missing menu font material")?;
-        let text = MenuMaterial::bind(surface, [font.width, font.height], material.clone());
-        let mut sheets = MenuSheets {
-            font: font.clone(),
-            dialogue: dialogue.clone(),
-            library: library.clone(),
-            spec,
-            materials: BTreeMap::from([
-                (InputIcons, input),
-                (MaterialKey::Cursor, cursor),
-                (FONT, text),
-            ]),
-            input_atlas,
-        };
-        sheets.install(images, None, server, materials, |image| server.add(image));
-        let menu = Self::new(
-            server.clone(),
-            Arc::new(sheets),
-            experience,
-            resident.downgrade(),
+        let text = AtlasBinding::bind(surface, [font.width, font.height], material);
+        let sheets = menu.install(
+            |spec| MenuSheets {
+                skin,
+                library: library.clone(),
+                spec: Arc::new(spec),
+                samplers: BTreeMap::from([([true; 2], cursor.sampling.clone())]),
+                materials: BTreeMap::from([
+                    (InputIcons, input),
+                    (MaterialKey::Cursor, cursor),
+                    (FONT, text),
+                ]),
+                server: server.clone(),
+                resident: resident.downgrade(),
+                canvases: default(),
+            },
+            materials,
+            |image| server.add(image),
         );
-        resident.0.lock().unwrap().menu = Some(menu.fresh(menu.experience.clone()));
-        Ok(menu)
+        resident.0.lock().unwrap().menu = Some(sheets.clone());
+        Ok(Self::new(sheets))
     }
     fn can_animate(&self) -> bool {
         self.draws
@@ -1109,49 +1131,26 @@ impl MenuArtwork {
             && self.drawn_images().all(|image| images.contains(image.id()))
     }
 
-    fn materials(&self) -> impl Iterator<Item = (MaterialKey, &MenuMaterial)> {
-        self.sheets
-            .materials
-            .iter()
-            .map(|(&key, m)| (key, m))
-            .chain(
-                self.screenshots
-                    .iter()
-                    .map(|(&row, (_, m))| (Screenshot(row), m)),
-            )
-    }
-
-    fn material(&self, key: MaterialKey) -> Option<&MenuMaterial> {
-        self.sheets.material(key, &self.screenshots)
-    }
-
     pub(crate) fn drawn_images(&self) -> impl Iterator<Item = &Handle<Image>> {
         self.layers
             .iter()
             .filter(|(_, layer)| layer.visible)
-            .filter_map(|(&(_, _, material), _)| self.material(material))
-            .flat_map(|material| [&material.image, &material.sampling])
+            .filter_map(|(&(_, _, material), _)| self.sheets.material(material, &self.screenshots))
+            .flat_map(AtlasBinding::images)
     }
 
     pub(super) fn published(&self, session: &FieldSession) -> bool {
         if session.menu.as_ref().is_some_and(|menu| menu.closed)
-            || session.shop.as_ref().is_some_and(|shop| shop.closed)
-            || session
-                .crafting
-                .as_ref()
-                .is_some_and(|crafting| crafting.closed)
+            || session.service.as_ref().is_some_and(FieldService::closed)
         {
             return true;
         }
-        (self.active_page.is_none() || self.can_animate())
-            && self.active_page
-                == session
-                    .menu
-                    .as_ref()
-                    .map(ActivePage::for_menu)
-                    .or_else(|| session.shop.as_ref().map(|_| ActivePage::Shop))
-                    .or_else(|| session.crafting.as_ref().map(|_| ActivePage::Crafting))
-                    .or_else(|| session.casino.as_ref().map(|_| ActivePage::Casino))
+        let expected = session
+            .menu
+            .as_ref()
+            .map(ActivePage::for_menu)
+            .or_else(|| session.service.as_ref().map(ActivePage::service));
+        self.active_page == expected && (expected.is_none() || self.can_animate())
     }
 
     /// Only textures referenced by this completed drawing admit the selected page.
@@ -1186,7 +1185,7 @@ impl MenuArtwork {
         self.band = DepthBand::Battle;
     }
     pub(super) fn input_atlas(&self) -> &Atlas {
-        &self.sheets.input_atlas
+        &self.sheets.skin.inputs.atlas
     }
     pub(super) fn prompt_device(&self) -> PromptDevice {
         self.prompt_device
@@ -1199,18 +1198,19 @@ impl MenuArtwork {
     pub(super) fn input_material(&self) -> Handle<Surface> {
         self.sheets.materials[&InputIcons].material.clone()
     }
-    pub(super) fn input_image(&self) -> &Handle<Image> {
-        &self.sheets.materials[&InputIcons].image
-    }
     #[cfg(test)]
     pub(crate) fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
-        self.materials()
-            .flat_map(|(_, material)| [&material.image, &material.sampling])
+        self.sheets
+            .materials
+            .values()
+            .chain(self.screenshots.values().map(|(_, material)| material))
+            .flat_map(AtlasBinding::images)
     }
     fn set_page(&mut self, page: Option<ActivePage>) {
         if self.active_page != page {
             // Returning to the title selector bypasses the file browser's paint pass.
-            self.retain_screenshots(&BTreeSet::new());
+            self.pending_screenshots = false;
+            self.screenshots.clear();
             if page.is_none() {
                 self.animation.trail = Default::default();
             }
@@ -1253,60 +1253,29 @@ impl MenuArtwork {
     fn begin_drawing<'a>(
         &'a self,
         preferences: Option<&'a CustomizeSettings>,
-        tick: u32,
+        time: MenuFrame<'a>,
     ) -> Result<Drawing<'a>> {
         self.sheets
             .spec
             .windows
             .get(&preferences.map_or(1, |settings| usize::from(settings.window)))
             .context("missing selected menu window")?;
-        let [left, top, right, bottom] = self.resolution.ui_rect();
-        let y_scale = SCENE_HEIGHT as f32 / HEIGHT as f32;
-        Ok(Drawing {
-            viewer: None,
-            library: &self.sheets.library,
-            screen: [left, top * y_scale, right, bottom * y_scale],
-            spec: &self.sheets.spec,
-            font: &self.sheets.font,
-            selection: &self.sheets.dialogue.selection,
-            cursor_texture: &self.sheets.dialogue.cursor,
-            trail: self.animation.trail,
-            interpolating: false,
+        let mut draw = Drawing::new(
+            &self.sheets.spec,
+            &self.sheets.library,
+            self.skin(),
             preferences,
-            input_atlas: &self.sheets.input_atlas,
-            prompt_device: self.prompt_device,
-            experience: &self.experience,
-            tick,
-            stats: Default::default(),
-            plane: 0,
-            opacity: 255,
-            offset: [0.; 2],
-            batches: BTreeMap::new(),
-            prediction: None,
-        })
-    }
-
-    fn visible_canvases_resident(&self) -> bool {
-        let Some(resident) = self.resident() else {
-            return false;
-        };
-        let inventory = resident.0.lock().unwrap();
-        self.layers.iter().filter(|(_, layer)| layer.visible).all(
-            |(&(plane, role, material), layer)| {
-                inventory
-                    .menus
-                    .get(&(self.band as u8, plane, role, material))
-                    .is_some_and(|prepared| prepared.entity == layer.entity)
-            },
-        )
+            time,
+        );
+        let [left, top, right, bottom] = self.resolution.ui_rect();
+        let scale = SCENE_HEIGHT as f32 / HEIGHT as f32;
+        draw.screen = [left, top * scale, right, bottom * scale];
+        draw.prompt_device = self.prompt_device;
+        draw.trail = self.animation.trail;
+        Ok(draw)
     }
 
     /// Only the visible rows in this display list keep a GPU texture.
-    fn retain_screenshots(&mut self, rows: &BTreeSet<usize>) {
-        self.pending_screenshots = false;
-        self.screenshots.retain(|row, _| rows.contains(row));
-    }
-
     fn prepare_screenshots(
         &mut self,
         menu: Option<&Menu>,
@@ -1314,7 +1283,9 @@ impl MenuArtwork {
     ) -> Result<()> {
         use crate::saves::thumbnail;
         let rows = slots::screenshot_rows(batches)?;
-        self.retain_screenshots(&rows);
+        self.pending_screenshots = false;
+        self.screenshots.retain(|row, _| rows.contains(row));
+        let server = &self.sheets.server;
         for row in rows {
             let Some(resonance_game::menu::Slot::Saved {
                 screenshot: Some(source),
@@ -1333,7 +1304,7 @@ impl MenuArtwork {
                 continue;
             }
             let bytes = source.clone();
-            let image = self.server.add_async(async move {
+            let image = server.add_async(async move {
                 Ok::<_, std::convert::Infallible>(thumbnail::decode(&bytes).unwrap_or_else(
                     |error| {
                         warn!(
@@ -1345,35 +1316,30 @@ impl MenuArtwork {
                 ))
             });
             let surface = Surface::plain(image);
-            let material = self.server.add(surface.clone());
+            let material = server.add(surface.clone());
             self.screenshots.insert(
                 row,
                 (
                     source.clone(),
-                    MenuMaterial::bind(&surface, thumbnail::SIZE, material),
+                    AtlasBinding::bind(&surface, thumbnail::SIZE, material),
                 ),
             );
         }
         // Pending images must not hold up the menu's input fence. Replays
         // still wait for every requested image to reach the display list.
-        if !self.screenshots.is_empty() {
-            batches.retain(|&(_, _, key), batch| {
-                if let Screenshot(row) = key
-                    && !batch.is_empty()
-                    && !self.server.is_loaded(self.screenshots[&row].1.image.id())
-                {
-                    self.pending_screenshots = true;
-                    return false;
-                }
-                true
-            });
-        }
+        batches.retain(|&(_, _, key), batch| {
+            let Screenshot(row) = key else { return true };
+            let ready = batch.is_empty() || server.is_loaded(self.screenshots[&row].1.image.id());
+            self.pending_screenshots |= !ready;
+            ready
+        });
         Ok(())
     }
 
     fn submit_drawing(&mut self, batches: DrawBatches, commands: &mut Commands) -> Result<()> {
         self.retain_canvases(Some(&batches), commands);
-        let resident = self.resident();
+        let mut all_resident = true;
+        let mut expected = std::collections::HashSet::with_capacity(batches.len());
         for ((plane, role, texture), batch) in
             batches.into_iter().filter(|(_, batch)| !batch.is_empty())
         {
@@ -1385,23 +1351,19 @@ impl MenuArtwork {
                 .material(texture, &self.screenshots)
                 .context("missing selected menu material")?;
             let key = (plane, role, texture);
+            let common = self.sheets.canvas(self.band, key);
             let layer = self.layers.entry(key).or_insert_with(|| {
-                resident
-                    .as_ref()
-                    .and_then(|r| r.menu_canvas(self.band as u8, key))
+                common
+                    .cloned()
                     .unwrap_or_else(|| prepared.canvas(self.band, plane, role, commands))
             });
+            all_resident &= common.is_some_and(|prepared| prepared.entity == layer.entity);
             // A language-specific icon slot can disappear and later return
             // while this canvas remains available.
             layer.bind(&prepared.material, commands);
             layer.publish_ref(&batch, prepared.size, commands);
+            expected.insert(layer.entity.into());
         }
-        let expected: std::collections::HashSet<_> = self
-            .layers
-            .values()
-            .filter(|layer| layer.visible)
-            .map(|layer| bevy::render::sync_world::MainEntity::from(layer.entity))
-            .collect();
         let mut report = self.draws.0.lock().unwrap();
         if !report.armed || expected != report.expected {
             // The first draw admits this visit. Thereafter startup-resident canvases
@@ -1409,7 +1371,7 @@ impl MenuArtwork {
             self.resident_motion = self.active_page.is_some()
                 && (self.resident_motion
                     || report.completed.load(std::sync::atomic::Ordering::Acquire))
-                && self.visible_canvases_resident();
+                && all_resident;
             *report = crate::gpu_prepare::Report {
                 armed: true,
                 // A script may intentionally submit no UI geometry, including
@@ -1429,7 +1391,7 @@ impl MenuArtwork {
         preferences: &CustomizeSettings,
         commands: &mut Commands,
     ) -> Result<()> {
-        let mut draw = self.begin_drawing(Some(preferences), 0)?;
+        let mut draw = self.begin_drawing(Some(preferences), default())?;
         let [r, g, b, _] = preferences.colors.choice;
         let color = [r / 2, g / 2, b / 2, 160];
         // Battle text uses 480 rows; the shared window renderer uses 448.
@@ -1449,7 +1411,7 @@ impl MenuArtwork {
         preferences: &CustomizeSettings,
         commands: &mut Commands,
     ) -> Result<()> {
-        let mut draw = self.begin_drawing(Some(preferences), 0)?;
+        let mut draw = self.begin_drawing(Some(preferences), default())?;
         for panel in panels {
             draw.frame(panel, WindowStyle::Popup, false, false)?;
         }
@@ -1458,7 +1420,7 @@ impl MenuArtwork {
         // 448-row expansion for this panel, including its frame corners.
         let center = HEIGHT as f32 / 2.;
         let scale = SCENE_HEIGHT as f32 / HEIGHT as f32;
-        for position in batches.values_mut().flat_map(|batch| &mut batch.positions) {
+        for position in batches.values_mut().flat_map(|batch| positions_mut(batch)) {
             position[1] = center + (position[1] - center) * scale;
         }
         self.submit_drawing(batches, commands)
@@ -1477,34 +1439,25 @@ impl MenuArtwork {
             return self.render_commands(scripts.command, Some(preferences), tick, commands);
         }
         let kind = page.kind();
-        self.set_page(Some(match &page {
-            BattlePage::Editor(menu, _) if kind == Page::Main => {
-                ActivePage::Script(menu.script_instance())
-            }
-            _ => ActivePage::Menu(kind),
-        }));
+        self.set_page(ActivePage::owner(Owner::Battle(page), default()));
         let future = future.filter(|(p, _)| p.kind() == kind);
-        let interpolating = future.is_some();
-        let (forward, backward) = future.map_or((None, None), |(_, alpha)| {
-            interpolation(scripts.editor, scripts.next_editor, alpha)
+        let frame = MenuFrame {
+            tick,
+            viewer: scripts.viewer,
+            ..default()
+        };
+        let (current, next) = future.map_or((frame, frame), |(_, alpha)| {
+            frame.pair(scripts.editor, scripts.next_editor, alpha)
         });
-        let sample = |page, editor: Option<&ScriptFrame>, tick, trail, prediction| -> Result<_> {
-            let mut draw = self.begin_drawing(Some(preferences), tick)?;
-            draw.viewer = scripts.viewer;
+        let sample = |page, editor: Option<&ScriptFrame>, frame, trail| -> Result<_> {
+            let mut draw = self.begin_drawing(Some(preferences), frame)?;
             draw.trail = trail;
-            draw.interpolating = interpolating;
-            draw.prediction = prediction;
-            if let Some(frame) = editor.filter(|f| f.paint.is_some()) {
-                Canvas::new(&mut draw, frame, Owner::Battle(page)).run()?;
-            }
-            draw.battle_overlays(editor, scripts.command)?;
+            draw.paint_scripts(Owner::Battle(page), editor, scripts.command)?;
             Ok((draw.batches, draw.trail))
         };
-        let (mut batches, trail) =
-            sample(page, scripts.editor, tick, self.animation.trail, forward)?;
-        let next_tick = tick.wrapping_add(1);
-        if let Some((next, alpha)) = future
-            && let Ok((next, _)) = sample(next, scripts.next_editor, next_tick, trail, backward)
+        let (mut batches, trail) = sample(page, scripts.editor, current, self.animation.trail)?;
+        if let Some((page, alpha)) = future
+            && let Ok((next, _)) = sample(page, scripts.next_editor, next, trail)
         {
             interpolate_batches(&mut batches, &next, alpha);
         }
@@ -1518,22 +1471,14 @@ impl MenuArtwork {
         frame: MenuFrame<'_>,
         animation: &MenuAnimation,
     ) -> Result<PageDrawing> {
-        let menu = source.menu();
-        let (field, world, state) = match source {
-            Source::Field(s) => (Some(s), None, Some(&s.events.world)),
-            Source::World(s, _) => (None, Some(s), Some(&s.events.world)),
-            Source::Title(_) => (None, None, None),
+        let owner = source.owner();
+        let menu = owner.player_menu();
+        let world = if let Source::World(world, _) = source {
+            Some(world)
+        } else {
+            None
         };
-        let party = state.and_then(|s| s.party.as_ref());
-        let owner = menu.map(Owner::Menu).or_else(|| {
-            let (field, party) = field.zip(party)?;
-            field
-                .shop
-                .as_ref()
-                .map(|shop| Owner::Shop(shop, party))
-                .or_else(|| Some(Owner::Crafting(field.crafting.as_ref()?, party)))
-                .or_else(|| Some(Owner::Casino(field.casino.as_ref()?, party)))
-        });
+        let party = source.live().and_then(|s| s.events.world.party.as_ref());
         let notice = world
             .filter(|s| s.active_skit.is_none() && s.menu.is_none())
             .and_then(|_| animation.world_notice.value());
@@ -1541,14 +1486,8 @@ impl MenuArtwork {
             .ship_notice
             .value()
             .filter(|_| world.is_some_and(|s| s.player_has_control()));
-        let system = menu.is_some_and(|m| {
-            m.page() == Page::System || m.page() == Page::Main && frame.closing_system
-        });
-        let page = match owner.map(Owner::page) {
-            Some(ActivePage::Menu(_)) if system => Some(ActivePage::Menu(Page::System)),
-            None => notice.or(ship_notice).map(|_| ActivePage::WorldNotice),
-            page => page,
-        };
+        let page = ActivePage::owner(owner, frame)
+            .or_else(|| notice.or(ship_notice).map(|_| ActivePage::WorldNotice));
         if page.is_none() {
             return Ok((None, DrawBatches::new(), animation.trail));
         }
@@ -1557,33 +1496,12 @@ impl MenuArtwork {
                 .filter(|_| world.is_some() || menu.is_none())
                 .map(|p| &p.settings.preferences)
         });
-        let mut draw = self.begin_drawing(preferences, frame.tick)?;
-        draw.viewer = frame.viewer;
+        let mut draw = self.begin_drawing(preferences, frame)?;
         draw.trail = (page == frame.previous_page)
             .then_some(animation.trail)
             .unwrap_or_default();
-        draw.prediction = frame.prediction;
-        draw.interpolating = frame.interpolating;
-        let script = source.script();
-        if let Some(script) = script.filter(|script| !script.themed()) {
-            draw.script_overlay(&script.commands)?;
-            return Ok((page, draw.batches, draw.trail));
-        }
-        let stat_source = menu
-            .and_then(|menu| menu.checkpoint.as_ref())
-            .map(|checkpoint| {
-                let progress = checkpoint.progress();
-                (&progress.party, &progress.event_flags)
-            })
-            .or_else(|| party.zip(state.map(|s| &s.event_flags)));
-        if let Some((party, flags)) = stat_source {
-            draw.stats = Stats::new(Stats::scaling_unlocked(flags), &party.battles.kills);
-        }
-
-        if let Some((frame, owner)) = script.zip(owner) {
-            let mut canvas = Canvas::new(&mut draw, frame, owner);
-            canvas.system = system;
-            canvas.run()?;
+        if let Some(script) = owner.script() {
+            draw.paint_scripts(owner, Some(script), None)?;
         } else if let Some((message, acknowledgement, opacity)) = notice {
             draw.plane = 3;
             draw.opacity = opacity;
@@ -1618,48 +1536,41 @@ impl MenuArtwork {
             let x = 616. - draw.text_width(label, 24.)? - 24.;
             draw.world_button(8, label, [x, 24.])?;
         }
-        if let Some(script) = script.filter(|script| !script.commands.is_empty()) {
-            draw.script_overlay(&script.commands)?;
-        }
         Ok((page, draw.batches, draw.trail))
     }
 
     fn sample_prediction(
         &self,
         source: Source<'_>,
-        mut frame: MenuFrame<'_>,
+        frame: MenuFrame<'_>,
         prediction: &mut Prediction,
-    ) -> Result<Option<PageDrawing>> {
-        let Some(next) = prediction.endpoint().and_then(|e| source.at_endpoint(e)) else {
-            return Ok(None);
+    ) -> Option<PageDrawing> {
+        let next = source.at_endpoint(prediction.endpoint()?)?;
+        let (current, mut future) = frame.pair(source.script(), next.script(), prediction.alpha);
+        let (page, mut batches, trail) = match self.sample(source, current, &self.animation) {
+            Ok(drawing) => drawing,
+            Err(error) => {
+                prediction.report_error(&error);
+                return None;
+            }
         };
-        frame.interpolating = true;
-        let (forward, backward) = interpolation(source.script(), next.script(), prediction.alpha);
-        let current = MenuFrame {
-            prediction: forward,
-            ..frame
-        };
-        let (page, mut batches, trail) = self.sample(source, current, &self.animation)?;
-        frame.previous_page = page;
-        frame.tick = frame.tick.wrapping_add(1);
-        frame.closing_system = source.menu().is_some_and(|m| m.page() == Page::System);
-        let future = MenuFrame {
-            prediction: backward,
-            ..frame
-        };
-        let next = prediction.scratch_scene(|endpoint, alpha| {
-            let next = source.at_endpoint(endpoint).expect("same menu endpoint");
-            let mut animation = self.animation.clone();
-            animation.trail = trail;
-            animation.advance(next, &self.sheets.spec.labels);
-            self.sample(next, future, &animation)
-                .map(|(next_page, batches, _)| (next_page == page).then_some((batches, alpha)))
-        });
-        let Some(next) = next else { return Ok(None) };
-        if let Some((next, alpha)) = next? {
+        future.previous_page = page;
+        future.closing_system = source.menu().is_some_and(|m| m.page() == Page::System);
+        let next = prediction.try_scratch(
+            |endpoint| Some(endpoint),
+            |endpoint, alpha| {
+                let next = source.at_endpoint(endpoint).expect("same menu endpoint");
+                let mut animation = self.animation.clone();
+                animation.trail = trail;
+                animation.advance(next, &self.sheets.spec.labels);
+                self.sample(next, future, &animation)
+                    .map(|(next_page, batches, _)| (next_page == page).then_some((batches, alpha)))
+            },
+        )?;
+        if let Some((next, alpha)) = next {
             interpolate_batches(&mut batches, &next, alpha);
         }
-        Ok(Some((page, batches, trail)))
+        Some((page, batches, trail))
     }
 
     pub(super) fn render_scene(
@@ -1679,13 +1590,7 @@ impl MenuArtwork {
             tick: presentation_tick,
             ..Default::default()
         };
-        let predicted = prediction.and_then(|p| match self.sample_prediction(source, frame, p) {
-            Ok(drawing) => drawing,
-            Err(error) => {
-                p.report_error(&error);
-                None
-            }
-        });
+        let predicted = prediction.and_then(|p| self.sample_prediction(source, frame, p));
         let result = predicted
             .map_or_else(|| self.sample(source, frame, &self.animation), Ok)
             .and_then(|(page, mut batches, trail)| {
@@ -1706,40 +1611,45 @@ type DrawBatches = BTreeMap<DrawKey, Batch>;
 type PageDrawing = (Option<ActivePage>, DrawBatches, Trail);
 
 struct Drawing<'a> {
-    viewer: Option<&'a crate::menu_scene::Viewer>,
+    time: MenuFrame<'a>,
     library: &'a Library,
     screen: [f32; 4],
     spec: &'a MenuArt,
-    font: &'a BitmapFont,
-    selection: &'a resonance_content::font::SelectionArt,
-    cursor_texture: &'a resonance_content::font::UiTexture,
+    skin: &'a Skin,
     trail: Trail,
-    interpolating: bool,
     preferences: Option<&'a CustomizeSettings>,
-    input_atlas: &'a Atlas,
     prompt_device: PromptDevice,
-    experience: &'a [u32],
-    tick: u32,
-    stats: Stats<'a>,
     plane: usize,
     opacity: u8,
     offset: [f32; 2],
     batches: DrawBatches,
-    prediction: Option<Interpolation<'a>>,
+    clips: Vec<(script::Clip, Option<f32>)>,
+    quads: usize,
 }
 impl<'a> Drawing<'a> {
-    fn batch(&mut self, texture: MaterialKey) -> &mut Batch {
-        self.batch_role(DrawRole::Text, texture)
-    }
-    fn batch_role(&mut self, role: DrawRole, texture: MaterialKey) -> &mut Batch {
-        self.batches.entry((self.plane, role, texture)).or_default()
-    }
-
-    fn vertex_counts(&self) -> BTreeMap<DrawKey, usize> {
-        self.batches
-            .iter()
-            .map(|(&key, batch)| (key, batch.positions.len()))
-            .collect()
+    fn new(
+        spec: &'a MenuArt,
+        library: &'a Library,
+        skin: &'a Skin,
+        preferences: Option<&'a CustomizeSettings>,
+        time: MenuFrame<'a>,
+    ) -> Self {
+        Self {
+            time,
+            library,
+            spec,
+            skin,
+            preferences,
+            screen: [0., 0., 640., 448.],
+            plane: 0,
+            opacity: 255,
+            trail: default(),
+            prompt_device: default(),
+            offset: [0.; 2],
+            batches: default(),
+            clips: Vec::new(),
+            quads: 0,
+        }
     }
     fn window(&self) -> &'a WindowArt {
         &self.spec.windows[&self.preferences.map_or(1, |s| usize::from(s.window))]
@@ -1752,23 +1662,19 @@ impl<'a> Drawing<'a> {
             .map_or(self.spec.popup_fill, |s| s.colors.popup)
     }
     fn cursor_texture(&self) -> (MaterialKey, [f32; 2]) {
-        let (key, w, h) = match self.window().cursor {
-            Some(index) => {
-                let image = &self.spec.textures[&index];
-                (Texture(index), image.width, image.height)
+        let (key, size) = match self.window().cursor {
+            Some(index) => (Texture(index), self.spec.textures[&index].size),
+            None => {
+                let cursor = &self.skin.dialogue.cursor;
+                (MaterialKey::Cursor, [cursor.width, cursor.height])
             }
-            None => (
-                MaterialKey::Cursor,
-                self.cursor_texture.width,
-                self.cursor_texture.height,
-            ),
         };
-        (key, [w as f32, h as f32])
+        (key, size.map(|n| n as f32))
     }
     fn cursor_position(&self, anchor: [f32; 2], alpha: u8) -> [f32; 2] {
         let bob = if u16::from(alpha) * u16::from(self.opacity) / 255 >= 254 {
             let [amplitude, step] = self.window().cursor_motion;
-            (amplitude * (step * 24. * (self.tick % 24) as f32 / 24.).sin()).trunc()
+            (amplitude * (step * 24. * (self.time.tick % 24) as f32 / 24.).sin()).trunc()
         } else {
             0.
         };
@@ -1779,8 +1685,8 @@ impl<'a> Drawing<'a> {
         if alpha == 255 && self.opacity == 255 {
             let strength = self.window().cursor_trail_alpha;
             let anchor = position.map(|v| v as i32);
-            for ([x, y], alpha) in self.trail.slots(self.tick, anchor, strength) {
-                if self.interpolating || alpha != 0. {
+            for ([x, y], alpha) in self.trail.slots(self.time.tick, anchor, strength) {
+                if self.time.interpolating || alpha != 0. {
                     self.cursor_image([x as f32, y as f32], Cursor::Trail(alpha));
                 }
             }
@@ -1793,7 +1699,7 @@ impl<'a> Drawing<'a> {
     fn cursor_image(&mut self, at: [f32; 2], cursor: Cursor) {
         let (layer, size) = self.cursor_texture();
         cursor.draw(at, size, |rect, uv, color| {
-            self.quad_role(DrawRole::Cursor, layer, rect, uv, color)
+            self.quad_role(DrawRole::Cursor, layer, rect, uv, color);
         });
     }
     fn alpha(&self, mut color: [f32; 4]) -> [f32; 4] {
@@ -1803,7 +1709,7 @@ impl<'a> Drawing<'a> {
         color
     }
     fn quad(&mut self, texture: MaterialKey, rect: [f32; 4], uv: [f32; 4], color: [f32; 4]) {
-        self.quad_role(DrawRole::Text, texture, rect, uv, color);
+        self.quad_role(DrawRole::Text, texture, rect, uv, color)
     }
     fn quad_role(
         &mut self,
@@ -1813,7 +1719,7 @@ impl<'a> Drawing<'a> {
         uv: [f32; 4],
         color: [f32; 4],
     ) {
-        self.slanted(role, texture, rect, uv, [color; 4], 0.);
+        self.slanted(role, texture, rect, uv, [color; 4], 0.)
     }
     fn frame(
         &mut self,
@@ -1845,12 +1751,12 @@ impl<'a> Drawing<'a> {
         let window = self.window();
         let outset = f32::from(window.outset);
         let pattern = *window
-            .patterns
+            .patterns()
             .get(self.preferences.map_or(5, |s| usize::from(s.background)))
             .context("invalid selected background")?;
         self.spec.texture(pattern)?;
         let pattern = Texture(pattern);
-        let Some(slices) = window.slices else {
+        let Some(slices) = window.frame else {
             let rect = [x - outset, y - outset, x + w + outset, y + h + outset];
             let shades = [4u16, 3, 2, 3].map(|level| {
                 let mut tint = color;
@@ -1901,9 +1807,9 @@ impl<'a> Drawing<'a> {
             if part == 3 && decorated_left && strip.1 <= strip.0 {
                 continue;
             }
-            let texture = slices[part];
+            let texture = slices[part - 1];
             let image = self.spec.texture(texture)?;
-            let (tw, th) = (image.width as f32, image.height as f32);
+            let [tw, th] = image.size.map(|n| n as f32);
             let (left, top) = (x - outset, y - outset);
             let (right, bottom) = (x + w + outset - tw, y + h + outset - th);
             let corner = |u, v| ([u, v, u + tw, v + th], [0., 0., tw, th]);
@@ -1940,7 +1846,7 @@ impl<'a> Drawing<'a> {
     fn physical_icon(&mut self, input: &PhysicalInput, [x, y]: [f32; 2], size: f32) -> Result<()> {
         let rect = bounds([x, y, size, size]);
         self.icon(
-            input_icons::PromptQuad::key(self.input_atlas, input, rect, false),
+            input_icons::PromptQuad::key(&self.skin.inputs.atlas, input, rect, false),
             size,
         )
     }
@@ -2015,11 +1921,11 @@ impl<'a> Drawing<'a> {
             return Ok(());
         }
         for prompt in input_icons::controller_quads(
-            self.input_atlas,
+            &self.skin.inputs.atlas,
             self.preferences.map_or(&DEFAULT_UI.keymap, |p| &p.keymap),
             id,
             [x, y, x + 24., y + 24.],
-            self.tick % 40 < 20,
+            self.time.tick % 40 < 20,
             self.prompt_device,
         )? {
             let size = prompt.rect[2] - prompt.rect[0];
@@ -2109,16 +2015,20 @@ impl<'a> Drawing<'a> {
         let icon = |i| spec.sprite(Sprite::ConditionIcons, i);
         if ailments.curse {
             self.sprite(icon(12)?, [x, y]);
-            self.sprite_color(icon(13)?, [x, y], white(blink_opacity(self.tick, 40, 15)));
+            self.sprite_color(
+                icon(13)?,
+                [x, y],
+                white(blink_opacity(self.time.tick, 40, 15)),
+            );
             return Ok(());
         }
         let (frame, offset) = if ailments.paralysis {
-            let frame = if self.tick % 40 < 20 { 8 } else { 10 };
+            let frame = if self.time.tick % 40 < 20 { 8 } else { 10 };
             self.sprite(icon(frame)?, [x, y]);
             (frame + 1, 40.)
         } else if poisoned {
             let frame_ticks = if ailments.poison.has_severe() { 4 } else { 8 };
-            ((self.tick / frame_ticks % 4) as usize, 48.)
+            ((self.time.tick / frame_ticks % 4) as usize, 48.)
         } else {
             return Ok(());
         };
@@ -2133,7 +2043,7 @@ impl<'a> Drawing<'a> {
         Ok(())
     }
     fn text_width(&self, text: &str, width: f32) -> Result<f32> {
-        bitmap_text::width(self.font, text, width, Spacing::Menu)
+        bitmap_text::width(&self.skin.font, text, width, Spacing::Menu)
     }
     fn slanted(
         &mut self,
@@ -2144,10 +2054,34 @@ impl<'a> Drawing<'a> {
         colors: [[f32; 4]; 4],
         inset: f32,
     ) {
+        self.shape((role, texture), rect, uv, colors, inset, |_| {});
+    }
+
+    /// Finalize custom corners before clipping. Apply inner clips first, just
+    /// as nested end_clip would. A row scroll leaves the cursor unclipped.
+    fn shape(
+        &mut self,
+        (role, texture): (DrawRole, MaterialKey),
+        rect: [f32; 4],
+        uv: [f32; 4],
+        colors: [[f32; 4]; 4],
+        skew: f32,
+        finish: impl FnOnce(&mut UiQuad),
+    ) {
+        self.quads += 1;
         let colors = colors.map(|color| self.alpha(color));
         let rect = overlay_rect(from_fn(|i| rect[i] + self.offset[i % 2]));
-        self.batch_role(role, texture)
-            .gradient(rect, uv, colors, inset);
+        let cell = self
+            .batches
+            .entry((self.plane, role, texture))
+            .or_default()
+            .gradient(rect, uv, colors, skew);
+        finish(cell);
+        for &(clip, scroll) in self.clips.iter().rev() {
+            if role != DrawRole::Cursor || scroll.is_none() {
+                clip.apply(cell);
+            }
+        }
     }
 
     /// Resolve artwork, preferences and animation at replay time for both hosts.
@@ -2201,12 +2135,16 @@ impl<'a> Drawing<'a> {
                 (Content, ATLAS, uv, [top, top, bottom, bottom].map(rgba))
             }
             Brush::Selection(row, alpha) => {
-                let mode = self.preferences.map_or(self.selection.mode, |s| s.window);
+                let mode = self
+                    .preferences
+                    .map_or(self.skin.dialogue.selection.mode, |s| s.window);
                 if (mode == 0) != (row == -1) {
                     return Ok(());
                 }
                 if row != -1 {
                     let offset = *self
+                        .skin
+                        .dialogue
                         .selection
                         .row_offsets
                         .get(row as usize)
@@ -2216,13 +2154,13 @@ impl<'a> Drawing<'a> {
                 }
                 let mut color = self
                     .preferences
-                    .map_or(self.selection.color, |s| s.colors.selection);
+                    .map_or(self.skin.dialogue.selection.color, |s| s.colors.selection);
                 color[3] = (u16::from(color[3]) * u16::from(alpha) / 255) as u8;
                 (DrawRole::Text, FONT, [0.5; 4], [rgba(color); 4])
             }
             Brush::Texture(slot, period, duration) => {
                 let image = self.spec.texture(slot)?;
-                let (w, h) = (image.width as f32, image.height as f32);
+                let [w, h] = image.size.map(|n| n as f32);
                 if rect[0] == rect[2] && rect[1] == rect[3] {
                     rect[2] += w;
                     rect[3] += h;
@@ -2231,7 +2169,7 @@ impl<'a> Drawing<'a> {
                 let alpha = if duration == 0 {
                     1.
                 } else {
-                    blink_opacity(self.tick, period, duration)
+                    blink_opacity(self.time.tick, period, duration)
                 };
                 (Scroll, Texture(slot), [0., 0., w, h], [white(alpha); 4])
             }
@@ -2252,7 +2190,7 @@ impl<'a> Drawing<'a> {
     ) -> Result<()> {
         let palette = &self.spec.palette;
         let color = rgba(*palette.get(color).context("unknown menu text color")?);
-        let font = self.font;
+        let font = &self.skin.font;
         bitmap_text::layout(font, text, position, size, Spacing::Menu, |c, rect| {
             if let Some((slot, atlas)) = &self.spec.font
                 && atlas.covers(c)

@@ -1,27 +1,19 @@
 //! Weak voice views; active scenes, recent encounters and startup own the PCM.
-use super::Clip;
+use super::{Cache, Clip};
 use anyhow::{Context, Result};
 use resonance_content::{
     field_audio::{Voice as Metadata, speech::Source},
     media::Reader,
     sound::Definition as Sound,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-};
-
-type Key = (String, Option<u32>);
-
-#[derive(Default)]
-pub(super) struct Cache {
-    entries: BTreeMap<Key, Weak<Clip>>,
-    #[cfg(test)]
-    hits: usize,
-}
+use std::sync::{Arc, Weak};
 
 impl Cache {
-    pub(super) fn prepare(&mut self, voice: &Sound, mut reader: impl Reader) -> Result<Arc<Clip>> {
+    pub(super) fn prepare_voice(
+        &mut self,
+        voice: &Sound,
+        mut reader: impl Reader,
+    ) -> Result<Arc<Clip>> {
         let (source, sample_rate) = voice.voice().context("sound is not a recorded voice")?;
         let path = match source.resolve(&mut reader)? {
             Source::Silence { silence } => {
@@ -33,31 +25,27 @@ impl Cache {
         // reading the current header, never from the previous recording.
         let bytes = reader.read(&path)?;
         let key = (path, sample_rate);
-        if let Some(clip) = self.entries.get(&key).and_then(Weak::upgrade)
+        if let Some(clip) = self.voices.get(&key).and_then(Weak::upgrade)
             && resonance_content::same_bytes(&clip.bytes, &bytes)
         {
             #[cfg(test)]
             {
-                self.hits += 1;
+                self.voice_hits += 1;
             }
             return Ok(clip);
         }
-        let metadata = Metadata::from_wave(&key.0, sample_rate, &bytes)?;
-        let clip = Clip::capture(&metadata, bytes)?;
-        self.entries.insert(key, Arc::downgrade(&clip));
+        let size = bytes.len();
+        let clip = Arc::new(Clip::decode(bytes, |spec| {
+            let metadata = Metadata::from_format(&key.0, sample_rate, spec)?;
+            anyhow::ensure!(
+                size <= spec.samples()? * 2 + 1024 * 1024,
+                "voice exceeds size limit: {}",
+                key.0
+            );
+            Ok(metadata.sample_rate)
+        })?);
+        self.voices.insert(key, Arc::downgrade(&clip));
         Ok(clip)
-    }
-
-    pub(super) fn prune(&mut self) {
-        self.entries.retain(|_, clip| clip.strong_count() > 0);
-    }
-    pub(super) fn adopt(&mut self, other: Self) {
-        self.entries.extend(other.entries);
-        self.prune();
-    }
-    #[cfg(test)]
-    pub(super) fn hits(&self) -> usize {
-        self.hits
     }
 }
 
@@ -74,7 +62,7 @@ mod tests {
         rate: Option<u32>,
     ) -> Result<(Arc<Clip>, Files)> {
         let mut snapshot = library.snapshot();
-        let clip = cache.prepare(
+        let clip = cache.prepare_voice(
             &Sound::Voice {
                 source: Source::Wave(PATH.into()),
                 sample_rate: rate,
@@ -95,11 +83,10 @@ mod tests {
         let mut cache = Cache::default();
         let (first, first_files) = prepare(&mut cache, &library, None)?;
         let (alias, alias_files) = prepare(&mut cache, &library, None)?;
-        assert!(Arc::ptr_eq(&first, &alias));
-        assert_eq!(cache.hits(), 1);
-        assert_eq!(
-            first_files.keys().collect::<Vec<_>>(),
-            alias_files.keys().collect::<Vec<_>>()
+        resonance_content::observe!(
+            Arc::ptr_eq(&first, &alias),
+            cache.voice_cache_hits() => 1,
+            first_files.keys().collect::<Vec<_>>() => alias_files.keys().collect::<Vec<_>>(),
         );
         let (clocked, _) = prepare(&mut cache, &library, Some(24000))?;
         assert_eq!(clocked.rate, 24000);

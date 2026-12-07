@@ -26,36 +26,47 @@ fn fixture() -> Result<(Effects, BattleFrame)> {
     Ok((effects, frame))
 }
 
-#[test]
-fn stun_birds_follow_actor_and_controller_countdown_without_restarting() -> Result<()> {
-    let (mut effects, mut frame) = fixture()?;
-    let mut id = None;
-    let counts = [
-        (180, 4),
-        (135, 4),
-        (90, 4),
-        (89, 2),
-        (45, 2),
-        (44, 1),
-        (1, 1),
-    ];
-    check_steps(&mut effects, counts, |effects, &remaining| {
-        let actor = &mut frame.actors[0];
-        actor.stun_remaining = remaining;
-        actor.position[0] += 3.;
-        let x = actor.position[0];
-        frame.models[0].world[3][0] = x;
-        let particle = &effects.draw(&mut frame, 1)?[0];
-        assert_eq!(particle.member, 19);
-        assert_eq!(particle.origin, [x, 100., 20.]);
-        assert_eq!(particle.id, *id.get_or_insert(particle.id));
-        Ok(particle.state.geometry_count)
-    })?;
-    effects.freeze(&frame, 1)?;
-    frame.actors[0].activity = Activity::Idle;
-    frame.actors[0].stun_remaining = 0;
-    effects.draw(&mut frame, 0)?;
-    Ok(())
+resonance_content::scenarios! {
+    setup { let (mut effects, mut frame) = fixture()?; }
+
+    stun_birds_follow_actor_and_controller_countdown_without_restarting {
+        let mut id = None;
+        let counts = [
+            (180, 4),
+            (135, 4),
+            (90, 4),
+            (89, 2),
+            (45, 2),
+            (44, 1),
+            (1, 1),
+        ];
+        check_steps(&mut effects, counts, |effects, &remaining| {
+            let actor = &mut frame.actors[0];
+            actor.stun_remaining = remaining;
+            actor.position[0] += 3.;
+            let x = actor.position[0];
+            frame.models[0].world[3][0] = x;
+            let particle = &effects.draw(&mut frame, 1)?[0];
+            assert_eq!(particle.member, 19);
+            assert_eq!(particle.origin, [x, 100., 20.]);
+            assert_eq!(particle.id, *id.get_or_insert(particle.id));
+            Ok(particle.state.geometry_count)
+        })?;
+        effects.freeze(&frame, 1)?;
+        frame.actors[0].activity = Activity::Idle;
+        frame.actors[0].stun_remaining = 0;
+        effects.draw(&mut frame, 0)?;
+    }
+
+    paralysis_does_not_spawn_stun_birds {
+        frame.actors[0].activity = Activity::Hurt;
+        frame.actors[0].stun_remaining = 0;
+        frame.actors[0].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
+            intrinsic: crate::conditions::Condition::Paralysis.into(),
+            ..Default::default()
+        });
+        effects.draw(&mut frame, 0)?;
+    }
 }
 
 #[test]
@@ -113,18 +124,5 @@ fn stun_birds_end_on_interruption_death_results_and_paused_event_clear() -> Resu
     frame.actors[0].activity = Activity::Hurt;
     effects.advance(&frame, false)?;
     assert!(effects.particles.is_empty());
-    Ok(())
-}
-
-#[test]
-fn paralysis_does_not_spawn_stun_birds() -> Result<()> {
-    let (mut effects, mut frame) = fixture()?;
-    frame.actors[0].activity = Activity::Hurt;
-    frame.actors[0].stun_remaining = 0;
-    frame.actors[0].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
-        intrinsic: crate::conditions::Condition::Paralysis.into(),
-        ..Default::default()
-    });
-    effects.draw(&mut frame, 0)?;
     Ok(())
 }

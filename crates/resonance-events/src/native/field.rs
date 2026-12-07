@@ -1,10 +1,11 @@
 //! Field service bindings. Scene setup supplies all asset and event mappings.
 use super::{DONE, NativeHost, NativeResult, Reply, Wait, answer, exchange, require, xyz};
+use crate::ScriptResult;
 use crate::field_exit::Transfer;
 use crate::{
     Actor, Animation, ResourceKind,
     animation::slot,
-    camera::CameraRig,
+    camera::{CameraRig, FieldCamera},
     world::{
         ActorModel, Attachment, AudioCommand, BoneAdjustment, CostumeOverride, Emote, EventRecord,
         Face, Trigger, TriggerKind,
@@ -27,7 +28,7 @@ use symphonia_script::vm::{NativeValue, NativeValue::Scalar};
 
 impl ResourceLibrary {
     fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>, String> {
-        self.namespace()?.catalogue().map_err(|e| e.to_string())
+        self.namespace()?.catalogue().script()
     }
 }
 
@@ -49,15 +50,33 @@ fn treasure_kind(value: i32) -> Result<crate::TreasureKind, &'static str> {
 }
 
 impl Actor {
-    fn visual_only(&mut self) {
+    pub(crate) fn visual_only(&mut self) {
         self.grounded = false;
         self.collidable = false;
         self.casts_shadow = false;
     }
 
-    fn scenery(&mut self) {
+    pub(crate) fn scenery(&mut self) {
         self.visual_only();
         self.cull_outside_view = false;
+    }
+
+    pub(super) fn model_collision(
+        &mut self,
+        resources: &ResourceLibrary,
+        enabled: bool,
+    ) -> Result<(), String> {
+        self.model_bounds = None;
+        self.model_collision = if enabled {
+            let model = resources
+                .actor_model(self)
+                .ok_or("collision model is missing")?;
+            self.model_bounds = model.attachments.as_ref().and_then(|rig| rig.mesh_bounds);
+            Some(model.collision.clone())
+        } else {
+            None
+        };
+        Ok(())
     }
 
     /// Authored wing slots select their profile at the script boundary.
@@ -118,7 +137,7 @@ impl NativeHost<'_> {
                         .world
                         .resource_requests
                         .iter()
-                        .any(|request| matches!(request.action, crate::ResourceAction::Load {handle: id} if id == *handle))
+                        .any(|request| request.handle == Some(*handle))
             })
             .ok_or("resource handle pool exhausted")?;
         let selection = match value {
@@ -144,7 +163,7 @@ impl NativeHost<'_> {
                         .ok_or("dynamic native resource needs a field context")?,
                     *original as u32,
                 )
-                .map_err(|e| e.to_string())?
+                .script()?
             }
         };
         if let Some(binding) = self.resources.selection(&selection)? {
@@ -155,9 +174,7 @@ impl NativeHost<'_> {
             self.resources.dynamic_resources,
             "selected resource is not prepared for this scene",
         )?;
-        let operation = self
-            .world
-            .request_resource(selection, crate::ResourceAction::Load { handle })?;
+        let operation = self.world.request_resource(selection, Some(handle))?;
         self.suspend(Wait::Result(operation))
     }
 
@@ -196,13 +213,13 @@ impl NativeHost<'_> {
                         .ok_or("party has no field leader")?;
                     h.world
                         .select_party_member(h.resources, &owner)
-                        .map_err(|e| e.to_string())?;
+                        .script()?;
                 }
                 _ => {
                     let owner = h.character(&a[0])?;
                     h.world
                         .replace_party_member(h.resources, &owner)
-                        .map_err(|e| e.to_string())?;
+                        .script()?;
                 }
             }
             Ok(NativeResult::Resource(previous))
@@ -224,22 +241,18 @@ impl NativeHost<'_> {
                         .map_err(|_| "invalid exit direction")?,
                 }
             };
-            let operation = match &a[0] {
+            let target = match &a[0] {
                 Scalar(id) => {
                     require((513..=526).contains(id), "invalid world cinematic")?;
-                    h.world
-                        .request_world(*id as u16, 0, Some(following), h.resources)?
+                    h.resources.world_target(*id as u16, 0, Some(following))?
                 }
-                value => {
-                    let target = WorldTarget::Cinematic {
-                        key: h.resources.key(value)?,
-                        original: None,
-                        following,
-                    };
-                    h.world.request_world_target(target, h.resources)?
-                }
+                value => WorldTarget::Cinematic {
+                    key: h.resources.key(value)?,
+                    original: None,
+                    following,
+                },
             };
-            h.suspend(Wait::Transfer(operation))
+            h.start_world_transfer(target)
         };
         ChangeField(h, a) => {
             if !world_map(&a[0]) {
@@ -251,21 +264,23 @@ impl NativeHost<'_> {
             }
             let direction =
                 i16::try_from(a[4].as_scalar()?).map_err(|_| "invalid world exit direction")?;
-            let operation = match &a[1] {
+            let target = match &a[1] {
                 Scalar(id) => {
                     let id = u16::try_from(*id).map_err(|_| "invalid world landmark")?;
-                    h.world.request_world(id, direction, None, h.resources)?
+                    h.resources.world_target(id, direction, None)?
                 }
-                value => {
-                    let target = WorldTarget::Landmark {
-                        key: h.resources.key(value)?,
-                        direction,
-                    };
-                    h.world.request_world_target(target, h.resources)?
-                }
+                value => WorldTarget::Landmark {
+                    key: h.resources.key(value)?,
+                    direction,
+                },
             };
-            h.suspend(Wait::Transfer(operation))
+            h.start_world_transfer(target)
         };
+    }
+
+    fn start_world_transfer(&mut self, target: WorldTarget) -> Reply {
+        let operation = Transfer::World(target).start(self.world, self.resources)?;
+        self.suspend(Wait::Transfer(operation))
     }
 
     fn field_system(&mut self, selector: i32, argument: &NativeValue) -> Reply {
@@ -307,12 +322,6 @@ impl NativeHost<'_> {
         let world = &mut self.world;
         let party = world.party.as_mut().ok_or("party is not initialized");
         let resources = self.resources;
-        let menu = || {
-            resources
-                .menu_data
-                .as_ref()
-                .ok_or("item catalogue is missing")
-        };
         let result = match command {
             FrameFeedback => {
                 return answer(std::mem::replace(&mut world.frame_feedback, value as u8));
@@ -344,27 +353,32 @@ impl NativeHost<'_> {
             CheckCollectorsBook | CheckMonsterBook | CheckFigurineBook => {
                 let p = party?;
                 let (complete, flag) = match command {
-                    CheckCollectorsBook => {
-                        let complete = menu()?.items.iter().all(|(key, item)| {
-                            item.category == ItemCategory::Unclassified
-                                || p.found_items.contains(key)
-                        });
-                        (complete, &mut p.collectors_book_complete)
-                    }
-                    CheckMonsterBook => {
-                        let complete = resources
+                    CheckCollectorsBook => (
+                        resources
+                            .rules()
+                            .ok_or("item catalogue is missing")?
+                            .items
+                            .iter()
+                            .all(|(key, item)| {
+                                item.category == ItemCategory::Unclassified
+                                    || p.found_items.contains(key)
+                            }),
+                        &mut p.collectors_book_complete,
+                    ),
+                    CheckMonsterBook => (
+                        resources
                             .catalogue::<Monster>()?
                             .iter()
-                            .all(|(id, _)| discovered(p, id));
-                        (complete, &mut p.monster_book_complete)
-                    }
-                    _ => {
-                        let complete = resources
+                            .all(|(id, _)| discovered(p, id)),
+                        &mut p.monster_book_complete,
+                    ),
+                    _ => (
+                        resources
                             .catalogue::<Figurine>()?
                             .iter()
-                            .all(|(id, _)| p.figurines.contains(id));
-                        (complete, &mut p.figurine_book_complete)
-                    }
+                            .all(|(id, _)| p.figurines.contains(id)),
+                        &mut p.figurine_book_complete,
+                    ),
                 };
                 *flag |= complete;
                 i32::from(complete)
@@ -457,13 +471,6 @@ impl NativeHost<'_> {
         DONE
     }
 
-    fn actor_model_argument(&self, value: &NativeValue) -> Result<ActorModel, String> {
-        Ok(ActorModel {
-            resource: self.model_argument(value)?,
-            explicit: matches!(value, NativeValue::Asset(_)),
-        })
-    }
-
     fn instantiate(&self, model: ActorModel, position: [f32; 3]) -> Result<Actor, String> {
         let party = self.world.party.as_ref().filter(|_| !model.explicit);
         let mut actor = self.resources.actor(model.resource, position, party)?;
@@ -488,12 +495,12 @@ impl NativeHost<'_> {
             }
             NativeValue::Asset(reference) if reference.family == characters::Entry::FAMILY => {
                 let key = self.character(value)?;
-                let costume = match self
+                let member = self
                     .world
                     .party
                     .as_ref()
-                    .and_then(|party| party.member(&key))
-                {
+                    .and_then(|party| party.member(&key));
+                let costume = match member {
                     Some(member) => &member.costume,
                     None => {
                         &self
@@ -514,7 +521,7 @@ impl NativeHost<'_> {
                     NativeValue::Scalar(0) => &NativeValue::Scalar(zero_model),
                     _ => value,
                 };
-                self.instantiate(self.actor_model_argument(value)?, position)?
+                self.instantiate(self.model_argument(value)?, position)?
             }
         };
         if let Some(resource) = actor.model_resource()
@@ -536,7 +543,7 @@ impl NativeHost<'_> {
     ) -> Reply {
         let interaction = op == NativeCall::SpawnInteractionActor;
         let mut actor = self.spawn_model(model, xyz(a, 1), a[4], 0)?;
-        let key = self.actor_key(a[0])?;
+        let key = self.world.scene_actor_key(a[0], &mut actor)?;
         let locator = actor.resource.is_none();
         actor.scenery();
         actor.culling_flags = [None, (!interaction).then_some(true)];
@@ -554,7 +561,7 @@ impl NativeHost<'_> {
             actor.ring_bounds = self
                 .resources
                 .actor_model(&actor)
-                .and_then(|model| model.attachments.mesh_bounds);
+                .and_then(|model| model.attachments.as_ref()?.mesh_bounds);
         }
         actor.autonomy = Some(crate::Autonomy::new(
             crate::Behavior::from(a[6] as u8),
@@ -563,14 +570,6 @@ impl NativeHost<'_> {
         ));
         self.world.insert_actor(key, actor);
         DONE
-    }
-
-    fn actor_key(&mut self, slot: i32) -> Result<i32, String> {
-        let key = self.world.scene_actor_key(slot)?;
-        if key != slot {
-            self.world.duplicate_actors.insert(key, slot);
-        }
-        Ok(key)
     }
 
     fn spawn_model(
@@ -665,18 +664,13 @@ impl NativeHost<'_> {
                 actor.radius = 50.;
                 actor.interaction_label = 20; // Grab hint.
             }
-            let model = self
-                .resources
-                .actor_model(&actor)
-                .ok_or("collision model is missing")?;
-            actor.model_collision = Some(model.collision.clone());
-            actor.model_bounds = model.attachments.mesh_bounds;
+            actor.model_collision(self.resources, true)?;
         }
         actor.apply_wing_slot(slot);
         let id = if slot == 0 {
             self.world.unaddressable_actor_key()?
         } else {
-            self.actor_key(slot)?
+            self.world.scene_actor_key(slot, &mut actor)?
         };
         if id == slot {
             if let Some(owner) = owner {
@@ -701,8 +695,8 @@ impl NativeHost<'_> {
             return DONE;
         };
         if bone_index == -1 {
-            self.world.retain_field_model(child);
             if let Some(actor) = self.world.actors.get_mut(&child) {
+                actor.retain_field_model();
                 actor.attachment = None;
             }
             return DONE;
@@ -728,13 +722,8 @@ impl NativeHost<'_> {
             None => None,
         }
         .or(owner.native_resource);
-        let weapon = self.world.actors.get(&child).and_then(|actor| {
-            actor
-                .native_resource
-                .zip(recipe_role)
-                .and_then(|(resource, role)| {
-                    crate::FieldWeapon::from_attachment(resource, role, &bone)
-                })
+        let weapon = self.world.actors.get(&child).and_then(|a| {
+            crate::FieldWeapon::from_attachment(a.native_resource?, recipe_role?, &bone)
         });
         let weapon_owner = owner.character.clone();
         // Props carried by a party member already use the character's axes.
@@ -753,8 +742,8 @@ impl NativeHost<'_> {
                 .and_then(|actor| actor.attachment.as_ref())
                 .map(|a| a.actor);
         }
-        self.world.retain_field_model(child);
         if let Some(actor) = self.world.actors.get_mut(&child) {
+            actor.retain_field_model();
             // Record at the script boundary: a prop can be attached
             // and thrown again before a render frame observes it.
             if actor.field_weapon.is_none()
@@ -774,11 +763,7 @@ impl NativeHost<'_> {
 
     commands! { register_field: scalar;
         ReadMappedInput(h, a) => {
-            answer(
-                h.world
-                    .input
-                    .read(a[0], a[1], h.world.mapped_input_disabled),
-            )
+            answer(h.world.input.read(a[0], a[1], h.world.mapped_input_disabled))
         };
         SetPlayerSize(h, a) {
             h.world.player_size = if a[0] as u8 == 0 {
@@ -788,12 +773,8 @@ impl NativeHost<'_> {
             };
         }
         RumbleController(h, a) {
-            h.world.rumble = Some(crate::rumble::Rumble::new(
-                a[0],
-                a[1],
-                a[2] != 0,
-                h.world.tick,
-            )?);
+            let rumble = crate::rumble::Rumble::new(a[0], a[1], a[2] != 0, h.world.tick)?;
+            h.world.rumble = Some(rumble);
         }
         SetActorPathPoint(h, a) {
             if let Some(actor) = h.world.actors.get_mut(&a[0]) {
@@ -812,7 +793,7 @@ impl NativeHost<'_> {
         SetTreasureModel(h, a, args) {
             if (3..=4).contains(&a[0]) {
                 h.world.treasure_models[(a[0] - 3) as usize] =
-                    Some(h.actor_model_argument(&args[1])?);
+                    Some(h.model_argument(&args[1])?);
             }
         }
         CreateTreasureChest(h, a, args) {
@@ -825,25 +806,19 @@ impl NativeHost<'_> {
             )?;
             use crate::TreasureKind;
             let kind = treasure_kind(a[2]).unwrap_or(TreasureKind::Chest);
-            let native_model = |kind: TreasureKind| {
-                let id = resonance_content::field::TREASURE_RESOURCE_BASE + u32::from(kind as u8);
-                h.actor_model_argument(&NativeValue::Scalar(id as i32))
+            let (model, fallback) = match kind {
+                TreasureKind::CustomModel0 => (h.world.treasure_models[0], TreasureKind::Chest),
+                TreasureKind::CustomModel1 => (h.world.treasure_models[1], TreasureKind::Chest),
+                _ => (None, kind),
             };
-            let selection = match kind {
-                TreasureKind::CustomModel0 | TreasureKind::CustomModel1 => {
-                    let index = usize::from(kind as u8 - TreasureKind::CustomModel0 as u8);
-                    match h.world.treasure_models[index] {
-                        Some(model) => model,
-                        None => native_model(TreasureKind::Chest)?,
-                    }
-                }
-                _ => native_model(kind)?,
+            let selection = if let Some(model) = model {
+                model
+            } else {
+                let id = resonance_content::field::TREASURE_RESOURCE_BASE + fallback as u32;
+                h.model_argument(&Scalar(id as i32))?
             };
             let resource = selection.resource;
-            let model = h
-                .resources
-                .model(resource)
-                .ok_or("treasure model is not cooked")?;
+            let model = h.resources.model(resource).ok_or("treasure model is not cooked")?;
             let mut animation = model.local_animation(resource, &[slot::IDLE], h.world.tick)
                 .ok_or("treasure opening animation is not cooked")?;
             let id = i32::MIN + 1024 + h.world.treasures.len() as i32;
@@ -886,17 +861,15 @@ impl NativeHost<'_> {
             }
         }
         SetSoundReverb(h, a) {
-            h.world
-                .audio_commands
-                .push(AudioCommand::SoundReverb(match a[0] as u16 {
-                    2 => 2,
-                    3 => 3,
-                    _ => 1,
-                }));
+            let level = match a[0] as u16 {
+                value @ (2 | 3) => value as u8,
+                _ => 1,
+            };
+            h.world.audio_commands.push(AudioCommand::SoundReverb(level));
         }
         CreateRingStation(h, a, args) {
             require(h.world.actors.len() < 4096, "actor limit exceeded")?;
-            let mut actor = h.instantiate(h.actor_model_argument(&args[5])?, xyz(a, 1))?;
+            let mut actor = h.instantiate(h.model_argument(&args[5])?, xyz(a, 1))?;
             actor.ring_station = true;
             actor.visible = false;
             actor.radius = 65.;
@@ -916,10 +889,7 @@ impl NativeHost<'_> {
                 resonance_content::field::SAVE_POINT_RESOURCE as i32,
                 ResourceKind::Model,
             )?;
-            let model = h
-                .resources
-                .model(resource)
-                .ok_or("save-point model is not cooked")?;
+            let model = h.resources.model(resource).ok_or("save-point model is not cooked")?;
             let mut animation = model.local_animation(resource, &[slot::IDLE], h.world.tick)
                 .ok_or("save-point animation is not cooked")?;
             require(h.world.save_points.len() < 16, "save-point limit exceeded")?;
@@ -930,11 +900,8 @@ impl NativeHost<'_> {
                 "save-point actor ID is occupied",
             )?;
             let position = xyz(a, 0);
-            let mut actor = h.resources.actor(
-                resource,
-                [position[0], position[1], position[2] + 10.],
-                h.world.party.as_ref(),
-            )?;
+            let [x, y, z] = position;
+            let mut actor = h.resources.actor(resource, [x, y, z + 10.], h.world.party.as_ref())?;
             actor.contact = crate::ActorContact::None;
             actor.visual_only();
             actor.depth_write = false;
@@ -960,17 +927,12 @@ impl NativeHost<'_> {
             });
         }
         ReturnFieldControl(h, a) => {
-            h.world.mapped_input_disabled = false;
-            h.world.mapped_input_foreground = None;
+            h.world.clear_input_lock();
             if let Some(party) = &mut h.world.party {
                 party.travel.skit_prompts_disabled = a[0] & 1 != 0;
             }
             // Fade in the scene before returning field input.
-            let from = h
-                .world
-                .fade
-                .as_ref()
-                .map_or(255., |f| f.before_update(h.world.tick));
+            let (from, white) = h.fade_state();
             if from as i32 == 0 {
                 h.world.fade = Some(crate::Fade {
                     start_tick: h.world.tick,
@@ -984,7 +946,6 @@ impl NativeHost<'_> {
                 // current script waits until the next dispatcher update.
                 return h.suspend(Wait::ControlReleased);
             }
-            let white = h.world.fade.as_ref().is_some_and(|f| f.white);
             h.world.fade = Some(crate::Fade::new(h.world.tick, 10, from, 0., white));
             h.world.input_enabled = false;
             h.suspend(Wait::ControlHandoff(
@@ -1016,22 +977,18 @@ impl NativeHost<'_> {
         }
         #[controlled(0)]
         SetActorOrientation(h, a) {
-            let operation =
-                HeadingOperation::try_from(a[1]).map_err(|_| "unknown heading operation")?;
-            if let Some(actor) = h.world.actors.get_mut(&a[0]) {
-                match operation {
-                    HeadingOperation::SetTarget => {
-                        actor.target_heading = (a[2] as f32).rem_euclid(360.)
-                    }
-                    HeadingOperation::AddTarget => {
-                        actor.target_heading = (actor.target_heading + a[2] as f32).rem_euclid(360.)
-                    }
-                    HeadingOperation::SetImmediate => actor.set_script_heading(a[2] as f32),
-                    HeadingOperation::AddImmediate => {
-                        actor.set_script_heading(actor.target_heading + a[2] as f32)
-                    }
-                    HeadingOperation::SetTurnSpeed => actor.turn_speed = (a[2] as f32 / 100.).abs(),
-                }
+            use HeadingOperation::*;
+            let operation = HeadingOperation::try_from(a[1])
+                .map_err(|_| "unknown heading operation")?;
+            let Some(actor) = h.world.actors.get_mut(&a[0]) else { return DONE };
+            let mut angle = a[2] as f32;
+            if matches!(operation, AddTarget | AddImmediate) {
+                angle = actor.target_heading + angle;
+            }
+            match operation {
+                SetTarget | AddTarget => actor.target_heading = angle.rem_euclid(360.),
+                SetImmediate | AddImmediate => actor.set_script_heading(angle),
+                SetTurnSpeed => actor.turn_speed = (angle / 100.).abs(),
             }
         }
         RandomMod(h, a) => {
@@ -1050,17 +1007,10 @@ impl NativeHost<'_> {
                 return DONE;
             }
             let enemy = h.enemy_actor(&a[1..17], &args[1..17])?;
-            let mut source = match enemy.resource {
-                Some(resource) => Actor::new(resource, enemy.position),
-                None => Actor::empty(enemy.position),
-            };
-            source.contact = crate::ActorContact::None;
+            let mut source = Actor::marker(enemy.position);
+            source.resource = enemy.resource;
             source.face(enemy.heading);
             source.animation = enemy.animation.clone();
-            source.grounded = false;
-            source.collidable = false;
-            source.casts_shadow = false;
-            source.visible = false;
             source.interaction_label = 0;
             source.enemy_source = Some(crate::enemy_source::EnemySource::new(
                 a[1], enemy, a[17], a[18],
@@ -1076,22 +1026,18 @@ impl NativeHost<'_> {
             actor.target_heading = (a[1] as f32).rem_euclid(360.);
         }
         SetPlayerModel(h, _, args) {
-            let resource = h.model_argument(&args[0])?;
-            h.world
-                .replace_controlled_model(h.resources, h.world.controlled_actor, resource)
-                .map_err(|e| e.to_string())?;
-            h.world
-                .actors
-                .get_mut(&h.world.controlled_actor)
-                .ok_or("replaced player is missing")?
-                .costume_override = Some(CostumeOverride::Temporary);
+            let resource = h.model_argument(&args[0])?.resource;
+            let player = h.world.controlled_actor;
+            h.world.replace_controlled_model(h.resources, player, resource)
+                .script()?;
+            let actor = h.world.actors.get_mut(&player).ok_or("replaced player is missing")?;
+            actor.costume_override = Some(CostumeOverride::Temporary);
         }
         TriggerExists(h, a) => {
-            answer(
-                h.world.triggers.iter().any(|trigger| {
-                    trigger.kind() as i16 == a[0] as i16 && trigger.key == a[1] as u32
-                }),
-            )
+            let found = h.world.triggers.iter().any(|trigger| {
+                trigger.kind() as i16 == a[0] as i16 && trigger.key == a[1] as u32
+            });
+            answer(found)
         };
         RemoveAutomaticEventTriggers | RemoveTouchTriggers | RemoveConfirmedTriggers(h, a, _, op) {
             h.world.triggers.retain(|trigger| {
@@ -1124,8 +1070,7 @@ impl NativeHost<'_> {
             }
         }
         EnableMappedInput(h, _) {
-            h.world.mapped_input_disabled = false;
-            h.world.mapped_input_foreground = None;
+            h.world.clear_input_lock();
             h.world.input_enabled = true;
         }
         SetEventBit | ClearEventBit | TestEventBit(h, a, args, op) => {
@@ -1196,15 +1141,15 @@ impl NativeHost<'_> {
             } else {
                 None
             };
-            if !base {
-                h.world.retain_field_model(id);
-            }
             let Some(actor) = h.world.actors.get_mut(&id) else {
                 if resource.is_some() {
                     return Err("scenery layer is missing".into());
                 }
                 return DONE;
             };
+            if !base {
+                actor.retain_field_model();
+            }
             let tick = h.world.tick;
             if let Some(resource) = resource {
                 let source = crate::animation::AnimationSource::Resource;
@@ -1240,20 +1185,10 @@ impl NativeHost<'_> {
             use AnimationProperty::*;
             let property =
                 AnimationProperty::try_from(a[1]).map_err(|_| "unknown animation property")?;
-            let Some(animation) = h
-                .world
-                .actors
-                .get_mut(&a[0])
-                .and_then(|actor| actor.animation.as_mut())
-            else {
-                return answer(0);
-            };
+            let Some(actor) = h.world.actors.get_mut(&a[0]) else { return answer(0) };
+            let Some(animation) = &mut actor.animation else { return answer(0) };
             // Battle scenes use hundredths of a tick, field scenes use 30-Hz frames.
-            let units = if h.world.battle_event.is_some() {
-                100.
-            } else {
-                0.5
-            };
+            let units = if h.world.battle_event.is_some() { 100. } else { 0.5 };
             let tick = h.world.tick;
             let duration = animation.duration_ticks as f32;
             let previous = match property {
@@ -1385,7 +1320,7 @@ impl NativeHost<'_> {
             }
         }
         #[controlled(0, actor)]
-        ConfigureActorHeadNeck | TurnActorHead(h, a, _, op) {
+        ConfigureActorHeadNeck | TurnActorHead(h, a) {
             let names = &h.resources.actor_model(actor).ok_or("actor model missing")?.names;
             if ["neck", "head"]
                 .iter()
@@ -1394,15 +1329,11 @@ impl NativeHost<'_> {
                 return DONE;
             }
             // Drive neck and head with two independent additive bone controllers.
-            let ticks = if op == NativeCall::TurnActorHead {
-                30
-            } else {
-                a[6]
-            };
+            let ticks = a.get(6).copied().unwrap_or(30);
             let angles = [a[3], a[5], a[4]].map(|v| (v / 2) as f32);
+            actor.retain_field_model();
             let start = h.bone_start_tick();
             let tick = h.world.tick;
-            h.world.retain_field_model(a[0]);
             for (slot, name) in [(a[1], "neck"), (a[2], "head")] {
                 let controller = h.controller(a[0], bone_slot(slot, ticks)?, name.into());
                 controller.rotate(controller.sample(tick), angles, ticks as u32, start, false);
@@ -1418,8 +1349,7 @@ impl NativeHost<'_> {
             require(model.is_some_and(|m| (index as usize) < m.names.len()), "node is not cooked")?;
             let hidden = a[2] == 0;
             if actor.appearance.hidden_nodes.contains(&index) != hidden {
-                h.world.retain_field_model(a[0]);
-                let actor = h.world.actors.get_mut(&a[0]).unwrap();
+                actor.retain_field_model();
                 if hidden {
                     actor.appearance.hidden_nodes.insert(index);
                 } else {
@@ -1442,26 +1372,24 @@ impl NativeHost<'_> {
         }
         SelectCamera(h, a) => {
             let selected = usize::from(a[0] as u8);
+            let mode = CameraSelector::try_from(a[0]);
             require(
-                matches!(
-                    CameraSelector::try_from(a[0]),
-                    Ok(CameraSelector::ScriptPath | CameraSelector::NextFieldEntry)
-                ) || selected < crate::camera::TEMPLATE_COUNT,
+                matches!(mode, Ok(CameraSelector::ScriptPath | CameraSelector::NextFieldEntry))
+                    || selected < crate::camera::TEMPLATE_COUNT,
                 "camera selector addresses outside the native camera bank",
             )?;
             let rig = h.world.field_camera.get_or_insert_default();
             let previous = rig.selected;
-            if a[0] == CameraSelector::ScriptPath.raw() {
-                rig.start_path();
-            } else if a[0] == CameraSelector::NextFieldEntry.raw() {
-                rig.entry = Some(crate::camera::EntryCamera::following(
-                    crate::CONTROLLED_ACTOR,
-                ));
-            } else {
-                rig.selected = selected;
-                rig.stop_path();
-                rig.position_settled = false;
-                rig.target_settled = false;
+            match mode {
+                Ok(CameraSelector::ScriptPath) => rig.start_path(),
+                Ok(CameraSelector::NextFieldEntry) => {
+                    rig.entry = Some(FieldCamera::following(crate::CONTROLLED_ACTOR));
+                }
+                _ => {
+                    rig.selected = selected;
+                    rig.stop_path();
+                    rig.restart_tracking();
+                }
             }
             answer(previous as i32)
         };
@@ -1486,10 +1414,7 @@ impl NativeHost<'_> {
         }
         SetCameraTargetActor(h, a) {
             // Keep the player selector in the entry camera until the destination is known.
-            let editing_entry = h
-                .world
-                .field_camera
-                .as_ref()
+            let editing_entry = h.world.field_camera.as_ref()
                 .is_some_and(|rig| rig.entry.is_some());
             let target = if a[0] == crate::CONTROLLED_ACTOR && !editing_entry {
                 h.world.controlled_actor
@@ -1499,8 +1424,7 @@ impl NativeHost<'_> {
             if target == crate::CONTROLLED_ACTOR || h.world.actors.contains_key(&target) {
                 let rig = h.world.field_camera.get_or_insert_default();
                 if rig.command_camera().actor != target || !rig.command_camera().follow {
-                    rig.position_settled = false;
-                    rig.target_settled = false;
+                    rig.restart_tracking();
                 }
                 let camera = rig.command_camera();
                 camera.actor = target;
@@ -1520,32 +1444,25 @@ impl NativeHost<'_> {
             let camera = rig.command_camera();
             camera.position_bounds = [[-100000., 100000.]; 3];
             camera.target_bounds = camera.position_bounds;
-            rig.position_settled = false;
-            rig.target_settled = false;
+            rig.restart_tracking();
         }
         ConfigureCameraParameters(h, a) {
             let rig = h.world.field_camera.get_or_insert_default();
-            // Pin each nonzero coordinate by setting both
-            // bounds. Zero leaves that axis or interpolation rate alone.
-            for (index, value) in a[..6].iter().copied().enumerate() {
+            // Nonzero coordinates pin both bounds; zero leaves that channel alone.
+            let camera: &mut crate::camera::CameraSettings = rig.command_camera();
+            let axes = camera.position_bounds.iter_mut().chain(&mut camera.target_bounds);
+            for (bounds, &value) in axes.zip(a) {
                 if value != 0 {
-                    let camera = rig.command_camera();
-                    let bounds = if index < 3 {
-                        &mut camera.position_bounds
-                    } else {
-                        &mut camera.target_bounds
-                    };
-                    bounds[index % 3] = [value as f32; 2];
+                    *bounds = [value as f32; 2];
                 }
             }
-            if a[6] != 0 {
-                rig.position_rate = a[6] as f32;
+            let rates = [&mut rig.position_rate, &mut rig.target_rate];
+            for (rate, &value) in rates.into_iter().zip(&a[6..]) {
+                if value != 0 {
+                    *rate = value as f32;
+                }
             }
-            if a[7] != 0 {
-                rig.target_rate = a[7] as f32;
-            }
-            rig.position_settled = false;
-            rig.target_settled = false;
+            rig.restart_tracking();
         }
         ConfigureCameraFog(h, a) {
             // Configure GX fog: mode 1 selects exponential-squared
@@ -1560,23 +1477,14 @@ impl NativeHost<'_> {
     }
 
     pub(super) fn controller(&mut self, id: i32, slot: u8, name: String) -> &mut BoneAdjustment {
-        self.world.retain_field_model(id);
         let actor = self.world.actors.get_mut(&id).unwrap();
+        actor.retain_field_model();
         let bone = crate::BoneTarget::Name(name);
         let adjustment = actor
             .appearance
             .bone_adjustments
             .entry(slot)
-            .or_insert_with(|| BoneAdjustment {
-                bone: bone.clone(),
-                absolute_rotation: false,
-                angles: [0.; 3],
-                from: [0.; 3],
-                duration_ticks: 1,
-                start_tick: self.world.tick,
-                translation: None,
-                scale: None,
-            });
+            .or_insert_with(|| BoneAdjustment::new(bone.clone(), self.world.tick));
         adjustment.bone = bone;
         adjustment
     }
@@ -1624,76 +1532,227 @@ impl NativeHost<'_> {
         DONE
     }
 
-    fn prepared_particle(&mut self, a: &[i32]) -> Result<Option<i32>, String> {
-        let rising = a[0] == i32::from(ParticleRecipe::RisingLeaf);
-        let recipe_id = if rising {
-            i32::from(ParticleRecipe::FallingLeaf)
-        } else {
-            a[0]
+    /// Both calls share a birth template. The directed form inserts a speed
+    /// before the five trailing parameters and normalizes its velocity.
+    fn create_particle(&mut self, input: &NativeValue, a: &[i32], directed: bool) -> Reply {
+        use crate::effect::{
+            BillboardController, BillboardEffect, Blend, Fade, Flutter, RefractionImage,
+            RefractionPulse, SEAL_STAR_SPRITE, SpriteOrientation,
         };
-        let Some(kind) = self.resources.particles.get(&recipe_id) else {
-            return Ok(None);
-        };
-        require(
-            (0..=0x7fff).contains(&a[1])
-                && (a[12] == 0 || matches!(kind, crate::ParticleKind::Flutter(_))),
-            "particle lifetime/color mode is not implemented",
-        )?;
-        if let crate::ParticleKind::Flutter(recipe) = kind {
-            use crate::effect::{
-                BillboardController, BillboardEffect, Fade, Flutter, SpriteOrientation,
-            };
-            let mut rgba = *recipe
-                .palette
-                .get(a[11] as usize)
-                .ok_or("particle color is not cooked")?;
-            rgba[3] = a[9] as u8;
-            let flutter = Flutter::pending(recipe, rising);
-            let lifetime = a[1] as u32 + 1;
-            return Ok(Some(self.world.emit_billboard(BillboardEffect {
-                recipe: recipe_id.try_into().map_err(|_| "invalid leaf recipe")?,
-                blend: rising.then_some(crate::effect::Blend::Additive),
-                born: self.world.tick + 1,
-                lifetime,
-                position: xyz(a, 2),
-                orientation: SpriteOrientation::World,
-                size: [a[8] as f32, a[8] as f32 / recipe.aspect_ratio],
-                rgba,
-                fade: if a[10] == 0 {
-                    Fade::tail(lifetime)
-                } else {
-                    Fade::Linear(a[10] as f32)
-                },
-                controller: Some(BillboardController::Flutter(flutter)),
-                ..Default::default()
-            })?));
-        }
-        require(a[11] == 0, "particle color is not cooked")?;
-        let handle = self.world.emit_billboard(crate::effect::BillboardEffect {
-            recipe: a[0] as u16,
+        use ParticleRecipe::*;
+        use resonance_content::effect::{self, Particle, sprite};
+        let [size, alpha, rate, palette, parameter] =
+            a[8 + usize::from(directed)..].try_into().unwrap();
+        let mut p = BillboardEffect {
             born: self.world.tick,
-            lifetime: a[1] as u32 + 1,
             position: xyz(a, 2),
             velocity: xyz(a, 5),
-            size: [a[8] as f32; 2],
-            rgba: [255, 255, 255, a[9] as u8],
-            fade: crate::effect::Fade::Linear(a[10] as f32),
+            speed: if directed { (a[8] / 100) as f32 } else { 0. },
+            normalize_velocity: directed,
+            size: [size as f32; 2],
+            rgba: [64, 64, 64, alpha as u8],
+            fade: Fade::Linear(rate as f32),
             ..Default::default()
-        })?;
-        Ok(Some(handle))
+        };
+        // A prepared scalar particle predates effect-object palette and
+        // lifetime conventions. Rising leaves share the falling leaf recipe.
+        let rising = a[0] == i32::from(RisingLeaf);
+        let id = if rising { i32::from(FallingLeaf) } else { a[0] };
+        if !directed
+            && matches!(input, Scalar(_))
+            && let Some(kind) = self.resources.particles.get(&id)
+        {
+            require(
+                (0..=0x7fff).contains(&a[1])
+                    && (parameter == 0 || matches!(kind, crate::ParticleKind::Flutter(_))),
+                "particle lifetime/color mode is not implemented",
+            )?;
+            p.lifetime = a[1] as u32 + 1;
+            if let crate::ParticleKind::Flutter(recipe) = kind {
+                p.rgba = *recipe
+                    .palette
+                    .get(palette as usize)
+                    .ok_or("particle color is not cooked")?;
+                p.rgba[3] = alpha as u8;
+                p.recipe = id.try_into().map_err(|_| "invalid leaf recipe")?;
+                p.blend = rising.then_some(Blend::Additive);
+                p.born += 1;
+                p.velocity = [0.; 3];
+                p.orientation = SpriteOrientation::World;
+                p.size[1] /= recipe.aspect_ratio;
+                if rate == 0 {
+                    p.fade = Fade::tail(p.lifetime);
+                }
+                p.controller = Some(BillboardController::Flutter(Flutter::pending(
+                    recipe, rising,
+                )));
+            } else {
+                require(palette == 0, "particle color is not cooked")?;
+                p.recipe = a[0] as u16;
+                p.rgba[..3].fill(255);
+            }
+            return answer(self.world.effects.emit_billboard(p)?);
+        }
+        let (kind, recipe) = match input {
+            NativeValue::Scalar(id) => (
+                u16::try_from(*id).map_err(|_| "invalid effect recipe")?,
+                None,
+            ),
+            value => {
+                let key = self.resources.key::<Particle>(value)?;
+                let catalogue = self.resources.catalogue::<Particle>()?;
+                let handle = catalogue
+                    .resolve(&key)
+                    .and_then(Particle::handle)
+                    .script()?;
+                (handle, Some(self.resources.entry(&key)?))
+            }
+        };
+        let role = ParticleRecipe::try_from(i32::from(kind)).ok();
+        let spins = matches!(
+            role,
+            Some(
+                SpinningStar
+                    | Streak
+                    | Flame
+                    | TrailGlow
+                    | Burst
+                    | ElectricArc
+                    | SparkleCluster
+                    | StationHalo
+            )
+        );
+        require(
+            (0..effect::FIELD_PALETTE_COLORS as i32).contains(&palette)
+                && (!directed
+                    || parameter == 0
+                    || spins
+                    || matches!(role, Some(WorldGlow | AirRefraction))),
+            "invalid effect palette or parameter",
+        )?;
+        p.recipe = kind;
+        p.texture_phase = 0;
+        p.palette = Some(palette as u16);
+        p.born += 1;
+        p.lifetime = if a[1] as i16 == i16::MAX {
+            u32::MAX
+        } else {
+            u32::from(a[1] as u16) + 1
+        };
+        if rate == 0 {
+            p.fade = Fade::tail(p.lifetime);
+        }
+        if let Some(recipe) = recipe {
+            p.gravity = recipe.gravity;
+            p.angular_velocity[2] = recipe.spin;
+            p.size_delta = recipe.growth;
+            return answer(self.world.effects.emit_billboard(p)?);
+        }
+        let spin = crate::effect::emission::spin(self.world.effect_tick);
+        let rotation = (self.world.effect_tick & 127) as f32;
+        let textures = TextureSlot0.raw()..=TextureSlot7.raw();
+        if spins {
+            p.angular_velocity[2] = parameter as f32;
+        }
+        match role {
+            Some(Glow) => p.angular_velocity[2] = spin,
+            Some(RedGlow) if directed => {
+                p.recipe = Glow.raw();
+                p.blend = Some(Blend::Additive);
+                p.rgba[..3].copy_from_slice(&[255, 10, 10]);
+                p.angular_velocity[2] = spin;
+            }
+            Some(Smoke) => {
+                p.lifetime = p.lifetime.min(effect::SMOKE_UPDATES);
+                p.rotation[2] = rotation;
+                p.angular_velocity[2] = spin;
+            }
+            _ if sprite::COOKING_CLOUDS.contains(&kind) => {
+                p.recipe = Glow.raw();
+                p.uv = Some([0., 0.25, 0.25, 0.5]);
+            }
+            _ if directed && textures.contains(&kind) => {
+                p.recipe = Orb.raw();
+                let slot = (kind - TextureSlot0.raw()) as u8;
+                p.texture = Some(
+                    *self
+                        .world
+                        .effect_textures
+                        .get(&slot)
+                        .ok_or("sprite texture slot is not bound")?,
+                );
+                p.blend = Some(Blend::Alpha);
+                let width = if slot == 7 {
+                    p.controller = Some(BillboardController::TextureStrip {
+                        columns: 8,
+                        ticks: 8,
+                    });
+                    31.
+                } else {
+                    254.
+                };
+                p.uv = Some([0., 0., width / 256., 254. / 256.]);
+            }
+            Some(Streak) => p.size[1] /= 6.,
+            Some(CameraDisc | CameraRing) => p.recipe = WorldGlow.raw(),
+            Some(WorldGlow) => {
+                p.orientation = SpriteOrientation::World;
+                p.angular_velocity[0] = parameter as f32;
+            }
+            Some(Ring) => p.orientation = SpriteOrientation::World,
+            Some(Star) => p.rotation[2] = 45.,
+            Some(SpinningStar) => p.rotation[2] = rotation,
+            Some(FallingSpark) if directed => {
+                let Some(crate::ParticleKind::Flutter(recipe)) =
+                    self.resources.particles.get(&i32::from(FallingLeaf))
+                else {
+                    return Err("falling spark motion recipe is not cooked".into());
+                };
+                // Choose motion after all births have consumed their random inputs.
+                p.recipe = SEAL_STAR_SPRITE;
+                p.orientation = SpriteOrientation::World;
+                p.velocity = [0.; 3];
+                p.controller = Some(BillboardController::Flutter(Flutter::pending(
+                    recipe, false,
+                )));
+            }
+            Some(ImpactFlare) if directed => {
+                p.recipe = SEAL_STAR_SPRITE;
+                p.uv = Some([192., 0., 254., 62.].map(|v| v / 256.));
+            }
+            Some(image @ (AirRefraction | CameraRipple | WorldRipple)) => {
+                let mut pulse = RefractionPulse {
+                    palette: palette as u8,
+                    velocity: p.velocity,
+                    speed: p.speed,
+                    normalize_velocity: directed,
+                    size: p.size[0],
+                    alpha: f32::from(p.rgba[3]),
+                    fade: p.fade,
+                    ..RefractionPulse::ripple(p.position, p.born, p.lifetime)
+                };
+                if image != WorldRipple {
+                    pulse.orientation = SpriteOrientation::Camera;
+                }
+                if image == AirRefraction {
+                    pulse.image = RefractionImage::Air;
+                    pulse.angular_velocity[2] = parameter as f32;
+                }
+                return answer(self.world.effects.emit_refraction(pulse)?);
+            }
+            _ if sprite::name(kind).is_some() => {}
+            _ => return Err("effect recipe is not implemented".into()),
+        }
+        answer(self.world.effects.emit_billboard(p)?)
     }
 
     commands! { register_effects: scalar;
         CreateModelParticle(h, a, args) => {
-            let resource = h.model_argument(&args[0])?;
-            answer(h.world.emit_model_particle(
+            let resource = h.model_argument(&args[0])?.resource;
+            answer(h.world.effects.emit_model_particle(
                 crate::model_particle::ModelParticle::from_native(resource, a),
                 h.world.tick + 1,
             )?)
-        };
-        SetModelParticleProperty(h, a) => {
-            h.world.set_model_particle_property(a[0], a[1], a[2])?;
-            answer(0)
         };
         CreateEffectEmitter(h, a, args) {
             let emitter = crate::emitter::Emitter::from_native(
@@ -1714,7 +1773,7 @@ impl NativeHost<'_> {
                 ) {
                 Actor::empty(position)
             } else {
-                h.instantiate(h.actor_model_argument(&args[4])?, position)?
+                h.instantiate(h.model_argument(&args[4])?, position)?
             };
             // Emitters draw through their particles; model resources supply copies only.
             actor.visible = false;
@@ -1734,217 +1793,11 @@ impl NativeHost<'_> {
                 .effect_textures
                 .insert(a[0] as u8, (resource, a[2] as u8));
         }
-        CreateEffectObject | CreateParticle(h, a, args, op) => {
-            if op == NativeCall::CreateParticle
-                && matches!(args[0], NativeValue::Scalar(_))
-                && let Some(handle) = h.prepared_particle(a)?
-            {
-                return answer(handle);
-            }
-            use crate::effect::{
-                BillboardController, BillboardEffect, Blend, CAMERA_DISC_SPRITE, Fade, Flutter,
-                GLOW_SPRITE, ORB_SPRITE, RING_SPRITE, RefractionImage, RefractionPulse,
-                SEAL_STAR_SPRITE, SPINNING_STAR_SPRITE, STAR_SPRITE, SpriteOrientation,
-                TRAIL_GLOW_SPRITE, WORLD_GLOW_SPRITE,
-            };
-            use resonance_content::effect::{
-                SMOKE_UPDATES,
-                sprite::{
-                    BURST_SPRITE, ELECTRIC_ARC_SPRITE, FLAME_SPRITE, SMOKE_SPRITE,
-                    SPARKLE_CLUSTER_SPRITE, STATION_HALO_SPRITE, STREAK_SPRITE,
-                },
-            };
-            const IMPACT_GLOW: u16 = ParticleRecipe::RedGlow.raw();
-            const AIR_REFRACTION: u16 = ParticleRecipe::AirRefraction.raw();
-            const CAMERA_RIPPLE: u16 = ParticleRecipe::CameraRipple.raw();
-            const WORLD_RIPPLE: u16 = ParticleRecipe::WorldRipple.raw();
-            const BOUND_SPRITES: std::ops::RangeInclusive<u16> =
-                ParticleRecipe::TextureSlot0.raw()..=ParticleRecipe::TextureSlot7.raw();
-            const CAMERA_RING: u16 = ParticleRecipe::CameraRing.raw();
-            const FALLING_SPARK: u16 = ParticleRecipe::FallingSpark.raw();
-            const IMPACT_FLARE: u16 = ParticleRecipe::ImpactFlare.raw();
-            let directed = op == NativeCall::CreateEffectObject;
-            use resonance_content::effect::Particle;
-            let (kind, recipe) = match &args[0] {
-                NativeValue::Scalar(id) => (
-                    u16::try_from(*id).map_err(|_| "invalid effect recipe")?,
-                    None,
-                ),
-                value => {
-                    let key = h.resources.key::<Particle>(value)?;
-                    let catalogue = h.resources.catalogue::<Particle>()?;
-                    let handle = catalogue
-                        .resolve(&key)
-                        .and_then(Particle::handle)
-                        .map_err(|e| e.to_string())?;
-                    (handle, Some(h.resources.entry(&key)?))
-                }
-            };
-            let [size, alpha, fade, palette, parameter] =
-                a[8 + usize::from(directed)..].try_into().unwrap();
-            require(
-                (0..resonance_content::effect::FIELD_PALETTE_COLORS as i32).contains(&palette)
-                    && (!directed
-                        || matches!(
-                            kind,
-                            WORLD_GLOW_SPRITE
-                                | SPINNING_STAR_SPRITE
-                                | AIR_REFRACTION
-                                | FLAME_SPRITE
-                                | TRAIL_GLOW_SPRITE
-                                | BURST_SPRITE
-                                | ELECTRIC_ARC_SPRITE
-                                | SPARKLE_CLUSTER_SPRITE
-                                | STATION_HALO_SPRITE
-                                | STREAK_SPRITE
-                        )
-                        || parameter == 0),
-                "invalid effect palette or parameter",
-            )?;
-            let lifetime = if a[1] as i16 == i16::MAX {
-                u32::MAX
-            } else {
-                u32::from(a[1] as u16) + 1
-            };
-            let velocity = xyz(a, 5);
-            let mut particle = BillboardEffect {
-                recipe: kind,
-                texture_phase: 0,
-                palette: Some(palette as u16),
-                born: h.world.tick + 1,
-                lifetime,
-                position: xyz(a, 2),
-                velocity,
-                speed: if directed { (a[8] / 100) as f32 } else { 0. },
-                normalize_velocity: directed,
-                size: [size as f32; 2],
-                rgba: [64, 64, 64, alpha as u8],
-                fade: if fade == 0 {
-                    Fade::tail(lifetime)
-                } else {
-                    Fade::Linear(fade as f32)
-                },
-                ..Default::default()
-            };
-            let spin = if h.world.effect_tick & 1 == 0 {
-                -3.
-            } else {
-                3.
-            };
-            if let Some(recipe) = recipe {
-                particle.gravity = recipe.gravity;
-                particle.angular_velocity[2] = recipe.spin;
-                particle.size_delta = recipe.growth;
-                return answer(h.world.emit_billboard(particle)?);
-            }
-            match kind {
-                GLOW_SPRITE => particle.angular_velocity[2] = spin,
-                IMPACT_GLOW if directed => {
-                    particle.recipe = GLOW_SPRITE;
-                    particle.blend = Some(Blend::Additive);
-                    particle.rgba[..3].copy_from_slice(&[255, 10, 10]);
-                    particle.angular_velocity[2] = spin;
-                }
-                SMOKE_SPRITE => {
-                    particle.lifetime = lifetime.min(SMOKE_UPDATES);
-                    particle.rotation[2] = (h.world.effect_tick & 127) as f32;
-                    particle.angular_velocity[2] = spin;
-                }
-                _ if resonance_content::effect::sprite::COOKING_CLOUDS.contains(&kind) => {
-                    particle.recipe = GLOW_SPRITE;
-                    particle.uv = Some([0., 0.25, 0.25, 0.5]);
-                }
-                _ if directed && BOUND_SPRITES.contains(&kind) => {
-                    particle.recipe = ORB_SPRITE;
-                    let slot = (kind - ParticleRecipe::TextureSlot0.raw()) as u8;
-                    particle.texture = Some(
-                        *h.world
-                            .effect_textures
-                            .get(&slot)
-                            .ok_or("sprite texture slot is not bound")?,
-                    );
-                    particle.blend = Some(Blend::Alpha);
-                    particle.uv = Some([0., 0., 254. / 256., 254. / 256.]);
-                    if slot == 7 {
-                        particle.uv = Some([0., 0., 31. / 256., 254. / 256.]);
-                        particle.controller = Some(BillboardController::TextureStrip {
-                            columns: 8,
-                            ticks: 8,
-                        });
-                    }
-                }
-                STREAK_SPRITE => {
-                    particle.size[1] /= 6.;
-                    particle.angular_velocity[2] = parameter as f32;
-                }
-                FLAME_SPRITE
-                | TRAIL_GLOW_SPRITE
-                | BURST_SPRITE
-                | ELECTRIC_ARC_SPRITE
-                | SPARKLE_CLUSTER_SPRITE
-                | STATION_HALO_SPRITE => {
-                    particle.angular_velocity[2] = parameter as f32;
-                }
-                CAMERA_DISC_SPRITE | CAMERA_RING => particle.recipe = WORLD_GLOW_SPRITE,
-                WORLD_GLOW_SPRITE => {
-                    particle.orientation = SpriteOrientation::World;
-                    particle.angular_velocity[0] = parameter as f32;
-                }
-                RING_SPRITE => particle.orientation = SpriteOrientation::World,
-                STAR_SPRITE => particle.rotation[2] = 45.,
-                SPINNING_STAR_SPRITE => {
-                    particle.rotation[2] = (h.world.effect_tick & 127) as f32;
-                    particle.angular_velocity[2] = parameter as f32;
-                }
-                FALLING_SPARK if directed => {
-                    let Some(crate::ParticleKind::Flutter(recipe)) = h
-                        .resources
-                        .particles
-                        .get(&i32::from(ParticleRecipe::FallingLeaf))
-                    else {
-                        return Err("falling spark motion recipe is not cooked".into());
-                    };
-                    // Choose the motion on its first update, after all births
-                    // in this script update have consumed their own randomness.
-                    let flutter = Flutter::pending(recipe, false);
-                    particle.recipe = SEAL_STAR_SPRITE;
-                    particle.orientation = SpriteOrientation::World;
-                    particle.rotation = [0.; 3];
-                    particle.velocity = [0.; 3];
-                    particle.controller = Some(BillboardController::Flutter(flutter));
-                }
-                IMPACT_FLARE if directed => {
-                    particle.recipe = SEAL_STAR_SPRITE;
-                    particle.uv = Some([192., 0., 254., 62.].map(|v| v / 256.));
-                }
-                AIR_REFRACTION | CAMERA_RIPPLE | WORLD_RIPPLE => {
-                    let mut pulse = RefractionPulse {
-                        palette: palette as u8,
-                        rotation_order: particle.rotation_order,
-                        velocity: particle.velocity,
-                        speed: particle.speed,
-                        normalize_velocity: particle.normalize_velocity,
-                        size: size as f32,
-                        alpha: alpha as u8 as f32,
-                        fade: particle.fade,
-                        ..RefractionPulse::ripple(particle.position, particle.born, lifetime)
-                    };
-                    if kind != WORLD_RIPPLE {
-                        pulse.orientation = SpriteOrientation::Camera;
-                    }
-                    if kind == AIR_REFRACTION {
-                        pulse.image = RefractionImage::Air;
-                        pulse.angular_velocity[2] = parameter as f32;
-                    }
-                    return answer(h.world.emit_refraction(pulse)?);
-                }
-                _ if resonance_content::effect::sprite::name(kind).is_some() => {}
-                _ => return Err("effect recipe is not implemented".into()),
-            }
-            answer(h.world.emit_billboard(particle)?)
-        };
-        SetEffectProperty(h, a) => {
-            h.world.set_effect_property(a[0], a[1], a[2])?;
+        CreateEffectObject | CreateParticle(h, a, args, op) =>
+            h.create_particle(&args[0], a, op == NativeCall::CreateEffectObject);
+        SetEffectProperty | SetModelParticleProperty(h, a, _, op) => {
+            let model = op == NativeCall::SetModelParticleProperty;
+            h.world.effects.set_particle_property(h.world.tick, model, a[0], a[1], a[2])?;
             answer(0)
         };
     }
@@ -2049,16 +1902,11 @@ impl CameraRig {
             PositionRate | TargetRate => {
                 // Rates are global. A native write returns the entry template's
                 // previous rate if staged, but reads always see the global rate.
+                let entry = self.entry.as_ref();
                 let (rate, staged) = if prop == PositionRate {
-                    (
-                        &mut self.position_rate,
-                        self.entry.as_ref().map(|e| e.position_rate),
-                    )
+                    (&mut self.position_rate, entry.map(|e| e.position_rate))
                 } else {
-                    (
-                        &mut self.target_rate,
-                        self.entry.as_ref().map(|e| e.target_rate),
-                    )
+                    (&mut self.target_rate, entry.map(|e| e.target_rate))
                 };
                 let previous = exchange(rate, write.map(|v| (v as f32).max(1.)));
                 answer(write.and(staged).unwrap_or(previous) as i32)

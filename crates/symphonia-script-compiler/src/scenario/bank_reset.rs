@@ -12,7 +12,7 @@ pub(super) struct Slot {
 
 pub(super) fn analyze(
     analysis: &Analysis,
-    labels: &BTreeMap<usize, String>,
+    labels: &super::Labels,
     definitions: &Definitions,
 ) -> BTreeMap<u32, Slot> {
     let mut result = BTreeMap::new();

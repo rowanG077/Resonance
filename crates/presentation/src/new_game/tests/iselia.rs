@@ -1,11 +1,13 @@
 //! Exercise the real classroom start and the registry route through Iselia.
 use super::*;
+use crate::field_events::{Target as Action, prompt};
 use crate::loading::FieldPending;
-use std::time::Instant;
+use crate::test_support::TestApp;
+use resonance_content::observe;
 
 fn classroom(root: &Path, library: &Library) -> Result<Session> {
     let classroom = library.native_key(340)?;
-    let session = Session::start(library)?;
+    let session = Session::start(library, None)?;
     assert_shared_definitions(&session);
     let mut app = App::new();
     let mut resident = Resident::default();
@@ -16,22 +18,16 @@ fn classroom(root: &Path, library: &Library) -> Result<Session> {
         .insert_resource(resident)
         .add_systems(Update, transition);
     for tick in 0..3000 {
-        if app.world().resource::<Session>().field_key() == Some(&classroom) {
+        if app.read_resource::<Session>().field_key() == Some(&classroom) {
             break;
         }
         if !app.world().contains_resource::<FieldPending>() {
-            app.world_mut()
-                .resource_mut::<Session>()
+            app.edit_resource::<Session>()
                 .field_mut()
                 .step(advance_story(tick))?;
         }
         app.update();
-        let began = Instant::now();
-        while app.world().contains_resource::<FieldPending>() {
-            ensure!(began.elapsed().as_secs() < 30, "field preparation stalled");
-            app.update();
-            std::thread::yield_now();
-        }
+        app.wait_for::<FieldPending>(false, App::update);
     }
     let mut session = app.world_mut().remove_resource::<Session>().unwrap();
     assert_eq!(session.field_key(), Some(&classroom));
@@ -59,8 +55,7 @@ fn check_menu_pause(field: &mut FieldSession, before: &FieldCheckpoint) -> Resul
     let paused = field.events.tick();
     for _ in 0..30 {
         field.step(direction([1., 0.]))?;
-        assert_eq!(field.events.tick(), paused);
-        assert!(field.checkpoint().is_err());
+        observe!(field.events.tick() => paused, field.checkpoint().is_err());
     }
     field.step(press(Button::Cancel))?;
     let mut menu_updates = 1 + 30 + 1; // Open, thirty movements and Cancel.
@@ -135,10 +130,9 @@ fn check_reload(session: &mut Session, checkpoint: &FieldCheckpoint) -> Result<(
         "the doorway scene must reject loading while it owns control: {error:#}"
     );
     let after = session.field().checkpoint()?;
-    assert_eq!(after.position, checkpoint.position);
-    assert_eq!(
-        after.progress.script_globals,
-        checkpoint.progress.script_globals
+    observe!(
+        after.position => checkpoint.position,
+        after.progress.script_globals => checkpoint.progress.script_globals,
     );
     Ok(())
 }
@@ -173,8 +167,7 @@ fn memory_circle(session: &mut Session) -> Result<()> {
     let saved = field.checkpoint()?;
     assert!(saved.progress.event_flags.contains(&0x208));
     session.reload(saved.clone())?;
-    let mut cold =
-        Session::load_prepared(session.field_package().clone(), Some(saved.clone()), None)?;
+    let mut cold = Session::load_prepared(session.field_package().clone(), Some(&saved), None)?;
     for field in [session.field_mut(), cold.field_mut()] {
         let published = field.checkpoint()?;
         assert_checkpoint(&published, &saved)?;
@@ -190,7 +183,7 @@ fn memory_circle(session: &mut Session) -> Result<()> {
             continued.progress.random_state != published.progress.random_state,
         );
     }
-    let dialogue = &session.events().world.dialogue;
+    let dialogue = &session.events.world.dialogue;
     assert!(dialogue.values().all(|d| !d.operation.is_pending()));
     Ok(())
 }
@@ -208,15 +201,13 @@ impl Observed {
     }
 
     fn input(&mut self, field: &FieldSession, choice: u8, tick: u32) -> FieldInput {
-        let mut ready = false;
         for page in field.dialogue.values().filter(|p| !p.closed) {
             self.pages.insert(page.current().text());
-            ready |= !page.persistent && page.fully_revealed() && page.voice_finished();
         }
-        if let Some(shop) = &field.shop {
+        if let Some(shop) = field.shop() {
             self.shops.insert(shop.id.clone());
         }
-        let mut input = FieldInput::default();
+        let mut vertical = 0.;
         for pending in field
             .events
             .world
@@ -228,24 +219,13 @@ impl Observed {
             let selected = lines.selected_line - lines.first_line;
             assert!(choice <= lines.last_line - lines.first_line);
             self.choices.insert(pending.operation.id(), selected);
-            input.direction[1] = match selected.cmp(&choice) {
+            vertical = match selected.cmp(&choice) {
                 std::cmp::Ordering::Less => -1.,
                 std::cmp::Ordering::Greater => 1.,
                 std::cmp::Ordering::Equal => 0.,
             };
-            ready = true;
         }
-        if tick % 30 != 10 {
-            return default();
-        }
-        let in_menu = field.menu_is_open();
-        input.pressed_buttons = Buttons::default()
-            .with(
-                Button::Accept,
-                !in_menu && input.direction == [0., 0.] && ready,
-            )
-            .with(Button::Cancel, in_menu);
-        input
+        prompt(field, tick, vertical)
     }
 }
 
@@ -271,10 +251,6 @@ struct Route {
     visited: BTreeSet<FieldKey>,
 }
 
-enum Action {
-    Trigger(u32, bool),
-    Interact(i32),
-}
 enum Goal {
     Story(i32),
     Choice(u8),
@@ -284,16 +260,10 @@ impl Route {
     fn visit(&mut self, action: Action, map: u32, goal: Goal) -> Result<Observed> {
         let session = &mut self.session;
         let expected = self.library.native_key(map)?;
-        let events = session.events_mut();
-        match action {
-            Action::Trigger(key, confirmed) => {
-                ensure!(events.trigger(key, confirmed)?, "trigger {key} unavailable")
-            }
-            Action::Interact(id) => ensure!(events.interact(id)?, "actor {id} unavailable"),
-        }
+        action.start(session.field_mut())?;
         let mut observed = Observed::default();
         for tick in 0..20_000 {
-            if let Some(request) = &session.events().world.field_transition {
+            if let Some(request) = &session.events.world.field_transition {
                 let entrance = matches!(goal, Goal::Choice(_))
                     && session.field_key() == Some(&self.library.native_key(332)?)
                     && request.map == self.library.native_key(331)?;
@@ -329,12 +299,12 @@ impl Route {
             "field {} stalled en route to {map}, story {:?}, waits {:?}",
             session.scene_name(),
             session.field().story_progress(),
-            session.events().pending_operations()
+            session.events.pending_operations()
         )
     }
 
     fn hop(&mut self, key: u32, confirmed: bool, map: u32) -> Result<Observed> {
-        self.visit(Action::Trigger(key, confirmed), map, Goal::Choice(0))
+        self.visit(Action::Trigger { key, confirmed }, map, Goal::Choice(0))
             .with_context(|| format!("trigger {key} to field {map}"))
     }
 
@@ -351,9 +321,9 @@ impl Route {
         let classroom = library.native_key(340)?;
         let package = capture_field(&library, &classroom, &mut cache)?;
         let mut field = package.enter(FieldEntry {
-            persistent: story_progress(&package.data, 1000)?,
+            persistent: story_progress(&package.menu.session, 1000)?,
             position: [-52., -619., 0.],
-            available_fields: package.files.catalogue()?.clone(),
+            available_fields: package.menu.files.catalogue()?.clone(),
             ..default()
         })?;
         for _ in 0..1000 {
@@ -362,7 +332,7 @@ impl Route {
                 break;
             }
         }
-        let session = Session::load_prepared(Arc::new(package), Some(field.checkpoint()?), None)?;
+        let session = Session::load_prepared(Arc::new(package), Some(&field.checkpoint()?), None)?;
         Ok(Self {
             library,
             session,
@@ -385,13 +355,20 @@ impl Route {
                 + 3;
             (key, count)
         });
-        let observed = self.visit(Action::Trigger(2003, true), 338, Goal::Choice(choice))?;
+        let observed = self.visit(
+            Action::Trigger {
+                key: 2003,
+                confirmed: true,
+            },
+            338,
+            Goal::Choice(choice),
+        )?;
         observe!(
             observed.choices.into_values().collect::<Vec<_>>() => [choice],
-            self.session.events().world.event_flags.contains(&275),
+            self.session.events.world.event_flags.contains(&275),
         );
         let check_items = |session: &Session| {
-            let party = session.events().world.party.as_ref().unwrap();
+            let party = session.events.world.party.as_ref().unwrap();
             for (id, count) in &expected {
                 assert_eq!(party.items[id], *count, "choice {choice}, item {id}");
             }
@@ -422,14 +399,14 @@ scenarios! {
         {
             r.hop(2001, true, 333)?;
             // No camera template. The shop script relies on the standard shoulder-height offset.
-            let camera = r.session.events().world.field_camera.as_ref().unwrap();
+            let camera = r.session.events.world.field_camera.as_ref().unwrap();
             assert_camera(r.session.field(), [-212., -845., 136.5519, -212., 551., 38.892956]);
         } => [camera.current().offset => [0., 0., 87.]];
-        { let shop = r.visit(Action::Interact(501), 333, Goal::Choice(0))?; } => [
-            shop.shops => [native_key(&r.library, 1)?].into(), r.session.field().player_has_control(),
+        { let shop = r.visit(Action::Actor(501), 333, Goal::Choice(0))?; } => [
+            shop.shops => [native_key(r.session.events.resources(), 1)?].into(), r.session.field().player_has_control(),
         ];
         { r.path(&[(1000, true, 330), (2003, true, 338)])?; } => [
-            r.visit(Action::Interact(202), 338, Goal::Choice(0))?.locked(),
+            r.visit(Action::Actor(202), 338, Goal::Choice(0))?.locked(),
         ];
         { r.path(&[(1000, true, 330), (1001, false, 331)])?; } => [r.hop(1003, true, 331)?.locked()];
         {
@@ -481,13 +458,13 @@ fn checkpoint_restarts_live_session_and_rejects_invalid_loads_atomically() -> Re
         assert!(loaded.pending_movie.is_none());
         Ok(())
     };
-    let package = FieldPackage::prepare(&root, &checkpoint.field, &mut Cache::default(), || false)?;
+    let package = FieldPackage::prepare(&root, &checkpoint.field, &mut Cache::default())?;
     let (_, crate::saves::SceneCheckpoint::Field(saved)) =
         resonance_formats::save::decode(&bytes)?.into_parts()
     else {
         panic!("expected field save")
     };
-    let cold = Session::load_prepared(Arc::new(package), Some(saved), None)?;
+    let cold = Session::load_prepared(Arc::new(package), Some(&saved), None)?;
     assert_restored(&cold)?;
     session.replace_loaded(cold);
     assert_restored(&session)?;
@@ -506,14 +483,14 @@ fn checkpoint_restarts_live_session_and_rejects_invalid_loads_atomically() -> Re
         (1011, true, 340, 2500),
     ] {
         route
-            .visit(Action::Trigger(key, confirmed), map, Goal::Story(story))
+            .visit(Action::Trigger { key, confirmed }, map, Goal::Story(story))
             .with_context(|| format!("trigger {key} to field {map}, story {story}"))?;
         let session = &mut route.session;
         let parts = &session.field_assets().parts;
         for (actor, section) in [(999996, 0), (999997, 10), (999980, 12), (999998, 2)] {
             if parts.iter().any(|part| u32::from(part.resource) == section) {
                 assert_eq!(
-                    session.events().world.actors[&actor].resource,
+                    session.events.world.actors[&actor].resource,
                     Some(resonance_content::field::SCENERY_RESOURCE_BASE + section)
                 );
             }

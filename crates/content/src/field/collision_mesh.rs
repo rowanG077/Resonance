@@ -60,23 +60,17 @@ impl Properties {
             | (u32::from(self.no_block_support) * NO_BLOCK_SUPPORT)
             | (u32::from(self.sliding) * super::SLIDING_SURFACE);
         if self.role == Role::Lighting {
-            ensure!(
-                self.light < 32 && flags == 0,
-                "lighting mesh needs a light from 0 to 31, without collision flags"
-            );
-            ensure!(
-                self.attributes & 31 == 0,
-                "use light instead of the low five attribute bits"
-            );
+            requirements! {
+                "lighting mesh needs a light from 0 to 31, without collision flags" =>
+                    self.light < 32, flags == 0;
+                "use light instead of the low five attribute bits" => self.attributes & 31 == 0;
+            }
         } else {
-            ensure!(
-                self.light == 0,
-                "only lighting meshes select a character light"
-            );
-            ensure!(
-                self.attributes & FLAGS == 0,
-                "use named collision flags instead of their attribute bits"
-            );
+            requirements! {
+                "only lighting meshes select a character light" => self.light == 0;
+                "use named collision flags instead of their attribute bits" =>
+                    self.attributes & FLAGS == 0;
+            }
         }
         Ok(self.attributes | self.light | flags)
     }

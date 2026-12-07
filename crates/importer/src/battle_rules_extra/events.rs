@@ -4,7 +4,7 @@ use crate::{
     battle_event_media, battle_event_scripts, battle_party_mappings, model,
     prelude::*,
     resources::Resources,
-    script::{self, Script, select},
+    script::{self, Script},
 };
 use resonance_content::{
     AppearanceTextures, AtlasChannel, SceneClip,
@@ -12,12 +12,9 @@ use resonance_content::{
     battle_audio::Selection,
     battle_event::document::{Actor, ActorSource},
     battle_model::document::PartyDefinition,
-    field_audio::document as audio,
     model_preview::{self, ModelPreview},
-    resources::Key,
 };
 use symphonia_constants::{BattleEventId, MonsterId, PartyCharacterId};
-use symphonia_script::NativeCall;
 
 fn clip(
     source: &Source,
@@ -120,36 +117,17 @@ fn soldier(source: &Source, library: &Path, resources: &Resources) -> Result<Act
     })
 }
 
-fn selected_keys<T: Resource>(
-    library: &Path,
-    path: &str,
-    requested: impl IntoIterator<Item = Option<i32>>,
-) -> Result<BTreeSet<Key<T>>> {
-    let bindings: NativeBindings<T> = library.load(path)?;
-    let available = bindings.iter().map(|(id, _)| id).collect();
-    read_table(select(requested, &available)?, |id| {
-        bindings.target(id).cloned()
-    })
-}
-
 fn audio(source: &Source, library: &Path, script: &Script) -> Result<Selection> {
-    let mut sounds = BTreeSet::new();
-    let dynamic = script.effects(&mut sounds)?;
-    let effects = crate::audio_effects::bind_unused(source, library, sounds.iter().copied())?;
-    if dynamic {
-        sounds.extend(effects.iter().map(|(id, _)| id));
-    }
-    let mut requested = script.arguments(NativeCall::PlayVoice, 0)?;
-    requested.extend(&script.voices);
+    let mut media = script.media()?;
+    media.voices.extend(&script.voices);
+    let bindings =
+        crate::audio_fields::Recordings::read(source, library, media.effects.iter().copied())?;
+    let selected = bindings.scene(media, None)?;
     Ok(Selection {
-        sounds: read_table(sounds, |id| effects.target(id).cloned())?,
+        sounds: selected.effects,
         streams: BTreeSet::new(),
-        voices: selected_keys(library, audio::SPEECH, requested)?,
-        music: selected_keys(
-            library,
-            audio::MUSIC,
-            script.arguments(NativeCall::AudioCommand, 0)?,
-        )?,
+        voices: selected.speech,
+        music: selected.music,
     })
 }
 

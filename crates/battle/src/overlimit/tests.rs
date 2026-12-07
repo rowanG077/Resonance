@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::scenario::Step::Pause;
 use crate::{
     Actor, ActorAvailability, BattleClock, PreparedBattle,
     tests::{actor, actor_with_collider, assert_cue, scenario::Step::Tick},
@@ -77,7 +78,7 @@ fn activation_finishes_the_update_then_holds_every_actor_until_expiry() -> Resul
     assert!(!entered.actors[1].overlimit.is_active()); // One active member per side.
     assert!(entered.actors[2].overlimit.is_active()); // Both sides finish the update.
     let duration = battle.timed_hold_remaining().expect("entered hold");
-    let menu = battle.step_paused()?;
+    let menu = battle.play(Pause)?;
     assert_eq!(menu.clock, BattleClock::Held);
     assert_eq!(battle.timed_hold_remaining(), Some(duration));
     for _ in 0..duration {

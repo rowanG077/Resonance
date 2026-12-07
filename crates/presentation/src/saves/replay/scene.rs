@@ -1,6 +1,7 @@
 //! Observe real application owners after a fatal field has been retired.
 use super::*;
 use crate::saves::{menu, title};
+use resonance_content::requirements;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -29,10 +30,9 @@ struct Owners {
 
 impl Owners {
     fn phase(self) -> Result<Phase> {
-        ensure!(
+        requirements!("recording lost a retained field session" =>
             self.session.is_some()
-                || !self.battle && !self.field_loading && self.game_over_loading != Some(false),
-            "recording lost a retained field session"
+                || !self.battle && !self.field_loading && self.game_over_loading != Some(false)
         );
         if self.starting || self.field_loading {
             return Ok(Phase::Loading);
@@ -40,9 +40,8 @@ impl Owners {
         if self.load {
             return Ok(Phase::Load);
         }
-        ensure!(
-            self.game_over_loading != Some(true),
-            "Game Over load lost its destination owner"
+        requirements!("Game Over load lost its destination owner" =>
+            self.game_over_loading != Some(true)
         );
         if self.game_over_loading.is_some() {
             return Ok(Phase::GameOver);
@@ -152,7 +151,7 @@ pub(super) fn ready(world: &mut World, phase: Phase) -> bool {
                 && world.get_resource::<new_game::Session>().is_some_and(|s| {
                     (!s.is_field() || s.ready_for_field)
                         && s.audio.is_none()
-                        && s.events().world.field_transition.is_none()
+                        && s.events.world.field_transition.is_none()
                         && s.menu()
                             .is_none_or(|m| !m.busy && !m.visible_slots_pending())
                 })
@@ -211,7 +210,7 @@ pub(crate) fn diagnostic(world: &World) -> Result<serde_json::Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::new_game::tests::scenarios::{observe, scenarios};
+    use crate::test_support::{observe, scenarios};
 
     #[test]
     fn retired_field_requires_an_actual_destination_owner() -> Result<()> {

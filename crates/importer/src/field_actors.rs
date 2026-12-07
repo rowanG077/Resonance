@@ -2,115 +2,87 @@
 use crate::prelude::*;
 use crate::{
     actor_model,
-    animation::{Animation, Clips},
+    animation::{Animation, Binding, Clips},
     field_core::Field,
-    field_extra::{self, FieldActors, Scenery},
-    field_models::Models,
-    model,
+    field_extra,
+    field_models::{Models, Selections},
+    field_scene::{self, Scenery},
 };
-use resonance_content::{
-    animation::Skeleton,
-    appearance::costume_resource,
-    field::{
-        LOCAL_MODEL_RESOURCES, STANDALONE_MODEL_RESOURCE_BASE,
-        document::{self, Actor, Actors, AnimationBinding, ModelBinding, ModelKey, ModelMappings},
-    },
+use resonance_content::field::{
+    COLETTE_WINGS_RESOURCE, LOCAL_MODEL_RESOURCES,
+    document::{AnimationBinding, ModelKey, model_selector},
 };
+use std::collections::btree_map::Entry;
 use symphonia_constants::FieldAnimationId;
 use symphonia_constants::{FIRST_SHARED_FIELD_RESOURCE, FieldModelId};
 use symphonia_script::{NativeCall, Op, Program, scenario};
 
 const DIRK_MOTIONS: std::ops::RangeInclusive<u32> = 68368..=68375;
 
-pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-    models: &mut Models,
-    fields: &[Field],
-) -> Result<()> {
-    let mut motions = BTreeMap::<String, BTreeMap<String, String>>::new();
+pub(crate) fn cook(source: &Source, library: &Path, models: &mut Models) -> Result<Vec<Field>> {
     let mut pending = BTreeSet::new();
-    let mut rigs = EventRigs::new(source, library);
-    let mut shared = Selections::new();
-    let mut party = Selections::new();
-    for character in 1..=9 {
-        party.extend(costumes(source, &models.mappings, character)?);
-    }
-    let services = crate::field_services::cook(source, library, &models.names)?;
+    let mut clips = EventClips::default();
+    let mut shared = BTreeMap::<u32, (ModelKey, String)>::new();
+    let services = crate::field_services::cook(models)?;
     let mut animations = BTreeMap::new();
-    let mut scenery = Scenery::default();
-    let mut documents = Vec::new();
-    for field in fields {
-        let id = field.id;
-        let root = field.key.as_str();
-        eprintln!("  Field actors: {root} ({id})");
+    let mut scenery_bindings = 0;
+    let mut retained_banks = 0;
+    let mut fields = Vec::new();
+    for (id, key) in crate::field_directory::bindings(library)?.iter() {
+        let root = key.as_str();
+        eprintln!("  Field: {root} ({id})");
         let bytes = crate::field_directory::archive(source, id)?;
         let package = Package::parse(bytes.as_ref())?;
-        let mut actors = Actors::default();
-        actors.models.push(ModelBinding::Group {
-            group: "party".into(),
-        });
-        let mut selections = party.clone();
+        let mut field = crate::field_core::prepare(source, library, id, key, &package)
+            .with_context(|| format!("field {id} scenario and collision"))?;
+        let mut selections = models.party.clone();
         let mut local = BTreeMap::new();
+        let mut retained = None;
         if let Some(name) = package.reference(7)? {
-            if name.to_ascii_lowercase().ends_with(".pac") {
-                local.extend(bank_entries(source, name)?);
-            } else if !name.to_ascii_lowercase().ends_with(".bin")
-                && source.package(name)?.len() > 1
-            {
-                pending.insert(name.to_owned());
+            let bank = source.package(name)?;
+            if bank.len() > 1 {
+                if extension(name, "pac") {
+                    local = bank_entries(source, &bank)?;
+                } else if extension(name, "bin") {
+                    retained = Some(bank);
+                } else {
+                    pending.insert(name.to_owned());
+                }
             }
         }
-        let retained = local
-            .iter()
-            .filter(|(_, name)| name.to_ascii_lowercase().ends_with(".bin"))
-            .map(|(&id, name)| (id, name.clone()))
-            .collect();
-        for member in package.references(16) {
-            let (slot, name) = member?;
-            if !name.to_ascii_lowercase().ends_with(".cam") {
-                local.insert(
-                    LOCAL_MODEL_RESOURCES.start + (slot - 16) as u32,
-                    name.to_owned(),
-                );
+        for (&resource, name) in &local {
+            if extension(name, "bin") {
+                field.retained.push((resource, name.clone()));
+            }
+            if resource < FIRST_SHARED_FIELD_RESOURCE {
+                field.actors.local_resources.insert(resource);
             }
         }
-        let local_ids = local.keys().copied().collect::<BTreeSet<_>>();
+        let mut scenery = field_scene::cook(models, &field, &package, &mut local)
+            .with_context(|| format!("field {id} scenery and cameras"))?;
+        let actors = &mut field.actors;
         // The scenery pass owns caller-textured geometry. Keep its selector
         // local so script declarations don't search the global directory.
-        if crate::field_scene::caller_textured_model(id, 16) {
-            local.remove(&LOCAL_MODEL_RESOURCES.start);
+        let local_ids = local.keys().copied().collect::<BTreeSet<_>>();
+        for geometry in &scenery.scene.unbound_geometry {
+            local.remove(&geometry.resource);
         }
-        actors.local_resources.extend(
-            local_ids
-                .iter()
-                .copied()
-                .filter(|id| *id < FIRST_SHARED_FIELD_RESOURCE),
-        );
-        actors.dynamic_resources = field.dynamic;
         for &resource in &field.declared {
             if local_ids.contains(&resource) {
                 continue;
             }
-            if resource < FIRST_SHARED_FIELD_RESOURCE {
-                if let Some(key) = models.standalone.find(resource) {
-                    let source_name = models.resources.loaded(resource)?.to_owned();
-                    selections.insert(
-                        STANDALONE_MODEL_RESOURCE_BASE | resource,
-                        (key.clone(), source_name),
-                    );
-                    continue;
-                }
-            } else if let Some(key) = models.mappings.find(resource)
-                && resource != resonance_content::field::COLETTE_WINGS_RESOURCE
+            let selector = model_selector(resource);
+            if resource != COLETTE_WINGS_RESOURCE
+                && let Some(key) = models.mappings.find(selector)
             {
-                selections.insert(
-                    resource,
-                    (key.clone(), models.resources.loaded(resource)?.to_owned()),
-                );
+                models.resources.loaded(resource)?;
+                selections.insert(selector, key.clone());
                 continue;
-            } else if let Some(selection) = shared.get(&resource) {
-                selections.insert(resource, selection.clone());
+            }
+            if resource >= FIRST_SHARED_FIELD_RESOURCE
+                && let Some(selection) = shared.get(&resource)
+            {
+                selections.insert(resource, selection.0.clone());
                 continue;
             }
             match models.resources.loaded(resource) {
@@ -124,18 +96,14 @@ pub(crate) fn cook(
         }
         let mut banks = BTreeMap::new();
         for (resource, source_name) in local {
-            let extension = source_name
-                .rsplit_once('.')
-                .map(|(_, e)| e.to_ascii_lowercase())
-                .unwrap_or_default();
-            if extension == "toanmb" {
-                banks.insert(resource, source_name);
+            if extension(&source_name, "toanmb") {
+                banks.insert(resource, (source_name, true));
                 continue;
             }
-            if matches!(extension.as_str(), "totexb_d" | "cam") {
+            if extension(&source_name, "totexb_d") || extension(&source_name, "cam") {
                 continue;
             }
-            if extension == "pac" {
+            if extension(&source_name, "pac") {
                 let package = source.package(&source_name)?;
                 if package.len() == 4 {
                     continue;
@@ -144,7 +112,7 @@ pub(crate) fn cook(
                     pending.insert(source_name);
                     continue;
                 }
-            } else if extension != "tomdlb_d" {
+            } else if !extension(&source_name, "tomdlb_d") {
                 pending.insert(source_name);
                 continue;
             }
@@ -155,7 +123,7 @@ pub(crate) fn cook(
                 ModelKey::new(format!("models/field/{root}/unidentified-{index}"))?
             } else if let Some((key, previous)) = shared.get(&resource) {
                 if previous.eq_ignore_ascii_case(&source_name) {
-                    selections.insert(resource, (key.clone(), source_name));
+                    selections.insert(resource, key.clone());
                     continue;
                 }
                 ModelKey::new(format!("models/field/{root}/model-{resource}"))?
@@ -173,78 +141,68 @@ pub(crate) fn cook(
                 actor_model::Origin::Shared
             };
             models
-                .publish(&source_name, resource, &key, origin)
+                .publish(&source_name, resource, &key, |writer| {
+                    writer.actor(&source_name, origin)
+                })
                 .with_context(|| format!("field {id} actor {resource:#x}: {source_name}"))?;
-            selections.insert(resource, (key, source_name));
+            selections.insert(resource, key);
         }
-        let mut native = Vec::new();
-        for (&resource, (key, _)) in &selections {
-            if party.contains_key(&resource) {
-                continue;
+        for (&resource, key) in &selections {
+            if !models.party.contains_key(&resource) {
+                actors.bind_model(resource, key.clone())?;
             }
-            native.push((resource, key.clone()));
-            actors.models.push(ModelBinding::Local(Actor {
-                model: key.clone(),
-                hidden_geometry: None,
-            }));
         }
         for &id in &field.services {
-            let model = models.names.target(id)?.clone();
-            actors.models.push(ModelBinding::Shared(model.clone()));
-            native.push((id, model));
+            actors.bind_model(id, models.names.target(id)?.clone())?;
         }
-        actors.native_models = ModelMappings::new(native)?;
-        let scenery_banks = banks.clone();
-        if id == 552 && field.dynamic {
+        // Retained curves win on actors, but scenery controllers replace
+        // earlier selections on the same event slot.
+        if let Some(bank) = retained {
+            retained_banks += field_extra::motions(models, root, &bank, actors, &mut scenery)?;
+        }
+        if id == 552 && actors.dynamic_resources {
             // _test04's menu resolves d_ANM400–407 through i32[0x0A68][1].
             for resource in DIRK_MOTIONS {
                 let name = models.resources.loaded(resource)?;
-                banks.entry(resource).or_insert_with(|| name.to_owned());
+                banks
+                    .entry(resource)
+                    .or_insert_with(|| (name.to_owned(), false));
             }
         }
-        for (resource, name) in banks {
-            let bank = name.to_ascii_lowercase();
-            if !animations.contains_key(&bank) {
-                let Some(bytes) = source.read(&name)? else {
-                    pending.insert(name);
-                    continue;
-                };
-                animations.insert(bank.clone(), Animation::read(&bytes)?);
-            }
-            let bindings = rigs.bind(
-                &selections,
-                &animations[&bank],
-                resource,
-                Some(field),
-                motions.entry(bank).or_default(),
-            )?;
+        for (resource, (name, applies_to_scenery)) in banks {
+            let motion = match animations.entry(name.to_ascii_lowercase()) {
+                Entry::Occupied(bank) => bank.into_mut(),
+                Entry::Vacant(slot) => {
+                    let Some(bytes) = source.read(&name)? else {
+                        pending.insert(name);
+                        continue;
+                    };
+                    slot.insert(EventMotion::read(&bytes)?)
+                }
+            };
+            let bindings = clips.bind(models, &selections, motion, resource, Some((id, root)))?;
             if !bindings.is_empty() {
-                actors.local_animations.insert(resource, bindings);
+                actors.local_animations.entry(resource).or_insert(bindings);
+            }
+            if applies_to_scenery {
+                scenery_bindings += clips.bind_scenery(&mut scenery, root, resource, motion)?;
             }
         }
-        rigs.write_clips()?;
-        let mut document = FieldActors {
-            root,
-            actors,
-            retained,
-        };
-        scenery.bind(
-            source,
-            library,
-            &mut document,
-            &package,
-            &scenery_banks,
-            &animations,
-        )?;
-        documents.push(document);
+        clips.write(library)?;
+        library.save(&field.definition.scene, &scenery.scene)?;
+        fields.push(field);
     }
-    scenery.report();
+    let shared_clips = animations.values().map(|m| m.scenery.len()).sum::<usize>();
+    eprintln!("  Retained field motions: {retained_banks} banks");
+    eprintln!("  Scenery event motions: {scenery_bindings} bindings, {shared_clips} shared clips");
     let additions = shared
         .into_iter()
         .map(|(id, (key, _))| (id, key))
         .chain(services);
-    authoring::extend(&mut models.mappings, additions)?;
-    field_extra::cook(source, library, models, documents, &mut pending)?;
+    for (id, key) in additions {
+        models.mappings.bind(id, key)?;
+    }
+    field_extra::cook(models, &mut fields, &mut pending)?;
     let mut unavailable = Vec::new();
     let mut unconverted = Vec::new();
     for resource in pending {
@@ -271,105 +229,120 @@ pub(crate) fn cook(
             }
         }
     }
-    Ok(())
+    Ok(fields)
 }
 
-type Selections = BTreeMap<u32, (ModelKey, String)>;
+/// One archive member can drive both actors and scenery. Actor clips reset
+/// all channels, while scenery writes only the channels in this controller.
+pub(crate) struct EventMotion {
+    animation: Animation,
+    actors: BTreeMap<String, String>,
+    scenery: BTreeMap<String, String>,
+}
 
-pub(crate) fn costumes(
-    source: &Source,
-    models: &ModelMappings,
-    character: u32,
-) -> Result<Selections> {
-    let mut costumes = Selections::new();
-    for variant in 0..7 {
-        let resource = costume_resource(character, variant);
-        if let Some(target) = models.find(resource) {
-            let name =
-                crate::character_models::field_package(&source.executable, character, variant)?;
-            costumes.insert(resource, (target.clone(), name.to_owned()));
-        }
+impl EventMotion {
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        Ok(Self {
+            animation: Animation::read(bytes)?,
+            actors: Default::default(),
+            scenery: Default::default(),
+        })
     }
-    Ok(costumes)
 }
 
-type Part = (String, resonance_content::secondary_motion::Definition);
+/// Every actor event bank, including retained disc motions, binds one
+/// concrete layer to the native event slot.
+pub(super) fn actor_binding(
+    key: &ModelKey,
+    part: usize,
+    motion: String,
+    pose_chains: Vec<String>,
+) -> AnimationBinding {
+    AnimationBinding {
+        actors: vec![key.clone()],
+        parts: vec![part as u16],
+        motion,
+        joints: None,
+        resource_slot: 12,
+        pose_chains,
+    }
+}
 
-/// Reuse the native and cooked side of a rig as a pair within one cache.
+/// The clip bank owns the receiver's rig. Two controllers using the same
+/// descriptor can refer to an earlier bank, including one in another field.
 #[derive(Default)]
-pub(crate) struct RigCache(BTreeMap<String, (model::Rig, Skeleton)>);
-impl RigCache {
-    pub fn load(
+pub(crate) struct EventClips(BTreeMap<String, Clips>);
+impl EventClips {
+    fn bank(&mut self, owner: String) -> &mut Clips {
+        self.0
+            .entry(owner)
+            .or_insert_with_key(|path| Clips::new(path.clone()))
+    }
+    fn bind_scenery(
         &mut self,
-        source: &Source,
-        library: &Path,
-        descriptor: &str,
-        mesh: &str,
-    ) -> Result<&(model::Rig, Skeleton)> {
-        if !self.0.contains_key(descriptor) {
-            let rig = model::Rig::read(&source.require(descriptor)?)?;
-            let skeleton = Skeleton::from_glb(&output::read(&library.join(mesh))?)?;
-            self.0.insert(descriptor.to_owned(), (rig, skeleton));
+        field: &mut Scenery,
+        root: &str,
+        resource: u32,
+        event: &mut EventMotion,
+    ) -> Result<usize> {
+        let animation = &event.animation;
+        let mut added = 0;
+        for part in &mut field.scene.parts {
+            let (descriptor, rig, skeleton) = field
+                .rigs
+                .get(&part.resource)
+                .context("scenery has no source descriptor")?;
+            if animation.binding(rig) == Binding::Unmatched {
+                continue;
+            }
+            let motion = output::shared_path(&mut event.scenery, descriptor.clone(), |_| {
+                let bank = self.bank(format!("{root}/motions/scenery-{}", part.resource));
+                let clip = animation.bind_scenery(rig, skeleton)?;
+                bank.push(&format!("event-{resource:08x}"), &clip, skeleton)
+            })?;
+            part.reset_pose = true;
+            part.clips.retain(|clip| {
+                clip.animation_resource != Some(resource) || clip.resource_slot != 12
+            });
+            part.clips.push(output::clip(motion, 12, Some(resource)));
+            added += 1;
         }
-        Ok(&self.0[descriptor])
-    }
-}
-
-/// Field-local and dedicated party banks share the same body/outline rules.
-pub(crate) struct EventRigs<'a> {
-    source: &'a Source,
-    library: &'a Path,
-    rigs: RigCache,
-    parts: BTreeMap<(ModelKey, String), Vec<Part>>,
-    clips: BTreeMap<(u32, usize), Clips>,
-}
-
-impl<'a> EventRigs<'a> {
-    pub fn new(source: &'a Source, library: &'a Path) -> Self {
-        Self {
-            source,
-            library,
-            rigs: RigCache::default(),
-            parts: BTreeMap::new(),
-            clips: BTreeMap::new(),
-        }
+        Ok(added)
     }
 
-    /// Flush each field or party member separately. Keep the rig and path
-    /// caches so subsequent fields can reuse identical bound animations.
-    pub fn write_clips(&mut self) -> Result<()> {
-        for clips in std::mem::take(&mut self.clips).into_values() {
-            clips.write(self.library)?;
+    pub fn write(&mut self, library: &Path) -> Result<()> {
+        for clips in std::mem::take(&mut self.0).into_values() {
+            clips.write(library)?;
         }
         Ok(())
     }
 
     pub fn bind(
         &mut self,
+        models: &Models,
         targets: &Selections,
-        animation: &Animation,
+        motion: &mut EventMotion,
         resource: u32,
-        field: Option<&Field>,
-        paths: &mut BTreeMap<String, String>,
+        field: Option<(u32, &str)>,
     ) -> Result<Vec<AnimationBinding>> {
+        let animation = &motion.animation;
+        let (prefix, role) = match field {
+            Some((_, root)) => (format!("{root}/motions/actor"), "resource"),
+            None => ("motions/party/model".into(), "event"),
+        };
+        let member = format!("{role}-{resource:08x}");
         // A field can play party clips on other rigs (Colette uses Lloyd's
         // A009 in Iselia 340). Dirk's clips, however, only target Dirk.
-        let dirk_only =
-            field.is_some_and(|f| matches!(f.id, 374 | 552)) && DIRK_MOTIONS.contains(&resource);
+        let dirk_only = matches!(field, Some((374 | 552, _))) && DIRK_MOTIONS.contains(&resource);
         let mut rows = Vec::new();
         for (&actor, selection) in targets {
             if dirk_only && actor != FieldModelId::Dirk.raw() {
                 continue;
             }
-            if !self.parts.contains_key(selection) {
-                let parts = self.read_parts(&selection.0, &selection.1)?;
-                self.parts.insert(selection.clone(), parts);
-            }
-            for (part, (descriptor, dynamics)) in self.parts[selection].iter().enumerate() {
-                let (rig, skeleton) = &self.rigs.0[descriptor];
+            for (part, spec, (descriptor, rig, skeleton)) in models.target(selection)?.parts() {
                 match animation.binding(rig) {
-                    crate::animation::Binding::Unmatched => continue,
-                    crate::animation::Binding::Reset if field.is_some() => continue,
+                    Binding::Unmatched => continue,
+                    Binding::Reset if field.is_some() => continue,
                     _ => {}
                 }
                 let key = if field.is_some() {
@@ -377,142 +350,87 @@ impl<'a> EventRigs<'a> {
                 } else {
                     descriptor.clone()
                 };
-                let motion = output::shared_path(paths, key, |_| {
-                    let clips = self.clips.entry((actor, part)).or_insert_with(|| {
-                        let group = format!("{actor:08x}-part-{part}");
-                        Clips::new(match field {
-                            Some(field) => format!("{}/motions/actor-{group}", field.key),
-                            None => format!("motions/party/model-{group}"),
-                        })
-                    });
-                    let role = if field.is_some() { "resource" } else { "event" };
-                    clips.push(
-                        &format!("{role}-{resource:08x}"),
-                        &animation.bind(rig, skeleton)?,
-                        skeleton,
-                    )
+                let motion = output::shared_path(&mut motion.actors, key, |_| {
+                    let bank = self.bank(format!("{prefix}-{actor:08x}-part-{part}"));
+                    bank.push(&member, &animation.bind(rig, skeleton)?, skeleton)
                 })?;
-                rows.push(AnimationBinding {
-                    actors: vec![selection.0.clone()],
-                    parts: vec![part as u16],
-                    motion,
-                    joints: Default::default(),
-                    resource_slot: 12,
-                    pose_chains: crate::character_dynamics::pose_chains(animation, rig, dynamics),
-                });
+                let chains =
+                    crate::character_dynamics::pose_chains(animation, rig, &spec.secondary_motion);
+                rows.push(actor_binding(selection, part, motion, chains));
             }
         }
         Ok(rows)
     }
-
-    fn read_parts(&mut self, key: &ModelKey, member: &str) -> Result<Vec<Part>> {
-        let document: document::Model = self.library.entry(key)?;
-        let bytes = (!member.to_ascii_lowercase().ends_with(".tomdlb_d"))
-            .then(|| self.source.require(member))
-            .transpose()?;
-        let package = bytes.as_deref().map(Package::parse).transpose()?;
-        let mut parts = Vec::new();
-        for (index, spec) in document.parts.into_iter().enumerate() {
-            let descriptor = match &package {
-                Some(package) => package
-                    .reference(index)?
-                    .or(package.reference(0)?)
-                    .context("actor has no body")?,
-                None => member,
-            };
-            self.rigs
-                .load(self.source, self.library, descriptor, &spec.mesh)?;
-            parts.push((descriptor.to_owned(), spec.secondary_motion));
-        }
-        Ok(parts)
-    }
 }
 
 /// Field package section seven owns these selectors before any global lookup.
-pub(crate) fn bank_entries(source: &Source, name: &str) -> Result<BTreeMap<u32, String>> {
-    let bank = source.package(name)?;
-    if bank.len() <= 1 {
-        return Ok(BTreeMap::new());
-    }
+fn bank_entries(source: &Source, bank: &Package<'_>) -> Result<BTreeMap<u32, String>> {
     let ids = source.require(bank.name(0, "field bank lacks ID table")?)?;
-    ids_table(&ids, bank.len())?
-        .into_iter()
-        .enumerate()
-        .map(|(slot, resource)| {
-            let name = bank.name(slot + 1, "null field bank member")?;
-            Ok((resource, name.to_owned()))
-        })
-        .collect()
+    let resources = ids_table(&ids, bank.len())?;
+    read_table(resources.into_iter().enumerate(), |(slot, resource)| {
+        let name = bank.name(slot + 1, "null field bank member")?;
+        Ok((resource, name.to_owned()))
+    })
 }
 
 fn ids_table(bytes: &[u8], count: usize) -> Result<Vec<u32>> {
     let size = (count - 1) * 2;
-    ensure!(
+    requirements!("invalid field actor ID padding" =>
         lookup!(bytes[size..] => "truncated field actor IDs")?
             .iter()
-            .all(|b| matches!(b, 0 | 0xfe)),
-        "invalid field actor ID padding"
+            .all(|b| matches!(b, 0 | 0xfe))
     );
     let mut seen = BTreeSet::new();
-    (0..count - 1)
-        .map(|i| {
-            let id = u32::from(half(bytes, i * 2)?);
-            ensure!(
-                id > 9 && id != 24 && seen.insert(id),
-                "duplicate or reserved field actor ID {id}"
-            );
-            Ok(id)
-        })
-        .collect()
+    read_rows(0..count - 1, |i| {
+        native!(le bytes; id: wide @ i * 2 =>
+            id > 9 && id != 24 && seen.insert(id), "duplicate or reserved field actor ID {id}");
+        Ok(id)
+    })
 }
 
-pub fn service_models(program: &Program, analysis: &scenario::Analysis) -> Vec<u32> {
-    let mut save_point = false;
-    let mut treasures = false;
+pub(crate) fn service_models(program: &Program, analysis: &scenario::Analysis) -> Vec<u32> {
+    use NativeCall::*;
+    let mut save = false;
+    let mut chest = false;
     for &pc in analysis.instructions.keys() {
-        let Some((op, _)) = program.instruction(pc) else {
+        let Some((Op::Native(code), _)) = program.instruction(pc) else {
             continue;
         };
-        save_point |= [
-            NativeCall::CreateSavePoint,
-            NativeCall::CreateSealedSavePoint,
-        ]
-        .into_iter()
-        .any(|call| op == Op::Native(call as u8));
-        treasures |= op == Op::Native(NativeCall::CreateTreasureChest as u8);
+        match NativeCall::from_opcode(code) {
+            Some(CreateSavePoint | CreateSealedSavePoint) => save = true,
+            Some(CreateTreasureChest) => chest = true,
+            _ => {}
+        }
+        if save && chest {
+            break;
+        }
     }
-    let mut resources = Vec::new();
-    if save_point {
-        resources.push(resonance_content::field::SAVE_POINT_RESOURCE);
+    let groups = &crate::field_services::RESOURCES;
+    let mut result = Vec::new();
+    if save {
+        result.push(groups[0]);
     }
-    if treasures {
-        resources
-            .extend((0..3).map(|kind| resonance_content::field::TREASURE_RESOURCE_BASE + kind));
+    if chest {
+        result.extend_from_slice(&groups[1..]);
     }
-    resources
+    result
 }
 
 pub fn animation_name(id: u32) -> String {
-    FieldAnimationId::try_from(id)
+    if let Some(name) = FieldAnimationId::try_from(id)
         .ok()
         .and_then(FieldAnimationId::resource_name)
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            let group = id >> 16;
-            if (3..=11).contains(&group) {
-                let party = [
-                    "lloyd", "colette", "genis", "raine", "sheena", "zelos", "presea", "regal",
-                    "kratos",
-                ];
-                format!(
-                    "characters/{}/unassigned-motion-{}",
-                    party[group as usize - 3],
-                    id as u16
-                )
-            } else {
-                format!("unassigned/motion-{id}")
-            }
-        })
+    {
+        return name.to_owned();
+    }
+    let party = (id >> 16)
+        .checked_sub(2)
+        .and_then(|id| symphonia_constants::PartyCharacterId::try_from(id).ok())
+        .and_then(symphonia_constants::PartyCharacterId::resource_name);
+    match party {
+        Some(owner) => format!("characters/{owner}/unassigned-motion-{}", id as u16),
+        None => format!("unassigned/motion-{id}"),
+    }
 }
 
 #[cfg(test)]
@@ -524,8 +442,7 @@ mod tests {
             .into_iter()
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>();
-        assert_eq!(ids_table(&bytes, 3)?, [71, 60]);
-        assert!(ids_table(&bytes[..3], 3).is_err());
+        observe!(ids_table(&bytes, 3)? => [71, 60], ids_table(&bytes[..3], 3).is_err());
         for ids in [[71u16, 71], [71, 24], [1, 71]] {
             let bytes = ids
                 .into_iter()

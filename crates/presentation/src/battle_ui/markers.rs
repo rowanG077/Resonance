@@ -1,9 +1,9 @@
 //! Target ornaments anchored to the presented actors.
-use super::{ActorMarkers, Batch, BattleFrame, CONTROLLER_COLORS, hud_color};
+use super::{Batch, CONTROLLER_COLORS, HudInput, hud_color};
 use crate::battle::ScreenProjection;
 use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::Vec3;
-use resonance_battle::{ActorAvailability, Control, Side, conditions::Condition};
+use resonance_battle::{ActorAvailability, Control, conditions::Condition};
 
 const BLINK_PERIOD: u16 = 180;
 const BLINK_CELL_TICKS: u16 = 4;
@@ -92,48 +92,46 @@ impl ScreenProjection {
 }
 
 impl Markers {
-    pub(super) fn draw(
+    pub(super) fn draw_into(
         &mut self,
-        frame: &BattleFrame,
+        input: HudInput,
         selection: Option<(resonance_battle::ActorId, resonance_battle::ActorId)>,
-        anchors: &[ActorMarkers],
         elapsed: u32,
         fraction: f32,
-    ) -> Result<[Batch; COUNT]> {
-        let mut batches = std::array::from_fn(|_| Batch::default());
+        batches: &mut [Batch],
+    ) -> Result<()> {
+        debug_assert_eq!(batches.len(), COUNT);
+        let frame = input.frame;
         // Unison teleports the target into and out of its staging area.
         // Discard the old follow path across those cuts.
         let staged = frame.unison.as_ref().is_some_and(|run| {
             use resonance_battle::UnisonPhase::*;
             matches!(run.phase, Staging | CombinationPose | Restoring)
         });
-        let Some(projection) = ScreenProjection::new(frame) else {
+        let Some(projection) = input.projection else {
             self.tracks = Default::default();
-            return Ok(batches);
+            return Ok(());
         };
-        let controllers = frame
-            .actors
-            .iter()
-            .filter(|actor| {
-                actor.side == Side::Party
-                    && actor.availability != ActorAvailability::Absent
-                    && actor.control != Control::Auto
-            })
+        let owners = input
+            .party()
+            .enumerate()
+            .filter(|(_, (_, actor))| actor.availability != ActorAvailability::Absent)
+            .map(|(slot, (index, actor))| {
+                let target = selection
+                    .filter(|(owner, _)| owner.index() == index)
+                    .map(|(_, target)| target)
+                    .or_else(|| frame.targets.get(index).copied().flatten());
+                (slot, actor, target)
+            });
+        let controllers = owners
+            .clone()
+            .filter(|(_, actor, _)| actor.control != Control::Auto)
             .count();
         let mut active = [false; resonance_battle::PARTY_CAPACITY];
-        for (target, actor) in frame.actors.iter().enumerate() {
-            if !actor.available()
-                || actor.hp <= 0
-                || frame
-                    .models
-                    .iter()
-                    .any(|model| model.actor.index() == target && !model.visible)
-            {
+        for (target, (actor, markers)) in frame.actors.iter().zip(input.markers).enumerate() {
+            if !input.marker_visible(target) {
                 continue;
             }
-            let Some(markers) = anchors.get(target) else {
-                continue;
-            };
             if actor.conditions.effective().contains(Condition::Paralysis)
                 && let Some(mut head) = markers.head
             {
@@ -155,29 +153,12 @@ impl Markers {
                 continue;
             };
             let presented = markers.presented_target.unwrap_or(anchor);
-            let owners = || {
-                frame
-                    .actors
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, owner)| {
-                        let selected_target = selection
-                            .filter(|(selected_owner, _)| selected_owner.index() == index)
-                            .map(|(_, target)| target)
-                            .or_else(|| frame.targets.get(index).copied().flatten());
-                        (owner.side == Side::Party
-                            && owner.availability != ActorAvailability::Absent
-                            && selected_target.is_some_and(|id| id.index() == target))
-                        .then_some((index, owner))
-                    })
-            };
-            let shared = controllers >= 2 && owners().count() >= 2;
-            for (index, (actor_index, owner)) in owners().enumerate() {
+            let targeting = owners
+                .clone()
+                .filter(|(_, _, id)| id.is_some_and(|id| id.index() == target));
+            let shared = controllers >= 2 && targeting.clone().count() >= 2;
+            for (index, (party_index, owner, _)) in targeting.enumerate() {
                 let slot = owner.control_slot.index();
-                let party_index = frame.actors[..actor_index]
-                    .iter()
-                    .filter(|actor| actor.side == Side::Party)
-                    .count();
                 let track = self
                     .tracks
                     .get_mut(party_index)
@@ -235,15 +216,37 @@ impl Markers {
                 *track = Track::default();
             }
         }
-        Ok(batches)
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{ActorMarkers, BattleFrame};
     use super::*;
+    use crate::battle::fixtures::actor_id;
     use crate::field_ui::battle_ui::fixtures;
-    use resonance_battle::{Activity, ActorId, BattleResult};
+    use resonance_battle::{Activity, BattleResult};
+    use resonance_content::observe;
+
+    impl Markers {
+        fn draw(
+            &mut self,
+            frame: &BattleFrame,
+            selection: Option<(resonance_battle::ActorId, resonance_battle::ActorId)>,
+            anchors: &[ActorMarkers],
+            elapsed: u32,
+            fraction: f32,
+        ) -> Result<[Batch; COUNT]> {
+            let mut batches = std::array::from_fn(|_| Batch::default());
+            let input = HudInput {
+                markers: anchors,
+                ..HudInput::new(frame)
+            };
+            self.draw_into(input, selection, elapsed, fraction, &mut batches)?;
+            Ok(batches)
+        }
+    }
 
     #[test]
     fn markers_clip_at_the_same_depths_as_the_battle_scene() {
@@ -280,7 +283,7 @@ mod tests {
             actor.position = [index as f32 * 40. - 100., 0., 0.];
             actor.activity = Activity::Stunned;
         }
-        frame.targets[..4].fill(Some(ActorId::from_index(4)?));
+        frame.targets[..4].fill(Some(actor_id(4)));
         let anchors: Vec<_> = frame
             .actors
             .iter()
@@ -299,18 +302,17 @@ mod tests {
         assert!(fixtures::blank(&draw(&frame, None, &anchors)?));
         frame.enemy_presentation = Some(Default::default());
         let all = draw(&frame, None, &anchors)?;
-        assert!(
-            fixtures::blank(&draw(&frame, None, &[])?),
-            "missing posed anchors do not invent marker positions"
+        observe!("all players share a target";
+            fixtures::blank(&draw(&frame, None, &[])?), "missing posed anchors do not invent marker positions";
+            all[0].len() => 4, "four target owners";
+            all[1..5].iter().all(|batch| batch.len() == 1);
+            all[LABELS].len() => 4, "shared-target labels";
+            all[1].positions() => all[2].positions(), "markers overlap";
         );
-        assert_eq!(all[0].positions.len(), 16, "four target owners");
-        assert!(all[1..5].iter().all(|batch| batch.positions.len() == 4));
-        assert_eq!(all[LABELS].positions.len(), 16, "shared-target labels");
-        assert_eq!(all[1].positions, all[2].positions, "markers overlap");
         let mut zoom = frame.clone();
         zoom.camera_fov_degrees = Some(resonance_battle::VERTICAL_FOV_DEGREES / 2.);
         let zoomed = draw(&zoom, None, &anchors)?;
-        let width = |batch: &Batch| batch.positions[1][0] - batch.positions[0][0];
+        let width = |batch: &Batch| batch[0].positions[1][0] - batch[0].positions[0][0];
         assert!(width(&zoomed[1]) > width(&all[1]) * 2.);
         frame.actors[1].hp = 0;
         frame.actors[1].availability = ActorAvailability::Dead;
@@ -318,12 +320,12 @@ mod tests {
             draw(&frame, None, &anchors)? == all,
             "KO owners retain their target"
         );
-        frame.targets[0] = Some(ActorId::from_index(5)?);
+        frame.targets[0] = Some(actor_id(5));
         let switched = draw(&frame, None, &anchors)?;
         assert!(switched[1] != all[1]);
         let mut moving = Markers::default();
         let mut earlier = frame.clone();
-        earlier.targets[0] = Some(ActorId::from_index(4)?);
+        earlier.targets[0] = Some(actor_id(4));
         let mut separated = anchors.clone();
         separated[5].target.as_mut().unwrap()[0] += 600.;
         moving.draw(&earlier, None, &separated, 0, 0.)?;
@@ -331,40 +333,30 @@ mod tests {
         let midpoint = moving.draw(&frame, None, &separated, 0, 0.5)?;
         assert_eq!(moving.tracks[0].position, Some(start));
         let trail = moving.draw(&frame, None, &separated, 1, 0.)?;
-        let middle_x = midpoint[1].positions[0][0];
-        assert!(middle_x > all[1].positions[0][0] && middle_x < trail[1].positions[0][0]);
-        assert!(
-            trail[1].positions.len() > 4,
-            "target changes leave trailing ornaments"
-        );
-        assert!(
-            moving.draw(&frame, None, &separated, 0, 0.)? == trail,
-            "drawing does not age motion"
+        let middle_x = midpoint[1][0].positions[0][0];
+        observe!("moving target";
+            middle_x > all[1][0].positions[0][0] && middle_x < trail[1][0].positions[0][0];
+            trail[1].len() > 1, "target changes leave trailing ornaments";
+            moving.draw(&frame, None, &separated, 0, 0.)? == trail, "drawing does not age motion";
         );
         let blink = moving.draw(&frame, None, &separated, 171, 0.)?;
-        assert_eq!(
-            blink[1].positions.len(),
-            4,
-            "trails settle without retaining copies"
+        observe!("blink after settling";
+            blink[1].len() => 1, "trails settle without retaining copies";
+            blink[1].only().uv != trail[1][0].uv;
         );
-        assert!(blink[1].uv != trail[1].uv[..4]);
         let closed = moving.draw(&frame, None, &separated, 4, 0.)?;
-        assert!(closed[1].uv != blink[1].uv);
+        assert!(closed[1].uv() != blink[1].uv());
         let open = moving.draw(&frame, None, &separated, 4, 0.)?;
         assert!(
-            open[1].uv == all[1].uv,
+            open[1].uv() == all[1].uv(),
             "the blink returns to its ordinary cell"
         );
-        let selecting = draw(
-            &frame,
-            Some((ActorId::from_index(0)?, ActorId::from_index(4)?)),
-            &anchors,
-        )?;
+        let selecting = draw(&frame, Some((actor_id(0), actor_id(4))), &anchors)?;
         assert!(
             selecting == all,
             "the command target retains its controller marker"
         );
-        frame.target_selector = Some(ActorId::from_index(0)?);
+        frame.target_selector = Some(actor_id(0));
         assert!(
             draw(&frame, None, &anchors)? == switched,
             "inspection retains all target owners"

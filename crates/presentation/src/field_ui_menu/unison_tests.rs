@@ -16,31 +16,14 @@ fn unison_cursor_follows_the_character_and_arte_list() -> Result<()> {
             .set_instance("menu::unison_state::listing", listing.into());
         menu.ui.set_instance("menu::unison_state::row", row);
         menu.ui.set_instance("menu::unison_state::first", first);
-        let mut field = fixture.drawing(10);
-        field.paint_menu_test(&menu)?;
-        let mut battle = fixture.drawing(10);
-        battle.paint_battle_ui_test(BattlePage::Editor(&menu, menu.tech_page()), &menu.ui)?;
-        for (drawing, combat) in [(field, false), (battle, true)] {
-            let mut expected = fixture.drawing(10);
-            expected.plane = if listing {
-                3
-            } else if combat {
-                1
-            } else {
-                2
-            };
-            if combat {
-                expected.cursor(anchor, 255);
-            } else {
-                expected.cursor_trail(anchor, 255);
-            }
-            for (key, batch) in expected.batches {
-                assert!(
-                    drawing.batches.get(&key) == Some(&batch),
-                    "{key:?} at {anchor:?}"
-                );
-            }
-        }
+        let field = fixture.paint_at(&menu, 10)?;
+        let battle = fixture.stock(Owner::Battle(battle_editor(&menu)), &menu.ui, 10)?;
+        fixture.expect_layers(&field.batches, 10, if listing { 3 } else { 2 }, |draw| {
+            draw.cursor_trail(anchor, 255)
+        });
+        fixture.expect_layers(&battle.batches, 10, if listing { 3 } else { 1 }, |draw| {
+            draw.cursor(anchor, 255)
+        });
     }
     Ok(())
 }
@@ -50,7 +33,7 @@ fn unison_cursor_follows_the_character_and_arte_list() -> Result<()> {
 fn loadout_has_one_arte_per_character_and_no_button_or_stick_slots() -> Result<()> {
     let mut fixture = Fixture::load()?;
     let mut menu = fixture.menu(Page::Unison);
-    let member = menu.unison_page().member_at(0).unwrap();
+    let member = menu.roster().unison_member(0).unwrap();
     assert!(menu.party().members[member].active_unison_arte().is_some());
     let first = fixture.paint(&menu)?;
     fixture.export_drawing(&first, "RESONANCE_UNISON_PREVIEW")?;
@@ -60,14 +43,9 @@ fn loadout_has_one_arte_per_character_and_no_button_or_stick_slots() -> Result<(
     menu = fixture.menu(Page::Unison);
     let second = fixture.paint(&menu)?;
     assert!(first == second.batches);
-    for ((_, _, material), batch) in &second.batches {
-        if *material == MaterialKey::InputIcons {
-            for p in &batch.positions {
-                assert!(
-                    (240. - p[1]) * 448. / 480. >= 312.,
-                    "physical input icon leaked into loadout rows"
-                );
-            }
+    for ((_, _, material), [_, y], _) in second.vertices() {
+        if material == InputIcons {
+            assert!(y >= 312., "physical input icon leaked into loadout rows");
         }
     }
     menu.ui.set_instance("menu::unison_state::listing", 1);

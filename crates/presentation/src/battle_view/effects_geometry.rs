@@ -5,9 +5,11 @@ use anyhow::{Result, bail, ensure};
 use bevy::prelude::*;
 use resonance_battle::{ParticleFrame, ParticleGeometry, ParticleState};
 use resonance_content::battle_effect::{
+    ParticleTemplate,
     declaration::Declaration,
     visual::{Orientation, ParticleShape, ParticleVisual, UvLayout},
 };
+use resonance_content::requirements;
 
 const DEGREES: f32 = std::f32::consts::PI / 180.;
 
@@ -19,7 +21,6 @@ pub(super) fn wing_sparkles<'a>(
     sparkles: impl Iterator<Item = &'a super::super::accessories::Sparkle>,
     camera: Mat3,
 ) {
-    vertices.clear();
     let uv = Uv::new([193, 385, 62, 62], [512; 2]);
     for sparkle in sparkles {
         let rotation = camera * Mat3::from_rotation_z(sparkle.roll.to_radians());
@@ -45,9 +46,8 @@ const RIBBON_NOISE: [i16; 256] = {
 /// Batch ground footprints as soft discs, without a texture or a draw per shadow.
 pub(super) fn shadows(
     vertices: &mut Vertices,
-    shadows: impl Iterator<Item = ([f32; 3], f32, [u8; 4])>,
+    shadows: impl IntoIterator<Item = ([f32; 3], f32, [u8; 4])>,
 ) {
-    vertices.clear();
     for (position, radius, rgba) in shadows {
         let center = Vec3::from_array(position);
         let color = rgba.map(|v| f32::from(v) / 255.);
@@ -70,28 +70,21 @@ pub(super) fn shadows(
 }
 
 pub(super) fn validate(declaration: &Declaration) -> Result<()> {
-    use ParticleShape::*;
-    let (kind, blend) = match declaration {
-        Declaration::ModelParticle { visual, .. } => ("model particle", visual.blend),
-        _ => ("particle", declaration.particle_visual()?.blend),
-    };
-    ensure!(blend <= 2, "{kind} blend {blend} is unsupported");
     if matches!(declaration, Declaration::ModelParticle { .. }) {
         return Ok(());
     }
-    let visual = declaration.particle_visual()?;
-    let state = &declaration.template()?.state;
+    validate_shape(
+        declaration.particle_visual()?,
+        &declaration.template()?.state,
+    )
+}
+
+fn validate_shape(visual: &ParticleVisual, state: &ParticleState) -> Result<()> {
+    use ParticleShape::*;
     let segmented = state.geometry_count > 0;
     let single = visual.copies == 0;
     let segments = |count| {
         ensure!(count > 0, "particle has no geometry segments");
-        Ok(())
-    };
-    let panels = |layout| {
-        ensure!(
-            !matches!(layout, UvLayout::AlternatingHalves { panels_per_half: 0 }),
-            "particle UV layout has no panels per half"
-        );
         Ok(())
     };
     match visual.geometry {
@@ -107,7 +100,7 @@ pub(super) fn validate(declaration: &Declaration) -> Result<()> {
             ..
         } => {
             segments(n)?;
-            panels(uv_layout)?;
+            uv_layout.validate()?;
         }
         Disc { segments: n, .. } => segments(n)?,
         Sphere { columns } | Hemisphere { columns } => {
@@ -127,7 +120,10 @@ pub(super) fn validate(declaration: &Declaration) -> Result<()> {
             let sized = matches!(state.geometry, ParticleGeometry::Size { .. });
             ensure!(sized && single, "invalid polygon band geometry");
         }
-        RadialQuads { .. } => ensure!(segmented && single, "invalid radial quad geometry"),
+        RadialQuads { uv_layout, .. } => {
+            ensure!(segmented && single, "invalid radial quad geometry");
+            uv_layout.validate()?;
+        }
         Spiral {
             radius_step,
             segment_offset,
@@ -136,7 +132,7 @@ pub(super) fn validate(declaration: &Declaration) -> Result<()> {
         } => {
             let finite = radius_step.is_finite() && segment_offset.iter().all(|v| v.is_finite());
             ensure!(steps_per_segment > 0 && finite, "invalid spiral geometry");
-            panels(uv_layout)?;
+            uv_layout.validate()?;
             segments(state.geometry_count)?;
         }
         Orbit | BillboardTrail => segments(state.geometry_count)?,
@@ -145,53 +141,247 @@ pub(super) fn validate(declaration: &Declaration) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn particle(
-    data: &mut Vertices,
-    particle: &ParticleFrame,
-    declaration: &Declaration,
-    texture_size: [u32; 2],
+/// Immutable inputs shared by ordinary sprites and every copy of a bone group.
+#[derive(Clone, Copy)]
+pub(super) struct Draw<'a> {
+    state: &'a ParticleState,
+    visual: &'a ParticleVisual,
+    gradient: bool,
+    heading: f32,
+    uv: Uv,
     camera: Mat3,
-    bone_world: Option<Mat4>,
-) -> Result<()> {
-    data.clear();
-    ensure!(
-        declaration.template()?.owner_bone.is_some() == bone_world.is_some(),
-        "particle owner bone is not bound"
-    );
-    let heading = if bone_world.is_some() {
-        0.
-    } else {
-        particle.heading
-    };
-    let uv = Uv::particle(particle, texture_size);
-    fill_geometry(data, &particle.state, declaration, heading, uv, camera)?;
-    if data.is_empty() {
-        return Ok(());
-    }
-    let offset = Vec3::from_array(particle.state.offset);
-    let visual = declaration.particle_visual()?;
-    let origin = if let Some(matrix) = bone_world {
-        if !matches!(visual.geometry, ParticleShape::Quad)
-            || !matches!(visual.orientation, Orientation::Billboard)
-        {
-            return transform_bone(data, matrix, offset);
+}
+
+impl<'a> Draw<'a> {
+    pub(super) fn new(
+        p: &'a ParticleFrame,
+        visual: &'a ParticleVisual,
+        template: &ParticleTemplate,
+        size: [u32; 2],
+        camera: Mat3,
+    ) -> Self {
+        Self {
+            state: &p.state,
+            visual,
+            gradient: template.gradient,
+            heading: p.heading,
+            uv: Uv {
+                offset: p.uv_offset,
+                ..Uv::new(p.state.uv, size)
+            },
+            camera,
         }
-        // Place the billboard at the animated joint while keeping its axes camera-facing.
-        let origin = matrix.transform_point3(offset);
-        ensure!(origin.is_finite(), "invalid billboard attachment");
-        origin
-    } else {
-        let mut origin = Vec3::from_array(particle.origin) + offset;
-        // Ground-relative sprites ignore emitter height.
-        if visual.ground_relative {
-            origin.y = 0.1 + offset.y;
-        }
-        origin
-    };
-    for position in &mut data.positions {
-        *position = (Vec3::from_array(*position) + origin).to_array();
     }
-    Ok(())
+    pub(super) fn particle(
+        mut self,
+        data: &mut Vertices,
+        origin: [f32; 3],
+        bone_world: Option<Mat4>,
+    ) -> Result<()> {
+        if bone_world.is_some() {
+            self.heading = 0.;
+        }
+        self.fill(data)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let offset = Vec3::from_array(self.state.offset);
+        let visual = self.visual;
+        let origin = if let Some(matrix) = bone_world {
+            if !matches!(visual.geometry, ParticleShape::Quad)
+                || !matches!(visual.orientation, Orientation::Billboard)
+            {
+                return transform_bone(data, matrix, offset);
+            }
+            // Place the billboard at the animated joint while keeping its axes camera-facing.
+            let origin = matrix.transform_point3(offset);
+            ensure!(origin.is_finite(), "invalid billboard attachment");
+            origin
+        } else {
+            let mut origin = Vec3::from_array(origin) + offset;
+            // Ground-relative sprites ignore emitter height.
+            if visual.ground_relative {
+                origin.y = 0.1 + offset.y;
+            }
+            origin
+        };
+        for v in data.iter_mut() {
+            v.position = (Vec3::from_slice(&v.position) + origin)
+                .extend(1.)
+                .to_array();
+        }
+        Ok(())
+    }
+
+    pub(super) fn group(
+        self,
+        out: &mut Vertices,
+        mut points: impl Iterator<Item = Result<Vec3>>,
+    ) -> Result<()> {
+        requirements!("effect group requires billboard geometry" =>
+            matches!(self.visual.geometry, ParticleShape::Quad)
+        );
+        let Some(first) = points.next().transpose()? else {
+            return Ok(());
+        };
+        ensure!(first.is_finite(), "invalid particle group position");
+        self.fill(out)?;
+        let base_len = out.len();
+        let offset = Vec3::from_array(self.state.offset);
+        let place = |v: &mut crate::materials::GeometryVertex, point: Vec3| {
+            v.position = (Vec3::from_slice(&v.position) + point + offset)
+                .extend(1.)
+                .to_array();
+        };
+        for point in points {
+            let point = point?;
+            ensure!(point.is_finite(), "invalid particle group position");
+            // Keep the first quad local until all copies have been appended.
+            let start = out.len();
+            out.extend_from_within(..base_len);
+            for v in &mut out[start..] {
+                place(v, point);
+            }
+        }
+        for v in &mut out[..base_len] {
+            place(v, first);
+        }
+        Ok(())
+    }
+
+    fn fill(self, out: &mut Vertices) -> Result<()> {
+        let Self {
+            state,
+            visual: p,
+            heading,
+            gradient,
+            uv,
+            camera,
+        } = self;
+        use ParticleShape::*;
+        requirements!("invalid particle texture size or orientation" =>
+            uv.size.iter().all(|&v| v > 0), camera.is_finite(), heading.is_finite()
+        );
+        let size = dimensions(state);
+        let anchor = Vec3::Y * if p.anchored { size.x * 0.5 } else { 0. };
+        let colors = particle_colors(state);
+        let offset = Vec3::from_array(state.orbit);
+        let mut angles = Vec3::from_array(state.angles);
+        // Full spheres and shells stay world-oriented. Domes may face the camera.
+        let basis = match p.geometry {
+            Sphere { .. } | Shell { .. } => world_orientation(angles, heading),
+            _ => orientation(p, angles, heading, camera),
+        };
+        match &p.geometry {
+            NoDraw | Ring { hidden: true, .. } => return Ok(()),
+            Quad | VertexQuad { .. } => {
+                let (points, shift, axis) = if let VertexQuad {
+                    copy_axis,
+                    local_copies,
+                } = p.geometry
+                {
+                    let ParticleGeometry::Quad { vertices, .. } = state.geometry else {
+                        bail!("vertex particle has incompatible state")
+                    };
+                    let shift = if p.orientation == Orientation::Billboard {
+                        camera * offset
+                    } else {
+                        Vec3::ZERO
+                    };
+                    let axis = (!local_copies).then_some(usize::from(copy_axis));
+                    (vertices.map(Vec3::from_array), shift, axis)
+                } else {
+                    (quad(size, offset), anchor, Some(2))
+                };
+                let increment = f32::from(p.copy_rotation);
+                for copy in 0..=p.copies {
+                    let rotation = if copy == 0 {
+                        basis
+                    } else if let Some(axis) = axis {
+                        angles[axis] += increment;
+                        orientation(p, angles, heading, camera)
+                    } else {
+                        basis * Mat3::from_rotation_z(f32::from(copy) * increment * DEGREES)
+                    };
+                    out.strip(points.map(|v| rotation * v + shift), colors, uv);
+                }
+            }
+            RadialQuads { flat, uv_layout } => {
+                let count = state.geometry_count;
+                ensure!(count > 0, "radial particle has no segments");
+                let mut points = quad(size, Vec3::ZERO);
+                if !*flat {
+                    points = points.map(|point| Vec3::new(0., point.x, point.y));
+                }
+                for segment in 0..count {
+                    let orbit = Mat3::from_rotation_z(
+                        360. * f32::from(segment) / f32::from(count) * DEGREES,
+                    );
+                    out.strip(
+                        points.map(|point| basis * (orbit * (point + Vec3::X * size.z)) + anchor),
+                        colors,
+                        uv.panel(*uv_layout, u16::from(segment), count),
+                    );
+                }
+            }
+            Disc {
+                segments,
+                fade_edge,
+            } => {
+                let mut edge = colors[1];
+                if *fade_edge {
+                    edge[3] = 0.;
+                }
+                let count = *segments;
+                let z = if p.anchored { -size.z * 0.5 } else { 0. };
+                let point = |i| (circle(f32::from(i) * 360. / f32::from(count)) * size.z).extend(z);
+                for segment in 0..count {
+                    out.triangle(
+                        [point(segment + 1), point(segment), Vec3::new(0., 0., z)]
+                            .map(|v| basis * v),
+                        [edge, edge, colors[0]],
+                        [uv.at(0), uv.at(1), uv.at(2)],
+                    );
+                }
+            }
+            Ribbon { depth } => ribbon(out, state, *depth, gradient, basis, camera, uv)?,
+            Spiral { .. } | Orbit | BillboardTrail => {
+                orbiting(out, state, p, gradient, heading, camera, uv)?;
+            }
+            TriangleBand | SquareBand | Ring { .. } | Shell { .. } => {
+                band(out, state, p, basis, uv);
+            }
+            Sphere { columns } | Hemisphere { columns } => {
+                let hemisphere = matches!(p.geometry, Hemisphere { .. });
+                let first_row = u8::from(hemisphere) * (SPHERE_LATITUDE_BANDS / 2);
+                let row_count = SPHERE_LATITUDE_BANDS - first_row;
+                for row in 0..row_count {
+                    let colors =
+                        [row, row + 1].map(|r| segment_color(state, gradient, r, row_count));
+                    let latitudes = [row, row + 1].map(|r| {
+                        let bands = f32::from(SPHERE_LATITUDE_BANDS);
+                        circle((f32::from(first_row + r) - bands * 0.5) * (180. / bands))
+                    });
+                    let edge = |column: u8| {
+                        let longitude = circle(f32::from(column) * 360. / f32::from(*columns));
+                        latitudes.map(|latitude| {
+                            // Apply radial scale to X and Y, and depth scale to Z.
+                            basis * (longitude * latitude.x * size.z).extend(latitude.y * size.x)
+                        })
+                    };
+                    for (_, points) in panels(*columns, edge) {
+                        out.strip(points, colors, uv);
+                    }
+                }
+            }
+            Unsupported { reason } => bail!("{reason}"),
+        }
+        requirements!("particle geometry overflow" =>
+            out.iter()
+                .all(|v| Vec3::from_slice(&v.position).is_finite())
+        );
+        Ok(())
+    }
 }
 
 /// Cofactors remain defined when an authored bone collapses to zero scale.
@@ -207,201 +397,17 @@ fn transform_bone(data: &mut Vertices, matrix: Mat4, offset: Vec3) -> Result<()>
     if linear.determinant() < 0. {
         normal_matrix = -normal_matrix;
     }
-    ensure!(
-        matrix.is_finite() && normal_matrix.is_finite(),
-        "invalid particle bone matrix"
-    );
-    for position in &mut data.positions {
-        *position = matrix
-            .transform_point3(Vec3::from_array(*position) + offset)
+    requirements!("invalid particle bone matrix" => matrix.is_finite(), normal_matrix.is_finite());
+    for v in data.iter_mut() {
+        v.position = matrix
+            .transform_point3(Vec3::from_slice(&v.position) + offset)
+            .extend(1.)
             .to_array();
-    }
-    for normal in &mut data.normals {
-        *normal = (normal_matrix * Vec3::from_array(*normal))
+        v.normal = (normal_matrix * Vec3::from_slice(&v.normal))
             .normalize_or(Vec3::Z)
+            .extend(0.)
             .to_array();
     }
-    Ok(())
-}
-
-pub(super) fn group(
-    out: &mut Vertices,
-    state: &ParticleState,
-    heading: f32,
-    declaration: &Declaration,
-    uv: Uv,
-    camera: Mat3,
-    mut points: impl Iterator<Item = Result<Vec3>>,
-) -> Result<()> {
-    out.clear();
-    ensure!(
-        matches!(declaration.particle_visual()?.geometry, ParticleShape::Quad),
-        "effect group requires billboard geometry"
-    );
-    let Some(first) = points.next().transpose()? else {
-        return Ok(());
-    };
-    ensure!(first.is_finite(), "invalid particle group position");
-    fill_geometry(out, state, declaration, heading, uv, camera)?;
-    let base_len = out.positions.len();
-    let offset = Vec3::from_array(state.offset);
-    for point in points {
-        let point = point?;
-        ensure!(point.is_finite(), "invalid particle group position");
-        // Keep the first quad local until all copies have been appended.
-        for index in 0..base_len {
-            let position = Vec3::from_array(out.positions[index]) + point + offset;
-            out.positions.push(position.to_array());
-        }
-        out.normals.extend_from_within(..base_len);
-        out.colors.extend_from_within(..base_len);
-        out.uv.extend_from_within(..base_len);
-    }
-    for position in &mut out.positions[..base_len] {
-        *position = (Vec3::from_array(*position) + first + offset).to_array();
-    }
-    Ok(())
-}
-
-fn fill_geometry(
-    out: &mut Vertices,
-    state: &ParticleState,
-    declaration: &Declaration,
-    heading: f32,
-    uv: Uv,
-    camera: Mat3,
-) -> Result<()> {
-    use ParticleShape::*;
-    out.clear();
-    ensure!(
-        uv.size.iter().all(|&v| v > 0) && camera.is_finite() && heading.is_finite(),
-        "invalid particle texture size or orientation"
-    );
-    if matches!(declaration, Declaration::ModelParticle { .. }) {
-        return Ok(());
-    }
-    let p = declaration.particle_visual()?;
-    let gradient = declaration.template()?.gradient;
-    let size = dimensions(state);
-    let anchor = Vec3::Y * if p.anchored { size.x * 0.5 } else { 0. };
-    let colors = particle_colors(state);
-    let offset = Vec3::from_array(state.orbit);
-    let mut angles = Vec3::from_array(state.angles);
-    // Full spheres and shells stay world-oriented. Domes may face the camera.
-    let basis = match p.geometry {
-        Sphere { .. } | Shell { .. } => world_orientation(angles, heading),
-        _ => orientation(p, angles, heading, camera),
-    };
-    match &p.geometry {
-        NoDraw | Ring { hidden: true, .. } => return Ok(()),
-        Quad | VertexQuad { .. } => {
-            let (points, shift, axis) = if let VertexQuad {
-                copy_axis,
-                local_copies,
-            } = p.geometry
-            {
-                let ParticleGeometry::Quad { vertices, .. } = state.geometry else {
-                    bail!("vertex particle has incompatible state")
-                };
-                let shift = if p.orientation == Orientation::Billboard {
-                    camera * offset
-                } else {
-                    Vec3::ZERO
-                };
-                let axis = (!local_copies).then_some(usize::from(copy_axis));
-                (vertices.map(Vec3::from_array), shift, axis)
-            } else {
-                (quad(size, offset), anchor, Some(2))
-            };
-            let increment = f32::from(p.copy_rotation);
-            for copy in 0..=p.copies {
-                let rotation = if copy == 0 {
-                    basis
-                } else if let Some(axis) = axis {
-                    angles[axis] += increment;
-                    orientation(p, angles, heading, camera)
-                } else {
-                    basis * Mat3::from_rotation_z(f32::from(copy) * increment * DEGREES)
-                };
-                out.strip(points.map(|v| rotation * v + shift), colors, uv);
-            }
-        }
-        RadialQuads { flat, advance_u } => {
-            let count = state.geometry_count;
-            ensure!(count > 0, "radial particle has no segments");
-            let mut points = quad(size, Vec3::ZERO);
-            if !*flat {
-                points = points.map(|point| Vec3::new(0., point.x, point.y));
-            }
-            let layout = if *advance_u {
-                UvLayout::Advance
-            } else {
-                UvLayout::Repeat
-            };
-            for segment in 0..count {
-                let orbit =
-                    Mat3::from_rotation_z(360. * f32::from(segment) / f32::from(count) * DEGREES);
-                out.strip(
-                    points.map(|point| basis * (orbit * (point + Vec3::X * size.z)) + anchor),
-                    colors,
-                    uv.panel(layout, u16::from(segment), count),
-                );
-            }
-        }
-        Disc {
-            segments,
-            fade_edge,
-        } => {
-            let mut edge = colors[1];
-            if *fade_edge {
-                edge[3] = 0.;
-            }
-            let count = *segments;
-            let z = if p.anchored { -size.z * 0.5 } else { 0. };
-            let point = |i| (circle(f32::from(i) * 360. / f32::from(count)) * size.z).extend(z);
-            for segment in 0..count {
-                out.triangle(
-                    [point(segment + 1), point(segment), Vec3::new(0., 0., z)].map(|v| basis * v),
-                    [edge, edge, colors[0]],
-                    [uv.at(0), uv.at(1), uv.at(2)],
-                );
-            }
-        }
-        Ribbon { depth } => ribbon(out, state, *depth, gradient, basis, camera, uv)?,
-        Spiral { .. } | Orbit | BillboardTrail => {
-            orbiting(out, state, p, gradient, heading, camera, uv)?;
-        }
-        TriangleBand | SquareBand | Ring { .. } | Shell { .. } => {
-            band(out, state, p, basis, uv);
-        }
-        Sphere { columns } | Hemisphere { columns } => {
-            let hemisphere = matches!(p.geometry, Hemisphere { .. });
-            let first_row = u8::from(hemisphere) * (SPHERE_LATITUDE_BANDS / 2);
-            let row_count = SPHERE_LATITUDE_BANDS - first_row;
-            for row in 0..row_count {
-                let colors = [row, row + 1].map(|r| segment_color(state, gradient, r, row_count));
-                let latitudes = [row, row + 1].map(|r| {
-                    let bands = f32::from(SPHERE_LATITUDE_BANDS);
-                    circle((f32::from(first_row + r) - bands * 0.5) * (180. / bands))
-                });
-                let edge = |column: u8| {
-                    let longitude = circle(f32::from(column) * 360. / f32::from(*columns));
-                    latitudes.map(|latitude| {
-                        // Apply radial scale to X and Y, and depth scale to Z.
-                        basis * (longitude * latitude.x * size.z).extend(latitude.y * size.x)
-                    })
-                };
-                for (_, points) in panels(*columns, edge) {
-                    out.strip(points, colors, uv);
-                }
-            }
-        }
-        Unsupported { reason } => bail!("{reason}"),
-    }
-    ensure!(
-        out.positions.iter().flatten().all(|v| v.is_finite()),
-        "particle geometry overflow"
-    );
     Ok(())
 }
 
@@ -744,7 +750,7 @@ fn panels(
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Uv {
+struct Uv {
     rect: [i32; 4],
     offset: [f32; 2],
     size: [u32; 2],
@@ -757,12 +763,6 @@ impl Uv {
             size,
         }
     }
-    pub(super) fn particle(particle: &ParticleFrame, size: [u32; 2]) -> Self {
-        Self {
-            offset: particle.uv_offset,
-            ..Self::new(particle.state.uv, size)
-        }
-    }
     fn at(self, vertex: usize) -> [f32; 2] {
         std::array::from_fn(|axis| {
             let end = ((vertex >> axis) & 1) as i32;
@@ -771,21 +771,7 @@ impl Uv {
         })
     }
     fn panel(mut self, layout: UvLayout, panel: u16, columns: u8) -> Self {
-        let column = match layout {
-            UvLayout::Repeat => 0,
-            UvLayout::Advance => panel,
-            UvLayout::Cycle if columns == 0 => panel,
-            UvLayout::Cycle => panel % u16::from(columns),
-            UvLayout::HalfWidthCycle => {
-                self.rect[2] >>= 1;
-                panel % (u16::from(columns.max(1)) * 2)
-            }
-            UvLayout::AlternatingHalves { panels_per_half } => {
-                self.rect[2] >>= 1;
-                (panel / u16::from(panels_per_half)) % 2
-            }
-        };
-        self.rect[0] += self.rect[2] * i32::from(column);
+        self.rect = layout.panel(self.rect, panel, columns);
         self
     }
 }
@@ -804,58 +790,69 @@ impl Vertices {
         let normal = (points[1] - points[0])
             .cross(points[2] - points[0])
             .normalize_or(Vec3::Z);
-        self.positions.extend(points.map(|p| p.to_array()));
-        self.normals.extend([normal.to_array(); 3]);
-        self.colors.extend(colors);
-        self.uv.extend(uv);
+        for i in 0..3 {
+            self.vertex(points[i], normal, uv[i], colors[i]);
+        }
     }
-}
-
-/// Stage geometry in reusable CPU buffers before publishing nonempty triangles.
-/// Hidden and failed draws retain their last valid GPU geometry.
-pub(super) fn update_geometry(
-    data: &crate::materials::GeometryData,
-    vertices: &mut Vertices,
-    draw: impl FnOnce(&mut Vertices) -> Result<()>,
-) -> Result<bool> {
-    vertices.clear();
-    draw(vertices)?;
-    if vertices.is_empty() {
-        return Ok(false);
-    }
-    data.replace(vertices.packed());
-    Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::materials::GeometryVertex;
 
-    fn geometry(
-        state: &ParticleState,
-        declaration: &Declaration,
-        size: u32,
-        camera: Mat3,
-    ) -> Result<Vertices> {
-        let mut vertices = Vertices::default();
-        fill_geometry(
-            &mut vertices,
-            state,
-            declaration,
-            0.,
-            Uv::new(state.uv, [size; 2]),
-            camera,
-        )?;
-        assert!(!vertices.is_empty());
-        Ok(vertices)
+    fn point(vertex: &GeometryVertex) -> Vec3 {
+        Vec3::from_slice(&vertex.position)
     }
 
-    fn fixture_particle(text: &str, field: &str, member: &str) -> Declaration {
+    struct Sample {
+        visual: ParticleVisual,
+        state: ParticleState,
+        gradient: bool,
+    }
+    impl Sample {
+        fn from(declaration: Declaration) -> Self {
+            let Declaration::Particle { template, visual } = declaration else {
+                unreachable!()
+            };
+            template.validate().unwrap();
+            Self {
+                visual,
+                state: template.state,
+                gradient: template.gradient,
+            }
+        }
+        fn validate(&self) -> Result<()> {
+            validate_shape(&self.visual, &self.state)
+        }
+        fn draw(&self, size: u32, camera: Mat3) -> Draw<'_> {
+            Draw {
+                state: &self.state,
+                visual: &self.visual,
+                gradient: self.gradient,
+                heading: 0.,
+                uv: Uv::new(self.state.uv, [size; 2]),
+                camera,
+            }
+        }
+        fn vertices(&self, size: u32) -> Result<Vertices> {
+            self.draw(size, Mat3::IDENTITY).vertices()
+        }
+    }
+    impl Draw<'_> {
+        fn vertices(self) -> Result<Vertices> {
+            let mut out = Vertices::default();
+            self.fill(&mut out)?;
+            assert!(!out.is_empty());
+            Ok(out)
+        }
+    }
+
+    fn fixture_particle(text: &str, field: &str, member: &str) -> Sample {
         let value: serde_json::Value = serde_json::from_str(text).unwrap();
-        serde_json::from_value(value[field][member].clone()).unwrap()
+        Sample::from(serde_json::from_value(value[field][member].clone()).unwrap())
     }
-
-    fn guard_particle() -> Declaration {
+    fn guard_particle() -> Sample {
         fixture_particle(
             include_str!("../../../content/tests/fixtures/special-guard-particles.json"),
             "actors",
@@ -863,21 +860,18 @@ mod tests {
         )
     }
 
-    use crate::battle_view::fixtures::visual;
     use ParticleShape::{Ring, Shell};
 
     /// Isolate the shape under test from the guard's authored camera rotation.
-    fn shape(geometry: ParticleShape, orientation: Orientation) -> Declaration {
-        let mut declaration = guard_particle();
-        let visual = visual(&mut declaration);
-        visual.geometry = geometry;
-        visual.orientation = orientation;
-        visual.anchored = false;
-        visual.copies = 0;
-        let state = &mut declaration.template_mut().unwrap().state;
-        state.angles = [0.; 3];
-        state.orbit = [0.; 3];
-        declaration
+    fn shape(geometry: ParticleShape, orientation: Orientation) -> Sample {
+        let mut sample = guard_particle();
+        sample.visual.geometry = geometry;
+        sample.visual.orientation = orientation;
+        sample.visual.anchored = false;
+        sample.visual.copies = 0;
+        sample.state.angles = [0.; 3];
+        sample.state.orbit = [0.; 3];
+        sample
     }
 
     fn size(value: [f32; 3]) -> ParticleGeometry {
@@ -917,14 +911,14 @@ mod tests {
             shear * Mat3::from_diagonal(Vec3::new(-1., 1., 1.)),
         ] {
             let expected = linear.inverse().transpose();
-            let mut data = Vertices {
-                normals: input_normals.map(|normal| normal.to_array()).to_vec(),
-                ..Default::default()
-            };
+            let mut data = Vertices::default();
+            for normal in input_normals {
+                data.vertex(Vec3::ZERO, normal, [0.; 2], [1.; 4]);
+            }
             transform_bone(&mut data, Mat4::from_mat3(linear), Vec3::ZERO)?;
-            for (actual, input) in data.normals.iter().zip(input_normals) {
+            for (v, input) in data.iter().zip(input_normals) {
                 assert!(
-                    Vec3::from_array(*actual).abs_diff_eq((expected * input).normalize(), 1e-6)
+                    Vec3::from_slice(&v.normal).abs_diff_eq((expected * input).normalize(), 1e-6)
                 );
             }
         }
@@ -932,26 +926,21 @@ mod tests {
         // Original Shadow be15_anm021_000 slot38 ends, and slot39 starts,
         // with exact zero scale on both ancestors of hand37/hand54. Retain
         // the draw and geometry; its transformed triangles have zero area.
-        let mut declaration = guard_particle();
-        visual(&mut declaration).geometry = ring(16, UvLayout::Repeat);
-        let state = declaration.particle()?.state;
-        let mut data = geometry(&state, &declaration, 512, Mat3::IDENTITY)?;
-        let vertex_count = data.positions.len();
-        let colors = data.colors.clone();
-        let uv = data.uv.clone();
+        let mut sample = guard_particle();
+        sample.visual.geometry = ring(16, UvLayout::Repeat);
+
+        let mut data = sample.vertices(512)?;
+        let original = data.0.clone();
         let origin = Vec3::new(350., 110., 0.);
         let collapsed = Mat4::from_scale_rotation_translation(Vec3::ZERO, Quat::IDENTITY, origin);
         transform_bone(&mut data, collapsed, Vec3::new(1., 2., 3.))?;
-        assert!(vertex_count > 0);
-        assert_eq!(data.positions.len(), vertex_count);
-        assert!(data.positions.iter().all(|p| *p == origin.to_array()));
-        assert!(
-            data.normals
-                .iter()
-                .all(|n| Vec3::from_array(*n).is_finite())
-        );
-        assert_eq!(data.colors, colors);
-        assert_eq!(data.uv, uv);
+        resonance_content::observe!(!data.is_empty(), data.len() => original.len());
+        for (v, base) in data.iter().zip(original) {
+            assert_eq!(v.position[..3], origin.to_array());
+            assert!(Vec3::from_slice(&v.normal).is_finite());
+            assert_eq!(v.color, base.color);
+            assert_eq!(v.uv, base.uv);
+        }
         let invalid = Mat4::from_diagonal(Vec4::new(f32::NAN, 1., 1., 1.));
         assert!(transform_bone(&mut data, invalid, Vec3::ZERO).is_err());
         Ok(())
@@ -959,19 +948,25 @@ mod tests {
 
     #[test]
     fn changing_particle_geometry_keeps_hidden_and_failed_draws_valid() -> Result<()> {
-        let mut declaration = guard_particle();
-        let state = declaration.particle()?.state;
+        let mut sample = guard_particle();
+
         let data = crate::materials::GeometryData::default();
-        data.replace(std::iter::repeat_n(
-            crate::materials::GeometryVertex {
-                position: [0.; 4],
-                normal: [0.; 4],
-                uv: [0.; 4],
-                color: [1.; 4],
-            },
-            3,
-        ));
-        let mut vertices = Vertices::default();
+        data.replace(sample.vertices(512)?.0.into_iter().take(3));
+        use super::super::{DrawOrder, GeometryStream, Layer};
+        let mut world = World::new();
+        let mut stream = GeometryStream::default();
+        stream.draws.push((world.spawn_empty().id(), data.clone()));
+        let mut publish = |draw: &mut dyn FnMut(&mut Vertices) -> Result<()>| -> Result<bool> {
+            stream.next = 0;
+            stream.publish(
+                &mut world.commands(),
+                &default(),
+                None,
+                DrawOrder(Layer::Effects, 0, 0),
+                draw,
+            )?;
+            Ok(stream.next > 0)
+        };
         let snapshot = || {
             let mut stream = crate::materials::GeometryFrame::default();
             data.append_to(&mut stream);
@@ -984,20 +979,11 @@ mod tests {
             (ParticleShape::NoDraw, 0),
             (ParticleShape::Sphere { columns: 16 }, 960),
         ] {
-            visual(&mut declaration).geometry = shape;
-            visual(&mut declaration).copies = 0;
+            sample.visual.geometry = shape;
+            sample.visual.copies = 0;
             let previous = snapshot();
             let storage = data.storage();
-            let visible = update_geometry(&data, &mut vertices, |vertices| {
-                fill_geometry(
-                    vertices,
-                    &state,
-                    &declaration,
-                    0.,
-                    Uv::new(state.uv, [512; 2]),
-                    Mat3::IDENTITY,
-                )
-            })?;
+            let visible = publish(&mut |vertices| sample.draw(512, Mat3::IDENTITY).fill(vertices))?;
             assert_eq!(visible, count > 0);
             let published = snapshot();
             assert!(
@@ -1005,58 +991,53 @@ mod tests {
                 "empty geometry must never be published"
             );
             if !visible {
-                assert_eq!(data.storage(), storage);
-                assert_eq!(published, previous);
+                resonance_content::observe!(data.storage() => storage, published => previous);
                 continue;
             }
             assert_eq!(published.len(), count);
-            let fresh = geometry(&state, &declaration, 512, Mat3::IDENTITY)?;
-            for (index, vertex) in published.iter().enumerate() {
-                assert_eq!(&vertex.position[..3], fresh.positions[index]);
-                assert_eq!(&vertex.normal[..3], fresh.normals[index]);
-                assert_eq!(vertex.color, fresh.colors[index]);
-                assert_eq!(&vertex.uv[..2], fresh.uv[index]);
-                assert_eq!(&vertex.uv[2..], fresh.uv[index]);
+            let fresh = sample.vertices(512)?;
+            assert_eq!(published, fresh.0);
+            for v in published {
+                assert_eq!(v.position[3], 1.);
+                assert_eq!(v.normal[3], 0.);
+                assert_eq!(v.uv[2..], v.uv[..2]);
             }
         }
         // Failed generation must not publish partial or empty geometry either.
         let previous = snapshot();
         let storage = data.storage();
         assert!(
-            update_geometry(&data, &mut vertices, |vertices| {
-                vertices.positions.push([0.; 3]);
+            publish(&mut |vertices| {
+                vertices.vertex(Vec3::ZERO, Vec3::Z, [0.; 2], [1.; 4]);
                 bail!("failed particle geometry")
             })
             .is_err()
         );
-        assert_eq!(storage, data.storage());
-        assert_eq!(snapshot(), previous);
+        resonance_content::observe!(storage => data.storage(), snapshot() => previous);
         Ok(())
     }
 
     #[test]
     fn radial_quads_keep_ring_centers_and_advance_texture_panels() -> Result<()> {
-        let mut declaration = shape(
+        let mut sample = shape(
             ParticleShape::RadialQuads {
                 flat: true,
-                advance_u: true,
+                uv_layout: UvLayout::Advance,
             },
             Orientation::Billboard,
         );
-        let template = declaration.template_mut()?;
-        template.state.geometry_count = 12;
-        template.state.uv = [0, 0, 16, 16];
-        template.state.geometry = size([40., 40., 128.]);
-        let state = template.state.clone();
-        validate(&declaration)?;
-        let data = geometry(&state, &declaration, 256, Mat3::IDENTITY)?;
-        assert_eq!(data.positions.len(), 72);
-        for segment in 0..12 {
-            let vertices = &data.positions[segment * 6..segment * 6 + 6];
-            let center = vertices.iter().map(|&v| Vec3::from_array(v)).sum::<Vec3>() / 6.;
+        sample.state.geometry_count = 12;
+        sample.state.uv = [0, 0, 16, 16];
+        sample.state.geometry = size([40., 40., 128.]);
+
+        sample.validate()?;
+        let data = sample.vertices(256)?;
+        assert_eq!(data.len(), 72);
+        for (segment, vertices) in data.chunks_exact(6).enumerate() {
+            let center = vertices.iter().map(point).sum::<Vec3>() / 6.;
             assert!((center.truncate().length() - 128.).abs() < 0.001);
             assert_eq!(center.z, 0.);
-            assert_eq!(data.uv[segment * 6][0], segment as f32 / 16.);
+            assert_eq!(vertices[0].uv[0], segment as f32 / 16.);
         }
         Ok(())
     }
@@ -1067,46 +1048,47 @@ mod tests {
             (ParticleShape::TriangleBand, 3),
             (ParticleShape::SquareBand, 4),
         ] {
-            let mut declaration = shape(polygon, Orientation::World);
-            let template = declaration.template_mut()?;
-            template.state.uv = [384, 384, 64, 64];
-            template.state.geometry = size([8., 96., 304.]);
-            let state = template.state.clone();
-            validate(&declaration)?;
-            let data = geometry(&state, &declaration, 512, Mat3::IDENTITY)?;
-            assert_eq!(data.positions.len(), segments * 6);
+            let mut sample = shape(polygon, Orientation::World);
+            sample.state.uv = [384, 384, 64, 64];
+            sample.state.geometry = size([8., 96., 304.]);
+
+            sample.validate()?;
+            let data = sample.vertices(512)?;
+            assert_eq!(data.len(), segments * 6);
             for edge in 0..segments {
                 let start = edge * 6;
                 let next = (edge + 1) % segments * 6;
-                assert_eq!(data.positions[start + 1], data.positions[next]);
-                assert_eq!(data.positions[start + 5], data.positions[next + 2]);
-                assert_eq!(data.uv[start..start + 6], data.uv[..6]);
+                assert_eq!(data[start + 1].position[..3], data[next].position[..3]);
+                assert_eq!(data[start + 5].position[..3], data[next + 2].position[..3]);
+                assert_eq!(
+                    data.as_chunks::<6>().0[edge].map(|v| v.uv),
+                    data.as_chunks::<6>().0[0].map(|v| v.uv)
+                );
                 for (vertex, radius) in [304., 304., 400., 400., 304., 400.].into_iter().enumerate()
                 {
-                    let point = Vec3::from_array(data.positions[start + vertex]);
+                    let point = point(&data[start + vertex]);
                     assert!((point.truncate().length() - radius).abs() < 0.001);
                     assert_eq!(point.z, 4.);
                 }
             }
-            assert_eq!(data.uv[0], [0.75, 0.75]);
-            assert_eq!(data.uv[5], [0.875, 0.875]);
-            for triangle in data.positions.as_chunks::<3>().0 {
-                let [a, b, c] = std::array::from_fn(|i| Vec3::from_array(triangle[i]));
+            assert_eq!(data[0].uv[..2], [0.75, 0.75]);
+            assert_eq!(data[5].uv[..2], [0.875, 0.875]);
+            for triangle in data.as_chunks::<3>().0 {
+                let [a, b, c] = triangle.each_ref().map(point);
                 assert!((b - a).cross(c - a).z < 0.);
             }
-            visual(&mut declaration).copies = 1;
-            assert!(validate(&declaration).is_err());
+            sample.visual.copies = 1;
+            assert!(sample.validate().is_err());
         }
         Ok(())
     }
 
     #[test]
     fn billboard_trails_use_constructor_displacement_before_template_displacement() -> Result<()> {
-        let mut declaration = shape(ParticleShape::BillboardTrail, Orientation::Billboard);
-        let template = declaration.template_mut()?;
-        template.state.geometry_count = 2;
-        template.state.segment_offset = [None, None, Some(14.)];
-        template.state.geometry = ParticleGeometry::BillboardTrail {
+        let mut sample = shape(ParticleShape::BillboardTrail, Orientation::Billboard);
+        sample.state.geometry_count = 2;
+        sample.state.segment_offset = [None, None, Some(14.)];
+        sample.state.geometry = ParticleGeometry::BillboardTrail {
             size: [2., 4.],
             radius: 0.,
             radius_velocity: 0.,
@@ -1115,53 +1097,42 @@ mod tests {
             segment_angle_step: 0.,
             steps_per_segment: 1,
         };
-        let mut state = template.state.clone();
-        validate(&declaration)?;
+
+        sample.validate()?;
         for distance in [14., 99.] {
-            let data = geometry(&state, &declaration, 512, Mat3::IDENTITY)?;
-            assert_eq!(data.positions.len(), 12);
-            let first = Vec3::from_array(data.positions[0]);
-            let second = Vec3::from_array(data.positions[6]);
+            let data = sample.vertices(512)?;
+            assert_eq!(data.len(), 12);
+            let first = point(&data[0]);
+            let second = point(&data[6]);
             assert_eq!(second - first, Vec3::new(0., 0., -distance));
-            state.segment_offset = [None; 3];
+            sample.state.segment_offset = [None; 3];
         }
         Ok(())
     }
 
     #[test]
     fn group_billboards_use_live_bone_positions_and_empty_groups_draw_nothing() -> Result<()> {
-        let mut declaration = shape(ParticleShape::Quad, Orientation::Billboard);
-        let template = declaration.template_mut()?;
-        template.owner_bone = None;
-        template.state.effect_group = Some(9);
-        template.state.offset = [0., 3., 0.];
-        template.state.geometry = size([2., 4., 0.]);
-        let state = template.state.clone();
+        let mut sample = shape(ParticleShape::Quad, Orientation::Billboard);
+        sample.state.effect_group = Some(9);
+        sample.state.offset = [0., 3., 0.];
+        sample.state.geometry = size([2., 4., 0.]);
+
         let mut data = Vertices::default();
         let render = |data: &mut Vertices, points: &[Vec3]| {
-            group(
-                data,
-                &state,
-                0.,
-                &declaration,
-                Uv::new(state.uv, [64; 2]),
-                Mat3::IDENTITY,
-                points.iter().copied().map(Ok),
-            )
+            sample
+                .draw(64, Mat3::IDENTITY)
+                .group(data, points.iter().copied().map(Ok))
         };
         render(&mut data, &[])?;
-        assert!(data.positions.is_empty());
+        assert!(data.is_empty());
         render(
             &mut data,
             &[Vec3::new(10., 20., 30.), Vec3::new(40., 50., 60.)],
         )?;
-        let positions = &data.positions;
+        let positions = data.iter().map(point).collect::<Vec<_>>();
         assert_eq!(positions.len(), 12);
         for (first, second) in positions[..6].iter().zip(&positions[6..]) {
-            assert_eq!(
-                Vec3::from_array(*second) - Vec3::from_array(*first),
-                Vec3::splat(30.)
-            );
+            assert_eq!(*second - *first, Vec3::splat(30.));
             assert!(first[0] < 20. && first[1] < 30. && first[2] < 40.);
         }
         Ok(())
@@ -1169,7 +1140,7 @@ mod tests {
 
     #[test]
     fn motion_trail_joins_bends_and_fades_while_stopped() -> Result<()> {
-        let declaration: Declaration = serde_json::from_value(serde_json::json!({
+        let mut sample = Sample::from(serde_json::from_value(serde_json::json!({
             "kind": "particle",
             "template": {
                 "follow_origin": true, "gradient": true,
@@ -1184,130 +1155,126 @@ mod tests {
                 "texture": {"kind": "untextured"},
                 "blend": "additive"
             }
-        }))?;
-        validate(&declaration)?;
-        let mut state = declaration.particle()?.state;
+        }))?);
+        sample.validate()?;
+
         let head = [6., 3., 5.];
-        let ParticleGeometry::MotionTrail { points, .. } = &mut state.geometry else {
+        let ParticleGeometry::MotionTrail { points, .. } = &mut sample.state.geometry else {
             panic!("expected motion trail")
         };
         points.extend([head, head, [2., 3., 5.], [2., 4., 5.]]);
-        let output = geometry(&state, &declaration, 1, Mat3::IDENTITY)?;
-        assert_eq!(output.positions.len(), 12);
-        assert_eq!(output.positions[0], [0., -1., 0.]);
-        assert_eq!(output.positions[1], [0., 1., 0.]);
-        assert_eq!(output.positions[2], output.positions[6]);
-        assert_eq!(output.positions[5], output.positions[7]);
-        assert_eq!(output.colors[0], [160. / 255.; 4]);
-        assert_eq!(output.colors[11], [0.; 4]);
+        let output = sample.vertices(1)?;
+        assert_eq!(output.len(), 12);
+        assert_eq!(output[0].position[..3], [0., -1., 0.]);
+        assert_eq!(output[1].position[..3], [0., 1., 0.]);
+        assert_eq!(output[2].position[..3], output[6].position[..3]);
+        assert_eq!(output[5].position[..3], output[7].position[..3]);
+        assert_eq!(output[0].color, [160. / 255.; 4]);
+        assert_eq!(output[11].color, [0.; 4]);
         Ok(())
     }
 
     #[test]
     fn ribbon_connects_segments_uses_three_atlas_rows_and_preserves_state() -> Result<()> {
-        let mut declaration = shape(
+        let mut sample = shape(
             ParticleShape::Ribbon { depth: false },
             Orientation::Billboard,
         );
-        let template = declaration.template_mut()?;
-        template.gradient = true;
-        template.state.uv = [7, 11, 4, 6];
-        template.state.colors = [[128; 4], [0; 4]];
-        template.state.geometry_count = 4;
-        template.state.geometry = ParticleGeometry::Ribbon {
+        sample.gradient = true;
+        sample.state.uv = [7, 11, 4, 6];
+        sample.state.colors = [[128; 4], [0; 4]];
+        sample.state.geometry_count = 4;
+        sample.state.geometry = ParticleGeometry::Ribbon {
             length: 8.,
             width: 4.,
             jitter: 104.,
             phase: 6,
             phase_period: 0,
         };
-        validate(&declaration)?;
-        let mut state = declaration.particle()?.state;
-        let before = state.clone();
-        let output = geometry(&state, &declaration, 64, Mat3::IDENTITY)?;
-        assert_eq!(output.positions.len(), 24);
-        assert_eq!(output.positions[0], [-2., 8., 0.]);
-        assert_eq!(output.positions[2], [2., 6., 0.]);
-        assert_eq!(output.positions[14], [36., 2., 0.]);
-        assert_eq!(output.positions[23], [2., 0., 0.]);
-        for pair in output.positions.as_chunks::<6>().0.windows(2) {
-            let [a, b] = [pair[0], pair[1]];
+        sample.validate()?;
+
+        let before = sample.state.clone();
+        let output = sample.vertices(64)?;
+        assert_eq!(output.len(), 24);
+        assert_eq!(output[0].position[..3], [-2., 8., 0.]);
+        assert_eq!(output[2].position[..3], [2., 6., 0.]);
+        assert_eq!(output[14].position[..3], [36., 2., 0.]);
+        assert_eq!(output[23].position[..3], [2., 0., 0.]);
+        for pair in output.as_chunks::<6>().0.windows(2) {
+            let [a, b] = [pair[0], pair[1]].map(|quad| quad.each_ref().map(point));
             assert_eq!([a[3], a[5]], [b[0], b[1]]);
         }
         assert_eq!(
-            [0, 1, 2, 3].map(|segment| output.uv[segment * 6][1]),
+            [0, 1, 2, 3].map(|segment| output[segment * 6].uv[1]),
             [11., 17., 17., 23.].map(|v| v / 64.)
         );
-        assert_eq!(output.colors[2], [96. / 255.; 4]);
-        assert_eq!(state, before);
-        assert_eq!(
-            output.positions,
-            geometry(&state, &declaration, 64, Mat3::IDENTITY)?.positions
-        );
-        if let ParticleGeometry::Ribbon { phase, .. } = &mut state.geometry {
+        assert_eq!(output[2].color, [96. / 255.; 4]);
+        assert_eq!(sample.state, before);
+        assert_eq!(output.0, sample.vertices(64)?.0);
+        if let ParticleGeometry::Ribbon { phase, .. } = &mut sample.state.geometry {
             *phase = 255;
         }
         for count in [4, 5, 6] {
-            state.geometry_count = count;
-            let output = geometry(&state, &declaration, 64, Mat3::IDENTITY)?;
-            assert_eq!(output.positions.len(), usize::from(count) * 6);
+            sample.state.geometry_count = count;
+            let output = sample.vertices(64)?;
+            assert_eq!(output.len(), usize::from(count) * 6);
         }
         Ok(())
     }
 
     #[test]
     fn sphere_geometry_is_world_oriented_and_does_not_advance_state() -> Result<()> {
-        let mut declaration = guard_particle();
-        let mut state = declaration.particle()?.state;
-        state.angles = [0.; 3];
-        let ParticleGeometry::Size { value, .. } = &mut state.geometry else {
+        let mut sample = guard_particle();
+
+        sample.state.angles = [0.; 3];
+        let ParticleGeometry::Size { value, .. } = &mut sample.state.geometry else {
             panic!("sphere dimensions");
         };
         *value = [10., 777., 20.];
-        let before = state.clone();
+        let before = sample.state.clone();
         let camera = Mat3::from_rotation_x(0.7) * Mat3::from_rotation_y(1.1);
-        let output = geometry(&state, &declaration, 512, camera)?;
-        let held = geometry(&state, &declaration, 512, Mat3::IDENTITY)?;
-        assert_eq!(output.positions.len(), 960);
-        assert_eq!(output.positions, held.positions);
-        assert_eq!(state, before);
+        let output = sample.draw(512, camera).vertices()?;
+        let held = sample.vertices(512)?;
+        assert_eq!(output.len(), 960);
+        assert_eq!(output.0, held.0);
+        assert_eq!(sample.state, before);
         assert!(
-            output.positions.iter().all(|point| point[0].abs() <= 20.
+            output.iter().map(point).all(|point| point[0].abs() <= 20.
                 && point[1].abs() <= 20.
                 && point[2].abs() <= 10.)
         );
-        visual(&mut declaration).geometry = ParticleShape::Sphere { columns: 8 };
-        validate(&declaration)?;
-        let coarse = geometry(&state, &declaration, 512, camera)?;
-        assert_eq!(coarse.positions.len(), output.positions.len() / 2);
-        visual(&mut declaration).geometry = ParticleShape::Sphere { columns: 0 };
-        assert!(validate(&declaration).is_err());
+        sample.visual.geometry = ParticleShape::Sphere { columns: 8 };
+        sample.validate()?;
+        let coarse = sample.draw(512, camera).vertices()?;
+        assert_eq!(coarse.len(), output.len() / 2);
+        sample.visual.geometry = ParticleShape::Sphere { columns: 0 };
+        assert!(sample.validate().is_err());
         Ok(())
     }
 
     #[test]
     fn spiral_vertices_follow_live_signed_segment_steps() -> Result<()> {
-        let declaration = fixture_particle(
+        let mut sample = fixture_particle(
             include_str!("../../../game/tests/fixtures/sheena-normal-particles.json"),
             "declarations",
             "45",
         );
-        validate(&declaration)?;
-        let mut state = declaration.particle()?.state;
-        state.angles = [0.; 3];
-        let forward = geometry(&state, &declaration, 512, Mat3::IDENTITY)?;
+        sample.validate()?;
+
+        sample.state.angles = [0.; 3];
+        let forward = sample.vertices(512)?;
         let ParticleGeometry::Spiral {
             segment_angle_step, ..
-        } = &mut state.geometry
+        } = &mut sample.state.geometry
         else {
             panic!("spiral dimensions");
         };
         *segment_angle_step = -*segment_angle_step;
-        let reverse = geometry(&state, &declaration, 512, Mat3::IDENTITY)?;
-        assert_eq!(forward.positions.len(), 24);
-        assert_eq!(reverse.positions.len(), 24);
-        assert!(forward.positions.iter().any(|point| point[1] < -1.));
-        for (forward, reverse) in forward.positions.iter().zip(&reverse.positions) {
+        let reverse = sample.vertices(512)?;
+        assert_eq!(forward.len(), 24);
+        assert_eq!(reverse.len(), 24);
+        assert!(forward.iter().map(point).any(|point| point[1] < -1.));
+        for (forward, reverse) in forward.iter().map(point).zip(reverse.iter().map(point)) {
             assert_eq!(forward[0], reverse[0]);
             assert_eq!(forward[1], -reverse[1]);
             assert_eq!(forward[2], reverse[2]);
@@ -1317,22 +1284,22 @@ mod tests {
 
     #[test]
     fn orbit_billboards_keep_fractional_angles_and_radius() -> Result<()> {
-        let declaration = shape(ParticleShape::Orbit, Orientation::World);
-        let mut state = declaration.particle()?.state;
-        state.geometry_count = 4;
-        state.angles = [0., -90., 0.5];
-        state.orbit = [0.; 3];
-        let ParticleGeometry::Size { value, .. } = &mut state.geometry else {
+        let mut sample = shape(ParticleShape::Orbit, Orientation::World);
+
+        sample.state.geometry_count = 4;
+        sample.state.angles = [0., -90., 0.5];
+        sample.state.orbit = [0.; 3];
+        let ParticleGeometry::Size { value, .. } = &mut sample.state.geometry else {
             panic!("orbit size");
         };
         *value = [2., 2., 10.];
-        let output = geometry(&state, &declaration, 512, Mat3::IDENTITY)?;
-        assert_eq!(output.positions.len(), 24);
-        for quad in output.positions.as_chunks::<6>().0 {
-            let center = (Vec3::from_array(quad[0]) + Vec3::from_array(quad[5])) * 0.5;
+        let output = sample.vertices(512)?;
+        assert_eq!(output.len(), 24);
+        for quad in output.as_chunks::<6>().0 {
+            let center = (point(&quad[0]) + point(&quad[5])) * 0.5;
             assert!((center.length() - 10.).abs() < 0.00001);
         }
-        let first = (output.positions[0][1] + output.positions[5][1]) * 0.5;
+        let first = (output[0].position[1] + output[5].position[1]) * 0.5;
         assert!(first > 0. && first < 0.1);
         Ok(())
     }
@@ -1340,25 +1307,23 @@ mod tests {
     #[test]
     fn shadow_batch_keeps_footprints_and_fades_at_edges() {
         let mut data = Vertices::default();
-        shadows(&mut data, std::iter::empty());
-        assert!(data.positions.is_empty());
+        shadows(&mut data, []);
+        assert!(data.is_empty());
         shadows(
             &mut data,
             [
                 ([10., 1., 30.], 20., [0, 0, 0, 255]),
                 ([90., 1., 30.], 10., [0, 0, 0, 128]),
-            ]
-            .into_iter(),
+            ],
         );
-        let points = &data.positions;
+        let points = data.iter().map(point).collect::<Vec<_>>();
         assert!(points.iter().any(|p| p[0] < 10.));
         assert!(points.iter().any(|p| p[0] > 90.));
         assert!(points.iter().all(|p| p[1] == 1.
             && ((p[0] - 10.).hypot(p[2] - 30.) <= 20.001
                 || (p[0] - 90.).hypot(p[2] - 30.) <= 10.001)));
-        let normals = &data.normals;
-        assert!(normals.iter().all(|n| n[1] > 0.99));
-        let colors = &data.colors;
+        assert!(data.iter().all(|v| v.normal[1] > 0.99));
+        let colors = data.iter().map(|v| v.color).collect::<Vec<_>>();
         assert!(colors.iter().any(|c| c[3] == 0.));
         assert!(colors.iter().any(|c| c[3] == 1.));
         assert!(colors.iter().any(|c| c[3] == 128. / 255.));
@@ -1376,8 +1341,7 @@ mod tests {
             [[1.; 4]; 2],
             Uv::new([0; 4], [512; 2]),
         );
-        assert_eq!(vertices.positions.len(), 6);
-        assert_eq!(vertices.uv, [[0.; 2]; 6]);
+        resonance_content::observe!(vertices.len() => 6, vertices.iter().all(|v| v.uv == [0.; 4]));
         let uv = Uv::new([2, 0, 8, 16], [1; 2]);
         assert_eq!(uv.panel(UvLayout::Cycle, 128, 0).at(0), [1026., 0.]);
         assert_eq!(uv.panel(UvLayout::HalfWidthCycle, 1, 0).at(0), [6., 0.]);
@@ -1386,12 +1350,16 @@ mod tests {
 
     const RECT: [i16; 4] = [2, 3, 8, 16];
     fn panel_uv(shape: ParticleShape, columns: u8) -> Result<Vec<[f32; 2]>> {
-        let mut declaration = guard_particle();
-        let mut state = declaration.particle()?.state;
-        visual(&mut declaration).geometry = shape;
-        state.uv = RECT;
-        state.geometry_count = columns;
-        Ok(geometry(&state, &declaration, 1, Mat3::IDENTITY)?.uv)
+        let mut sample = guard_particle();
+
+        sample.visual.geometry = shape;
+        sample.state.uv = RECT;
+        sample.state.geometry_count = columns;
+        Ok(sample
+            .vertices(1)?
+            .iter()
+            .map(|v| [v.uv[0], v.uv[1]])
+            .collect())
     }
 
     #[test]
@@ -1445,8 +1413,8 @@ mod tests {
             }
         }
         let mut invalid = guard_particle();
-        visual(&mut invalid).geometry = shell(16, AlternatingHalves { panels_per_half: 0 });
-        assert!(validate(&invalid).is_err());
+        invalid.visual.geometry = shell(16, AlternatingHalves { panels_per_half: 0 });
+        assert!(invalid.validate().is_err());
         Ok(())
     }
 }

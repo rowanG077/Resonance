@@ -1,11 +1,9 @@
 //! Physical geometry and texture recipes retained independently of renderer
 //! support. Paths name owned files; material table labels are authored symbols.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
-mod draws;
+use serde::{Deserialize, de::Error};
 #[cfg(test)]
 mod tests;
-mod texture;
 
 /// Start with vertex color and apply the operations in order, clamping to [0, 1].
 /// Inherited state is explicit; native GPU stage counts are not authoring data.
@@ -64,7 +62,7 @@ impl MaterialRecipe {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[symphonia_script::asset]
 pub struct Scene {
     #[asset_schema(as = "crate::media::links::MeshFile")]
     pub mesh: String,
@@ -73,20 +71,31 @@ pub struct Scene {
     pub bone_names: Vec<String>,
     #[serde(default, skip_serializing_if = "TextureSource::is_empty")]
     pub textures: TextureSource,
-    #[serde(with = "draws")]
-    #[asset_schema(as = "Vec<draws::Binding>")]
+    #[serde(deserialize_with = "Draw::list")]
+    #[asset_schema(as = "Vec<Draw>")]
     pub draws: Vec<Draw>,
 }
 
-#[derive(Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(rename_all = "snake_case")]
+#[symphonia_script::asset(snake_case)]
 pub enum TextureSource {
     Caller,
     #[serde(untagged)]
     Local(TextureCatalogue),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+impl Default for TextureSource {
+    fn default() -> Self {
+        Self::Local(TextureCatalogue::default())
+    }
+}
+
+impl TextureSource {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Local(catalogue) if catalogue.textures.is_empty())
+    }
+}
+
+#[symphonia_script::asset(strict, sparse)]
 pub struct Draw {
     /// Empty authored draws retain their metadata and hierarchy without a mesh.
     pub mesh: Option<usize>,
@@ -94,6 +103,7 @@ pub struct Draw {
     /// Resolved from the current GLB; native import prepares the same index.
     #[serde(skip)]
     pub model_node: Option<usize>,
+    #[required]
     pub draw_order: u32,
     /// Importer-only alpha classification used when preparing field materials.
     /// It is derived from the current pixels and vertex colors, never authored.
@@ -103,34 +113,49 @@ pub struct Draw {
     pub textures: Vec<Texture>,
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+impl Draw {
+    // Match the native mesh traversal even when a mod writes rows out of
+    // order. Empty draws can repeat because they carry material state.
+    fn list<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Vec<Self>, D::Error> {
+        let mut draws = Vec::<Self>::deserialize(input)?;
+        draws.sort_by_key(|row| (row.mesh, row.draw_order));
+        if draws
+            .windows(2)
+            .any(|pair| pair[0].mesh.is_some() && pair[0].mesh == pair[1].mesh)
+        {
+            return Err(D::Error::custom(
+                "mesh has more than one material assignment",
+            ));
+        }
+        Ok(draws)
+    }
+}
+
+#[symphonia_script::asset(sparse, PartialEq, Eq)]
 pub struct Texture {
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub stage: u8,
     /// Authored table label, never a filesystem path.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
+    #[required]
     pub image: u16,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub wrap: [crate::TextureWrap; 2],
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub min_filter: crate::texture::Filter,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub mag_filter: crate::texture::Filter,
 }
 
 /// Alternate images for one texture slot. KTX2 owns dimensions and pixel format.
-#[derive(Debug, Clone, symphonia_script::AssetSchema)]
-#[asset_schema(as = "texture::Image")]
+#[symphonia_script::asset(strict, omit_none)]
 pub struct TextureImage {
+    #[initial(TextureCatalogue::default_sampler())]
     pub sampler: crate::texture::Sampler,
+    #[asset_schema(as = "Vec<crate::media::links::ImageFile>")]
     pub images: Vec<String>,
     /// Pixel coordinate space for UI consumers; 3D materials use normalized UVs.
     pub size: Option<[u32; 2]>,
 }
 
-#[derive(Debug, Clone, Default, symphonia_script::AssetSchema)]
-#[asset_schema(as = "texture::Bank")]
+#[symphonia_script::asset(Default)]
+#[serde(transparent)]
 pub struct TextureCatalogue {
     pub textures: Vec<Option<TextureImage>>,
 }
@@ -254,9 +279,8 @@ impl TextureCatalogue {
             ensure!(!texture.images.is_empty(), "empty physical texture");
             texture.sampler.validate()?;
             if let Some(size) = texture.size {
-                ensure!(
-                    size.iter().all(|v| (1..=4096).contains(v)),
-                    "invalid image bank coordinates"
+                requirements!("invalid image bank coordinates" =>
+                    size.iter().all(|v| (1..=4096).contains(v))
                 );
             }
             for path in &texture.images {

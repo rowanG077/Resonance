@@ -57,8 +57,7 @@ pub(super) fn install(
         let path = effects.entry_path();
         let mut bank: Definition = assets.load(&path)?;
         let slot = usize::from(id.raw()) * 4;
-        let start = dol::u32(directory, slot)?;
-        let end = dol::u32(directory, slot + 4)?;
+        native!(be directory; u32 { start: slot, end: slot + 4 });
         archive.seek(SeekFrom::Start(start.into()))?;
         let mut compressed = vec![0; (end - start) as usize];
         archive.read_exact(&mut compressed)?;
@@ -76,10 +75,7 @@ pub(super) fn install(
             }
             count += 1;
         }
-        let art = bank
-            .artwork
-            .as_mut()
-            .context("missing enemy effect artwork")?;
+        let art = bank.art.as_mut().context("missing enemy effect artwork")?;
         if TEXTURES.contains(id) {
             for (&slot, model) in &art.models {
                 let field = 0x180 + 4 * usize::from(slot);

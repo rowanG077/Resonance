@@ -24,9 +24,7 @@ pub use manual::*;
 pub use presentation::*;
 pub use rename::*;
 pub use status::*;
-pub use strategy::{
-    STRATEGY_COUNTS, STRATEGY_NAME_CHARACTERS, StrategyData, StrategyOption, StrategyPreset,
-};
+pub use strategy::{STRATEGY_COUNTS, STRATEGY_NAME_CHARACTERS, StrategyData, StrategyPreset};
 pub use synopsis::*;
 pub use text::*;
 pub use title_awards::*;
@@ -54,24 +52,7 @@ pub enum ItemView {
     NameEditor,
 }
 
-// Projected menu data uses numeric categories, while authored items use names.
-mod menu_category {
-    use serde::{Deserialize, Deserializer, Serializer};
-    use symphonia_constants::ItemCategory;
-
-    pub fn serialize<S: Serializer>(
-        value: &ItemCategory,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u8(value.raw())
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<ItemCategory, D::Error> {
-        ItemCategory::try_from(u8::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
+pub use crate::items::{Action as ItemUse, Entry as Item};
 
 impl Item {
     /// Preserve the original item scan within a category or a display-name
@@ -174,37 +155,6 @@ impl TechniqueUse {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Item {
-    #[serde(with = "menu_category")]
-    pub category: symphonia_constants::ItemCategory,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub native_order: Option<u32>,
-    #[serde(default)]
-    pub field_usable: bool,
-    /// Original item usage bit2, independent of the field-use effect.
-    pub battle_usable: bool,
-    #[serde(default)]
-    pub view: Option<ItemView>,
-    /// Slash, thrust, defense, intelligence, accuracy, evasion, luck.
-    pub equipment_stats: [i16; 7],
-    #[serde(default)]
-    pub properties: EquipmentProperties,
-    /// Base sale value; shop purchase prices apply the trade multiplier.
-    pub price: u32,
-    pub transforms_to: Option<crate::items::Key>,
-    pub field_use: Option<ItemUse>,
-    pub attention: Option<ItemAttention>,
-    #[serde(default)]
-    pub meal_recovery_excluded: bool,
-    #[serde(default)]
-    pub battle_use: Option<crate::items::BattlePolicy>,
-    #[serde(default)]
-    pub icon: Option<crate::items::Icon>,
-    #[serde(default)]
-    pub model: Option<crate::battle_model::document::EquipmentKey>,
-}
-
 #[symphonia_script::asset(snake_case, Copy)]
 pub enum ItemAttention {
     LowHp,
@@ -215,27 +165,6 @@ pub enum ItemAttention {
     Ailment,
     AllAilments,
     MagicalAilment,
-}
-
-#[symphonia_script::asset(kind, Copy)]
-pub enum ItemUse {
-    Recover {
-        hp: u8,
-        tp: u8,
-        party: bool,
-    },
-    Revive,
-    Cure,
-    /// Flat HP and TP use whole points. Other flat bonuses use tenths.
-    Herb {
-        stat: usize,
-        amount: u16,
-        percent: bool,
-    },
-    Transform,
-    EncounterRate {
-        rate: u8,
-    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -252,7 +181,6 @@ pub struct Title {
 
 pub(crate) struct PreparedRules {
     pub menu: MenuData,
-    pub inventory: BTreeMap<crate::items::Key, crate::session::ItemDefinition>,
     pub learning: BTreeMap<crate::characters::Key, Vec<crate::arte::document::Key>>,
 }
 
@@ -267,9 +195,8 @@ impl MenuData {
         let techniques = crate::arte::document::load(files)?;
         for (key, item) in &mut items.menu {
             if let Some(form) = &mut item.properties.battle_form {
-                ensure!(
-                    item.category == symphonia_constants::ItemCategory::Doll,
-                    "battle form requires a doll item: {key}"
+                requirements!("battle form requires a doll item: {key}" =>
+                    item.category == symphonia_constants::ItemCategory::Doll
                 );
                 let profile = files
                     .catalogue::<crate::battle_rules::Character>()?
@@ -374,7 +301,6 @@ impl MenuData {
         };
         Ok(PreparedRules {
             menu: data,
-            inventory: items.inventory,
             learning: techniques.catalogue.learning,
         })
     }
@@ -419,9 +345,8 @@ impl MenuData {
         self.validate_gameplay()?;
         self.validate_presentation()?;
         for text in self.texts() {
-            ensure!(
-                text.len() <= 4096 && text.chars().all(|c| !c.is_control() || c == '\n'),
-                "invalid menu text {text:?}"
+            requirements!("invalid menu text {text:?}" =>
+                text.len() <= 4096, text.chars().all(|c| !c.is_control() || c == '\n')
             );
         }
         Ok(())
@@ -430,22 +355,18 @@ impl MenuData {
     /// Shared inventory, character, technique and battle data. Optional page
     /// resources are validated when that page is selected.
     pub fn validate_gameplay(&self) -> Result<()> {
-        ensure!(
-            self.items.len() <= usize::from(u16::MAX)
-                && self.techniques.len() <= usize::from(u16::MAX),
-            "menu catalogue exceeds UI handle capacity"
-        );
-        ensure!(
-            self.items.keys().is_sorted() && self.techniques.keys().is_sorted(),
-            "menu entries must follow catalogue key order"
-        );
-        ensure!(!self.items.is_empty(), "empty item catalogue");
-        ensure!(
-            self.initial_names.values().all(|name| !name.is_empty()
-                && name.len() <= 48
-                && !name.chars().any(char::is_control)),
-            "invalid initial character name"
-        );
+        requirements! {
+            "menu catalogue exceeds UI handle capacity" =>
+                self.items.len() <= usize::from(u16::MAX),
+                self.techniques.len() <= usize::from(u16::MAX);
+            "menu entries must follow catalogue key order" =>
+                self.items.keys().is_sorted(), self.techniques.keys().is_sorted();
+            "empty item catalogue" => !self.items.is_empty();
+            "invalid initial character name" =>
+                self.initial_names.values().all(|name| !name.is_empty()
+                    && name.len() <= 48
+                    && !name.chars().any(char::is_control));
+        }
         for (key, item) in &self.items {
             ensure!(
                 item.transforms_to
@@ -455,19 +376,16 @@ impl MenuData {
             );
         }
         for (key, tech) in &self.techniques {
-            ensure!(
-                tech.rank <= 2
-                    && tech.route <= 3
-                    && tech.element <= 8
-                    && tech
-                        .prerequisite
-                        .as_ref()
-                        .is_none_or(|key| self.techniques.contains_key(key))
-                    && tech
-                        .alternatives
-                        .iter()
-                        .all(|key| self.techniques.contains_key(key)),
-                "invalid technique {key}"
+            requirements!("invalid technique {key}" =>
+                tech.rank <= 2, tech.route <= 3, tech.element <= 8,
+                tech
+                    .prerequisite
+                    .as_ref()
+                    .is_none_or(|key| self.techniques.contains_key(key)),
+                tech
+                    .alternatives
+                    .iter()
+                    .all(|key| self.techniques.contains_key(key))
             );
         }
         self.strategy.validate_rules()?;

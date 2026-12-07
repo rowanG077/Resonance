@@ -9,6 +9,8 @@ pub(crate) struct Input<'a> {
     pub alpha: f32,
 }
 struct Accessory {
+    key: Key,
+    frame: accessories::Frame,
     tint: ([u8; 4], [u8; 4]),
     uv: Option<(usize, [f32; 2], [f32; 2])>,
     bones: Matrices,
@@ -16,6 +18,7 @@ struct Accessory {
 }
 
 struct SparklePair {
+    sample: accessories::Sparkle,
     from: Vec3,
     to: Vec3,
     alpha: [f32; 2],
@@ -40,14 +43,22 @@ pub(super) struct Cache {
     key: Option<((u32, u64), bool)>,
     pub scenery: BTreeMap<u8, Scenery>,
     attachments: Vec<Accessory>,
-    pub accessories: Vec<(resonance_battle::ResourceId, Key, accessories::Frame)>,
     pub order: ActorOrder,
     pose_tick: u64,
     pub next_uv_tick: u64,
-    sparkles_pairs: Vec<SparklePair>,
-    pub sparkles: Vec<accessories::Sparkle>,
+    sparkles: Vec<SparklePair>,
 }
 impl Cache {
+    pub fn accessories(
+        &self,
+    ) -> impl Iterator<Item = (ResourceId, Key, &accessories::Frame)> + Clone {
+        self.attachments
+            .iter()
+            .map(|a| (a.source.resource, a.key, &a.frame))
+    }
+    pub fn sparkles(&self) -> impl Iterator<Item = &accessories::Sparkle> + Clone {
+        self.sparkles.iter().map(|p| &p.sample)
+    }
     pub fn sample(
         &mut self,
         view: &mut View,
@@ -61,7 +72,8 @@ impl Cache {
         for scenery in self.scenery.values_mut() {
             scenery.bones.sample(alpha, &mut scenery.pose);
         }
-        for (pair, (_, _, out)) in self.attachments.iter_mut().zip(&mut self.accessories) {
+        for pair in &mut self.attachments {
+            let out = &mut pair.frame;
             pair.bones.sample(alpha, &mut out.bones.global);
             out.world = accessories::placement(
                 &pair.source,
@@ -82,12 +94,13 @@ impl Cache {
             }
         }
         let independent = self
-            .accessories
+            .attachments
             .iter()
-            .filter(|(_, key, _)| matches!(key, Key::Independent(_)))
-            .map(|(_, _, frame)| frame.world[3][..3].try_into().unwrap());
+            .filter(|a| matches!(a.key, Key::Independent(_)))
+            .map(|a| a.frame.world[3][..3].try_into().unwrap());
         self.order.sort(rendered, independent)?;
-        for (pair, out) in self.sparkles_pairs.iter().zip(&mut self.sparkles) {
+        for pair in &mut self.sparkles {
+            let out = &mut pair.sample;
             out.position = pair.from.lerp(pair.to, alpha);
             // The output keeps the committed atlas palette and lifetime.
             out.opacity = 1.;
@@ -108,8 +121,6 @@ impl Cache {
         self.next_uv_tick = next_clock.uv;
         self.scenery.clear();
         self.attachments.clear();
-        self.accessories.clear();
-        self.sparkles_pairs.clear();
         self.sparkles.clear();
         // Attached layers follow the first layer, which is always prepared first.
         for (slot, _) in &view.scenery {
@@ -182,7 +193,8 @@ impl Cache {
                     let b = j.map(|j| &future[j]);
                     let source = a.or(b).unwrap();
                     let target = b.unwrap_or(source);
-                    self.sparkles_pairs.push(SparklePair {
+                    self.sparkles.push(SparklePair {
+                        sample: source.clone(),
                         from: source.position,
                         to: target.position,
                         alpha: [
@@ -190,7 +202,6 @@ impl Cache {
                             b.map_or(0., accessories::Sparkle::alpha),
                         ],
                     });
-                    self.sparkles.push(source.clone());
                 }
             }
             for frame in from {
@@ -223,8 +234,9 @@ impl Cache {
                     uv,
                     source: state.source.clone(),
                     bones: Matrices::new(&frame.bones, &future.bones),
+                    key,
+                    frame,
                 });
-                self.accessories.push((state.source.resource, key, frame));
             }
         }
         self.key = Some((input.revision, input.next.is_some()));

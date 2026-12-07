@@ -18,6 +18,23 @@ pub(crate) struct Scene {
     skins: Vec<Value>,
 }
 
+/// Steam binds several weighted influences per vertex. GPL emits a single
+/// rigid influence, but uses the same UV and skin attribute layout in glTF.
+pub(crate) fn attributes<'a>(
+    extra_uvs: impl IntoIterator<Item = &'a Vec<[f32; 2]>>,
+    joints: Option<&'a Vec<[u16; 4]>>,
+    weights: Option<&'a Vec<[f32; 4]>>,
+) -> Vec<(String, Attribute<'a>)> {
+    let mut attributes = map_rows(extra_uvs.into_iter().enumerate(), |(slot, uv)| {
+        (format!("TEXCOORD_{}", slot + 1), Attribute::Float2(uv))
+    });
+    if let Some((joints, weights)) = joints.zip(weights) {
+        attributes.push(("JOINTS_0".into(), Attribute::UnsignedShort4(joints)));
+        attributes.push(("WEIGHTS_0".into(), Attribute::Float4(weights)));
+    }
+    attributes
+}
+
 impl Scene {
     pub fn bone(&mut self, name: &str, rest: Transform, camera_facing: bool) -> &mut Value {
         let index = self.nodes.len();
@@ -97,10 +114,7 @@ impl Model {
         outline: Option<&[Vec<[f32; 3]>]>,
         include: impl Fn(usize) -> bool,
     ) -> Result<Vec<u8>> {
-        ensure!(
-            tints.len() == self.materials.records.len(),
-            "missing material tint"
-        );
+        requirements!("missing material tint" => tints.len() == self.materials.records.len());
         let mut scene = self.gltf_nodes()?;
         if self.meshes.iter().any(|mesh| mesh.joints.is_some()) {
             scene.skin(
@@ -116,30 +130,12 @@ impl Model {
                 continue;
             }
             let tint = tints[usize::from(mesh.material)];
-            let colors = mesh
-                .colors
-                .iter()
-                .map(|color| std::array::from_fn(|i| color[i] * tint[i]))
-                .collect::<Vec<_>>();
+            let colors = map_rows(&mesh.colors, |color| {
+                std::array::from_fn(|i| color[i] * tint[i])
+            });
             let positions = outline.map_or(&mesh.positions, |positions| &positions[index]);
-            let vectors = |values: &[[f32; 3]]| {
-                values
-                    .iter()
-                    .copied()
-                    .map(coordinates::vector)
-                    .collect::<Vec<_>>()
-            };
-            let mut attributes = mesh
-                .texcoords
-                .iter()
-                .enumerate()
-                .skip(1)
-                .map(|(i, uv)| (format!("TEXCOORD_{i}"), Attribute::Float2(uv)))
-                .collect::<Vec<_>>();
-            if let (Some(joints), Some(weights)) = (&mesh.joints, &mesh.weights) {
-                attributes.push(("JOINTS_0".into(), Attribute::UnsignedShort4(joints)));
-                attributes.push(("WEIGHTS_0".into(), Attribute::Float4(weights)));
-            }
+            let vectors =
+                |values: &[[f32; 3]]| map_rows(values.iter().copied(), coordinates::vector);
             if mesh.texcoords.is_empty() {
                 untextured.resize(mesh.positions.len(), [0.; 2]);
             }
@@ -149,7 +145,11 @@ impl Model {
                 texcoords: mesh.texcoords.first().unwrap_or(&untextured),
                 colors: Some(&colors),
                 normals: Some(&vectors(&mesh.normals)),
-                attributes: &attributes,
+                attributes: &attributes(
+                    mesh.texcoords.iter().skip(1),
+                    mesh.joints.as_ref(),
+                    mesh.weights.as_ref(),
+                ),
                 indices: &coordinates::triangles(&mesh.indices),
                 primitives: &[(4, 0..mesh.indices.len())],
             });

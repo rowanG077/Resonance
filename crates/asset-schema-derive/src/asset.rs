@@ -12,6 +12,7 @@ pub fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
     let mut policies = Vec::new();
     let mut sparse = false;
     let mut helpers = TokenStream::new();
+    let mut checked = false;
     let mut optional = false;
     let mut selected = Vec::new();
     for arg in Punctuated::<Meta, Token![,]>::parse_terminated.parse2(args)? {
@@ -41,7 +42,11 @@ pub fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             // Records with nonzero defaults compare against the record, not
             // the field type. Keep serde(with) adapters on the chosen fields.
             policies.push(quote!(default));
-            helpers = overrides(&mut definition)?;
+            helpers.extend(overrides(&mut definition)?);
+        } else if path.is_ident("checked") {
+            checked = true;
+        } else if path.is_ident("array") {
+            helpers.extend(array(&definition)?);
         } else if path.is_ident("omit_none") {
             optional = true;
         } else if path.is_ident("sparse") {
@@ -93,7 +98,13 @@ pub fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
                     continue;
                 }
                 let name = field.ident.as_ref().unwrap();
-                let ty = match &field.ty {
+                // Declarative macros pass a type fragment through an
+                // invisible group. It has the same wire contract as a literal type.
+                let mut field_type = &field.ty;
+                while let Type::Group(group) = field_type {
+                    field_type = &group.elem;
+                }
+                let ty = match field_type {
                     Type::Path(ty) => ty.path.segments.last().unwrap().ident.to_string(),
                     _ => String::new(),
                 };
@@ -134,12 +145,54 @@ pub fn expand(args: TokenStream, item: TokenStream) -> syn::Result<TokenStream> 
             ));
         }
     }
+    if checked {
+        helpers.extend(checked_reader(&definition, &policies)?);
+    } else {
+        derives.push(parse_quote!(::serde::Deserialize));
+    }
     Ok(quote! {
-        #[derive(Debug, Clone, ::serde::Serialize, ::serde::Deserialize,
+        #[derive(Debug, Clone, ::serde::Serialize,
                  ::symphonia_script::AssetSchema, #(#derives),*)]
         #(#[serde(#policies)])*
         #definition
         #helpers
+    })
+}
+
+// Serde's remote derive constructs the real record. Keep the unchecked
+// entry point local to this implementation so callers cannot bypass validate.
+fn checked_reader(record: &DeriveInput, policies: &[TokenStream]) -> syn::Result<TokenStream> {
+    let owner = &record.ident;
+    let Data::Struct(body) = &record.data else {
+        return Err(syn::Error::new_spanned(owner, "checked requires a struct"));
+    };
+    if !record.generics.params.is_empty() || !matches!(body.fields, Fields::Named(_)) {
+        return Err(syn::Error::new_spanned(
+            owner,
+            "checked requires a concrete named record",
+        ));
+    }
+    let wire = owner.to_string();
+    let attrs = record.attrs.iter().filter(|a| a.path().is_ident("serde"));
+    let mut fields = body.fields.clone();
+    for field in &mut fields {
+        field.attrs.retain(|a| a.path().is_ident("serde"));
+    }
+    Ok(quote! {
+        impl<'de> ::serde::Deserialize<'de> for #owner {
+            fn deserialize<D: ::serde::Deserializer<'de>>(reader: D)
+                -> ::core::result::Result<Self, D::Error>
+            {
+                #[derive(::serde::Deserialize)]
+                #[serde(remote = #wire)]
+                #(#[serde(#policies)])*
+                #(#attrs)*
+                struct Checked #fields
+                let value = Checked::deserialize(reader)?;
+                value.validate().map_err(::serde::de::Error::custom)?;
+                Ok(value)
+            }
+        }
     })
 }
 
@@ -200,4 +253,39 @@ fn initial_values(
             .push(parse_quote!(#[serde(default = #initial, skip_serializing_if = #skip)]));
     }
     Ok(())
+}
+
+// A named asset record and its positional engine table have one fixed order.
+// Let the compiler check that every member has the same type.
+fn array(definition: &DeriveInput) -> syn::Result<TokenStream> {
+    let owner = &definition.ident;
+    let Data::Struct(record) = &definition.data else {
+        return Err(syn::Error::new_spanned(owner, "expected a record"));
+    };
+    let fields = &record.fields;
+    if !matches!(fields, Fields::Named(_)) || fields.is_empty() {
+        return Err(syn::Error::new_spanned(
+            owner,
+            "expected named array elements",
+        ));
+    }
+    let count = fields.len();
+    let ty = &fields.iter().next().unwrap().ty;
+    let names = fields
+        .iter()
+        .map(|f| f.ident.as_ref().unwrap())
+        .collect::<Vec<_>>();
+    let (params, args, bounds) = definition.generics.split_for_impl();
+    Ok(quote! {
+        impl #params From<[#ty; #count]> for #owner #args #bounds {
+            fn from([#(#names),*]: [#ty; #count]) -> Self {
+                Self { #(#names),* }
+            }
+        }
+        impl #params From<#owner #args> for [#ty; #count] #bounds {
+            fn from(record: #owner #args) -> Self {
+                [#(record.#names),*]
+            }
+        }
+    })
 }

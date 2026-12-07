@@ -18,13 +18,12 @@ pub struct Lineups {
 
 impl Lineups {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
+        requirements!("invalid victory lineup position" =>
             [&self.two, &self.three, &self.four]
                 .into_iter()
                 .flatten()
                 .flatten()
-                .all(|v| v.is_finite()),
-            "invalid victory lineup position"
+                .all(|v| v.is_finite())
         );
         Ok(())
     }
@@ -91,12 +90,14 @@ impl Event {
     }
 }
 
-#[symphonia_script::asset(sparse(requirements))]
-pub struct Group {
+/// Playback replaces only the authored recording with a resolved sound.
+#[symphonia_script::asset(sparse(required_leader, requirements), strict)]
+#[derive(symphonia_script::TryMap)]
+pub struct Group<Voice = Option<crate::sound::Key>> {
     pub id: u8,
     /// Playback anchor for the group's recording, which can include several speakers.
     pub character: crate::characters::Key,
-    pub voice: Option<crate::sound::Key>,
+    pub voice: Voice,
     pub participants: Vec<crate::characters::Key>,
     /// Restrict selection to this battle leader, independently of the speaker.
     pub required_leader: Option<crate::characters::Key>,
@@ -126,7 +127,7 @@ pub struct Requirements {
     pub exchange_sort: bool,
 }
 
-#[symphonia_script::asset(kind, PartialEq, Eq)]
+#[symphonia_script::asset(kind, strict, PartialEq, Eq)]
 pub enum SelectionRule {
     Encounter {
         priority: u8,
@@ -138,7 +139,8 @@ pub enum SelectionRule {
     },
 }
 
-#[symphonia_script::asset(Copy, PartialEq, Eq)]
+/// Accept a sample when its masked bits match the declared value.
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct RandomGate {
     pub mask: u16,
     pub accepted: u16,
@@ -197,62 +199,32 @@ mod selection_tests {
 
     #[test]
     fn gate_masks_and_overlapping_priorities_are_validated() -> Result<()> {
-        let ordinary = SelectionRule::Ordinary {
+        let gated = |gate| SelectionRule::Ordinary { priority: 0, gate };
+        let matching = |formations| SelectionRule::Encounter {
             priority: 0,
-            gate: RandomGate {
-                mask: 4,
-                accepted: 4,
-            },
+            formations,
         };
+        let gate = RandomGate {
+            mask: 4,
+            accepted: 4,
+        };
+        let ordinary = gated(gate);
         ordinary.validate()?;
-        assert_eq!(
-            (0..8)
-                .filter(|&sample| RandomGate {
-                    mask: 4,
-                    accepted: 4
-                }
-                .accepts(sample))
-                .count(),
-            4
-        );
-        for gate in [
-            RandomGate {
-                mask: 0,
-                accepted: 0,
-            },
-            RandomGate {
-                mask: 3,
-                accepted: 4,
-            },
-        ] {
-            assert!(
-                SelectionRule::Ordinary { priority: 0, gate }
-                    .validate()
-                    .is_err()
-            );
+        assert_eq!((0..8).filter(|&sample| gate.accepts(sample)).count(), 4);
+        crate::check::cases! { |rule: SelectionRule| rule.validate();
+            gated(RandomGate { mask: 0, accepted: 0 }) => [];
+            gated(RandomGate { mask: 3, accepted: 4 }) => [];
+            matching(vec![]) => [];
+            matching(vec![formation(31), formation(31)]) => [];
         }
-        for formations in [vec![], vec![formation(31), formation(31)]] {
-            assert!(
-                SelectionRule::Encounter {
-                    priority: 0,
-                    formations
-                }
-                .validate()
-                .is_err()
-            );
-        }
-        let encounter = SelectionRule::Encounter {
-            priority: 0,
-            formations: vec![formation(31)],
-        };
+        let encounter = matching(vec![formation(31)]);
         encounter.validate()?;
-        assert!(ordinary.conflicts_with(&ordinary));
-        assert!(encounter.conflicts_with(&encounter));
-        assert!(!encounter.conflicts_with(&ordinary));
-        assert!(!encounter.conflicts_with(&SelectionRule::Encounter {
-            priority: 0,
-            formations: vec![formation(900)]
-        }));
+        crate::observe!("victory condition conflicts";
+            ordinary.conflicts_with(&ordinary);
+            encounter.conflicts_with(&encounter);
+            !encounter.conflicts_with(&ordinary);
+            !encounter.conflicts_with(&matching(vec![formation(900)]));
+        );
         Ok(())
     }
 }
@@ -291,31 +263,25 @@ pub enum Condition {
     RegalRecovered(bool),
 }
 
-impl Group {
+impl<Voice> Group<Voice> {
     pub fn validate(&self) -> Result<()> {
         self.selection.validate()?;
-        ensure!(
-            self.requirements.seen.iter().all(|id| (1..64).contains(id)),
-            "invalid victory history group"
-        );
-        ensure!(
-            (1..64).contains(&self.id) && (1..=4).contains(&self.participants.len()),
-            "invalid victory group identity or participant count"
-        );
-        ensure!(
-            self.participants
-                .iter()
-                .enumerate()
-                .all(|(index, id)| { !self.participants[..index].contains(id) })
-                && self.participants.contains(&self.character),
-            "invalid victory group participants"
-        );
-        ensure!(
-            self.required_leader
-                .as_ref()
-                .is_none_or(|id| self.participants.contains(id)),
-            "victory selection leader is not a participant"
-        );
+        requirements! {
+            "invalid victory history group" =>
+                self.requirements.seen.iter().all(|id| (1..64).contains(id));
+            "invalid victory group identity or participant count" =>
+                (1..64).contains(&self.id), (1..=4).contains(&self.participants.len());
+            "invalid victory group participants" =>
+                self.participants
+                    .iter()
+                    .enumerate()
+                    .all(|(index, id)| { !self.participants[..index].contains(id) }),
+                self.participants.contains(&self.character);
+            "victory selection leader is not a participant" =>
+                self.required_leader
+                    .as_ref()
+                    .is_none_or(|id| self.participants.contains(id));
+        }
         Ok(())
     }
 }

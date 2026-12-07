@@ -46,7 +46,7 @@ impl Battle {
         summon: bool,
         cues: &mut Vec<Cue>,
     ) {
-        let actor = &self.actors[target.index()];
+        let actor = &self.actors[target];
         if actor.side != Side::Enemy || self.phase() != BattlePhase::Combat {
             return;
         }
@@ -88,8 +88,7 @@ mod tests {
             (181, 120, 2, 100., 0),
             (181, 120, 10, 99., 4),
         ] {
-            let mut battle =
-                crate::tests::prepared(vec![crate::tests::actor(Side::Enemy)], 1).finish()?;
+            let mut battle = crate::tests::prepared([Side::Enemy], 1).finish()?;
             battle.update = tick;
             battle.ledger.elapsed_ticks = 1000;
             battle.ledger.last_enemy_defeat = Some(1000 - gap);

@@ -1,4 +1,5 @@
 //! Decoded instrument PCM; no original codec headers or bank offsets.
+#[cfg_attr(test, derive(PartialEq))]
 #[derive(Clone, Debug)]
 pub struct Sample {
     pub key: u8,

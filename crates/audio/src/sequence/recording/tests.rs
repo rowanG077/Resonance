@@ -7,27 +7,15 @@ fn note(tick: u32, length: u16, velocity: u8) -> Event {
         tick,
         SEQUENCE,
         length,
-        Note {
-            velocity,
-            max_voices: 42,
-            ..NOTE
-        },
+        NOTE.velocity(velocity).polyphony(42),
     )
 }
 
 fn arrangement(bpm: u32, end: u32, events: Vec<Event>) -> Scenario {
     let mut case = Scenario::default();
-    let envelope = Envelope::Ordinary(Default::default());
     case.program(
         1,
-        [
-            DIRECT,
-            Command::Envelope { envelope },
-            START_SAMPLE,
-            wait_ms(35),
-            Command::StopSample,
-            Command::End,
-        ],
+        sustained_tone([wait_ms(35), Command::StopSample, Command::End]),
     );
     case.signal(vec![12000; BLOCK_FRAMES], true);
     case.score.initial_bpm_1024 = bpm * 1024;
@@ -142,7 +130,7 @@ fn a_recorded_repeat_retains_all_passes_needed_for_fractional_clock_phase() -> R
         .map(|frame| ((frame % 31) * 700 - 10500) as i16)
         .collect();
     case.signal(pcm, true);
-    case.resources.programs.get_mut(&1).unwrap()[3] = WAIT_KEY_OFF;
+    case.opening()[3] = WAIT_KEY_OFF;
     let (rendered, reference) = live_reference(case.load(), 2 * BLOCK_FRAMES)?;
     let repeat = rendered.repeat.unwrap();
     let boundary = |frame| {
@@ -167,7 +155,7 @@ fn a_recorded_repeat_retains_all_passes_needed_for_fractional_clock_phase() -> R
 fn repeating_dry_music_bakes_its_own_reverb_tail_without_editing_the_join() -> Result<()> {
     let mut case = arrangement(137, 384, vec![note(100, 48, 127)]);
     let send = Command::Auxiliary { bus: 0, value: 100 };
-    case.resources.programs.get_mut(&1).unwrap().insert(2, send);
+    case.opening().insert(2, send);
     let reverbs = [[0.7, 0.8, 1.3, 0.4, 0.02]; 2];
     case.reverbs = reverbs;
     let loaded = case.load();

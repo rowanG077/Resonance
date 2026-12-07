@@ -29,17 +29,9 @@ pub(super) fn bind_actor(rig: &Rig, skeleton: &Skeleton, glb: &[u8]) -> Result<D
     if !rig.nodes.iter().any(|n| n.name.starts_with("AB_ROOT")) {
         return Ok(Definition::default());
     }
-    let names = rig
-        .nodes
-        .iter()
-        .map(|node| source_name(&node.name))
-        .collect::<Vec<_>>();
+    let names = map_rows(&rig.nodes, |node| source_name(&node.name));
     let json = resonance_formats::gltf::glb_json(glb)?;
-    let friendly = skeleton
-        .bones
-        .iter()
-        .map(|bone| bone.name.clone())
-        .collect::<Vec<_>>();
+    let friendly = map_rows(&skeleton.bones, |bone| bone.name.clone());
     bind(&json, &names, &friendly)
 }
 
@@ -87,13 +79,7 @@ fn read_chain<'a>(
     root_name: &str,
     mut joint: impl FnMut(usize) -> Result<(&'a str, Option<usize>)>,
 ) -> Result<Chain> {
-    let mut chain = Chain {
-        joints: Vec::new(),
-        attraction: 0.,
-        preserve_rotation: false,
-        rotation_locks: [false; 2],
-        collision_plane: None,
-    };
+    let mut chain = Chain::uniform([], 0., 0.);
     // Zero tags inherit the root or preceding value in an articulated chain.
     let parameter = |name: &str, tag: &str| {
         Ok::<_, anyhow::Error>(tag_value(name, tag)?.filter(|value| *value != 0.))
@@ -103,9 +89,8 @@ fn read_chain<'a>(
     let mut attraction = 0.;
     let mut follows_pose = false;
     loop {
-        ensure!(
-            chain.joints.len() < 128 && !chain.joints.iter().any(|j| usize::from(j.node) == node),
-            "cyclic or oversized bone chain"
+        requirements!("cyclic or oversized bone chain" =>
+            chain.joints.len() < 128, !chain.joints.iter().any(|j| usize::from(j.node) == node)
         );
         let (name, child) = joint(node)?;
         chain.joints.push(Joint {
@@ -124,30 +109,29 @@ fn read_chain<'a>(
 }
 
 pub fn bind(gltf: &Value, names: &[String], friendly: &[String]) -> Result<Definition> {
-    ensure!(
-        names.len() == friendly.len(),
-        "native and cooked skeletons differ"
-    );
+    requirements!("native and cooked skeletons differ" => names.len() == friendly.len());
     let nodes = gltf["nodes"].as_array().context("chain skeleton")?;
     ensure!(nodes.len() >= names.len(), "incomplete chain skeleton");
     let mut used = BTreeSet::new();
-    let mut chains = Vec::new();
-    for (index, name) in names
-        .iter()
-        .enumerate()
-        .filter(|(_, name)| name.starts_with("AB_ROOT"))
-    {
-        let chain = read_chain(index, name, |node| {
-            let name = lookup!(names[node] => "chain joint outside skeleton")?;
-            let child = nodes[node]["children"].as_array().and_then(|c| c.first());
-            let child = match child {
-                Some(child) => Some(child.as_u64().context("invalid chain child")?.try_into()?),
-                None => None,
-            };
-            Ok((name, child))
-        })?;
-        chains.push((chain_name(name, &mut used), chain));
-    }
+    let chains = read_rows(
+        names
+            .iter()
+            .enumerate()
+            .filter(|(_, name)| name.starts_with("AB_ROOT")),
+        |(index, name)| {
+            let mut chain = read_chain(index, name, |node| {
+                let name = lookup!(names[node] => "chain joint outside skeleton")?;
+                let child = nodes[node]["children"].as_array().and_then(|c| c.first());
+                let child = match child {
+                    Some(child) => Some(child.as_u64().context("invalid chain child")?.try_into()?),
+                    None => None,
+                };
+                Ok((name, child))
+            })?;
+            chain.name = chain_name(name, &mut used);
+            Ok(chain)
+        },
+    )?;
     let mut definition = Definition::from_chains(chains, friendly)?;
     // Keep the hierarchy and authored tracks even when a port has stripped
     // some coefficients. Only simulate roots with a complete motion profile.

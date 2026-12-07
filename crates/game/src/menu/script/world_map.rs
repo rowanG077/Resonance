@@ -27,15 +27,16 @@ struct Selection<'a> {
 
 fn selection<'a>(menu: &'a Menu, cache: &mut Cache, world: i32, row: i32) -> Reply<Selection<'a>> {
     let progress = menu.progress().ok_or("missing map checkpoint")?;
-    let data = &menu.resources.as_ref().ok_or("missing map data")?.data;
+    let data = &menu
+        .resources
+        .as_ref()
+        .ok_or("missing map data")?
+        .session
+        .rules;
     let world = world as usize;
     let rows = cache.locations.get_mut(world).ok_or("invalid map world")?;
-    let locations = rows.get_or_insert_with(|| {
-        menu.map_locations(world)
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect()
-    });
+    let locations =
+        rows.get_or_insert_with(|| menu.landmarks(world).map(|(key, _)| key.clone()).collect());
     let landmark = locations
         .get(row as usize)
         .map(|id| &data.world_map.locations[id]);
@@ -60,8 +61,8 @@ fn coordinates([x, y]: [i16; 2]) -> Result<[i32; 2], String> {
 }
 
 menu_reads! {
-    world_map::directory(source: [SOURCE], location, shop, item) => |h| {
-        let (menu, cache) = h.cached(Page::WorldMap)?;
+    world_map::directory(source: [SOURCE], location, shop, item) =>
+        |(menu, cache) = cached(Page::WorldMap)| {
         reject!(location < 0 || shop < 0 || item < 0, "invalid world map query");
         // Direct entry follows the overworld checkpoint. Items supplies a specific map.
         let world = match (source[0], &menu.checkpoint) {
@@ -81,8 +82,7 @@ menu_reads! {
         shops = selected.shops.len() as i32,
         items = stock.len() as i32, item,
     };
-    world_map::point(world, target: [TARGET]) => |h, t| {
-        let (menu, cache) = h.cached(Page::WorldMap)?;
+    world_map::point(world, target: [TARGET]) => |(menu, cache) = cached(Page::WorldMap), t| {
         let selected = selection(menu, &mut cache.world_map, world, target[1])?;
         let location = selected.landmark.ok_or("invalid location row")?;
         let [x, y] = coordinates(location.map_point())?;

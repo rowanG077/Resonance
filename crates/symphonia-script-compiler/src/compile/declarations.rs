@@ -111,10 +111,8 @@ impl<'source> Compiler<'source> {
             let Some(&id) = graph.exports().get(name) else {
                 return Ok(None);
             };
-            if matches!(
-                graph.get(id).shape,
-                symphonia_script::schema::Shape::Variant { .. }
-            ) && let Some((owner, _)) = name.rsplit_once("::")
+            if matches!(graph.get(id).shape, Shape::Variant { .. })
+                && let Some((owner, _)) = name.rsplit_once("::")
                 && let Some((_, public)) = self.source_types.get(owner)
             {
                 self.visible(module, owner, *public, at)?;
@@ -165,6 +163,9 @@ impl<'source> Compiler<'source> {
         })
     }
 
+    fn result_ty(&mut self, module: &str, ty: Option<&TypeRef>, at: &Location) -> Checked<Ty> {
+        ty.map_or(Ok(Ty::Unit), |ty| self.value_ty(module, ty, at))
+    }
     fn value_ty(&mut self, module: &str, source: &TypeRef, at: &Location) -> Checked<Ty> {
         let ty = self.ty(module, source, at)?;
         value_type(&ty, at)?;
@@ -172,7 +173,6 @@ impl<'source> Compiler<'source> {
     }
 
     pub(super) fn ty(&mut self, module: &str, source: &TypeRef, at: &Location) -> Checked<Ty> {
-        use symphonia_script::schema::Shape;
         Ok(match source {
             TypeRef::Named(name) => self.require_named_type(module, name, at)?,
             TypeRef::List(_) | TypeRef::Map(_) if self.output.managed.is_none() => {
@@ -210,14 +210,11 @@ impl<'source> Compiler<'source> {
                 )
             }
             TypeRef::Task(result) => {
-                if self.output.managed.is_some() {
-                    return at.reject("asset transformations cannot schedule tasks");
-                }
-                let result = result
-                    .as_ref()
-                    .map(|result| self.value_ty(module, result, at))
-                    .transpose()?
-                    .unwrap_or(Ty::Unit);
+                at.require(
+                    self.output.managed.is_none(),
+                    "asset transformations cannot schedule tasks",
+                )?;
+                let result = self.result_ty(module, result.as_deref(), at)?;
                 Ty::Task(Box::new(result))
             }
         })
@@ -225,7 +222,6 @@ impl<'source> Compiler<'source> {
     /// Metadata retains its declared numeric limits in the schema. Select
     /// arithmetic with the same primitive domains as ordinary script words.
     pub(super) fn operand(&self, ty: &Ty) -> Option<Scalar> {
-        use symphonia_script::schema::Shape;
         let Ty::Managed(id) = ty else {
             return ty.scalar();
         };
@@ -514,12 +510,7 @@ impl<'source> Compiler<'source> {
                     .iter()
                     .map(|(_, ty)| self.value_ty(module, ty, &function.at))
                     .collect::<Checked<_>>()?;
-                let result = function
-                    .result
-                    .as_ref()
-                    .map(|ty| self.value_ty(module, ty, &function.at))
-                    .transpose()?
-                    .unwrap_or(Ty::Unit);
+                let result = self.result_ty(module, function.result.as_ref(), &function.at)?;
                 signatures.insert(
                     format!("{module}::{}", function.name),
                     Function {
@@ -676,43 +667,33 @@ fn message_parts(
 ) -> Checked<Vec<MessagePart>> {
     let mut parts = Vec::new();
     let mut literal = String::new();
-    let mut characters = text.chars().peekable();
-    while let Some(character) = characters.next() {
-        match character {
-            '{' if characters.peek() == Some(&'{') => {
-                characters.next();
-                literal.push('{');
-            }
-            '}' if characters.peek() == Some(&'}') => {
-                characters.next();
-                literal.push('}');
-            }
-            '{' => {
-                if !literal.is_empty() {
-                    parts.push(MessagePart::Text(std::mem::take(&mut literal)));
-                }
-                let mut name = String::new();
-                loop {
-                    match characters.next() {
-                        Some('}') => break,
-                        Some('{') | None => {
-                            return at.reject(
-                                "unclosed message placeholder; use '{{' for a literal brace",
-                            );
-                        }
-                        Some(character) => name.push(character),
-                    }
-                }
-                let index = parameters
-                    .iter()
-                    .position(|parameter| parameter.name == name)
-                    .ok_or_else(|| at.error(format!("unknown message placeholder '{{{name}}}'")))?;
-                parts.push(MessagePart::Argument(index as u8));
-            }
-            '}' => return at.reject("unmatched message brace; use '}}' for a literal brace"),
-            character => literal.push(character),
+    let mut tail = text;
+    while let Some(i) = tail.find(['{', '}']) {
+        literal.push_str(&tail[..i]);
+        tail = &tail[i..];
+        if tail.starts_with("{{") || tail.starts_with("}}") {
+            literal.push_str(&tail[..1]);
+            tail = &tail[2..];
+            continue;
         }
+        let Some(open) = tail.strip_prefix('{') else {
+            return at.reject("unmatched message brace; use '}}' for a literal brace");
+        };
+        let Some((name, rest)) = open.split_once('}').filter(|(name, _)| !name.contains('{'))
+        else {
+            return at.reject("unclosed message placeholder; use '{{' for a literal brace");
+        };
+        if !literal.is_empty() {
+            parts.push(MessagePart::Text(std::mem::take(&mut literal)));
+        }
+        let index = parameters
+            .iter()
+            .position(|p| p.name == name)
+            .ok_or_else(|| at.error(format!("unknown message placeholder '{{{name}}}'")))?;
+        parts.push(MessagePart::Argument(index as u8));
+        tail = rest;
     }
+    literal.push_str(tail);
     if !literal.is_empty() {
         parts.push(MessagePart::Text(literal));
     }
@@ -790,9 +771,10 @@ impl<'source> Compiler<'source> {
         if slots.len() != value.words.len() {
             return at.reject(invalid);
         }
-        if base + slots.len() > usize::from(u16::MAX) + 1 {
-            return at.reject("too many state declarations");
-        }
+        at.require(
+            base + slots.len() <= usize::from(u16::MAX) + 1,
+            "too many state declarations",
+        )?;
         for ((key, layout), initial) in slots.into_iter().zip(value.words) {
             let declaration = authored::State {
                 scope,
@@ -816,6 +798,7 @@ impl<'source> Compiler<'source> {
                 ty,
                 mutable: true,
                 scope: Some(scope),
+                place: Place::State,
                 index: None,
             },
         );

@@ -53,7 +53,10 @@ pub(crate) fn calculate(
         *expression = Some(values.pop().ok_or(Fault::ValueUnderflow)?.into_native()?);
         return Ok(());
     }
-    if (1..=8).contains(&op) {
+    let spec = semantics::calculator(op);
+    if let Some(spec) = spec
+        && spec.inputs == 1
+    {
         let value = values.last_mut().ok_or(Fault::ValueUnderflow)?;
         let old = value.native_value()?;
         // Logical negation compares asset identity to zero without requiring
@@ -64,8 +67,8 @@ pub(crate) fn calculate(
             semantics::calculator_unary_value(op, number(&old, resolver)?)
                 .ok_or(Fault::Calculator(op))?
         };
-        assign(value, changed.into(), op <= 4, memory)?;
-        if op <= 2 {
+        assign(value, changed.into(), spec.writes_reference, memory)?;
+        if spec.form == semantics::OperatorForm::Postfix {
             assign(value, old, false, memory)?;
         }
         return Ok(());
@@ -74,9 +77,9 @@ pub(crate) fn calculate(
     let left = values.last_mut().ok_or(Fault::ValueUnderflow)?;
     if op == 0x0f {
         if let Value::Reference(_, offset, width) = *left {
-            let address =
-                i64::from(offset) + i64::from(number(&right, resolver)?) * width.bytes() as i64;
-            let address = u16::try_from(address).map_err(|_| Fault::Index)?;
+            let address = width
+                .indexed(offset, number(&right, resolver)?)
+                .ok_or(Fault::Index)?;
             *left = Value::Reference(memory.read_value(address, width)?, address, width);
         }
         return Ok(());
@@ -96,5 +99,10 @@ pub(crate) fn calculate(
             .ok_or(Fault::Calculator(op))?,
         ),
     };
-    assign(left, result, (0x10..=0x1a).contains(&op), memory)
+    assign(
+        left,
+        result,
+        spec.is_some_and(|s| s.writes_reference),
+        memory,
+    )
 }

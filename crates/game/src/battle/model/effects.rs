@@ -1,6 +1,8 @@
 //! Fixed startup factories; dynamic models use the ordinary preparation path.
 use super::*;
 use resonance_battle::{PreparedEffectModel, ResourceId};
+#[cfg(test)]
+use resonance_content::animation::fixture::clip as animation;
 use resonance_content::{battle_model::ModelPart, media};
 use sha2::{Digest, Sha256};
 
@@ -137,68 +139,76 @@ impl EffectCache {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use resonance_content::{
-        animation::{Motion, Skeleton},
-        battle_model::Rig,
-    };
-    use serde_json::json;
+pub(in crate::battle) fn root_mesh() -> Result<Vec<u8>> {
+    let geometry = serde_json::json!({
+        "asset":{"version":"2.0"},
+        "nodes":[{"name":"root","extras":{"resonance_bone":0}}]
+    });
+    resonance_formats::gltf::pack_glb(&geometry, &[])
+}
 
-    fn fixture() -> Result<(Files, ModelPart)> {
-        let skeleton = Skeleton::single("root");
-        let mut files = Files::default();
-        files.insert("mesh.glb".into(), resonance_formats::gltf::pack_glb(
-            &json!({"asset":{"version":"2.0"},"nodes":[{"name":"root","extras":{"resonance_bone":0}}]}), &[],
-        )?.into());
+#[cfg(test)]
+pub(in crate::battle) fn fixture(mut files: Files, animated: bool) -> Result<(Files, ModelPart)> {
+    use resonance_content::battle_model::Rig;
+    use serde_json::json;
+    let skeleton = Skeleton::single("root");
+
+    files.insert("mesh.glb".into(), root_mesh()?.into());
+    let scene = if animated {
         files.insert(
             "motion.glb".into(),
-            Motion {
-                duration_frames: 8.,
-                tracks: vec![],
-            }
-            .encode(&skeleton)?
-            .into(),
+            animation(8., []).encode(&skeleton)?.into(),
         );
-        let mut layer: resonance_content::model_preview::PreviewPart =
-            serde_json::from_value(json!({
-                "mesh":"mesh.glb", "clips":[{"motion":"motion.glb", "slots":[0]}], "animation":0
-            }))?;
-        layer.scene.bone_names = vec!["root".into()];
-        Ok((
-            files,
-            ModelPart {
-                rig: Rig {
-                    skeleton,
-                    attachments: Default::default(),
-                },
-                layer_skeletons: Default::default(),
-                layers: vec![layer],
+        json!({
+            "mesh":"mesh.glb", "clips":[{"motion":"motion.glb", "resource_slot":0}], "animation":0
+        })
+    } else {
+        json!({"mesh":"mesh.glb"})
+    };
+    let mut layer: resonance_content::model_preview::PreviewPart = serde_json::from_value(scene)?;
+    layer.scene.bone_names = vec!["root".into()];
+    Ok((
+        files,
+        ModelPart {
+            rig: Rig {
+                skeleton,
+                attachments: Default::default(),
             },
-        ))
-    }
+            layer_skeletons: Default::default(),
+            layers: vec![layer],
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
 
     #[test]
     fn factory_rechecks_the_clip_selection_even_when_glb_bytes_match() -> Result<()> {
         use resonance_content::{diagnostics::Diagnostics, library};
         use std::fs;
 
-        let (files, mut part) = fixture()?;
+        let (files, mut part) = fixture(Files::default(), true)?;
         let member = "effects#burst";
         part.layers[0].scene.clips[0].motion = member.into();
         let root = tempfile::tempdir()?;
-        fs::write(
-            root.path().join(library::DESCRIPTOR),
-            serde_json::to_vec(&json!({"version":library::VERSION,"game":library::GAME}))?,
+        use crate::menu_fixture::write;
+        write(
+            root.path(),
+            library::DESCRIPTOR,
+            &json!({"version":library::VERSION,"game":library::GAME}),
         )?;
         fs::create_dir(root.path().join("_packed"))?;
         let source = "_packed/effects.glb";
         fs::write(root.path().join(source), files.read("motion.glb")?)?;
         fs::write(root.path().join("mesh.glb"), files.read("mesh.glb")?)?;
         let capture = |clip: Option<&str>| -> Result<Files> {
-            fs::write(
-                root.path().join("effects.collection.jsonc"),
-                serde_json::to_vec(&json!({(member):{"source":source,"clip":clip}}))?,
+            write(
+                root.path(),
+                "effects.collection.jsonc",
+                &json!({(member):{"source":source,"clip":clip}}),
             )?;
             let mut snapshot = library::Library::open(root.path(), &[])?.snapshot();
             snapshot.read(member, 4096)?;
@@ -216,7 +226,7 @@ mod tests {
 
     #[test]
     fn common_factories_rebind_resources_and_revalidate_changed_inputs() -> Result<()> {
-        let (files, part) = fixture()?;
+        let (files, part) = fixture(Files::default(), true)?;
         let mut common = EffectCache::default();
         common.warm(&files, &part, false);
         common.warm(&files, &part, true);
@@ -232,12 +242,7 @@ mod tests {
         assert_eq!(common.hits(), 2);
 
         let mut changed = files.clone();
-        let edited: Arc<[u8]> = Motion {
-            duration_frames: 12.,
-            tracks: vec![],
-        }
-        .encode(&part.rig.skeleton)?
-        .into();
+        let edited: Arc<[u8]> = animation(12., []).encode(&part.rig.skeleton)?.into();
         changed.insert("motion.glb".into(), edited);
         models.prepare(&changed, &part, ResourceId(33), true)?;
         assert_eq!(

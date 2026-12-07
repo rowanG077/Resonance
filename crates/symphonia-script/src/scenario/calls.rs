@@ -5,82 +5,105 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod expressions;
 mod skit;
-pub use expressions::finite_arguments;
+pub use expressions::{
+    finite_arguments,
+    replay::{Argument, Call, replayable_calls},
+};
 
 /// Observed native arguments indexed by the PC of the call.
 pub type Arguments = BTreeMap<u32, Vec<Option<i32>>>;
 
+/// Selector observations shared by fields, battles and the world. The
+/// receiving scene decides which dynamic calls expand into a full catalogue.
 #[derive(Default)]
 pub struct AudioSelectors {
-    pub music: BTreeSet<u32>,
+    pub music: Vec<Option<i32>>,
+    pub voices: Vec<Option<i32>>,
     pub effects: BTreeSet<u32>,
-    pub voices: BTreeSet<u32>,
-    pub dynamic: bool,
+    pub dynamic_effects: bool,
 }
 
-/// Numeric audio operands and inline dialogue cues. Named operands have their
-/// own entries in the program's asset table.
+pub fn message_voices(
+    messages: &[crate::message::Message],
+) -> impl Iterator<Item = Option<i32>> + '_ {
+    messages
+        .iter()
+        .flat_map(|message| &message.tokens)
+        .filter_map(|token| match token {
+            crate::message::Token::Control { opcode, expression }
+                if *opcode == symphonia_constants::MessageControl::Voice.raw() =>
+            {
+                Some(expression.constant())
+            }
+            _ => None,
+        })
+}
+
+pub const SOUNDS: [NativeCall; 4] = [
+    NativeCall::PlaySoundSimple,
+    NativeCall::PlaySound,
+    NativeCall::PlayActorSound,
+    NativeCall::SetActorAmbientSound,
+];
+
+pub fn sound_argument(call: NativeCall) -> usize {
+    usize::from(matches!(
+        call,
+        NativeCall::PlayActorSound | NativeCall::SetActorAmbientSound
+    ))
+}
+
+/// Observe script cues without guessing dynamic IDs. Skip named operands
+/// already in the asset table. Skits have no music catalogue.
 pub fn audio_selectors(
     program: &Program,
     analysis: &scenario::Analysis,
+    skit: bool,
 ) -> Result<AudioSelectors, Error> {
     use NativeCall::*;
-    let queries = [
-        (AudioCommand, 0),
-        (PlayVoice, 0),
-        (PlaySoundSimple, 0),
-        (PlaySound, 0),
-        (PlayActorSound, 1),
-        (SetActorAmbientSound, 1),
-    ];
-    let arguments = observed_arguments(
-        &analysis.basic_blocks(),
-        queries.map(|(call, index)| (call, Some(index))),
-        |pc| Ok(program.instruction(pc).unwrap().0),
-        None,
-    )?;
     let mut audio = AudioSelectors::default();
-    let mut collect = |target: &mut BTreeSet<u32>, value: Option<i32>| match value {
-        Some(id) if id >= 0 => {
-            target.insert(id as u32);
-        }
-        Some(_) => {} // Stop, suspend and resume.
-        None => audio.dynamic = true,
-    };
-    for ((call, index), rows) in queries.into_iter().zip(arguments) {
-        let target = match call {
-            AudioCommand => &mut audio.music,
-            PlayVoice => &mut audio.voices,
-            _ => &mut audio.effects,
-        };
-        for row in rows.into_values() {
-            collect(target, row[index]);
-        }
-    }
-    // PlayVoice ignores selectors without an archive. Inline voices use the entire ID.
-    audio.voices.retain(|voice| voice >> 16 != 0);
-    for token in program
-        .messages()
-        .iter()
-        .flat_map(|message| &message.tokens)
-    {
-        if let crate::message::Token::Control { opcode, expression } = token
-            && *opcode == symphonia_constants::MessageControl::Voice.raw()
-        {
-            collect(&mut audio.voices, expression.constant());
-        }
-    }
+    observe(
+        &analysis.basic_blocks(),
+        Some(program),
+        None,
+        |pc, call, state| {
+            let index = match call {
+                PlayVoice => 0,
+                AudioCommand if !skit => 0,
+                _ if SOUNDS.contains(&call) => sound_argument(call),
+                _ => return Ok(()),
+            };
+            let count = call.procedure().arguments.len();
+            if !state.named_argument(count, index) {
+                let args = state
+                    .arguments(count)
+                    .ok_or(Error::Arguments { call, pc })?;
+                match call {
+                    PlayVoice => audio.voices.push(args[index]),
+                    AudioCommand => audio.music.push(args[index]),
+                    _ => match args[index] {
+                        Some(id) if id >= 0 => {
+                            audio.effects.insert(id as u32);
+                        }
+                        Some(_) => {} // Stop, suspend and resume.
+                        None => audio.dynamic_effects = true,
+                    },
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(audio)
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("source variable at {0:#x} exceeds native variable region")]
+    Variable(u16),
+    #[error("source index exceeds script memory")]
+    Index,
     #[error(transparent)]
     Program(#[from] ProgramError),
-    #[error(transparent)]
-    Scenario(#[from] scenario::Error),
-    #[error(transparent)]
-    Message(#[from] crate::message::MessageError),
     #[error("unresolved {call:?} argument stack at PC {pc:#x}")]
     Arguments { call: NativeCall, pc: u32 },
 }
@@ -98,7 +121,7 @@ pub fn analyzed_arguments(
     observed_arguments(
         &analysis.basic_blocks(),
         [(call, None)],
-        |pc| Ok(program.instruction(pc).unwrap().0),
+        Some(program),
         None,
     )
     .map(|[values]| values)
@@ -111,32 +134,10 @@ pub fn decoded_arguments(
     analysis: &scenario::Analysis,
     call: NativeCall,
 ) -> Result<Arguments, Error> {
-    observed_arguments(
-        &analysis.basic_blocks(),
-        [(call, None)],
-        |pc| analysis.instructions[&pc].operation(),
-        None,
-    )
-    .map(|[values]| values)
+    observed_arguments(&analysis.basic_blocks(), [(call, None)], None, None).map(|[values]| values)
 }
 
-/// Observe original skits with their actual messages and closed spawned-script effects.
-/// This proves possible source contexts, not reachability or runtime execution.
-pub fn skit_arguments(bytes: &[u8], call: NativeCall) -> Result<Arguments, Error> {
-    let analysis = scenario::Analysis::decode(bytes)?;
-    skit_calls(&analysis, &analysis.messages()?, [call]).map(|[values]| values)
-}
-
-/// Observe several native calls during one walk of the original conversation.
-/// Messages come from this same scenario and determine the effects of dialogue calls.
-pub fn skit_calls<const N: usize>(
-    analysis: &scenario::Analysis,
-    messages: &[crate::message::Message],
-    queries: [NativeCall; N],
-) -> Result<[Arguments; N], Error> {
-    skit_selectors(analysis, messages, queries.map(|call| (call, None)))
-}
-
+/// Observe the original skit's messages and closed spawned-script effects.
 /// Skip known named arguments already captured from the program's asset table.
 /// Unknown dynamic selectors still require the usual conservative fallback.
 pub fn skit_selectors<const N: usize>(
@@ -146,47 +147,56 @@ pub fn skit_selectors<const N: usize>(
 ) -> Result<[Arguments; N], Error> {
     let blocks = analysis.basic_blocks();
     let effects = skit::Effects::read(analysis, messages, &blocks)?;
-    observed_arguments(
-        &blocks,
-        queries,
-        |pc| analysis.instructions[&pc].operation(),
-        Some(&effects),
-    )
+    observed_arguments(&blocks, queries, None, Some(&effects))
 }
 
 fn observed_arguments<const N: usize>(
-    blocks: &[scenario::BasicBlock],
+    blocks: &scenario::Blocks,
     queries: [(NativeCall, Option<usize>); N],
-    mut operation: impl FnMut(u32) -> Result<Op, ProgramError>,
+    program: Option<&Program>,
     effects: Option<&skit::Effects>,
 ) -> Result<[Arguments; N], Error> {
-    let queries = queries.map(|(call, selector)| {
-        let procedure = call.procedure();
-        (call, procedure.arguments.len(), selector)
-    });
     let mut values = queries.map(|_| Arguments::new());
-    for block in blocks {
+    observe(blocks, program, effects, |pc, call, state| {
+        let count = call.procedure().arguments.len();
+        for ((target, selector), found) in queries.iter().zip(&mut values) {
+            if call == *target && !selector.is_some_and(|i| state.named_argument(count, i)) {
+                found.insert(
+                    pc,
+                    state
+                        .arguments(count)
+                        .ok_or(Error::Arguments { call, pc })?,
+                );
+            }
+        }
+        Ok(())
+    })?;
+    Ok(values)
+}
+
+fn observe(
+    blocks: &scenario::Blocks,
+    program: Option<&Program>,
+    effects: Option<&skit::Effects>,
+    mut visit: impl FnMut(u32, NativeCall, &expressions::Expressions) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for (start, block) in blocks {
         let mut expressions = expressions::Expressions::with_memory(
             effects
-                .and_then(|effects| effects.entries.get(&block.start_pc))
+                .and_then(|effects| effects.entries.get(start))
                 .cloned()
                 .unwrap_or_default(),
         );
-        for &pc in &block.instruction_pcs {
-            let op = operation(pc)?;
-            if let Op::Native(opcode) = op {
-                for ((call, count, selector), found) in queries.iter().zip(&mut values) {
-                    if opcode == *call as u8
-                        && !selector.is_some_and(|i| expressions.named_argument(*count, i))
-                    {
-                        found.insert(
-                            pc,
-                            expressions
-                                .arguments(*count)
-                                .ok_or(Error::Arguments { call: *call, pc })?,
-                        );
-                    }
-                }
+        for i in &block.instructions {
+            let pc = i.pc;
+            let op = match program {
+                Some(program) => program.instruction(pc).unwrap().0,
+                None => i.operation()?,
+            };
+            if let Op::Native(opcode) = op
+                && let Some(call) = NativeCall::from_opcode(opcode)
+            {
+                visit(pc, call, &expressions)?;
             }
             if let Some(effects) = effects {
                 effects.step(&mut expressions, op, pc);
@@ -195,5 +205,5 @@ fn observed_arguments<const N: usize>(
             }
         }
     }
-    Ok(values)
+    Ok(())
 }

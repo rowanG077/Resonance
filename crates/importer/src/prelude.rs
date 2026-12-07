@@ -1,19 +1,25 @@
 //! Vocabulary shared by the native table decoders and library writers.
 //! Import individual content types in their own converters.
+#[cfg(test)]
+pub(crate) use crate::battle_fixtures::native_row;
 pub(crate) use crate::{
     Language, authoring,
     authoring::read_json,
     dol,
     le::{self, float, half, signed, word},
+    native::{native, terminated},
     output::{self, Stage},
     package::Package,
     pe,
     pe::{Image as PeImage, instruction},
-    source::Source,
+    source::{Source, extension},
     text::{Menu, captions},
 };
 pub(crate) use anyhow::{Context, Result, bail, ensure};
+pub(crate) use resonance_content::requirements;
 pub(crate) use resonance_content::resources::{NativeBindings, Resource};
+#[cfg(test)]
+pub(crate) use resonance_content::{observe, scenarios};
 pub(crate) use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
@@ -36,6 +42,11 @@ pub(crate) fn read_table<I: IntoIterator, T, C: FromIterator<T>>(
     rows: I,
     read: impl FnMut(I::Item) -> Result<T>,
 ) -> Result<C> {
+    rows.into_iter().map(read).collect()
+}
+
+/// Project validated rows into a dense buffer, preserving source order.
+pub(crate) fn map_rows<I: IntoIterator, T>(rows: I, read: impl FnMut(I::Item) -> T) -> Vec<T> {
     rows.into_iter().map(read).collect()
 }
 

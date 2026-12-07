@@ -11,8 +11,7 @@ fn fixture(
 ) -> Result<(Battle, Contact)> {
     let mut owner = actor(side);
     owner.control = Control::Auto;
-    let mut target = actor_with_collider(opposite(side), 2.);
-    target.hp = 1000;
+    let mut target = contact_target(opposite(side), 1000, 2.);
     target.equipment.max_hp = 2000;
     target.facing_direction = [-1., 0., 0.];
     target.heading = 180.;
@@ -29,81 +28,59 @@ fn fixture(
     Ok((battle, contact_fixture(hit)))
 }
 
-fn ready(cues: &[Cue]) -> usize {
-    cues.iter()
-        .filter(|cue| matches!(cue, Cue::UnisonReady))
-        .count()
-}
-
-#[test]
-fn only_unblocked_party_damage_gains_unison_when_unlocked() -> Result<()> {
-    for (side, unlocked, scenario, expected) in [
-        (Enemy, true, Open, 0),
-        (Party, false, Open, 0),
-        (Party, true, Open, 16),
-        (Party, true, Guard(GuardKind::Normal), 0),
-        (Party, true, BreakGuard, 16),
-        (Party, true, HitArmor, 16),
-        (Party, true, Avoid, 0),
-        (Party, true, Absorb, 0),
-        (Party, true, Immune, 0),
-        (Party, true, Active(1000), 16),
-        (Party, true, Lethal, 16),
-    ] {
-        let (mut battle, marker) = fixture(side, scenario, unlocked, 1)?;
-        resolve_contact(&mut battle, marker)?;
-        assert_eq!(
-            battle.unison_gauge(),
-            expected,
-            "{side:?}/{scenario:?}/{unlocked}"
-        );
+scenarios! {
+    only_unblocked_party_damage_gains_unison_when_unlocked(
+        @owned (mut battle, marker) = fixture(side, scenario, unlocked, 1)?;
+        (side, unlocked, scenario, expected) in [
+            (Enemy, true, Open, 0),
+            (Party, false, Open, 0),
+            (Party, true, Open, 16),
+            (Party, true, Guard(GuardKind::Normal), 0),
+            (Party, true, BreakGuard, 16),
+            (Party, true, HitArmor, 16),
+            (Party, true, Avoid, 0),
+            (Party, true, Absorb, 0),
+            (Party, true, Immune, 0),
+            (Party, true, Active(1000), 16),
+            (Party, true, Lethal, 16),
+        ]
+    ) {
+        { resolve_contact(&mut battle, marker)?; } => [battle.unison_gauge() => expected];
     }
-    Ok(())
-}
-
-#[test]
-fn unison_contacts_emit_ready_only_when_crossing_the_threshold() -> Result<()> {
-    let (battle, marker) = fixture(Party, Lethal, true, 1)?;
-    battle.check_contacts(
-        marker,
-        [(3183, (3199, 0)), (3184, (3200, 1)), (3200, (3200, 0))],
-        |b, _, initial| b.unison_gauge = initial,
-        |b, cues| (b.unison_gauge(), ready(cues)),
-    )
+    unison_contacts_emit_ready_only_when_crossing_the_threshold(
+        @owned (mut battle, marker) = fixture(Party, Lethal, true, 1)?;
+        (initial, expected, ready) in [(3183, 3199, 0), (3184, 3200, 1), (3200, 3200, 0)]
+    ) {
+        {
+            battle.unison_gauge = initial;
+            let cues = resolve_contact(&mut battle, marker)?;
+        } => [battle.unison_gauge() => expected, count_cues!(cues, Cue::UnisonReady) => ready];
+    }
 }
 
 #[test]
 fn unison_gain_counts_each_victim_and_ignores_missed_contacts() -> Result<()> {
     let (mut battle, marker) = fixture(Party, Open, true, 2)?;
     battle.unison_gauge = 3170;
-    let mut cues = Vec::new();
     // Separate markers can hit both victims during the same update.
     let mut simultaneous = Contacts::default();
     for _ in 0..2 {
-        simultaneous.push(marker.clone())?;
+        simultaneous.push(marker)?;
     }
-    simultaneous.resolve(&mut battle, &mut cues, &[])?;
-    assert_eq!(
-        cues.iter().filter(|c| matches!(c, Cue::Hit { .. })).count(),
-        2
+    let cues = simultaneous.resolve_test(&mut battle)?;
+    assert_eq!(count_cues!(cues, Cue::Hit { .. }), 2);
+    let hits = cue_values!(
+        cues, Cue::Hit { owner, position, element, defender_voice, .. }
+            => (*owner, *position, *element, *defender_voice)
     );
-    for cue in &cues {
-        if let Cue::Hit {
-            owner,
-            position,
-            element,
-            defender_voice,
-            ..
-        } = cue
-        {
-            assert_eq!(*owner, ActorId(0));
-            assert!(position.iter().all(|value| value.is_finite()));
-            assert_eq!(*element, None);
-            assert_ne!(*defender_voice, Some(crate::DefenderVoice::InterruptedCast));
-        }
+    for (owner, position, element, voice) in hits {
+        assert_eq!(owner, OWNER);
+        assert!(position.iter().all(|value| value.is_finite()));
+        assert_eq!(element, None);
+        assert_ne!(voice, Some(crate::DefenderVoice::InterruptedCast));
     }
     assert_eq!(battle.unison_gauge(), 3200);
-    assert_eq!(ready(&cues), 1);
+    assert_eq!(count_cues!(cues, Cue::UnisonReady), 1);
     let (mut missed, mut marker) = fixture(Party, Open, true, 1)?;
     marker.origin = Origin::World([1000.; 3]);
     resolve_contact(&mut missed, marker)?;

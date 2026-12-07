@@ -43,11 +43,10 @@ pub fn trail_on_rig(skeleton: &Skeleton, metadata: &[u8]) -> Result<Option<Trail
         if name.len() < 2 || !name[..2].eq_ignore_ascii_case(b"KI") {
             continue;
         }
-        ensure!(
-            name.len() >= 4 && (b'0'..=b'2').contains(&name[3]),
-            "invalid equipment trail endpoint"
-        );
-        ensure!(count < 3, "too many equipment trail endpoints");
+        requirements! {
+            "invalid equipment trail endpoint" => name.len() >= 4, (b'0'..=b'2').contains(&name[3]);
+            "too many equipment trail endpoints" => count < 3;
+        }
         markers[usize::from(name[3] - b'0')] = index;
         count += 1;
     }
@@ -74,10 +73,7 @@ pub fn texture_animation(bytes: &[u8]) -> Result<Option<AttachmentAnimation>> {
         if bytes[index] == 0 || mode == 0 {
             return Ok(None);
         }
-        ensure!(
-            bytes[index] == 1,
-            "equipment animation uses multiple textures"
-        );
+        requirements!("equipment animation uses multiple textures" => bytes[index] == 1);
         let texture = u16::try_from(bytes[2 + index] as i8)?;
         let parameter = bytes[6 + index] as i8;
         Ok(Some(match mode {
@@ -95,23 +91,18 @@ pub fn texture_animation(bytes: &[u8]) -> Result<Option<AttachmentAnimation>> {
                 }
             }
             1 | 4 => {
-                let rows = u8::try_from(parameter)?;
-                ensure!(rows > 0, "empty equipment atlas");
+                native!(rows = u8::try_from(parameter)? => rows > 0, "empty equipment atlas");
                 let ticks_per_frame = NonZeroU16::new(u16::try_from(bytes[8 + index] as i8)? + 1)
                     .context("empty equipment frame duration")?;
                 let mut frames = if mode == 4 {
-                    let length = usize::from(bytes[11]);
-                    ensure!(
-                        (1..=36).contains(&length),
-                        "invalid equipment frame sequence"
-                    );
+                    native!(length = usize::from(bytes[11]) =>
+                        (1..=36).contains(&length), "invalid equipment frame sequence");
                     bytes[28..28 + length].to_vec()
                 } else {
                     Vec::new()
                 };
-                ensure!(
-                    frames.iter().all(|&frame| frame < rows),
-                    "equipment frame exceeds atlas"
+                requirements!("equipment frame exceeds atlas" =>
+                    frames.iter().all(|&frame| frame < rows)
                 );
                 if frames.iter().copied().eq(0..rows) {
                     frames.clear();

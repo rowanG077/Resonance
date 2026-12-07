@@ -197,10 +197,8 @@ waits! {
         ActorHeading(actor: i32) => world.actors.get(actor)
             .is_none_or(|a| (a.target_heading - a.heading).abs() < 0.01),
         ActorAnimation(actor: i32) => world.actors.get(actor)
-            .and_then(|a| a.animation.as_ref()).is_none_or(|clip| {
-                let frame = clip.elapsed(world.tick, 0);
-                if clip.script_rate() < 0. { frame <= 0. } else { frame >= clip.duration_ticks as f32 }
-            }),
+            .and_then(|a| a.animation.as_ref())
+            .is_none_or(|clip| clip.reached_endpoint(world.tick, clip.script_rate())),
         // Native model time is in 30-Hz authored frames. Check the integer
         // frame in the 60-Hz pose, even for a paused final frame.
         ActorAnimationFrame(actor: i32, frame: i32) => world.actors.get(actor)
@@ -236,6 +234,16 @@ waits! {
     operations { Complete, Menu, Battle, Ready }
 }
 
+impl crate::Fork for Wait {
+    fn fork(&self, fork: &mut OperationFork) -> Self {
+        let mut branch = self.clone();
+        for operation in branch.operations_mut() {
+            *operation = fork.fork(operation);
+        }
+        branch
+    }
+}
+
 impl Wait {
     /// Resume one update after the first observation of readiness.
     pub(crate) fn service(self) -> Self {
@@ -243,14 +251,6 @@ impl Wait {
             condition: Box::new(self),
             ready_at: None,
         }
-    }
-
-    pub(crate) fn fork(&self, fork: &mut OperationFork) -> Self {
-        let mut branch = self.clone();
-        for operation in branch.operations_mut() {
-            *operation = fork.fork(operation);
-        }
-        branch
     }
 
     /// Prediction must detach exactly the tokens that cancellation owns.

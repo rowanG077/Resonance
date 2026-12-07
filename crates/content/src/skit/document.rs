@@ -6,7 +6,7 @@ use crate::{
     prepared::Files,
     resources::{Catalogue, NativeBindings, Resource},
 };
-use anyhow::Context;
+use anyhow::{Context, ensure};
 use std::sync::Arc;
 
 pub const BINDINGS: &str = "bindings/skits.jsonc";
@@ -20,43 +20,20 @@ pub struct Definition {
     pub title: String,
     #[asset_schema(as = "crate::media::links::ScriptFile")]
     pub script: String,
-    #[serde(default = "allow_skip", skip_serializing_if = "is_allowed")]
+    #[initial(true)]
     pub allow_skip: bool,
     pub order: i32,
     pub replay_order: Option<i32>,
     pub notification: Option<Availability>,
-    #[serde(default, skip_serializing_if = "Media::is_empty")]
-    pub media: Media,
+    #[initial(1.0)]
+    pub speed: f64,
 }
 
-#[symphonia_script::asset(sparse(party), omit_none, strict)]
+#[symphonia_script::asset(strict)]
 pub struct Availability {
     pub trigger: SkitTrigger,
-    pub story: Option<[i32; 2]>,
-    pub party: Vec<crate::characters::Key>,
-    #[serde(default, skip_serializing_if = "Location::is_anywhere")]
-    pub location: Location,
     #[serde(default, skip_serializing_if = "Condition::is_unconditional")]
     pub condition: Condition,
-}
-
-#[symphonia_script::asset(snake_case, Default)]
-pub enum Location {
-    #[default]
-    Anywhere,
-    #[serde(rename = "field")]
-    Map(crate::field::document::Key),
-    Fields(Vec<crate::field::document::Key>),
-    #[serde(rename = "any_field")]
-    Field,
-    Overworld,
-    Sylvarant,
-    TetheAlla,
-}
-impl Location {
-    fn is_anywhere(&self) -> bool {
-        matches!(self, Self::Anywhere)
-    }
 }
 
 #[symphonia_script::asset(snake_case, strict, omit_none, Default)]
@@ -64,6 +41,11 @@ pub enum Condition {
     #[default]
     None,
     Never,
+    Overworld,
+    Sylvarant,
+    TetheAlla,
+    AnyField,
+    Party(Vec<crate::characters::Key>),
     Fields(Vec<crate::field::document::Key>),
     All(Vec<Self>),
     Any(Vec<Self>),
@@ -122,22 +104,23 @@ impl Condition {
                 }
             }
             Self::Not(value) => value.validate()?,
+            Self::Party(party) => ensure!(
+                party.iter().collect::<BTreeSet<_>>().len() == party.len(),
+                "duplicate skit party member"
+            ),
             Self::Fields(fields) => ensure!(
                 !fields.is_empty() && fields.iter().collect::<BTreeSet<_>>().len() == fields.len(),
                 "invalid skit field set"
             ),
             Self::Range { value, min, max } => {
-                ensure!(min.is_some() || max.is_some(), "unbounded skit condition");
-                ensure!(
-                    min.zip(*max).is_none_or(|(a, b)| a <= b),
-                    "inverted skit range"
-                );
+                requirements! {
+                    "unbounded skit condition" => min.is_some() || max.is_some();
+                    "inverted skit range" => min.zip(*max).is_none_or(|(a, b)| a <= b);
+                }
                 if let Value::AffinityRank { character, among } = value {
-                    ensure!(
-                        !among.is_empty()
-                            && among.contains(character)
-                            && among.iter().collect::<BTreeSet<_>>().len() == among.len(),
-                        "invalid affinity rank cohort"
+                    requirements!("invalid affinity rank cohort" =>
+                        !among.is_empty(), among.contains(character),
+                        among.iter().collect::<BTreeSet<_>>().len() == among.len()
                     );
                 }
             }
@@ -151,211 +134,147 @@ impl Resource for Definition {
     resource_paths!("skit", "skits");
     fn validate(&self) -> Result<()> {
         crate::validate_asset_path(&self.script)?;
-        ensure!(
-            self.script.ends_with(".sym"),
-            "skit script must be readable SymphoniaScript"
-        );
-        ensure!(
-            self.title.chars().count() <= 80 && !self.title.chars().any(char::is_control),
-            "invalid skit title"
-        );
+        requirements! {
+            "skit script must be readable SymphoniaScript" => self.script.ends_with(".sym");
+            "invalid skit title" =>
+                self.title.chars().count() <= 80, !self.title.chars().any(char::is_control);
+        }
         if let Some(availability) = &self.notification {
             ensure!(!self.title.is_empty(), "skit notification needs a title");
-            ensure!(
-                availability.story.is_none_or(|[a, b]| a <= b),
-                "inverted skit story range"
-            );
-            ensure!(
-                availability.party.iter().collect::<BTreeSet<_>>().len()
-                    == availability.party.len(),
-                "duplicate skit party member"
-            );
-            if let Location::Fields(fields) = &availability.location {
-                ensure!(
-                    !fields.is_empty()
-                        && fields.iter().collect::<BTreeSet<_>>().len() == fields.len(),
-                    "invalid skit location fields"
-                );
-            }
             availability.condition.validate()?;
         }
-        ensure!(
-            self.media.speed.is_finite() && self.media.speed > 0.0,
-            "invalid skit media speed"
+        requirements!("invalid skit media speed" =>
+            self.speed.is_finite(), self.speed > 0.0
         );
         Ok(())
     }
 }
 
-#[symphonia_script::asset(strict)]
-pub struct Media {
-    #[initial(normal_speed())]
-    pub speed: f64,
-}
-
-fn normal_speed() -> f64 {
-    1.0
-}
-
-fn is_normal_speed(speed: &f64) -> bool {
-    *speed == 1.0
-}
-
-impl Default for Media {
-    fn default() -> Self {
-        Self {
-            speed: normal_speed(),
-        }
-    }
-}
-
-impl Media {
-    fn is_empty(&self) -> bool {
-        is_normal_speed(&self.speed)
-    }
-
+impl Definition {
     pub fn playback_rate(&self, source_rate: u32) -> Result<u32> {
-        let rate = (f64::from(source_rate) * self.speed).floor() as u32;
-        ensure!(
-            crate::field_audio::VOICE_RATES.contains(&rate),
-            "skit media speed produces a playback rate of {rate} Hz, expected 8000–96000 Hz"
-        );
-        Ok(rate)
+        playback_rate(source_rate, self.speed)
     }
+}
+
+fn playback_rate(source_rate: u32, speed: f64) -> Result<u32> {
+    let rate = (f64::from(source_rate) * speed).floor() as u32;
+    ensure!(
+        crate::field_audio::VOICE_RATES.contains(&rate),
+        "skit media speed produces a playback rate of {rate} Hz, expected 8000–96000 Hz"
+    );
+    Ok(rate)
 }
 
 fn resolve_voices(
     voices: &BTreeSet<crate::sound::Key>,
     sounds: &Catalogue<crate::sound::Definition>,
+    speed: f64,
     mut reader: impl crate::media::Reader,
 ) -> Result<BTreeMap<crate::sound::Key, SkitMedia>> {
     voices
         .iter()
         .map(|key| {
             let definition = sounds.get(key)?;
-            definition
-                .require(crate::sound::Role::RecordedVoice)
+            crate::sound::Role::RecordedVoice
+                .require(definition)
                 .with_context(|| format!("skit voice {key}"))?;
-            let crate::sound::Definition::Voice {
-                source,
-                sample_rate,
-            } = definition
-            else {
-                unreachable!()
-            };
+            let (source, sample_rate) = definition.voice().unwrap();
             source.validate()?;
-            let media = match source.resolve(&mut reader)? {
-                crate::field_audio::speech::Source::Silence { silence } => SkitMedia {
-                    voice: None,
-                    frames: silence.frames,
-                    sample_rate: Media::default()
-                        .playback_rate(sample_rate.unwrap_or(silence.sample_rate))?,
-                },
-                crate::field_audio::speech::Source::Wave(path) => {
-                    let mut voice =
-                        crate::field_audio::Voice::from_wave(&path, None, &reader.read(&path)?)
-                            .with_context(|| format!("skit voice {key}: {path}"))?;
-                    voice.sample_rate = Media::default()
-                        .playback_rate(sample_rate.unwrap_or(voice.source_sample_rate))?;
-                    SkitMedia {
-                        frames: voice.frames,
-                        sample_rate: voice.sample_rate,
-                        voice: Some(voice),
-                    }
+            use crate::field_audio::speech::Source;
+            let (source, recording) = match source.resolve(&mut reader)? {
+                Source::Silence { silence } => (silence, None),
+                Source::Wave(path) => {
+                    let bytes = reader.read(&path)?;
+                    let clock = crate::flac::Reader::from_bytes(&bytes)
+                        .and_then(|input| {
+                            let format = input.format();
+                            crate::field_audio::Voice::from_format(&path, None, format)?;
+                            Ok(format)
+                        })
+                        .with_context(|| format!("skit voice {key}: {path}"))?;
+                    (clock, Some(path))
                 }
+            };
+            let rate = playback_rate(sample_rate.unwrap_or(source.sample_rate), 1.)?;
+            let media = SkitMedia {
+                source,
+                recording,
+                playback_rate: playback_rate(rate, speed)?,
             };
             Ok((key.clone(), media))
         })
         .collect()
 }
 
-fn metadata(
-    definitions: Catalogue<Definition>,
-    bindings: Arc<NativeBindings<Definition>>,
-    voices: Arc<NativeBindings<crate::sound::Definition>>,
-    portrait_catalogue: Catalogue<portraits::Document>,
-    portrait_bindings: portraits::Bindings,
-) -> Result<SkitCatalog> {
-    let mut preview = Vec::new();
-    for (key, definition) in definitions.iter() {
-        if let Some(order) = definition.replay_order {
-            preview.push((order, key.clone()));
+/// Bind exactly the admitted metadata in a scene, without fetching a
+/// conversation, voice or image. Only the capture path reads new files.
+enum Metadata<'a> {
+    Resident(&'a Files),
+    Capture(&'a mut Snapshot),
+}
+impl Metadata<'_> {
+    fn optional<T: Default + Send + Sync + 'static>(&mut self, path: &str) -> Result<Arc<T>> {
+        match self {
+            Self::Resident(files) if files.contains_key(path) => files.document_arc(path),
+            Self::Capture(snapshot) => {
+                if snapshot.read_optional(path, JSON_LIMIT)?.is_some() {
+                    return snapshot.library().document_arc(path);
+                }
+                Ok(Arc::default())
+            }
+            _ => Ok(Arc::default()),
         }
     }
-    preview.sort();
-    for (_, key) in bindings.iter() {
-        definitions.get(key)?;
-    }
-    for (_, key) in portrait_bindings.portraits.iter() {
-        portrait_catalogue.get(key)?;
-    }
-    // The library has admitted each definition. Preview entries come from those same keys.
-    Ok(SkitCatalog {
-        definitions,
-        bindings: (*bindings).clone(),
-        portrait_catalogue,
-        native_portraits: portrait_bindings,
-        preview_order: preview.into_iter().map(|(_, key)| key).collect(),
-        voice_bindings: (*voices).clone(),
-        ..Default::default()
-    })
-}
 
-fn captured_document<T: Default + Send + Sync + 'static>(
-    snapshot: &mut Snapshot,
-    path: &str,
-) -> Result<Arc<T>> {
-    if snapshot.read_optional(path, JSON_LIMIT)?.is_some() {
-        snapshot.library().document_arc(path)
-    } else {
-        Ok(Arc::default())
-    }
-}
-fn resident_document<T: Default + Send + Sync + 'static>(
-    files: &Files,
-    path: &str,
-) -> Result<Arc<T>> {
-    if files.contains_key(path) {
-        files.document_arc(path)
-    } else {
-        Ok(Arc::default())
+    fn load(mut self, cancelled: &impl Fn() -> bool) -> Result<SkitCatalog> {
+        let (definitions, portrait_catalogue) = match &mut self {
+            Self::Capture(snapshot) => (
+                snapshot.capture_catalogue::<Definition>(cancelled)?,
+                snapshot.capture_catalogue::<portraits::Document>(cancelled)?,
+            ),
+            Self::Resident(files) => (files.catalogue()?.clone(), files.catalogue()?.clone()),
+        };
+        let bindings = self.optional::<NativeBindings<Definition>>(BINDINGS)?;
+        let voices = self.optional::<NativeBindings<crate::sound::Definition>>(
+            crate::field_audio::document::SPEECH,
+        )?;
+        let native_portraits = portraits::Bindings::load(&mut self)?;
+        for (_, key) in bindings.iter() {
+            definitions.get(key)?;
+        }
+        for (_, key) in native_portraits.portraits.iter() {
+            portrait_catalogue.get(key)?;
+        }
+        let mut preview = definitions
+            .iter()
+            .filter_map(|(key, def)| Some((def.replay_order?, key.clone())))
+            .collect::<Vec<_>>();
+        preview.sort();
+        Ok(SkitCatalog {
+            definitions,
+            bindings: (*bindings).clone(),
+            portrait_catalogue,
+            native_portraits,
+            preview_order: preview.into_iter().map(|(_, key)| key).collect(),
+            voice_bindings: (*voices).clone(),
+            ..Default::default()
+        })
     }
 }
 
-/// Cheap admitted metadata; no conversation program, waveform or image is read.
 pub fn read(files: &Files) -> Result<SkitCatalog> {
-    metadata(
-        files.catalogue::<Definition>()?.clone(),
-        resident_document(files, BINDINGS)?,
-        resident_document(files, "bindings/voices.jsonc")?,
-        files.catalogue::<portraits::Document>()?.clone(),
-        portraits::Bindings::read(files)?,
-    )
-}
-pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<SkitCatalog> {
-    capture_metadata(snapshot, cancelled)
-}
-pub fn capture_metadata(
-    snapshot: &mut Snapshot,
-    cancelled: &impl Fn() -> bool,
-) -> Result<SkitCatalog> {
-    let definitions = snapshot.capture_catalogue::<Definition>(cancelled)?;
-    let portraits = snapshot.capture_catalogue::<portraits::Document>(cancelled)?;
-    metadata(
-        definitions,
-        captured_document(snapshot, BINDINGS)?,
-        captured_document(snapshot, "bindings/voices.jsonc")?,
-        portraits,
-        portraits::Bindings::capture(snapshot)?,
-    )
+    Metadata::Resident(files).load(&|| false)
 }
 
+pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<SkitCatalog> {
+    Metadata::Capture(snapshot).load(cancelled)
+}
 pub fn capture_selected(
     snapshot: &mut Snapshot,
     key: &Key,
     cancelled: &impl Fn() -> bool,
 ) -> Result<SkitCatalog> {
-    let mut catalog = capture_metadata(snapshot, cancelled)?;
+    let mut catalog = capture(snapshot, cancelled)?;
     catalog.definitions.get(key)?;
     catalog.selected = Some(key.clone());
     Ok(catalog)
@@ -459,26 +378,25 @@ pub fn capture_assets<'a>(
             let key = portraits::Key::new(reference.key.clone())?;
             let handle = catalog.portrait_handle(&key)?;
             if let std::collections::btree_map::Entry::Vacant(slot) =
-                catalog.portraits.entry(handle)
+                catalog.portrait_scales.entry(handle)
             {
-                let pose = snapshot.capture_resource(&key)?;
+                // The shared metadata already includes this document.
+                let pose = catalog.portrait_catalogue.get(&key)?;
                 slot.insert(pose.prepare(snapshot, cancelled)?);
             }
         }
     }
-    let sounds = snapshot.catalogue::<crate::sound::Definition>()?.clone();
-    catalog.voices.extend(resolve_voices(
-        &voices,
-        &sounds,
-        snapshot.reader(cancelled),
-    )?);
     let selected = catalog
         .selected
         .as_ref()
         .context("skit scope has no owner")?;
-    let timing = &catalog.definitions.get(selected)?.media;
-    for voice in catalog.voices.values() {
-        timing.playback_rate(voice.sample_rate)?;
-    }
+    let speed = catalog.definitions.get(selected)?.speed;
+    let sounds = snapshot.catalogue::<crate::sound::Definition>()?.clone();
+    catalog.voices.extend(resolve_voices(
+        &voices,
+        &sounds,
+        speed,
+        snapshot.reader(cancelled),
+    )?);
     catalog.validate()
 }

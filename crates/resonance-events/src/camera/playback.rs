@@ -1,23 +1,24 @@
-use crate::CameraTrack;
 use resonance_content::camera_motion::CameraMotion;
 use symphonia_constants::CameraTrackCommand;
 
-impl CameraTrack {
-    pub fn new(resource: u32, tick: u32) -> Self {
-        Self {
-            resource,
-            start_tick: tick,
-            frame: 0.,
-            sampled_frames: [0.; 2],
-            rate: 0.5,
-            playing: true,
-            repeat: 0,
-            completed: false,
-            target_actor: 0,
-            target_offset: [0.; 3],
-        }
-    }
+scene_state! {
+#[derive(Debug, Clone)]
+pub struct CameraTrack {
+    pub resource: u32 = resource,
+    pub start_tick: u32 = tick,
+    pub(crate) frame: f32,
+    pub(crate) sampled_frames: [f32; 2],
+    pub(crate) rate: f32 = 0.5,
+    pub(crate) playing: bool = true,
+    pub(crate) repeat: u8,
+    pub(crate) completed: bool,
+    pub(crate) target_actor: i32,
+    pub(crate) target_offset: [f32; 3],
+}
+pub fn new(resource: u32, tick: u32) -> Self;
+}
 
+impl CameraTrack {
     pub fn finished(&self) -> bool {
         self.completed
     }
@@ -64,68 +65,39 @@ impl CameraTrack {
         }
     }
 
-    pub(crate) fn configure(
-        &mut self,
-        operation: i32,
-        value: i32,
-        duration: f32,
-    ) -> Result<i32, String> {
-        Ok(match CameraTrackCommand::try_from(operation) {
-            Ok(CameraTrackCommand::Resume) => {
-                self.playing = true;
-                0
-            }
-            Ok(CameraTrackCommand::Pause | CameraTrackCommand::Rewind) => {
+    pub(crate) fn configure(&mut self, operation: i32, value: i32, duration: f32) -> i32 {
+        use CameraTrackCommand::*;
+        match CameraTrackCommand::try_from(operation) {
+            Ok(Resume) => self.playing = true,
+            Ok(Pause | Rewind) => {
                 self.playing = false;
-                if operation == CameraTrackCommand::Rewind.raw() {
+                if operation == Rewind.raw() {
                     self.seek(0.);
                 }
-                0
             }
-            Ok(CameraTrackCommand::SeekFrame) => {
-                self.seek(value as f32);
-                0
-            }
-            Ok(CameraTrackCommand::SetRatePercent) => {
-                self.rate = value as f32 / 200.;
-                0
-            }
-            Ok(CameraTrackCommand::SetRepeat) => {
-                self.repeat = value as u8;
-                0
-            }
+            Ok(SeekFrame) => self.seek(value as f32),
+            Ok(SetRatePercent) => self.rate = value as f32 / 200.,
+            Ok(SetRepeat) => self.repeat = value as u8,
             // Gekko fctiwz returns MIN for an unordered mapped frame.
-            Ok(CameraTrackCommand::ReadFrame) => {
-                if self.frame.is_nan() {
-                    i32::MIN
-                } else {
-                    self.frame as i32
-                }
-            }
-            Ok(CameraTrackCommand::ReadDuration) => duration as i32,
-            Ok(CameraTrackCommand::ReadFrameStep) => self.rate as i32,
-            Ok(CameraTrackCommand::ReadRepeat) => i32::from(self.repeat),
-            Ok(CameraTrackCommand::ReadCompleted) => i32::from(self.completed),
-            Ok(CameraTrackCommand::SetTargetActor) => {
+            Ok(ReadFrame) if self.frame.is_nan() => return i32::MIN,
+            Ok(ReadFrame) => return self.frame as i32,
+            Ok(ReadDuration) => return duration as i32,
+            Ok(ReadFrameStep) => return self.rate as i32,
+            Ok(ReadRepeat) => return i32::from(self.repeat),
+            Ok(ReadCompleted) => return i32::from(self.completed),
+            Ok(SetTargetActor) => {
                 self.target_actor = value;
-                value
+                return value;
             }
-            Ok(
-                CameraTrackCommand::SetTargetOffsetX
-                | CameraTrackCommand::SetTargetOffsetY
-                | CameraTrackCommand::SetTargetOffsetZ,
-            ) => {
-                self.target_offset
-                    [(operation - i32::from(CameraTrackCommand::SetTargetOffsetX)) as usize] =
-                    value as f32;
-                self.target_offset
-                    [(operation - i32::from(CameraTrackCommand::SetTargetOffsetX)) as usize]
-                    as i32
+            Ok(SetTargetOffsetX | SetTargetOffsetY | SetTargetOffsetZ) => {
+                let offset = &mut self.target_offset[(operation - SetTargetOffsetX.raw()) as usize];
+                *offset = value as f32;
+                return *offset as i32;
             }
-            _ => 0,
-        })
+            Err(_) => {}
+        }
+        0
     }
-
     pub fn sample(&self, motion: &CameraMotion) -> anyhow::Result<resonance_content::CameraKey> {
         motion.sample(self.frame)
     }
@@ -177,15 +149,14 @@ mod tests {
             assert_eq!((track.finished(), track.playing), (completed, active));
         }
         let mut track = CameraTrack::new(22, 0);
-        track.configure(1, 0, 20.).unwrap();
-        track.configure(3, 90, 20.).unwrap();
+        track.configure(1, 0, 20.);
+        track.configure(3, 90, 20.);
         assert_eq!(track.frame(), 90., "paused seeks remain raw");
-        track.configure(5, 257, 20.).unwrap();
-        assert_eq!(track.configure(9, 0, 20.).unwrap(), 1);
-        assert_eq!(track.configure(99, 0, 20.).unwrap(), 0);
+        track.configure(5, 257, 20.);
+        assert_eq!(track.configure(9, 0, 20.), 1);
+        assert_eq!(track.configure(99, 0, 20.), 0);
         track.map_position(5, 5, 5, 20.);
-        assert!(track.frame().is_nan());
-        assert_eq!(track.configure(6, 0, 20.).unwrap(), i32::MIN);
+        resonance_content::observe!(track.frame().is_nan(), track.configure(6, 0, 20.) => i32::MIN);
     }
 
     #[test]
@@ -201,8 +172,8 @@ mod tests {
             track.advance(20.);
         }
         assert_eq!(track.sample_previous(&motion).unwrap().time, 0.5);
-        track.configure(3, 15, 20.).unwrap();
-        track.configure(4, -100, 20.).unwrap();
+        track.configure(3, 15, 20.);
+        track.configure(4, -100, 20.);
         assert_eq!(track.visit(&motion).unwrap().time, 15.);
         track.advance(20.);
         assert_eq!(track.sample_previous(&motion).unwrap().time, 1.);

@@ -3,6 +3,8 @@ use super::*;
 impl Canvas<'_, '_> {
     pub(super) fn illustration(&mut self, i: i32, [x, y, w, h]: [f32; 4]) -> Result<()> {
         let member = self
+            .text
+            .owner
             .party()?
             .members
             .get(i as usize)
@@ -35,7 +37,7 @@ impl Drawing<'_> {
         let portrait = self.spec.texture(slot)?;
         Ok(Some((
             MaterialKey::Texture(slot),
-            [portrait.width as f32, portrait.height as f32],
+            portrait.size.map(|n| n as f32),
         )))
     }
 }
@@ -46,7 +48,8 @@ mod tests {
 
     #[test]
     fn title_growth_uses_points_and_colors_changed_bonuses() -> Result<()> {
-        let (session, mut data, mut party) = crate::menu_fixture::fixture();
+        let (mut session, mut party) = crate::menu_fixture::fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         // The painter selects the first title by default. Equip the second.
         let member = &mut party.members[0];
         let first = &member.title;
@@ -60,7 +63,7 @@ mod tests {
         captions.insert(second.clone(), captions[first].clone());
         member.titles.insert(second.clone());
         member.title = second;
-        let menu = crate::menu_fixture::field_menu(Page::Titles, session, data, party);
+        let menu = crate::menu_fixture::field_menu(Page::Titles, session, party);
         let trace = Probe::field(&menu).run(&Default::default(), Page::Titles)?;
         let rows: Vec<_> = trace
             .bonuses

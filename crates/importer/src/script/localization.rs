@@ -34,11 +34,8 @@ pub(crate) fn treasure(source: &Source, library: &Path) -> Result<()> {
         };
         for (language, table) in &mut tables {
             let id = image.word(image.word(directory + language.slot() * 4)?)?;
-            let text = bank.plain(id, encoding_rs::WINDOWS_1252)?;
-            ensure!(
-                text.matches(format).count() == 1,
-                "invalid treasure notice {id}"
-            );
+            native!(text = bank.plain(id, encoding_rs::WINDOWS_1252)? =>
+                text.matches(format).count() == 1, "invalid treasure notice {id}");
             let template = serde_json::to_string(&text.replace(format, argument))?;
             writeln!(table, "message {signature} = {template};")?;
         }
@@ -92,15 +89,12 @@ pub(crate) fn cook(
             if other == native && recorder.is_empty() {
                 continue;
             }
-            let other = quantity_inputs(analyzed.messages(), other)?;
+            let other = quantity_inputs(analyzed.program.messages(), other)?;
             let mut translated = translation(context, &native, &other, encoding, english)
                 .with_context(|| format!("align {destination}"))?;
             recorder.localize(&mut translated, 0, language)?;
-            let lines = message::parse_with_encoding(&translated, TextEncoding::Utf8)?;
-            ensure!(
-                lines.len() == table.offsets.len(),
-                "message count changed in {destination}"
-            );
+            native!(lines = message::parse_with_encoding(&translated, TextEncoding::Utf8)? =>
+                lines.len() == table.offsets.len(), "message count changed in {destination}");
             analyzed.voices.extend(message_voices(&lines));
             let (text, imports) = definitions()?
                 .messages_utf8(&translated, context)
@@ -183,7 +177,7 @@ fn translation(
 ) -> Result<Vec<u8>> {
     let base = native_code(native)?;
     let code = native_code(other)?;
-    let bytes = super::utf8(other, encoding)?;
+    let bytes = super::normalize(other, encoding)?;
     let region = auxiliary(&bytes)?;
     if base == code {
         return Ok(region.to_vec());
@@ -201,9 +195,8 @@ fn translation(
         ),
         _ => bail!("localized scenario has different executable code"),
     };
-    ensure!(
-        super::code_digest(base) == known.0 && super::code_digest(code) == known.1,
-        "unknown localized field revision"
+    requirements!("unknown localized field revision" =>
+        super::code_digest(base) == known.0, super::code_digest(code) == known.1
     );
     if context == ScriptContext::FieldScene(380) {
         // Meltokio adds camera setup in English without moving message IDs.
@@ -214,21 +207,14 @@ fn translation(
     const DIAGNOSTIC: &[u8] = b"n\n\0";
     let table = message::offset_table(region)?.context("missing temple messages")?;
     let bodies = table.offsets[0];
-    let first = bodies + table.entry_bytes;
-    ensure!(
-        table.entry_bytes == 4
-            && table.offsets.len() == 40
+    native!(first = bodies + table.entry_bytes =>
+        table.entry_bytes == 4 && table.offsets.len() == 40
             && english.get(first..first + DIAGNOSTIC.len()) == Some(DIAGNOSTIC)
             && region[bodies..].starts_with(b"panel_on\0"),
-        "unexpected temple message order"
-    );
-    let mut aligned = u32::try_from(first)?.to_be_bytes().to_vec();
-    let shift = table.entry_bytes + DIAGNOSTIC.len();
-    for offset in table.offsets {
-        aligned.extend(u32::try_from(offset + shift)?.to_be_bytes());
-    }
-    aligned.extend(DIAGNOSTIC);
-    aligned.extend(&region[bodies..]);
+        "unexpected temple message order");
+    let mut messages = NativeMessages::at(region, 0, table);
+    messages.lines.insert(0, DIAGNOSTIC);
+    let mut aligned = messages.emit(u32::to_be_bytes, |_, body| Ok(Cow::Borrowed(body)))?;
     aligned.push(0); // retain halfword alignment
     Ok(aligned)
 }

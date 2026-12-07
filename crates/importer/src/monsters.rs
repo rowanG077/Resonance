@@ -16,11 +16,10 @@ pub(crate) fn count(image: &PeImage) -> Result<usize> {
     instruction!(image, 0x514405, "unsupported enemy catalogue bound";
         [0x3d] => count: u32, [0x7c] => _: u8);
     let count = count as usize;
-    ensure!((1..=4096).contains(&count), "invalid enemy catalogue count");
-    ensure!(
-        image.word(0x8e5b50 + count as u32 * 4)? == 0,
-        "unterminated enemy directory"
-    );
+    requirements! {
+        "invalid enemy catalogue count" => (1..=4096).contains(&count);
+        "unterminated enemy directory" => image.word(0x8e5b50 + count as u32 * 4)? == 0;
+    }
     Ok(count)
 }
 
@@ -139,8 +138,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
             &metadata[0x40..],
             base[29],
         )?];
-        let variants = usize::from(metadata[0x1f3]);
-        ensure!(variants < 16, "too many enemy variants");
+        native!(le metadata; variants: size @ 0x1f3 => variants < 16, "too many enemy variants");
         if variants != 0 {
             let start = word(&bytes, 0x1e0)? as usize;
             ensure!(start >= 0x1f8, "enemy variants overlap header");
@@ -153,8 +151,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
         }
         let family = half(metadata, 0x2a)?;
         ensure!(family < 13 && row[9] < 54, "invalid enemy family/location");
-        let attack = metadata[0];
-        ensure!(attack <= 8, "invalid attack element");
+        native!(attack = metadata[0] => attack <= 8, "invalid attack element");
         let affinities: [i8; 9] = std::array::from_fn(|i| metadata[1 + i] as i8);
         let elements = |test: fn(i8) -> bool| {
             Element::ALL
@@ -192,8 +189,7 @@ pub(crate) fn catalogue(source: &Source, library: &Path) -> Result<()> {
         };
         library.publish(key, &record)?;
     }
-    let captions = menu.directory(0x8b943c)?;
-    let ranks = menu.directory(0x8b93dc)?;
+    native!(reader menu; directory { captions: 0x8b943c, ranks: 0x8b93dc });
     let mut labels = captions! {
         |i| menu.caption(captions, i);
         0 => [unknown_stat], 6 => [number],
@@ -213,12 +209,11 @@ pub(crate) fn reference(bytes: &[u8], at: usize) -> Result<Option<&str>> {
         return Ok(None);
     }
     let name = lookup!(bytes[offset..] => "enemy resource exceeds package")?;
-    let end = name
-        .iter()
-        .take(260)
-        .position(|&b| b == 0)
-        .context("unterminated enemy filename")?;
-    let name = std::str::from_utf8(&name[..end])?;
+    let name = terminated(
+        name.get(..260).unwrap_or(name),
+        "unterminated enemy filename",
+    )?;
+    let name = std::str::from_utf8(name)?;
     crate::source::validate_name(name)?;
     ensure!(!name.is_empty(), "empty enemy filename");
     Ok(Some(name))
@@ -247,8 +242,7 @@ fn span(bytes: &[u8], start: usize, half_end: usize) -> Result<&[u8]> {
 }
 
 pub(crate) fn section(bytes: &[u8], field: usize) -> Result<&[u8]> {
-    let start = usize::from(half(bytes, field)?);
-    ensure!(start >= 0x1f8, "enemy section overlaps header");
+    native!(le bytes; start: index @ field => start >= 0x1f8, "enemy section overlaps header");
     span(bytes, start, 20)
 }
 
@@ -279,8 +273,7 @@ pub(crate) fn attachments<'a>(bytes: &'a [u8], metadata: &[u8]) -> Result<&'a [[
 
 pub(crate) fn metadata(bytes: &[u8]) -> Result<&[u8]> {
     ensure!(bytes.starts_with(b"em8\0"), "invalid enemy package");
-    let at = usize::from(half(bytes, 4)?);
-    ensure!(at >= 0x1f8, "enemy metadata overlaps header");
+    native!(le bytes; at: index @ 4 => at >= 0x1f8, "enemy metadata overlaps header");
     lookup!(bytes[at..at + 0x200] => "truncated enemy metadata")
 }
 
@@ -302,8 +295,9 @@ pub(crate) fn models_selected(
         let body = reference(&bytes, 0x18)?.context("enemy has no body")?;
         let outline = reference(&bytes, 0x1c)?.unwrap_or_default();
         let motions = battle_motions(&bytes)?;
-        let (mut preview, _) =
-            preview_model::cook(source, library, [body, outline], &owner, &motions)?;
+        let (mut preview, _) = source
+            .model(library, &owner)
+            .preview([body, outline], &motions)?;
         for part in &mut preview.parts {
             select_idle(part, 0);
         }
@@ -378,14 +372,10 @@ fn components(
             .iter()
             .filter(|name| name.to_ascii_lowercase().starts_with(prefix))
             .collect::<Vec<_>>();
-        ensure!(
-            matches.len() == 1,
-            "missing or ambiguous monster anchor {prefix}"
-        );
+        requirements!("missing or ambiguous monster anchor {prefix}" => matches.len() == 1);
         Ok(matches[0].clone())
     };
-    let count = usize::from(metadata[0x1f0]);
-    ensure!(count <= 8, "too many carried monster bodies");
+    native!(le metadata; count: size @ 0x1f0 => count <= 8, "too many carried monster bodies");
     let before_body = metadata[0x130] & 1 != 0;
     let flags = half(metadata, 0xb8)?;
     // Carried and secondary effects use half-range RGB and only an explicit
@@ -396,9 +386,9 @@ fn components(
                      weapon: bool|
      -> Result<_> {
         let (mut model, mut native) =
-            preview_model::cook_with_outline(source, library, bodies, owner, motions, |_, _| {
-                Ok(false)
-            })?;
+            source
+                .model(library, owner)
+                .preview_with_outline(bodies, motions, |_, _| Ok(false))?;
         if weapon {
             crate::equipment::weapon_light(&mut model.parts[0].scene, &native);
         }
@@ -438,19 +428,13 @@ fn components(
         }
     }
     for slot in 0..count {
-        let flags = metadata[0x130 + slot * 24];
-        ensure!(
-            before_body == (flags & 1 != 0),
-            "mixed carried-body submission order"
-        );
+        native!(le metadata; flags: u8 @ 0x130 + slot * 24 =>
+            before_body == (flags & 1 != 0), "mixed carried-body submission order");
         let Some(member) = member(bytes, 0x160 + slot * 4)? else {
             continue;
         };
-        let package = Package::parse(member)?;
-        ensure!(
-            matches!(package.len(), 5 | 6),
-            "invalid carried-body directory"
-        );
+        native!(package = Package::parse(member)? =>
+            matches!(package.len(), 5 | 6), "invalid carried-body directory");
         let Some(body) = package.reference(1)? else {
             continue;
         };
@@ -477,8 +461,10 @@ fn components(
             && package.len() == 6
             && let Some(variant) = package.reference(5)?
         {
-            let (scene, mut native) =
-                preview_model::part(source, library, variant, &component_owner, "variant", &[])?;
+            let (scene, mut native, _) =
+                source
+                    .model(library, &component_owner)
+                    .part(variant, "variant", &[])?;
             crate::battle_effects::normalize_model_color(library, &scene, &mut native)?;
             added.push(resonance_content::model_preview::PreviewPart {
                 scene,
@@ -514,8 +500,7 @@ fn carried_pose_motions<'a>(
     slot: usize,
     body: &[(u16, &'a str)],
 ) -> Result<BTreeMap<u16, &'a str>> {
-    let start = usize::from(half(bytes, 14)?);
-    let end = usize::from(half(bytes, 16)?);
+    native!(le bytes; index { start: 14, end: 16 });
     let commands = lookup!(bytes[start..end] => "enemy commands exceed package")?;
     let mut motions = BTreeMap::new();
     for at in (0..commands.len().saturating_sub(15)).step_by(2) {

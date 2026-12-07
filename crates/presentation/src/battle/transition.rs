@@ -81,10 +81,7 @@ impl State {
             return;
         }
         // The shatter owns its midpoint voice while the battle runs beneath it.
-        self.entry_voice = scene
-            .frame
-            .as_ref()
-            .and_then(|frame| scene.sim.feedback.take_entry_voice(frame));
+        self.entry_voice = scene.sim.feedback.take_entry_voice(&scene.frame);
         scene.state = if self.reveal_ready() {
             SceneState::Active
         } else {
@@ -170,7 +167,7 @@ fn shatter_cover(route: [i32; 5], field: Option<&resonance_events::GameWorld>) -
 
 pub(super) fn begin(world: &mut World, seed: u64, request: &Request) -> Result<()> {
     let session = world.resource::<crate::new_game::Session>();
-    let field = session.is_field().then_some(&session.events().world);
+    let field = session.is_field().then_some(&session.events.world);
     let Some(cover) = shatter_cover(request.setup.route, field) else {
         return Ok(());
     };
@@ -188,7 +185,7 @@ pub(super) fn begin(world: &mut World, seed: u64, request: &Request) -> Result<(
         .map(|(entity, camera)| (entity, camera.is_active))
         .context("battle transition lost its outgoing camera")?;
     let session = world.resource::<crate::new_game::Session>();
-    let field = session.events();
+    let field = &session.events;
     debug!(
         target: "resonance_presentation::battle_entry",
         field_tick = field.tick(),
@@ -225,13 +222,7 @@ pub(super) fn begin(world: &mut World, seed: u64, request: &Request) -> Result<(
     };
     // The shatter draws in the scene pass once the field image is captured.
     for mesh in [&mesh, &cracks_mesh] {
-        report.prepare(
-            gpu::View::Field,
-            mesh.id(),
-            crate::native::Prepare::Backdrop,
-            false,
-            None,
-        );
+        report.field(mesh.id(), crate::native::Prepare::Backdrop, None);
     }
     let plane = |mesh, material, z| {
         (
@@ -502,6 +493,7 @@ fn mesh(pieces: &[Piece], size: Vec2, age: f32) -> Mesh {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
     use bevy::mesh::VertexAttributeValues;
 
     #[test]
@@ -514,17 +506,17 @@ mod tests {
             for tick in 0..loading_ticks {
                 app.world_mut().run_schedule(FixedUpdate);
                 assert_eq!(
-                    app.world().resource::<State>().age,
+                    app.read_resource::<State>().age,
                     Some((tick + 1).min(HOLD_TICKS)),
                 );
-                let state = app.world().resource::<State>();
+                let state = app.read_resource::<State>();
                 assert_eq!(state.fragment_age(0.5), f32::from(HOLD_TICKS));
             }
-            app.world_mut().resource_mut::<State>().battle_ready = true;
-            let age = app.world().resource::<State>().age.unwrap();
+            app.edit_resource::<State>().battle_ready = true;
+            let age = app.read_resource::<State>().age.unwrap();
             for next in age + 1..=END_TICK {
                 app.world_mut().run_schedule(FixedUpdate);
-                let state = app.world().resource::<State>();
+                let state = app.read_resource::<State>();
                 assert_eq!(state.age, Some(next));
                 if next == HOLD_TICKS + 1 {
                     assert_eq!(state.fragment_age(0.5), f32::from(next) + 0.5);
@@ -533,7 +525,7 @@ mod tests {
                 assert_eq!(state.finished(), next == END_TICK);
             }
             app.world_mut().run_schedule(FixedUpdate);
-            assert!(app.world().resource::<State>().finished());
+            assert!(app.read_resource::<State>().finished());
         }
     }
 

@@ -2,20 +2,17 @@
 use super::*;
 use crate::battle::model::{self, ModelSource};
 use resonance_battle::{
-    ActionKey, CameraPose, Pose, PreparedAttack, TechniqueId, UnisonArte, UnisonDefinition,
-    UnisonMember, UnisonPrelude, UnisonRecipe, UnisonRecipeId,
+    ActionKey, PreparedAttack, TechniqueId, UnisonArte, UnisonDefinition, UnisonMember,
+    UnisonRecipe, UnisonRecipeId,
 };
-use resonance_content::{
-    action::Execution,
-    menu_data::{ExEffect, ex_effect},
-    sound::Role,
-};
+use resonance_content::{action::Execution, menu_data::ex_effect, sound::Role};
 use symphonia_constants::{BattleCue, CommonEffect};
 
 pub(crate) struct HostMember<'a> {
     pub form: Option<&'a FormTracks>,
     pub selected: Option<&'a arte::document::Key>,
     pub actor: ActorId,
+    pub source: &'a ModelSource,
     pub character: &'a characters::Key,
     pub model: &'a ModelDefinition,
     pub null_motions: &'a BTreeSet<u16>,
@@ -25,10 +22,6 @@ pub(crate) struct HostMember<'a> {
 }
 
 impl HostMember<'_> {
-    pub(super) fn source(&self) -> ModelSource {
-        ModelSource::Party(self.character.clone())
-    }
-
     /// Only the opener can use a normal or a dedicated opening track.
     pub(super) fn attack(
         &self,
@@ -40,16 +33,17 @@ impl HostMember<'_> {
             .actions
             .get(key)
             .with_context(|| format!("uncaptured action {key}"))?;
-        let source = self.source();
         let model = Some(self.model);
         match (&selected.execution, opener_bank) {
             (Execution::Opener { track }, Some(bank)) => {
                 action::prepare_opener(track, self, bank, resources)
             }
             (Execution::Normal { track }, Some(_)) => {
-                resources.prepare_normal(&source, track, model, self.null_motions)
+                resources.prepare_normal(self.source, track, model, self.null_motions)
             }
-            (Execution::Martial(track), _) => resources.local_attack(&source, key, track, model),
+            (Execution::Martial(track), _) => {
+                resources.local_attack(self.source, key, track, model)
+            }
             _ => anyhow::bail!("unsupported Unison action {key}"),
         }
     }
@@ -60,12 +54,12 @@ pub(crate) fn prepare_host(
     plan: &Plan,
     party: &BTreeMap<usize, HostMember<'_>>,
     immune_targets: BTreeSet<ActorId>,
-    ex_sources: &BTreeMap<ExEffect, &resonance_content::ex_skills::Key>,
+    ex_sources: &crate::battle::party::ExSources,
     resources: &mut Resources<'_>,
 ) -> Result<UnisonDefinition> {
     let host = &catalogue.host;
     let prelude = &host.prelude;
-    let arte_catalogue = resources.catalogue.entries();
+    let arte_catalogue = resources.rules.techniques.entries();
     let arte_id = |key: &arte::document::Key| -> Result<_> {
         Ok(TechniqueId(u16::try_from(arte_catalogue.resolve(key)?)?))
     };
@@ -77,7 +71,6 @@ pub(crate) fn prepare_host(
         .context("missing Unison start sound")?;
     let mut members = Vec::with_capacity(party.len());
     let mut variant_durations = BTreeMap::new();
-    let mut prelude_voices = Vec::new();
     for (&slot, actor) in party {
         let settings = catalogue
             .members
@@ -110,16 +103,15 @@ pub(crate) fn prepare_host(
                 draw_resolved_start: placement.draw_resolved_start,
             });
         }
-        let windup_voice = resources.voices.select(
-            actor.source(),
-            |voices| voices.unison_start.clone(),
+        let lines = resources.voices.available_voices(actor.source)?;
+        let windup_voice = resources.voices.line(
+            lines.and_then(|voices| voices.unison_start.as_ref()),
             &mut resources.sound,
         )?;
-        if let Some(key) = &settings.voice
-            && let Some(sound) = (resources.sound)(resources.voices.sound(key, Role::ActionVoice)?)?
-        {
-            prelude_voices.push((actor.actor, sound));
-        }
+        let prelude_voice = match &settings.voice {
+            Some(key) => (resources.sound)(resources.voices.sound(key, Role::ActionVoice)?)?,
+            None => None,
+        };
         members.push(UnisonMember {
             actor: actor.actor,
             opener: resources
@@ -128,10 +120,7 @@ pub(crate) fn prepare_host(
             opener_contact_ticks: settings.contact_ticks,
             windup_motion: model::motion(Some(actor.model), 29)
                 .context("missing Unison windup motion")?,
-            windup_pose: Pose {
-                rate: host.windup_rate,
-                ..Default::default()
-            },
+            prelude_voice,
             windup_voice,
             artes,
             selected: actor
@@ -151,49 +140,24 @@ pub(crate) fn prepare_host(
             .collect::<Result<Vec<_>>>()?;
         let execution =
             authored::prepare(combination, &plan.combinations[index], party, resources)?;
-        let mut prelude_x = [prelude.first_x, prelude.first_x + prelude.spacing];
-        if prelude.mirrored_scenes.contains(&combination.scene) {
-            prelude_x = prelude_x.map(|x| -x);
-        }
         recipes.push(UnisonRecipe {
             id: UnisonRecipeId(u8::try_from(index + 1)?),
-            duration: u32::from(combination.duration) + u32::from(host.combination_recovery),
+            duration: combination.duration,
             camera_pitch: combination.camera_pitch,
-            prelude_x,
+            mirrored: prelude.mirrored_scenes.contains(&combination.scene),
             ingredients,
             execution,
         });
     }
-    let [x, y, z] = std::array::from_fn(|i| prelude.camera_eye[i] - prelude.camera_target[i]);
-    let horizontal = x.hypot(z);
     Ok(UnisonDefinition {
         members,
         variant_durations,
-        placement: host.placement,
-        minimum_distance: host.minimum_distance,
-        short_weapon_penalty: host.short_weapon_penalty,
-        restore_height: host.restore_height,
+        host: host.clone(),
         immune_targets,
         retain_gauge: ex_sources.contains_key(&ex_effect::RETAIN_UNISON_GAUGE),
         windup_effect: effect,
         windup_sound: sound,
-        windup_color: Some(host.windup_color),
-        entry_recovery: host.entry_recovery,
         recipes,
-        combination_prelude: UnisonPrelude {
-            duration: prelude.duration,
-            camera: CameraPose {
-                eye: prelude.camera_eye,
-                focus: prelude.camera_target,
-                pitch: y.atan2(horizontal).to_degrees(),
-                yaw: z.atan2(x).to_degrees(),
-                radius: horizontal.hypot(y),
-            },
-            color: Some(prelude.color),
-            effect,
-            sound,
-            voices: prelude_voices,
-        },
         damage_bonus: ex_sources.contains_key(&ex_effect::UNISON_DAMAGE),
     })
 }

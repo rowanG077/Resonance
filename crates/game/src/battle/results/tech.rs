@@ -12,28 +12,21 @@ impl Candidate {
     ) -> Result<()> {
         let slot = self
             .setup
-            .actors
-            .iter()
-            .position(|&(id, _)| id == actor)
+            .slot(actor)
             .context("control selector actor is absent")?;
         let mode = battle.show_or_cycle_control_mode(actor)?;
         self.party.settings.battle_controls[slot] = saved_control_mode(mode)?;
         Ok(())
     }
 
-    pub(in crate::battle) fn tech_actor(
-        setup: &Setup,
-        character: &CharacterKey,
-    ) -> Result<ActorId> {
-        setup
+    pub(super) fn tech_actor(&self, character: &CharacterKey) -> Result<ActorId> {
+        self.setup
             .actor(character)
             .context("Tech character has no live actor")
     }
 
     pub(super) fn apply_tech_effect(&self, battle: &mut Battle, edit: Edit) -> Result<()> {
-        let actor = |member: usize| {
-            Self::tech_actor(&self.setup, &self.menu_party().members[member].character)
-        };
+        let actor = |member: usize| self.tech_actor(&self.menu_party().members[member].character);
         match edit {
             Edit::Unison { member, technique } => {
                 let id = technique
@@ -92,8 +85,8 @@ impl Candidate {
             caster.active_arte(technique),
             "Tech caster has not learned this arte"
         );
-        let actor = Self::tech_actor(&self.setup, &caster.character)?;
-        let technique = Self::technique_id(&self.session, technique)?;
+        let actor = self.tech_actor(&caster.character)?;
+        let technique = self.technique_handle(technique)?;
         let prepared = *battle
             .prepared_technique(actor, technique)
             .context("Tech queue action is not prepared")?;
@@ -145,7 +138,7 @@ impl Candidate {
             return false;
         };
         let binding = &mut menu.0.drafts_mut().arte_binding;
-        let (captured, changed) = binding.capture_physical(party, &self.menus, held);
+        let (captured, changed) = binding.capture_physical(party, &self.session.rules, held);
         if changed {
             self.publish_menu_edits();
         }

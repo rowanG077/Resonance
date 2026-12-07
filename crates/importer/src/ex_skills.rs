@@ -74,17 +74,11 @@ fn definitions(
     let definitions = menu.image.rows::<20>(0x8e1208, 166)?;
     let text = |id| caption(menu, 0x8cb8a4, id);
 
-    ensure!(
-        half(&definitions[0], 16)? == 0,
-        "empty EX slot contributes technique drift"
-    );
+    requirements!("empty EX slot contributes technique drift" => half(&definitions[0], 16)? == 0);
     let mut skills = BTreeMap::new();
     for (id, key) in bindings.iter() {
         let row = lookup!(definitions[id as usize] => "EX skill outside native definitions")?;
-        ensure!(
-            id > 0 && word(row, 0)? == id,
-            "unsupported EX definition {id}"
-        );
+        requirements!("unsupported EX definition {id}" => id > 0, word(row, 0)? == id);
         let mut bonuses = Vec::new();
         for &[selector, percent] in row[12..16].as_chunks::<2>().0 {
             if [selector, percent] != [0, 0] {
@@ -147,12 +141,12 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
         let owner = crate::characters::source_key(character as u32)?;
         ensure!(word(recipe, 0)? == 24, "invalid compound EX skill count");
         let allowed: BTreeSet<_> = choice.iter().copied().collect();
-        ensure!(allowed.len() == 16, "duplicate EX choice for {character:?}");
-        ensure!(
-            allowed.iter().any(|&id| u16::from(id) == save_point)
-                == (character == PartyCharacter::Raine),
-            "save-point TP skill does not match its caster"
-        );
+        requirements! {
+            "duplicate EX choice for {character:?}" => allowed.len() == 16;
+            "save-point TP skill does not match its caster" =>
+                allowed.iter().any(|&id| u16::from(id) == save_point)
+                    == (character == PartyCharacter::Raine);
+        }
         let mut levels = BTreeMap::new();
         for (level, row) in choice.as_chunks::<4>().0.iter().enumerate() {
             let names = read_rows(row, |&id| {
@@ -175,12 +169,10 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
             let key = bindings.target(id)?;
             let count = usize::from(half(row, 2)?);
             ensure!((2..=4).contains(&count), "invalid compound EX requirements");
-            let selected = &row[4..4 + count];
-            ensure!(
+            native!(selected = &row[4..4 + count] =>
                 selected.iter().all(|id| allowed.contains(id))
                     && selected.iter().collect::<BTreeSet<_>>().len() == count,
-                "invalid compound EX requirements for {character:?}"
-            );
+                "invalid compound EX requirements for {character:?}");
             let requires = read_rows(selected.iter(), |&id| {
                 bindings.target(u32::from(id)).cloned()
             })?;
@@ -210,9 +202,8 @@ pub(crate) fn cook(library: &Path, menu: &Menu<'_>) -> Result<NativeSkills> {
         native_compounds.insert(owner, NativeBindings::new(entries)?);
         characters.insert(character, Character { levels, compounds });
     }
-    ensure!(
-        referenced == bindings.iter().map(|(id, _)| id).collect(),
-        "EX names do not cover source skills"
+    requirements!("EX names do not cover source skills" =>
+        referenced == bindings.iter().map(|(id, _)| id).collect()
     );
 
     output::family(library, skills)?;

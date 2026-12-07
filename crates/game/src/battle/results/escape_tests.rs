@@ -1,7 +1,5 @@
 //! Escape commands and result commits through a prepared CPU encounter.
-use super::test_support::{Scenario, edge, prepared_fixture, preserves};
-use super::*;
-use crate::battle::command::{Command, Event, Input, View};
+use super::{test_support::*, *};
 
 fn ready(f: &mut Scenario) -> Result<()> {
     for _ in 0..600 {
@@ -16,7 +14,7 @@ fn ready(f: &mut Scenario) -> Result<()> {
 #[test]
 #[ignore = "requires ordinary formation0, Sheena/Lloyd models and Escape voices; CPU only"]
 fn escape_command_exports_before_toggle_and_keeps_the_closing_visit_held() -> Result<()> {
-    let mut f = prepared_fixture(&[5, 1], 0, &[])?;
+    let mut f = Installed::new(&[5, 1], 0, &[])?.start()?;
     ready(&mut f)?;
     let suspended = serde_json::to_value(&f.field)?;
     let owner = f.leader();
@@ -29,12 +27,12 @@ fn escape_command_exports_before_toggle_and_keeps_the_closing_visit_held() -> Re
         Command::Escape as i32
     );
     f.candidate.party.members[4].hp = 1; // Stale candidate snapshot must refresh when the page opens.
-    let live_hp = f.battle.actors()[owner.index()].hp as u16;
+    let live_hp = f.battle.actors()[owner].hp as u16;
     let before = f.battle.escape_frame().unwrap();
     let mut confirm = Input::confirm();
     confirm.cancel_b = edge();
     let (frame, events) = f.command(confirm)?;
-    assert!(f.lifecycle.command_frame().is_none());
+    assert!(f.lifecycle.commands().frame().is_none());
     assert_eq!(f.candidate.party.members[4].hp, live_hp);
     let after = frame.escape.unwrap();
     assert!(after.requested);
@@ -52,7 +50,7 @@ fn escape_command_exports_before_toggle_and_keeps_the_closing_visit_held() -> Re
 #[ignore = "requires ordinary formation0 and prepared Escape departure; CPU only"]
 fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards() -> Result<()> {
     for leader in [1, 5] {
-        let mut f = prepared_fixture(&[leader], 0, &[])?;
+        let mut f = Installed::new(&[leader], 0, &[])?.start()?;
         ready(&mut f)?;
         let suspended = serde_json::to_value(&f.field)?;
         let actor = f.leader();
@@ -64,13 +62,12 @@ fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards
             let (frame, _) = f.command(Default::default())?;
             if f.battle.ledger().ordinary_escape.is_some() && !observed_prefix {
                 observed_prefix = true;
-                assert_eq!(f.battle.ledger().ordinary_escape, Some(actor));
-                assert!(f.candidate.party.battles.ordinary_escape_used);
-                assert_eq!(
-                    f.candidate.party.battles.sheena_escapes,
-                    if leader == 5 { 50 } else { 49 }
+                observe!("escape initiator";
+                    f.battle.ledger().ordinary_escape => Some(actor);
+                    f.candidate.party.battles.ordinary_escape_used;
+                    f.candidate.party.battles.sheena_escapes => if leader == 5 { 50 } else { 49 };
+                    f.candidate.party.battles.escaped => 0;
                 );
-                assert_eq!(f.candidate.party.battles.escaped, 0);
                 let history = f.candidate.party.battles.clone();
                 f.candidate.sync_escape_history(&f.battle)?;
                 f.candidate.sync_escape_history(&f.battle)?;
@@ -106,7 +103,7 @@ fn ordinary_escape_history_precedes_once_only_total_and_never_constructs_rewards
 #[ignore = "requires prepared opening and ordinary formations; CPU only"]
 fn disabled_or_failed_escape_does_not_mutate_core_or_candidate() -> Result<()> {
     for restricted in [true, false] {
-        let mut f = prepared_fixture(&[5, 1], if restricted { 1 } else { 0 }, &[])?;
+        let mut f = Installed::new(&[5, 1], if restricted { 1 } else { 0 }, &[])?.start()?;
         ready(&mut f)?;
         let actor = f.leader();
         if !restricted {

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(test)]
+use resonance_content::observe;
 
 #[derive(Default)]
 pub struct Mesh {
@@ -25,43 +27,35 @@ pub(super) fn read(
     nodes: &[Node],
     materials: usize,
 ) -> Result<Vec<Mesh>> {
-    let rows = source.table(section + 24, 28)?;
-    let groups = source.table(section + 16, 16)?;
-    ensure!(
-        groups.count == rows.count,
-        "Steam mesh draw group count mismatch"
-    );
-    let palette = source.table(section + 32, 4)?;
+    let rows = source.parallel(
+        section,
+        [(24, 28), (16, 16)],
+        "Steam mesh draw group count mismatch",
+    )?;
     let node_ids = nodes
         .iter()
         .enumerate()
         .map(|(i, n)| (n.binding, i as u16))
         .collect::<BTreeMap<_, _>>();
-    let joints = palette.read(|at| {
+    let joints = read_rows(source.table(section + 32, 4)?, |at| {
         let id = source.word(at)?;
         node_ids
             .get(&id)
             .copied()
             .with_context(|| format!("Steam skin requires external node {id}"))
     })?;
-    let mut meshes = Vec::new();
-    for i in 0..rows.count {
-        let at = rows.at(i);
-        let node = source.signed(at + 6)?;
-        ensure!(
-            node == -1 || (node >= 0 && (node as usize) < nodes.len()),
-            "unknown Steam draw node"
-        );
-        let flags = source.half(at + 8)?;
-        let material = source.half(at + 10)?;
-        ensure!(
-            (material as usize) < materials,
-            "Steam mesh has no material"
-        );
-        ensure!(source.word(at + 12)? == 0, "unsupported Steam mesh mode");
+    read_rows(rows, |[at, group]| {
+        native! { reader source;
+            node: i16 @ at + 6;
+            check node == -1 || (node >= 0 && (node as usize) < nodes.len()),
+                "unknown Steam draw node";
+            u16 { flags: at + 8, material: at + 10 };
+            check (material as usize) < materials, "Steam mesh has no material";
+            check source.word(at + 12)? == 0, "unsupported Steam mesh mode";
+        }
         let mut mesh = Mesh {
             node: (node >= 0).then_some(node as u16),
-            draw_group: source.word(groups.at(i))?,
+            draw_group: source.word(group)?,
             flags,
             material,
             name: source.name(at + 16)?,
@@ -70,38 +64,29 @@ pub(super) fn read(
         let data = source.slice(source.relative(at + 20)?, source.word(at + 24)? as usize)?;
         decode(&mut mesh, data, payload, &joints)
             .with_context(|| format!("Steam mesh {}", mesh.name))?;
-        meshes.push(mesh);
-    }
-    Ok(meshes)
+        Ok(mesh)
+    })
 }
 
 fn decode(mesh: &mut Mesh, bytes: &[u8], payload: &[u8], palette: &[u16]) -> Result<()> {
     let data = Reader(bytes);
     let payload = Reader(payload);
-    let vertices = usize::from(data.half(0)?);
-    let index_count = usize::from(data.half(2)?);
+    native!(reader data; index { vertices: 0, index_count: 2 });
     let [attributes, indices] = data.words(4)?.map(|v| v as usize);
     let uv_count = usize::from(mesh.flags & 15);
-    let kind = mesh.flags & !15;
-    ensure!(
+    native!(kind = mesh.flags & !15 =>
         uv_count <= 8 && matches!(kind, 0 | 0x50),
-        "unsupported Steam vertex layout {:#x}",
-        mesh.flags
-    );
+        "unsupported Steam vertex layout {:#x}", mesh.flags);
     mesh.texcoords.resize_with(uv_count, Vec::new);
     let color_start;
     let stride;
     if kind == 0x50 {
-        let counts = data.words::<4>(12)?.map(|v| v as usize);
-        ensure!(
-            counts.iter().sum::<usize>() == vertices,
-            "invalid Steam skin weight groups"
-        );
+        native!(counts = data.words::<4>(12)?.map(|v| v as usize) =>
+            counts.iter().sum::<usize>() == vertices, "invalid Steam skin weight groups");
         stride = 4 + uv_count * 8;
         color_start = attributes;
-        ensure!(
-            attributes.checked_add(vertices * stride) == Some(indices),
-            "inconsistent Steam skin attribute stride"
+        requirements!("inconsistent Steam skin attribute stride" =>
+            attributes.checked_add(vertices * stride) == Some(indices)
         );
         let mut at = 28;
         let mut joints = Vec::new();
@@ -133,9 +118,8 @@ fn decode(mesh: &mut Mesh, bytes: &[u8], payload: &[u8], palette: &[u16]) -> Res
         mesh.joints = Some(joints);
         mesh.weights = Some(weights);
     } else {
-        ensure!(
-            bytes.len() == 20 && data.word(12)? == 0 && data.word(16)? == 0,
-            "unsupported Steam rigid vertex header"
+        requirements!("unsupported Steam rigid vertex header" =>
+            bytes.len() == 20, data.word(12)? == 0, data.word(16)? == 0
         );
         stride = 28 + uv_count * 8;
         color_start = attributes + 24;
@@ -210,12 +194,9 @@ mod tests {
 
     #[test]
     fn skin_groups_remap_palette_joints_and_preserve_two_uv_sets() -> Result<()> {
-        let mut bytes = vec![0; 28];
-        bytes[..2].copy_from_slice(&3u16.to_le_bytes());
-        bytes[2..4].copy_from_slice(&3u16.to_le_bytes());
-        for (at, value) in [(8, 60u32), (12, 1), (16, 1), (24, 1)] {
-            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        }
+        let mut bytes = native_row!(28; 0 => 3u16, 2 => 3u16, 8 => 60u32,
+            12 => 1u32, 16 => 1u32, 24 => 1u32)
+        .to_vec();
         for extra in [0, 1, 3] {
             floats(&mut bytes, &[1., 2., 3., 0., 1., 0.]);
             bytes.extend([2, 1, 0, 3]);
@@ -229,51 +210,32 @@ mod tests {
         payload.extend([0u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         let mut decoded = mesh(0x52);
         decode(&mut decoded, &bytes, &payload, &[20, 4, 16, 8])?;
-        assert_eq!(
-            decoded.joints.as_ref().unwrap(),
-            &[[16, 0, 0, 0], [16, 4, 0, 0], [16, 4, 20, 8]]
-        );
-        assert_eq!(
-            decoded.weights.as_ref().unwrap(),
-            &[
+        observe!("skinned vertex attributes";
+            decoded.joints.as_ref().unwrap() =>
+                &[[16, 0, 0, 0], [16, 4, 0, 0], [16, 4, 20, 8]];
+            decoded.weights.as_ref().unwrap() => &[
                 [1., 0., 0., 0.],
                 [0.125, 0.875, 0., 0.],
-                [0.125, 0.25, 0.5, 0.125]
-            ]
+                [0.125, 0.25, 0.5, 0.125],
+            ];
+            decoded.texcoords[0] => [[0., 2.], [1., 2.], [2., 2.]];
+            decoded.texcoords[1] => [[-3., 4.]; 3];
+            decoded.colors => vec![[10., 20., 30., 40.].map(|v| v / 255.); 3];
+            decoded.indices => [0, 1, 2];
         );
-        assert_eq!(decoded.texcoords[0], [[0., 2.], [1., 2.], [2., 2.]]);
-        assert_eq!(decoded.texcoords[1], [[-3., 4.]; 3]);
-        assert_eq!(
-            decoded.colors,
-            vec![[10., 20., 30., 40.].map(|v| v / 255.); 3]
-        );
-        assert_eq!(decoded.indices, [0, 1, 2]);
-        assert!(
-            decode(
-                &mut mesh(0x52),
-                &bytes,
-                &payload[..payload.len() - 1],
-                &[20, 4, 16, 8]
-            )
-            .is_err()
-        );
+        let palette = &[20, 4, 16, 8];
+        let short = &payload[..payload.len() - 1];
+        assert!(decode(&mut mesh(0x52), &bytes, short, palette).is_err());
         assert!(decode(&mut mesh(0x52), &bytes, &payload, &[20, 4]).is_err());
-        assert!(decode(&mut mesh(0x53), &bytes, &payload, &[20, 4, 16, 8]).is_err());
-        let mut invalid = bytes.clone();
-        invalid[84..88].copy_from_slice(&2f32.to_le_bytes());
-        assert!(decode(&mut mesh(0x52), &invalid, &payload, &[20, 4, 16, 8]).is_err());
-        for length in 0..bytes.len() {
-            assert!(decode(&mut mesh(0x52), &bytes[..length], &payload, &[20, 4, 16, 8]).is_err());
-        }
+        assert!(decode(&mut mesh(0x53), &bytes, &payload, palette).is_err());
+        let parse = |bytes: &[u8]| decode(&mut mesh(0x52), bytes, &payload, palette);
+        crate::tests::rejects_native!(bytes, parse, 0..bytes.len(); 84 => 2f32);
         Ok(())
     }
 
     #[test]
     fn rigid_vertices_keep_local_positions_normals_colors_and_uvs() -> Result<()> {
-        let mut bytes = vec![0; 20];
-        bytes[..2].copy_from_slice(&3u16.to_le_bytes());
-        bytes[2..4].copy_from_slice(&3u16.to_le_bytes());
-        bytes[8..12].copy_from_slice(&108u32.to_le_bytes());
+        let bytes = native_row!(20; 0 => 3u16, 2 => 3u16, 8 => 108u32);
         let mut payload = Vec::new();
         for i in 0..3 {
             floats(&mut payload, &[i as f32, 2., 3., 0., 0., 1.]);
@@ -283,18 +245,14 @@ mod tests {
         payload.extend([0u16, 1, 2].into_iter().flat_map(u16::to_le_bytes));
         let mut decoded = mesh(1);
         decode(&mut decoded, &bytes, &payload, &[])?;
-        assert_eq!(
-            decoded.positions,
-            [[0., 2., 3.], [1., 2., 3.], [2., 2., 3.]]
+        observe!(
+            decoded.positions => [[0., 2., 3.], [1., 2., 3.], [2., 2., 3.]],
+            decoded.normals => [[0., 0., 1.]; 3],
+            decoded.texcoords[0] => [[0.5, 1.]; 3],
+            decoded.colors => vec![[10., 20., 30., 0.].map(|v| v / 255.); 3],
+            decoded.joints.is_none(),
+            decode(&mut mesh(0x71), &bytes, &payload, &[]).is_err(),
         );
-        assert_eq!(decoded.normals, [[0., 0., 1.]; 3]);
-        assert_eq!(decoded.texcoords[0], [[0.5, 1.]; 3]);
-        assert_eq!(
-            decoded.colors,
-            vec![[10., 20., 30., 0.].map(|v| v / 255.); 3]
-        );
-        assert!(decoded.joints.is_none());
-        assert!(decode(&mut mesh(0x71), &bytes, &payload, &[]).is_err());
         payload[..4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(decode(&mut mesh(1), &bytes, &payload, &[]).is_err());
         Ok(())

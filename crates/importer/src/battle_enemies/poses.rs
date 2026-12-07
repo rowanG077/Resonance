@@ -1,6 +1,7 @@
 //! Decode the enemy's 12-byte motion rows on their animation clock.
 use super::section;
 use crate::prelude::*;
+use resonance_content::battle_action::Command as Op;
 use resonance_content::{
     animation::Bank,
     battle_action::{ActionPose, EnemyEvent},
@@ -27,33 +28,29 @@ fn partial(row: &Row, blend: u8) -> Result<EnemyEvent> {
     })
 }
 
+fn next<'a>(source: &mut &'a [u8], missing: &'static str) -> Result<&'a Row> {
+    let (row, rest) = source.split_first_chunk().context(missing)?;
+    *source = rest;
+    Ok(row)
+}
+
 fn partial_groups(mut source: &[u8]) -> Result<Vec<TimedPose>> {
     let mut events = Vec::new();
     let mut delay = 0_u16;
     while signed(source, 0)? != -2 {
-        let (first, rest) = source
-            .split_first_chunk::<12>()
-            .context("truncated partial pose")?;
-        let (covered, rest) = rest
-            .split_first_chunk::<12>()
-            .context("truncated covered pose")?;
-        let (body, rest) = rest
-            .split_first_chunk::<12>()
-            .context("truncated body pose")?;
-        source = rest;
+        let first = next(&mut source, "truncated partial pose")?;
+        let covered = next(&mut source, "truncated covered pose")?;
+        let body = next(&mut source, "truncated body pose")?;
         let time = signed(first, 0)?;
-        ensure!(
-            time >= 0
-                && first[..4] == covered[..4]
-                && first[..2] == body[..2]
-                && first[6..8] == [0, 5]
-                && covered[6..8] == [1, 7]
-                && body[6..8] == [6, 255]
-                && first[2] < 254
-                && body[2] < 254
-                && first[3] == 1
-                && body[3] > 0,
-            "unsupported partial enemy pose group"
+        requirements!("unsupported partial enemy pose group" =>
+            time >= 0,
+            first[..4] == covered[..4], first[..2] == body[..2], first[6..8] == [0, 5],
+            covered[6..8] == [1, 7],
+            body[6..8] == [6, 255],
+            first[2] < 254,
+            body[2] < 254,
+            first[3] == 1,
+            body[3] > 0
         );
         let at = (time as u16)
             .checked_add(delay)
@@ -74,29 +71,21 @@ fn partial_groups(mut source: &[u8]) -> Result<Vec<TimedPose>> {
     Ok(events)
 }
 
-fn duration(event: &EnemyEvent, library: &Path, name: &str) -> Result<u16> {
+fn duration(event: &EnemyEvent, library: &Path, preview: &ModelPreview) -> Result<u16> {
     let EnemyEvent::Pose(pose) = event else {
         bail!("enemy pose continuation needs a body motion");
     };
-    ensure!(
-        pose.rate > 0. && !pose.repeat,
-        "enemy pose continuation needs a finite forward motion"
+    requirements!("enemy pose continuation needs a finite forward motion" =>
+        pose.rate > 0., !pose.repeat
     );
     let end = if let Some(end) = pose.end {
         end
     } else {
-        let preview: ModelPreview =
-            library.load(&format!("models/previews/monsters/{name}/model.jsonc"))?;
-        let clip = preview
-            .parts
-            .iter()
-            .find(|part| part.scene.resource == 0)
-            .and_then(|part| {
-                part.scene
-                    .clips
-                    .iter()
-                    .find(|motion| motion.resource_slot == pose.clip)
-            })
+        let body = preview.parts.iter().find(|part| part.scene.resource == 0);
+        let clip = body
+            .into_iter()
+            .flat_map(|part| &part.scene.clips)
+            .find(|motion| motion.resource_slot == pose.clip)
             .context("missing continued enemy motion")?;
         let selected = crate::animation::resolve(library, &clip.motion)?;
         let bytes = authoring::read_document(library, selected.source.as_str())?;
@@ -105,18 +94,17 @@ fn duration(event: &EnemyEvent, library: &Path, name: &str) -> Result<u16> {
             .duration_frames
     };
     let frames = (end - pose.start) / pose.rate;
-    ensure!(
-        frames.is_finite() && frames >= 0. && frames < f32::from(u16::MAX),
-        "invalid continued enemy motion length"
+    requirements!("invalid continued enemy motion length" =>
+        frames.is_finite(), frames >= 0., frames < f32::from(u16::MAX)
     );
     Ok(frames.floor() as u16)
 }
 
-pub(super) fn poses(
+fn poses(
     data: &[u8],
     start: u16,
     library: &Path,
-    name: &str,
+    preview: &ModelPreview,
     physical: bool,
 ) -> Result<Vec<TimedPose>> {
     let mut source = section(data, 18)?
@@ -126,26 +114,18 @@ pub(super) fn poses(
     if source.get(6..8) == Some(&[0, 5]) && source.get(18..20) == Some(&[1, 7]) {
         return partial_groups(source);
     }
-    let motions = data
-        .get(0x20..0x1dc)
-        .context("truncated enemy motion table")?
+    let motions = lookup!(data[0x20..0x1dc] => "truncated enemy motion table")?
         .as_chunks::<4>()
         .0;
     let mut events: Vec<TimedPose> = Vec::new();
     let mut delay = 0_u16;
     loop {
-        let (row, rest) = source
-            .split_first_chunk::<12>()
-            .context("truncated enemy pose")?;
-        source = rest;
+        let row = next(&mut source, "truncated enemy pose")?;
         let time = signed(row, 0)?;
         let is_partial = matches!(row[6] & !0x40, 0 | 2) && row[7] != 255;
         if time == -2 {
             if events.is_empty() {
-                ensure!(
-                    row[2] < 254 && is_partial,
-                    "special initial enemy pose: {row:02x?}"
-                );
+                requirements!("special initial enemy pose: {row:02x?}" => row[2] < 254, is_partial);
                 events.push((0, partial(row, row[3])?, row[3]));
             }
             break;
@@ -153,7 +133,7 @@ pub(super) fn poses(
         let at = match (events.last(), time) {
             (None, _) => 0,
             (Some((previous, event, blend)), -3) => previous
-                .checked_add(duration(event, library, name)?)
+                .checked_add(duration(event, library, preview)?)
                 .and_then(|at| at.checked_add(1 + u16::from(events.len() > 1 && *blend > 0)))
                 .context("enemy pose continuation exceeds timeline limit")?,
             _ => {
@@ -164,28 +144,25 @@ pub(super) fn poses(
             }
         };
         if row[2] == 254 {
-            ensure!(
-                row[3..8] == [0; 5],
-                "special enemy animation rate: {row:02x?}"
-            );
-            events.push((at, EnemyEvent::AnimationRate(float(row, 8)?), 0));
+            requirements!("special enemy animation rate: {row:02x?}" => row[3..8] == [0; 5]);
+            events.push((
+                at,
+                EnemyEvent::Command(Op::AnimationRate(float(row, 8)?)),
+                0,
+            ));
             continue;
         }
         if is_partial {
-            ensure!(
-                events.is_empty() && signed(source, 0)? == -2,
-                "unsupported multi-row partial enemy pose"
+            requirements!("unsupported multi-row partial enemy pose" =>
+                events.is_empty(), signed(source, 0)? == -2
             );
             events.push((at, partial(row, row[3])?, row[3]));
             break;
         }
-        ensure!(
-            row[6] & !0x40 == 8 && matches!(row[7], 0 | 255),
-            "special enemy pose needs a decoder: {row:02x?}"
+        requirements!("special enemy pose needs a decoder: {row:02x?}" =>
+            row[6] & !0x40 == 8, matches!(row[7], 0 | 255)
         );
-        let member = motions
-            .get(usize::from(row[2]))
-            .context("enemy pose exceeds motion table")?;
+        let member = lookup!(motions[usize::from(row[2])] => "enemy pose exceeds motion table")?;
         let blend = if *member == [0; 4] || body_motion_disabled && row[2] < 30 {
             0
         } else {
@@ -203,4 +180,118 @@ pub(super) fn poses(
         });
     }
     Ok(events)
+}
+
+/// One enemy clock controls command admission, vulnerability, contacts
+/// and retiming of shared party callbacks. Missing clips have already
+/// affected animation continuation before this clock is constructed.
+#[derive(Default)]
+pub(super) struct Timing {
+    poses: Vec<TimedPose>,
+    holds: Vec<(u16, u8)>,
+    pub opening_hold: u16,
+    partial: bool,
+    pub delay: u16,
+}
+
+impl Timing {
+    #[cfg(test)]
+    pub fn with_opening(opening_hold: u16) -> Self {
+        Self {
+            opening_hold,
+            ..Self::default()
+        }
+    }
+
+    pub fn read(
+        data: &[u8],
+        start: u16,
+        library: &Path,
+        preview: &ModelPreview,
+        physical: bool,
+    ) -> Result<Self> {
+        let poses = poses(data, start, library, preview, physical)?;
+        let first = poses.first();
+        let delayed = physical && first.is_none_or(|(at, _, _)| *at > 0);
+        let partial = matches!(first, Some((_, EnemyEvent::PartialPose { .. }, _)));
+        let opening_hold = match first {
+            Some((_, EnemyEvent::PartialPose { .. }, blend)) => u16::from(*blend > 0),
+            Some((0, _, blend)) => u16::from(*blend),
+            _ => u16::from(delayed),
+        };
+        let mut holds = Vec::new();
+        if partial || delayed {
+            holds.push((0, 1));
+        }
+        let mut delay = 0u16;
+        for &(at, ref event, blend) in &poses {
+            if partial {
+                // Partial clips have an independent animation clock. Only body
+                // changes hold gameplay, measured before previous holds.
+                if matches!(event, EnemyEvent::PoseKeepingParts(_)) {
+                    let hold = blend.saturating_sub(1);
+                    holds.push((
+                        at.checked_sub(delay)
+                            .context("partial pose hold precedes gameplay")?,
+                        hold,
+                    ));
+                    delay = delay
+                        .checked_add(u16::from(hold))
+                        .context("partial pose hold overflow")?;
+                }
+            } else {
+                // An unblended opening still consumes one admission update.
+                let hold = if !holds.is_empty() {
+                    blend.saturating_sub(1)
+                } else if at == 0 && matches!(event, EnemyEvent::Pose(_)) {
+                    blend.max(1)
+                } else {
+                    blend
+                };
+                holds.push((at, hold));
+            }
+        }
+        Ok(Self {
+            holds,
+            opening_hold,
+            partial,
+            delay: u16::from(delayed),
+            poses,
+        })
+    }
+
+    pub fn elapsed(&self, at: u16) -> u16 {
+        at + self
+            .holds
+            .iter()
+            .filter(|(start, _)| *start < at)
+            .map(|(_, ticks)| u16::from(*ticks))
+            .sum::<u16>()
+    }
+
+    pub fn contact(&self, at: u16) -> u16 {
+        if at == 0 {
+            self.opening_hold
+        } else {
+            self.elapsed(at)
+        }
+    }
+
+    pub fn append_poses(&mut self, events: &mut Vec<(u16, EnemyEvent)>) -> Result<()> {
+        for (at, event, _) in std::mem::take(&mut self.poses) {
+            let at = if self.partial { at } else { self.elapsed(at) };
+            let tick = at
+                .checked_add(u16::from(matches!(
+                    event,
+                    EnemyEvent::Command(Op::AnimationRate(_))
+                )))
+                .context("enemy animation rate exceeds timeline limit")?;
+            events.push((tick, event));
+        }
+        Ok(())
+    }
+
+    pub fn vulnerable(&self, at: u16) -> u16 {
+        self.elapsed(at) + u16::from((self.partial || self.delay != 0) && at == 0)
+    }
 }

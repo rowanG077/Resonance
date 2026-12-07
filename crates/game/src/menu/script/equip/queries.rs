@@ -18,14 +18,13 @@ pub(in crate::menu::script) struct Cache {
 }
 
 menu_reads! {
-    equip::wearer(target: [TARGET]) => |h| {
-        let (mut p, cache) = h.equipment(true)?;
+    equip::wearer(target: [TARGET]) => |(mut p, cache) = equipment(true)| {
         if let [1, position] = target {
             p.character = *position as usize;
         }
         let member = p.current_member().script()?;
         let draft = p.member().script()?;
-        let slots = *cache.slots.get_or_insert_with(|| equipment::slot_count(p.session, p.battle.is_some()));
+        let slots = *cache.slots.get_or_insert_with(|| equipment::slot_count(p.session, p.battle()));
     } -> Wearer {
         position = p.character as i32, slots = slots as i32,
         hp = member.hp, tp = member.tp, doll: Bool = member.narikiri_doll.is_some(),
@@ -33,16 +32,15 @@ menu_reads! {
         offers_thrust: Bool = equipment::offers_thrust(p.session, draft).script()?,
         changed: Bool = draft.equipment != member.equipment,
     };
-    equip::slot(position: usize, slot: usize) => |h| {
-        let (mut p, _) = h.equipment(false)?;
+    equip::slot(position: usize, slot: usize) => |(mut p, _) = equipment(false)| {
         p.character = position;
-        equipment::check_slot(p.session, p.battle.is_some(), slot).script()?;
+        equipment::check_slot(p.session, p.battle(), slot).script()?;
     } -> Slot {
-        equipped = items::optional_id(p.data, p.member().script()?.equipped(slot))?,
-        committed = items::optional_id(p.data, p.current_member().script()?.equipped(slot))?,
+        equipped = items::optional_id(p.data(), p.member().script()?.equipped(slot))?,
+        committed = items::optional_id(p.data(), p.current_member().script()?.equipped(slot))?,
     };
-    equip::item(position: usize, slot: usize, by_parameter: Bool, row: usize) => |h| {
-        let (mut p, cache) = h.equipment(true)?;
+    equip::item(position: usize, slot: usize, by_parameter: Bool, row: usize) =>
+        |(mut p, cache) = equipment(true)| {
         p.character = position;
         let key = (position, slot, by_parameter);
         let items = cached(&mut cache.items, key, || p.items(slot, by_parameter).script())?;
@@ -51,7 +49,7 @@ menu_reads! {
             return values(Candidate::default());
         }
         let id = *items.get(row).ok_or("equipment row outside list")?;
-        let key = p.data.item_ui_key(id).ok_or("unknown equipment")?;
+        let key = p.data().item_ui_key(id).ok_or("unknown equipment")?;
         // Only transferable dolls can appear in the list outside inventory.
         let quantity = p.party.items.get(key).copied().unwrap_or(1);
     } -> Candidate {
@@ -67,11 +65,11 @@ menu_reads! {
             _ => {}
         }
         let slot = projection[1] as usize;
-        let item = operation(p.data, projection[2], projection[3])?;
+        let item = operation(p.data(), projection[2], projection[3])?;
         if let Some(key) = item {
             let who = &p.member().script()?.character;
             reject!(
-                !p.session.items.get(key).is_some_and(|rule| rule.fits_slot(who, slot)),
+                !p.data().items.get(key).is_some_and(|rule| rule.fits_slot(who, slot)),
                 format!("{key} cannot be equipped by {who} in slot {slot}")
             );
         }

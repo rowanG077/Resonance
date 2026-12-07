@@ -87,7 +87,7 @@ pub fn cook_category(
             Category::MenuScripts => script::cook_menu(output),
             Category::BattleUi => battle_ui::cook(&source, output),
             Category::FieldScripts => {
-                retired = field_core::cook(&source, inputs, output, field)?.1;
+                retired = field_core::update(&source, inputs, output, field)?;
                 Ok(())
             }
             Category::FieldSettings => field_settings::cook(&source, output),
@@ -151,26 +151,19 @@ mod tests {
         // Both platforms share a layout version, but their native selectors differ.
         crate::descriptor::cook(output.path())?;
         crate::cook_scripts(output.path())?;
-        rejected(
-            Category::FieldScripts,
-            &[],
-            "incompatible script definitions",
-        );
-        rejected(
-            "menu-scripts".parse()?,
-            &[],
-            "incompatible script definitions",
-        );
+        for category in [Category::FieldScripts, "menu-scripts".parse()?] {
+            rejected(category, &[], "incompatible script definitions");
+        }
         rejected(Category::MenuScripts, &[1], "does not accept --id");
-        output::json(
-            &output.path().join("audio/sounds/shared/sound.jsonc"),
+        output.path().save(
+            "audio/sounds/shared/sound.jsonc",
             &serde_json::json!({"kind":"voice","source":"line.flac"}),
         )?;
         let shared = BattleStream::ALL
             .into_iter()
             .map(|voice| (voice.raw(), "audio/sounds/shared"))
             .collect::<std::collections::BTreeMap<_, _>>();
-        output::json(&output.path().join(SPEECH), &shared)?;
+        output.path().save(SPEECH, &shared)?;
         rejected(
             Category::EnemyEffects,
             &[217],

@@ -1,5 +1,8 @@
 //! One invocation verifies fixtures, replays both engines, and runs named gates.
 use super::*;
+#[cfg(test)]
+use resonance_content::observe;
+use resonance_content::requirements;
 use resonance_content::{
     self as content_assets,
     arte::document::Entry as Technique,
@@ -31,10 +34,7 @@ pub(super) fn field_checkpoint(
 }
 
 fn replay_captures(spec: &Value) -> Result<Vec<&str>> {
-    ensure!(
-        spec["version"] == 2,
-        "paired replay requires the current step format"
-    );
+    requirements!("paired replay requires the current step format" => spec["version"] == 2);
     let steps = spec["steps"].as_array().context("missing replay steps")?;
     ensure!(!steps.is_empty(), "empty replay");
     steps
@@ -234,20 +234,14 @@ pub(super) fn run(options: &Options) -> Result<()> {
     let library = Library::open(&options.cooked, &[])?;
     let bytes = fs::read(&options.case)?;
     let pair: Pair = serde_json::from_slice(&bytes)?;
-    ensure!(
-        pair.version == 1
-            && pair.revision == 0
-            && pair.replay.game_id == "GQSEAF"
-            && !pair.description.is_empty()
-            && !pair.registration.is_empty()
-            && !pair.frames.is_empty(),
-        "invalid paired case"
-    );
-    ensure!(!options.output.exists(), "paired output already exists");
-    ensure!(
-        pair.dolphin.video_segment.is_none() || pair.dolphin.video_first_vi.is_some(),
-        "video segment selection requires a first-VI registration"
-    );
+    requirements! {
+        "invalid paired case" =>
+            pair.version == 1, pair.revision == 0, pair.replay.game_id == "GQSEAF",
+            !pair.description.is_empty(), !pair.registration.is_empty(), !pair.frames.is_empty();
+        "paired output already exists" => !options.output.exists();
+        "video segment selection requires a first-VI registration" =>
+            pair.dolphin.video_segment.is_none() || pair.dolphin.video_first_vi.is_some();
+    }
     let base = options.case.parent().unwrap_or(Path::new("."));
     let save = pair.native_save.verify(base)?;
     let replay = pair.native_replay.verify(base)?;
@@ -262,24 +256,18 @@ pub(super) fn run(options: &Options) -> Result<()> {
     let directory = |path: Option<&Path>| path.map(Path::canonicalize).transpose();
     let reference = directory(options.reference.as_deref())?;
     let native_reference = directory(options.native_reference.as_deref())?;
-    if let Some(path) = &reference {
-        let capture: Value = read_json(path.join("capture.json"))?;
-        verify_capture(&pair, &capture, &input_hash)?;
-        check_hash(
-            &path.join("memory.jsonl"),
-            capture["memory_watch"]["sha256"]
-                .as_str()
-                .context("reference has no state-observation hash")?,
-        )?;
-        verify_observations(&pair, &path.join("memory.jsonl"))?;
-    }
+    // A reference is checked before invoking either engine. Compare the very
+    // same VI samples afterwards, including popup state from earlier frames.
+    let reused = reference
+        .as_ref()
+        .map(|path| pair.recording(path, &input_hash, true))
+        .transpose()?;
     pair.validate_schedule(&captures)?;
     let native_hash = if let Some(path) = &native_reference {
         let previous: Pair = read_json(path.join("case.json"))?;
-        ensure!(
-            pair.native_save.sha256 == previous.native_save.sha256
-                && pair.native_replay.sha256 == previous.native_replay.sha256,
-            "native reference save/replay differs from the paired fixture"
+        requirements!("native reference save/replay differs from the paired fixture" =>
+            pair.native_save.sha256 == previous.native_save.sha256,
+            pair.native_replay.sha256 == previous.native_replay.sha256
         );
         let report: Value = read_json(path.join("report.json"))?;
         report["native_binary_sha256"]
@@ -293,10 +281,10 @@ pub(super) fn run(options: &Options) -> Result<()> {
     let output = options.output.canonicalize()?;
     fs::write(output.join("case.json"), &bytes)?;
     let report_path = output.join("report.json");
-    let mut report = json!({
+    let pending = json!({
         "complete":false, "native_binary_sha256":native_hash, "native_reference":native_reference,
     });
-    fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+    fs::write(&report_path, serde_json::to_vec_pretty(&pending)?)?;
     fs::write(output.join("input.dtm"), source_script)?;
     let observed = pair.verify_start(&output, &state, &save, &library)?;
     let native_output = output.join("native");
@@ -318,45 +306,48 @@ pub(super) fn run(options: &Options) -> Result<()> {
     }
     let native_record: Value = read_json(output.join("native/recording.json"))?;
     pair.verify_native(&native_record, &library, &native_spec, &captures)?;
-    let dolphin_output = reference.clone().unwrap_or_else(|| output.join("dolphin"));
-    if reference.is_none() {
+    let recording = if let Some(verified) = reused {
+        verified
+    } else {
         pair.capture(options, &state, &output)?;
-    }
-    let capture: Value = read_json(dolphin_output.join("capture.json"))?;
-    verify_capture(&pair, &capture, &input_hash)?;
+        pair.recording(&output.join("dolphin"), &input_hash, false)?
+    };
     if let Some(first_vi) = pair.dolphin.video_first_vi {
         pair.extract(
             &output,
-            &dolphin_output,
-            &capture,
+            &recording.path,
+            &recording.capture,
             reference.as_deref(),
             first_vi,
         )?;
     }
-    let frames = pair.compare_frames(
-        &output,
-        &dolphin_output,
-        &library,
-        &observed,
-        &capture,
-        &native_record,
-    )?;
-    let audio = pair.compare_audio(&capture, &dolphin_output, &native_output)?;
+    let frames = pair.compare_frames(&output, &recording, &library, &observed, &native_record)?;
+    let audio = pair.compare_audio(&recording.capture, &recording.path, &native_output)?;
     let passed = frames.passed && audio.iter().all(|gate| gate["report"]["passed"] == true);
-    report["complete"] = json!(true);
-    report["passed"] = json!(passed);
-    report["case_sha256"] = json!(sha256(&bytes));
-    report["native_recording_sha256"] = json!(file_hash(&native_output.join("recording.json"))?);
-    report["reference"] = json!(reference);
-    report["reference_capture_sha256"] = json!(file_hash(&dolphin_output.join("capture.json"))?);
-    report["reference_memory_sha256"] = json!(file_hash(&dolphin_output.join("memory.jsonl"))?);
-    report["description"] = json!(pair.description);
-    report["registration"] = json!(pair.registration);
-    report["content_identity"] = native_record["identity"].clone();
+    // Keep the receipt bound to the exact bytes that passed validation.
+    check_hash(
+        &recording.path.join("capture.json"),
+        &recording.capture_hash,
+    )?;
+    check_hash(&recording.path.join("memory.jsonl"), &recording.memory_hash)?;
+    let mut report = json!({
+        "native_binary_sha256": native_hash,
+        "native_reference": native_reference,
+        "complete": true,
+        "passed": passed,
+        "case_sha256": sha256(&bytes),
+        "native_recording_sha256": file_hash(&native_output.join("recording.json"))?,
+        "reference": reference,
+        "reference_capture_sha256": recording.capture_hash,
+        "reference_memory_sha256": recording.memory_hash,
+        "description": pair.description,
+        "registration": pair.registration,
+        "content_identity": native_record["identity"],
+    });
     report["images"] = Value::Array(frames.images);
     report["states"] = Value::Array(frames.states);
     report["audio"] = Value::Array(audio);
-    report["dolphin"] = capture;
+    report["dolphin"] = recording.capture;
     report["native"] = native_record;
     fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
     ensure!(
@@ -365,6 +356,14 @@ pub(super) fn run(options: &Options) -> Result<()> {
         report_path.display()
     );
     Ok(())
+}
+
+struct Recording {
+    path: PathBuf,
+    capture: Value,
+    capture_hash: String,
+    memory: BTreeMap<u32, Value>,
+    memory_hash: String,
 }
 
 struct FrameReport {
@@ -436,7 +435,19 @@ impl Pair {
             .collect()
     }
 
-    fn observations(&self, path: &Path) -> Result<BTreeMap<u32, Value>> {
+    fn recording(&self, path: &Path, input_hash: &str, reused: bool) -> Result<Recording> {
+        let bytes = fs::read(path.join("capture.json"))?;
+        let capture: Value = serde_json::from_slice(&bytes)?;
+        verify_capture(self, &capture, input_hash)?;
+        let file = path.join("memory.jsonl");
+        if reused {
+            check_hash(
+                &file,
+                capture["memory_watch"]["sha256"]
+                    .as_str()
+                    .context("reference has no state-observation hash")?,
+            )?;
+        }
         let wanted = self
             .frames
             .iter()
@@ -446,8 +457,13 @@ impl Pair {
         let mut popup = Value::Null;
         // A long capture can contain thousands of unregistered memory dumps.
         // Consume them for popup transitions but retain only scheduled VIs.
-        for line in BufReader::new(fs::File::open(path)?).lines() {
-            let mut value: Value = serde_json::from_str(&line?)?;
+        let mut reader = BufReader::new(fs::File::open(&file)?);
+        let mut digest = Sha256::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line)? > 0 {
+            digest.update(line.as_bytes());
+            let mut value: Value = serde_json::from_str(&line)?;
+            line.clear();
             let vi = u32::try_from(value["vi_sample"].as_u64().context("missing VI index")?)?;
             // Dismissal returns to the slot list before its old message fades.
             // Retain content from observed menu state, never the native output.
@@ -471,25 +487,43 @@ impl Pair {
                 memory.insert(vi, value);
             }
         }
-        Ok(memory)
+        let memory_hash = hash_text(digest.finalize().into());
+        if reused {
+            ensure!(
+                capture["memory_watch"]["sha256"] == memory_hash,
+                "fixture hash differs: {}",
+                file.display()
+            );
+            for frame in &self.frames {
+                let source = memory
+                    .get(&frame.dolphin_vi)
+                    .with_context(|| format!("missing registered VI {}", frame.dolphin_vi))?;
+                verify_frame_observations(frame, source)?;
+            }
+        }
+        Ok(Recording {
+            path: path.to_owned(),
+            capture,
+            capture_hash: sha256(&bytes),
+            memory,
+            memory_hash,
+        })
     }
     fn validate_schedule(&self, captures: &[&str]) -> Result<()> {
         let mut names = BTreeSet::new();
         for frame in &self.frames {
             validate_name(&frame.name)?;
             validate_name(&frame.native)?;
-            ensure!(names.insert(&frame.name), "duplicate paired frame name");
-            ensure!(
-                !frame.disc_loading_overlay || frame.figurine_state,
-                "disc-loading exclusion requires Figurine Book state observations"
-            );
-            ensure!(
-                frame.regions.iter().all(|&[x, y, w, h]| w > 0
-                    && h > 0
-                    && u64::from(x) + u64::from(w) <= 640
-                    && u64::from(y) + u64::from(h) <= 480),
-                "invalid paired image region"
-            );
+            requirements! {
+                "duplicate paired frame name" => names.insert(&frame.name);
+                "disc-loading exclusion requires Figurine Book state observations" =>
+                    !frame.disc_loading_overlay || frame.figurine_state;
+                "invalid paired image region" =>
+                    frame.regions.iter().all(|&[x, y, w, h]| w > 0
+                        && h > 0
+                        && u64::from(x) + u64::from(w) <= 640
+                        && u64::from(y) + u64::from(h) <= 480);
+            }
             ensure!(
                 match self.dolphin.video_first_vi {
                     Some(first) => frame.dolphin.is_none() && i64::from(frame.dolphin_vi) >= first,
@@ -505,11 +539,10 @@ impl Pair {
         names.clear();
         for audio in &self.audio {
             validate_name(&audio.name)?;
-            ensure!(names.insert(&audio.name), "duplicate paired audio name");
-            ensure!(
-                !audio.registration.is_empty(),
-                "audio window needs an origin registration"
-            );
+            requirements! {
+                "duplicate paired audio name" => names.insert(&audio.name);
+                "audio window needs an origin registration" => !audio.registration.is_empty();
+            }
         }
         Ok(())
     }
@@ -521,32 +554,28 @@ impl Pair {
         spec: &Value,
         captures: &[&str],
     ) -> Result<()> {
-        ensure!(
-            native_record["output_stage"] == "framebuffer",
-            "Dolphin frame dumps require native framebuffer captures, before display positioning"
-        );
-        ensure!(
-            matching_fields(
-                native_record,
-                &json!({
-                    "complete":true, "audio_device":false, "keyboard_input":true,
-                    "unprepared_reads":0, "width":640, "height":480
-                })
-            ),
-            "native replay did not meet recording invariants"
-        );
-        ensure!(
-            native_record["valid"] == true
-                && native_record["completed_steps"].as_u64()
-                    == spec["steps"].as_array().map(|steps| steps.len() as u64)
-                && native_record["captures"]
+        requirements! {
+            "Dolphin frame dumps require native framebuffer captures, before display positioning" =>
+                native_record["output_stage"] == "framebuffer";
+            "native replay did not meet recording invariants" =>
+                matching_fields(
+                    native_record,
+                    &json!({
+                        "complete":true, "audio_device":false, "keyboard_input":true,
+                        "unprepared_reads":0, "width":640, "height":480
+                    })
+                );
+            "native recording differs from the pinned replay schedule" =>
+                native_record["valid"] == true,
+                native_record["completed_steps"].as_u64()
+                    == spec["steps"].as_array().map(|steps| steps.len() as u64),
+                native_record["captures"]
                     .as_array()
                     .is_some_and(|actual| actual
                         .iter()
                         .map(|capture| capture["name"].as_str())
-                        .eq(captures.iter().copied().map(Some))),
-            "native recording differs from the pinned replay schedule"
-        );
+                        .eq(captures.iter().copied().map(Some)));
+        }
         verify_named_start(library, &self.start, &native_record["initial"])
     }
 
@@ -603,9 +632,8 @@ impl Pair {
         let videos = capture["video"]
             .as_array()
             .context("missing timestamped video")?;
-        ensure!(
-            videos.len() == 1 || self.dolphin.video_segment.is_some(),
-            "multiple video recordings require explicit segment selection"
+        requirements!("multiple video recordings require explicit segment selection" =>
+            videos.len() == 1 || self.dolphin.video_segment.is_some()
         );
         let segment = videos
             .get(self.dolphin.video_segment.unwrap_or(0))
@@ -629,14 +657,18 @@ impl Pair {
     fn compare_frames(
         &self,
         output: &Path,
-        dolphin_output: &Path,
+        recording: &Recording,
         library: &Library,
         observed: &Value,
-        capture: &Value,
         native_record: &Value,
     ) -> Result<FrameReport> {
         let mut results = Vec::new();
-        let memory = self.observations(&dolphin_output.join("memory.jsonl"))?;
+        let Recording {
+            memory,
+            capture,
+            path: dolphin_output,
+            ..
+        } = recording;
         let mut states = Vec::new();
         let mut passed = true;
         for frame in &self.frames {
@@ -728,14 +760,13 @@ impl Pair {
             };
             let actual = output.join(format!("native/{}.png", frame.native));
             if frame.disc_loading_overlay {
-                ensure!(
+                requirements!("disc-loading exclusion requires a visible source transfer notice" =>
                     source_state["figurine_model_load_word"]
                         .as_u64()
-                        .is_some_and(|v| v & 255 == 1)
-                        && source_state["figurine_opacity_word"]
-                            .as_u64()
-                            .is_some_and(|v| v >> 16 & 255 != 0),
-                    "disc-loading exclusion requires a visible source transfer notice"
+                        .is_some_and(|v| v & 255 == 1),
+                    source_state["figurine_opacity_word"]
+                        .as_u64()
+                        .is_some_and(|v| v >> 16 & 255 != 0)
                 );
             }
             let regions = std::iter::once(None).chain(frame.regions.iter().copied().map(Some));
@@ -771,18 +802,6 @@ impl Pair {
         })
     }
 }
-// Fail before rendering when a reused recording lacks observations for these gates.
-fn verify_observations(pair: &Pair, path: &Path) -> Result<()> {
-    let memory = pair.observations(path)?;
-    for frame in &pair.frames {
-        let source = memory
-            .get(&frame.dolphin_vi)
-            .with_context(|| format!("missing registered VI {}", frame.dolphin_vi))?;
-        verify_frame_observations(frame, source)?;
-    }
-    Ok(())
-}
-
 fn verify_frame_observations(frame: &Frame, source: &Value) -> Result<()> {
     let require = |key: &str| {
         source[key].as_u64().with_context(|| {
@@ -827,22 +846,13 @@ fn verify_frame_observations(frame: &Frame, source: &Value) -> Result<()> {
     if frame.monster_state && require("monster_mode_count_word")? >> 16 == 1 {
         require("monster_list_selection_word")?;
     }
-    if frame.save_prompt || frame.action_prompt || frame.skit_prompt {
-        let suppressed = require("field_control_flags_word")? >> 24 != 0;
-        require("scene_flags_word")?;
-        let prompt = |prefix: &str, id: &str, always: bool| -> Result<()> {
-            let alpha = require(&format!("{prefix}_alpha"))?;
-            require(&format!("{prefix}_remaining"))?;
-            if always || (!suppressed && alpha != 0) {
-                require(id)?;
-            }
-            Ok(())
-        };
-        if frame.save_prompt || frame.action_prompt {
-            prompt("action_prompt", "action_prompt", frame.save_prompt)?;
-        }
-        if frame.skit_prompt {
-            prompt("skit_prompt", "skit_id", false)?;
+    for (enabled, kind) in [
+        (frame.save_prompt, Prompt::Save),
+        (frame.action_prompt, Prompt::Action),
+        (frame.skit_prompt, Prompt::Skit),
+    ] {
+        if enabled {
+            kind.read(&require)?;
         }
     }
     let tech = frame.tech_state || frame.tech_navigation_state;
@@ -908,35 +918,27 @@ fn ex_compounds(read: impl Fn(&str) -> Result<u64>) -> Result<Vec<u32>> {
 }
 
 fn verify_capture(pair: &Pair, capture: &Value, input_hash: &str) -> Result<()> {
-    ensure!(
-        capture["memory_watch"]["locations"]["802c7ee0"] == "controlled_current_heading_bits",
-        "Dolphin capture is missing the controlled actor's simulation heading at 0x802c7ee0"
-    );
-    ensure!(
-        capture["complete"] == true
-            && capture["audio"]["muted"] == true
-            && capture["audio"]["backend"] == "No Audio Output"
-            && capture["timing"]["diagnostic_override"] == false
-            && capture["memory_watch"]["complete"] == true
-            && capture["memory_watch"]["game_memory_modified"] == false
-            && capture["memory_watch"]["vi_samples"]
+    requirements! {
+        "Dolphin capture is missing the controlled actor's simulation heading at 0x802c7ee0" =>
+            capture["memory_watch"]["locations"]["802c7ee0"] == "controlled_current_heading_bits";
+        "Dolphin did not meet recording invariants" =>
+            capture["complete"] == true, capture["audio"]["muted"] == true,
+            capture["audio"]["backend"] == "No Audio Output",
+            capture["timing"]["diagnostic_override"] == false,
+            capture["memory_watch"]["complete"] == true,
+            capture["memory_watch"]["game_memory_modified"] == false,
+            capture["memory_watch"]["vi_samples"]
                 .as_u64()
-                .is_some_and(|n| pair.frames.iter().all(|f| u64::from(f.dolphin_vi) < n)),
-        "Dolphin did not meet recording invariants"
-    );
-    ensure!(
-        capture["movie_sha256"] == input_hash
-            && capture["disc_sha256"] == pair.disc_sha256
-            && capture["initial_state_sha256"] == pair.dolphin.state.sha256,
-        "Dolphin reference input/disc/state differs from the paired fixture"
-    );
-    ensure!(
-        capture["dolphin_version"] == pair.dolphin.version
-            && capture["dolphin_binary_sha256"] == pair.dolphin.binary_sha256
-            && capture["configs"] == serde_json::to_value(&pair.dolphin.configs)?
-            && capture["game_settings"] == serde_json::to_value(&pair.dolphin.game_settings)?,
-        "Dolphin build/profile differs from the paired fixture"
-    );
+                .is_some_and(|n| pair.frames.iter().all(|f| u64::from(f.dolphin_vi) < n));
+        "Dolphin reference input/disc/state differs from the paired fixture" =>
+            capture["movie_sha256"] == input_hash, capture["disc_sha256"] == pair.disc_sha256,
+            capture["initial_state_sha256"] == pair.dolphin.state.sha256;
+        "Dolphin build/profile differs from the paired fixture" =>
+            capture["dolphin_version"] == pair.dolphin.version,
+            capture["dolphin_binary_sha256"] == pair.dolphin.binary_sha256,
+            capture["configs"] == serde_json::to_value(&pair.dolphin.configs)?,
+            capture["game_settings"] == serde_json::to_value(&pair.dolphin.game_settings)?;
+    }
     Ok(())
 }
 // Read related registers together. Explicit suffixes keep wire offsets and
@@ -952,11 +954,21 @@ fn observed_word(source: &Value, key: &str) -> Result<u64> {
         .with_context(|| format!("missing {key}"))
 }
 
+// Scalar addresses and counters retain their full captured width. Code
+// interpreting bytes or halves first checks the width of the packed register.
+fn words(source: &Value, panel: &'static str) -> impl Fn(&str) -> Result<u32> + Copy {
+    move |key| {
+        let value = observed_word(source, key)
+            .with_context(|| format!("missing {panel} observation {key}"))?;
+        u32::try_from(value).with_context(|| format!("invalid {panel} observation {key}"))
+    }
+}
+
 fn block(source: &Value, prefix: &str, count: usize) -> Result<Vec<u8>> {
+    let word = words(source, "register block");
     let mut bytes = Vec::with_capacity(count * 4);
     for index in 0..count {
-        let word = observed_word(source, &format!("{prefix}_{index}_word"))?;
-        bytes.extend(u32::try_from(word)?.to_be_bytes());
+        bytes.extend(word(&format!("{prefix}_{index}_word"))?.to_be_bytes());
     }
     Ok(bytes)
 }
@@ -1065,11 +1077,7 @@ fn main_menu_state(native: &Value, source: &Value) -> Result<Value> {
 }
 
 fn synopsis_state(native: &Value, source: &Value) -> Result<Value> {
-    let word = |key: &str| -> Result<u32> {
-        Ok(observed_word(source, key)
-            .with_context(|| format!("missing Synopsis observation {key}"))?
-            .try_into()?)
-    };
+    let word = words(source, "Synopsis");
     let frequency = u64::from(word("synopsis_bus_clock")? / 4);
     ensure!(frequency != 0, "invalid source calendar clock");
     let mut records = BTreeMap::new();
@@ -1102,11 +1110,8 @@ fn synopsis_state(native: &Value, source: &Value) -> Result<Value> {
     let position = word("synopsis_row_first_word")?;
     let mode = word("synopsis_reading_count_word")?;
     let count = (mode & 65535) as usize;
-    ensure!(
-        count <= 200 && mode >> 16 <= 1,
-        "invalid source Synopsis navigation"
-    );
-    let ids = halves(|name| Ok(word(name)?.into()), "synopsis_ids", count as u64)?;
+    requirements!("invalid source Synopsis navigation" => count <= 200, mode >> 16 <= 1);
+    let ids = halves(word, "synopsis_ids", count as u64)?;
     let motion = word("synopsis_scroll_word")?;
     let observed_scroll = |key: &str| {
         drawn(&menu["synopsis"][key], 5, "Synopsis").context("missing Synopsis scroll pose")
@@ -1129,11 +1134,7 @@ fn synopsis_state(native: &Value, source: &Value) -> Result<Value> {
 }
 
 fn strategy_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
-    let word = |key: &str| -> Result<u32> {
-        Ok(observed_word(source, key)
-            .with_context(|| format!("missing Strategy observation {key}"))?
-            .try_into()?)
-    };
+    let word = words(source, "Strategy");
     let settings = |prefix: &str| -> Result<_> {
         let mut members = BTreeMap::new();
         for row in 0..9 {
@@ -1237,33 +1238,23 @@ fn strategy_state(native: &Value, source: &Value, library: &Library) -> Result<V
 }
 
 fn formation(source: &Value) -> Result<Vec<u8>> {
-    let parts = ["party_formation_first_word", "party_formation_last_word"];
-    let mut ids = Vec::new();
-    for key in parts {
-        let word = observed_word(source, key)
-            .with_context(|| format!("missing party observation {key}"))?;
-        ids.extend(
-            (word as u32)
-                .to_be_bytes()
-                .into_iter()
-                .filter(|&id| id != 0),
-        );
-    }
-    Ok(ids)
+    registers!(source, "party_formation"; first = "first", last = "last");
+    Ok([first, last]
+        .into_iter()
+        .flat_map(|word| (word as u32).to_be_bytes())
+        .filter(|&id| id != 0)
+        .collect())
 }
 
 fn party_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
-    let word = |key| {
-        observed_word(source, key).with_context(|| format!("missing party observation {key}"))
-    };
+    registers!(source, "party"; leaders = "leaders", restrictions = "restrictions");
     let formation = formation(source)?
         .into_iter()
         .map(|id| library.native_key::<Character>(id.into()))
         .collect::<Result<Vec<_>>>()?;
-    let leaders = word("party_leaders_word")?;
     let expected = json!({"formation":formation,
         "field_leader":original_value::<Character>(library,((leaders>>8)&255)+1)?,
-        "leader_locked":word("party_restrictions_word")? & 0x0008_0000 != 0});
+        "leader_locked":restrictions & 0x0008_0000 != 0});
     let controlled_owner =
         library.native_key::<Character>((((leaders >> 16) & 255) + 1).try_into()?)?;
     let controlled = library
@@ -1318,25 +1309,20 @@ fn status_state(native: &Value, source: &Value) -> Result<Value> {
 }
 
 fn audio_settings(source: &Value) -> Result<Value> {
-    let committed = u32::try_from(
-        observed_word(source, "preferences_audio_word")
-            .context("missing source committed audio preferences")?,
-    )?
-    .to_be_bytes();
-    let voice = u32::try_from(
-        observed_word(source, "preferences_voice_word")
-            .context("missing source committed voice preferences")?,
-    )? >> 24;
+    let word = words(source, "committed audio preferences");
+    let committed = word("preferences_audio_word")?.to_be_bytes();
+    let voice = word("preferences_voice_word")? >> 24;
     Ok(json!({"stereo":committed[1] & 2 != 0,
         "levels":[committed[2], committed[3], if committed[1] & 64 != 0 { voice } else { 0 }]}))
 }
 
 fn customize_state(native: &Value, source: &Value) -> Result<Value> {
     use resonance_content::input::{Keymap, StandardAction};
+    let word = words(source, "Customize");
     let mut bytes = Vec::with_capacity(0x4c);
     for offset in (0..0x4c).step_by(4) {
         let key = format!("customize_menu_{offset:02x}_word");
-        bytes.extend(u32::try_from(observed_word(source, &key)?)?.to_be_bytes());
+        bytes.extend(word(&key)?.to_be_bytes());
     }
     let signed = |at| i16::from_be_bytes([bytes[at], bytes[at + 1]]);
     let enabled = |mask| bytes[0x21] & mask != 0;
@@ -1406,7 +1392,7 @@ fn customize_state(native: &Value, source: &Value) -> Result<Value> {
 }
 
 fn rename_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
-    let word = |key: &str| -> Result<u32> { Ok(observed_word(source, key)?.try_into()?) };
+    let word = words(source, "Rename");
     let mut names = BTreeMap::new();
     for i in 0..9 {
         let bytes = block(source, &format!("character_{i}_name"), 4)?;
@@ -1553,11 +1539,7 @@ impl Screen<'_> {
 }
 
 fn manual_state(native: &Value, source: &Value) -> Result<Value> {
-    let mode = observed_word(source, "manual_mode_chapter_word")
-        .context("missing manual chapter state")?;
-    let topic = observed_word(source, "manual_topic_paragraph_word")
-        .context("missing manual topic state")?;
-    let fade = observed_word(source, "manual_fade_word").context("missing manual fade state")?;
+    registers!(source, "manual"; mode = "mode_chapter", topic = "topic_paragraph", fade = "fade");
     let expected = json!({"reading":mode >> 16 == 1,"chapter":mode & 65535,
         "topic":topic >> 16,"paragraph":topic & 65535,
         "page_fade":fade >> 24,"page_closing":(fade >> 16) & 255 == 4});
@@ -1772,10 +1754,14 @@ fn unpack(word: u64) -> [u64; 4] {
 }
 
 // Consecutive Dolphin words store two IDs each, high half first.
-fn halves(read: impl Fn(&str) -> Result<u64>, prefix: &str, count: u64) -> Result<Vec<u32>> {
+fn halves<W: Into<u64>>(
+    read: impl Fn(&str) -> Result<W>,
+    prefix: &str,
+    count: u64,
+) -> Result<Vec<u32>> {
     let mut ids = Vec::new();
     for index in 0..count.div_ceil(2) {
-        let word = read(&format!("{prefix}_{index}_word"))? as u32;
+        let word = read(&format!("{prefix}_{index}_word"))?.into() as u32;
         ids.extend([word >> 16, word & 65535]);
     }
     ids.truncate(count as usize);
@@ -1943,17 +1929,11 @@ fn check_members(
                 };
                 let known = bits("known")?;
                 let enabled = bits("enabled")? & known;
-                let learning = block(source, &format!("{prefix}_learning"), 11)?;
-                let count = usize::from(learning[0]);
-                ensure!(count <= 40, "invalid original learning count");
-                let keys = |mask: u64| -> Result<BTreeSet<_>> {
-                    ensure!(mask >> count == 0, "learned flags exceed original table");
-                    learning[1..=count]
-                        .iter()
-                        .enumerate()
-                        .filter(|(slot, _)| mask & (1 << slot) != 0)
-                        .map(|(_, id)| library.native_key::<Technique>(u32::from(*id)))
-                        .collect()
+                let record = block(source, &format!("{prefix}_learning"), 11)?;
+                let ids = inventory_fixture::learning(&record)?;
+                requirements!("learned flags exceed original table" => known >> ids.len() == 0);
+                let keys = |mask| {
+                    inventory_fixture::learned(ids, mask, |id| library.native_key::<Technique>(id))
                 };
                 report["expected_flags"] = json!([keys(known)?, keys(enabled)?]);
                 report["actual_flags"] = flags[member.character.as_str()].clone();
@@ -1998,7 +1978,7 @@ fn check_members(
 }
 
 fn cooking_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
-    let word = |key: &str| -> Result<u32> { Ok(observed_word(source, key)?.try_into()?) };
+    let word = words(source, "Cooking");
     let [full, recipe, chef, last_success] = word("cooking_settings_word")?.to_be_bytes();
     let party = if native["menu"].is_null() {
         // A restartable capture can carry this same persistent state in its checkpoint.
@@ -2012,16 +1992,10 @@ fn cooking_state(native: &Value, source: &Value, library: &Library) -> Result<Va
         party.is_object(),
         "cooking check needs persistent party state"
     );
-    let known_bits = word("cooking_known_word")?;
-    let known = (0..32)
-        .filter(|i| known_bits & (1 << i) != 0)
-        .map(|id| library.native_key::<Recipe>(id))
-        .collect::<Result<BTreeSet<_>>>()?;
-    let selected = if recipe < 32 && known_bits & (1 << recipe) != 0 {
-        Some(library.native_key::<Recipe>(recipe.into())?)
-    } else {
-        None
-    };
+    let (known, selected) =
+        inventory_fixture::recipes(word("cooking_known_word")?, recipe, |id| {
+            library.native_key::<Recipe>(id)
+        })?;
     let expected = json!({"known":known,"full":full != 0,"recipe":selected,
         "last_success":last_success != 0,
         "chef":original_value::<Character>(library,u64::from(chef)+1)?});
@@ -2106,15 +2080,9 @@ impl ShopState {
 
     fn read(source: &Value, library: Option<&Library>) -> Result<Self> {
         let item = |id| library.map(|l| l.native_key::<Item>(id)).transpose();
-        let observed = |key: &str| -> Result<u32> {
-            u32::try_from(observed_word(source, key)?)
-                .with_context(|| format!("invalid Shop observation {key}"))
-        };
+        let observed = words(source, "Shop");
         let word = |offset: u8| observed(&format!("shop_menu_{offset:02x}_word"));
-        ensure!(
-            observed("scene_flags_word")? >> 24 == 2,
-            "source shop is not active"
-        );
+        requirements!("source shop is not active" => observed("scene_flags_word")? >> 24 == 2);
         let party = word(4)?;
         let navigation = word(16)?;
         let mode = navigation & 65535;
@@ -2139,11 +2107,10 @@ impl ShopState {
             3 => "leave",
             other => anyhow::bail!("invalid shop choice {other}"),
         };
-        ensure!(selection & 65535 < 52, "invalid shop ID");
-        ensure!(
-            matches!(party & 255, 0 | 2),
-            "invalid shop equipment handoff"
-        );
+        requirements! {
+            "invalid shop ID" => selection & 65535 < 52;
+            "invalid shop equipment handoff" => matches!(party & 255, 0 | 2);
+        }
         let equipment = party & 255 == 2;
         let visited = [
             observed("visited_shops_first_word")?,
@@ -2161,7 +2128,7 @@ impl ShopState {
             let count = list >> 16;
             ensure!(count <= 528, "invalid shop list length {count}");
             let mut rows = Vec::new();
-            for entry in halves(|key| Ok(observed(key)?.into()), "shop_basket", count.into())? {
+            for entry in halves(observed, "shop_basket", count.into())? {
                 let id = entry >> 6;
                 ensure!((1..528).contains(&id), "invalid shop basket item {id}");
                 rows.push(json!({"id":item(id)?,"quantity":entry & 63}));
@@ -2353,9 +2320,8 @@ impl Screen<'_> {
         let party = word("unison_scroll_party_word")?;
         let character = party & 255;
         let count = (party >> 8) & 255;
-        ensure!(
-            (1..=4).contains(&count) && character < count,
-            "invalid Unison party selection"
+        requirements!("invalid Unison party selection" =>
+            (1..=4).contains(&count), character < count
         );
         let mut expected = json!({"focus":if mode==0 {"Slots"} else {"List"},
         "character":character,"slot":mode_slot & 65535});
@@ -2466,20 +2432,13 @@ impl Screen<'_> {
     }
 }
 fn observed_float(state: &Value, key: &str) -> Result<f64> {
-    let bits = u32::try_from(
-        observed_word(state, key).with_context(|| format!("missing observation {key}"))?,
-    )?;
-    let value = f32::from_bits(bits);
+    let value = f32::from_bits(words(state, "float")(key)?);
     ensure!(value.is_finite(), "nonfinite observation {key}");
     Ok(f64::from(value))
 }
 
 fn slot_confirmation(native: &Value, source: &Value, animated: bool) -> Result<Value> {
-    let word = |key: &str| -> Result<u32> {
-        Ok(u32::try_from(
-            observed_word(source, key).with_context(|| format!("missing observation {key}"))?,
-        )?)
-    };
+    let word = words(source, "save");
     let selection = word("save_selection_word")?;
     // Paired recordings use the first memory card. Its zero-based row
     // corresponds directly to the native list, starting at file 001.
@@ -2494,10 +2453,7 @@ fn slot_confirmation(native: &Value, source: &Value, animated: bool) -> Result<V
         _ => anyhow::bail!("unsupported source save menu mode"),
     };
     let confirming = matches!(screen, 6 | 13 | 14);
-    ensure!(
-        confirming || animated && screen == 5,
-        "unsupported source popup screen"
-    );
+    requirements!("unsupported source popup screen" => confirming || animated && screen == 5);
     let yes = (mode >> 8) & 255 == 0;
     let answer = if confirming { i32::from(yes) } else { -1 };
     let mut expected = json!({"page":page,"row":(selection >> 16) & 255,
@@ -2539,6 +2495,39 @@ enum Prompt {
     Skit,
 }
 
+struct PromptSample {
+    field: bool,
+    visible: bool,
+    alpha: u64,
+    remaining: u64,
+    id: Option<u64>,
+}
+
+impl Prompt {
+    // Capture reuse and the comparison must require the same conditional
+    // words. The save prompt shares the action registers even when hidden.
+    fn read(self, word: impl Fn(&str) -> Result<u64>) -> Result<PromptSample> {
+        let suppressed = word("field_control_flags_word")? >> 24 != 0;
+        let scene = word("scene_flags_word")?;
+        let (prefix, id) = match self {
+            Self::Skit => ("skit_prompt", "skit_id"),
+            _ => ("action_prompt", "action_prompt"),
+        };
+        let alpha = word(&format!("{prefix}_alpha"))?;
+        let remaining = word(&format!("{prefix}_remaining"))?;
+        let visible = !suppressed && alpha != 0;
+        Ok(PromptSample {
+            field: scene >> 24 == 0 && scene & 0x7f == 7,
+            visible,
+            alpha,
+            remaining,
+            id: (visible || self == Self::Save)
+                .then(|| word(id))
+                .transpose()?,
+        })
+    }
+}
+
 fn field_prompt(
     kind: Prompt,
     native: &Value,
@@ -2550,39 +2539,37 @@ fn field_prompt(
         Prompt::Action => "action",
         Prompt::Skit => "skit",
     };
-    let prefix = if kind != Prompt::Skit {
-        "action_prompt"
-    } else {
-        "skit_prompt"
-    };
-    let alpha =
-        observed_word(source, &format!("{prefix}_alpha")).context("missing prompt opacity")?;
-    let remaining =
-        observed_word(source, &format!("{prefix}_remaining")).context("missing prompt lifetime")?;
-    ensure!(
-        alpha <= 255
-            && remaining < if kind == Prompt::Skit { 1800 } else { 30 }
-            && (kind != Prompt::Save || source["action_prompt"] == 23),
-        "source action is not a supported {name} prompt"
+    let sample = kind.read(|key| observed_word(source, key))?;
+    let PromptSample {
+        alpha,
+        remaining,
+        visible,
+        field: source_field,
+        id,
+    } = sample;
+    requirements!("source action is not a supported {name} prompt" =>
+        alpha <= 255,
+        remaining < if kind == Prompt::Skit { 1800 } else { 30 },
+        (kind != Prompt::Save || id == Some(23))
     );
-    let suppressed = observed_word(source, "field_control_flags_word")
-        .context("missing field control observation")?
-        >> 24
-        != 0;
-    let mut expected = if alpha == 0 || suppressed {
-        Value::Null
-    } else {
-        json!({"opacity":alpha,"text_opacity":if remaining < 19 { (remaining + 1) * 12 } else { 255 }})
-    };
-    if kind == Prompt::Skit && alpha != 0 && !suppressed {
-        expected["id"] = original_value::<content_assets::skit::document::Definition>(
-            library.context("skit prompt comparison requires the source namespace")?,
-            observed_word(source, "skit_id").context("missing skit ID")?,
-        )?;
-    }
-    if kind == Prompt::Action && alpha != 0 && !suppressed {
-        expected["id"] =
-            json!(observed_word(source, "action_prompt").context("missing action ID")?);
+    let mut expected = Value::Null;
+    if visible {
+        let text = if remaining < 19 {
+            (remaining + 1) * 12
+        } else {
+            255
+        };
+        expected = json!({"opacity":alpha,"text_opacity":text});
+        match kind {
+            Prompt::Save => {}
+            Prompt::Action => expected["id"] = json!(id),
+            Prompt::Skit => {
+                expected["id"] = original_value::<content_assets::skit::document::Definition>(
+                    library.context("skit prompt comparison requires the source namespace")?,
+                    id.context("missing skit ID")?,
+                )?
+            }
+        }
     }
     let mut actual = native.get(format!("{name}_prompt")).cloned();
     if let Some(Value::Object(value)) = &mut actual {
@@ -2594,13 +2581,11 @@ fn field_prompt(
         .context("missing native prompt phase")?;
     let source_phase =
         observed_word(source, "presentation_counter").context("missing source prompt phase")?;
-    let scene = observed_word(source, "scene_flags_word").context("missing source scene")?;
-    let source_field = scene >> 24 == 0 && scene & 0x7f == 7;
     let native_field = ["menu", "shop", "skit"]
         .into_iter()
         .all(|key| native[key].is_null());
     let blink_matches = (source_field && native_field)
-        .then_some(alpha == 0 || suppressed || native_phase & 32 == source_phase & 32);
+        .then_some(!visible || native_phase & 32 == source_phase & 32);
     let not_checked_reason = blink_matches
         .is_none()
         .then_some("a nonfield scene retains the previous prompt presentation");
@@ -2641,53 +2626,45 @@ fn check_hash(path: &Path, expected: &str) -> Result<()> {
 }
 pub(super) fn file_hash(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
-    use std::io::Read;
-    let mut file = fs::File::open(path)?;
-    let mut bytes = [0; 65536];
-    loop {
-        let n = file.read(&mut bytes)?;
-        if n == 0 {
-            return Ok(hash_text(hash.finalize().into()));
-        }
-        hash.update(&bytes[..n]);
+    let mut file = BufReader::with_capacity(65_536, fs::File::open(path)?);
+    while let bytes @ [_, ..] = file.fill_buf()? {
+        hash.update(bytes);
+        let len = bytes.len();
+        file.consume(len);
     }
+    Ok(hash_text(hash.finalize().into()))
 }
 fn validate_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty()
-            && name.len() <= 64
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "invalid case name"
+    requirements!("invalid case name" =>
+        !name.is_empty(), name.len() <= 64,
+        name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     );
     Ok(())
 }
 fn verify_named_start(library: &Library, start: &Start, state: &Value) -> Result<()> {
-    ensure!(
-        state["field"]
+    requirements! {
+        "paired field differs" =>
+            state["field"]
             == original_value::<content_assets::field::document::Definition>(
                 library,
                 u64::from(start.map_id)
-            )?,
-        "paired field differs"
-    );
-    ensure!(
-        state["progress"]["script_globals"][16].as_i64() == Some(i64::from(start.story)),
-        "paired story differs"
-    );
+            )?;
+        "paired story differs" =>
+            state["progress"]["script_globals"][16].as_i64() == Some(i64::from(start.story));
+    }
     verify_pose(start, &state["position"], &state["heading"])
 }
 fn verify_pose(start: &Start, position: &Value, heading: &Value) -> Result<()> {
-    ensure!(
+    requirements!("paired player pose differs" =>
         position.as_array().is_some_and(|p| p.len() == 3
             && p.iter().zip(start.position).all(|(a, b)| a
                 .as_f64()
-                .is_some_and(|a| (a - f64::from(b)).abs() <= 0.001)))
-            && heading
-                .as_f64()
-                .is_some_and(|a| (a - f64::from(start.heading)).abs() <= 0.001),
-        "paired player pose differs"
+                .is_some_and(|a| (a - f64::from(b)).abs() <= 0.001))),
+        heading
+            .as_f64()
+            .is_some_and(|a| (a - f64::from(start.heading)).abs() <= 0.001)
     );
     Ok(())
 }
@@ -2772,17 +2749,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn cooking_observations_do_not_require_a_restartable_checkpoint() {
-        let mut source = json!({"cooking_settings_word":0,"cooking_known_word":0});
+    fn inventory_words(source: &mut Value, first: u32) {
         for index in 0..132 {
             let key = match index {
                 10 => "ex_gem_inventory_word".into(),
                 124 => "ex_max_inventory_word".into(),
                 _ => format!("inventory_{index}_word"),
             };
-            source[key] = json!(0);
+            source[key] = json!(if index == 0 { first } else { 0 });
         }
+    }
+
+    #[test]
+    fn cooking_observations_do_not_require_a_restartable_checkpoint() {
+        let mut source = json!({"cooking_settings_word":0,"cooking_known_word":0});
+        inventory_words(&mut source, 0);
         for character in 0..9 {
             source[format!("tech_character_{character}_vitals_word")] = json!((100 << 16) | 10);
             source[format!("tech_character_{character}_conditions_word")] = json!(0);
@@ -2824,26 +2805,19 @@ mod tests {
         .unwrap();
         let mut saved: resonance_formats::save::Save<resonance_game::Checkpoint> =
             resonance_formats::save::decode(&encoded).unwrap();
-        assert_eq!(
-            field_checkpoint(&mut saved.state).unwrap().field,
-            field.field
-        );
-        let mut wire: Value = serde_json::from_slice(&encoded).unwrap();
-        wire["header"]["version"] = json!(resonance_formats::save::VERSION - 1);
-        assert!(
-            resonance_formats::save::decode::<resonance_game::Checkpoint>(
-                &serde_json::to_vec(&wire).unwrap()
-            )
-            .is_err()
-        );
-        wire["header"]["version"] = json!(resonance_formats::save::VERSION);
-        wire["state"] = serde_json::to_value(&field).unwrap();
-        assert!(
-            resonance_formats::save::decode::<resonance_game::Checkpoint>(
-                &serde_json::to_vec(&wire).unwrap()
-            )
-            .is_err()
-        );
+        observe!(field_checkpoint(&mut saved.state).unwrap().field => field.field);
+        use resonance_formats::save::{VERSION, decode};
+        let original: Value = serde_json::from_slice(&encoded).unwrap();
+        for (version, state) in [
+            (VERSION - 1, original["state"].clone()),
+            (VERSION, serde_json::to_value(&field).unwrap()),
+        ] {
+            let mut wire = original.clone();
+            wire["header"]["version"] = json!(version);
+            wire["state"] = state;
+            let bytes = serde_json::to_vec(&wire).unwrap();
+            assert!(decode::<resonance_game::Checkpoint>(&bytes).is_err());
+        }
         let mut progress = field.progress.clone();
         progress.party.travel.overworld = Some(content_assets::overworld::TravelState {
             world: content_assets::overworld::World::Sylvarant,
@@ -2862,31 +2836,19 @@ mod tests {
         assert!(field_checkpoint(&mut world).is_err());
         let party = serde_json::to_value(party).unwrap();
         let mut native = json!({"persistent_party":party,"checkpoint":null,"menu":null});
-        assert_eq!(
-            cooking_state(&native, &source, &library).unwrap()["passed"],
-            true
-        );
+        observe!(cooking_state(&native, &source, &library).unwrap()["passed"] => true);
         native["persistent_party"]["members"][0]["hp"] = json!(99);
-        assert_eq!(
-            cooking_state(&native, &source, &library).unwrap()["passed"],
-            false
-        );
+        observe!(cooking_state(&native, &source, &library).unwrap()["passed"] => false);
         native["persistent_party"] = party.clone();
         native["menu"] = json!({"party":party});
         native["menu"]["party"]["items"] = json!({test_source::item(1).as_str():1});
-        assert_eq!(
-            cooking_state(&native, &source, &library).unwrap()["passed"],
-            false
-        );
+        observe!(cooking_state(&native, &source, &library).unwrap()["passed"] => false);
         native["menu"] = Value::Null;
         native["checkpoint"] = json!({"progress":{"party":party}});
         native["persistent_party"] = Value::Null;
         assert!(cooking_state(&native, &source, &library).is_err());
         native.as_object_mut().unwrap().remove("persistent_party");
-        assert_eq!(
-            cooking_state(&native, &source, &library).unwrap()["passed"],
-            true
-        );
+        observe!(cooking_state(&native, &source, &library).unwrap()["passed"] => true);
     }
 
     #[test]
@@ -2901,14 +2863,7 @@ mod tests {
             "party_gald_word":450,"party_spent_gald_word":100,
             "visited_shops_first_word":2,"visited_shops_last_word":0
         });
-        for index in 0..132 {
-            let key = match index {
-                10 => "ex_gem_inventory_word".into(),
-                124 => "ex_max_inventory_word".into(),
-                _ => format!("inventory_{index}_word"),
-            };
-            source[key] = json!(if index == 0 { 3 << 16 } else { 0 });
-        }
+        inventory_words(&mut source, 3 << 16);
         let frame: Frame = serde_json::from_value(json!({
             "name":"sale","native":"sale","dolphin_vi":1641,"shop_state":true
         }))
@@ -2927,10 +2882,7 @@ mod tests {
             "total":0,"fade":0,"scroll":0,"description_previous":"None","description_opacity":15,
             "gald":450,"spent_gald":100,"visited":["shops/test"],"items":{test_source::item(1).as_str():3}
         }});
-        assert_eq!(
-            shop_state(&native, &source, &library).unwrap()["passed"],
-            true
-        );
+        observe!(shop_state(&native, &source, &library).unwrap()["passed"] => true);
         for (key, value) in [
             ("gald", json!(400)),
             ("spent_gald", json!(0)),
@@ -2938,17 +2890,11 @@ mod tests {
         ] {
             let mut wrong = native.clone();
             wrong["shop"][key] = value;
-            assert_eq!(
-                shop_state(&wrong, &source, &library).unwrap()["passed"],
-                false
-            );
+            observe!(shop_state(&wrong, &source, &library).unwrap()["passed"] => false);
         }
         let mut wrong = native.clone();
         wrong["shop"]["rows"][0]["quantity"] = json!(1);
-        assert_eq!(
-            shop_state(&wrong, &source, &library).unwrap()["passed"],
-            false
-        );
+        observe!(shop_state(&wrong, &source, &library).unwrap()["passed"] => false);
         for key in source.as_object().unwrap().keys() {
             let mut missing = source.clone();
             missing.as_object_mut().unwrap().remove(key);
@@ -2971,36 +2917,31 @@ mod tests {
         equipment["shop"]["choice"] = json!("equip");
         equipment["shop"]["focus"] = json!("root");
         equipment["shop"]["fade"] = json!(255);
-        assert_eq!(
-            shop_state(&equipment, &source, &library).unwrap()["passed"],
-            true
-        );
+        observe!(shop_state(&equipment, &source, &library).unwrap()["passed"] => true);
         equipment["menu"] = Value::Null;
-        assert_eq!(
-            shop_state(&equipment, &source, &library).unwrap()["passed"],
-            false
-        );
+        observe!(shop_state(&equipment, &source, &library).unwrap()["passed"] => false);
+    }
+
+    fn prompt(scene: u32, effects: u32, presentation: u32) -> (Value, Value) {
+        let source = json!({
+            "presentation_counter":32,"field_control_flags_word":0,"scene_flags_word":scene,
+            "action_prompt":1,"action_prompt_alpha":255,"action_prompt_remaining":29,
+        });
+        let native = json!({
+            "effect_counter":effects,"presentation_counter":presentation,
+            "action_prompt":{"id":1,"opacity":255,"text_opacity":255},
+        });
+        (source, native)
     }
 
     #[test]
     fn prompt_blink_checks_the_absolute_rendered_effect_phase() {
-        let source = json!({
-            "presentation_counter":32,"field_control_flags_word":0,"scene_flags_word":0x87,
-            "action_prompt":1,"action_prompt_alpha":255,"action_prompt_remaining":29,
-        });
-        let mut native = json!({
-            "effect_counter":32,"presentation_counter":0,
-            "action_prompt":{"id":1,"opacity":255,"text_opacity":255},
-        });
-        assert_eq!(
-            field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"],
-            true
-        );
+        let (source, mut native) = prompt(0x87, 32, 0);
+        observe!(field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"] => true);
         native["effect_counter"] = json!(0);
         native["presentation_counter"] = json!(32);
-        assert_eq!(
-            field_prompt(Prompt::Action, &native, &source, None).unwrap()["blink_matches"],
-            false
+        observe!(
+            field_prompt(Prompt::Action, &native, &source, None).unwrap()["blink_matches"] => false,
         );
         native.as_object_mut().unwrap().remove("effect_counter");
         assert!(field_prompt(Prompt::Action, &native, &source, None).is_err());
@@ -3009,29 +2950,20 @@ mod tests {
     #[test]
     fn modal_prompt_checks_preserve_scene_and_content_gates() {
         for (scene, modal) in [(0x01000087, "menu"), (0x02000087, "shop"), (0x8b, "skit")] {
-            let source = json!({
-                "presentation_counter":32,"field_control_flags_word":0,"scene_flags_word":scene,
-                "action_prompt":1,"action_prompt_alpha":255,"action_prompt_remaining":29,
-            });
-            let mut native = json!({
-                "effect_counter":0,"presentation_counter":32,
-                "action_prompt":{"id":1,"opacity":255,"text_opacity":255},
-            });
+            let (source, mut native) = prompt(scene, 0, 32);
             native[modal] = json!({});
             let result = field_prompt(Prompt::Action, &native, &source, None).unwrap();
             assert_eq!(result["passed"], true);
             assert!(result["blink_matches"].is_null());
             assert!(result["not_checked_reason"].is_string());
             native[modal] = Value::Null;
-            assert_eq!(
-                field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"],
-                false
+            observe!(
+                field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"] => false,
             );
             native[modal] = json!({});
             native["action_prompt"]["opacity"] = json!(254);
-            assert_eq!(
-                field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"],
-                false
+            observe!(
+                field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"] => false,
             );
         }
     }
@@ -3042,6 +2974,13 @@ mod tests {
             "name":"opening", "native":"opening", "dolphin_vi":183,
         }))
         .unwrap();
+        let missing = |frame: &Frame, source: &Value, expected: &str| {
+            let error = verify_frame_observations(frame, source).unwrap_err();
+            assert!(
+                error.to_string().contains(expected),
+                "expected {expected}, got {error}"
+            );
+        };
         let mut source = json!({"presentation_counter":37734});
         assert!(verify_frame_observations(&frame, &source).is_ok());
         source["ui_clock"] = json!(38267);
@@ -3049,20 +2988,10 @@ mod tests {
         source["figurine_mode_row_word"] = json!(0);
         source["figurine_selection_scroll_word"] = json!(0);
         source["figurine_scroll_count_word"] = json!(19);
-        assert!(
-            verify_frame_observations(&frame, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("figurine_fade_word")
-        );
+        missing(&frame, &source, "figurine_fade_word");
         frame.figurine_state = false;
         frame.skit_prompt = true;
-        assert!(
-            verify_frame_observations(&frame, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("field_control_flags_word")
-        );
+        missing(&frame, &source, "field_control_flags_word");
         frame.skit_prompt = false;
         frame.tech_navigation_state = true;
         source["ui_clock"] = json!(38267);
@@ -3073,41 +3002,21 @@ mod tests {
         source["tech_counts_0_word"] = json!(0);
         assert!(verify_frame_observations(&frame, &source).is_ok());
         source.as_object_mut().unwrap().remove("tech_menu_18_word");
-        assert!(
-            verify_frame_observations(&frame, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("tech_menu_18_word")
-        );
+        missing(&frame, &source, "tech_menu_18_word");
         source["tech_menu_18_word"] = json!(0);
         source["tech_counts_0_word"] = json!(3 << 16);
         source["tech_0_choices_0_word"] = json!(0);
-        assert!(
-            verify_frame_observations(&frame, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("tech_0_choices_1_word")
-        );
+        missing(&frame, &source, "tech_0_choices_1_word");
         source["tech_0_choices_1_word"] = json!(0);
         source["party_control_types_word"] = json!(2 << 24);
-        assert!(
-            verify_frame_observations(&frame, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("controller_0_status_word")
-        );
+        missing(&frame, &source, "controller_0_status_word");
         source["controller_0_status_word"] = json!(0);
         assert!(verify_frame_observations(&frame, &source).is_ok());
         // Assist lists belong to the target, independently of the selected character.
         source["tech_menu_00_word"] = json!(13 << 16);
         source["tech_menu_04_word"] = json!(3);
         source["tech_counts_1_word"] = json!(1);
-        assert!(
-            verify_frame_observations(&frame, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("tech_3_choices_0_word")
-        );
+        missing(&frame, &source, "tech_3_choices_0_word");
         source["tech_3_choices_0_word"] = json!(0);
         assert!(verify_frame_observations(&frame, &source).is_ok());
         frame.tech_navigation_state = false;
@@ -3115,18 +3024,8 @@ mod tests {
         for offset in [0x00, 0x10, 0x14, 0x18, 0x1c, 0x24, 0x28, 0x30] {
             source[format!("inventory_menu_{offset:02x}_word")] = json!(0);
         }
-        assert!(
-            verify_frame_observations(&frame, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("inventory_0_word")
-        );
+        missing(&frame, &source, "inventory_0_word");
         source["inventory_menu_14_word"] = json!(6);
-        assert!(
-            verify_frame_observations(&frame, &source)
-                .unwrap_err()
-                .to_string()
-                .contains("inventory_menu_0c_word")
-        );
+        missing(&frame, &source, "inventory_menu_0c_word");
     }
 }

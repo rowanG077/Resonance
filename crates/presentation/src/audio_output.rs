@@ -203,16 +203,7 @@ pub(super) fn attach<T: Asset + Decodable + Clone>(
             .get(&asset)
             .context("audio source asset missing")?
             .clone();
-        let handle = control.play(paused, move || {
-            use resonance_audio::playback::Source;
-            let source = asset.decoder();
-            ensure!(
-                source.sample_rate().get() == resonance_audio::playback::SOURCE_RATE
-                    && source.channels().get() == 2,
-                "source must be cooked to the native stereo mix rate"
-            );
-            Ok(Box::new(source))
-        })?;
+        let handle = control.attach(paused, asset)?;
         world.entity_mut(entity).insert(Sink(handle));
     }
     Ok(())
@@ -358,21 +349,10 @@ fn update(world: &mut World) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Constant;
-    impl Iterator for Constant {
-        type Item = f32;
-        fn next(&mut self) -> Option<f32> {
-            Some(0.5)
-        }
-    }
-    impl resonance_audio::playback::Source for Constant {
-        fn channels(&self) -> resonance_audio::playback::ChannelCount {
-            resonance_audio::playback::ChannelCount::new(2).unwrap()
-        }
-        fn sample_rate(&self) -> resonance_audio::playback::SampleRate {
-            resonance_audio::playback::SampleRate::new(resonance_audio::playback::SOURCE_RATE)
-                .unwrap()
-        }
+    fn constant() -> Result<Box<dyn resonance_audio::playback::Source>> {
+        Ok(resonance_audio::playback::generated(std::iter::repeat(
+            [0.5; 2],
+        )))
     }
 
     #[test]
@@ -382,10 +362,7 @@ mod tests {
         let device = app.world().non_send::<Device>();
         assert!(device.stream.is_none() && device.pending_device.is_none());
         assert!(device.clocked_sink.is_some());
-        let handle = device
-            .control
-            .play(false, || Ok(Box::new(Constant)))
-            .unwrap();
+        let handle = device.control.play(false, constant).unwrap();
         let started = Instant::now();
         while handle.position() < Duration::from_millis(40) {
             assert!(
@@ -405,10 +382,7 @@ mod tests {
         app.init_resource::<Time<Virtual>>();
         install(&mut app, true).unwrap();
         let mut device = app.world_mut().remove_non_send::<Device>().unwrap();
-        let handle = device
-            .control
-            .play(false, || Ok(Box::new(Constant)))
-            .unwrap();
+        let handle = device.control.play(false, constant).unwrap();
         std::thread::sleep(Duration::from_millis(400));
         device.output.check().unwrap();
         let before = handle.position();
@@ -428,15 +402,13 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(2));
                 device.poll(app.world_mut()).unwrap();
             }
-            assert!(device.stream.as_ref().unwrap().silent);
-            assert_eq!(
-                app.world().resource::<Time<Virtual>>().is_paused(),
-                already_paused
+            resonance_content::observe!(
+                device.stream.as_ref().unwrap().silent,
+                app.world().resource::<Time<Virtual>>().is_paused() => already_paused,
             );
             std::thread::sleep(Duration::from_millis(300));
             device.output.check().unwrap();
-            assert_eq!(handle.epoch, 1);
-            assert!(handle.position() > before);
+            resonance_content::observe!(handle.epoch => 1, handle.position() > before);
         }
         eprintln!(
             "Muted device recovery passed: {:?}",

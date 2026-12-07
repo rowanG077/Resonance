@@ -23,6 +23,23 @@ pub struct CalculatorSpec {
 }
 
 impl CalculatorSpec {
+    /// Fold only read-only scalar expressions. Never infer a constant from
+    /// a reference write, a memory read, or an unknown operand.
+    pub fn fold(self, left: Option<i32>, right: Option<i32>) -> Option<i32> {
+        match self.form {
+            OperatorForm::Prefix | OperatorForm::Noop if !self.writes_reference => {
+                calculator_unary_value(self.opcode, left?)
+            }
+            OperatorForm::Binary => calculator_binary_value(self.opcode, left?, right?),
+            _ => None,
+        }
+    }
+
+    pub fn infix(symbol: &str) -> Option<(u8, Self)> {
+        let (prec, op) = calculator_infix(symbol)?;
+        Some((prec, calculator(op)?))
+    }
+
     const fn new(opcode: u8, symbol: &'static str, form: OperatorForm) -> Self {
         use OperatorForm::*;
         let inputs = match form {
@@ -50,32 +67,66 @@ impl CalculatorSpec {
 // One source/wire definition: stack effects, mnemonic, spelling, precedence
 // and scalar arithmetic. Each compound assignment aliases its binary opcode.
 macro_rules! calculator_ops {
-    (unary($x:ident) { $($u:literal $unary:ident $symbol:literal $form:ident => $change:expr;)* }
+    (unary($x:ident) {
+        $($u:literal $unary:ident $symbol:literal $form:ident $(($prefix:literal))? => $change:expr;)*
+     }
      binary($a:ident, $b:ident) {
-        $($op:literal $name:ident $sign:literal $prec:literal $(, $set:literal $assignment:ident)? => $value:expr;)*
+        $($op:literal $name:ident $sign:literal $prec:literal
+            $(, $set:literal $assignment:ident)? => $value:expr;)*
      }) => {
         /// Scalar result before any reference write or postfix restoration.
         #[must_use]
-        pub fn calculator_unary_value(op:u8, $x:i32)->Option<i32> {
-            match op { $($u=>Some($change),)* _=>None }
+        pub fn calculator_unary_value(op: u8, $x: i32) -> Option<i32> {
+            match op { $($u => Some($change),)* _ => None }
         }
         /// Value computation shared by the original VM and constant source encodings.
         /// Reference writes for assignment operations are performed by the VM caller.
         #[must_use]
-        pub fn calculator_binary_value(op:u8, $a:i32, $b:i32)->Option<i32> {
-            match op { 0x10=>Some($b), $($op $(| $set)? =>Some($value),)* _=>None }
+        pub fn calculator_binary_value(op: u8, $a: i32, $b: i32) -> Option<i32> {
+            match op { 0x10 => Some($b), $($op $(| $set)? => Some($value),)* _ => None }
         }
+        impl CalculatorSpec {
+            /// Both positions use the same source token for increment/decrement.
+            pub fn spelling(self) -> &'static str {
+                match self.opcode { $($u => $symbol,)* _ => self.symbol }
+            }
+
+            pub fn unary(symbol: &str, postfix: bool) -> Option<Self> {
+                match symbol {
+                    $($symbol if (OperatorForm::$form == OperatorForm::Postfix) == postfix =>
+                        calculator($u),)*
+                    _ => None,
+                }
+            }
+        }
+
+        /// Precedence and native opcode for one infix source operator.
+        #[must_use]
+        pub fn calculator_infix(symbol: &str) -> Option<(u8, u8)> {
+            match symbol {
+                "=" => Some((1, 0x10)),
+                $($sign => Some(($prec, $op)),
+                  $(concat!($sign, "=") => Some((1, $set)),)?
+                )*
+                _ => None,
+            }
+        }
+
         // The sparse index keeps runtime VM lookups constant-time.
-        const CALCULATORS:[Option<(&str,CalculatorSpec,u8)>;0x3b]={
+        const CALCULATORS: [Option<(&str, CalculatorSpec)>; 0x3b] = {
             use OperatorForm::*;
-            let mut table=[None;0x3b];
-            table[0]=Some(("expression_end", CalculatorSpec::new(0,"drop",Drop),0));
-            table[15]=Some(("indexed_reference", CalculatorSpec::new(15,"[]",Index),0));
-            table[16]=Some(("assign", CalculatorSpec::new(16,"=",Assignment),1));
-            $(table[$u]=Some((stringify!($unary), CalculatorSpec::new($u,$symbol,$form),0));)*
-            $(table[$op]=Some((stringify!($name),CalculatorSpec::new($op,$sign,Binary),$prec));
-              $(table[$set]=Some((stringify!($assignment),
-                  CalculatorSpec::new($set,concat!($sign,"="),CompoundAssignment),1));)?
+            let mut table = [None; 0x3b];
+            table[0] = Some(("expression_end", CalculatorSpec::new(0, "drop", Drop)));
+            table[15] = Some(("indexed_reference", CalculatorSpec::new(15, "[]", Index)));
+            table[16] = Some(("assign", CalculatorSpec::new(16, "=", Assignment)));
+            $(
+                let spelling = concat!($($prefix,)? $symbol);
+                table[$u] = Some((stringify!($unary), CalculatorSpec::new($u, spelling, $form)));
+            )*
+            $(
+                table[$op] = Some((stringify!($name), CalculatorSpec::new($op, $sign, Binary)));
+                $(table[$set] = Some((stringify!($assignment),
+                    CalculatorSpec::new($set, concat!($sign, "="), CompoundAssignment)));)?
             )*
             table
         };
@@ -88,10 +139,10 @@ fn divide(a: i32, b: i32) -> i32 {
 
 calculator_ops! {
     unary(x) {
-        0x01 post_increment "post++" Postfix => x.wrapping_add(1);
-        0x02 post_decrement "post--" Postfix => x.wrapping_sub(1);
-        0x03 pre_increment "pre++" Prefix => x.wrapping_add(1);
-        0x04 pre_decrement "pre--" Prefix => x.wrapping_sub(1);
+        0x01 post_increment "++" Postfix("post") => x.wrapping_add(1);
+        0x02 post_decrement "--" Postfix("post") => x.wrapping_sub(1);
+        0x03 pre_increment "++" Prefix("pre") => x.wrapping_add(1);
+        0x04 pre_decrement "--" Prefix("pre") => x.wrapping_sub(1);
         0x05 negate "-" Prefix => x.wrapping_neg();
         0x06 positive "+" Noop => x;
         0x07 bitwise_not "~" Prefix => !x;
@@ -129,7 +180,7 @@ pub const fn calculator(opcode: u8) -> Option<CalculatorSpec> {
         return None;
     }
     match CALCULATORS[opcode as usize] {
-        Some((_, spec, _)) => Some(spec),
+        Some((_, spec)) => Some(spec),
         None => None,
     }
 }
@@ -148,14 +199,6 @@ pub fn calculator_by_name(name: &str) -> Option<CalculatorSpec> {
 #[must_use]
 pub fn calculator_name(opcode: u8) -> Option<&'static str> {
     Some(CALCULATORS.get(opcode as usize)?.as_ref()?.0)
-}
-
-/// Precedence and native opcode for one infix source operator.
-#[must_use]
-pub fn calculator_infix(symbol: &str) -> Option<(u8, u8)> {
-    CALCULATORS.iter().flatten().find_map(|&(_, spec, prec)| {
-        (prec != 0 && spec.symbol == symbol).then_some((prec, spec.opcode))
-    })
 }
 
 /// The same static declaration describes decoding, authoring and host dispatch.

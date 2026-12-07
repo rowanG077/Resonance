@@ -1,18 +1,19 @@
 //! Charge, guard latches, and completed-taunt recovery.
 use crate::{ActorId, Battle, Cue};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ControlExTraits {
-    pub counter: bool,
-    pub rebound: bool,
-    pub roll: bool,
-    pub aerial_guard: bool,
-    pub timed_guard: bool,
-    pub double_jump: bool,
-    pub charge: bool,
-    pub lucky_charge: bool,
-    pub taunt_hp: bool,
-    pub taunt_vitals: bool,
+ex_traits! {
+    pub struct ControlExTraits {
+        pub counter: bool = COUNTER,
+        pub rebound: bool = REBOUND,
+        pub roll: bool = ROLL,
+        pub aerial_guard: bool = AERIAL_GUARD,
+        pub timed_guard: bool = TIMED_GUARD,
+        pub double_jump: bool = DOUBLE_JUMP,
+        pub charge: bool = CHARGE,
+        pub lucky_charge: bool = LUCKY_CHARGE,
+        pub taunt_hp: bool = TAUNT_HP,
+        pub taunt_vitals: bool = TAUNT_VITALS,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -60,7 +61,7 @@ impl ControlExState {
 impl Battle {
     /// Timed guard continues charging during local hit-stop.
     pub(crate) fn advance_guard_ex(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
-        let owner = &mut self.actors[actor.index()];
+        let owner = &mut self.actors[actor];
         let state = &mut owner.control_ex_state;
         if owner.equipment.control_ex.timed_guard && !state.guard_ready {
             state.guard_hold = state.guard_hold.wrapping_add(1).min(180);
@@ -72,7 +73,7 @@ impl Battle {
     }
 
     pub(crate) fn activate_counter(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
-        let owner = &mut self.actors[actor.index()];
+        let owner = &mut self.actors[actor];
         if owner.equipment.control_ex.counter && owner.guard.can_counter() {
             owner.control_ex_state.counter_active = true;
             // Replace the preceding mode without its ordinary refusal.
@@ -84,7 +85,7 @@ impl Battle {
 
     /// Run during grounded, flying and fixed-height idle after recovery departure.
     pub(crate) fn advance_attack_charge(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
-        let owner = &mut self.actors[actor.index()];
+        let owner = &mut self.actors[actor];
         let skills = owner.equipment.control_ex;
         if !skills.charge {
             return;
@@ -115,7 +116,7 @@ impl Battle {
 
     pub(crate) fn complete_taunt_recovery(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
         use crate::RecoveryKind::{Hp, Tp};
-        let owner = &mut self.actors[actor.index()];
+        let owner = &mut self.actors[actor];
         let skills = owner.equipment.control_ex;
         // Each enabled trait restores its own amount without a Lucky Healing roll.
         if skills.taunt_vitals {

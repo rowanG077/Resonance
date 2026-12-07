@@ -1,7 +1,5 @@
 use super::*;
-use resonance_content::menu_data::{
-    CharacterExSkills, ExEffect, ExSkillData, ExStatBonus, ex_effect,
-};
+use resonance_content::menu_data::{CharacterExSkills, ExEffect, ExSkill, ExSkillData, ex_effect};
 
 pub(super) fn skill_allowed(choices: &[[ExSkillKey; 4]; 4], level: u8, skill: &ExSkillKey) -> bool {
     match level {
@@ -29,10 +27,6 @@ impl Member {
         self.battle_form()
             .map(|form| &form.ex_skills.board)
             .or_else(|| data.characters.get(&self.character))
-    }
-
-    pub fn clear_recent_compounds(&mut self) {
-        self.recent_compounds_mut().clear();
     }
 
     fn equipped_compounds<'a>(
@@ -75,33 +69,26 @@ impl Member {
             .flatten()
             .chain(self.equipped_compounds(data))
     }
-    /// Includes equipped compound effects even before their discovery notice.
-    pub fn ex_effects(&self) -> impl Iterator<Item = ExEffect> + '_ {
-        self.rules.iter().flat_map(move |rules| {
-            let data = &rules.ex_skills;
-            self.equipped_ex(data)
-                .flat_map(move |key| data.skills[key].effects.iter().copied())
-        })
+    pub(super) fn equipped_skills<'a>(
+        &'a self,
+        data: &'a ExSkillData,
+    ) -> impl Iterator<Item = (&'a ExSkillKey, &'a ExSkill)> {
+        self.equipped_ex(data).map(|key| (key, &data.skills[key]))
+    }
+
+    /// A keyed projection lets battle effects keep the source of each bonus.
+    pub fn ex_sources(&self) -> impl Iterator<Item = (ExEffect, &ExSkillKey)> {
+        self.rules
+            .iter()
+            .flat_map(|rules| self.equipped_skills(&rules.ex_skills))
+            .flat_map(|(key, skill)| skill.effects.iter().map(move |&effect| (effect, key)))
     }
 
     pub fn has_ex_effect(&self, effect: ExEffect) -> bool {
-        self.ex_effects().any(|e| e == effect)
+        self.ex_sources().any(|(e, _)| e == effect)
     }
 
-    pub(super) fn ex_bonuses<'a>(
-        &'a self,
-        data: Option<&'a ExSkillData>,
-    ) -> impl Iterator<Item = &'a ExStatBonus> {
-        assert!(
-            data.is_some() || self.ex_skills.iter().all(Option::is_none),
-            "EX skill rules were not prepared"
-        );
-        data.into_iter().flat_map(move |data| {
-            self.equipped_ex(data)
-                .flat_map(move |key| &data.skills[key].stat_bonuses)
-        })
-    }
-    pub fn validate_ex(&self, data: Option<&ExSkillData>) -> anyhow::Result<()> {
+    pub fn validate_ex(&self, data: &ExSkillData) -> anyhow::Result<()> {
         use anyhow::{Context, ensure};
         if self.ex_gems == [0; 4]
             && self.ex_skills.iter().all(Option::is_none)
@@ -110,7 +97,6 @@ impl Member {
         {
             return Ok(());
         }
-        let data = data.context("saved EX skills require prepared rules")?;
         let owner = data
             .characters
             .get(&self.character)
@@ -127,15 +113,15 @@ impl Member {
                 self.character
             );
         }
-        let mut slots = self.ex_gems.iter().zip(&self.ex_skills).enumerate();
-        let valid = |(i, (&level, key)): (usize, (&u8, &Option<ExSkillKey>))| {
+        let valid = |i: usize| {
+            let level = self.ex_gems[i];
             level <= 5
-                && key
+                && self.ex_skills[i]
                     .as_ref()
                     .is_none_or(|id| accepts_skill(owner, &self.ex_skills, i, level, id))
         };
         ensure!(
-            slots.all(valid)
+            (0..self.ex_gems.len()).all(valid)
                 && self
                     .compound_ex_skills
                     .iter()
@@ -164,16 +150,20 @@ impl Party {
             .is_some_and(|member| (random() % 101) * 3 < u32::from(member.stats(data).luck) * 2)
     }
     pub fn step_encounter_modifier(&mut self, tick: u32) {
-        let extended = self.has_ex_effect(ex_effect::HOLY_BOTTLE_DURATION);
-        if let Some(modifier) = &mut self.encounter_modifier {
-            if modifier.rate == 1 && extended && !tick.is_multiple_of(2) {
-                return;
-            }
-            modifier.remaining = modifier.remaining.saturating_sub(1);
-            if modifier.remaining == 0 {
-                self.encounter_modifier = None;
-            }
+        let Some(modifier) = &self.encounter_modifier else {
+            return;
+        };
+        if modifier.rate == 1
+            && !tick.is_multiple_of(2)
+            && self.has_ex_effect(ex_effect::HOLY_BOTTLE_DURATION)
+        {
+            return;
         }
+        let remaining = modifier.remaining.saturating_sub(1);
+        self.encounter_modifier = (remaining != 0).then_some(EncounterModifier {
+            rate: modifier.rate,
+            remaining,
+        });
     }
     pub fn step_field_ex(
         &mut self,
@@ -189,19 +179,14 @@ impl Party {
                     && member.has_ex_effect(FIELD_RECOVERY)
                 {
                     let maximum = member.maximum_vitals()[0];
-                    member.hp = member.hp.saturating_add(maximum / 100).min(maximum);
+                    stats::recover(&mut member.hp, maximum, 1);
                 }
             }
         }
         if !matches!(self.field_steps, 0 | 512) || !self.has_ex_effect(FIELD_FORAGING) {
             return Ok(None);
         }
-        let forage = &data
-            .rules
-            .as_ref()
-            .ok_or("EX skill rules were not prepared")?
-            .ex_skills
-            .foraging;
+        let forage = &data.rules.ex_skills.foraging;
         let Some(choices) = forage.fields.get(field) else {
             return Ok(None);
         };
@@ -222,7 +207,7 @@ impl Party {
     }
     pub fn bind_rules(&mut self, session: &SessionData) {
         for member in &mut self.members {
-            member.rules.clone_from(&session.rules);
+            member.rules = Some(session.rules.clone());
         }
     }
     pub fn set_ex_gem(
@@ -232,11 +217,7 @@ impl Party {
         slot: usize,
         level: u8,
     ) -> Result<bool, String> {
-        let rules = &session
-            .rules
-            .as_ref()
-            .ok_or("EX skill rules were not prepared")?
-            .ex_skills;
+        let rules = &session.rules.ex_skills;
         let target = self.members.get(member).ok_or("unknown party member")?;
         let old = *target
             .active_gems()
@@ -272,13 +253,9 @@ impl Party {
         if target.active_skills()[slot].as_ref() == Some(skill) {
             return Ok(false);
         }
-        let Some(board) = session
-            .rules
-            .as_ref()
-            .and_then(|rules| target.ex_board(&rules.ex_skills))
-        else {
-            return Err("missing EX skill rules".into());
-        };
+        let board = target
+            .ex_board(&session.rules.ex_skills)
+            .ok_or("missing EX skill rules")?;
         if !accepts_skill(board, target.active_skills(), slot, level, skill) {
             return Ok(false);
         }
@@ -302,11 +279,8 @@ impl Party {
             return Err("invalid EX gem slot or level".into());
         }
         if level != 0 || skill.is_some() {
-            let rules = session
+            let owner = session
                 .rules
-                .as_ref()
-                .ok_or("EX skill rules were not prepared")?;
-            let owner = rules
                 .ex_skills
                 .characters
                 .get(&target.character)
@@ -333,7 +307,7 @@ mod tests {
 
     fn exploration_data() -> SessionData {
         let mut data = super::super::tests::data();
-        let mut menu = super::super::tests::technique_menu();
+        let menu = std::sync::Arc::make_mut(&mut data.rules);
         use resonance_content::menu_data::ex_effect as ex;
         for (id, effect) in [
             (8, ex::FIELD_MOBILITY),
@@ -359,16 +333,25 @@ mod tests {
             .into(),
             fields: [(key(100), vec!["mixed".into(), "single".into()])].into(),
         };
-        data.rules = Some(std::sync::Arc::new(menu));
         data
+    }
+
+    fn exploring(data: &SessionData, members: &[u16]) -> Party {
+        let mut party = super::super::tests::roster(data);
+        party.formation = members.iter().copied().map(key).collect();
+        party
+    }
+
+    fn equip(party: &mut Party, member: usize, skill: u16) {
+        let member = &mut party.members[member];
+        member.ex_gems[0] = 5;
+        member.ex_skills[0] = Some(key(skill));
     }
 
     #[test]
     fn colette_extends_only_holy_bottles_while_present_and_equipped() {
-        let mut party = Party::new(&exploration_data(), Default::default()).unwrap();
-        party.formation = vec![key(0), key(1)];
-        party.members[1].ex_skills[0] = Some(key(18));
-        party.members[1].ex_gems[0] = 5;
+        let mut party = exploring(&exploration_data(), &[0, 1]);
+        equip(&mut party, 1, 18);
         party.encounter_modifier = Some(EncounterModifier {
             rate: 1,
             remaining: 3,
@@ -391,67 +374,52 @@ mod tests {
     #[test]
     fn movement_healing_and_foraging_obey_cadence_membership_and_inventory_limits() {
         let data = exploration_data();
-        let mut party = Party::new(&data, Default::default()).unwrap();
-        party.formation = vec![key(0), key(6), key(8)];
-        party.members[6].ex_skills[0] = Some(key(44));
-        party.members[6].ex_gems[0] = 5;
-        party.members[8].ex_skills[0] = Some(key(53));
-        party.members[8].ex_gems[0] = 5;
+        let mut party = exploring(&data, &[0, 6, 8]);
+        equip(&mut party, 6, 44);
+        equip(&mut party, 8, 53);
         party.members[8].hp = 98;
-        for _ in 0..255 {
-            assert_eq!(
-                party
-                    .step_field_ex(&data, &key(100), &mut || panic!("too early to forage"))
-                    .unwrap(),
-                None
-            );
+        let walk = |party: &mut Party, steps, field, draw: Option<u32>| {
+            let mut item = None;
+            for step in 1..=steps {
+                let mut random = || draw.expect("unexpected foraging draw");
+                item = party
+                    .step_field_ex(&data, &key(field), &mut random)
+                    .unwrap();
+                if step != steps {
+                    assert_eq!(item, None, "foraged early at step {step}/{steps}");
+                }
+            }
+            item
+        };
+        // Include both sides of each 256-step heal and 512-step forage.
+        for (steps, draw, hp, food) in [
+            (255, None, 98, None),
+            (1, Some(1), 99, None),
+            (255, Some(1), 99, None),
+            (1, Some(1), 100, Some(key(3))),
+        ] {
+            assert_eq!(walk(&mut party, steps, 100, draw), food);
+            assert_eq!(party.members[8].hp, hp, "step {}", party.field_steps);
         }
-        assert_eq!(party.members[8].hp, 98);
-        party.step_field_ex(&data, &key(100), &mut || 1).unwrap();
-        assert_eq!(party.members[8].hp, 99);
-        for _ in 256..511 {
-            party.step_field_ex(&data, &key(100), &mut || 1).unwrap();
-        }
-        assert_eq!(
-            party.step_field_ex(&data, &key(100), &mut || 1).unwrap(),
-            Some(key(3))
-        );
-        assert_eq!(party.members[8].hp, 100);
         assert_eq!(party.items[&key(3)], 1);
         party.field_steps = 4095;
-        assert_eq!(
-            party.step_field_ex(&data, &key(100), &mut || 1).unwrap(),
-            None,
-            "full stack"
-        );
+        assert_eq!(walk(&mut party, 1, 100, Some(1)), None, "full stack");
         party.field_steps = 511;
-        assert_eq!(
-            party
-                .step_field_ex(&data, &key(101), &mut || panic!("field has no food"))
-                .unwrap(),
-            None
-        );
+        assert_eq!(walk(&mut party, 1, 101, None), None, "field has no food");
         party.formation = vec![key(0)];
         party.members[8].hp = 98;
         party.field_steps = 511;
-        assert_eq!(
-            party
-                .step_field_ex(&data, &key(100), &mut || panic!("Presea absent"))
-                .unwrap(),
-            None
-        );
+        assert_eq!(walk(&mut party, 1, 100, None), None, "Presea absent");
         assert_eq!(party.members[8].hp, 98);
     }
 
     #[test]
     fn sheena_evasion_uses_luck_and_requires_party_membership() {
         let data = exploration_data();
-        let menu = data.rules.as_ref().unwrap();
-        let mut party = Party::new(&data, Default::default()).unwrap();
-        party.formation = vec![key(0), key(4)];
+        let menu = &data.rules;
+        let mut party = exploring(&data, &[0, 4]);
         assert!(!party.evade_field_encounter(menu, &mut || panic!("skill absent")));
-        party.members[4].ex_skills[0] = Some(key(34));
-        party.members[4].ex_gems[0] = 5;
+        equip(&mut party, 4, 34);
         party.members[4].luck = 75;
         assert!(party.evade_field_encounter(menu, &mut || 49));
         assert!(!party.evade_field_encounter(menu, &mut || 50));
@@ -463,11 +431,9 @@ mod tests {
 
     #[test]
     fn personal_benefits_any_leader_only_while_lloyd_is_present_and_equipped() {
-        let mut party = Party::new(&exploration_data(), Default::default()).unwrap();
-        party.formation = vec![key(0), key(1)];
+        let mut party = exploring(&exploration_data(), &[0, 1]);
         assert_eq!(party.field_movement_multiplier(), 1.);
-        party.members[0].ex_skills[0] = Some(key(8));
-        party.members[0].ex_gems[0] = 5;
+        equip(&mut party, 0, 8);
         assert_eq!(party.field_movement_multiplier(), 1.35);
         party.field_leader = Some(key(1));
         assert_eq!(party.field_movement_multiplier(), 1.35);

@@ -1,5 +1,6 @@
 //! Animated angel wings and Colette's automatic flight accessory.
-use crate::{Actor, Animation, Attachment, GameWorld, ResourceLibrary, animation::slot};
+use crate::ScriptResult;
+use crate::{Actor, Attachment, GameWorld, ResourceLibrary, animation::slot};
 use anyhow::{Context, Result};
 use resonance_content::{
     animation::{Matrix, multiply, transform_point},
@@ -76,9 +77,7 @@ impl Wings {
 
     pub fn layer(&self, pass: u8, tick: u32) -> WingLayer<'_> {
         let base = pass == Self::LAYERS - 1;
-        let echo = (!base)
-            .then(|| self.echoes.get(usize::from(pass)))
-            .flatten();
+        let echo = self.echoes.get(usize::from(pass)).filter(|_| !base);
         let layered = self.style != WingStyle::Echo;
         let phase = ((tick % 360) as f32).to_radians();
         WingLayer {
@@ -115,12 +114,9 @@ impl Actor {
     pub fn set_wings(&mut self, style: WingStyle) {
         self.autonomy = None;
         self.wings = Some(Wings::new(style));
-        self.collidable = false;
+        self.scenery();
         self.contact = crate::ActorContact::None;
-        self.grounded = false;
-        self.casts_shadow = false;
         self.depth_write = false;
-        self.cull_outside_view = false;
         self.scripted_animation = true;
         self.blend = Some(crate::effect::Blend::Additive);
         if let Some(animation) = &mut self.animation {
@@ -214,13 +210,12 @@ impl GameWorld {
         {
             let resource = resources
                 .resolve(COLETTE_WINGS_RESOURCE as i32, crate::ResourceKind::Model)
-                .map_err(anyhow::Error::msg)?;
+                .runtime()?;
             let model = resources
                 .model(resource)
                 .context("Colette flight wings are not cooked")?;
-            let clip = model
-                .clips
-                .get(&slot::IDLE)
+            let mut animation = model
+                .local_animation(resource, &[slot::IDLE], self.tick)
                 .context("Colette wing motion is missing")?;
             let mut actor = Actor::new(resource, [0.; 3]);
             actor.set_wings(WingStyle::Layered);
@@ -229,8 +224,6 @@ impl GameWorld {
                 actor: colette,
                 bone: Wings::ATTACHMENT_BONE.into(),
             });
-            let mut animation =
-                Animation::new(resource, slot::IDLE, clip.duration_ticks, self.tick);
             // Flight wings advance at 0.2% of the normal animation speed.
             animation.rate = Wings::FLIGHT_RATE;
             actor.animation = Some(animation);
@@ -298,18 +291,19 @@ impl GameWorld {
                     ))
                 })
                 .collect();
-            let mut slots = self.effect_slots(|_| self.tick);
+            let mut slots = self.effects.batch(self.tick);
+            let mut random = || crate::world::random(&mut self.random_state);
             for point in points? {
-                let position = point.map(|v| v + (self.random() & 31) as f32 - 15.);
-                let size = 2. + (self.random() & 3) as f32;
+                let position = point.map(|v| v + (random() & 31) as f32 - 15.);
+                let size = 2. + (random() & 3) as f32;
                 let mut spark = crate::effect::emission::sprite(0, size, 21);
                 spark.uv = Some([16., 192., 32., 208.].map(|v| v / 256.));
                 spark.position = position;
-                spark.velocity[2] = -((self.random() & 7) as f32) / 16.;
+                spark.velocity[2] = -((random() & 7) as f32) / 16.;
                 spark.angular_velocity[2] = -6.;
                 spark.rgba = [255; 4];
                 spark.blend = Some(crate::effect::Blend::Alpha);
-                slots.emit(self, spark).map_err(anyhow::Error::msg)?;
+                slots.emit(spark).runtime()?;
             }
         }
         Ok(())

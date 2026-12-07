@@ -42,5 +42,6 @@ toml = "1.1"
 libc = "0.2"
 
 [dev-dependencies]
+resonance-audio = { workspace = true, features = ["test-support"] }
 resonance-game = { workspace = true, features = ["test-support"] }
 resonance-importer.workspace = true

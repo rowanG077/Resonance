@@ -1,4 +1,4 @@
-// Helpers for driving the stock Tech scripts in field tests.
+//! Stock Tech script state shared by field and battle cases.
 use resonance_events::party::TechniqueShortcut;
 use resonance_game::menu::Menu;
 
@@ -48,13 +48,13 @@ impl TestTech for Menu {
         self.ui.get("menu::tech_state::columns", 0) as usize
     }
     fn tech_auto(&self) -> bool {
-        self.tech_page().control_mode_at(caster(self)) == 2
+        self.roster().control_mode_at(caster(self)) == 2
     }
     fn technique_list(&self) -> Vec<u16> {
-        self.tech_page().technique_list(caster(self)).unwrap()
+        self.roster().technique_list(caster(self)).unwrap()
     }
     fn selected_technique(&self) -> Option<TechniqueShortcut> {
-        let page = self.tech_page();
+        let page = self.roster();
         let member = page.member_at(caster(self)).ok()?;
         match self.tech_focus() {
             Focus::Character | Focus::Control | Focus::AssistCharacter => None,
@@ -65,7 +65,7 @@ impl TestTech for Menu {
                     .get(self.ui.get("menu::tech_state::row", 0) as usize)?;
                 Some(TechniqueShortcut {
                     character: member.character.clone(),
-                    technique: page.data.arte_ui_key(handle)?.clone(),
+                    technique: page.data().arte_ui_key(handle)?.clone(),
                 })
             }
         }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::{RecoveryKind, conditions::Condition};
 use resonance_content::battle_action::EventHpHold;
+use resonance_content::observe;
 
 const HOLD: EventHpHold = EventHpHold {
     hold_ticks: 600,
@@ -29,12 +30,11 @@ fn kill_voice_requires_two_surviving_enemies_and_observes_its_cooldown() -> Resu
         }
         let victim = ActorId::from_index(index + 1)?;
         let mut contact = contact_fixture(rule(100));
-        contact.origin = Origin::World(battle.actors[victim.index()].position);
+        contact.origin = Origin::World(battle.actors[victim].position);
         let cues = resolve_contact(&mut battle, contact)?;
-        assert!(cues.contains(&Cue::Defeated { actor: victim }));
-        assert_eq!(
-            cues.contains(&Cue::EnemyDefeatedReaction { actor: OWNER }),
-            expected
+        observe!(
+            cues.contains(&Cue::Defeated { actor: victim }),
+            cues.contains(&Cue::EnemyDefeatedReaction { actor: OWNER }) => expected,
         );
     }
     Ok(())
@@ -51,8 +51,7 @@ fn encounter_health_hold_prevents_kill_credit_until_released() -> Result<()> {
     battle.hold_event_boss_hp(Some((TARGET, HOLD)))?;
     battle.hold_event_boss_hp(Some((TARGET, HOLD)))?;
     let stats = battle.actors[1].equipment.stats;
-    assert_eq!((stats.slash, stats.thrust), (158, 150));
-    assert_eq!(battle.actors[1].hp, 500);
+    observe!((stats.slash, stats.thrust) => (158, 150), battle.actors[1].hp => 500);
     let cues = strike(&mut battle, rule(700))?;
     assert_eq!(battle.actors[1].hp, 500);
     assert!(battle.actors[1].available());
@@ -68,7 +67,8 @@ fn encounter_health_hold_prevents_kill_credit_until_released() -> Result<()> {
     assert_eq!(battle.actors[1].availability, ActorAvailability::Dead);
     assert_eq!(battle.ledger.kills, [1, 0]);
     assert_eq!(battle.ledger.technical_smash_bonus, 5);
-    assert_cue!(cues, Cue::TechnicalSmash { bonuses, total_percent: 5 } if bonuses.no_damage && bonuses.skill);
+    assert_cue!(cues, Cue::TechnicalSmash { bonuses, total_percent: 5 }
+        if bonuses.no_damage && bonuses.skill);
     assert_cue!(cues, Cue::Defeated { actor: TARGET });
     assert_cue!(not strike(&mut battle, rule(700))?, Cue::TechnicalSmash { .. });
     assert_eq!(battle.ledger.technical_smash_bonus, 5);
@@ -92,14 +92,13 @@ fn finisher_grade_requires_a_confirmed_enemy_defeat() -> Result<()> {
         strike(&mut ordinary, hit)?;
         hit.finisher_grade = true;
         strike(&mut finisher, hit)?;
-        assert_eq!(finisher.ledger.grade() - ordinary.ledger.grade(), bonus);
-        assert_eq!(finisher.actors[1].hp, ordinary.actors[1].hp);
-        assert_eq!(
-            finisher.actors[1].availability,
-            ordinary.actors[1].availability
+        observe!(
+            finisher.ledger.grade() - ordinary.ledger.grade() => bonus,
+            finisher.actors[1].hp => ordinary.actors[1].hp,
+            finisher.actors[1].availability => ordinary.actors[1].availability,
+            finisher.ledger.kills => ordinary.ledger.kills,
+            finisher.random_state() => ordinary.random_state(),
         );
-        assert_eq!(finisher.ledger.kills, ordinary.ledger.kills);
-        assert_eq!(finisher.random_state(), ordinary.random_state());
         if bonus != 0 {
             // A contact against the same defeated actor cannot award the bonus again.
             let grade = finisher.ledger.grade();
@@ -125,7 +124,7 @@ fn killer(side: Side, conditions: ConditionSet) -> Actor {
 }
 
 fn battle(owner: Actor, victim: Actor) -> Result<Battle> {
-    prepare_actors(vec![owner, victim], 1).finish()
+    prepare_actors([owner, victim], 1).finish()
 }
 
 #[test]
@@ -194,12 +193,10 @@ fn contact_kill_recovery_is_not_owned_by_victim_or_generic_death() -> Result<()>
     victim.conditions = Conditions::from_intrinsic(BOTH);
     let mut actual = battle(killer(Side::Party, ConditionSet::EMPTY), victim)?;
     strike(&mut actual, rule(100))?;
-    assert_eq!(actual.actors[0].vitals(), (100, 20));
-    assert_eq!(actual.actors[1].hp, 0);
+    observe!(actual.actors[0].vitals() => (100, 20), actual.actors[1].hp => 0);
     let mut generic = battle(killer(Side::Party, BOTH), target(Side::Enemy, 0))?;
     generic.enter_death(TARGET, &mut vec![]);
-    assert_eq!(generic.actors[0].vitals(), (100, 20));
-    assert_eq!(generic.ledger.kills, [0, 0]);
+    observe!(generic.actors[0].vitals() => (100, 20), generic.ledger.kills => [0, 0]);
     Ok(())
 }
 
@@ -246,10 +243,13 @@ fn contact_kill_recovery_uses_released_projectile_owner_and_skips_owner_dead_aft
         // An ally keeps combat live after the projectile owner dies.
         let killer = killer(Side::Party, BOTH);
         let victim = target(Side::Enemy, 1);
-        let mut actual = prepare_actors(vec![killer, victim, actor(Side::Party)], 1).finish()?;
+        let mut actual = prepare_actors([killer, victim, actor(Side::Party)], 1).finish()?;
         let mut projectile = contact_projectile(false, false);
-        projectile.contact.as_mut().unwrap().hit = rule(100);
-        emit_projectile(&mut actual, Arc::new(projectile), ActionId(99))?;
+        projectile.contact.as_mut().unwrap().hit = HitRule {
+            cooldown: 120,
+            ..rule(100)
+        };
+        tests::fire(&mut actual, projectile, 99, 0, [0.; 3])?;
         if dead_after_emission {
             actual.actors[0].hp = 0;
             actual.enter_death(OWNER, &mut vec![]);
@@ -290,8 +290,7 @@ fn contact_half_damage_budget_updates_guard_and_skips_avoided_contact() -> Resul
             assert_eq!(result.protection, crate::HitProtection::Avoided);
             (149, 73)
         } else {
-            assert_eq!(result.guard, GuardResult::FIRST_BLOCK);
-            assert_eq!(result.amount, 101);
+            observe!(result.guard => GuardResult::FIRST_BLOCK, result.amount => 101);
             (101, 50)
         };
         assert_eq!(recovery, expected, "avoided={avoided}");

@@ -1,7 +1,8 @@
 //! Ground contact effects selected by the supporting surface.
 use super::{
     Blend, Fade, GLOW_SPRITE, RefractionPulse, RotationOrder, STATION_GLOW_SPRITE,
-    SpriteOrientation, emission::sprite,
+    SpriteOrientation,
+    emission::{ParticleRandom, spin, sprite},
 };
 use crate::GameWorld;
 
@@ -14,7 +15,8 @@ impl GameWorld {
     ) -> Result<(), String> {
         let born = self.tick;
         // Cosmetic contacts use the remaining slots in draw order, including partial splashes.
-        let mut slots = self.effect_slots(|_| born);
+        let mut slots = self.effects.batch(born);
+        let rng = &mut self.random_state;
         let print = (attributes >> 15) & 3;
         if print != 0 && slots.available() > 0 {
             let rgba = match print {
@@ -33,12 +35,12 @@ impl GameWorld {
                 mark.blend = Some(Blend::Alpha);
                 mark.uv = Some([0., 0., 0.25, 0.25]);
             }
-            slots.emit(self, mark)?;
+            slots.emit(mark)?;
         }
         let dust = (attributes >> 13) & 3;
         if dust != 0 && slots.available() > 0 {
             let sandy = dust == 1;
-            let size = 50. + (self.random() & 15) as f32;
+            let size = 50. + rng.sample(16);
             let (rgba, lifetime, fade) = if sandy {
                 ([60, 48, 34, 63], 61, -17. / 16.)
             } else {
@@ -48,11 +50,11 @@ impl GameWorld {
             cloud.position = position;
             cloud.uv = Some([0., 0.25, 0.25, 0.5]);
             cloud.velocity[2] = 0.1;
-            cloud.angular_velocity[2] = if self.effect_tick & 1 == 0 { -3. } else { 3. };
+            cloud.angular_velocity[2] = spin(self.effect_tick);
             cloud.size_delta = 1.;
             cloud.rgba = rgba;
             cloud.fade = Fade::Linear(fade);
-            slots.emit(self, cloud)?;
+            slots.emit(cloud)?;
         }
         let water = (attributes >> 17) & 3;
         if water == 2 {
@@ -63,13 +65,9 @@ impl GameWorld {
             drop.gravity = -0.98;
             drop.rgba = [50, 50, 63, 255];
             for _ in 0..droplets {
-                let rise = (self.random() & 3) as f32 + 7.;
-                drop.velocity = [
-                    (self.random() & 7) as f32 - 3.,
-                    (self.random() & 7) as f32 - 3.,
-                    rise,
-                ];
-                slots.emit(self, drop.clone())?;
+                let rise = rng.sample(4) + 7.;
+                drop.velocity = [rng.sample(8) - 3., rng.sample(8) - 3., rise];
+                slots.emit(drop.clone())?;
             }
         }
         if matches!(water, 1 | 2) && slots.available() > 0 {
@@ -77,7 +75,7 @@ impl GameWorld {
             ripple.size = 20.;
             ripple.growth = 1.6;
             ripple.alpha = 224.;
-            self.emit_refraction_in(ripple, &mut slots)?;
+            slots.refract(ripple)?;
         }
         Ok(())
     }
@@ -110,15 +108,11 @@ mod tests {
             world
                 .emit_footstep(material << 13, [1., 2., 3.], [0.; 3])
                 .unwrap();
-            assert_eq!(
-                world
-                    .billboards
-                    .values()
-                    .map(|p| p.rgba)
-                    .collect::<Vec<_>>(),
-                colors
+            let particles = world.effects.billboards.values();
+            symphonia_script::observe!(format_args!("material {material}");
+                particles.map(|p| p.rgba).collect::<Vec<_>>() => colors;
+                world.effects.refractions.len() => ripples;
             );
-            assert_eq!(world.refractions.len(), ripples);
         }
     }
 }

@@ -2,10 +2,7 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackOrigin, HitShape, ProjectileScatter, ProjectileShot};
-use resonance_content::{
-    action::TechniqueTrack as Attack,
-    battle_martial::{BurstProjectile, ContactBurst, Launch, Shockwave, Shots},
-};
+use resonance_content::battle_martial::{BurstProjectile, Callbacks, Launch, Shockwave, Shots};
 use std::sync::Arc;
 
 impl Resources<'_> {
@@ -31,12 +28,12 @@ impl Resources<'_> {
 
     pub(super) fn shot_events(
         &mut self,
-        source: &Attack,
+        source: &Callbacks,
         shots: Shots,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
         let mut projectile = |member: u16, rule: u8, burst| {
-            let mut row = self.projectiles.member(member)?.clone();
+            let mut row = self.rules.projectiles.member(member)?.clone();
             let hit = source
                 .callback_hits
                 .get(&rule)
@@ -131,7 +128,18 @@ impl Resources<'_> {
         Ok(())
     }
 
-    pub(in crate::battle) fn contact_burst(&mut self, burst: &ContactBurst) -> Result<AttackEvent> {
+    pub(in crate::battle) fn contact_burst(
+        &mut self,
+        source: &Callbacks,
+        events: &mut Vec<(u16, AttackEvent)>,
+    ) -> Result<()> {
+        let Some(burst) = &source.contact_burst else {
+            return Ok(());
+        };
+        let release = source
+            .launches
+            .first()
+            .context("missing contact burst release")?;
         let definition = match burst.projectile {
             BurstProjectile::Cylinder {
                 lifetime,
@@ -145,18 +153,22 @@ impl Resources<'_> {
                 [radius, height],
             )?),
             BurstProjectile::Resident { member, birth } => {
-                let mut row = self.projectiles.member(member)?.clone();
+                let mut row = self.rules.projectiles.member(member)?.clone();
                 row.contact.bypass_guard = false;
                 row.bindings.birth_effect.member = birth;
                 self.martial_projectile(&row, &burst.hit, None, None)?
             }
         };
-        Ok(AttackEvent::ContactBurst {
-            definition,
-            appearance: burst
-                .effect
-                .map(|effect| self.prepared.effect_member(&self.techniques, effect))
-                .transpose()?,
-        })
+        events.push((
+            release.at,
+            AttackEvent::ContactBurst {
+                definition,
+                appearance: burst
+                    .effect
+                    .map(|effect| self.prepared.effect_member(&self.techniques, effect))
+                    .transpose()?,
+            },
+        ));
+        Ok(())
     }
 }

@@ -33,14 +33,14 @@ impl<'a> Host<'a> {
 }
 
 menu_reads! {
-    service::summary() => |h, t| {
-        let (kind, count, name) = match h.service_view()? {
+    service::summary() => |service = service_view(), t| {
+        let (kind, count, name) = match service {
             ServiceView::Shop(s, _) => {
-                let name = s.resources.data.shop_text(&s.id).script()?;
+                let name = s.resources.session.rules.shop_text(&s.id).script()?;
                 (0, s.rows.len(), t.insert(name)?)
             }
             ServiceView::Crafting(c, _) => {
-                let vendor = c.resources.data.crafting.vendors.get(&c.vendor)
+                let vendor = c.resources.session.rules.crafting.vendors.get(&c.vendor)
                     .ok_or("crafting vendor is not prepared")?;
                 (1, c.recipes().len(), t.insert(&vendor.name)?)
             }
@@ -65,9 +65,9 @@ menu_api! {
         // A vendor consumes its repeat sample when the task yields,
         // even if there is no trade to commit. Tables have their own orders.
         if h.pass != Pass::Layout && !matches!(service, ServiceView::Casino(_))
-            && matches!(h.menu.scripts.field_request, Request::Idle)
+            && matches!(h.effects.order, Request::Idle)
         {
-            h.menu.scripts.field_request = Request::Sampled;
+            h.effects.order = Request::Sampled;
         }
     } -> Directions {
         left: Bool = directions[0],

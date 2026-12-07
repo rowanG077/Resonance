@@ -1,14 +1,8 @@
 //! Stock battle trace captured before unifying the command and editor runtimes.
 //! Replay physical and shared inputs through the lifecycle, without injected orders.
-use super::test_support::{
-    Scenario, edge, fixture_with_effect, native_item_id, native_item_with_id, native_session,
-};
-use super::*;
-use crate::{
-    battle::command::{self, Event, Input, View},
-    menu::{MenuAction, Page, script::test_controller},
-};
-use resonance_battle::{ControllerPort, item};
+use super::{test_support::*, *};
+use crate::menu::script::test_controller;
+use resonance_battle::item;
 
 #[test]
 fn stock_battle_menu_replay() -> Result<()> {
@@ -35,7 +29,7 @@ fn stock_battle_menu_replay() -> Result<()> {
         tick += 1;
         let (frame, events) = f.command(input)?;
         let ui = || &f.candidate.command_script().unwrap().ui;
-        let view = match f.lifecycle.command_frame().map(|v| v.view) {
+        let view = match f.lifecycle.commands().frame().map(|v| v.view) {
             None => Closed,
             Some(View::Strip) => Strip(ui().get("menu::battle_state::selected", 0)),
             Some(View::Editor(Page::Tech)) => Tech(f.ui_value("menu::tech_state::focus")),
@@ -44,14 +38,14 @@ fn stock_battle_menu_replay() -> Result<()> {
                 Strategy(f.ui_value("menu::strategy_state::view.fade"))
             }
             Some(View::Editor(Page::Equip)) => Equip(f.ui_value("menu::equip_state::fade")),
-            Some(View::Inventory(list)) => {
-                assert_eq!(list.rows.len(), 1);
-                assert!(list.rows[0].battle_supported);
-                assert_eq!((list.rows[0].id, list.rows[0].count), (lens_id, 2));
+            Some(View::Inventory(list, _)) => {
+                assert_eq!(list.len(), 1);
+                assert!(list[0].battle_supported);
+                assert_eq!((list[0].id, list[0].count), (lens_id, 2));
                 Inventory(ui().get("menu::items_state::page_fade", -1))
             }
-            Some(View::User(_)) => User(ui().get("menu::battle_state::actor", 0)),
-            Some(View::Enemy { target }) => Target(target.index()),
+            Some(View::User(..)) => User(ui().get("menu::battle_state::actor", 0)),
+            Some(View::Enemy { target, .. }) => Target(target.index()),
             other => anyhow::bail!("unexpected view on tick {tick}: {other:?}"),
         };
         assert_eq!(
@@ -126,13 +120,12 @@ fn stock_battle_menu_replay() -> Result<()> {
     let enemy = &f.candidate.setup.enemies[1];
     let monster = enemy.reward.monster.clone();
     let queued = item::Release {
-        user: f.candidate.setup.actors[1].0,
+        user: f.actor_id(1),
         target: enemy.actor,
         item: lens_id,
     };
     for _ in 0..20 {
-        assert_eq!(f.battle.pending_item(), Some(queued));
-        assert_eq!(f.candidate.party.items[&lens], 2);
+        observe!(f.battle.pending_item() => Some(queued), f.candidate.party.items[&lens] => 2);
         let (frame, events) = f.command(idle)?;
         assert!(!frame.clock.paused() && events.is_empty());
     }
@@ -159,7 +152,7 @@ fn open_items(effect: item::Effect, from: &str, to: &str) -> Result<Scenario> {
 }
 
 fn choose_item(f: &mut Scenario) -> Result<()> {
-    assert!(matches!(f.view(), View::Inventory(_)));
+    assert!(matches!(f.view(), View::Inventory(..)));
     f.idle(10)?;
     let mut input = Input::shared(MenuAction::Confirm);
     input.controller = ControllerPort::Two;
@@ -173,13 +166,20 @@ fn the_same_item_row_can_require_an_ally_or_queue_immediately() -> Result<()> {
     let item = native_item_id(native_session(), 37)?;
     let idle = Input::default();
     let accept = Input::confirm();
-    for effect in [Effect::Recover { hp: 20, tp: 0 }, Effect::Hourglass] {
+    for effect in [
+        Effect::Recover {
+            hp: 20,
+            tp: 0,
+            party: false,
+        },
+        Effect::Hourglass,
+    ] {
         let mut f = open_items(effect, "", "")?;
         let user = f.leader();
         f.command(accept)?;
         choose_item(&mut f)?;
-        let target = if matches!(effect, Effect::Recover { .. }) {
-            assert!(matches!(f.view(), View::Ally(_)));
+        let target = if matches!(effect, Effect::Recover { party: false, .. }) {
+            assert!(matches!(f.view(), View::Ally(..)));
             assert!(f.battle.pending_item().is_none());
             let mut back = idle;
             back.cancel_y = edge();
@@ -187,16 +187,15 @@ fn the_same_item_row_can_require_an_ally_or_queue_immediately() -> Result<()> {
             choose_item(&mut f)?;
             f.command(pick_next())?;
             f.command(accept)?;
-            f.candidate.setup.actors[1].0
+            f.actor_id(1)
         } else {
             user
         };
-        assert_eq!(
-            f.battle.pending_item(),
-            Some(item::Release { user, target, item })
+        observe!("committed item choice";
+            f.battle.pending_item() => Some(item::Release { user, target, item });
+            f.lifecycle.commands().frame().is_none();
+            f.lifecycle.take_menu_failure().is_none();
         );
-        assert!(f.lifecycle.command_frame().is_none());
-        assert!(f.lifecycle.take_menu_failure().is_none());
     }
     Ok(())
 }
@@ -212,30 +211,33 @@ fn script_can_choose_inventory_before_user_and_still_needs_live_stock() -> Resul
     let (lens, item) = native_item_with_id(native_session(), 37)?;
     let accept = Input::confirm();
     choose_item(&mut f)?;
-    assert!(matches!(f.view(), View::User(_)));
+    assert!(matches!(f.view(), View::User(..)));
     assert!(f.battle.pending_item().is_none());
     f.command(pick_next())?;
     assert_eq!(f.command(accept)?.1, [Cue(2)]);
     assert!(matches!(f.view(), View::Enemy { .. }));
     assert_eq!(f.command(Input::step(1))?.1, [Cue(108)]);
-    let user = f.candidate.setup.actors[1].0;
+    let user = f.actor_id(1);
     let target = f.candidate.setup.enemies[1].actor;
-    assert_eq!(f.view(), View::Enemy { target });
+    assert_eq!(
+        f.view(),
+        View::Enemy {
+            target,
+            draft: command::Draft { user, item }
+        }
+    );
 
     // A validated draft cannot reserve an item after its stack disappears.
     f.candidate.party.items.remove(&lens);
-    assert_eq!(f.command(accept)?.1, [Cue(4)]);
-    assert!(f.battle.pending_item().is_none());
+    observe!(f.command(accept)?.1 => [Cue(4)], f.battle.pending_item().is_none());
     f.candidate.party.items.insert(lens.clone(), 2);
-    assert_eq!(f.command(accept)?.1, [Cue(2), VoiceStreamsPaused(false)]);
-    assert_eq!(
-        f.battle.pending_item(),
-        Some(item::Release { user, target, item })
+    observe!("restored Lens stack";
+        f.command(accept)?.1 => [Cue(2), VoiceStreamsPaused(false)];
+        f.battle.pending_item() => Some(item::Release { user, target, item });
+        f.candidate.party.items[&lens] => 2;
     );
-    assert_eq!(f.candidate.party.items[&lens], 2);
     f.idle(20)?;
-    assert_eq!(f.candidate.party.items[&lens], 1);
-    assert!(f.battle.item_cooldown() > 0);
+    observe!(f.candidate.party.items[&lens] => 1, f.battle.item_cooldown() > 0);
     f.command(Input::open())?;
     assert_eq!(f.command(accept)?.1, [Cue(4)]);
     assert_eq!(f.view(), View::Strip);
@@ -253,7 +255,7 @@ fn requesting_a_target_without_an_item_cannot_queue_or_leave_the_picker() -> Res
     )?;
     let (_, cues) = f.command(Input::confirm())?;
     assert_eq!(cues, [Event::Cue(4)]);
-    assert!(matches!(f.view(), View::User(_)));
+    assert!(matches!(f.view(), View::User(..)));
     assert!(f.battle.pending_item().is_none());
     f.command(Input::cancel())?;
     assert_eq!(f.view(), View::Strip);

@@ -4,7 +4,10 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{
+            AtomicBool, AtomicU64,
+            Ordering::{Acquire, Release},
+        },
     },
 };
 pub struct Pcm {
@@ -13,7 +16,6 @@ pub struct Pcm {
     consumed: AtomicU64,
     finished: AtomicBool,
     underruns: AtomicU64,
-    capacity: u64,
     rate: super::SampleRate,
 }
 impl Default for Pcm {
@@ -29,21 +31,20 @@ impl Pcm {
             consumed: AtomicU64::new(0),
             finished: AtomicBool::new(false),
             underruns: AtomicU64::new(0),
-            capacity: u64::from(rate) / 2,
             rate: super::SampleRate::new(rate).expect("nonzero PCM sample rate"),
         }
     }
     pub fn buffered(&self) -> u64 {
         self.decoded
-            .load(Ordering::Acquire)
-            .saturating_sub(self.consumed.load(Ordering::Acquire))
+            .load(Acquire)
+            .saturating_sub(self.consumed.load(Acquire))
     }
     pub fn needs_data(&self) -> bool {
-        self.buffered() < self.capacity
+        self.buffered() < u64::from(self.rate.get()) / 2
     }
     pub fn push(&self, start: u64, samples: Vec<f32>) -> Result<()> {
         ensure!(
-            start == self.decoded.load(Ordering::Acquire),
+            start == self.decoded.load(Acquire),
             "discontinuous decoded audio"
         );
         ensure!(
@@ -54,23 +55,22 @@ impl Pcm {
         let frames = samples.len() as u64 / 2;
         let mut chunks = self.chunks.lock().expect("PCM queue poisoned");
         chunks.push_back(samples);
-        self.decoded.fetch_add(frames, Ordering::Release);
+        self.decoded.fetch_add(frames, Release);
         Ok(())
     }
     pub fn finish(&self) {
-        self.finished.store(true, Ordering::Release);
+        self.finished.store(true, Release);
     }
     pub fn finished(&self) -> bool {
-        self.finished.load(Ordering::Acquire)
+        self.finished.load(Acquire)
     }
     pub fn underruns(&self) -> u64 {
-        self.underruns.load(Ordering::Acquire)
+        self.underruns.load(Acquire)
     }
     pub fn source(self: &Arc<Self>, mono: bool, gain: f32) -> PcmSource {
         PcmSource {
             buffer: self.clone(),
             chunk: Vec::new().into_iter(),
-            right: None,
             mono,
             gain,
             buffering: false,
@@ -80,18 +80,13 @@ impl Pcm {
 pub struct PcmSource {
     buffer: Arc<Pcm>,
     chunk: std::vec::IntoIter<f32>,
-    right: Option<f32>,
     mono: bool,
     gain: f32,
     buffering: bool,
 }
 impl Iterator for PcmSource {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        if let Some(right) = self.right.take() {
-            self.buffer.consumed.fetch_add(1, Ordering::Release);
-            return Some(right);
-        }
+    type Item = [f32; 2];
+    fn next(&mut self) -> Option<Self::Item> {
         // Refill the lookahead before resuming, so repeated mixer polls or
         // tiny producer chunks do not turn a single stall into rapid gaps.
         // EOF releases a short final tail without requiring a full buffer.
@@ -100,36 +95,29 @@ impl Iterator for PcmSource {
         }
         if self.chunk.len() == 0 {
             let mut chunks = self.buffer.chunks.lock().expect("PCM queue poisoned");
-            if let Some(chunk) = chunks.pop_front() {
-                self.chunk = chunk.into_iter();
-            } else if self.buffer.finished() {
-                self.buffering = false;
-                return None;
-            } else {
-                if !self.buffering {
-                    self.buffer.underruns.fetch_add(1, Ordering::Release);
+            let Some(chunk) = chunks.pop_front() else {
+                let pending = !self.buffer.finished();
+                if pending && !self.buffering {
+                    self.buffer.underruns.fetch_add(1, Release);
                 }
-                self.buffering = true;
+                self.buffering = pending;
                 return None;
-            }
+            };
+            self.chunk = chunk.into_iter();
         }
         self.buffering = false;
         let left = self.chunk.next()?;
         let right = self.chunk.next().expect("incomplete decoded stereo frame");
-        let (left, right) = if self.mono {
-            let value = (left + right) * 0.5;
-            (value, value)
+        let [left, right] = if self.mono {
+            [(left + right) * 0.5; 2]
         } else {
-            (left, right)
+            [left, right]
         };
-        self.right = Some(right * self.gain);
-        Some(left * self.gain)
+        self.buffer.consumed.fetch_add(1, Release);
+        Some([left * self.gain, right * self.gain])
     }
 }
 impl super::Source for PcmSource {
-    fn channels(&self) -> super::ChannelCount {
-        super::ChannelCount::new(2).expect("stereo")
-    }
     fn sample_rate(&self) -> super::SampleRate {
         self.buffer.rate
     }

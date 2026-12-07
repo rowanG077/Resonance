@@ -24,11 +24,9 @@ impl Script {
                 u16::try_from(words.len()).context("normalized script exceeds PC range")?,
             );
             if let Some(replacement) = replacements.get(&(pc as u32)) {
-                let instruction = &analysis.instructions[&(pc as u32)];
-                ensure!(
+                native!(instruction = &analysis.instructions[&(pc as u32)] =>
                     matches!(instruction.encoding.control, Control::Fallthrough),
-                    "cannot replace a branch instruction"
-                );
+                    "cannot replace a branch instruction");
                 words.extend_from_slice(replacement);
                 pc = instruction.end_pc() as usize;
             } else {

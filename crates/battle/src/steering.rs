@@ -5,7 +5,8 @@ use crate::{
     PreparedBattle, Side,
     distance::{self, planar_delta, planar_direction, planar_gap},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use resonance_content::requirements;
 
 mod recovery_position;
 mod recovery_return;
@@ -81,7 +82,7 @@ impl Battle {
         target: ActorId,
     ) -> Result<()> {
         let side = approach_side(self.actor(owner)?, self.actor(target)?.position);
-        let actor = &mut self.actors[owner.index()];
+        let actor = &mut self.actors[owner];
         if actor.control != Enemy {
             actor.movement.steering.home = actor.position;
         }
@@ -106,10 +107,7 @@ impl Battle {
         target: Option<ActorId>,
     ) -> Result<[f32; 3]> {
         let actor = self.actor(owner)?;
-        ensure!(
-            destination.iter().all(|v| v.is_finite()),
-            "invalid steering destination"
-        );
+        requirements!("invalid steering destination" => destination.iter().all(|v| v.is_finite()));
         Ok(if actor.control == Manual {
             destination
         } else {
@@ -127,7 +125,7 @@ impl Battle {
         target: Option<ActorId>,
         returning: bool,
     ) -> [f32; 3] {
-        let actor = &self.actors[owner.index()];
+        let actor = &self.actors[owner];
         let visits = if returning {
             self.actors.len()
         } else {
@@ -147,7 +145,7 @@ impl Battle {
             let normal = [-direction[2], 0., direction[0]];
             let detour = |side: Option<Side>| {
                 self.actor_ids().find_map(|id| {
-                    let other = &self.actors[id.index()];
+                    let other = &self.actors[id];
                     if id == owner
                         || Some(id) == target
                         || side.is_some_and(|s| {
@@ -228,7 +226,7 @@ impl Battle {
         if target.index() == index || leader.index() != index {
             return target.index() == index;
         }
-        let position = self.actors[target.index()].position;
+        let position = self.actors[target].position;
         let direction = distance::normalize(planar_delta(position, actor.position));
         let line_distance = actor.position[0] * direction[2] - actor.position[2] * direction[0];
         line_distance.abs() < ARENA_TARGET_LINE_LIMIT

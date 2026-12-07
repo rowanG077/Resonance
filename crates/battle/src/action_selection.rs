@@ -4,22 +4,23 @@ use crate::technique_command::{
     RegalArteFamily::{Aerial, AntiAir, Ground},
     TechniqueCapabilities,
 };
-use crate::{ActionKey, Actor};
+use crate::{ActionKey, ActionRequest, Actor, Cue};
 use crate::{ActorId, Battle, PreparedTechnique, Rejection};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ComboTraits {
-    pub sky_combo: bool,
-    /// Allows compatible techniques while airborne.
-    pub aerial_arte: bool,
-    pub ability_plus: bool,
-    pub super_chain: bool,
-    pub flash: bool,
-    pub counter_combo: bool,
-    pub jump_combo: bool,
-    pub landing: bool,
-    pub super_blast: bool,
-    pub combo_force: bool,
+ex_traits! {
+    pub struct ComboTraits {
+        pub sky_combo: bool = SKY_COMBO,
+        /// Allows compatible techniques while airborne.
+        pub aerial_arte: bool = AERIAL_ARTE | AERIAL_ARTE_COMPOUND,
+        pub ability_plus: bool = ABILITY_PLUS,
+        pub super_chain: bool = SUPER_CHAIN,
+        pub flash: bool = FLASH,
+        pub counter_combo: bool = COUNTER_COMBO,
+        pub jump_combo: bool = JUMP_COMBO,
+        pub landing: bool = LANDING,
+        pub super_blast: bool = SUPER_BLAST,
+        pub combo_force: bool = COMBO_FORCE,
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -197,8 +198,8 @@ impl PreparedTechnique {
 impl Battle {
     /// Normal Guard protects the newly admitted normal attack.
     pub(crate) fn apply_normal_guard(&mut self, actor: ActorId, duration: u16) {
-        let chained = self.runtime[actor.index()].combo.normal_links != 0;
-        let actor = &mut self.actors[actor.index()];
+        let chained = self.runtime[actor].combo.normal_links != 0;
+        let actor = &mut self.actors[actor];
         if actor.side == crate::Side::Party && !chained && actor.equipment.normal_guard {
             actor.reaction.protection.armor(u32::from(duration));
         }
@@ -208,7 +209,7 @@ impl Battle {
         if let Some(row) = self.prepared.technique(actor, action) {
             return self.selection_technique(actor, *row).player_range;
         }
-        self.prepared.actor_setup[actor.index()]
+        self.prepared.actor_setup[actor]
             .control
             .as_ref()
             .zip(self.prepared.actions.get(action).and_then(|row| row.normal))
@@ -220,7 +221,7 @@ impl Battle {
 
     pub(crate) fn combo_technique(&self, actor: ActorId) -> Option<&PreparedTechnique> {
         self.prepared
-            .technique(actor, self.runtime[actor.index()].combo.last?)
+            .technique(actor, self.runtime[actor].combo.last?)
     }
 
     pub(crate) fn action_family_available(&self, actor: ActorId, action: ActionKey) -> bool {
@@ -238,10 +239,9 @@ impl Battle {
         actor: ActorId,
         row: PreparedTechnique,
     ) -> bool {
-        let i = actor.index();
-        self.runtime[i]
+        self.runtime[actor]
             .combo
-            .admits(row, self.actors[i].equipment.combo_traits)
+            .admits(row, self.actors[actor].equipment.combo_traits)
     }
 
     pub(crate) fn player_arte_height_allows(
@@ -269,7 +269,7 @@ impl Battle {
         grounded: bool,
         aerial: bool,
     ) -> bool {
-        let traits = self.actors[actor.index()].equipment.combo_traits;
+        let traits = self.actors[actor].equipment.combo_traits;
         match capabilities.regal_family {
             Some(Ground | AntiAir) => grounded,
             Some(Aerial) => aerial,
@@ -282,20 +282,11 @@ impl Battle {
         actor: ActorId,
         capabilities: TechniqueCapabilities,
     ) -> bool {
-        let airborne = self.actors[actor.index()].airborne();
+        let airborne = self.actors[actor].airborne();
         self.arte_posture_allows(actor, capabilities, !airborne, airborne)
     }
 
     pub(crate) fn chain_descriptor_available(
-        &self,
-        actor: ActorId,
-        action: ActionKey,
-        selection: Option<ActionKey>,
-    ) -> bool {
-        self.chain_descriptor_available_at(actor, action, self.random, selection)
-    }
-
-    pub(crate) fn chain_descriptor_available_at(
         &self,
         actor: ActorId,
         action: ActionKey,
@@ -335,15 +326,29 @@ impl Battle {
     }
 
     pub(crate) fn chain_count_available(&self, actor: ActorId, count: u8) -> bool {
-        self.prepared.actor_setup[actor.index()]
+        self.prepared.actor_setup[actor]
             .arte_chain_limit
             .is_none_or(|limit| count < limit)
-            || self.actors[actor.index()]
-                .equipment
-                .combo_traits
-                .super_blast
+            || self.actors[actor].equipment.combo_traits.super_blast
     }
 
+    /// Shared by direct admission and policy queries that already paid the
+    /// learning and readiness checks while enumerating prepared commands.
+    pub(crate) fn technique_posture_allows(
+        &self,
+        actor: ActorId,
+        command: PreparedTechnique,
+        dive: bool,
+        approach: Option<ActionKey>,
+    ) -> bool {
+        (dive || self.aerial_arte_available(actor, command.capabilities))
+            && self.technique_family_available(
+                actor,
+                self.combo_descriptor(actor, command, self.random, approach),
+            )
+    }
+
+    /// Only callers starting movement need to resolve the selected action's reach.
     pub(crate) fn action_candidate(
         &self,
         actor: ActorId,
@@ -357,70 +362,233 @@ impl Battle {
         &self,
         actor: ActorId,
         action: ActionKey,
-        mut range: [f32; 2],
-        jump_before_attack: bool,
+        range: [f32; 2],
+        dive: bool,
         approach: Option<ActionKey>,
     ) -> Result<ActionCandidate, Rejection> {
-        let owner = &self.actors[actor.index()];
-        let definition = self
-            .prepared
-            .actions
-            .get(action)
-            .ok_or(Rejection::Unavailable)?;
-        let normal = definition.normal;
+        let owner = &self.actors[actor];
+        let range = match self.action_admission(actor, action, dive, approach)? {
+            Some(row) if row.action != action => {
+                // Keep the command for combo and queue checks, but use the finisher's reach and price.
+                let auto = owner.control == crate::Control::Auto
+                    && self.pending_technique(actor) != Some(action);
+                row.approach_reach(owner, auto)
+            }
+            Some(row) => self
+                .selection_technique(actor, row)
+                .adjusted_range(owner, range),
+            None if self.prepared.actions[action].normal.is_some() => owner.weapon_range(range),
+            None => range,
+        };
+        Ok(ActionCandidate { action, range })
+    }
+
+    /// Check the live posture, combo, learning and TP rules without committing
+    /// the action or consuming the lucky-attack roll. Return the effective
+    /// technique, or None for a normal attack or other unbound action.
+    pub(crate) fn action_admission(
+        &self,
+        actor: ActorId,
+        action: ActionKey,
+        dive: bool,
+        approach: Option<ActionKey>,
+    ) -> Result<Option<PreparedTechnique>, Rejection> {
+        use Rejection::{InsufficientTp, Unavailable};
+        let owner = &self.actors[actor];
+        let definition = self.prepared.actions.get(action).ok_or(Unavailable)?;
         // Over Limit can expire while the enemy approaches its target.
         if !self.enemy_action_available(actor, action) {
+            return Err(Unavailable);
+        }
+        let Some(&command) = self.prepared.technique(actor, action) else {
+            if definition.normal == Some(crate::NormalAttack::Rising) && owner.heavy()
+                || !owner.overlimit.is_active() && self.prepared.is_spirit_summon(action)
+            {
+                return Err(Unavailable);
+            }
+            return (u32::from(owner.tp) >= self.action_quote(actor, action))
+                .then_some(None)
+                .ok_or(InsufficientTp);
+        };
+        if !self.technique_posture_allows(actor, command, dive, approach) {
+            return Err(Unavailable);
+        }
+        if self.prepared.special_guard(actor) == Some(action)
+            && (!self.special_guard_learned(actor, action)
+                || approach.is_some() && !self.action_family_available(actor, action)
+                || !owner.conditions.arte_queue_allowed()
+                || owner.airborne())
+        {
+            return Err(Unavailable);
+        }
+        // Keep the confirmed follow-up sampled before movement. Auto picks the first.
+        if command.is_martial_finisher()
+            && self.follow_up_if(actor, |next| {
+                owner.control == crate::Control::Auto || approach == Some(next)
+            }) == Some(action)
+        {
+            return Ok(Some(command));
+        }
+        if !self.learned(actor, &command) {
+            return Err(Unavailable);
+        }
+        let selected = self.technique_readiness_for(actor, command, approach)?;
+        let effective = if selected == action {
+            command
+        } else {
+            *self
+                .prepared
+                .technique(actor, selected)
+                .ok_or(Unavailable)?
+        };
+        Ok(Some(effective))
+    }
+
+    pub(crate) fn technique_readiness(
+        &self,
+        actor: ActorId,
+        action: ActionKey,
+    ) -> Result<ActionKey, Rejection> {
+        let row = self
+            .learned_technique(actor, action)
+            .ok_or(Rejection::Unavailable)?;
+        self.technique_readiness_for(actor, row, None)
+    }
+
+    pub(crate) fn technique_readiness_for(
+        &self,
+        actor: ActorId,
+        technique: PreparedTechnique,
+        approach: Option<ActionKey>,
+    ) -> Result<ActionKey, Rejection> {
+        let owner = &self.actors[actor];
+        let action = technique.action;
+        if !owner.conditions.arte_queue_allowed()
+            || !self
+                .prepared
+                .meets_activation_requirements(owner, technique)
+        {
             return Err(Rejection::Unavailable);
         }
-        if let Some(command) = self.prepared.technique(actor, action) {
-            if (!jump_before_attack && !self.aerial_arte_available(actor, command.capabilities))
-                || !self.technique_family_available(
-                    actor,
-                    self.combo_descriptor(actor, *command, self.random, approach),
-                )
-                || (self.prepared.special_guard(actor) == Some(action)
-                    && !self.special_guard_admission_allowed(actor, action))
-            {
-                return Err(Rejection::Unavailable);
-            }
-            // Keep the confirmed follow-up sampled before movement. Auto picks the first.
-            let selected = if command.is_martial_finisher()
-                && self.follow_up_if(actor, |next| {
-                    owner.control == crate::Control::Auto || approach == Some(next)
-                }) == Some(action)
-            {
-                action
-            } else {
-                self.check_technique_selection(actor, action, approach)?
-            };
-            range = if selected == action {
-                self.selection_technique(actor, *command)
-                    .adjusted_range(owner, range)
-            } else {
-                // Keep the learned command for combo and queue checks. Approach
-                // using the same finisher that supplied the TP quote.
-                let finisher = self
-                    .prepared
-                    .technique(actor, selected)
-                    .ok_or(Rejection::Unavailable)?;
-                let autonomous = owner.control == crate::Control::Auto
-                    && self.pending_technique(actor) != Some(action);
-                finisher.approach_reach(owner, autonomous)
-            };
-        } else {
-            if (normal == Some(crate::NormalAttack::Rising) && owner.heavy())
-                || (!owner.overlimit.is_active() && self.prepared.is_spirit_summon(action))
-            {
-                return Err(Rejection::Unavailable);
-            }
-            if u32::from(owner.tp) < self.action_quote(actor, action) {
-                return Err(Rejection::InsufficientTp);
-            }
-            if normal.is_some() {
-                range = owner.weapon_range(range);
-            }
+        // Include elemental substitutions and replacements chosen on approach
+        // when checking whether a finisher must wait for the camera.
+        if self.martial_finisher_blocked()
+            && (self
+                .combo_descriptor(actor, technique, self.random, approach)
+                .is_martial_finisher()
+                || approach.is_some_and(|chosen| chosen != action))
+        {
+            return Err(Rejection::Busy);
         }
-        Ok(ActionCandidate { action, range })
+        let selected = if let Some(selected) = approach {
+            if selected != action && self.used_finishers.contains(&(actor, selected)) {
+                return Err(Rejection::Unavailable);
+            }
+            selected
+        } else {
+            self.attack_finisher(actor, action).unwrap_or(action)
+        };
+        if u32::from(owner.tp) < self.action_quote(actor, selected) {
+            return Err(Rejection::InsufficientTp);
+        }
+        Ok(selected)
+    }
+
+    /// A guard needs an explicit learning record even for automatic control.
+    pub(crate) fn learned_guard(&self, actor: ActorId) -> Option<PreparedTechnique> {
+        let row = *self.prepared.special_guard_technique(actor)?;
+        (self.technique_is_current(actor, row.catalogue) == Some(true)).then_some(row)
+    }
+
+    pub(crate) fn special_guard_learned(&self, actor: ActorId, action: ActionKey) -> bool {
+        self.learned_guard(actor)
+            .is_some_and(|row| row.action == action)
+    }
+
+    pub(crate) fn is_form_finisher(&self, actor: ActorId, key: ActionKey) -> bool {
+        let setup = &self.prepared.actor_setup[actor];
+        setup.battle_form
+            && setup.martial_finishers.iter().any(|rule| {
+                rule.output == key
+                    && matches!(
+                        rule.trigger,
+                        crate::MartialTrigger::Replace(_) | crate::MartialTrigger::FollowUp { .. }
+                    )
+            })
+    }
+
+    pub(crate) fn action_rejection(
+        &self,
+        request: ActionRequest,
+    ) -> anyhow::Result<Option<Rejection>> {
+        self.action_rejection_inner(request, None, false)
+    }
+
+    /// Approaches and buffered links can retain a selection made before movement.
+    pub(crate) fn action_rejection_inner(
+        &self,
+        request: ActionRequest,
+        approach: Option<ActionKey>,
+        escape_jump: bool,
+    ) -> anyhow::Result<Option<Rejection>> {
+        use crate::state::ActorTask::*;
+        let ActionRequest { actor, action, .. } = request;
+        let owner = self.actor(actor)?;
+        let task = self.runtime[actor].task();
+        let busy = match task {
+            None | EnteringGuard => {
+                task.activity(owner) == crate::Activity::Guarding
+                    && self.prepared.special_guard(actor) != Some(action)
+            }
+            Approach(_) | Returning(_) | Escaping | Mobility(_) | Taunt { .. } => false,
+            _ => true,
+        };
+        Ok(if self.terminal.result.is_some() && !escape_jump {
+            Some(Rejection::BattleEnding)
+        } else if owner.availability == crate::ActorAvailability::Petrified {
+            Some(Rejection::Petrified)
+        } else if !owner.available() {
+            Some(Rejection::Defeated)
+        } else if self.phase() == crate::BattlePhase::Entry
+            || busy
+            || self.unison.owns_commands(actor)
+            || self.action_scene_blocks(actor)
+            || owner.time_stop != 0
+            || self.clock.paused()
+        {
+            Some(Rejection::Busy)
+        } else {
+            self.action_admission(actor, action, false, approach).err()
+        })
+    }
+
+    pub(crate) fn start_actor_command(
+        &mut self,
+        request: ActionRequest,
+        cues: &mut Vec<Cue>,
+    ) -> anyhow::Result<bool> {
+        self.start_actor_command_with_selection(request, None, cues)
+    }
+
+    pub(crate) fn start_actor_command_with_selection(
+        &mut self,
+        request: ActionRequest,
+        selection: Option<ActionKey>,
+        cues: &mut Vec<Cue>,
+    ) -> anyhow::Result<bool> {
+        if let Some(reason) = self.action_rejection_inner(request, selection, false)? {
+            cues.push(Cue::Rejected {
+                actor: request.actor,
+                reason,
+            });
+            return Ok(false);
+        }
+        let finisher = match selection {
+            Some(selected) => (selected != request.action).then_some(selected),
+            None => self.attack_finisher(request.actor, request.action),
+        };
+        self.start_selected_action(request, finisher, cues)?;
+        Ok(true)
     }
 }
 

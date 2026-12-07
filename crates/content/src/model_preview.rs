@@ -1,10 +1,11 @@
 //! Converted catalogue models shared by item viewers.
 use crate::ScenePart;
+use anyhow::{Context, Result, ensure};
 
 pub type Key = crate::resources::Key<ModelPreview>;
 impl crate::resources::Resource for ModelPreview {
     resource_paths!("preview_model", "models/previews", "model.jsonc");
-    fn validate(&self) -> anyhow::Result<()> {
+    fn validate(&self) -> Result<()> {
         self.validate_definition()
     }
 }
@@ -14,7 +15,7 @@ pub struct ModelPreview {
     #[initial(1.0)]
     pub scale: f32,
     pub elevation: f32,
-    #[serde(flatten, with = "crate::model_parts")]
+    #[required]
     pub parts: Vec<PreviewPart>,
     /// Hide geometry on attachment anchors without hiding their children.
     pub hidden_geometry: Vec<String>,
@@ -44,7 +45,7 @@ fn zero_uv_offsets(offsets: &[[f32; 4]]) -> bool {
 }
 
 impl PreviewPart {
-    pub fn selected_clip(&self) -> anyhow::Result<Option<(usize, &crate::SceneClip)>> {
+    pub fn selected_clip(&self) -> Result<Option<(usize, &crate::SceneClip)>> {
         let Some(slot) = self.animation else {
             return Ok(None);
         };
@@ -56,8 +57,8 @@ impl PreviewPart {
             .filter(|(_, clip)| clip.resource_slot == slot);
         let selected = clips
             .next()
-            .ok_or_else(|| anyhow::anyhow!("preview animation slot {slot} is absent"))?;
-        anyhow::ensure!(
+            .with_context(|| format!("preview animation slot {slot} is absent"))?;
+        ensure!(
             clips.next().is_none(),
             "duplicate preview animation slot {slot}"
         );
@@ -67,26 +68,21 @@ impl PreviewPart {
 
 impl ModelPreview {
     /// Validate catalogue metadata without opening the model media.
-    pub fn validate_definition(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.scale.is_finite()
-                && self.scale > 0.
-                && self.elevation.is_finite()
-                && !self.parts.is_empty(),
-            "invalid model preview"
+    pub fn validate_definition(&self) -> Result<()> {
+        requirements!("invalid model preview" =>
+            self.scale.is_finite(), self.scale > 0., self.elevation.is_finite(),
+            !self.parts.is_empty()
         );
         for part in &self.parts {
             if let Some((_, clip)) = part.selected_clip()? {
-                anyhow::ensure!(
-                    clip.duration_seconds.is_finite() && clip.duration_seconds >= 0.,
-                    "invalid preview animation"
+                requirements!("invalid preview animation" =>
+                    clip.duration_seconds.is_finite(), clip.duration_seconds >= 0.
                 );
             }
             part.scene.validate_definition(|_| true)?;
-            anyhow::ensure!(
-                (part.uv_offsets.is_empty() || part.uv_offsets.len() == part.scene.materials.len())
-                    && part.uv_offsets.iter().flatten().all(|v| v.is_finite()),
-                "invalid preview part"
+            requirements!("invalid preview part" =>
+                (part.uv_offsets.is_empty() || part.uv_offsets.len() == part.scene.materials.len()),
+                part.uv_offsets.iter().flatten().all(|v| v.is_finite())
             );
         }
         if let Some(behavior) = &self.behavior {
@@ -96,78 +92,59 @@ impl ModelPreview {
     }
 
     /// Prepared models also validate bindings against their current GLB nodes.
-    pub fn validate(&self) -> anyhow::Result<()> {
+    pub fn validate(&self) -> Result<()> {
         self.validate_definition()?;
         let bones = &self.parts[0].scene.bone_names;
         for part in &self.parts {
             part.scene.validate_bindings()?;
-            anyhow::ensure!(
+            ensure!(
                 part.attached_to
                     .as_ref()
                     .is_none_or(|bone| bones.contains(bone)),
                 "invalid preview attachment"
             );
         }
-        anyhow::ensure!(
-            self.hidden_geometry.iter().all(|bone| bones.contains(bone)),
-            "invalid preview bones"
+        requirements!("invalid preview bones" =>
+            self.hidden_geometry.iter().all(|bone| bones.contains(bone))
         );
         Ok(())
     }
 }
 
 #[cfg(test)]
+pub(crate) fn fixture(bones: &[&str], parts: serde_json::Value) -> ModelPreview {
+    let mut model: ModelPreview =
+        serde_json::from_value(serde_json::json!({"parts":parts})).unwrap();
+    for part in &mut model.parts {
+        part.scene.bone_names = bones.iter().map(|name| String::from(*name)).collect();
+    }
+    model
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::tests::expect_failure;
+    use serde_json::json;
 
     #[test]
     fn preview_selects_resource_slots_without_pruning_shared_clips() {
-        let mut model = ModelPreview {
-            scale: 1.,
-            elevation: 0.,
-            hidden_geometry: vec![],
-            behavior: None,
-            parts: vec![PreviewPart {
-                animation: Some(19),
-                attached_to: None,
-                additive: false,
-                uv_offsets: vec![],
-                scene: ScenePart {
-                    resource: 0,
-                    mesh: "shared/model.glb".into(),
-                    textures: vec![],
-                    materials: vec![],
-                    appearance: None,
-                    translation: [0.; 3],
-                    clips: [4, 19, 2]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, resource_slot)| crate::SceneClip {
-                            joints: Default::default(),
-                            motion: "clips/test.glb".into(),
-                            resource_slot,
-                            duration_seconds: (index + 1) as f32,
-                            animation_resource: None,
-                            pose_chains: vec![format!("chain-{index}")],
-                        })
-                        .collect(),
-                    autoplay: false,
-                    reset_pose: false,
-                    texture_animations: vec![],
-                    prepared_motions: None,
-                    prepared_geometry: None,
-                    bone_names: vec!["root".into(), "cape".into(), "tail".into()],
-                    material_nodes: vec![],
-                    outline_color: None,
-                    secondary_motion: serde_json::from_value(serde_json::json!([
-                        {"name":"chain-0","joints":["root","cape"],"gravity":0,"damping":0},
-                        {"name":"chain-1","joints":["cape","tail"],"gravity":0,"damping":0},
-                        {"name":"chain-2","joints":["tail","root"],"gravity":0,"damping":0}
-                    ]))
-                    .unwrap(),
-                },
-            }],
-        };
+        let bones = ["root", "cape", "tail"];
+        let clips = [(4,1), (19,2), (2,3)].map(|(slot, seconds)| {
+            let chain = format!("chain-{}", seconds - 1);
+            json!({"resource_slot":slot, "motion":"clips/test.glb", "duration_seconds":seconds,"pose_chains":[chain]})
+        });
+        let chains = [0, 1, 2].map(|i| {
+            let joints = [bones[i], bones[(i + 1) % 3]]
+                .map(|node| json!({"node":node,"gravity":0,"damping":0}));
+            json!({"name":format!("chain-{i}"),"joints":joints})
+        });
+        let mut model = fixture(
+            &bones,
+            json!([{
+                "mesh":"shared/model.glb", "animation":19, "clips":clips, "secondary_motion":chains
+            }]),
+        );
         model.validate().unwrap();
         let (index, clip) = model.parts[0].selected_clip().unwrap().unwrap();
         assert_eq!(
@@ -181,15 +158,9 @@ mod tests {
         assert_eq!(model.parts[0].scene.clips.len(), 3);
 
         model.parts[0].animation = Some(1);
-        assert!(model.validate().unwrap_err().to_string().contains("absent"));
+        expect_failure(model.validate(), &["absent"]);
         model.parts[0].animation = Some(19);
         model.parts[0].scene.clips[0].resource_slot = 19;
-        assert!(
-            model
-                .validate()
-                .unwrap_err()
-                .to_string()
-                .contains("duplicate")
-        );
+        expect_failure(model.validate(), &["duplicate"]);
     }
 }

@@ -2,6 +2,7 @@
 //! (load), with every MSAA sample count.
 use super::*;
 use crate::native::MeshMaterial2d;
+use crate::test_support::TestApp;
 use crate::test_support::gpu;
 use bevy::camera::visibility::RenderLayers;
 
@@ -14,7 +15,7 @@ fn output_overlay_preserves_translucency_and_draws_over_scene_fades() -> anyhow:
     app.add_plugins(crate::materials::install_output_materials);
     let mut image = Image::new_target_texture(32, 32, TextureFormat::Bgra8UnormSrgb, None);
     image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-    let target = app.world_mut().resource_mut::<Assets<Image>>().add(image);
+    let target = app.add_asset(image);
     // The output camera draws into `target`, as the game's into its window.
     let scene = gpu::scene(&mut app, 1, 1);
     crate::set_display_targets(
@@ -24,28 +25,21 @@ fn output_overlay_preserves_translucency_and_draws_over_scene_fades() -> anyhow:
     );
     crate::test_support::finish_app(&mut app)?;
     let [source, overlay] = [(); 2].map(|_| gpu::rgba(&mut app, 1, 1, vec![0; 4]));
-    let material = app
-        .world_mut()
-        .resource_mut::<Assets<TitleOutput>>()
-        .add(TitleOutput {
-            source: source.clone(),
-            overlay: None,
-            brightness: Vec4::X,
-        });
+    let material = app.add_asset(TitleOutput {
+        source: source.clone(),
+        overlay: None,
+        brightness: Vec4::X,
+    });
     let mesh = gpu::square(&mut app, 64.);
-    app.world_mut().spawn((
+    app.spawn_node((
         Mesh2d(mesh),
         MeshMaterial2d(material.clone()),
         Transform::default(),
     ));
-    app.world_mut().spawn((
+    app.spawn_node((
         Camera2d,
         Msaa::Off,
-        RenderTarget::Image(target.clone().into()),
-        Camera {
-            clear_color: Color::BLACK.into(),
-            ..default()
-        },
+        gpu::view(&target, 0, Color::BLACK.into()),
     ));
     // Overlay RGB is premultiplied by alpha by the ordinary UI render pass.
     for (background, ui, brightness, expected) in [
@@ -77,15 +71,10 @@ fn output_overlay_preserves_translucency_and_draws_over_scene_fades() -> anyhow:
         ([64, 128, 192, 255], None, Vec4::X, [64, 128, 192, 255]),
     ] {
         for (handle, color) in [(&source, background), (&overlay, ui.unwrap_or([0; 4]))] {
-            app.world_mut()
-                .resource_mut::<Assets<Image>>()
-                .get_mut(handle)
-                .unwrap()
-                .data = Some(color.to_vec());
+            app.edit_asset(handle).data = Some(color.to_vec());
         }
         {
-            let mut outputs = app.world_mut().resource_mut::<Assets<TitleOutput>>();
-            let mut output = outputs.get_mut(&material).unwrap();
+            let output = app.edit_asset(&material);
             output.brightness = brightness;
             output.overlay = ui.map(|_| overlay.clone());
         }
@@ -118,59 +107,33 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
     ));
     app.update();
     let modes = gpu::msaa_modes(&app)?;
-    let render_target = RenderTarget::Image(target.clone().into());
-    let scene = app
-        .world_mut()
-        .spawn((
-            Camera3d::default(),
-            render_target.clone(),
-            Camera {
-                clear_color: Color::srgb(0., 1., 0.).into(),
-                ..default()
-            },
-        ))
-        .id();
-    let replacement = app
-        .world_mut()
-        .spawn((
-            Camera2d,
-            render_target.clone(),
-            RenderLayers::layer(1),
-            Camera {
-                order: 1,
-                ..default()
-            },
-        ))
-        .id();
-    let overlay = app
-        .world_mut()
-        .spawn((
-            Camera2d,
-            render_target.clone(),
-            RenderLayers::layer(2),
-            Camera {
-                order: 2,
-                clear_color: ClearColorConfig::None,
-                ..default()
-            },
-        ))
-        .id();
+    let scene = app.spawn_node((
+        Camera3d::default(),
+        gpu::view(&target, 0, Color::srgb(0., 1., 0.).into()),
+    ));
+    let replacement = app.spawn_node((
+        Camera2d,
+        gpu::view(&target, 1, default()),
+        RenderLayers::layer(1),
+    ));
+    let overlay = app.spawn_node((
+        Camera2d,
+        gpu::view(&target, 2, ClearColorConfig::None),
+        RenderLayers::layer(2),
+    ));
     // Opaque rectangles: an image fully covered by the backdrop's color.
-    let white = gpu::rgba(&mut app, 1, 1, vec![255; 4]);
+    let white = gpu::white(&mut app);
     let [panel, _] = [
         (1, Color::srgb(0., 0., 1.), Vec3::ZERO, 16.),
         (2, Color::srgb(1., 0., 0.), Vec3::new(-20., 20., 0.), 8.),
     ]
     .map(|(layer, color, position, width)| {
         let mesh = gpu::square(&mut app, width);
-        let material = app
-            .world_mut()
-            .resource_mut::<Assets<crate::menu_backdrop::Material>>()
-            .add(
-                crate::menu_backdrop::Material::visible(white.clone())
-                    .with_cover(color.to_linear().to_vec4()),
-            );
-        app.world_mut().spawn((
+        let material = app.add_asset(
+            crate::menu_backdrop::Material::visible(white.clone())
+                .with_cover(color.to_linear().to_vec4()),
+        );
+        app.spawn_node((
             Mesh2d(mesh),
             MeshMaterial2d(material.clone()),
             Transform::from_translation(position),
@@ -179,7 +142,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
         material
     });
     for mode in &modes {
-        app.world_mut().resource_mut::<AntiAliasingSettings>().0 = *mode;
+        app.edit_resource::<AntiAliasingSettings>().0 = *mode;
         // Reuse the same camera: replacement -> overlay -> replacement,
         // including a white field fade before a black movie/logo border.
         for (clear, expected) in [
@@ -190,10 +153,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
             (ClearColorConfig::Custom(Color::NONE), [0, 0, 0, 0]),
             (ClearColorConfig::None, [0, 255, 0, 255]),
         ] {
-            app.world_mut()
-                .get_mut::<Camera>(replacement)
-                .unwrap()
-                .clear_color = clear;
+            app.edit_component::<Camera>(replacement).clear_color = clear;
             check_capture(
                 &mut app,
                 &target,
@@ -203,14 +163,8 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
             )?;
         }
         // Model replacements render behind the held field, including during readback.
-        app.world_mut()
-            .get_mut::<Camera>(overlay)
-            .unwrap()
-            .output_mode = bevy::camera::CameraOutputMode::Skip;
-        app.world_mut()
-            .get_mut::<Camera>(scene)
-            .unwrap()
-            .clear_color = Color::BLACK.into();
+        app.edit_component::<Camera>(overlay).output_mode = bevy::camera::CameraOutputMode::Skip;
+        app.edit_component::<Camera>(scene).clear_color = Color::BLACK.into();
         check_capture(
             &mut app,
             &target,
@@ -218,10 +172,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
             [0, 0, 255, 255],
             format!("{mode:?}/held"),
         )?;
-        app.world_mut()
-            .get_mut::<Camera>(overlay)
-            .unwrap()
-            .output_mode = default();
+        app.edit_component::<Camera>(overlay).output_mode = default();
         check_capture(
             &mut app,
             &target,
@@ -229,10 +180,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
             [0, 0, 255, 255],
             format!("{mode:?}/released"),
         )?;
-        app.world_mut()
-            .get_mut::<Camera>(scene)
-            .unwrap()
-            .clear_color = Color::srgb(0., 1., 0.).into();
+        app.edit_component::<Camera>(scene).clear_color = Color::srgb(0., 1., 0.).into();
     }
 
     // The previous frame has a blue panel. Opening a menu must freeze the green
@@ -249,18 +197,12 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
         "pending resize".into(),
     )?;
     assert!(!capture.ready());
-    assert!(capture.fit_source(&target, &mut app.world_mut().resource_mut()));
+    assert!(capture.fit_source(&target, &mut app.edit_resource()));
     app.world_mut().entity_mut(scene).insert(capture.clone());
-    *app.world_mut()
-        .resource_mut::<Assets<crate::menu_backdrop::Material>>()
-        .get_mut(&panel)
-        .unwrap() = crate::menu_backdrop::Material::visible(frozen);
+    *app.edit_asset(&panel) = crate::menu_backdrop::Material::visible(frozen);
     check_capture(&mut app, &target, green, green, "menu backdrop".into())?;
     assert!(capture.ready());
-    app.world_mut()
-        .get_mut::<Camera>(scene)
-        .unwrap()
-        .clear_color = Color::BLACK.into();
+    app.edit_component::<Camera>(scene).clear_color = Color::BLACK.into();
     let mut field = resonance_events::GameWorld::default();
     app.world_mut()
         .entity_mut(scene)
@@ -290,10 +232,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
         ),
         (3, 0, Color::srgb(0., 1., 0.), [green; 2]),
     ] {
-        app.world_mut()
-            .get_mut::<Camera>(scene)
-            .unwrap()
-            .clear_color = color.into();
+        app.edit_component::<Camera>(scene).clear_color = color.into();
         field.tick = tick;
         field.frame_feedback = feedback;
         app.world_mut()
@@ -329,10 +268,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
     for (tick, expected) in [(1, green), (2, [0, 128, 0, 191]), (3, [0, 48, 0, 195])] {
         battle.update = tick;
         if tick == 2 {
-            app.world_mut()
-                .get_mut::<Camera>(scene)
-                .unwrap()
-                .clear_color = Color::BLACK.into();
+            app.edit_component::<Camera>(scene).clear_color = Color::BLACK.into();
         }
         crate::field_dissolve::battle(
             &mut app.world_mut().commands(),

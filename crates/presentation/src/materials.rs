@@ -484,11 +484,10 @@ mod tests {
         assert_eq!(overworld.fog_color, surface.fog_color);
         surface.field_fog = true;
         let field = SurfaceUniform::from(&surface);
-        assert_eq!(field.fog_range.w, 1.);
-        assert_eq!(field.fog_range.truncate(), overworld.fog_range.truncate());
-        assert_eq!(
-            SurfaceUniform::from(&TitleSurface::default()).fog_range,
-            Vec4::ZERO
+        resonance_content::observe!(
+            field.fog_range.w => 1.,
+            field.fog_range.truncate() => overworld.fog_range.truncate(),
+            SurfaceUniform::from(&TitleSurface::default()).fog_range => Vec4::ZERO,
         );
     }
 }
@@ -496,6 +495,47 @@ mod tests {
 #[cfg(test)]
 mod blend_tests {
     use super::*;
+    use BlendFactor::{One, SrcAlpha, Zero};
+    use BlendOperation::{Add, ReverseSubtract};
+
+    fn key(mode: Blend) -> SurfaceKey {
+        SurfaceKey::from(&TitleSurface {
+            blend: Some(mode),
+            ..default()
+        })
+    }
+    fn state(mode: Blend) -> BlendState {
+        key(mode).blend_state().unwrap()
+    }
+
+    fn component(
+        src_factor: BlendFactor,
+        dst_factor: BlendFactor,
+        operation: BlendOperation,
+    ) -> BlendComponent {
+        BlendComponent {
+            src_factor,
+            dst_factor,
+            operation,
+        }
+    }
+
+    /// Evaluate color and alpha independently, using the original fragment's
+    /// alpha for both channels.
+    fn stored(c: BlendComponent, src: f32, dst: f32, alpha: f32) -> f32 {
+        let factor = |factor| match factor {
+            One => 1.,
+            BlendFactor::Src => src,
+            BlendFactor::OneMinusSrc => 1. - src,
+            BlendFactor::Dst => dst,
+            BlendFactor::OneMinusDst => 1. - dst,
+            SrcAlpha => alpha,
+            BlendFactor::OneMinusSrcAlpha => 1. - alpha,
+            other => panic!("unexpected blend factor {other:?}"),
+        };
+        assert_eq!(c.operation, Add);
+        src * factor(c.src_factor) + dst * factor(c.dst_factor)
+    }
 
     #[test]
     fn actor_color_blends_preserve_per_channel_modulation() {
@@ -508,31 +548,14 @@ mod blend_tests {
             (Blend::InverseSourceColor, [0.22, 0.275, 0.31, 0.625]),
             (Blend::AdditiveUnscaled, [0.6, 0.8, 1., 1.]),
         ] {
-            let state = SurfaceKey::from(&TitleSurface {
-                blend: Some(mode),
-                ..Default::default()
-            })
-            .blend_state()
-            .unwrap();
+            let state = state(mode);
             for channel in 0..4 {
-                let component = if channel == 3 {
+                let comp = if channel == 3 {
                     state.alpha
                 } else {
                     state.color
                 };
-                let factor = |factor| match factor {
-                    BlendFactor::One => 1.,
-                    BlendFactor::Src => source[channel],
-                    BlendFactor::OneMinusSrc => 1. - source[channel],
-                    BlendFactor::Dst => destination[channel],
-                    BlendFactor::OneMinusDst => 1. - destination[channel],
-                    BlendFactor::SrcAlpha => source[3],
-                    BlendFactor::OneMinusSrcAlpha => 1. - source[3],
-                    other => panic!("unexpected blend factor {other:?}"),
-                };
-                assert_eq!(component.operation, BlendOperation::Add);
-                let actual: f32 = source[channel] * factor(component.src_factor)
-                    + destination[channel] * factor(component.dst_factor);
+                let actual = stored(comp, source[channel], destination[channel], source[3]);
                 assert!(
                     (actual - expected[channel]).abs() < 0.000001,
                     "{mode:?}, channel {channel}: {actual}"
@@ -543,62 +566,30 @@ mod blend_tests {
 
     #[test]
     fn subtractive_surface_uses_destination_minus_source_rgba() {
-        let surface = TitleSurface {
-            blend: Some(Blend::Subtractive),
-            ..Default::default()
-        };
-        let state = SurfaceKey::from(&surface).blend_state().unwrap();
-        assert_eq!(state.color, state.alpha);
-        assert_eq!(state.color.src_factor, BlendFactor::One);
-        assert_eq!(state.color.dst_factor, BlendFactor::One);
-        assert_eq!(state.color.operation, BlendOperation::ReverseSubtract);
-        let ordinary = SurfaceKey::from(&TitleSurface {
-            blend: Some(Blend::Alpha),
-            ..surface
-        });
-        assert_ne!(ordinary.blend_state(), Some(state));
+        let subtract = state(Blend::Subtractive);
+        assert_eq!(subtract.color, subtract.alpha);
+        assert_eq!(subtract.color, component(One, One, ReverseSubtract));
+        assert_ne!(key(Blend::Alpha).blend_state(), Some(subtract));
     }
 
     #[test]
     fn additive_preview_light_preserves_coverage_without_changing_scene_draws() {
         for blend in [Blend::Additive, Blend::AdditiveUnscaled] {
-            let key = SurfaceKey::from(&TitleSurface {
-                blend: Some(blend),
-                ..default()
-            });
-            let scene = key.blend_state().unwrap();
+            let key = key(blend);
+            let scene = state(blend);
             let preview = key.for_composite().blend_state().unwrap();
             assert_eq!(preview.color, scene.color);
             assert_eq!(scene.alpha, scene.color);
-            assert_eq!(preview.alpha.src_factor, BlendFactor::Zero);
-            assert_eq!(preview.alpha.dst_factor, BlendFactor::One);
-            assert_eq!(preview.alpha.operation, BlendOperation::Add);
+            assert_eq!(preview.alpha, component(Zero, One, Add));
         }
     }
 
     #[test]
     fn normal_surface_blending_retains_scene_alpha_for_feedback() {
-        let key = |blend| {
-            SurfaceKey::from(&TitleSurface {
-                blend,
-                ..Default::default()
-            })
-        };
-        let normal = key(Some(Blend::Alpha)).blend_state().unwrap();
-        // Alpha blending changes output alpha without changing the RGB blend mode.
+        let normal = state(Blend::Alpha);
         assert_eq!(normal.color, BlendState::ALPHA_BLENDING.color);
         assert_eq!(normal.alpha, normal.color);
-        assert_eq!(normal.alpha.operation, BlendOperation::Add);
-        let factor = |factor, alpha: f32| match factor {
-            BlendFactor::One => 1.,
-            BlendFactor::SrcAlpha => alpha,
-            BlendFactor::OneMinusSrcAlpha => 1. - alpha,
-            other => panic!("unexpected surface blend factor {other:?}"),
-        };
-        let stored = |component: BlendComponent, source: f32, destination: f32| {
-            source * factor(component.src_factor, source)
-                + destination * factor(component.dst_factor, source)
-        };
+        assert_eq!(normal.alpha.operation, Add);
         // Transparent fragments leave destination alpha intact; partial opacity
         // must not force either an opaque or translucent destination opaque.
         for (source, destination, expected) in [
@@ -607,15 +598,16 @@ mod blend_tests {
             (0.5, 0.25, 0.375),
             (1., 0.25, 1.),
         ] {
-            assert_eq!(stored(normal.alpha, source, destination), expected);
+            assert_eq!(stored(normal.alpha, source, destination, source), expected);
         }
-        assert_eq!(stored(BlendState::ALPHA_BLENDING.alpha, 0.5, 1.), 1.);
+        assert_eq!(stored(BlendState::ALPHA_BLENDING.alpha, 0.5, 1., 0.5), 1.);
         // Additive surfaces accumulate; opaque surfaces overwrite.
-        assert_eq!(key(None).blend_state(), None);
-        let additive = key(Some(Blend::Additive)).blend_state().unwrap();
+        assert_eq!(
+            SurfaceKey::from(&TitleSurface::default()).blend_state(),
+            None
+        );
+        let additive = state(Blend::Additive);
         assert_eq!(additive.color, additive.alpha);
-        assert_eq!(additive.alpha.src_factor, BlendFactor::SrcAlpha);
-        assert_eq!(additive.alpha.dst_factor, BlendFactor::One);
-        assert_eq!(additive.alpha.operation, BlendOperation::Add);
+        assert_eq!(additive.alpha, component(SrcAlpha, One, Add));
     }
 }

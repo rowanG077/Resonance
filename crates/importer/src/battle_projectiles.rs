@@ -1,9 +1,9 @@
 //! Steam projectiles and contacts used by resident spells and stored scenes.
-use crate::{audio_effects, prelude::*};
+use crate::{battle_party_native::columns, prelude::*};
 use resonance_content::{
     action::Release,
     battle_action::ActionHit,
-    battle_conditions::{Condition, Duration, MAGIC_ATTACK_UP_PERCENT},
+    battle_conditions::{Condition, Cure, Duration, MAGIC_ATTACK_UP_PERCENT},
     battle_projectile::{
         self, Contact, DamageKind, Effect, HitShape, Projectile, ProjectileDeparture,
         ProjectileMotion, ProjectileResponse, ProjectileShadow, ProjectileSteering, ProjectileTurn,
@@ -17,6 +17,22 @@ use resonance_content::{
 use symphonia_constants::{
     BattleCue, FIRST_SPELL_ACTION, ResidentProjectile, ResidentSpellId, SupportSpellId,
 };
+
+impl PeImage {
+    pub(crate) fn cure_scope(&self, call: u32) -> Result<Cure> {
+        Ok(if self.byte(call - 3)? == 0 {
+            Cure::Physical
+        } else {
+            Cure::AntiMagic
+        })
+    }
+
+    /// Release occupies the first visit. A comparison with callback age zero
+    /// therefore schedules the first pulse on tick one.
+    pub(crate) fn pulse(&self, address: u32) -> Result<u16> {
+        Ok(self.small(address)? + 1)
+    }
+}
 
 pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let package = source.battle()?;
@@ -32,11 +48,8 @@ fn rows(package: &crate::package::Resident) -> Result<&[Template]> {
     let source = package.data(7, "missing resident projectiles")?;
     let (rows, padding) = source.as_chunks::<400>();
     let length = source.len() - padding.len();
-    ensure!(
-        length > 0
-            && source.len() == length.next_multiple_of(64)
-            && padding.iter().all(|&b| b == 0),
-        "invalid resident projectile padding"
+    requirements!("invalid resident projectile padding" =>
+        length > 0, source.len() == length.next_multiple_of(64), padding.iter().all(|&b| b == 0)
     );
     Ok(rows)
 }
@@ -78,22 +91,19 @@ fn slot_duration(row: &[u8]) -> Result<u16> {
 /// The native effect-bank selector has no meaning when no effect is selected.
 pub(crate) fn scene_hit(row: &[u8], recoil: u8, skill: bool) -> Result<ActionHit> {
     ensure!(row.len() >= 28, "truncated resident spell hit");
-    let flags = half(row, 0)?;
-    let condition = word(row, 8)?;
-    ensure!(
-        flags & !0x622f == 0 && row[13] == 1 && matches!(condition, 0 | 0x200),
-        "unsupported resident spell hit"
-    );
-    ensure!(
-        row[23] == 0
-            && row[25..28] == [0; 3]
-            && row[18..20] == [0; 2]
-            && (matches!(row[24], 0 | 6) || (skill && row[24] == 8)),
-        "unsupported resident spell effect"
-    );
+    native! { le row;
+        flags: u16 @ 0;
+        condition: u32 @ 8;
+    }
+    requirements! {
+        "unsupported resident spell hit" =>
+            flags & !0x622f == 0, row[13] == 1, matches!(condition, 0 | 0x200);
+        "unsupported resident spell effect" =>
+            row[23] == 0, row[25..28] == [0; 3], row[18..20] == [0; 2],
+            (matches!(row[24], 0 | 6) || (skill && row[24] == 8));
+    }
     let mut hit = crate::battle_party_native::decode_hit(row, DamageKind::Magic, recoil)?;
     hit.arte = true;
-    hit.sound = hit.sound.map(audio_effects::id).transpose()?;
     Ok(hit)
 }
 
@@ -104,27 +114,19 @@ fn resident_spell(
     duration: u16,
     rules: &[u8],
 ) -> Result<ResidentSpell> {
+    use PatternOrigin::*;
+    use ResidentProjectile::{self as Shot, SpellContact};
     use ResidentSpellId::*;
-    let operand = |address| image.byte(address).map(u16::from);
     let (projectile, origin) = match action {
-        AquaEdge => (ResidentProjectile::AquaEdge, PatternOrigin::CasterRoot),
-        FireBall => (ResidentProjectile::FireBall, PatternOrigin::Caster),
-        WindBlade => (ResidentProjectile::SpellContact, PatternOrigin::Target),
-        StoneBlast | Icicle => (
-            ResidentProjectile::SpellContact,
-            PatternOrigin::GroundAtRelease { toward_caster: 1. },
-        ),
-        Lightning => (
-            ResidentProjectile::Lightning,
-            PatternOrigin::SceneGround { toward_caster: 1. },
-        ),
+        AquaEdge => (Shot::AquaEdge, CasterRoot),
+        FireBall => (Shot::FireBall, Caster),
+        WindBlade => (SpellContact, Target),
+        StoneBlast | Icicle => (SpellContact, GroundAtRelease { toward_caster: 1. }),
+        Lightning => (Shot::Lightning, SceneGround { toward_caster: 1. }),
     };
-    let row = rows
-        .get(usize::from(projectile.raw()))
-        .context("missing resident spell projectile")?;
+    let row = lookup!(rows[usize::from(projectile.raw())] => "missing resident spell projectile")?;
     let member = u8::try_from(projectile.raw())?;
     // The first callback follows release. Contacts start moving one tick after the callback.
-    let callback = |address| -> Result<u16> { Ok(operand(address)? + 1) };
     let contact = |tick| PatternContact::new(tick, member, None);
     let volley = |first: u16, step: u16| [first, first + step, first + 2 * step].map(contact);
     let mut spell = ResidentSpell {
@@ -146,7 +148,8 @@ fn resident_spell(
             let blades = image.byte(0x4102d2)?;
             // The owner retires the blades before their last movement.
             spell.lifetime = Some(u32::from(
-                operand(0x4102e9)?
+                image
+                    .small(0x4102e9)?
                     .checked_sub(1)
                     .context("empty Aqua Edge flight")?,
             ));
@@ -165,11 +168,11 @@ fn resident_spell(
             }
         }
         FireBall => {
-            let forward = image.float(0x72f3b8)?;
-            let small = image.float(0x882e7c)?;
-            let wide = image.float(0x883068)?;
+            native! { pe image;
+                f32 { forward: 0x72f3b8, small: 0x882e7c, wide: 0x883068 };
+            }
             // The callback tests (age - first) modulo a power of two.
-            let interval = operand(0x4107ef)? + 1;
+            let interval = image.pulse(0x4107ef)?;
             let velocities = [
                 [small, wide, forward],
                 [image.float(0x883070)?, image.float(0x88306c)?, forward],
@@ -182,10 +185,10 @@ fn resident_spell(
             spell.sound = Some(BattleCue::FireBall.into());
             spell.startup = Some(ResidentStartup {
                 tick: 0,
-                member: operand(0x410743)?,
+                member: image.small(0x410743)?,
                 deferred: false,
             });
-            spell.contacts = volley(callback(0x4107d9)?, interval).into();
+            spell.contacts = volley(image.pulse(0x4107d9)?, interval).into();
             for (shot, velocity) in spell.contacts.iter_mut().zip(velocities) {
                 shot.velocity = Some(velocity);
                 shot.aim = aim;
@@ -194,8 +197,8 @@ fn resident_spell(
         WindBlade => {
             let size = image.float(0x882e10)?;
             spell.startup = Some(ResidentStartup {
-                tick: operand(0x410e60)?,
-                member: operand(0x410e95)?,
+                tick: image.small(0x410e60)?,
+                member: image.small(0x410e95)?,
                 deferred: true,
             });
             spell.volume = Some(ResidentVolume {
@@ -204,20 +207,20 @@ fn resident_spell(
                 height: size,
                 recoil_direction: RecoilDirection::AwayFromContact,
             });
-            spell.contacts = volley(callback(0x410ebc)?, operand(0x410ecb)?).into();
+            spell.contacts = volley(image.pulse(0x410ebc)?, image.small(0x410ecb)?).into();
             recoil = image.byte(0x410edf)?;
         }
         StoneBlast | Icicle => {
             let (effect, radius, height) = if action == StoneBlast {
                 // Stone Blast uses the volley interval as its recoil value.
                 recoil = image.byte(0x4112cd)?;
-                spell.contacts = volley(callback(0x4112be)?, u16::from(recoil)).into();
+                spell.contacts = volley(image.pulse(0x4112be)?, u16::from(recoil)).into();
                 (0x411281, 0x8832a8, 0x882d94)
             } else {
                 recoil = image.byte(0x411e7c)?;
                 spell.contacts = vec![
-                    contact(callback(0x411e78)?),
-                    PatternContact::new(callback(0x411e82)?, member, Some(1)),
+                    contact(image.pulse(0x411e78)?),
+                    PatternContact::new(image.pulse(0x411e82)?, member, Some(1)),
                 ];
                 (0x411e31, 0x730444, 0x882ea4)
             };
@@ -229,13 +232,13 @@ fn resident_spell(
             });
             spell.effects.push(PatternEffect {
                 tick: Some(0),
-                member: operand(effect)?,
+                member: image.small(effect)?,
                 placement: PatternPlacement::Scene([0.; 3]),
                 deferred: true,
                 heading_offset: Some(0.),
             });
         }
-        Lightning => spell.contacts.push(contact(callback(0x41187b)?)),
+        Lightning => spell.contacts.push(contact(image.pulse(0x41187b)?)),
     }
     spell.hits.push(scene_hit(rules, recoil, false)?);
     if action == Icicle {
@@ -249,10 +252,7 @@ fn resident_spell(
 }
 
 pub(crate) fn call(image: &PeImage, at: u32) -> Result<u32> {
-    ensure!(
-        image.byte(at)? == 0xe8,
-        "expected Steam support call at {at:#x}"
-    );
+    requirements!("expected Steam support call at {at:#x}" => image.byte(at)? == 0xe8);
     Ok((at + 5).wrapping_add(image.word(at + 1)?))
 }
 
@@ -266,17 +266,14 @@ pub(crate) fn stat_duration(
 ) -> Result<Option<u16>> {
     match (persistent, ticks) {
         (1, _) => Ok(None),
-        (0, 0) => Ok(Some(image.word(default)?.try_into()?)),
+        (0, 0) => Ok(Some(image.narrow(default)?)),
         (0, ticks) => Ok(Some(u16::from(ticks))),
         _ => bail!("invalid Steam stat persistence flag"),
     }
 }
 
 pub(crate) fn stat(image: &PeImage, at: u32) -> Result<RecoveryBenefit> {
-    ensure!(
-        call(image, at)? == 0x43d350,
-        "missing Steam stat application"
-    );
+    requirements!("missing Steam stat application" => call(image, at)? == 0x43d350);
     let (condition, default) = match image.word(at - 6)? {
         0x1000 => (Condition::AttackUp, 0x43d6a0),
         0x2000 => (Condition::DefenseUp, 0x43d744),
@@ -298,7 +295,8 @@ pub(crate) fn stat(image: &PeImage, at: u32) -> Result<RecoveryBenefit> {
 fn support_spell(image: &PeImage, action: SupportSpellId, duration: u16) -> Result<SupportSpell> {
     use SupportSpellId::*;
     use resonance_content::battle_scene::{RecipientEffect, RecoveryEffectPlacement::*};
-    let boost = |at| stat(image, at).map(SupportBenefit::Recovery);
+    let recovery =
+        |member, flash, benefit| (member, Some(flash), SupportBenefit::Recovery(benefit));
     let healing = |base| -> Result<_> {
         // The callbacks subtract full distance steps from the base, then
         // multiply the remaining units by five percentage points.
@@ -310,48 +308,48 @@ fn support_spell(image: &PeImage, action: SupportSpellId, duration: u16) -> Resu
                 .checked_mul(penalty_per_step)
                 .context("invalid healing percentage")
         };
-        Ok(SupportBenefit::Recovery(RecoveryBenefit::HpByDistance {
+        Ok(RecoveryBenefit::HpByDistance {
             percent: percent(image.word(base)?)?,
             distance_step: step,
             penalty_per_step,
             maximum_penalty: percent(u32::from(
                 cap.checked_div(step).context("empty distance step")?,
             ))?,
-        }))
+        })
     };
     // Delayed recovery runs on the callback visit, one tick after release age zero.
-    let pulse = |address| -> Result<u16> { Ok(u16::from(image.byte(address)?) + 1) };
-    // Each callback selects a member, an optional flash and a possible
-    // recipient response. Both types of spell use the same stat and aid calls.
+    // The effect selector, flash and response are independent of the heal amount.
     let mut at = 0;
     let mut aid = None;
     let mut placement = RecipientCenter;
     let (effect, color, benefit) = match action {
-        FirstAid | ChiHealer => {
-            let init = if action == FirstAid {
-                0x413adb
-            } else {
-                0x41941b
+        FirstAid | ChiHealer | Healer | GrandHealer => {
+            let init = match action {
+                FirstAid => 0x413adb,
+                ChiHealer => 0x41941b,
+                Healer => 0x41922b,
+                _ => 0x4195ab,
             };
-            at = pulse(init)?;
-            aid = Some(init + 0xea);
-            (
-                init + 0x64,
-                Some(init + 0xbf),
-                SupportBenefit::Recovery(RecoveryBenefit::Hp {
+            at = image.pulse(init)?;
+            let (response, flash, benefit) = if matches!(action, FirstAid | ChiHealer) {
+                let hp = RecoveryBenefit::Hp {
                     lucky: true,
                     percent: image.byte(init + 0x82)?,
-                }),
-            )
+                };
+                (0xea, 0xbf, hp)
+            } else {
+                (0x145, 0x11a, healing(init + 0xc4)?)
+            };
+            aid = Some(init + response);
+            recovery(init + 0x64, init + flash, benefit)
         }
         Inspect => {
             placement = CasterFacingCenter;
+            let scan_effect = image.narrow(0x4179f5)?;
             (
                 0x461def,
                 Some(0x4179df),
-                SupportBenefit::Inspect {
-                    scan_effect: image.word(0x4179f5)?.try_into()?,
-                },
+                SupportBenefit::Inspect { scan_effect },
             )
         }
         Recover | Dispel => {
@@ -363,60 +361,45 @@ fn support_spell(image: &PeImage, action: SupportSpellId, duration: u16) -> Resu
                 0x4146fe
             };
             aid = Some(cure + 0x2f);
-            (
-                cure - 0x24,
-                Some(cure + 9),
-                SupportBenefit::Recovery(RecoveryBenefit::Cure {
-                    magical: image.byte(cure - 3)? != 0,
-                }),
-            )
+            recovery(cure - 0x24, cure + 9, image.cure_scope(cure)?.into())
         }
-        Sharpness => (0x414b72, Some(0x414c82), boost(0x414ba3)?),
-        Barrier => {
-            placement = RecipientFacingCenter;
-            (0x415332, Some(0x415442), boost(0x415363)?)
+        Sharpness | Barrier => {
+            let effect = if action == Barrier {
+                placement = RecipientFacingCenter;
+                0x415332
+            } else {
+                0x414b72
+            };
+            recovery(effect, effect + 0x110, stat(image, effect + 0x31)?)
         }
-        Charge => (
-            0x416565,
-            None,
-            SupportBenefit::Charge {
-                amount: u16::from(image.byte(0x416654)?),
+        Charge => {
+            let charge = SupportBenefit::Charge {
+                amount: image.small(0x416654)?,
                 apex: image.float(0x883f78)?,
                 speed: image.double_as_float(0x882b88)?,
-            },
-        ),
+            };
+            (0x416565, None, charge)
+        }
         PurgatorySeal => {
             placement = RecipientFacingCenter;
-            (
-                0x41e7e9,
-                Some(0x41e80d),
-                SupportBenefit::Recovery(RecoveryBenefit::Resurrect {
-                    percent: image.byte(0x41e8ef)?,
-                }),
-            )
-        }
-        Healer | GrandHealer => {
-            let age = if action == Healer { 0x41922b } else { 0x4195ab };
-            at = pulse(age)?;
-            aid = Some(age + 0x145);
-            (age + 0x64, Some(age + 0x11a), healing(age + 0xc4)?)
+            let percent = image.byte(0x41e8ef)?;
+            recovery(0x41e7e9, 0x41e80d, RecoveryBenefit::Resurrect { percent })
         }
         SSeal | TSeal => {
             // EX Prolong substitutes a second duration before the condition call.
             let init = image.word(crate::techniques::spell_handler(image, action.raw())?)?;
+            let duration = Duration {
+                ticks: image.narrow(init + 0xec)?,
+                prolonged: image.narrow(init + 0x109)?,
+            };
             (
                 init + 0xc9,
                 Some(init + 0x117),
-                SupportBenefit::Enchant {
-                    duration: Duration {
-                        ticks: image.word(init + 0xec)?.try_into()?,
-                        prolonged: image.word(init + 0x109)?.try_into()?,
-                    },
-                },
+                SupportBenefit::Enchant { duration },
             )
         }
     };
-    let member = u16::from(image.byte(effect)?);
+    let member = image.small(effect)?;
     Ok(SupportSpell {
         duration,
         effect: if action == PurgatorySeal {
@@ -428,7 +411,7 @@ fn support_spell(image: &PeImage, action: SupportSpellId, duration: u16) -> Resu
         benefit,
         placement,
         flash: color
-            .map(|address| -> Result<_> { Ok(*image.bytes::<3>(address)?) })
+            .map(|address| image.bytes::<3>(address).copied())
             .transpose()?,
         aid_response: aid.map(|at| call(image, at)).transpose()? == Some(0x442010),
     })
@@ -458,11 +441,10 @@ pub fn decode(
     uses_bones: bool,
 ) -> Result<Projectile> {
     let values = le::Floats(row, "projectile value");
-    ensure!(
+    requirements!("projectile has unsupported instance state" =>
         [0..8, 0x10..0x11, 0x18..0x24, 0x58..0x5c, 0x9e..400]
             .into_iter()
-            .all(|range| row[range].iter().all(|&byte| byte == 0)),
-        "projectile has unsupported instance state"
+            .all(|range| row[range].iter().all(|&byte| byte == 0))
     );
     let ground_lance = flags == 0xd0609 && mode == 4 && row[0x14..0x18] == [1, 0, 1, 0];
     let departure = flags == 0x0200_1049 && mode == 0 && row[0x14..0x18] == [1, 0, 0, 0];
@@ -475,16 +457,13 @@ pub fn decode(
         flags & !(0x1f9_367f | 0x4000) == 0 || ground_lance || departure || clashing_flight,
         "unsupported projectile controller {flags:#x}"
     );
-    ensure!(
-        matches!(mode, 0 | 2 | 4) && (uses_bones || row[0x9a..0x9c] == [0; 2]),
-        "unsupported projectile motion mode"
+    requirements!("unsupported projectile motion mode" =>
+        matches!(mode, 0 | 2 | 4), (uses_bones || row[0x9a..0x9c] == [0; 2])
     );
-    let active_start = signed(row, 0x84)?;
-    let active_duration = signed(row, 0x86)?;
-    ensure!(
-        active_start >= 0 && active_duration >= 0,
-        "invalid projectile active interval"
-    );
+    native! { le row;
+        i16 { active_start: 0x84, active_duration: 0x86 };
+        check active_start >= 0 && active_duration >= 0, "invalid projectile active interval";
+    }
     let trail = effect(row, 0x5e);
     let trail_interval = if trail.member != 0 {
         ensure!(row[0x92] == 4, "unsupported periodic effect mode");
@@ -506,27 +485,26 @@ pub fn decode(
         4 => HitShape::Sphere,
         kind => bail!("unsupported projectile contact shape {kind}"),
     };
-    let response = (flags & 0x101020 != 0 && !departure)
-        .then(|| -> Result<_> {
-            Ok(ProjectileResponse {
-                bounce: flags & 0x20 != 0,
-                ricochet: flags & 0x1000 != 0,
-                ricochet_on_deflect: flags & 0x100000 != 0,
-                ground_ricochet: false,
-                restitution: values.get(0x40)?,
-            })
+    let response = if flags & 0x101020 != 0 && !departure {
+        Some(columns! { ProjectileResponse {
+            bits flags => { bounce: 0x20, ricochet: 0x1000, ricochet_on_deflect: 0x100000 };
+        } with {
+            ground_ricochet: false,
+            restitution: values.get(0x40)?,
+        } })
+    } else {
+        None
+    };
+    let steering = if flags & 0x400004 != 0 {
+        Some(ProjectileSteering {
+            blend: values.get(0x94)?,
+            start: u32::from(row[0x99]),
+            end: (row[0x98] != 0).then_some(u32::from(row[0x98])),
+            planar: flags & 0x400000 != 0,
         })
-        .transpose()?;
-    let steering = (flags & 0x400004 != 0)
-        .then(|| -> Result<_> {
-            Ok(ProjectileSteering {
-                blend: values.get(0x94)?,
-                start: u32::from(row[0x99]),
-                end: (row[0x98] != 0).then_some(u32::from(row[0x98])),
-                planar: flags & 0x400000 != 0,
-            })
-        })
-        .transpose()?;
+    } else {
+        None
+    };
     let velocity_reset = (row[0x9d] != 0).then_some(ProjectileVelocityReset {
         age: u32::from(row[0x9d]),
         acceleration_scale: reset_scale,
@@ -546,7 +524,12 @@ pub fn decode(
         clamp_ground: flags & 0x40 != 0,
         active: (active_duration > 0)
             .then_some([active_start as u32, (active_start + active_duration) as u32]),
-        motion: ProjectileMotion {
+        motion: columns! { ProjectileMotion {
+            bits flags => {
+                face_velocity: 0x200, world_direction: 0x200000,
+                stop_on_ground: 0x80000, unlimited_range: 0x1000000,
+            };
+        } with {
             departure: departure.then_some(ProjectileDeparture {
                 return_speed: 4.,
                 jump_speed: 10.,
@@ -561,17 +544,13 @@ pub fn decode(
             response,
             velocity_reset,
             aim_at_target: ground_lance,
-            face_velocity: flags & 0x200 != 0,
-            world_direction: flags & 0x200000 != 0,
-            stop_on_ground: flags & 0x80000 != 0,
-            unlimited_range: flags & 0x1000000 != 0,
             ..ProjectileMotion::default()
-        },
+        } },
         contact: Contact {
             bypass_guard: row[0x12] == 0,
+            hit: recoil_direction,
             repeat_limit: row[0x17],
             shape,
-            recoil_direction,
             radius,
             height: values.get(0x48)?,
             growth: values.vector(0x50)?,
@@ -603,12 +582,8 @@ mod tests {
     #[test]
     fn stored_spell_hit_keeps_armor_damage_separate_from_reserved_effect_bytes() -> Result<()> {
         // Wyrm Wrath's second native contact, in Steam storage.
-        let mut row = [0u8; 28];
-        row[..2].copy_from_slice(&0x28u16.to_le_bytes());
+        let mut row = native_row!(28; 0 => 0x28u16, 13 => 1u8, 14 => 100u16, 20 => 8u8);
         row[2..8].copy_from_slice(&[10, 35, 10, 5, 1, 1]);
-        row[13] = 1;
-        row[14..16].copy_from_slice(&100u16.to_le_bytes());
-        row[20] = 8;
         let hit = scene_hit(&row, 1, false)?;
         assert_eq!(hit.armor_damage, 8);
         assert_eq!(hit.power, Power::Percent(100));
@@ -622,8 +597,7 @@ mod tests {
         row[22] = 3;
         row[24] = 6;
         let hit = scene_hit(&row, 1, false)?;
-        assert_eq!(hit.armor_damage, 8);
-        assert_eq!(hit.effect, Some(3));
+        observe!(hit.armor_damage => 8, hit.effect => Some(3));
         Ok(())
     }
 }

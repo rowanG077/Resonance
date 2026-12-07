@@ -1,25 +1,29 @@
 //! The formation and eligible artes are shared by both editors. Combat
 //! additionally checks the actor's prepared artes before committing an edit.
-use super::*;
-use crate::menu::techniques::{Context as TechContext, Edit};
-use crate::menu::unison::Page as UnisonPage;
+use super::{read::Read, *};
+use crate::menu::techniques::Edit;
 
 fn assign(h: &mut Host<'_>, slot: usize, arte: i32) -> Reply<bool> {
-    let page = h.unison_page()?;
-    let Some(member) = page.editable_member_at(slot) else {
+    let page = h.roster(Service::Unison)?;
+    let Some(member) = page.editable_unison_member(slot) else {
         return Ok(false);
     };
     let technique = if arte == -1 {
         None
     } else {
-        let Some(row) = page.rows(member).find(|row| i32::from(row.id) == arte) else {
+        let Some(row) = page
+            .unison_rows(member)
+            .find(|row| i32::from(row.id) == arte)
+        else {
             return Ok(false);
         };
         // A reserve can clear its loadout but has no live actor to equip.
-        if let Some(context @ TechContext::Battle { battle, .. }) = h.combat
+        if let Some(context) = h.combat
             && !context
                 .prepared(page.session, &page.party.members[member].character, row.key)
-                .is_some_and(|(actor, arte)| battle.can_assign_unison_arte(actor, arte.catalogue))
+                .is_some_and(|(actor, arte)| {
+                    context.battle.can_assign_unison_arte(actor, arte.catalogue)
+                })
         {
             return Ok(false);
         }
@@ -29,29 +33,18 @@ fn assign(h: &mut Host<'_>, slot: usize, arte: i32) -> Reply<bool> {
     Ok(tech::stage_edit(h, edit)?.is_some())
 }
 
-impl Host<'_> {
-    pub(super) fn unison_page(&self) -> Reply<UnisonPage<'_>> {
-        self.require_service(Service::Unison)?;
-        if self.menu.in_battle() && !matches!(self.combat, Some(TechContext::Battle { .. })) {
-            return Err("missing battle Unison context".into());
-        }
-        Ok(self.menu.unison_page())
-    }
-}
-
 menu_reads! {
-    unison::choices(position: usize, row) => |h| {
-        let page = h.unison()?;
-        let member = page.member_at(position).ok_or("missing Unison member")?;
+    unison::choices(position: usize, row) => |page = roster(Service::Unison)| {
+        let member = page.unison_member(position).ok_or("missing Unison member")?;
         let assigned = page.party.members[member].active_unison_arte();
-        let equipped = assigned.map(|key| page.data.arte_ui_handle(key))
+        let equipped = assigned.map(|key| page.data().arte_ui_handle(key))
             .transpose().script()?.unwrap_or_default();
         let mut assigned_row = -1;
         // Arte handles are one-based. An absent row must fail
         // assignment instead of looking like an explicit clear.
         let mut arte = 0;
         let mut count = 0;
-        for choice in page.rows(member) {
+        for choice in page.unison_rows(member) {
             if assigned_row < 0 && Some(choice.key) == assigned {
                 assigned_row = count;
             }
@@ -62,13 +55,12 @@ menu_reads! {
         }
     } -> Choices {
         count, assigned = assigned_row, arte, equipped,
-        editable: Bool = page.editable_member_at(position).is_some(),
+        editable: Bool = page.editable_unison_member(position).is_some(),
     };
 }
 
 menu_api! {
-    unison::assign(position: usize, arte) -> Bool => |h| {
-        h.require_edit()?;
+    unison::assign(position: usize, arte) -> Bool => |h = editing()| {
         assign(h, position, arte)?
     };
 }
@@ -78,14 +70,11 @@ mod tests {
     use super::*;
     use crate::menu::unison::UNLOCK_STORY;
     use resonance_events::input::Button;
-    use symphonia_constants::GlobalId;
-    use symphonia_script::scenario::known_global_address;
 
     fn editor() -> Menu {
         let mut menu = field_menu(Page::Unison, crate::menu_fixture::fixture(), None);
         let progress = menu.checkpoint.as_mut().unwrap().progress_mut();
-        progress.script_globals[usize::from(known_global_address(GlobalId::Story) / 4)] =
-            UNLOCK_STORY;
+        crate::menu_fixture::set_story(progress, UNLOCK_STORY);
         menu
     }
 
@@ -98,16 +87,17 @@ mod tests {
             "unison::assign(slot, unison::choices(slot, 999).arte)",
         )?))?;
         menu.prime_page()?;
-        tap(&mut menu, Button::Accept, Some(ServiceCue::Navigate.raw()));
-        tap(&mut menu, Button::Accept, Some(ServiceCue::Confirm.raw()));
+        run_steps!(|key| tap(&mut menu, key);
+            [Button::Accept => Some(ServiceCue::Navigate.raw()),
+             Button::Accept => Some(ServiceCue::Confirm.raw())];
+        );
         let assigned = menu.party().members[0]
             .active_unison_arte()
             .unwrap()
             .clone();
-        tap(&mut menu, Button::Ring, Some(ServiceCue::Error.raw()));
-        assert_eq!(
-            menu.party().members[0].active_unison_arte(),
-            Some(&assigned)
+        run_steps!(|key| tap(&mut menu, key);
+            [Button::Ring => Some(ServiceCue::Error.raw())]
+                menu.party().members[0].active_unison_arte() => Some(&assigned);
         );
         Ok(())
     }

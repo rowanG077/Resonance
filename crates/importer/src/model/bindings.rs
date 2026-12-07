@@ -14,7 +14,7 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Pose> {
     let channels = source.table(section, 8)?;
     let values = source.table(section + 8, 4)?;
     let mut dimensions = 0usize;
-    let bindings = channels.read(|at| {
+    let bindings = read_rows(channels, |at| {
         let [kind, binding] = source.words(at)?;
         ensure!(
             (1..=4).contains(&(kind & 15)),
@@ -23,17 +23,14 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Pose> {
         dimensions += (kind & 15) as usize;
         Ok((kind, binding))
     })?;
-    ensure!(
-        dimensions == values.count,
-        "model animation value count mismatch"
-    );
+    requirements!("model animation value count mismatch" => dimensions == values.len());
     let mut scales = BTreeMap::new();
     let mut rotations = BTreeMap::new();
     let mut translations = BTreeMap::new();
     let mut visible = BTreeMap::new();
     let mut offset = 0;
     for &(kind, binding) in &bindings {
-        let at = values.at(offset);
+        let at = values.clone().nth(offset).unwrap();
         let unique = match kind {
             3 => scales.insert(binding, source.floats(at)?).is_none(),
             0x10014 => rotations.insert(binding, source.floats(at)?).is_none(),
@@ -50,15 +47,13 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Pose> {
         ensure!(unique, "duplicate model transform channel");
         offset += (kind & 15) as usize;
     }
-    ensure!(
-        scales.keys().eq(rotations.keys()) && scales.keys().eq(translations.keys()),
-        "incomplete model transform channels"
+    requirements!("incomplete model transform channels" =>
+        scales.keys().eq(rotations.keys()), scales.keys().eq(translations.keys())
     );
     let rest = read_table(scales, |(id, scale)| {
         let rotation = glam::Quat::from_array(rotations[&id]);
-        ensure!(
-            rotation.is_finite() && (rotation.length_squared() - 1.).abs() < 0.00001,
-            "invalid model rest quaternion"
+        requirements!("invalid model rest quaternion" =>
+            rotation.is_finite(), (rotation.length_squared() - 1.).abs() < 0.00001
         );
         let transform = Transform {
             scale,
@@ -91,25 +86,20 @@ mod tests {
             (4, 0x8000001),
             (4, 0x8000001),
         ];
-        let mut bytes = [16u32, pairs.len() as u32, 8 + pairs.len() as u32 * 8, 18]
-            .into_iter()
-            .flat_map(u32::to_le_bytes)
-            .collect::<Vec<_>>();
-        bytes.extend(
-            pairs
-                .into_iter()
-                .flat_map(|(kind, binding)| [kind, binding])
-                .flat_map(u32::to_le_bytes),
-        );
-        bytes.resize(bytes.len() + 18 * 4, 0);
         let start = 16 + pairs.len() * 8;
+        let mut bytes = vec![0; start + 18 * 4];
+        native_row!(mut bytes;
+            0 => 16u32, 4 => pairs.len() as u32, 8 => (start - 8) as u32, 12 => 18u32);
+        for (i, (kind, binding)) in pairs.into_iter().enumerate() {
+            native_row!(mut bytes; 16 + 8 * i => kind, 20 + 8 * i => binding);
+        }
         let rotation = glam::Quat::from_rotation_y(0.7).to_array();
         let values = [-2., 0., -4.]
             .into_iter()
             .chain(rotation)
             .chain([4., 5., 6.]);
         for (i, value) in values.enumerate() {
-            bytes[start + i * 4..start + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+            native_row!(mut bytes; start + i * 4 => value);
         }
         let pose = read(&Reader(&bytes), 0)?;
         assert_eq!(pose.channels, pairs);
@@ -119,19 +109,11 @@ mod tests {
             glam::Quat::from_array(pose.rest[&17].rotation).dot(glam::Quat::from_array(rotation))
                 > 0.999999
         );
-        for (at, value) in [
-            (12, 17u32),
-            (16, 5),
-            (20, 18),
-            (32, 3),
-            (start, f32::NAN.to_bits()),
-            (start + 24, 0),
-        ] {
-            let mut invalid = bytes.clone();
-            invalid[at..at + 4].copy_from_slice(&value.to_le_bytes());
-            assert!(read(&Reader(&invalid), 0).is_err());
-        }
-        assert!(read(&Reader(&bytes[..bytes.len() - 1]), 0).is_err());
+        let parse = |bytes: &[u8]| read(&Reader(bytes), 0);
+        crate::tests::rejects_native!(bytes, parse, [bytes.len()-1];
+            12 => 17u32, 16 => 5u32, 20 => 18u32, 32 => 3u32,
+            start => f32::NAN, start + 24 => 0u32,
+        );
         Ok(())
     }
 }

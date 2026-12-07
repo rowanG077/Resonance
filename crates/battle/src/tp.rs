@@ -4,7 +4,7 @@ use resonance_content::menu_data::TpDiscount;
 
 impl crate::Battle {
     pub(crate) fn pay_spell_cost(&mut self, actor: crate::ActorId, quote: u32) -> bool {
-        let owner = &mut self.actors[actor.index()];
+        let owner = &mut self.actors[actor];
         let (cost, lucky) = commit_spell_cost(owner, quote, || self.random.next_u16() % 100);
         owner.tp -= cost as u16;
         self.settle_arte_payment(actor, cost);
@@ -13,11 +13,11 @@ impl crate::Battle {
 
     /// A committed arte consumes the pending benefit. Only a TP debit earns a roll.
     pub(crate) fn settle_arte_payment(&mut self, actor: crate::ActorId, paid: u32) {
-        if self.actors[actor.index()].side != Side::Party {
+        if self.actors[actor].side != Side::Party {
             return;
         }
-        let chance = self.actors[actor.index()].equipment.free_arte_chance;
-        self.runtime[actor.index()].free_arte_pending =
+        let chance = self.actors[actor].equipment.free_arte_chance;
+        self.runtime[actor].free_arte_pending =
             paid != 0 && chance != 0 && self.random.next_u16() % 100 < u16::from(chance);
     }
 

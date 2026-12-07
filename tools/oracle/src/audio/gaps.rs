@@ -2,6 +2,7 @@
 use super::hash;
 use anyhow::{Context, Result, ensure};
 use hound::{SampleFormat, WavReader};
+use resonance_content::requirements;
 use serde::Serialize;
 use std::path::Path;
 
@@ -86,20 +87,16 @@ pub(crate) fn analyze(reference: &Path, actual: &Path, window: Window) -> Result
     let mut a = WavReader::open(reference)?;
     let mut b = WavReader::open(actual)?;
     let spec = a.spec();
-    ensure!(
-        spec == b.spec()
-            && spec.channels == 2
-            && spec.bits_per_sample == 16
-            && spec.sample_format == SampleFormat::Int,
-        "silence analysis requires matching stereo PCM16 WAVs"
-    );
-    ensure!(
-        window.frames > 0
-            && u64::from(window.actual_start_frame) + u64::from(window.frames)
-                <= u64::from(b.duration())
-            && window.reference_start_frame < a.duration(),
-        "invalid silence-analysis window"
-    );
+    requirements! {
+        "silence analysis requires matching stereo PCM16 WAVs" =>
+            spec == b.spec(), spec.channels == 2, spec.bits_per_sample == 16,
+            spec.sample_format == SampleFormat::Int;
+        "invalid silence-analysis window" =>
+            window.frames > 0,
+            u64::from(window.actual_start_frame) + u64::from(window.frames)
+                <= u64::from(b.duration()),
+            window.reference_start_frame < a.duration();
+    }
     a.seek(window.reference_start_frame)?;
     b.seek(window.actual_start_frame)?;
     fn frames(

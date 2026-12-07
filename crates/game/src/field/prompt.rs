@@ -6,12 +6,16 @@ const FADE_TICKS: u16 = 20;
 
 // The label number is also the texture slot. Legacy slot 3 uses Leave.
 macro_rules! actions {
-    ($($name:ident = $id:literal),+ $(,)?) => {
+    ($($name:ident = $id:literal => $label:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[repr(u8)]
         pub enum FieldAction { $($name = $id,)+ }
 
         impl FieldAction {
+            pub fn label(self) -> &'static str {
+                match self { $(Self::$name => $label,)+ }
+            }
+
             pub(super) fn from_id(id: u32) -> Result<Option<Self>> {
                 Ok(match id {
                     0 => None,
@@ -25,10 +29,14 @@ macro_rules! actions {
 }
 
 actions! {
-    Enter = 1, Talk = 2, Shop = 4, Examine = 5, Open = 6, Push = 7, Pull = 8,
-    Operate = 9, Switch = 10, Climb = 11, Descend = 12, Jump = 13, Hit = 14,
-    Read = 15, Rest = 16, Eat = 17, Leave = 18, Move = 19, Grab = 20,
-    Question = 21, Exclamation = 22, Save = 23, Warp = 24,
+    Enter = 1 => "go_in", Talk = 2 => "talk", Shop = 4 => "shop",
+    Examine = 5 => "examine", Open = 6 => "open", Push = 7 => "push",
+    Pull = 8 => "pull", Operate = 9 => "operate", Switch = 10 => "switch",
+    Climb = 11 => "climb", Descend = 12 => "descend", Jump = 13 => "jump",
+    Hit = 14 => "hit", Read = 15 => "read", Rest = 16 => "rest",
+    Eat = 17 => "eat", Leave = 18 => "go_out", Move = 19 => "move",
+    Grab = 20 => "grab", Question = 21 => "question", Exclamation = 22 => "exclamation",
+    Save = 23 => "save", Warp = 24 => "warp",
 }
 
 impl super::FieldSession {
@@ -57,8 +65,8 @@ impl super::FieldSession {
 
     pub(super) fn interaction_action(&self) -> Result<Option<FieldAction>> {
         let world = &self.events.world;
-        if super::save_point::SavePoints::sealed_target(world).is_some()
-            || super::treasure::Treasures::target(world).is_some()
+        if super::save_point::FieldObjects::sealed_target(world).is_some()
+            || super::treasure::target(world).is_some()
         {
             return Ok(Some(FieldAction::Examine));
         }
@@ -146,8 +154,7 @@ mod tests {
         assert_eq!(hints.prompt.unwrap().opacity, 80);
         hints.step(Some(FieldAction::Save), true);
         let prompt = hints.prompt.unwrap();
-        assert_eq!(prompt.action, FieldAction::Save);
-        assert_eq!(prompt.opacity, 88);
+        resonance_content::observe!(prompt.action => FieldAction::Save, prompt.opacity => 88);
         for _ in 0..11 {
             hints.step(None, true);
         }

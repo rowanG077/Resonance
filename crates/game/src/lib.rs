@@ -1,4 +1,20 @@
 //! High-level title behavior. No rendering, original RAM, or disc dependencies.
+#[cfg(test)]
+extern crate self as resonance_game;
+
+#[cfg(test)]
+#[macro_use]
+#[path = "../tests/common/mod.rs"]
+mod common;
+#[cfg(test)]
+pub use common::bytecode;
+#[cfg(test)]
+#[path = "../../resonance-events/tests/common/commands.rs"]
+pub mod commands;
+#[cfg(test)]
+#[path = "../../resonance-events/tests/common/model.rs"]
+pub mod test_model;
+
 pub mod authored;
 pub mod battle;
 pub mod boot;
@@ -9,11 +25,11 @@ pub mod choice;
 pub mod clock;
 pub mod dialogue;
 pub mod field;
+pub use field::service::Live;
 pub mod game_over;
 pub mod menu;
 #[cfg(test)]
-#[path = "../tests/common/menu_party.rs"]
-mod menu_fixture;
+use common::field_menu as menu_fixture;
 pub mod overworld;
 pub mod replay;
 pub mod screen_resources;
@@ -70,7 +86,7 @@ impl DirectionRepeat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use menu::script::{Catalog, TitleController};
+    use menu::script::{Catalog, External};
 
     #[test]
     fn confirm_requires_a_visible_menu_and_dispatches_supported_entries() -> anyhow::Result<()> {
@@ -80,53 +96,55 @@ mod tests {
             ..Default::default()
         };
         let mut title = TitleSession::default();
-        let mut controller = TitleController::open(Catalog::stock()?, title, Default::default())?;
+        let mut controller = External::open_title(Catalog::stock()?, title, Default::default())?;
         let mut step = |session: &mut TitleSession, input| {
-            controller.advance(session, input, Default::default(), None)
+            controller.advance_title(session, input, Default::default(), None)
         };
-        assert_eq!(step(&mut title, accept)?.0, None);
-        for _ in 0..32 {
-            step(&mut title, MenuInput::default())?;
-        }
-        assert_eq!(step(&mut title, accept)?.0, Some(TitleAction::NewGame));
         let down = MenuInput {
             down: true,
             ..accept
         };
-        assert_eq!(step(&mut title, down)?.0, Some(TitleAction::Load));
+        run_steps!(|input| step(&mut title, input).unwrap().0;
+            [accept => None];
+        );
+        for _ in 0..32 {
+            step(&mut title, MenuInput::default())?;
+        }
+        run_steps!(|input| step(&mut title, input).unwrap().0;
+            [accept => Some(TitleAction::NewGame), down => Some(TitleAction::Load)];
+        );
         title.sound_test = true;
-        assert_eq!(step(&mut title, down)?.0, Some(TitleAction::Customize));
-        assert_eq!(step(&mut title, down)?.0, None);
+        run_steps!(|input| step(&mut title, input).unwrap().0;
+            [down => Some(TitleAction::Customize), down => None];
+        );
         Ok(())
     }
 
     #[test]
     fn reveal_and_wrap_visible_entries() -> anyhow::Result<()> {
         let mut title = TitleSession::default();
-        let mut controller = TitleController::open(Catalog::stock()?, title, Default::default())?;
+        let mut controller = External::open_title(Catalog::stock()?, title, Default::default())?;
         let up = MenuInput {
             reveal: true,
             up: true,
             ..Default::default()
         };
-        controller.advance(&mut title, up, Default::default(), None)?;
-        assert_eq!(controller.ui().get("menu::title_state::selected", -1), 0);
+        let down = MenuInput {
+            down: true,
+            ..Default::default()
+        };
+        let row = "menu::title_state::selected";
+        run_steps!(|input| controller.advance_title(&mut title, input, Default::default(), None).unwrap();
+            [up] controller.ui().get(row, -1) => 0;
+        );
         for _ in 0..32 {
-            controller.advance(&mut title, MenuInput::default(), Default::default(), None)?;
+            controller.advance_title(&mut title, MenuInput::default(), Default::default(), None)?;
         }
-        assert_eq!(controller.ui().get("menu::title_state::opacity", -1), 255);
-        controller.advance(&mut title, up, Default::default(), None)?;
-        assert_eq!(controller.ui().get("menu::title_state::selected", -1), 2);
-        controller.advance(
-            &mut title,
-            MenuInput {
-                down: true,
-                ..Default::default()
-            },
-            Default::default(),
-            None,
-        )?;
-        assert_eq!(controller.ui().get("menu::title_state::selected", -1), 0);
+        run_steps!(|input| controller.advance_title(&mut title, input, Default::default(), None).unwrap();
+            [] controller.ui().get("menu::title_state::opacity", -1) => 255;
+            [up] controller.ui().get(row, -1) => 2;
+            [down] controller.ui().get(row, -1) => 0;
+        );
         Ok(())
     }
 

@@ -406,13 +406,3 @@ pub fn catalogue(input: TokenStream) -> TokenStream {
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }
-
-/// Publish per-field flag enums and the script visitor from shared declarations.
-#[proc_macro]
-pub fn scene_flags(input: TokenStream) -> TokenStream {
-    use syn::parse::Parser;
-    catalogue::scenes
-        .parse(input)
-        .unwrap_or_else(syn::Error::into_compile_error)
-        .into()
-}

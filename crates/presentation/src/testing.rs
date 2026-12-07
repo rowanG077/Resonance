@@ -136,7 +136,7 @@ fn advance(world: &mut World) {
             return Ok(());
         };
         if session.overworld().is_some()
-            || session.events().battle_pending()
+            || session.events.battle_pending()
             || world.contains_resource::<super::battle::Owner>()
         {
             world.resource_mut::<Controls>().skipping = false;

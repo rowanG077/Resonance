@@ -1,6 +1,11 @@
 //! Restore the captured-mesh regression against native draw compilation and encoding.
+use super::super::SceneSample;
 use super::*;
-use crate::test_support::gpu;
+use crate::test_support::TestApp;
+use crate::{
+    materials::{GeometryData, GeometryVertex},
+    test_support::gpu,
+};
 use bevy::{
     asset::RenderAssetUsages,
     camera::{RenderTarget, visibility::NoFrustumCulling},
@@ -31,32 +36,24 @@ fn assert_steady(app: &mut App, vertices: usize) {
 #[test]
 #[ignore = "requires a GPU; checks native captured-mesh depth, culling, and masked battle samples"]
 fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()> {
-    use crate::anti_aliasing::{AntiAliasingCapabilities, AntiAliasingSettings};
+    use crate::anti_aliasing::AntiAliasingSettings;
     let mut app = gpu::app(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
     let scene = gpu::scene(&mut app, 12, 12);
     let output = gpu::target(&mut app, 12, 12);
-    app.world_mut()
-        .resource_mut::<Assets<Image>>()
-        .get_mut(&output)
-        .unwrap()
-        .texture_descriptor
-        .usage |= TextureUsages::COPY_SRC;
+    app.edit_asset(&output).texture_descriptor.usage |= TextureUsages::COPY_SRC;
     crate::gpu_prepare::install(&mut app);
-    let white = gpu::rgba(&mut app, 1, 1, vec![255; 4]);
+    let white = gpu::white(&mut app);
     // Sample the corner of one opaque mask surrounded by transparent pages.
     // Every bilinear tap must stay inside the selected texel.
     let mut pixels = vec![0; 4 * 3 * 4];
     pixels[(4 + 2) * 4 + 3] = 255;
     let sheet = gpu::rgba(&mut app, 4, 3, pixels);
-    let shader = app
-        .world_mut()
-        .resource_mut::<Assets<Shader>>()
-        .add(Shader::from_wgsl(
-            DEPTH_SHADER,
-            "captured-mesh synthetic depth",
-        ));
+    let shader = app.add_asset(Shader::from_wgsl(
+        DEPTH_SHADER,
+        "captured-mesh synthetic depth",
+    ));
     let positions = [[-1., -1., 0.5], [3., -1., 0.5], [-1., 3., 0.5]];
-    let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(
+    let mesh = app.add_asset(
         Mesh::new(
             PrimitiveTopology::TriangleList,
             RenderAssetUsages::default(),
@@ -66,23 +63,9 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
         .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.5; 2]; 3])
         .with_inserted_indices(Indices::U16(vec![0, 1, 2])),
     );
-    let preparation = crate::gpu_prepare::Shared::new(app.world());
-    {
-        let mut report = preparation.0.lock().unwrap();
-        for samples in [1, 2] {
-            report.prepare(
-                crate::gpu_prepare::View::Field,
-                mesh.id(),
-                super::super::Prepare::SceneSample {
-                    masked: false,
-                    depth_test: true,
-                },
-                false,
-                Some(samples),
-            );
-        }
-        report.armed = true;
-    }
+    let preparation = gpu::requests(&app, |report| {
+        report.capture_mesh(mesh.id());
+    });
     app.world_mut().spawn((
         Camera3d::default(),
         Msaa::Off,
@@ -93,22 +76,15 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
     assert_eq!(warmed.len(), 2);
     // No draw entity existed during preparation. Its first use, including
     // after an AA change, must select one of those completed pipelines.
-    let entity = app
-        .world_mut()
-        .spawn((
-            Mesh3d(mesh.clone()),
-            super::super::SceneSample::default(),
-            Transform::IDENTITY,
-            NoFrustumCulling,
-        ))
-        .id();
-    let modes = app
-        .world()
-        .resource::<AntiAliasingCapabilities>()
-        .available_modes()
-        .to_vec();
+    let entity = app.spawn_node((
+        Mesh3d(mesh.clone()),
+        SceneSample::default(),
+        Transform::IDENTITY,
+        NoFrustumCulling,
+    ));
+    let modes = gpu::modes(&app);
     for mode in modes {
-        app.world_mut().resource_mut::<AntiAliasingSettings>().0 = mode;
+        app.edit_resource::<AntiAliasingSettings>().0 = mode;
         let samples = mode.samples();
         let depth_pipeline = {
             let world = app.sub_app(RenderApp).world();
@@ -146,38 +122,26 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
             (Some(&white), None, false, false),
         ] {
             let masked = mask.is_some();
-            app.world_mut()
-                .entity_mut(entity)
-                .insert(super::super::SceneSample {
-                    mask: mask.cloned(),
-                    mask_region,
-                    depth_test,
-                    tint: Vec4::new(0., 0., 0., 1.),
-                    ..default()
-                });
-            app.world_mut()
-                .resource_mut::<Assets<Mesh>>()
-                .get_mut(&mesh)
-                .unwrap()
-                .insert_indices(Indices::U16(if reversed {
-                    vec![0, 2, 1]
-                } else {
-                    vec![0, 1, 2]
-                }));
+            *app.edit_component::<SceneSample>(entity) = SceneSample {
+                mask: mask.cloned(),
+                mask_region,
+                depth_test,
+                tint: Vec4::new(0., 0., 0., 1.),
+                ..default()
+            };
+            let winding = if reversed { [0, 2, 1] } else { [0, 1, 2] };
+            app.edit_asset(&mesh)
+                .insert_indices(Indices::U16(winding.to_vec()));
             if masked {
-                app.world_mut()
-                    .resource_mut::<Assets<Mesh>>()
-                    .get_mut(&mesh)
-                    .unwrap()
-                    .remove_indices();
-                let geometry = crate::materials::GeometryData::default();
+                app.edit_asset(&mesh).remove_indices();
+                let geometry = GeometryData::default();
                 // The stream owns its draw count: the mesh has only three vertices,
                 // while the visible triangle follows three degenerate ones here.
                 geometry.replace(
                     [None, None, None]
                         .into_iter()
-                        .chain((if reversed { [0, 2, 1] } else { [0, 1, 2] }).map(Some))
-                        .map(|i| crate::materials::GeometryVertex {
+                        .chain(winding.map(|i| Some(i as usize)))
+                        .map(|i| GeometryVertex {
                             position: Vec3::from_array(i.map_or([2., 2., 0.5], |i| positions[i]))
                                 .extend(1.)
                                 .to_array(),
@@ -188,44 +152,35 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                 );
                 app.world_mut().entity_mut(entity).insert(geometry);
             } else {
-                app.world_mut()
-                    .entity_mut(entity)
-                    .remove::<crate::materials::GeometryData>();
+                app.world_mut().entity_mut(entity).remove::<GeometryData>();
             }
             gpu::render_until(
                 &mut app,
                 "scene-sample test pipelines did not prepare",
                 |app| {
                     let world = app.sub_app(RenderApp).world();
-                    let frame = world.resource::<FrameState>();
+                    let FrameState {
+                        frame, resolved, ..
+                    } = world.resource::<FrameState>();
                     let cache = world.resource::<PipelineCache>();
                     let images = world.resource::<RenderAssets<GpuImage>>();
-                    frame.frame.materials.iter().any(|material| {
+                    frame.materials.iter().any(|material| {
                         material.key == Prepare::SceneSample { masked, depth_test }
                             && material.textures[0].is_some() == masked
-                    }) && frame
-                        .frame
-                        .draws
-                        .iter()
-                        .any(|draw| draw.geometry.is_some() == masked)
+                    }) && frame.draws.iter().any(|d| d.geometry.is_some() == masked)
                         && cache.get_render_pipeline(depth_pipeline).is_some()
-                        && images.get(&white).is_some()
-                        && images.get(&sheet).is_some()
-                        && images.get(&output).is_some()
-                        && frame
-                            .frame
-                            .passes
+                        && [&white, &sheet, &output]
                             .iter()
-                            .any(|pass| pass.samples == samples)
-                        && frame
-                            .resolved
+                            .all(|&h| images.get(h).is_some())
+                        && frame.passes.iter().any(|pass| pass.samples == samples)
+                        && resolved
                             .iter()
                             .flatten()
-                            .any(|draw| cache.get_render_pipeline(draw.pipeline).is_some())
+                            .any(|d| cache.get_render_pipeline(d.pipeline).is_some())
                 },
             )?;
             if !masked {
-                let state = app.sub_app(RenderApp).world().resource::<FrameState>();
+                let state = app.sub_app(RenderApp).read_resource::<FrameState>();
                 let draw = state
                     .resolved
                     .iter()
@@ -248,23 +203,21 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                 // The synthetic triangle is already in clip space. All other
                 // geometry and bindings are those compiled by the native renderer.
                 queue.write_buffer(
-                    &renderer.buffers.as_ref().unwrap().uniforms,
+                    &renderer.buffers.uniforms,
                     0,
                     bytemuck::cast_slice(&[Mat4::IDENTITY.to_cols_array(); 2]),
                 );
                 let size = images.get(&output).unwrap().texture.size();
-                let depth = device
-                    .create_texture(&TextureDescriptor {
-                        label: Some("captured-mesh test depth"),
-                        size,
-                        mip_level_count: 1,
-                        sample_count: samples,
-                        dimension: TextureDimension::D2,
-                        format: DEPTH_FORMAT,
-                        usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    })
-                    .create_view(&default());
+                let depth = crate::renderer::fullscreen::texture(
+                    device,
+                    "captured-mesh test depth",
+                    size,
+                    DEPTH_FORMAT,
+                    samples,
+                    TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+                    false,
+                )
+                .create_view(&default());
                 let sampler = device.create_sampler(&SamplerDescriptor::default());
                 let group = device.create_bind_group(
                     "captured-mesh test scene",
@@ -295,33 +248,27 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                     pass.draw(0..3, 0..1);
                 }
                 {
-                    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-                        label: Some("captured-mesh test"),
-                        color_attachments: &[Some(RenderPassColorAttachment {
-                            view: &images.get(&output).unwrap().texture_view,
-                            depth_slice: None,
-                            resolve_target: None,
-                            ops: Operations {
-                                load: LoadOp::Clear(wgpu::Color::WHITE),
-                                store: StoreOp::Store,
-                            },
-                        })],
-                        ..default()
-                    });
-                    pass.set_bind_group(2, &group, &[]);
-                    encode(
-                        &mut pass,
-                        state,
-                        0..1,
-                        &renderer.frame_group.as_ref().unwrap().1,
-                        cache,
+                    let destination = &images.get(&output).unwrap().texture_view;
+                    let mut pass = Target::default().begin(
+                        &mut encoder,
+                        "captured-mesh test",
+                        destination,
+                        wgpu::Color::WHITE,
                         false,
-                        if masked {
-                            Phase::Particles
-                        } else {
-                            Phase::Captures
-                        },
                     );
+                    pass.set_bind_group(2, &group, &[]);
+                    let phase = if masked {
+                        Phase::Particles
+                    } else {
+                        Phase::Captures
+                    };
+                    Recording {
+                        state,
+                        cache,
+                        frame_group: renderer.frame_group.as_ref().unwrap().1.clone(),
+                        immediate: false,
+                    }
+                    .views(&mut pass, 0..1, phase);
                 }
                 gpu::read_rows(world, encoder, &images.get(&output).unwrap().texture)
             };
@@ -353,12 +300,8 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                 // Use real draws and pixel readback through edits and visibility,
                 // with the upload counters guarding the steady-frame cost.
                 assert_steady(&mut app, 6);
-                let geometry = app
-                    .world()
-                    .get::<crate::materials::GeometryData>(entity)
-                    .unwrap()
-                    .clone();
-                let vertex = |position: [f32; 3]| crate::materials::GeometryVertex {
+                let geometry = app.component::<GeometryData>(entity).clone();
+                let vertex = |position: [f32; 3]| GeometryVertex {
                     position: Vec3::from_array(position).extend(1.).to_array(),
                     normal: [0.; 4],
                     uv: [0.5; 4],
@@ -370,17 +313,13 @@ fn captured_meshes_obey_per_sample_depth_in_every_aa_mode() -> anyhow::Result<()
                 })?;
                 let changed = capture(&app)?;
                 assert_eq!(&changed[4 * 256 + 10 * 4..4 * 256 + 10 * 4 + 4], &[255; 4]);
-                app.world_mut()
-                    .entity_mut(entity)
-                    .insert(Visibility::Hidden);
+                *app.edit_component::<Visibility>(entity) = Visibility::Hidden;
                 gpu::render_until(&mut app, "hidden stream remained visible", |app| {
                     gpu::drawn(app).draws.is_empty()
                 })?;
                 assert_eq!(gpu::drawn(&app).geometry.surface_vertices, 0);
                 geometry.replace(positions.into_iter().map(vertex));
-                app.world_mut()
-                    .entity_mut(entity)
-                    .insert(Visibility::Inherited);
+                *app.edit_component::<Visibility>(entity) = Visibility::Inherited;
                 gpu::render_until(&mut app, "restored stream was not uploaded", |app| {
                     gpu::drawn(app).geometry.surface_upload_bytes == 3 * 64
                 })?;

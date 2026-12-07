@@ -6,11 +6,6 @@ pub const STRATEGY_NAME_CHARACTERS: usize = 31;
 
 pub use crate::strategy::STRATEGY_COUNTS;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StrategyOption {
-    pub characters: crate::items::Characters,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyPreset {
     pub name: String,
@@ -25,12 +20,11 @@ impl StrategyPreset {
 
     /// Saved orders may use an authored name resolved only when displayed.
     pub fn validate_parts(name: Option<&str>, members: &BTreeMap<Key, [u8; 3]>) -> Result<()> {
-        ensure!(
+        requirements!("invalid strategy preset" =>
             name.is_none_or(|name| !name.is_empty()
                 && name.chars().count() <= STRATEGY_NAME_CHARACTERS
-                && name.chars().all(|c| !c.is_control()))
-                && valid_orders(members),
-            "invalid strategy preset"
+                && name.chars().all(|c| !c.is_control())),
+            valid_orders(members)
         );
         Ok(())
     }
@@ -61,7 +55,7 @@ mod tests {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StrategyData {
-    pub groups: [Vec<StrategyOption>; 3],
+    pub groups: [Vec<crate::items::Characters>; 3],
     pub presets: [BTreeMap<Key, [u8; 3]>; 3],
     pub default_positions: BTreeMap<Key, u8>,
     pub positions: [u8; crate::strategy::PositionStrategy::ALL.len()],
@@ -69,23 +63,20 @@ pub struct StrategyData {
 
 impl StrategyData {
     pub fn validate_rules(&self) -> Result<()> {
-        ensure!(
-            self.groups
-                .iter()
-                .zip(STRATEGY_COUNTS)
-                .all(|(group, count)| group.len() == count
-                    && group.iter().all(|item| !item.characters.is_empty()))
-                && self
+        requirements! {
+            "invalid strategy definitions" =>
+                self.groups
+                    .iter()
+                    .zip(STRATEGY_COUNTS)
+                    .all(|(group, count)| group.len() == count
+                        && group.iter().all(|item| !item.is_empty())),
+                self
                     .default_positions
                     .values()
                     .chain(&self.positions)
-                    .all(|&v| usize::from(v) < crate::strategy::Lane::ALL.len()),
-            "invalid strategy definitions"
-        );
-        ensure!(
-            self.presets.iter().all(valid_orders),
-            "invalid strategy preset choices"
-        );
+                    .all(|&v| usize::from(v) < crate::strategy::Lane::ALL.len());
+            "invalid strategy preset choices" => self.presets.iter().all(valid_orders);
+        }
         Ok(())
     }
     pub fn lane(&self, member: &Key, choice: u8) -> usize {

@@ -9,6 +9,7 @@ use crate::{
     },
 };
 use resonance_content::battle_effect::*;
+use resonance_content::observe;
 
 impl Effects {
     pub(crate) fn advance_ticks(&mut self, frame: &BattleFrame, ticks: u32) -> Result<()> {
@@ -19,12 +20,18 @@ impl Effects {
     }
 }
 
+impl EffectAppearance {
+    pub(crate) const fn fixture(resource: u32, member: u16) -> Self {
+        Self {
+            resource: ResourceId(resource),
+            member,
+        }
+    }
+}
+
 impl EffectRequest {
     pub(crate) fn fixture(resource: ResourceId, origin: [f32; 3]) -> Self {
-        let appearance = EffectAppearance {
-            resource,
-            member: 1,
-        };
+        let appearance = EffectAppearance::fixture(resource.0, 1);
         appearance.at(ActorId(0), ActorId(0), origin, 0.)
     }
 }
@@ -120,14 +127,29 @@ fn scene(
     )
 }
 
+impl EffectDefinition {
+    pub(crate) fn fixture(
+        events: Vec<ScheduledEvent>,
+        particles: impl IntoIterator<Item = (u8, Arc<ParticleDefinition>)>,
+    ) -> Arc<Self> {
+        let source = Arc::new(SourceBank {
+            programs: vec![events],
+            ..SourceBank::default()
+        });
+        let mut program = Self::new(&source, 0);
+        program.particles.extend(particles);
+        for event in &source.programs[0] {
+            program.index(event);
+        }
+        Arc::new(program)
+    }
+}
+
 fn definition(
     events: Vec<ScheduledEvent>,
     particle: Arc<ParticleDefinition>,
 ) -> Arc<EffectDefinition> {
-    Arc::new(EffectDefinition {
-        events: events.into(),
-        particles: [(0, particle)].into(),
-    })
+    EffectDefinition::fixture(events, [(0, particle)])
 }
 fn bank(members: impl IntoIterator<Item = (u16, Arc<EffectDefinition>)>) -> Result<EffectBank> {
     bind(BTreeMap::new(), members)
@@ -136,10 +158,10 @@ fn bind(
     models: BTreeMap<u8, crate::PreparedEffectModel>,
     members: impl IntoIterator<Item = (u16, Arc<EffectDefinition>)>,
 ) -> Result<EffectBank> {
-    EffectBank::new(
+    EffectBank::select(
         ResourceId(77),
         models,
-        members.into_iter().collect(),
+        members.into_iter().map(|(id, def)| (id, def, false)),
         &mut |id| Ok(Some(crate::Sound::Cue(id))),
         &Diagnostics::new(true),
     )
@@ -184,8 +206,8 @@ fn quad(vertices: [[f32; 3]; 4]) -> ParticleGeometry {
     }
 }
 
-fn fixed(value: f32) -> Option<ValueRange> {
-    Some(ValueRange::fixed(value))
+fn fixed<T: From<ValueRange>>(value: f32) -> Option<T> {
+    Some(ValueRange::fixed(value).into())
 }
 
 fn effect_at(heading: f32) -> BattleFrame {
@@ -306,14 +328,12 @@ fn authored_fourth_corner_edits_reach_the_particle_frame() -> Result<()> {
     let ParticleGeometry::Quad { vertices, .. } = first_state(particle, birth)?.geometry else {
         panic!("quad changed geometry")
     };
-    assert_eq!(&vertices[..3], &original[..3]);
-    assert_eq!(vertices[3], [30., 40., 50.]);
+    observe!(&vertices[..3] => &original[..3], vertices[3] => [30., 40., 50.]);
     Ok(())
 }
 
 #[test]
 fn quad_corner_velocity_and_independent_sums_share_the_authored_draws() -> Result<()> {
-    use resonance_content::battle_effect::{BirthField, BirthSum};
     let first = drawn(10., 20., 1., 0);
     let second = drawn(30., 40., 1., 1);
     let mut particle = particle_definition(77);
@@ -325,21 +345,17 @@ fn quad_corner_velocity_and_independent_sums_share_the_authored_draws() -> Resul
     birth.color[0] = Some(first);
     birth.color[1] = Some(second);
     birth.vertex_velocity[3][1] = fixed(2.);
-    birth.sums.push(BirthSum {
-        field: BirthField::QuadVertex { corner: 3, axis: 0 },
-        terms: vec![first, second],
-    });
+    birth.vertices[3][0] = Some(Parameter::Sum(vec![first, second]));
     let state = first_state(particle, birth)?;
     let ParticleGeometry::Quad { vertices, velocity } = state.geometry else {
         panic!("quad changed geometry")
     };
-    assert_eq!(
-        vertices[3][0],
-        f32::from(state.colors[0][0] + state.colors[0][1])
+    observe!(
+        vertices[3][0] => f32::from(state.colors[0][0] + state.colors[0][1]),
+        vertices[3][1] => 2.,
+        velocity[3] => [0., 2., 0.],
+        &vertices[..3] => &[[0.; 3]; 3],
     );
-    assert_eq!(vertices[3][1], 2.);
-    assert_eq!(velocity[3], [0., 2., 0.]);
-    assert_eq!(&vertices[..3], &[[0.; 3]; 3]);
     Ok(())
 }
 
@@ -465,12 +481,10 @@ fn delayed_size_motion_targets_its_birth_before_integration_and_waits_when_pause
     for z in [155., 161.] {
         effects.advance(&frame, false)?;
         expected[3] -= 0.5;
-        assert_eq!(offsets(&effects), expected);
-        assert_eq!(sizes(&effects), [150., 32., 32., z, 64.]);
+        observe!(offsets(&effects) => expected, sizes(&effects) => [150., 32., 32., z, 64.]);
         for (index, p) in effects.particles.values().enumerate() {
-            assert_eq!(
-                dimensions(&p.frame.state)[..2],
-                if index == 3 { [32.; 2] } else { [0.; 2] }
+            observe!(
+                dimensions(&p.frame.state)[..2] => if index == 3 { [32.; 2] } else { [0.; 2] },
             );
         }
     }
@@ -493,8 +507,7 @@ fn delayed_motion_preserves_rotation_and_stops_selected_spin() -> Result<()> {
     };
     for (heading, expected) in [(0., [-1.5, -2.4, 1.5]), (90., [1.5, -2.4, 1.5])] {
         let [_, _, state] = motion_trace(heading, birth.clone(), [(2, change.clone())])?;
-        assert_eq!(state.angular_velocity[..2], [0., 3.]);
-        assert_eq!(state.angles[1], 19. - heading);
+        observe!(state.angular_velocity[..2] => [0., 3.], state.angles[1] => 19. - heading);
         for (actual, expected) in state.velocity.into_iter().zip(expected) {
             assert!((actual - expected).abs() < 0.0001, "heading {heading}");
         }
@@ -505,8 +518,8 @@ fn delayed_motion_preserves_rotation_and_stops_selected_spin() -> Result<()> {
 #[test]
 fn delayed_forward_motion_uses_retained_heading_and_stops_acceleration() -> Result<()> {
     let birth = ParticleBirth {
-        offset: [fixed(0.); 3],
-        velocity: [fixed(0.); 3],
+        offset: [0.; 3].map(fixed),
+        velocity: [0.; 3].map(fixed),
         acceleration: [fixed(0.); 3],
         ..Default::default()
     };
@@ -569,8 +582,7 @@ fn delayed_local_jerk_changes_only_its_particle_after_velocity_updates() -> Resu
     }
     // The second birth still integrates the shared template's world-space jerk.
     let sibling = &effects.frames()[1].state;
-    assert_eq!(sibling.acceleration, [0., 0., 5.]);
-    assert_eq!(sibling.offset, [0., 0., 10.]);
+    observe!(sibling.acceleration => [0., 0., 5.], sibling.offset => [0., 0., 10.]);
     Ok(())
 }
 
@@ -654,8 +666,7 @@ fn ambient_births_match_recorded_arena_clock_and_world_origin() -> Result<()> {
     assert_eq!(particle.state.offset, [2800., 200., 0.]);
     ruins.advance(&frame, false)?;
     let particle = &ruins.frames()[0];
-    assert!(particle.state.offset[0].abs() < 0.001);
-    assert_eq!(particle.state.offset[2], -2800.);
+    observe!(particle.state.offset[0].abs() < 0.001, particle.state.offset[2] => -2800.);
 
     let mut effects = ambient()?;
     let mut births = Vec::new();
@@ -670,18 +681,8 @@ fn ambient_births_match_recorded_arena_clock_and_world_origin() -> Result<()> {
     }
     // Arena 15 supplies the thirty-update repetition and entry hold;
     // arena 14 supplies the ordinary age-one delayed emission.
-    assert_eq!(
-        births,
-        [
-            (1, 0),
-            (6, 1),
-            (31, 0),
-            (36, 1),
-            (107, 0),
-            (112, 1),
-            (137, 0),
-            (142, 1)
-        ]
+    observe!(
+        births => [ (1, 0), (6, 1), (31, 0), (36, 1), (107, 0), (112, 1), (137, 0), (142, 1) ],
     );
     let mut paused = ambient()?;
     let mut uninterrupted = ambient()?;
@@ -755,11 +756,10 @@ fn action_effects_pause_births_with_the_actor_but_keep_particles_running() -> Re
     frame.clock = BattleClock::SpellTransition;
     for _ in 0..60 {
         effects.advance(&frame, false)?;
-        assert_eq!(effects.frames(), frozen);
-        assert_eq!(effects.particles.len(), 1);
+        observe!(effects.frames() => frozen, effects.particles.len() => 1);
     }
     frame.clock = BattleClock::Running;
-    frame.paused_actors.push(ActorId(0));
+    frame.paused_actors.insert(ActorId(0));
     for remaining in [1, 0] {
         frame.actors[0].hit_stop = remaining;
         effects.advance(&frame, false)?;
@@ -792,8 +792,7 @@ fn action_effects_pause_births_with_the_actor_but_keep_particles_running() -> Re
         }
         frame.cues.push(Cue::RetireActionEffects(id));
         let shown = effects.draw(&mut frame, 1)?;
-        assert!(effects.emitters.is_empty());
-        assert_eq!(shown[0].id, later_particle);
+        observe!(effects.emitters.is_empty(), shown[0].id => later_particle);
     }
     frame.actions.clear();
     effects.advance_ticks(&frame, 10)?;
@@ -813,7 +812,7 @@ fn action_emission_matches_recorded_hit_stop_delays() -> Result<()> {
     for tick in 0..55 {
         frame.paused_actors.clear();
         if matches!(tick, 23 | 24 | 32 | 33) {
-            frame.paused_actors.push(ActorId(0));
+            frame.paused_actors.insert(ActorId(0));
         }
         effects.tick(&mut frame)?;
         if effects.particles.values().any(|particle| particle.age == 1) {
@@ -849,8 +848,7 @@ fn scene_effects_hold_expire_and_clear_at_combat_retirement() -> Result<()> {
     let mut frame = effect_at(0.);
     assert!(effects.advance(&frame, false)?.is_empty());
     let first = effects.frames();
-    assert_eq!(first.len(), 1);
-    assert_eq!(first[0].origin, request().origin);
+    observe!(first.len() => 1, first[0].origin => request().origin);
     frame.cues.clear();
     effects.freeze(&frame, 5)?;
     effects.advance(&frame, false)?;
@@ -887,7 +885,7 @@ fn scene_effects_hold_expire_and_clear_at_combat_retirement() -> Result<()> {
         other_bank.member(1).unwrap(),
         effects.banks[&ResourceId(77)].member(1).unwrap()
     ));
-    effects.banks.insert(ResourceId(78), Arc::new(other_bank));
+    Arc::make_mut(&mut effects.banks).insert(ResourceId(78), other_bank);
     let cast = |id, bank| {
         let mut effect = EffectRequest::fixture(ResourceId(bank), request().origin);
         effect.owner = ActorId(id);
@@ -911,8 +909,7 @@ fn scene_effects_hold_expire_and_clear_at_combat_retirement() -> Result<()> {
         .iter()
         .map(|e| (e.request.owner, e.request.appearance.resource))
         .collect();
-    assert_eq!(particles, expected);
-    assert_eq!(emitters, expected);
+    observe!(particles => expected, emitters => expected);
     frame.cues = vec![Cue::CombatRetired];
     effects.advance(&frame, true)?;
     assert!(effects.frames().is_empty() && effects.emitters.is_empty());
@@ -954,8 +951,7 @@ fn bone_particles_sample_current_pose_with_explicit_following() -> Result<()> {
         Arc::make_mut(&mut frame.models[0].bones).global[0] = translated([2., 3., 4.]);
         effects.advance(&frame, false)?;
         let first = effects.frames()[0].clone();
-        assert_eq!(first.origin, [102., 13., 24.]);
-        assert_eq!(first.model.is_some(), static_model);
+        observe!(first.origin => [102., 13., 24.], first.model.is_some() => static_model);
         Arc::make_mut(&mut frame.models[0].bones).global[0] = Transform {
             translation: [30., 40., 50.],
             rotation: [0., 1., 0., 0.],
@@ -977,8 +973,7 @@ fn bone_particles_sample_current_pose_with_explicit_following() -> Result<()> {
                 first.origin
             }
         );
-        assert_eq!(next.state.offset, first.state.offset);
-        assert_eq!(next.state.angles, first.state.angles);
+        observe!(next.state.offset => first.state.offset, next.state.angles => first.state.angles);
         if following {
             frame.models[0].sole_lift = 0.;
             frame.models[0].world[3][1] -= 5.;
@@ -1078,11 +1073,9 @@ fn projectile_retirement_removes_attachments_but_finishes_independent_bursts() -
         };
         frame.cues = vec![Cue::InitializedEffect(spawn)];
         let first = &effects.draw(&mut frame, 1)?[0];
-        assert_eq!(effects.first_age(), 1);
-        assert_eq!(first.origin, origin);
+        observe!(effects.first_age() => 1, first.origin => origin);
         if followed {
-            assert!((first.state.angles[0] + 45.).abs() < 0.001);
-            assert_eq!(first.state.angles[1], 90.);
+            observe!((first.state.angles[0] + 45.).abs() < 0.001, first.state.angles[1] => 90.);
         }
         frame.projectiles[0].position[0] += 10.;
         let moved = &effects.draw(&mut frame, 2)?[0];
@@ -1140,11 +1133,10 @@ fn effects_keep_birth_order_and_retire_before_the_next_cast() -> Result<()> {
     frame.cues = requests;
     effects.advance(&frame, false)?;
     effects.write_frames(&mut published);
-    assert_eq!(
-        published.iter().map(|p| p.owner).collect::<Vec<_>>(),
-        [ActorId(0), ActorId(1)]
+    observe!(
+        published.iter().map(|p| p.owner).collect::<Vec<_>>() => [ActorId(0), ActorId(1)],
+        published.iter().all(|p| p.id > last_id),
     );
-    assert!(published.iter().all(|p| p.id > last_id));
     Ok(())
 }
 
@@ -1163,16 +1155,15 @@ fn birth_variation_faults_and_pool_pressure_do_not_damage_other_feedback() -> Re
             draw: None,
             reverse: false,
         };
-        assert_eq!(range.choice_count(), choices);
-        assert_eq!(
-            range.sample(1. - 0.5 / choices),
-            min + (choices - 1.) * step
+        observe!(
+            range.choice_count() => choices,
+            range.sample(1. - 0.5 / choices) => min + (choices - 1.) * step,
         );
     }
     let range = drawn(-10., 10., 0., 0);
     let birth = ParticleBirth {
         random_draws: 3,
-        offset: [range, drawn(-10., 10., 0., 1), range].map(Some),
+        offset: [range, drawn(-10., 10., 0., 1), range].map(|v| Some(v.into())),
         angular_velocity: [
             Some(ValueRange {
                 reverse: true,
@@ -1182,8 +1173,8 @@ fn birth_variation_faults_and_pool_pressure_do_not_damage_other_feedback() -> Re
             None,
         ],
         size: [
-            Some(drawn(10., 20., 0., 2)),
-            Some(drawn(20., 40., 0., 2)),
+            Some(drawn(10., 20., 0., 2).into()),
+            Some(drawn(20., 40., 0., 2).into()),
             None,
         ],
         palette: fixed(19.),
@@ -1192,7 +1183,7 @@ fn birth_variation_faults_and_pool_pressure_do_not_damage_other_feedback() -> Re
     #[cfg(feature = "test-support")]
     {
         let carried = ParticleBirth {
-            offset: [Some(range), None, None],
+            offset: [Some(range.into()), None, None],
             ..Default::default()
         };
         let mut replay = effects(
@@ -1224,8 +1215,7 @@ fn birth_variation_faults_and_pool_pressure_do_not_damage_other_feedback() -> Re
         let mut frame = effect_at(0.);
         let shown = replay.tick(&mut frame)?;
         replay.finish_fixture_birth_inputs()?;
-        assert_eq!(shown[0].state.offset, [-5., 5., -5.]);
-        assert_eq!(shown[0].state.angular_velocity[0], 5.);
+        observe!(shown[0].state.offset => [-5., 5., -5.], shown[0].state.angular_velocity[0] => 5.);
         replay.fixture_birth_inputs(vec![recorded(1, 3, carried, vec![], None)])?;
         replay.advance(&frame, false)?;
         replay.finish_fixture_birth_inputs()?;
@@ -1321,8 +1311,7 @@ fn passive_groups_repeat_per_owner_pause_and_retire() -> Result<()> {
                 let owner = particle.frame.owner.index();
                 let state = &particle.frame.state;
                 births[owner].push((tick, state.effect_group.unwrap()));
-                assert_eq!(particle.age, 1);
-                assert!((state.offset[1] - [27., 30.][owner]).abs() < 0.00001);
+                observe!(particle.age => 1, (state.offset[1] - [27., 30.][owner]).abs() < 0.00001);
             }
             effects.freeze(&frame, 1)?;
         }
@@ -1444,10 +1433,10 @@ fn floor_bounces_emit_prepared_children_once_per_crossing() -> Result<()> {
     child.data.state.offset = [0., 1., 0.];
     let parent = definition(births([0]), Arc::new(parent));
     assert!(bank([(1, parent.clone())]).is_err());
-    let child = Arc::new(EffectDefinition {
-        events: Arc::new(vec![particle_spawn(0, 1, Default::default())]),
-        particles: [(1, Arc::new(child))].into(),
-    });
+    let child = EffectDefinition::fixture(
+        vec![particle_spawn(0, 1, Default::default())],
+        [(1, Arc::new(child))],
+    );
     let bank = bank([(1, parent), (2, child)])?;
     let mut effects = strict_effects(bank)?;
     let frame = frame();
@@ -1459,8 +1448,7 @@ fn floor_bounces_emit_prepared_children_once_per_crossing() -> Result<()> {
     assert_eq!(parent.frame.origin[1] + parent.frame.state.offset[1], 0.);
     assert_eq!(parent.frame.state.velocity[1], 1.3);
     let child = &effects.particles[&crate::ParticleId(2)];
-    assert_eq!(child.frame.origin, [1., 0., 3.]);
-    assert_eq!(child.age, 1);
+    observe!(child.frame.origin => [1., 0., 3.], child.age => 1);
     effects.advance(&frame, true)?;
     effects.advance(&frame, false)?;
     assert_eq!(effects.particles.len(), 2);
@@ -1496,8 +1484,7 @@ fn spell_openings_preserve_existing_effect_schedules() -> Result<()> {
             .filter(|p| p.frame.owner == owner)
             .count()
     };
-    assert_eq!(births(&effects, ActorId(0)), 1);
-    assert_eq!(births(&effects, ActorId(1)), 3);
+    observe!(births(&effects, ActorId(0)) => 1, births(&effects, ActorId(1)) => 3);
     frame.clock = BattleClock::Running;
     effects.advance_ticks(&frame, 3)?;
     assert_eq!(births(&effects, ActorId(0)), 2);
@@ -1513,11 +1500,8 @@ fn holds_visit_only_pause_enabled_effects_and_menus_freeze_everything() -> Resul
     });
     let events = [(0, 0), (0, 1), (4, 0), (4, 1)]
         .map(|(at, slot)| particle_spawn(at, slot, Default::default()));
-    let pair = EffectDefinition {
-        events: Arc::new(Vec::from(events)),
-        particles: particles.into(),
-    };
-    let bank = bank([(1, Arc::new(pair))])?;
+    let pair = EffectDefinition::fixture(events.into(), particles);
+    let bank = bank([(1, pair)])?;
     let mut effects = Effects::new(vec![bank], None, 1, Diagnostics::new(true))?
         .with_passive(vec![passive(1, 20)])?;
     let mut frame = effect_at(0.);
@@ -1532,9 +1516,8 @@ fn holds_visit_only_pause_enabled_effects_and_menus_freeze_everything() -> Resul
         target: Some(ActorId(1)),
         elapsed: 1,
         blocked_slots: 0,
-        selected: vec![],
         selected_actions: vec![],
-        hidden: vec![],
+        hidden: Default::default(),
         stage_color: None,
         completion: None,
         combination: None,
@@ -1604,8 +1587,7 @@ fn holds_visit_only_pause_enabled_effects_and_menus_freeze_everything() -> Resul
                 .all(|particle| { particle.definition.data.during_pause || particle.age == 0 })
         );
     }
-    assert_eq!(effects.particles.len(), 4);
-    assert_eq!(effects.passive[0].remaining, passive_remaining);
+    observe!(effects.particles.len() => 4, effects.passive[0].remaining => passive_remaining);
     frame.clock = BattleClock::Running;
     effects.advance(&frame, false)?;
     assert!(effects.particles.values().all(|particle| particle.age > 0));
@@ -1644,11 +1626,10 @@ fn check_delayed_passive() -> Result<()> {
     frame.cues.clear();
     frame.clock = BattleClock::SpellTransition;
     delayed.advance_ticks(&frame, 20)?;
-    assert_eq!(
-        delayed.emitters.iter().map(|p| p.age).collect::<Vec<_>>(),
-        [2, 2]
+    observe!(
+        delayed.emitters.iter().map(|p| p.age).collect::<Vec<_>>() => [2, 2],
+        delayed.ages() => [1, 1],
     );
-    assert_eq!(delayed.ages(), [1, 1]);
     frame.clock = BattleClock::Running;
     check_steps(&mut delayed, [(1, 4), (2, 4), (3, 6)], |e, _| {
         e.advance(&frame, false)?;
@@ -1660,20 +1641,21 @@ fn check_delayed_passive() -> Result<()> {
 #[test]
 fn shared_timelines_keep_bank_audio_isolated_and_muted_cues_do_not_hold_emitters() -> Result<()> {
     let mut library = EffectLibrary::default();
-    library.insert(
-        1,
-        EffectDefinition {
-            events: vec![ScheduledEvent {
+    let source = Arc::new(SourceBank {
+        programs: vec![
+            vec![],
+            vec![ScheduledEvent {
                 at: 20,
                 operation: EffectOperation::Sound { id: 5, priority: 0 },
-            }]
-            .into(),
-            particles: BTreeMap::new(),
-        },
-    )?;
+            }],
+        ],
+        ..SourceBank::default()
+    });
+    library.warm(&source, &BTreeMap::new(), &|| false);
     let diagnostics = Diagnostics::new(true);
     let bind = |id, sound| {
-        library.bind(
+        library.prepare(
+            &source,
             ResourceId(id),
             &[1],
             BTreeMap::new(),
@@ -1716,24 +1698,29 @@ fn shared_timelines_keep_bank_audio_isolated_and_muted_cues_do_not_hold_emitters
 #[test]
 fn shared_effect_slots_use_the_emitting_actors_weapon() -> Result<()> {
     let mut bank = bank([])?;
-    let first = ActorId(0);
-    let second = ActorId(1);
-    for (actor, slot, resource) in [(first, 0, 7), (second, 0, 8), (first, 2, 9)] {
-        let model = effect_model(resource)?;
-        bank.bind_weapon_models(
-            slot,
-            actor,
-            crate::WeaponSlot(0),
-            Arc::new([(ResourceId(10), model)].into()),
-        );
-        bank.weapon_models
-            .get_mut(&(actor, slot))
-            .unwrap()
-            .installed = Some(ResourceId(10));
+    let [first, second] = [ActorId(0), ActorId(1)];
+    let cases = [(first, 0, 7), (second, 0, 8), (first, 2, 9)];
+    let weapon = ResourceId(10);
+    for (actor, slot, resource) in cases {
+        let variants = [(weapon, effect_model(resource)?)].into();
+        bank.bind_weapon_models(slot, actor, crate::WeaponSlot(0), Arc::new(variants));
     }
-    assert_eq!(bank.model(first, 0).unwrap().resource(), ResourceId(7));
-    assert_eq!(bank.model(second, 0).unwrap().resource(), ResourceId(8));
-    assert_eq!(bank.model(first, 2).unwrap().resource(), ResourceId(9));
-    assert!(bank.model(second, 2).is_none());
+    let id = bank.resource();
+    let mut effects = strict_effects(bank)?;
+    let mut frame = frame();
+    frame.weapons = [first, second]
+        .map(|owner| crate::WeaponFrame {
+            owner,
+            ..crate::WeaponFrame::fixture(weapon, true)
+        })
+        .into();
+    effects.advance(&frame, true)?;
+    for (actor, slot, expected) in cases {
+        assert_eq!(
+            effects.model(id, actor, slot).unwrap().resource(),
+            ResourceId(expected)
+        );
+    }
+    assert!(effects.model(id, second, 2).is_none());
     Ok(())
 }

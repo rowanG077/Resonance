@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::scenario::Step::Wait;
 use crate::{
     Actor,
     ActorAvailability::{Active, Dead, Petrified as Stone},
@@ -10,7 +11,8 @@ use Condition::{
     AttackDown, AttackUp, DefenseDown, DefenseUp, LongChant, MagicAttackUp, ShortChant, Weak,
 };
 use RecoveryTargets::*;
-use SpellPolicy::Static;
+use resonance_content::battle_scene::PatternPolicy::Static;
+use resonance_content::observe;
 
 const CASTER: ActorId = ActorId(0);
 const SECOND: ActorId = ActorId(1);
@@ -33,12 +35,12 @@ fn battle() -> Battle {
     roster([actor(Party), actor(Enemy), actor(Enemy)])
 }
 
-fn stat(condition: Condition, percent: u8, duration: Option<u16>) -> SpellBenefit {
-    Recovery(Benefit::Stat {
+fn stat(condition: Condition, percent: u8, duration: Option<u16>) -> Benefit {
+    Benefit::Stat {
         condition,
         percent,
         duration,
-    })
+    }
 }
 
 // A release runs on its own clock. Each visit uses the same source and
@@ -102,42 +104,104 @@ fn support(pulses: impl Into<Vec<SpellRecovery>>) -> Result<(Battle, Scene)> {
     Ok((battle, scene))
 }
 
-fn apply(battle: &mut Battle, to: ActorId, benefits: &[SpellBenefit]) -> Result<Vec<Cue>> {
+fn apply(battle: &mut Battle, to: ActorId, benefits: &[Benefit]) -> Result<Vec<Cue>> {
     let mut cues = Vec::new();
-    SpellBenefit::apply_all(benefits, battle, CASTER, to, &mut cues)?;
+    apply_benefits(benefits, battle, CASTER, to, &mut cues)?;
     Ok(cues)
 }
 
 fn labels(cues: &[Cue]) -> impl Iterator<Item = (ActorId, ConditionLabel)> + '_ {
-    cues.iter().filter_map(|cue| match cue {
-        Cue::ConditionLabel { actor, kind, .. } => Some((*actor, *kind)),
-        _ => None,
-    })
+    crate::tests::cue_values!(cues, Cue::ConditionLabel {actor,kind,..} => (*actor,*kind))
 }
 
-#[test]
-fn timed_refresh_keeps_a_battle_buff_until_cancellation() -> Result<()> {
-    for (up, down) in [(AttackUp, AttackDown), (DefenseUp, DefenseDown)] {
-        let mut battle = battle();
+resonance_content::scenarios! {
+    setup { let mut battle = battle(); }
+
+    timed_refresh_keeps_a_battle_buff_until_cancellation(
+        (up, down) in [(AttackUp, AttackDown), (DefenseUp, DefenseDown)]
+    ) {
         for (percent, duration) in [(15, None), (10, Some(1800))] {
             let buff = stat(up, percent, duration);
-            assert!(buff.valid());
+            assert!(buff.invalid_reason().is_none());
             apply(&mut battle, CASTER, &[buff])?;
             let actor = &mut battle.actors[0];
             for _ in 0..=1800 {
                 actor.advance_conditions(true);
             }
-            assert_eq!(actor.conditions.magnitude(up), 15);
-            assert_eq!(actor.conditions.remaining(up), None);
+            observe!(actor.conditions.magnitude(up) => 15, actor.conditions.remaining(up) => None);
         }
         let conditions = &mut battle.actors[0].conditions;
-        assert!(!conditions.apply_stat_condition(down, 10, 0, false));
-        assert!(!conditions.base().contains(up));
-        assert!(!conditions.base().contains(down));
-        assert!(conditions.apply_stat_condition(up, 10, 0, false));
-        assert_eq!(conditions.remaining(up), Some(1800));
+    } => [
+        !conditions.apply_stat_condition(down, 10, 0, false),
+        !conditions.base().contains(up),
+        !conditions.base().contains(down),
+        conditions.apply_stat_condition(up, 10, 0, false),
+        conditions.remaining(up) => Some(1800),
+    ];
+
+    restore_heals_and_revives_without_granting_auto_revival {
+        let restore = Benefit::Restore { percent: 50 };
+        battle.actors[0].hp = 10;
+        battle.actors[1].hp = 0;
+        battle.actors[1].availability = Dead;
+        for index in [0, 1] {
+            assert!(restore.accepts(&battle.actors[index]));
+            let heal = Benefit::Hp {
+                percent: 10,
+                lucky: false,
+            };
+            apply(&mut battle, ActorId(index as u8), &[heal, restore])?;
+            let active = battle.actors[index].conditions.effective();
+            assert!(!active.contains(Condition::Revive));
+        }
+    } => [[battle.actors[0].hp, battle.actors[1].hp] => [70, 50]];
+
+    distance_healing_uses_horizontal_steps_and_keeps_minimum_recovery {
+        battle.actors[0].position = [100., 800., 30.];
+        battle.actors[1].side = Party;
+        for (percent, offset, recovered) in [
+            (25, [199., 800., 0.], 25),
+            (25, [200., 0., 0.], 20),
+            (25, [399., 0., 399.], 15),
+            (25, [1000., 0., 0.], 1),
+            (25, [2400., 0., 0.], 1),
+            (45, [1000., 0., 0.], 20),
+        ] {
+            battle.actors[1].position =
+                std::array::from_fn(|axis| battle.actors[0].position[axis] + offset[axis]);
+            battle.actors[1].hp = 1;
+            let benefit = Benefit::HpByDistance {
+                percent,
+                distance_step: 200,
+                penalty_per_step: 5,
+                maximum_penalty: 25,
+            };
+            assert!(benefit.invalid_reason().is_none());
+            apply(&mut battle, SECOND, &[benefit])?;
+            assert_eq!(battle.actors[1].hp, 1 + recovered);
+        }
     }
-    Ok(())
+
+    zero_hp_revival_uses_prepared_pose_and_allows_followup_healing {
+        let target = SECOND;
+        battle.actors[1].side = Party;
+        battle.actors[1].hp = 0;
+        battle.enter_death(target, &mut Vec::new());
+        let ticks = 12;
+        battle.prepared.actor_setup[1].revival = Some((tests::attack_pose(0, 9, 0.5, 4), ticks));
+        let revive = Benefit::Resurrect { percent: 0 };
+        assert!(revive.accepts(&battle.actors[1]));
+        let mut cues = apply(&mut battle, target, &[revive])?;
+        observe!(battle.actors[1].available(), battle.actors[1].hp => 0);
+        assert_cue!(not cues, Cue::Recovered { .. });
+        let heal = heal(15);
+        assert!(heal.accepts(&battle.actors[1]));
+        apply_benefits(&[heal], &mut battle, CASTER, target, &mut cues)?;
+        assert_eq!(battle.actors[1].hp, 15);
+        battle.play(Wait(ticks - 1))?;
+        assert_eq!(battle.activity(target), crate::Activity::Recovering);
+        battle.idle()?;
+    } => [battle.activity(target) => crate::Activity::Idle];
 }
 
 #[test]
@@ -246,13 +310,11 @@ fn recovery_captures_the_fallen_ally_and_charges_the_caster_only_once() -> Resul
     assert_eq!(living.actors[1].hp, 20);
     assert!(!living.actors[1].conditions.effective().contains(AttackUp));
     scene.run(&mut battle, 3)?;
-    assert_eq!(scene.volley.target, SECOND);
-    assert!(battle.actors[0].available());
+    observe!(scene.volley.target => SECOND, battle.actors[0].available());
     // Petrification after release cannot waive the cost.
     battle.enter_petrified(CASTER, &mut scene.cues);
     scene.run(&mut battle, 1)?;
-    assert_eq!(battle.actors[0].availability, Dead);
-    assert_eq!(battle.actors[1].hp, 30);
+    observe!(battle.actors[0].availability => Dead, battle.actors[1].hp => 30);
     tests::revive(&mut battle, CASTER, 25, &mut scene.cues)?;
     scene.run(&mut battle, 1)?;
     assert!(battle.actors[0].available());
@@ -263,15 +325,15 @@ fn recovery_captures_the_fallen_ally_and_charges_the_caster_only_once() -> Resul
 
 fn sacrifice(spell: &mut PreparedSpell, at: u16) {
     spell.defeat_caster_at = Some(at);
-    let mut pulse = recovery(at, OtherAllies, Benefit::CureAll);
+    let mut pulse = recovery(at, OtherAllies, Cure::All.into());
     pulse
         .benefits
-        .push(Recovery(Benefit::ReviveByDistance(DistanceRecovery {
+        .push(Benefit::ReviveByDistance(DistanceRecovery {
             percent: 50,
             distance_step: 36,
             threshold: 25,
             far_percent: 30,
-        })));
+        }));
     spell.recovery = vec![pulse];
 }
 
@@ -302,14 +364,11 @@ fn sacrifice_revives_allies_and_keeps_the_later_contact() -> Result<()> {
     ]
     .into_iter()
     .map(|placement| SpellEffect {
-        at: 2,
-        appearance: EffectAppearance {
-            resource: ResourceId(2),
-            member: 3,
-        },
+        tick: 2,
+        member: EffectAppearance::fixture(2, 3),
         placement,
         deferred: false,
-        captured_heading_offset: None,
+        heading_offset: None,
     })
     .collect();
     sacrifice(definition, 3);
@@ -347,15 +406,15 @@ fn sacrifice_preserves_the_lift_pose_until_landing() -> Result<()> {
     let (_, mut scene) = scene(
         1,
         SpellPolicy::CasterPose {
-            at: 2,
-            pose: Some(crate::AttackPose {
+            tick: 2,
+            gesture: Some(crate::AttackPose {
                 repeat: true,
                 ..tests::attack_pose(7, 80, 0.5, 0)
             }),
             lift: Some(SpellLift {
-                height: 2.,
+                rise_speed: 1.,
                 rise_until: 4,
-                fall_at: 5,
+                fall_tick: 5,
             }),
         },
     );
@@ -387,50 +446,114 @@ fn sacrifice_preserves_the_lift_pose_until_landing() -> Result<()> {
     }
     Ok(())
 }
-#[test]
-fn caster_above_offsets_follow_the_live_caster_with_the_retained_heading() -> Result<()> {
-    let (mut battle, mut scene) = scene(400, Static);
-    let shot = &mut scene.spell().projectiles[0];
-    shot.launch = SpellLaunch::CasterAbove {
-        center_height_scale: 2.,
-        height_offset: 7.,
-    };
-    shot.origin_offset = [2., 3., 5.];
-    battle.actors[0].heading = 90.;
-    scene.run(&mut battle, 3)?;
-    battle.actors[0].position = [10., 20., 30.];
-    battle.actors[0].body.center_offset[1] = 4.;
-    battle.actors[0].heading = 0.;
-    scene.run(&mut battle, 1)?;
-    let shot = battle.projectiles.values().next().unwrap();
-    tests::assert_vector_close(shot.frame.position, [15., 38., 28.], 0.0001);
-    Ok(())
-}
+resonance_content::scenarios! {
+    setup { let (mut battle, mut scene) = scene(400, Static); }
 
-#[test]
-fn consecutive_and_simultaneous_contacts_each_sound_one_tick_before_launch() -> Result<()> {
-    let (mut battle, mut scene) = scene(400, Static);
-    let definition = scene.spell();
-    definition.contact_sound = Some((Sound::Named(7), 3));
-    definition.projectiles[1].at = 4;
-    definition
-        .projectiles
-        .push(definition.projectiles[1].clone());
-    definition.validate()?;
-    let expected = Cue::Sound {
-        actor: CASTER,
-        sound: Sound::Named(7),
-        position: battle.actors[0].position,
-        priority: 3,
-    };
-    let sounds = [0, 0, 1, 2, 0, 0].into_iter().enumerate();
-    battle.check_steps(sounds, |battle, _age| {
-        scene.cues.clear();
-        scene.run(battle, 1)?;
-        Ok(scene.cues.iter().filter(|cue| **cue == expected).count())
-    })?;
-    assert_eq!(battle.projectiles.len(), 3);
-    Ok(())
+    caster_above_offsets_follow_the_live_caster_with_the_retained_heading {
+        let shot = &mut scene.spell().projectiles[0];
+        shot.launch = SpellLaunch::CasterAbove {
+            center_height_scale: 2.,
+            height_offset: 7.,
+        };
+        shot.origin_offset = [2., 3., 5.];
+        battle.actors[0].heading = 90.;
+        scene.run(&mut battle, 3)?;
+        battle.actors[0].position = [10., 20., 30.];
+        battle.actors[0].body.center_offset[1] = 4.;
+        battle.actors[0].heading = 0.;
+        scene.run(&mut battle, 1)?;
+        let shot = battle.projectiles.values().next().unwrap();
+        tests::assert_vector_close(shot.frame.position, [15., 38., 28.], 0.0001);
+    }
+
+    consecutive_and_simultaneous_contacts_each_sound_one_tick_before_launch {
+        let definition = scene.spell();
+        definition.contact_sound = Some((Sound::Named(7), 3));
+        definition.projectiles[1].at = 4;
+        definition
+            .projectiles
+            .push(definition.projectiles[1].clone());
+        definition.validate()?;
+        let expected = Cue::Sound {
+            actor: CASTER,
+            sound: Sound::Named(7),
+            position: battle.actors[0].position,
+            priority: 3,
+        };
+        let sounds = [0, 0, 1, 2, 0, 0].into_iter().enumerate();
+        battle.check_steps(sounds, |battle, _age| {
+            scene.cues.clear();
+            scene.run(battle, 1)?;
+            Ok(scene.cues.iter().filter(|cue| **cue == expected).count())
+        })?;
+    } => [battle.projectiles.len() => 3];
+
+    sampled_emitters_follow_the_spell_clock_and_initialize_once {
+        let appearance = EffectAppearance::fixture(8, 3);
+        scene.spell().effect_paths = vec![SpellEffectPath {
+            at: 2,
+            appearance,
+            positions: vec![[0.; 3], [10., 20., 30.], [15., 25., 35.]].into(),
+        }];
+        scene.spell().validate()?;
+        scene.run(&mut battle, 4)?;
+        let mut frame = battle.frame(vec![], None);
+        let action = scene.source;
+        frame.spell_effect_positions.extend(
+            scene
+                .volley
+                .effect_positions
+                .iter()
+                .map(|&(i, p)| (action, i, p)),
+        );
+        let path = crate::EffectFollow::SpellPath { action, path: 0 };
+        assert_eq!(path.position(&frame), Some([10., 20., 30.]));
+        scene.run(&mut battle, 1)?;
+        let births = scene.cues.iter().filter(
+            |cue| matches!(cue, Cue::DeferredEffect(request) if request.appearance == appearance),
+        );
+    } => [births.count() => 1];
+
+    fairy_circle_heals_before_curing_and_shows_one_label_per_recipient {
+        battle.actors[0].hp = 25;
+        battle.actors[0].conditions = afflicted(Weak);
+        let ally = &mut battle.actors[1];
+        ally.side = Party;
+        ally.hp = 25;
+        ally.equipment.recovery.boost = true;
+        ally.conditions = afflicted(Condition::Petrified);
+        ally.availability = Stone;
+        let mut pulse = recovery(3, LivingAllies, heal(75));
+        pulse.benefits.extend([
+            Benefit::from(Cure::Ailments),
+            stat(AttackUp, 10, Some(1800)),
+            stat(DefenseUp, 15, Some(1800)),
+            stat(MagicAttackUp, 10, Some(1800)),
+        ]);
+        pulse.flash = Some([40, 112, 40]);
+        scene.spell().recovery = vec![pulse];
+        scene.run(&mut battle, 4)?;
+        assert_eq!(battle.actors[0].hp, 50);
+        assert!(!battle.actors[0].conditions.effective().contains(Weak));
+        assert_eq!(battle.actors[1].hp, 100);
+        assert!(battle.actors[1].available());
+        assert!(!battle.actors[1].is_petrified());
+        for target in [CASTER, SECOND] {
+            let actor = &battle.actors[target];
+            for (stat, amounts) in [
+                (AttackUp, [10, 12]),
+                (DefenseUp, [15, 18]),
+                (MagicAttackUp, [10, 12]),
+            ] {
+                assert_eq!(actor.conditions.magnitude(stat), amounts[target.index()]);
+            }
+            let applied = labels(&scene.cues).filter(|(who, _)| *who == target);
+            assert!(applied.eq([(target, ConditionLabel::Applied)]));
+            let flashes = crate::tests::cue_values!(scene.cues,
+                Cue::DeferredFlash { actor, color, .. } if *actor == target => *color);
+            assert!(flashes.eq([[40, 112, 40]]));
+        }
+    }
 }
 
 #[test]
@@ -449,8 +572,7 @@ fn tracking_moves_the_anchor_and_existing_contacts_only_inside_its_window() -> R
     }
     scene.run(&mut battle, 1)?;
     let volley = &scene.volley;
-    assert_eq!(volley.origin, Some([2.5, 0., 0.]));
-    assert_eq!(battle.projectiles.len(), 2);
+    observe!(volley.origin => Some([2.5, 0., 0.]), battle.projectiles.len() => 2);
     for shot in battle.projectiles.values() {
         assert_eq!(shot.frame.position, [2.5, 0., 0.]);
     }
@@ -458,50 +580,14 @@ fn tracking_moves_the_anchor_and_existing_contacts_only_inside_its_window() -> R
     frame
         .spell_origins
         .push((scene.source, volley.effect_origin.unwrap()));
-    assert_eq!(
-        crate::EffectFollow::Spell(scene.source).position(&frame),
-        volley.origin
-    );
-    Ok(())
-}
-
-#[test]
-fn sampled_emitters_follow_the_spell_clock_and_initialize_once() -> Result<()> {
-    let (mut battle, mut scene) = scene(400, Static);
-    let appearance = EffectAppearance {
-        resource: ResourceId(8),
-        member: 3,
-    };
-    scene.spell().effect_paths = vec![SpellEffectPath {
-        at: 2,
-        appearance,
-        positions: vec![[0.; 3], [10., 20., 30.], [15., 25., 35.]].into(),
-    }];
-    scene.spell().validate()?;
-    scene.run(&mut battle, 4)?;
-    let mut frame = battle.frame(vec![], None);
-    let action = scene.source;
-    frame.spell_effect_positions.extend(
-        scene
-            .volley
-            .effect_positions
-            .iter()
-            .map(|&(i, p)| (action, i, p)),
-    );
-    let path = crate::EffectFollow::SpellPath { action, path: 0 };
-    assert_eq!(path.position(&frame), Some([10., 20., 30.]));
-    scene.run(&mut battle, 1)?;
-    let births = scene.cues.iter().filter(
-        |cue| matches!(cue, Cue::DeferredEffect(request) if request.appearance == appearance),
-    );
-    assert_eq!(births.count(), 1);
+    observe!(crate::EffectFollow::Spell(scene.source).position(&frame) => volley.origin);
     Ok(())
 }
 
 #[test]
 fn recovery_order_and_optional_cure_change_the_healing_cap() -> Result<()> {
-    let heal = Recovery(tests::heal(75));
-    let cleanse = Recovery(Benefit::Cleanse);
+    let heal = tests::heal(75);
+    let cleanse = Benefit::from(Cure::Ailments);
     for (benefits, hp, weak) in [
         (vec![heal], 50, true),
         (vec![heal, cleanse], 50, false),
@@ -517,56 +603,7 @@ fn recovery_order_and_optional_cure_change_the_healing_cap() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn fairy_circle_heals_before_curing_and_shows_one_label_per_recipient() -> Result<()> {
-    let (mut battle, mut scene) = scene(400, Static);
-    battle.actors[0].hp = 25;
-    battle.actors[0].conditions = afflicted(Weak);
-    let ally = &mut battle.actors[1];
-    ally.side = Party;
-    ally.hp = 25;
-    ally.equipment.recovery.boost = true;
-    ally.conditions = afflicted(Condition::Petrified);
-    ally.availability = Stone;
-    let mut pulse = recovery(3, LivingAllies, heal(75));
-    pulse.benefits.extend([
-        Recovery(Benefit::Cleanse),
-        stat(AttackUp, 10, Some(1800)),
-        stat(DefenseUp, 15, Some(1800)),
-        stat(MagicAttackUp, 10, Some(1800)),
-    ]);
-    pulse.flash = Some([40, 112, 40]);
-    scene.spell().recovery = vec![pulse];
-    scene.run(&mut battle, 4)?;
-    assert_eq!(battle.actors[0].hp, 50);
-    assert!(!battle.actors[0].conditions.effective().contains(Weak));
-    assert_eq!(battle.actors[1].hp, 100);
-    assert!(battle.actors[1].available());
-    assert!(!battle.actors[1].is_petrified());
-    for target in [CASTER, SECOND] {
-        let actor = &battle.actors[target.index()];
-        for (stat, amounts) in [
-            (AttackUp, [10, 12]),
-            (DefenseUp, [15, 18]),
-            (MagicAttackUp, [10, 12]),
-        ] {
-            assert_eq!(actor.conditions.magnitude(stat), amounts[target.index()]);
-        }
-        let applied = labels(&scene.cues).filter(|(who, _)| *who == target);
-        assert!(applied.eq([(target, ConditionLabel::Applied)]));
-        let flashes = scene.cues.iter().filter_map(|cue| match cue {
-            Cue::DeferredFlash { actor, color, .. } if *actor == target => Some(*color),
-            _ => None,
-        });
-        assert!(flashes.eq([[40, 112, 40]]));
-    }
-    Ok(())
-}
-
-fn opponent_spell(
-    targets: RecoveryTargets,
-    benefit: impl Into<SpellBenefit>,
-) -> Result<(Battle, Scene)> {
+fn opponent_spell(targets: RecoveryTargets, benefit: Benefit) -> Result<(Battle, Scene)> {
     let (battle, mut scene) = scene(400, Static);
     let definition = scene.support([recovery(0, targets, benefit)]);
     definition.origin = SpellOrigin::Caster;
@@ -578,8 +615,7 @@ fn opponent_spell(
 
 #[test]
 fn scan_spell_reveals_only_its_opponent_without_consuming_an_item() -> Result<()> {
-    let (mut battle, mut scene) =
-        opponent_spell(OpponentTarget, SpellBenefit::Scan { location: true })?;
+    let (mut battle, mut scene) = opponent_spell(OpponentTarget, Benefit::Scan { location: true })?;
     scene.run(&mut battle, 1)?;
     assert!(battle.enemy_scanned(TARGET).unwrap());
     assert!(!battle.enemy_scanned(SECOND).unwrap());
@@ -598,7 +634,9 @@ fn timed_opponent_stop_uses_existing_actor_clocks_without_shortening_a_hold() ->
     battle.actors[2].time_stop = 5;
     scene.run(&mut battle, 1)?;
     for (ticks, expected) in [(0, [0, 3, 5]), (3, [0, 0, 2])] {
-        tests::step_idle(&mut battle, ticks)?;
+        for _ in 0..ticks {
+            battle.idle()?;
+        }
         let remaining: Vec<_> = battle.actors.iter().map(|actor| actor.time_stop).collect();
         assert_eq!(remaining, expected, "after {ticks} updates");
     }
@@ -615,8 +653,7 @@ fn capturing_an_opponent_keeps_the_ally_for_later_scene_heals() -> Result<()> {
     spell.recovery = vec![recovery(5, SceneTarget, heal(15))];
     spell.validate()?;
     scene.run(&mut battle, 6)?;
-    assert_eq!(battle.actors[2].hp, 25);
-    assert_eq!(battle.projectiles.len(), 2);
+    observe!(battle.actors[2].hp => 25, battle.projectiles.len() => 2);
     for shot in battle.projectiles.values() {
         assert_eq!(shot.frame.target, SECOND);
     }
@@ -637,16 +674,11 @@ fn capture_keeps_roster_order_and_cone_aim_keeps_its_vertical_limit() -> Result<
     capture.run(&mut battle, 4)?;
     battle.actors[1].position = [1000.; 3];
     capture.run(&mut battle, 2)?;
-    assert_eq!(capture.volley.recipient, Some(SECOND));
-    assert_eq!(battle.projectiles.len(), 2);
+    observe!(capture.volley.recipient => Some(SECOND), battle.projectiles.len() => 2);
     for shot in battle.projectiles.values() {
-        assert_eq!(shot.frame.target, SECOND);
-        assert_eq!(shot.frame.velocity, [0.6, 0.35, 0.8]);
+        observe!(shot.frame.target => SECOND, shot.frame.velocity => [0.6, 0.35, 0.8]);
     }
-    assert_eq!(
-        cone_direction([0.; 3], [100., 10., 0.], 0., 0.5, 0.35),
-        [0., 0., 1.]
-    );
+    observe!(cone_direction([0.; 3], [100., 10., 0.], 0., 0.5, 0.35) => [0., 0., 1.]);
 
     let (mut battle, mut cone) = scene(403, Static);
     battle.actors[0].heading = 0.;
@@ -686,7 +718,7 @@ fn opposing_areas_share_a_center_but_filter_each_side_independently() -> Result<
     let (mut battle, mut scene) = support([
         recovery(3, AREA, stat(ShortChant, 20, Some(60))),
         recovery(3, foes, stat(LongChant, 20, Some(60))),
-        recovery(4, AREA, Benefit::CureAll),
+        recovery(4, AREA, Cure::All.into()),
     ])?;
     battle.actors[1].position = [10., 0., 0.];
     battle.actors[2].position = [11., 0., 0.];
@@ -700,27 +732,6 @@ fn opposing_areas_share_a_center_but_filter_each_side_independently() -> Result<
     scene.run(&mut battle, 1)?;
     assert!(!battle.actors[0].conditions.base().contains(ShortChant));
     assert_eq!(battle.actors[1].conditions.magnitude(LongChant), -20);
-    Ok(())
-}
-
-#[test]
-fn restore_heals_and_revives_without_granting_auto_revival() -> Result<()> {
-    let mut battle = battle();
-    let restore = Recovery(Benefit::Restore { percent: 50 });
-    battle.actors[0].hp = 10;
-    battle.actors[1].hp = 0;
-    battle.actors[1].availability = Dead;
-    for index in [0, 1] {
-        assert!(restore.accepts(&battle.actors[index]));
-        let heal = Recovery(Benefit::Hp {
-            percent: 10,
-            lucky: false,
-        });
-        apply(&mut battle, ActorId(index as u8), &[heal, restore])?;
-        let active = battle.actors[index].conditions.effective();
-        assert!(!active.contains(Condition::Revive));
-    }
-    assert_eq!([battle.actors[0].hp, battle.actors[1].hp], [70, 50]);
     Ok(())
 }
 
@@ -747,15 +758,9 @@ fn recovery_pulses_follow_allies_entering_and_leaving_the_retained_area() -> Res
 
 #[test]
 fn cure_area_ignores_healthy_allies_and_cures_later_arrivals_until_it_ends() -> Result<()> {
-    let mut pulse = recovery(3, AREA, Benefit::Cure { magical: false });
+    let mut pulse = recovery(3, AREA, Cure::Physical.into());
     pulse.duration = 3;
-    pulse.effect = Some((
-        EffectAppearance {
-            resource: ResourceId(0),
-            member: 1,
-        },
-        Default::default(),
-    ));
+    pulse.effect = Some((EffectAppearance::fixture(0, 1), Default::default()));
     let (mut battle, mut scene) = support([pulse])?;
     let ally = &mut battle.actors[1];
     ally.side = Party;
@@ -784,45 +789,16 @@ fn cure_area_ignores_healthy_allies_and_cures_later_arrivals_until_it_ends() -> 
 }
 
 #[test]
-fn distance_healing_uses_horizontal_steps_and_keeps_minimum_recovery() -> Result<()> {
-    let mut battle = battle();
-    battle.actors[0].position = [100., 800., 30.];
-    battle.actors[1].side = Party;
-    for (percent, offset, recovered) in [
-        (25, [199., 800., 0.], 25),
-        (25, [200., 0., 0.], 20),
-        (25, [399., 0., 399.], 15),
-        (25, [1000., 0., 0.], 1),
-        (25, [2400., 0., 0.], 1),
-        (45, [1000., 0., 0.], 20),
-    ] {
-        battle.actors[1].position =
-            std::array::from_fn(|axis| battle.actors[0].position[axis] + offset[axis]);
-        battle.actors[1].hp = 1;
-        let benefit = Recovery(Benefit::HpByDistance {
-            percent,
-            distance_step: 200,
-            penalty_per_step: 5,
-            maximum_penalty: 25,
-        });
-        assert!(benefit.valid());
-        apply(&mut battle, SECOND, &[benefit])?;
-        assert_eq!(battle.actors[1].hp, 1 + recovered);
-    }
-    Ok(())
-}
-
-#[test]
 fn enchantment_uses_caster_prolong_before_recipient_duration_bonus() -> Result<()> {
     use crate::conditions::Traits;
     let mut battle = battle();
-    let seal = SpellBenefit::Enchant {
+    let seal = Benefit::from(Buff::Enchant {
         element: crate::Element::Ice,
         duration: resonance_content::battle_conditions::Duration {
             ticks: 400,
             prolonged: 900,
         },
-    };
+    });
     for (prolong, expected) in [(false, 500), (true, 1125)] {
         battle.actors[0].equipment.contact.prolong = prolong;
         let recipient = &mut battle.actors[1];
@@ -833,10 +809,9 @@ fn enchantment_uses_caster_prolong_before_recipient_duration_bonus() -> Result<(
         });
         apply(&mut battle, SECOND, &[seal])?;
         let recipient = &battle.actors[1];
-        assert_eq!(recipient.elements.enchantment, Some(crate::Element::Ice));
-        assert_eq!(
-            recipient.conditions.remaining(Condition::Quartz),
-            Some(expected)
+        observe!(
+            recipient.elements.enchantment => Some(crate::Element::Ice),
+            recipient.conditions.remaining(Condition::Quartz) => Some(expected),
         );
     }
     Ok(())
@@ -859,39 +834,12 @@ fn revive_uses_the_selected_allys_state_at_impact() -> Result<()> {
         let random = battle.random.state();
         scene.run(&mut battle, 2)?;
         let recipient = &battle.actors[2];
-        assert!(recipient.available());
-        assert_eq!(recipient.hp, if fallen { 75 } else { 50 });
-        assert_eq!(
-            recipient.conditions.effective().contains(Condition::Revive),
-            !fallen
+        observe!(
+            recipient.available(),
+            recipient.hp => if fallen { 75 } else { 50 },
+            recipient.conditions.effective().contains(Condition::Revive) => !fallen,
+            battle.random.state() => random,
         );
-        assert_eq!(battle.random.state(), random);
     }
-    Ok(())
-}
-
-#[test]
-fn zero_hp_revival_uses_prepared_pose_and_allows_followup_healing() -> Result<()> {
-    let mut battle = battle();
-    let target = SECOND;
-    battle.actors[1].side = Party;
-    battle.actors[1].hp = 0;
-    battle.enter_death(target, &mut Vec::new());
-    let ticks = 12;
-    battle.prepared.actor_setup[1].revival = Some((tests::attack_pose(0, 9, 0.5, 4), ticks));
-    let revive = Recovery(Benefit::Resurrect { percent: 0 });
-    assert!(revive.accepts(&battle.actors[1]));
-    let mut cues = apply(&mut battle, target, &[revive])?;
-    assert!(battle.actors[1].available());
-    assert_eq!(battle.actors[1].hp, 0);
-    assert_cue!(not cues, Cue::Recovered { .. });
-    let heal = Recovery(heal(15));
-    assert!(heal.accepts(&battle.actors[1]));
-    SpellBenefit::apply_all(&[heal], &mut battle, CASTER, target, &mut cues)?;
-    assert_eq!(battle.actors[1].hp, 15);
-    tests::step_idle(&mut battle, ticks - 1)?;
-    assert_eq!(battle.activity(target), crate::Activity::Recovering);
-    battle.idle()?;
-    assert_eq!(battle.activity(target), crate::Activity::Idle);
     Ok(())
 }

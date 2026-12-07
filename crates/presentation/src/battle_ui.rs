@@ -85,6 +85,13 @@ pub(crate) struct EnemyHud {
     pub icon: Option<EnemyIcon>,
 }
 
+impl EnemyHud {
+    fn alive(&self, frame: &BattleFrame) -> bool {
+        let actor = &frame.actors[self.actor];
+        actor.available() && actor.hp > 0
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct EnemyIcon {
     texture: resonance_content::font::UiTexture,
@@ -128,16 +135,77 @@ fn enemy_group_count(enemies: &[EnemyHud]) -> usize {
         .unwrap_or(0)
 }
 
-/// Party-owned state consumed by the ordinary battle HUD rows.
+/// One committed visit and its displayed pose. Every HUD pass sees the same
+/// command owner, character roster, actor anchors and interpolation clocks.
 #[derive(Clone, Copy)]
-pub(crate) struct PartyHudInput<'a> {
+pub(crate) struct HudInput<'a> {
+    pub projection: Option<crate::battle::ScreenProjection>,
+    pub committed: &'a BattleFrame,
+    pub frame: &'a BattleFrame,
     pub characters: &'a [resonance_content::characters::Key],
-    pub queued_techniques: &'a [bool],
-    pub names: &'a [Option<&'a str>],
+    pub markers: &'a [ActorMarkers],
+    pub command: Option<&'a resonance_game::battle::command::Frame>,
+    pub time: HudTime<'a>,
+}
+
+impl<'a> HudInput<'a> {
+    pub(crate) fn new(frame: &'a BattleFrame) -> Self {
+        Self {
+            frame,
+            committed: frame,
+            projection: crate::battle::ScreenProjection::new(frame),
+            characters: &[],
+            markers: &[],
+            command: None,
+            time: default(),
+        }
+    }
+
+    fn party(&self) -> impl Iterator<Item = (usize, &'a resonance_battle::ActorFrame)> + Clone {
+        self.frame
+            .actors
+            .iter()
+            .enumerate()
+            .filter(|(_, actor)| actor.side == Side::Party)
+    }
+
+    fn marker_visible(&self, index: usize) -> bool {
+        let actor = &self.frame.actors[index];
+        actor.available()
+            && actor.hp > 0
+            && !self
+                .frame
+                .models
+                .iter()
+                .any(|m| m.actor.index() == index && !m.visible)
+    }
+
+    fn command_target(self) -> Option<(ActorId, ActorId)> {
+        let command = self.command?;
+        Some((command.actor, command.view.target()?))
+    }
+
+    pub(crate) fn inspection_target(self) -> Option<ActorId> {
+        if self.frame.recognized_result.is_some() {
+            return None;
+        }
+        let (_, target) = if self.command.is_some() {
+            self.command_target()?
+        } else {
+            manual_target(self.frame)?
+        };
+        Some(target)
+    }
+}
+
+fn manual_target(frame: &BattleFrame) -> Option<(ActorId, ActorId)> {
+    let owner = frame.target_selector?;
+    Some((owner, (*frame.targets.get(owner.index())?)?))
 }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ActorMarkers {
+    pub queued: bool,
     pub target: Option<[f32; 3]>,
     pub presented_target: Option<[f32; 3]>,
     pub head: Option<[f32; 3]>,
@@ -173,10 +241,9 @@ pub(crate) struct Artwork {
     ui: UiLayers,
     font: std::sync::Arc<BitmapFont>,
     dialogue: std::sync::Arc<DialogueArt>,
-    menu_data: std::sync::Arc<resonance_content::menu_data::MenuData>,
     session: std::sync::Arc<resonance_content::session::SessionData>,
     pub(crate) windows: menu::MenuArtwork,
-    settings: resonance_content::menu_data::CustomizeSettings,
+    pub(crate) settings: resonance_content::menu_data::CustomizeSettings,
     results: Option<results::Results>,
     spoken_line: Option<results::SpokenLine>,
     notices: notice::Notices,
@@ -277,7 +344,6 @@ impl Artwork {
     )]
     pub fn load(
         art: Art,
-        menu_data: std::sync::Arc<resonance_content::menu_data::MenuData>,
         session: std::sync::Arc<resonance_content::session::SessionData>,
         read: impl Fn(&str) -> Result<Vec<u8>>,
         enemies: &[EnemyHud],
@@ -289,18 +355,17 @@ impl Artwork {
         resident: &Resident,
     ) -> Result<Self> {
         let [white, nearest] = resident.images(image_assets);
-        let library = session
-            .namespace
-            .as_ref()
-            .context("battle HUD has no captured namespace")?;
-        let (dialogue, font) = dialogue_art(library, &read)?;
+        let library = &session.namespace;
+        let skin = menu::Skin::read(library, &read, server)?;
+        let font = skin.font.clone();
+        let dialogue = skin.dialogue.clone();
         art.validate_required_dialogue(&font)?;
         command_strip::validate_font(&art.commands, &font)?;
         for enemy in enemies {
             font.validate_text(&enemy.name)?;
         }
         art.font.validate_text("XX +0123456789.")?;
-        let inputs = crate::input_icons::prepare(&read, server)?;
+        let inputs = &skin.inputs;
         let mut textures = BTreeMap::new();
         let mut load_image = |path: String, repeat, required| {
             let pending = textures
@@ -325,8 +390,11 @@ impl Artwork {
         };
         let mut ui = UiLayers::load(&mut palette, &art, enemies);
         let mut combat = combat::Hud::load(&art, enemies, stack_enemies, &mut palette)?;
-        for layer in ui.iter_mut().chain(&mut combat.layers) {
-            layer.bind(&nearest, materials, resident);
+        {
+            let inventory = resident.0.lock().unwrap();
+            for layer in ui.iter_mut().chain(&mut combat.layers) {
+                layer.bind(&nearest, materials, &inventory);
+            }
         }
         let mut pending_images: Vec<_> = textures.into_values().collect();
         pending_images.push(PendingImage {
@@ -336,16 +404,9 @@ impl Artwork {
         let windows = menu::MenuArtwork::load(
             &read,
             library,
-            session.experience.clone().into(),
             diagnostics,
-            menu::MenuAssets {
-                server,
-                materials,
-                font: (&ui.results[1].material, &font),
-                dialogue: &dialogue,
-                inputs,
-                resident,
-            },
+            (skin, Some(&ui.results[1].material)),
+            (server, materials, resident),
         )?;
         Ok(Self {
             resolution: Default::default(),
@@ -353,7 +414,6 @@ impl Artwork {
             ui,
             font,
             dialogue,
-            menu_data,
             session,
             windows,
             settings: Default::default(),
@@ -408,29 +468,27 @@ impl Artwork {
                     *portrait = None;
                 }
             }
-            self.combat.omit_images(&omitted);
+            for layer in &mut self.combat.layers {
+                layer.omitted |= omitted.contains(&layer.image);
+            }
             // Omitted layers emit no geometry. Reuse the resident solid texture
             // so their preparation draws still have a valid material binding.
-            let fallback = self.ui.gauges.image.clone();
+            let [_, gauges, ..] = &self.ui.vitals;
+            let fallback = gauges.image.clone();
             for layer in self
                 .layers_mut()
                 .filter(|layer| omitted.contains(&layer.image))
             {
-                let original = std::mem::replace(&mut layer.image, fallback.clone());
                 let mut surface = materials
                     .get_mut(&layer.material)
                     .context("battle HUD surface unavailable")?;
-                let surface = &mut *surface;
-                for handle in [
-                    &mut surface.source,
-                    &mut surface.sampling,
-                    &mut surface.frame_mask,
-                    &mut surface.color_mask,
-                ] {
-                    if *handle == original {
-                        *handle = fallback.clone();
-                    }
-                }
+                let sampling = if layer.nearest {
+                    surface.sampling.clone()
+                } else {
+                    fallback.clone()
+                };
+                surface.rebind(&fallback, &sampling);
+                layer.image.clone_from(&fallback);
             }
         }
         Ok(self.pending_images.is_empty())
@@ -439,37 +497,24 @@ impl Artwork {
     /// Call before activation; the scene loader owns GPU readiness and warmup.
     pub fn prepare(&mut self, commands: &mut Commands, resolution: crate::Resolution) {
         self.resolution = resolution;
-        if let Some(resident) = self.windows.resident() {
-            let inventory = resident.0.lock().unwrap();
-            let mut used = std::collections::HashMap::new();
-            for layer in self.layers_mut() {
-                let key = GraphicsKey::of(layer);
-                let index = used.entry(key).or_insert(0usize);
-                if let Some(common) = inventory
-                    .hud
-                    .get(&key)
-                    .and_then(|layers| layers.get(*index))
-                    .filter(|_| layer.rendered.is_none())
-                {
-                    let mut rendered = common.clone();
-                    #[cfg(test)]
-                    {
-                        rendered.uploaded = None;
-                    }
-                    rendered.visible = false;
-                    layer.material = rendered.material.clone();
-                    let transform = Transform::from_xyz(0., 0., layer.depth);
-                    commands
-                        .entity(rendered.entity)
-                        .insert((transform, GlobalTransform::from(transform)));
-                    layer.rendered = Some(rendered);
-                }
-                *index += 1;
-            }
-        }
+        let resident = self.windows.resident();
+        let inventory = resident.as_ref().map(|r| r.0.lock().unwrap());
+        let mut used = std::collections::HashMap::new();
         for layer in self.layers_mut() {
-            layer.prepare(commands);
+            let key = GraphicsKey::of(layer);
+            let index = used.entry(key).or_insert(0usize);
+            if layer.rendered.is_none()
+                && let Some(common) = inventory
+                    .as_ref()
+                    .and_then(|i| i.hud.get(&key)?.get(*index))
+            {
+                layer.restore(common, commands);
+            } else {
+                layer.prepare(commands);
+            }
+            *index += 1;
         }
+        drop(inventory);
         self.windows.prepare_windows(resolution);
     }
 
@@ -504,22 +549,19 @@ impl Artwork {
             .chain(self.windows.layers.values().map(|layer| layer.entity))
     }
 
-    /// Character IDs are one-based, in the same order as the frame's party actors.
     /// Model visibility intentionally does not hide this separate HUD pass.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The HUD borrows separate frame inputs and independently owned rendering resources."
-    )]
     pub fn render(
         &mut self,
-        (committed, frame): (&BattleFrame, &BattleFrame),
-        party: PartyHudInput<'_>,
-        command: Option<&resonance_game::battle::command::Frame>,
-        inspection: Option<(resonance_battle::ActorId, [f32; 3])>,
-        marker_anchors: &[ActorMarkers],
-        time: HudTime,
+        input: HudInput,
+        inspection: Option<(ActorId, [f32; 3])>,
         commands: &mut Commands,
     ) -> Result<()> {
+        let HudInput {
+            committed,
+            frame,
+            time,
+            ..
+        } = input;
         ensure!(
             self.layers().all(|layer| layer.rendered.is_some()),
             "battle HUD was not prepared"
@@ -533,20 +575,20 @@ impl Artwork {
             }
             return Ok(());
         }
-        self.render_party(frame, party, time, commands)?;
+        self.render_party(input, commands)?;
         self.render_results(time.feedback, commands)?;
         self.render_overlays((committed, frame), time, commands)?;
         if self.results.is_some() {
-            for layer in [&mut self.ui.floating, &mut self.ui.recovery] {
+            for layer in &mut self.ui.numbers {
                 layer.show(false, commands);
             }
         } else {
-            self.render_numbers(frame, time, commands)?;
+            self.render_numbers(input, commands)?;
         }
-        self.render_notices(frame, party, time.feedback, commands)?;
-        self.render_combat(frame, command, marker_anchors, time, commands)?;
-        self.render_scan(frame, command, inspection, time, commands)?;
-        self.render_unison_attack(frame, party, time, commands)?;
+        self.render_notices(frame, input.characters, time.feedback, commands)?;
+        self.render_combat(input, commands)?;
+        self.render_scan(input, inspection, commands)?;
+        self.render_unison_attack(input, commands)?;
         self.cutin.render(time.update, commands)?;
         Ok(())
     }
@@ -580,8 +622,8 @@ impl Artwork {
                 return Ok(None);
             };
             let page = match &command.view {
-                View::Inventory(list) => {
-                    return Ok(Some(menu::BattlePage::Items(list, &self.menu_data)));
+                View::Inventory(list, _) => {
+                    return Ok(Some(menu::BattlePage::Items(list, &self.session.rules)));
                 }
                 View::Strip => Page::Main,
                 View::Editor(page) => *page,
@@ -598,7 +640,7 @@ impl Artwork {
         // A suspended strip cannot publish an overlay. Its called editor
         // supplies the full frame, just like inventory or a strip link.
         let (command, editor) = if candidate.awaiting_editor()
-            || matches!(command.view, View::Inventory(_) | View::Strip)
+            || matches!(command.view, View::Inventory(..) | View::Strip)
         {
             (None, Some(script))
         } else {
@@ -692,15 +734,8 @@ impl Artwork {
         } else {
             None
         };
-        DialogueDraw {
-            resolution,
-            attached_positions: &BTreeMap::new(),
-            font: &self.font,
-            spec: &self.dialogue,
+        self.windows.dialogue_style(world, resolution).render(
             overlay,
-            ui: DialogueUi::Menu(&self.windows),
-        }
-        .render(
             world,
             dialogue,
             DialogueCamera::battle(world, frame)?,
@@ -720,9 +755,6 @@ impl Artwork {
         self.windows.clear_page(commands);
     }
 
-    pub fn settings(&mut self, settings: resonance_content::menu_data::CustomizeSettings) {
-        self.settings = settings;
-    }
     pub(crate) fn set_prompt_device(&mut self, device: crate::input_icons::PromptDevice) -> bool {
         self.windows.set_prompt_device(device)
     }
@@ -823,21 +855,15 @@ impl Artwork {
                 let width = f32::from(wipe.progress.saturating_sub(*offset));
                 if width > 0. {
                     let y = top + row as f32 * row_height;
-                    let start = batch.colors.len();
-                    batch.quad(
-                        [
-                            left,
-                            y,
-                            left + width / 640. * (right - left),
-                            y + row_height,
-                        ],
+                    // Rows fade to clear at the moving endpoint, even offscreen.
+                    let end = left + width / 640. * (right - left);
+                    let solid = [0., 0., 0., 1.];
+                    batch.gradient(
+                        [left, y, end, y + row_height],
                         [0.5; 4],
-                        [0., 0., 0., 1.],
+                        [solid, [0.; 4], [0.; 4], solid],
+                        0.,
                     );
-                    // Rows fade from opaque at the left to clear at
-                    // their moving endpoint, including endpoints offscreen.
-                    batch.colors[start + 1][3] = 0.;
-                    batch.colors[start + 2][3] = 0.;
                 }
             }
         }
@@ -940,104 +966,12 @@ impl Artwork {
 pub(super) fn test_tiled_surface(image: Handle<Image>, size: [u32; 2]) -> Surface {
     let mut materials = Assets::default();
     let mut layer = HudLayer::new(image.clone(), size, Depth::Notice);
-    layer.bind(&image, &mut materials, &Resident::default());
+    layer.bind(&image, &mut materials, &default());
     materials.get(&layer.material).unwrap().clone()
 }
 
 #[cfg(test)]
-fn test_artwork() -> Result<(Artwork, Assets<Surface>, App)> {
-    test_artwork_with(
-        resonance_content::battle_ui::document::PATH,
-        |_| {},
-        &resonance_content::diagnostics::Diagnostics::new(true),
-    )
-}
-
-#[cfg(test)]
-fn test_artwork_with(
-    document_path: &str,
-    edit: impl FnOnce(&mut serde_json::Value),
-    diagnostics: &resonance_content::diagnostics::Diagnostics,
-) -> Result<(Artwork, Assets<Surface>, App)> {
-    let root = fixtures::asset_root();
-    let mut snapshot = resonance_content::library::Library::open(&root, &[])?.snapshot();
-    let mut document: serde_json::Value =
-        snapshot.json(document_path, resonance_content::preparation::JSON_LIMIT)?;
-    edit(&mut document);
-    resonance_content::preparation::gameplay(&mut snapshot, diagnostics, &|| false)?;
-    resonance_content::preparation::ui(&mut snapshot, diagnostics, &|| false)?;
-    let art = resonance_content::battle_ui::document::read(
-        &mut |path| {
-            if path == document_path {
-                return Ok(serde_json::to_vec(&document)?.into());
-            }
-            snapshot.read(path, resonance_content::preparation::ASSET_LIMIT)
-        },
-        diagnostics,
-    )?;
-    snapshot.read(
-        &art.font.texture,
-        resonance_content::preparation::ASSET_LIMIT,
-    )?;
-    let files =
-        resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
-    let session = std::sync::Arc::new(resonance_content::session::SessionData::load(&files)?);
-    let menu_data = session
-        .rules
-        .as_ref()
-        .context("missing session rules")?
-        .clone();
-    let mut app = crate::test_support::image_app(&root);
-    let server = app.world().resource::<AssetServer>().clone();
-    let mut materials = Assets::<Surface>::default();
-    let mut artwork = Artwork::load(
-        art,
-        menu_data,
-        session,
-        |path| {
-            ensure!(
-                ![
-                    resonance_content::battle_ui::document::PATH,
-                    resonance_content::menu_data::GRADE_SHOP_PATH,
-                    resonance_content::menu_data::CRAFTING_PATH,
-                    resonance_content::menu_data::WORLD_MAP_PATH,
-                    resonance_content::menu_data::PRESENTATION_PATH,
-                    resonance_content::menu_data::MONSTER_BOOK_PATH,
-                ]
-                .contains(&path)
-                    && !path.ends_with("/character.jsonc")
-                    && !path.ends_with("/item.jsonc"),
-                "HUD reread a prepared descriptor"
-            );
-            Ok(files.read(path)?.to_vec())
-        },
-        &[],
-        false,
-        &server,
-        &mut materials,
-        &mut app.world_mut().resource_mut::<Assets<Image>>(),
-        diagnostics,
-        &Resident::default(),
-    )?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        app.update();
-        if artwork.images_ready(
-            &server,
-            &mut app.world_mut().resource_mut::<Assets<Image>>(),
-            &mut materials,
-            diagnostics,
-        )? {
-            break;
-        }
-        ensure!(
-            std::time::Instant::now() < deadline,
-            "test HUD images did not load"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
-    Ok((artwork, materials, app))
-}
+use fixtures::{test_artwork, test_artwork_with};
 
 #[test]
 #[ignore = "requires current font publications; CPU only"]
@@ -1061,41 +995,26 @@ fn required_fonts_decode_before_hud_activation() -> Result<()> {
         font.width += 1;
         decode(&font, &read)?;
     }
-    let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-    assert!(
-        test_artwork_with(
-            resonance_content::battle_ui::document::FONT,
-            |font| font["texture"] = serde_json::json!("ui/dialogue.jsonc"),
-            &diagnostics
-        )
-        .is_err()
-    );
-    assert!(
-        test_artwork_with(
-            resonance_content::battle_ui::document::FONT,
-            |font| font["width"] = serde_json::json!(font["width"].as_u64().unwrap() + 1),
-            &diagnostics
-        )
-        .is_ok()
-    );
+    use resonance_content::{battle_ui::document::FONT, diagnostics::Diagnostics};
+    use serde_json::{Value, json};
+    let diagnostics = Diagnostics::new(true);
+    let load = |edit: &dyn Fn(&mut Value)| test_artwork_with(FONT, edit, &diagnostics);
+    assert!(load(&|font| font["texture"] = json!("ui/dialogue.jsonc")).is_err());
+    let _ = load(&|font| font["width"] = json!(font["width"].as_u64().unwrap() + 1))?;
     for character in ['X', 'V', 'F'] {
-        let missing_glyph = test_artwork_with(
-            resonance_content::battle_ui::document::FONT,
-            |font| {
-                let mut bitmap: BitmapFont = serde_json::from_value(font.clone()).unwrap();
-                bitmap.glyphs.remove(&character).unwrap();
-                *font = serde_json::to_value(bitmap).unwrap();
-            },
-            &diagnostics,
+        let missing = load(&|font| {
+            let mut bitmap: BitmapFont = serde_json::from_value(font.clone()).unwrap();
+            bitmap.glyphs.remove(&character).unwrap();
+            *font = serde_json::to_value(bitmap).unwrap();
+        });
+        let error = missing
+            .err()
+            .with_context(|| format!("HUD admitted a font missing required glyph {character:?}"))?;
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("glyph {character:?} was not prepared"))
         );
-        match missing_glyph {
-            Err(error) => assert!(
-                error
-                    .to_string()
-                    .contains(&format!("glyph {character:?} was not prepared"))
-            ),
-            Ok(_) => panic!("HUD admitted a font missing required glyph {character:?}"),
-        }
     }
     Ok(())
 }

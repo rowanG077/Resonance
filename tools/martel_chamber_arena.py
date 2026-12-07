@@ -129,7 +129,7 @@ def model(mesh, textures, materials):
             f"fields/martel-temple-0{field}/textures/part-0-texture-{slot}.ktx2"
             for field, slot in textures
         ],
-        "materials": [{"meshes": [i], **m} for i, m in enumerate(materials)],
+        "materials": [{"draw_order": i, **m} for i, m in enumerate(materials)],
     }
 
 

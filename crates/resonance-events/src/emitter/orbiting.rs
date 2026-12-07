@@ -1,5 +1,5 @@
 //! Orbiting particles retain their destination and can be released together.
-use super::{normalized, palette, rotated};
+use super::{ParticleRandom, normalized, rotated};
 use crate::{
     Actor,
     effect::{BillboardController, Fade, SEAL_SPARK_SPRITE, STAR_SPRITE},
@@ -73,14 +73,18 @@ parameters! {
 impl Orbiting {
     pub fn emit(
         &mut self,
-        visit: super::Visit<'_>,
+        visit: super::Visit<'_, '_>,
         actor: &Actor,
         phase: &mut u8,
     ) -> Result<(), String> {
         let super::Visit { src, rng, out } = visit;
         let center = src.center;
         if *phase == 2 {
-            out.release = Some(super::Release::Guided(src.owner));
+            for p in out.owned(src.owner) {
+                if let Some(BillboardController::Guided(motion)) = &mut p.controller {
+                    motion.release();
+                }
+            }
             *phase = 3;
         }
         if *phase != 0 || self.expanding && src.clock.is_multiple_of(2) {
@@ -93,16 +97,16 @@ impl Orbiting {
         };
         for _ in 0..count {
             let star = !random(rng).is_multiple_of(2);
-            let mut p = src.particle(palette(108, rng), u32::MAX);
+            let mut p = src.particle(rng.palette(108), u32::MAX);
             p.owner = Some(src.owner);
             p.recipe = if star { STAR_SPRITE } else { SEAL_SPARK_SPRITE };
-            p.size = [self.size + super::stream::spread(rng, self.variation) as f32; 2];
+            p.size = [self.size + rng.spread(self.variation) as f32; 2];
             p.rgba[3] = 150;
             p.fade = Fade::Linear(0.);
             if star {
                 p.rotation[2] = 45.;
             }
-            p.angular_velocity[2] = super::signed(rng, 2.);
+            p.angular_velocity[2] = rng.signed(2.);
             let (expansion, gate, speed) = if self.expanding {
                 let direction = normalized(std::array::from_fn(|i| {
                     self.direction_target[i] - center[i]
@@ -110,16 +114,16 @@ impl Orbiting {
                 p.position = std::array::from_fn(|i| center[i] + direction[i]);
                 let limit = (215 - random(rng) % 30) as f32;
                 let vertical = 15 - (random(rng) % 30) as i32;
-                let speed = (actor.movement_speed() + (random(rng) % 5) as f32).trunc();
+                let speed = (actor.movement_speed() + rng.sample(5)).trunc();
                 if speed <= 0. {
                     return Err("orbit release needs positive speed".into());
                 }
                 (Some((1., limit, vertical)), None, speed)
             } else {
-                p.position[2] += 25. - (random(rng) % 50) as f32;
-                let (sin, cos) = ((random(rng) % 360) as f32).to_radians().sin_cos();
-                p.position[0] += cos * (self.radius + (random(rng) % 50) as f32);
-                p.position[1] += sin * (self.radius + (random(rng) % 50) as f32);
+                p.position[2] += 25. - rng.sample(50);
+                let (sin, cos) = rng.sample(360).to_radians().sin_cos();
+                p.position[0] += cos * (self.radius + rng.sample(50));
+                p.position[1] += sin * (self.radius + rng.sample(50));
                 let (sin, cos) = 135f32.to_radians().sin_cos();
                 (
                     None,

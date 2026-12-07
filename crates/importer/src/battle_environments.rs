@@ -2,7 +2,6 @@
 use crate::{
     animation::Animation,
     battle_effects::{self, AtlasBank, Atlases},
-    model,
     prelude::*,
 };
 use resonance_content::{
@@ -27,8 +26,7 @@ fn texture_animations(
     data: &[u8],
     images: &BTreeMap<u8, BTreeSet<usize>>,
 ) -> Result<Vec<TextureAnimation>> {
-    let count = usize::from(data[0xa5]);
-    ensure!(count <= 4, "too many arena UV animations");
+    native!(count = usize::from(data[0xa5]) => count <= 4, "too many arena UV animations");
     let mut animations = Vec::new();
     for row in data[..count * 40].chunks_exact(40) {
         // Steam stores the MXD channel at byte 1. Gaps survive
@@ -65,13 +63,13 @@ fn effects(
         return Ok(None);
     };
     let bytes = source.require(resource)?;
-    let mut bank = battle_effects::decode(&bytes, &[], battle_effects::bind_stride)?;
+    let mut bank = battle_effects::decode(&bytes, &[], &[])?;
     let textures = atlases.textures(
         &format!("{owner}/effects"),
         &mut bank,
         AtlasBank::Arena(package),
     )?;
-    bank.artwork = Some(Artwork {
+    bank.art = Some(Artwork {
         textures,
         models: BTreeMap::new(),
     });
@@ -131,11 +129,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             } else {
                 animation_start
             };
-            ensure!(
-                (11..=package.len()).contains(&scenery_end)
-                    && scenery_end - 11 <= 32
-                    && (animation_start == 0 || scenery_end - 11 <= 15),
-                "invalid arena scenery directory"
+            requirements!("invalid arena scenery directory" =>
+                (11..=package.len()).contains(&scenery_end),
+                scenery_end - 11 <= 32,
+                (animation_start == 0 || scenery_end - 11 <= 15)
             );
             let owner = document::Key::new(format!("battle/arenas/{}", name(id as u16)))?;
             let mut layers = Vec::new();
@@ -162,9 +159,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 } else {
                     None
                 };
-                let (mut scene, model, skeleton) =
-                    model::cook(source, library, resource, owner.as_str(), &label)
-                        .with_context(|| format!("arena {id} layer {label}"))?;
+                let (mut scene, model, skeleton) = source
+                    .model(library, owner.as_str())
+                    .cook(resource, &label)
+                    .with_context(|| format!("arena {id} layer {label}"))?;
                 scenery_materials(&mut scene, &model)?;
                 if let Some(name) = motion {
                     let animation = Animation::read(&source.require(name)?)?;
@@ -225,11 +223,9 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 layers.push(Layer {
                     name: label,
                     model: PreviewPart {
-                        scene,
                         animation: motion.map(|_| 0),
-                        attached_to: None,
                         additive: flags & 2 != 0,
-                        uv_offsets: Vec::new(),
+                        ..crate::battle_effect_media::layer(scene)
                     },
                     foreground: (1..=3).contains(&slot),
                     joint,
@@ -254,9 +250,8 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             let color = |at| -> Result<[u8; 4]> { Ok(data[at..at + 4].try_into()?) };
             let recurring = half(&data, 0x2d4)?;
             let effects = effects(source, library, &package, &atlases, owner.as_str())?;
-            ensure!(
-                recurring == 0 || effects.is_some(),
-                "recurring arena has no effect bank"
+            requirements!("recurring arena has no effect bank" =>
+                recurring == 0 || effects.is_some()
             );
             let fog_end = half(&data, 0x302)?;
             let fog = if fog_end == 0 {
@@ -312,11 +307,8 @@ mod tests {
 
     #[test]
     fn arena_texture_motion_resolves_channels_and_keeps_the_native_clock() -> Result<()> {
-        let mut data = [0; 0xa8];
-        data[0xa5] = 2;
+        let mut data = native_row!(0xa8; 0xa5 => 2u8, 4 => 0.125f32, 8 => -0.25f32);
         data[..4].copy_from_slice(&[2, 4, 0, 0]);
-        data[4..8].copy_from_slice(&0.125f32.to_le_bytes());
-        data[8..12].copy_from_slice(&(-0.25f32).to_le_bytes());
         data[40..44].copy_from_slice(&[1, 2, 8, 8]);
         let images = BTreeMap::from([(4, BTreeSet::from([3]))]);
         let animations = texture_animations(&data, &images)?;

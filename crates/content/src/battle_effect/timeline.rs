@@ -1,21 +1,18 @@
 //! Scheduled feedback with direct settings for each particle birth.
 pub use super::range::ValueRange;
-use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use anyhow::{Result, ensure};
 
 #[symphonia_script::asset(PartialEq)]
 pub struct ScheduledEvent {
     pub at: u32,
     pub operation: EffectOperation,
 }
-#[symphonia_script::asset(sparse(palette, birth, priority), kind, strict, PartialEq)]
+#[symphonia_script::asset(sparse(blend, palette, birth, priority), kind, strict, PartialEq)]
 #[derive(symphonia_script::TryMap)]
 pub enum EffectOperation<Particle = u8> {
     Spawn {
         particle: Particle,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[serde(with = "super::labels::blend::optional")]
-        blend: Option<u8>,
+        blend: Option<super::ParticleBlend>,
         palette: Option<u8>,
         birth: Box<ParticleBirth>,
     },
@@ -76,10 +73,6 @@ pub struct ForwardMotion {
     pub acceleration: Option<f32>,
 }
 
-fn is_zero(value: &f32) -> bool {
-    *value == 0.
-}
-
 #[symphonia_script::asset(sparse, strict, Copy, PartialEq)]
 pub struct PolarSpread {
     pub angles: [f32; 3],
@@ -91,47 +84,18 @@ pub struct PolarSpread {
 }
 impl PolarSpread {
     pub fn validate(self) -> Result<()> {
-        ensure!(
+        requirements!("invalid particle spread" =>
             self.angles
                 .into_iter()
                 .chain([self.radius, self.radius_jitter, self.angle_jitter])
-                .all(f32::is_finite)
-                && self.radius_jitter >= 0.
-                && self.angle_jitter >= 0.,
-            "invalid particle spread"
+                .all(f32::is_finite),
+            self.radius_jitter >= 0., self.angle_jitter >= 0.
         );
         Ok(())
     }
 }
 
-fn empty<const N: usize>(values: &[Option<ValueRange>; N]) -> bool {
-    values.iter().all(Option::is_none)
-}
-type QuadEdits = [[Option<ValueRange>; 3]; 4];
-
-fn vertices_empty(values: &QuadEdits) -> bool {
-    values.iter().all(empty)
-}
-
-// Older documents contain just the first three corners. Keep that encoding
-// when the fourth corner retains its template position.
-fn read_vertices<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<QuadEdits, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Corners {
-        Four(QuadEdits),
-        Three([[Option<ValueRange>; 3]; 3]),
-    }
-    Ok(match Corners::deserialize(reader)? {
-        Corners::Four(all) => all,
-        Corners::Three([a, b, c]) => [a, b, c, [None; 3]],
-    })
-}
-
-fn write_vertices<S: serde::Serializer>(values: &QuadEdits, writer: S) -> Result<S::Ok, S::Error> {
-    let count = if empty(&values[3]) { 3 } else { 4 };
-    values[..count].serialize(writer)
-}
+type QuadEdits = [[Option<Parameter>; 3]; 4];
 
 #[symphonia_script::asset(strict, Copy, PartialEq, Eq)]
 pub struct ModelParent {
@@ -140,11 +104,10 @@ pub struct ModelParent {
     pub joint: u8,
 }
 
-#[symphonia_script::asset(sparse(blend_ticks, repeat), strict, Copy, PartialEq)]
+#[symphonia_script::asset(sparse(frame, blend_ticks, repeat), strict, Copy, PartialEq)]
 pub struct ModelAnimation {
     pub model: u8,
     pub clip: u16,
-    #[serde(default, skip_serializing_if = "is_zero")]
     pub frame: f32,
     pub blend_ticks: u8,
     #[initial(1.0)]
@@ -153,34 +116,51 @@ pub struct ModelAnimation {
 }
 impl ModelAnimation {
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            self.rate.is_finite() && (self.rate == 0. || (0.01..=4.).contains(&self.rate)),
-            "invalid effect model playback rate"
-        );
-        ensure!(
-            self.frame.is_finite() && self.frame >= 0.,
-            "invalid effect model initial frame"
-        );
+        requirements! {
+            "invalid effect model playback rate" =>
+                self.rate.is_finite(), (self.rate == 0. || (0.01..=4.).contains(&self.rate));
+            "invalid effect model initial frame" => self.frame.is_finite(), self.frame >= 0.;
+        }
         Ok(())
     }
 }
 
-/// A particle setting whose birth value contains independent shared samples.
-#[symphonia_script::asset(Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[serde(tag = "kind", content = "axis", rename_all = "snake_case")]
-pub enum BirthField {
-    Offset(u8),
-    Velocity(u8),
-    Size(u8),
-    Uv(u8),
-    QuadVertex { corner: u8, axis: u8 },
-    QuadVertexVelocity { corner: u8, axis: u8 },
+/// A single range or an ordered sum of independently drawn terms. Attaching
+/// terms to their channel makes duplicate and out-of-bounds targets impossible.
+#[symphonia_script::asset(PartialEq)]
+#[serde(untagged)]
+pub enum Parameter {
+    Value(ValueRange),
+    Sum(Vec<ValueRange>),
 }
-#[symphonia_script::asset(strict, PartialEq)]
-pub struct BirthSum {
-    pub field: BirthField,
-    /// Ordered additions; negative ranges represent subtraction.
-    pub terms: Vec<ValueRange>,
+
+impl Parameter {
+    pub fn as_range(&self) -> Option<ValueRange> {
+        match self {
+            Self::Value(range) => Some(*range),
+            Self::Sum(_) => None,
+        }
+    }
+
+    pub fn terms(&self) -> &[ValueRange] {
+        match self {
+            Self::Value(range) => std::slice::from_ref(range),
+            Self::Sum(terms) => terms,
+        }
+    }
+
+    fn terms_mut(&mut self) -> &mut [ValueRange] {
+        match self {
+            Self::Value(range) => std::slice::from_mut(range),
+            Self::Sum(terms) => terms,
+        }
+    }
+}
+
+impl From<ValueRange> for Parameter {
+    fn from(value: ValueRange) -> Self {
+        Self::Value(value)
+    }
 }
 
 /// Final birth settings. Absent fields retain the prepared particle template.
@@ -188,55 +168,30 @@ pub struct BirthSum {
 #[symphonia_script::asset(sparse, Default, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ParticleBirth {
-    pub sums: Vec<BirthSum>,
     /// Sample this owner body bone's world position once when the particle is born.
     pub origin_bone: Option<u8>,
     /// Replace the bone of an existing attachment without changing its mode.
     pub attachment_bone: Option<u8>,
     /// New unit draws consumed in authored order before applying this birth.
-    #[serde(skip_serializing_if = "is_zero_count")]
     pub random_draws: u32,
-    #[serde(skip_serializing_if = "empty")]
-    pub offset: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
-    pub velocity: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
+    pub offset: [Option<Parameter>; 3],
+    pub velocity: [Option<Parameter>; 3],
     pub acceleration: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
     pub angles: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
     pub angular_velocity: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
     pub segment_offset: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
     pub orbit: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
     pub orbit_velocity: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
-    pub size: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
+    pub size: [Option<Parameter>; 3],
     pub size_velocity: [Option<ValueRange>; 3],
-    #[serde(skip_serializing_if = "empty")]
     pub size_acceleration: [Option<ValueRange>; 3],
     /// Per-corner position and motion, in triangle strip order.
-    #[serde(
-        skip_serializing_if = "vertices_empty",
-        serialize_with = "write_vertices",
-        deserialize_with = "read_vertices"
-    )]
-    #[asset_schema(as = "Vec<[Option<ValueRange>; 3]>")]
     pub vertices: QuadEdits,
-    #[serde(skip_serializing_if = "vertices_empty")]
     pub vertex_velocity: QuadEdits,
-    #[serde(skip_serializing_if = "empty")]
     pub color: [Option<ValueRange>; 4],
-    #[serde(skip_serializing_if = "empty")]
     pub end_color: [Option<ValueRange>; 4],
-    #[serde(skip_serializing_if = "empty")]
-    pub uv: [Option<ValueRange>; 4],
-    #[serde(skip_serializing_if = "empty")]
+    pub uv: [Option<Parameter>; 4],
     pub brighten: [Option<ValueRange>; 4],
-    #[serde(skip_serializing_if = "empty")]
     pub fade: [Option<ValueRange>; 4],
     pub segment_angle_step: Option<ValueRange>,
     pub brighten_until: Option<ValueRange>,
@@ -254,52 +209,46 @@ pub struct ParticleBirth {
     pub offset_spread: Option<PolarSpread>,
     pub velocity_spread: Option<PolarSpread>,
     /// Emitter heading contribution to the prepared yaw.
-    #[serde(skip_serializing_if = "is_zero")]
     pub yaw_heading: f32,
     pub cull_back: bool,
     pub element_tint: bool,
     pub ribbon_depth: bool,
 }
-fn is_zero_count(value: &u32) -> bool {
-    *value == 0
+fn bounds(terms: &[ValueRange]) -> (f32, f32) {
+    terms.iter().fold((0., 0.), |(low, high), term| {
+        (low + term.min, high + term.max)
+    })
 }
 
 // Validation and rewriting of sample indices must visit exactly the same fields
 // in the same order. Keep the two traversals together, including all quad corners.
 macro_rules! birth_ranges {
-    (vectors: [$($vector:ident),+], colors: [$($color:ident),+], values: [$($value:ident),+]) => {
-        pub fn ranges(&self) -> impl Iterator<Item = &ValueRange> {
-            [
-                $(&self.$vector[..],)+
-                self.vertices.as_flattened(),
-                self.vertex_velocity.as_flattened(),
-                $(&self.$color[..],)+
-            ]
-            .into_iter().flatten()
-            .chain([$(&self.$value),+]).flatten()
-            .chain(self.sums.iter().flat_map(|sum| &sum.terms))
+    (channels: [$($channel:ident),+], vectors: [$($vector:ident),+], values: [$($value:ident),+]) => {
+        pub fn parameters(&self) -> impl Iterator<Item = &Parameter> {
+            [$(&self.$channel[..],)+ self.vertices.as_flattened(), self.vertex_velocity.as_flattened()]
+                .into_iter().flatten().flatten()
         }
+
+        pub fn ranges(&self) -> impl Iterator<Item = &ValueRange> {
+            self.parameters().flat_map(Parameter::terms)
+                .chain([$(&self.$vector[..]),+].into_iter().flatten().chain([$(&self.$value),+]).flatten())
+        }
+
         fn ranges_mut(&mut self) -> impl Iterator<Item = &mut ValueRange> {
-            [
-                $(&mut self.$vector[..],)+
-                self.vertices.as_flattened_mut(),
-                self.vertex_velocity.as_flattened_mut(),
-                $(&mut self.$color[..],)+
-            ]
-            .into_iter().flatten()
-            .chain([$(&mut self.$value),+]).flatten()
-            .chain(self.sums.iter_mut().flat_map(|sum| &mut sum.terms))
+            [$(&mut self.$channel[..],)+ self.vertices.as_flattened_mut(), self.vertex_velocity.as_flattened_mut()]
+                .into_iter().flatten().flatten().flat_map(Parameter::terms_mut)
+                .chain([$(&mut self.$vector[..]),+].into_iter().flatten().chain([$(&mut self.$value),+]).flatten())
         }
     };
 }
 
 impl ParticleBirth {
     birth_ranges! {
+        channels: [offset, velocity, size, uv],
         vectors: [
-            offset, velocity, acceleration, angles, angular_velocity, segment_offset,
-            orbit, orbit_velocity, size, size_velocity, size_acceleration
+            acceleration, angles, angular_velocity, segment_offset, orbit, orbit_velocity,
+            size_velocity, size_acceleration, color, end_color, brighten, fade
         ],
-        colors: [color, end_color, uv, brighten, fade],
         values: [
             segment_angle_step, brighten_until, lifetime, fade_from, geometry_count,
             phase, palette, alpha_palette, model
@@ -307,7 +256,7 @@ impl ParticleBirth {
     }
 
     /// Rewrite every correlated sample reference at the document boundary.
-    pub(super) fn map_draws(&mut self, mut map: impl FnMut(i64) -> Result<i64>) -> Result<()> {
+    pub fn map_draws(&mut self, mut map: impl FnMut(i64) -> Result<i64>) -> Result<()> {
         for range in self.ranges_mut() {
             if let Some(draw) = &mut range.draw {
                 *draw = map(*draw)?;
@@ -337,60 +286,29 @@ impl ParticleBirth {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.yaw_heading.is_finite(), "nonfinite particle heading");
-        let mut fields = std::collections::BTreeSet::new();
-        for sum in &self.sums {
-            let (axis, values) = match sum.field {
-                BirthField::Offset(axis) => (axis, &self.offset[..]),
-                BirthField::Velocity(axis) => (axis, &self.velocity[..]),
-                BirthField::Size(axis) => (axis, &self.size[..]),
-                BirthField::Uv(axis) => (axis, &self.uv[..]),
-                BirthField::QuadVertex { corner, axis } => (
-                    axis,
-                    &self
-                        .vertices
-                        .get(usize::from(corner))
-                        .context("invalid quad corner")?[..],
-                ),
-                BirthField::QuadVertexVelocity { corner, axis } => (
-                    axis,
-                    &self
-                        .vertex_velocity
-                        .get(usize::from(corner))
-                        .context("invalid quad corner")?[..],
-                ),
-            };
-            ensure!(
-                fields.insert(sum.field)
-                    && sum.terms.len() >= 2
-                    && values.get(usize::from(axis)).is_some_and(Option::is_none)
-                    && sum
-                        .terms
-                        .iter()
-                        .all(|term| term.draw.is_some() || term.min == term.max),
-                "invalid or overlapping particle sum"
-            );
-            let (low, high) = sum.terms.iter().fold((0., 0.), |(low, high), term| {
-                (low + term.min, high + term.max)
-            });
-            ensure!(
-                low.is_finite() && high.is_finite(),
-                "unbounded particle sum"
-            );
-            if matches!(sum.field, BirthField::Uv(_)) {
-                ensure!(
-                    low >= f32::from(i16::MIN)
-                        && high <= f32::from(i16::MAX)
-                        && sum.terms.iter().all(|term| term.min.fract() == 0.
-                            && term.max.fract() == 0.
-                            && term.step.fract() == 0.),
-                    "particle UV sum requires bounded integer choices"
+        for parameter in self.parameters() {
+            if let Parameter::Sum(terms) = parameter {
+                requirements!("invalid particle sum" =>
+                    terms.len() >= 2,
+                    terms.iter().all(|term| term.draw.is_some() || term.min == term.max)
+                );
+                let (low, high) = bounds(terms);
+                requirements!("unbounded particle sum" => low.is_finite(), high.is_finite());
+            }
+        }
+        for parameter in self.uv.iter().flatten() {
+            if let Parameter::Sum(terms) = parameter {
+                let (low, high) = bounds(terms);
+                requirements!("particle UV sum requires bounded integer choices" =>
+                    low >= f32::from(i16::MIN), high <= f32::from(i16::MAX),
+                    terms.iter().all(|term| term.min.fract() == 0.
+                        && term.max.fract() == 0. && term.step.fract() == 0.)
                 );
             }
         }
-        ensure!(
-            self.effect_group.is_none_or(|group| group < 16)
-                && (self.effect_group.is_none() || self.attachment_bone.is_none()),
-            "invalid particle effect group"
+        requirements!("invalid particle effect group" =>
+            self.effect_group.is_none_or(|group| group < 16),
+            (self.effect_group.is_none() || self.attachment_bone.is_none())
         );
         for value in self.ranges() {
             value.validate()?;
@@ -406,16 +324,12 @@ impl ParticleBirth {
                 );
             }
         }
-        ensure!(
-            self.animation.is_none() || self.model.is_some(),
-            "model animation start has no model selection"
+        requirements!("model animation start has no model selection" =>
+            self.animation.is_none() || self.model.is_some()
         );
         if let Some(animation) = self.animation {
             animation.validate()?;
-            ensure!(
-                animation.blend_ticks == 0,
-                "model birth cannot blend a previous pose"
-            );
+            requirements!("model birth cannot blend a previous pose" => animation.blend_ticks == 0);
         }
         if let Some(model) = self.model {
             ensure!(
@@ -440,12 +354,12 @@ mod quad_birth_tests {
     #[test]
     fn four_corner_edits_round_trip() -> Result<()> {
         let mut birth = ParticleBirth::default();
-        birth.vertices[0][0] = Some(ValueRange::fixed(2.));
-        birth.vertices[3][2] = Some(ValueRange::fixed(7.));
-        birth.sums.push(BirthSum {
-            field: BirthField::QuadVertexVelocity { corner: 3, axis: 2 },
-            terms: vec![ValueRange::fixed(1.), ValueRange::fixed(2.)],
-        });
+        birth.vertices[0][0] = Some(ValueRange::fixed(2.).into());
+        birth.vertices[3][2] = Some(ValueRange::fixed(7.).into());
+        birth.vertex_velocity[3][2] = Some(Parameter::Sum(vec![
+            ValueRange::fixed(1.),
+            ValueRange::fixed(2.),
+        ]));
         let value = serde_json::to_value(&birth)?;
         let mut graph = symphonia_script::schema::Graph::default();
         let schema = graph.register::<ParticleBirth>();
@@ -461,18 +375,13 @@ mod quad_birth_tests {
 
     #[test]
     fn quad_sum_coordinates_are_bounded() {
-        for field in [
-            BirthField::QuadVertex { corner: 4, axis: 0 },
-            BirthField::QuadVertexVelocity { corner: 0, axis: 3 },
+        use serde_json::json;
+        let row = json!([null, null, null]);
+        for invalid in [
+            json!({"vertices":[row, row, row, row, [[1.,2.],null,null]]}),
+            json!({"vertex_velocity":[[null,null,null,[1.,2.]], row, row, row]}),
         ] {
-            let birth = ParticleBirth {
-                sums: vec![BirthSum {
-                    field,
-                    terms: vec![ValueRange::fixed(1.), ValueRange::fixed(2.)],
-                }],
-                ..Default::default()
-            };
-            assert!(birth.validate().is_err());
+            crate::check::unreadable::<ParticleBirth>(&invalid);
         }
     }
 }

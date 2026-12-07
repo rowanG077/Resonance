@@ -1,7 +1,7 @@
 //! Row packing for menu and casino artwork in native texels.
-use super::{Rectangles, RgbaImage, Sprite};
-use anyhow::{Context, Result, ensure};
-use resonance_content::menu::sprites::roles;
+use super::{RgbaImage, Sprite};
+use anyhow::{Context, Result};
+use resonance_content::requirements;
 
 pub(super) struct Sheet {
     pixels: RgbaImage,
@@ -22,43 +22,35 @@ impl Sheet {
         }
     }
 
-    pub(super) fn named<'a>(
+    pub(super) fn group<'a>(
         &mut self,
         group: Sprite,
-        images: impl ExactSizeIterator<Item = &'a RgbaImage>,
-    ) -> Result<Rectangles> {
-        let names = roles(group);
-        ensure!(
-            names.len() == images.len(),
-            "incomplete menu sprite group {group:?}"
-        );
-        let mut rects = std::collections::BTreeMap::new();
-        for (name, image) in names.into_iter().zip(images) {
-            rects.insert(name, self.add(image)?);
-        }
-        Ok(Rectangles::Named(rects))
+        images: impl Iterator<Item = &'a RgbaImage>,
+    ) -> Result<Vec<[u32; 4]>> {
+        let cells = images
+            .map(|image| self.add(image))
+            .collect::<Result<Vec<_>>>()?;
+        group.check_cells(&cells)?;
+        Ok(cells)
     }
 
     pub(super) fn add(&mut self, image: &RgbaImage) -> Result<[u32; 4]> {
         let (width, height) = image.dimensions();
         let side = self.pixels.width();
         let pad = self.density;
-        ensure!(
-            width > 0 && height > 0 && width <= side && height <= side,
-            "invalid menu sprite dimensions"
-        );
-        ensure!(
-            pad > 0 && width.is_multiple_of(pad) && height.is_multiple_of(pad),
-            "menu cell has fractional layout size"
-        );
+        requirements! {
+            "invalid menu sprite dimensions" =>
+                width > 0, height > 0, width <= side, height <= side;
+            "menu cell has fractional layout size" =>
+                pad > 0, width.is_multiple_of(pad), height.is_multiple_of(pad);
+        }
         if self.x + width + pad > side {
             self.x = pad;
             self.y += self.row_height + 2 * pad;
             self.row_height = 0;
         }
-        ensure!(
-            self.x + width + pad <= side && self.y + height + pad <= side,
-            "menu sprite atlas is full"
+        requirements!("menu sprite atlas is full" =>
+            self.x + width + pad <= side, self.y + height + pad <= side
         );
         // Extend each edge by one layout pixel so filtering clamps at cell boundaries.
         for y in 0..height + 2 * pad {

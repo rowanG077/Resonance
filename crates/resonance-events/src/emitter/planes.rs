@@ -1,4 +1,4 @@
-use super::{normalized, particle};
+use super::{ParticleRandom, normalized, particle};
 use crate::effect::{BillboardController, Blend, Fade, SpriteOrientation};
 use resonance_content::effect::sprite::{
     CYLINDER_RAY_SPRITE, LIGHT_SHEET_SPRITE, STATION_GLOW_SPRITE,
@@ -13,7 +13,7 @@ parameters! {
     }
 }
 impl Cylinder {
-    pub fn emit(&self, visit: super::Visit<'_>, phase: &mut u8) {
+    pub fn emit(&self, visit: super::Visit<'_, '_>, phase: &mut u8) {
         let super::Visit { src, rng, out } = visit;
         let textured = |index, lifetime, size, alpha, growth| {
             let mut p = src.particle(self.palette, lifetime);
@@ -35,7 +35,7 @@ impl Cylinder {
                 }
             }
             if src.clock.is_multiple_of(5) {
-                let angle = (crate::world::random(rng) % 360) as f32;
+                let angle = rng.sample(360);
                 let (sin, cos) = angle.to_radians().sin_cos();
                 let mut p = src.particle(94, 17);
                 p.recipe = CYLINDER_RAY_SPRITE;
@@ -82,7 +82,7 @@ parameters! {
     }
 }
 impl Sheet {
-    pub fn emit(&self, visit: super::Visit<'_>, phase: &mut u8) {
+    pub fn emit(&self, visit: super::Visit<'_, '_>, phase: &mut u8) {
         let super::Visit { src, rng: _, out } = visit;
         let count = if self.burst {
             if *phase != 0 {
@@ -96,7 +96,7 @@ impl Sheet {
         let direction = normalized([src.camera[0], src.camera[1], 0.]);
         let position = std::array::from_fn(|i| src.center[i] - direction[i] * self.offset);
         for _ in 0..count {
-            let mut p = particle(position, src.born, self.palette, self.lifetime);
+            let mut p = particle(position, self.palette, self.lifetime);
             p.recipe = LIGHT_SHEET_SPRITE;
             p.size = self.size;
             p.rgba[3] = self.alpha;

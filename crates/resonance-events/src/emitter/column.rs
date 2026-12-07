@@ -5,13 +5,9 @@ use crate::{
     effect::{BillboardController, Fade, SpriteOrientation},
 };
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum Phase {
-    #[default]
-    Stacked,
-    Releasing(u32),
-    Done,
-}
+const STACKED: u8 = 0;
+const RELEASING: u8 = 1;
+pub(super) const DONE: u8 = 2;
 
 parameters! {
     Column {
@@ -26,28 +22,26 @@ parameters! {
     state {
         expands: bool,
         single_tick_stack: bool,
-        phase: Phase,
     }
 }
 
 impl Column {
-    pub fn emit(&mut self, visit: super::Visit<'_>, actor: &Actor) {
+    pub fn emit(&mut self, visit: super::Visit<'_, '_>, actor: &Actor, phase: &mut u8) {
         let super::Visit { src, rng: _, out } = visit;
         const ACCELERATION: f32 = 1.15;
 
-        let released = match self.phase {
-            Phase::Stacked => None,
-            Phase::Releasing(age) => Some(age),
-            Phase::Done => return,
-        };
-        let remaining = if self.expands {
+        if *phase == DONE {
+            return;
+        }
+        let releasing = *phase == RELEASING;
+        let remaining = if self.expands || *phase == STACKED {
             self.layers
         } else {
-            self.layers.saturating_sub(released.unwrap_or(0) as i32)
+            self.layers.saturating_sub(src.age as i32)
         };
-        let count = remaining + i32::from(released.is_some() && !self.expands);
+        let count = remaining + i32::from(releasing && !self.expands);
         for layer in 0..count.max(0) {
-            let releasing = released.is_some() && (self.expands || layer == remaining);
+            let releasing = releasing && (self.expands || layer == remaining);
             let lifetime = if releasing {
                 if self.expands { self.lifetime + 1 } else { 301 }
             } else if self.single_tick_stack {
@@ -79,12 +73,8 @@ impl Column {
             inherit(&mut p, actor);
             out.push(p);
         }
-        if let Some(age) = released {
-            self.phase = if self.expands || remaining <= 0 {
-                Phase::Done
-            } else {
-                Phase::Releasing(age.saturating_add(1))
-            };
+        if releasing && (self.expands || remaining <= 0) {
+            *phase = DONE;
         }
     }
 }

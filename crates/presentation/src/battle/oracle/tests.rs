@@ -1,7 +1,10 @@
 use super::{Observation, Oracle, Trace, compare};
 use anyhow::{Context as ContextExt, Result, ensure};
+use resonance_content::requirements;
 use serde_json::json;
 use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
+
+const CONTACT: &[&str] = &["owner", "target", "clock", "presentation_clock"];
 
 pub(super) fn condition_branch(trace: &Trace, attempts: &[serde_json::Value]) -> Vec<bool> {
     attempts
@@ -9,13 +12,8 @@ pub(super) fn condition_branch(trace: &Trace, attempts: &[serde_json::Value]) ->
         .map(|attempt| {
             trace.events.iter().any(|event| {
                 event["kind"] == "condition_changed"
-                    && event.agrees(attempt, &["owner", "target", "clock", "presentation_clock"])
-                    && event["after"]
-                        .as_array()
-                        .is_some_and(|conditions| conditions.contains(&attempt["condition"]))
-                    && event["before"]
-                        .as_array()
-                        .is_some_and(|conditions| !conditions.contains(&attempt["condition"]))
+                    && event.agrees(attempt, CONTACT)
+                    && event.condition_transition(&attempt["condition"]) == Some((false, true))
             })
         })
         .collect()
@@ -57,25 +55,15 @@ fn unadmitted_source_prelude_is_a_capture_failure() {
 #[test]
 fn initial_navigation_preserves_uninitialized_entry_targets_only() {
     let roster = [json!({"address":100}), json!({"address":200})];
-    let mut observed = json!({"target":0,"action":[13]});
-    assert!(
-        super::initial_navigation_target(&observed, &roster, true)
-            .unwrap()
-            .is_none()
-    );
-    assert!(super::initial_navigation_target(&observed, &roster, false).is_err());
-    observed["action"][0] = json!(3);
-    assert!(super::initial_navigation_target(&observed, &roster, true).is_err());
-    observed["target"] = json!(300);
-    assert!(super::initial_navigation_target(&observed, &roster, true).is_err());
-    observed["target"] = json!(200);
-    assert_eq!(
-        super::initial_navigation_target(&observed, &roster, true)
-            .unwrap()
-            .unwrap()
-            .index(),
-        1
-    );
+    let select = |target: u32, action: u32, initial: bool| {
+        let row = json!({"target":target,"action":[action]});
+        super::initial_navigation_target(&row, &roster, initial)
+    };
+    assert!(select(0, 13, true).unwrap().is_none());
+    for (target, action, initial) in [(0, 13, false), (0, 3, true), (300, 3, true)] {
+        assert!(select(target, action, initial).is_err());
+    }
+    assert_eq!(select(200, 3, true).unwrap().unwrap().index(), 1);
 }
 
 /// Explicitly run the catalogue, or a deterministic shard of it, against Dolphin.
@@ -86,21 +74,20 @@ fn every_arte_matches_dolphin() -> Result<()> {
     const MAX_UPDATES: u32 = 60 * 60;
     const OFFENSIVE_STAT: u16 = 400;
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let absolute = |path: PathBuf| {
-        if path.is_absolute() {
-            path
-        } else {
-            repo.join(path)
-        }
+    let env = |name| std::env::var_os(name).map(|path| repo.join(path));
+    let python = |script: &str| {
+        let mut command = Command::new("python3");
+        command
+            .current_dir(&repo)
+            .arg(repo.join("tools/oracle").join(script));
+        command
     };
-    let assets = absolute(
-        std::env::var_os("RESONANCE_TEST_ASSETS")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| repo.join("local/steam-assets")),
-    );
-    let output = absolute(PathBuf::from(
-        std::env::var_os("RESONANCE_ARTE_OUTPUT").context("set RESONANCE_ARTE_OUTPUT")?,
-    ));
+    fn report_to(path: PathBuf, value: &impl serde::Serialize) -> Result<()> {
+        fs::write(&path, serde_json::to_vec_pretty(value)?)
+            .with_context(|| format!("write {}", path.display()))
+    }
+    let assets = env("RESONANCE_TEST_ASSETS").unwrap_or_else(|| repo.join("local/steam-assets"));
+    let output = env("RESONANCE_ARTE_OUTPUT").context("set RESONANCE_ARTE_OUTPUT")?;
     ensure!(
         !output.exists(),
         "preserve existing output: {}",
@@ -118,9 +105,8 @@ fn every_arte_matches_dolphin() -> Result<()> {
                 .context("native seeds must be FIRST..LAST (inclusive)")?;
             let first: u64 = first.parse()?;
             let last: u64 = last.parse()?;
-            ensure!(
-                first <= last && last - first < 64,
-                "native seed selection requires 1–64 candidates"
+            requirements!("native seed selection requires 1–64 candidates" =>
+                first <= last, last - first < 64
             );
             Ok(first..=last)
         })
@@ -132,12 +118,8 @@ fn every_arte_matches_dolphin() -> Result<()> {
     let excluded: BTreeSet<String> =
         serde_json::from_value(catalogue["excluded_comparisons"].clone())?;
     all.retain(|case| !excluded.contains(&case.id));
-    let requested: BTreeSet<String> = std::env::var("RESONANCE_ARTE_CASES")
-        .unwrap_or_default()
-        .split(',')
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let filter = std::env::var("RESONANCE_ARTE_CASES").unwrap_or_default();
+    let requested: BTreeSet<_> = filter.split(',').filter(|id| !id.is_empty()).collect();
     for id in &requested {
         ensure!(all.iter().any(|case| case.id == *id), "unknown arte {id}");
     }
@@ -147,35 +129,28 @@ fn every_arte_matches_dolphin() -> Result<()> {
     ensure!(count > 0 && index < count, "invalid shard {shard}");
     let cases: Vec<_> = all
         .iter()
-        .filter(|case| requested.is_empty() || requested.contains(&case.id))
-        .enumerate()
-        .filter(|(ordinal, _)| ordinal % count == index)
-        .map(|(_, case)| case)
+        .filter(|case| requested.is_empty() || requested.contains(case.id.as_str()))
+        .skip(index)
+        .step_by(count)
         .collect();
     ensure!(!cases.is_empty(), "empty catalogue selection");
-    fs::write(
+    report_to(
         output.join("inventory.json"),
-        serde_json::to_vec_pretty(&json!({
-            "catalogue_count": all.len(), "shard": shard,
-            "selected": cases.iter().map(|case| &case.id).collect::<Vec<_>>()
-        }))?,
+        &json!({
+                "catalogue_count": all.len(), "shard": shard,
+                "selected": cases.iter().map(|case| &case.id).collect::<Vec<_>>()
+        }),
     )?;
-
-    let reference = if let Some(path) = std::env::var_os("RESONANCE_ARTE_REFERENCE") {
-        absolute(PathBuf::from(path))
+    let reference = if let Some(path) = env("RESONANCE_ARTE_REFERENCE") {
+        path
     } else {
         let reference = output.join("dolphin");
         let disc = std::env::var_os("RESONANCE_DOLPHIN_DISC")
             .context("set RESONANCE_DOLPHIN_DISC or RESONANCE_ARTE_REFERENCE")?;
         let generated = output.join("cases.json");
-        fs::write(
-            &generated,
-            serde_json::to_vec_pretty(&cases.iter().collect::<Vec<_>>())?,
-        )?;
-        let mut bridge = Command::new("python3");
+        report_to(generated.clone(), &cases)?;
+        let mut bridge = python("arte_equivalence.py");
         bridge
-            .current_dir(&repo)
-            .arg("tools/oracle/arte_equivalence.py")
             .arg("--assets")
             .arg(&assets)
             .arg("--disc")
@@ -196,13 +171,14 @@ fn every_arte_matches_dolphin() -> Result<()> {
 
     let mut report = Vec::new();
     for case in cases {
-        let directory = output.join(case.id.replace(':', "-"));
+        let id = case.id.replace(':', "-");
+        let directory = output.join(&id);
         fs::create_dir(&directory)?;
         let mut stage = "capture";
         let mut source_observations_complete = None;
         let mut native_observations_complete = None;
         let result = (|| -> Result<()> {
-            let path = reference.join(case.id.replace(':', "-")).join("trace.json");
+            let path = reference.join(id).join("trace.json");
             let mut source: Trace = serde_json::from_slice(
                 &fs::read(&path)
                     .with_context(|| format!("missing source trace {}", path.display()))?,
@@ -212,57 +188,37 @@ fn every_arte_matches_dolphin() -> Result<()> {
             stage = "replay";
             // Bound a single action to one minute of simulation, including cleanup.
             let native = if let Some(seeds) = &native_seeds {
-                ensure!(
-                    source.setup.get("random_inputs").is_none(),
-                    "observed random inputs cannot be combined with seed selection"
-                );
-                let observed =
-                    |field: &str| source.setup[field].as_array().cloned().unwrap_or_default();
+                let effects = source.setup.list::<serde_json::Value>("chance_effects")?;
+                let conditions = source
+                    .setup
+                    .list::<serde_json::Value>("chance_conditions")?;
                 let stun = source.setup["contact_stun"]
                     .as_array()
                     .is_some_and(|values| !values.is_empty());
-                let effects = observed("chance_effects");
-                let conditions = observed("chance_conditions");
-                ensure!(
-                    stun || !effects.is_empty() || !conditions.is_empty(),
-                    "seed selection requires independently witnessed chance branches"
-                );
-                ensure!(
-                    effects.iter().all(|binding| {
-                        binding["owner"].is_u64()
-                            && binding["bank"].is_string()
-                            && binding["program"].is_u64()
-                            && binding["attempts"]
-                                .as_array()
-                                .is_some_and(|attempts| !attempts.is_empty())
-                    }),
-                    "conditional effect lacks its witnessed callback attempts"
-                );
-                ensure!(
-                    conditions.iter().all(|attempt| {
-                        attempt["condition"].is_string()
-                            && attempt["applied"].is_boolean()
-                            && attempt["chance_percent"]
-                                .as_u64()
-                                .is_some_and(|chance| (1..100).contains(&chance))
-                            && ["owner", "target", "clock", "presentation_clock"]
-                                .iter()
-                                .all(|&key| attempt[key].is_u64())
-                            && source.events.iter().any(|event| {
-                                event["kind"] == "hit"
-                                    && event["hp_change"].as_i64().is_some_and(|loss| loss < 0)
-                                    && event.agrees(
-                                        attempt,
-                                        &["owner", "target", "clock", "presentation_clock"],
-                                    )
-                            })
-                    }) && condition_branch(&source, &conditions)
-                        == conditions
-                            .iter()
-                            .filter_map(|attempt| attempt["applied"].as_bool())
-                            .collect::<Vec<_>>(),
-                    "conditional ailment lacks its witnessed contact outcome"
-                );
+                requirements! {
+                    "observed random inputs cannot be combined with seed selection" =>
+                        source.setup.get("random_inputs").is_none();
+                    "seed selection requires independently witnessed chance branches" =>
+                        stun || !effects.is_empty() || !conditions.is_empty();
+                }
+                for binding in &effects {
+                    requirements!("conditional effect lacks its witnessed callback attempts" =>
+                        binding["owner"].is_u64(), binding["bank"].is_string(), binding["program"].is_u64(),
+                        binding["attempts"].as_array().is_some_and(|attempts| !attempts.is_empty())
+                    );
+                }
+                for (attempt, applied) in conditions
+                    .iter()
+                    .zip(condition_branch(&source, &conditions))
+                {
+                    requirements!("conditional ailment lacks its witnessed contact outcome" =>
+                        attempt["condition"].is_string(), attempt["applied"]==applied,
+                        attempt["chance_percent"].as_u64().is_some_and(|p| (1..100).contains(&p)),
+                        CONTACT.iter().all(|&key|attempt[key].is_u64()),
+                        source.events_of("hit").any(|event|event.agrees(attempt,CONTACT)
+                            && event["hp_change"].as_i64().is_some_and(|loss|loss<0))
+                    );
+                }
                 let branch = |trace: &Trace| {
                     json!({
                         "contact_stun": if stun { trace.setup["contact_stun"].clone() } else { serde_json::Value::Null },
@@ -282,12 +238,12 @@ fn every_arte_matches_dolphin() -> Result<()> {
                         "native_seed":seed, "branch":observed, "matched":matched,
                         "error":candidate.as_ref().err().map(|error| format!("{error:#}")),
                     }));
-                    fs::write(
+                    report_to(
                         directory.join("seed-selection.json"),
-                        serde_json::to_vec_pretty(&json!({
-                            "source_seed":source.setup["seed"], "expected":expected,
-                            "attempts":attempts, "selected_native_seed":matched.then_some(seed),
-                        }))?,
+                        &json!({
+                                "source_seed":source.setup["seed"], "expected":expected,
+                                "attempts":attempts, "selected_native_seed":matched.then_some(seed),
+                        }),
                     )?;
                     let candidate = candidate?;
                     if matched {
@@ -307,9 +263,7 @@ fn every_arte_matches_dolphin() -> Result<()> {
             };
             fs::write(directory.join("native.json"), serde_json::to_vec(&native)?)?;
             stage = "observation";
-            let damage = Command::new("python3")
-                .current_dir(&repo)
-                .arg("tools/oracle/damage_envelope.py")
+            let damage = python("damage_envelope.py")
                 .arg("--normalize-native")
                 .arg(directory.join("native.json"))
                 .output()
@@ -329,9 +283,8 @@ fn every_arte_matches_dolphin() -> Result<()> {
                 "comparison"
             };
             if let Some(expected) = source.setup.get("contact_stun") {
-                ensure!(
-                    native.setup.get("contact_stun") == Some(expected),
-                    "contact stun outcomes differ"
+                requirements!("contact stun outcomes differ" =>
+                    native.setup.get("contact_stun") == Some(expected)
                 );
             }
             compare::equivalent(&source, &native)?;
@@ -347,15 +300,8 @@ fn every_arte_matches_dolphin() -> Result<()> {
             "native_observations_complete": native_observations_complete,
             "error": error,
         }));
-        fs::write(
-            output.join("report.json"),
-            serde_json::to_vec_pretty(&report)?,
-        )?;
+        report_to(output.join("report.json"), &report)?;
     }
-    fs::write(
-        output.join("report.json"),
-        serde_json::to_vec_pretty(&report)?,
-    )?;
     let failed = report
         .iter()
         .filter(|row| row["error"] != serde_json::Value::Null)

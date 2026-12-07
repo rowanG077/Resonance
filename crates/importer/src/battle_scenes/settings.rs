@@ -46,29 +46,14 @@ struct Spell {
     init: u32,
 }
 
-impl PeImage {
-    // Timers and member selectors use both byte and wide immediates.
-    fn small(&self, at: u32) -> Result<u16> {
-        self.byte(at).map(u16::from)
-    }
-    fn narrow(&self, at: u32) -> Result<u16> {
-        Ok(self.word(at)?.try_into()?)
-    }
-}
-
 /// Stored spells specify the stage tint as RGBA and the minimum camera
 /// bounds as two floats, elevation first and distance second.
 fn spell_style(image: &PeImage, id: u16, rules: &mut Definition) -> Result<Spell> {
     let entry = crate::techniques::spell_handler(image, id)?;
     let init = image.word(entry)?;
     let code = image.slice(init, 100)?;
-    let call = code
-        .windows(5)
-        .enumerate()
-        .position(|(offset, op)| {
-            op[0] == 0xe8
-                && word(op, 1).ok() == Some(0x4282b0u32.wrapping_sub(init + offset as u32 + 5))
-        })
+    let call = crate::battle_callbacks::calls(code, init, 0x4282b0)
+        .next()
         .context("missing spell scene initializer call")?;
     let args = &code[..call];
     // Photon and Holy Lance each share an initializer with a dark variant.
@@ -95,7 +80,6 @@ fn spell_style(image: &PeImage, id: u16, rules: &mut Definition) -> Result<Spell
         minimum_elevation: value()?,
         minimum_distance: value()?,
     });
-    angel_support::bind(image, init, rules)?;
     recovery::bind(image, init, rules)?;
     Ok(Spell { id, entry, init })
 }
@@ -104,9 +88,9 @@ fn spell_style(image: &PeImage, id: u16, rules: &mut Definition) -> Result<Spell
 fn protection(image: &PeImage, id: u16, rules: &mut Definition) -> Result<()> {
     use battle_scene::CasterProtection::{Armor, Transition};
     rules.caster_protection = match id {
-        267 => Some(Armor(image.word(0x417e81)?.try_into()?)),
-        268 => Some(Armor(image.word(0x418153)?.try_into()?)),
-        270 => Some(Transition(image.word(0x418891)?.try_into()?)),
+        267 => Some(Armor(image.narrow(0x417e81)?)),
+        268 => Some(Armor(image.narrow(0x418153)?)),
+        270 => Some(Transition(image.narrow(0x418891)?)),
         _ => None,
     };
     let (caster, party, release) = match id {
@@ -117,20 +101,17 @@ fn protection(image: &PeImage, id: u16, rules: &mut Definition) -> Result<()> {
         296 => (0x41ea6c, 0x41eb71, 0x41ed4a),
         _ => return Ok(()),
     };
-    ensure!(
-        image.slice(caster - 14, 4)? == [0x24, 0xfc, 0x0c, 0x0c]
-            && matches!(image.byte(caster)?, 0xb9 | 0xba)
-            && image.word(caster + 8)? == 0x29c
-            && image.slice(party, 1)? == [0x68]
-            && image.slice(party + 7, 1)? == [0xe8]
-            && image.word(party + 8)? == 0x463310 - (party + 12)
-            && matches!(image.byte(release)?, 0xb8..=0xba),
-        "spell scene {id} reservation changed"
+    requirements!("spell scene {id} reservation changed" =>
+        image.matches(caster - 14, &[0x24, 0xfc, 0x0c, 0x0c])?,
+        matches!(image.byte(caster)?, 0xb9 | 0xba),
+        image.word(caster + 8)? == 0x29c, image.matches(party, &[0x68])?,
+        image.matches(party + 7, &[0xe8])?, image.word(party + 8)? == 0x463310 - (party + 12),
+        matches!(image.byte(release)?, 0xb8..=0xba)
     );
-    rules.caster_protection = Some(Transition(image.word(caster + 1)?.try_into()?));
+    rules.caster_protection = Some(Transition(image.narrow(caster + 1)?));
     rules.spell_reservation = Some(battle_scene::SpellReservation {
-        party_protection: image.word(party + 1)?.try_into()?,
-        release_at: image.word(release + 1)?.try_into()?,
+        party_protection: image.narrow(party + 1)?,
+        release_at: image.narrow(release + 1)?,
     });
     Ok(())
 }
@@ -150,9 +131,8 @@ pub(super) fn bind(
     let spell = spell_style(image, id, rules)?;
     protection(image, id, rules)?;
     if id == 271 {
-        ensure!(
-            spell.init == 0x418f60 && image.word(0x41901e)? == 0x419030,
-            "Grand Cross handlers changed"
+        requirements!("Grand Cross handlers changed" =>
+            spell.init == 0x418f60, image.word(0x41901e)? == 0x419030
         );
         image.verify(
             "Grand Cross callback",
@@ -247,16 +227,16 @@ fn installed_spell_translations_only_change_captions() -> Result<()> {
 #[test]
 #[ignore = "requires RESONANCE_TEST_STEAM with the installed spell tables"]
 fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Result<()> {
-    use battle_scene::RecoveryBenefit;
+    use battle_scene::RecoveryBenefit::{DefenseDown, Stat, Stop};
     use resonance_content::{
         action::Release,
-        battle_conditions::Condition::{AttackUp, DefenseUp},
-        battle_projectile::SupportBenefit,
+        battle_conditions::Condition::{AttackUp, DefenseUp, MagicAttackUp},
+        battle_projectile::SupportBenefit::Recovery,
     };
     use symphonia_constants::{
         BattleSequenceId::{AcidRain, Acuteness, FieldBarrier, Keenness, Permaguard, TimeStop},
-        ResidentSpellId::{self, AquaEdge, FireBall, Icicle, Lightning, StoneBlast, WindBlade},
-        SupportSpellId::{self, Barrier, Charge, FirstAid, PurgatorySeal, Sharpness},
+        ResidentSpellId::{self, *},
+        SupportSpellId::{self, *},
     };
     let source = crate::tests::english_source()?;
     let image = source.executable.as_ref();
@@ -265,8 +245,7 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         Release::Resident { spell } => spell,
         _ => panic!("expected resident spell for {id}"),
     };
-    assert_eq!(resident(FireBall).duration, 91);
-    assert_eq!(resident(AquaEdge).duration, 151);
+    observe!(resident(FireBall).duration => 91, resident(AquaEdge).duration => 151);
     for (id, projectile, launches) in [
         (AquaEdge, 8, &[2, 2, 2][..]),
         (FireBall, 3, &[4, 12, 20]),
@@ -292,25 +271,25 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         assert_eq!(support(id).duration, ticks, "{id}");
     }
     for id in [Sharpness, Barrier] {
-        assert!(matches!(
+        observe!(matches!(
             support(id).benefit,
-            SupportBenefit::Recovery(RecoveryBenefit::Stat {
+            Recovery(Stat {
                 percent: 10,
                 duration: Some(1800),
                 ..
             })
         ));
     }
-    let benefit = |id| -> Result<_> {
+    let pulse = |id| -> Result<_> {
         let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
         spell_style(image, id, &mut scene)?;
-        let [recovery] = scene.recovery.as_slice() else {
-            anyhow::bail!("expected a single schedule for {id}");
-        };
-        let [benefit] = recovery.benefits.as_slice() else {
-            anyhow::bail!("expected a single effect for {id}");
-        };
-        Ok(*benefit)
+        ensure!(scene.recovery.len() == 1, "expected one schedule for {id}");
+        Ok(scene.recovery.pop().unwrap())
+    };
+    let benefit = |id| -> Result<_> {
+        let row = pulse(id)?;
+        ensure!(row.benefits.len() == 1, "expected one benefit for {id}");
+        Ok(row.benefits[0])
     };
     for (id, condition, percent, duration) in [
         (Keenness, AttackUp, 15, None),
@@ -318,36 +297,16 @@ fn steam_spell_durations_distinguish_slot_occupancy_and_stat_persistence() -> Re
         (Acuteness, AttackUp, 10, Some(1800)),
         (FieldBarrier, DefenseUp, 10, Some(1800)),
     ] {
-        assert_eq!(
-            benefit(id.raw())?,
-            RecoveryBenefit::Stat {
-                condition,
-                percent,
-                duration
-            },
-            "{id}"
-        );
+        observe!(benefit(id.raw())? => Stat { condition, percent, duration });
     }
-    assert!(matches!(
-        benefit(AcidRain.raw())?,
-        RecoveryBenefit::DefenseDown { duration: None, .. }
-    ));
-    let mut scene: Definition = serde_json::from_value(serde_json::json!({"duration": 0}))?;
-    spell_style(image, 279, &mut scene)?; // Fairy Circle
-    assert!(scene.recovery[0].benefits.contains(&RecoveryBenefit::Stat {
-        condition: resonance_content::battle_conditions::Condition::MagicAttackUp,
-        percent: 20,
-        duration: Some(1800),
-    }));
-    scene.recovery.clear();
-    spell_style(image, TimeStop.raw(), &mut scene)?;
-    let [stop] = scene.recovery.as_slice() else {
-        anyhow::bail!("expected a single Time Stop pulse")
-    };
-    assert_eq!(stop.ticks, [283]);
-    assert_eq!(stop.duration, 1);
-    assert_eq!(stop.targets, battle_scene::RecoveryTargets::LivingOpponents);
-    assert_eq!(stop.benefits, [RecoveryBenefit::Stop { duration: 300 }]);
-    assert_eq!(stop.startup_member, Some(1));
+    std::assert_matches!(benefit(AcidRain.raw())?, DefenseDown { duration: None, .. });
+    let fairy = pulse(279)?;
+    let stop = pulse(TimeStop.raw())?;
+    observe!(
+        fairy.benefits.contains(&Stat { condition: MagicAttackUp, percent: 20, duration: Some(1800) }),
+        stop.ticks => [283], stop.duration => 1,
+        stop.targets => battle_scene::RecoveryTargets::LivingOpponents,
+        stop.benefits => [Stop { duration: 300 }], stop.startup_member => Some(1),
+    );
     Ok(())
 }

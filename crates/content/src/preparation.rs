@@ -23,25 +23,33 @@ pub const GAMEPLAY_ROOTS: &[&str] = &[
     crate::menu_data::RENAME_PATH,
 ];
 
+/// Runtime script discovery and prepared sessions use the same path spelling.
+pub(crate) fn module(path: &str, bytes: &[u8]) -> Result<(String, String), std::str::Utf8Error> {
+    let module = path
+        .strip_prefix("scripts/")
+        .unwrap()
+        .strip_suffix(".sym")
+        .unwrap();
+    Ok((
+        module.replace('/', "::"),
+        std::str::from_utf8(bytes)?.to_owned(),
+    ))
+}
+
 pub fn scripts(
     snapshot: &mut Snapshot,
     cancelled: &impl Fn() -> bool,
 ) -> Result<BTreeMap<String, String>> {
-    let paths = snapshot.files_under("scripts")?;
-    let mut sources = BTreeMap::new();
-    for path in paths.into_iter().filter(|path| path.ends_with(".sym")) {
-        ensure!(!cancelled(), "script preparation cancelled");
-        let bytes = snapshot.read(&path, JSON_LIMIT)?;
-        let source = std::str::from_utf8(&bytes)
-            .with_context(|| format!("script source is not UTF-8: {path}"))?;
-        let module = path
-            .strip_prefix("scripts/")
-            .unwrap()
-            .strip_suffix(".sym")
-            .unwrap();
-        sources.insert(module.replace('/', "::"), source.to_owned());
-    }
-    Ok(sources)
+    snapshot
+        .files_under("scripts")?
+        .into_iter()
+        .filter(|path| path.ends_with(".sym"))
+        .map(|path| {
+            ensure!(!cancelled(), "script preparation cancelled");
+            module(&path, &snapshot.read(&path, JSON_LIMIT)?)
+                .with_context(|| format!("script source is not UTF-8: {path}"))
+        })
+        .collect()
 }
 
 /// Required cheap records for the same session/save admission; no media preloads.
@@ -69,11 +77,15 @@ pub fn catalogue_models(
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     menu_resources(snapshot, diagnostics, cancelled)?;
+    catalogue(cancelled, || crate::figurine::capture(snapshot, cancelled))
+}
+
+/// Cancellation must win over the discovery result, even for an optional page.
+fn catalogue<T>(cancelled: &impl Fn() -> bool, capture: impl FnOnce() -> Result<T>) -> Result<()> {
     ensure!(!cancelled(), "catalogue preparation cancelled");
-    let result = crate::figurine::capture(snapshot, cancelled);
+    let result = capture();
     ensure!(!cancelled(), "catalogue preparation cancelled");
-    result?;
-    Ok(())
+    result.map(drop)
 }
 
 pub fn menu_resources(
@@ -82,12 +94,7 @@ pub fn menu_resources(
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     snapshot.capture_catalogue::<crate::overworld::Landmark>(cancelled)?;
-    ensure!(!cancelled(), "catalogue preparation cancelled");
-    let result = crate::monster::capture(snapshot, cancelled);
-    // Cancellation cannot become an optional page diagnostic.
-    ensure!(!cancelled(), "catalogue preparation cancelled");
-    result?;
-    Ok(())
+    catalogue(cancelled, || crate::monster::capture(snapshot, cancelled))
 }
 
 pub fn font(snapshot: &mut Snapshot, path: &str) -> Result<BitmapFont> {
@@ -117,29 +124,27 @@ pub fn ui(
             .with_context(|| format!("ui/dialogue.jsonc refers to {path}"))
     })?;
     let menu = snapshot.document_arc::<MenuArt>("ui/menu.jsonc")?;
-    let icons: std::collections::BTreeSet<_> = snapshot
-        .catalogue::<crate::items::Entry>()?
-        .values()
+    let library = snapshot.library().clone();
+    let items = library.catalogue::<crate::items::Entry>()?.values();
+    let recipes = library.catalogue::<crate::cooking::Recipe>()?.values();
+    let icons: std::collections::BTreeSet<_> = items
         .flat_map(|item| {
-            let icon = item.icon.as_ref().map(|icon| &icon.image);
             let portrait = item
                 .properties
                 .battle_form
                 .as_ref()
                 .and_then(|form| form.portrait.as_ref());
-            icon.into_iter().chain(portrait.map(|image| &image.path))
+            [
+                item.icon.as_ref().map(|icon| &icon.image),
+                portrait.map(|image| &image.path),
+            ]
         })
-        .chain(
-            snapshot
-                .catalogue::<crate::cooking::Recipe>()?
-                .values()
-                .filter_map(|recipe| recipe.icon.as_ref().map(|icon| &icon.image)),
-        )
-        .cloned()
+        .chain(recipes.map(|recipe| recipe.icon.as_ref().map(|icon| &icon.image)))
+        .flatten()
         .collect();
     for icon in icons {
         ensure!(!cancelled(), "UI preparation cancelled");
-        diagnostics.attempt("item icon", snapshot.read(&icon, ASSET_LIMIT))?;
+        diagnostics.attempt("item icon", snapshot.read(icon, ASSET_LIMIT))?;
     }
     for texture in menu.textures.values() {
         ensure!(!cancelled(), "UI preparation cancelled");

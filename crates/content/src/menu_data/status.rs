@@ -15,19 +15,6 @@ asset_choices! {
     }
 }
 
-/// Ailment groups applied or prevented by equipment.
-#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum EquipmentAilment {
-    Poison,
-    Stun,
-    Paralysis,
-    Weak,
-    Petrify,
-    Curse,
-    Heavy,
-    PhysicalAilments,
-}
-
 #[symphonia_script::asset(snake_case, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TpDiscount {
     #[default]
@@ -131,17 +118,17 @@ impl BattleForm {
         artes: &crate::arte::document::Prepared,
         profile: &crate::battle_rules::Character,
     ) -> Result<()> {
-        ensure!(self.normal_combo_limit > 0, "empty normal combo");
-        ensure!(
-            !self.ex_skills.name.is_empty()
-                && self
+        requirements! {
+            "empty normal combo" => self.normal_combo_limit > 0;
+            "invalid initial EX skills" =>
+                !self.ex_skills.name.is_empty(),
+                self
                     .ex_skills
                     .initial
                     .iter()
                     .zip(&self.ex_skills.board.levels)
-                    .all(|(skill, level)| level.contains(skill)),
-            "invalid initial EX skills"
-        );
+                    .all(|(skill, level)| level.contains(skill));
+        }
         let known = self.artes.iter().collect::<BTreeSet<_>>();
         ensure!(known.len() == self.artes.len(), "duplicate form arte");
         self.hidden.clear();
@@ -178,14 +165,12 @@ impl BattleForm {
         let entries = artes.catalogue.entries();
         for id in &self.artes {
             if let Some(base) = &entries.get(id)?.menu.elemental_base {
-                ensure!(
-                    !self.hidden.contains(base),
-                    "hidden finisher {base} cannot trigger an elemental substitution"
-                );
-                ensure!(
-                    !self.hidden.contains(id) && self.learnable.insert(id.clone()),
-                    "elemental arte {id} cannot be a finisher or victory reward"
-                );
+                requirements! {
+                    "hidden finisher {base} cannot trigger an elemental substitution" =>
+                        !self.hidden.contains(base);
+                    "elemental arte {id} cannot be a finisher or victory reward" =>
+                        !self.hidden.contains(id), self.learnable.insert(id.clone());
+                }
             }
         }
         // A reassigned guard is self-targeted, even if its shared arte has a placement.
@@ -197,12 +182,17 @@ impl BattleForm {
             ensure!(self.starts_with(id), "invalid starting arte {id}");
         }
         for id in &self.unison_artes {
-            ensure!(
-                known.contains(id) && !self.hidden.contains(id) && artes.menu[id].unison_usable,
-                "invalid Unison arte {id}"
+            requirements!("invalid Unison arte {id}" =>
+                known.contains(id), !self.hidden.contains(id), artes.menu[id].unison_usable
             );
         }
         for link in &self.overlimit_links {
+            use crate::battle_rules::MartialTrigger;
+            let (inputs, replace) = match &link.trigger {
+                MartialTrigger::Replace(keys) => (keys, true),
+                MartialTrigger::FollowUp { after, .. } => (after, false),
+                _ => anyhow::bail!("invalid Over Limit link to {}", link.finisher),
+            };
             let output = &entries.get(&link.finisher)?.rules.capabilities;
             ensure!(
                 known.contains(&link.finisher)
@@ -211,18 +201,18 @@ impl BattleForm {
                     && output.target == crate::arte::TechniqueTarget::Enemy
                     && !output.spell
                     && output.family == Some(crate::arte::ArteFamily::Finisher)
-                    && (link.after.is_empty() != link.replace.is_empty())
-                    && (!link.hold_attack || link.replace.is_empty())
-                    && link
-                        .after
+                    && !inputs.is_empty()
+                    && inputs
                         .iter()
-                        .chain(&link.replace)
                         .all(|id| known.contains(id) && !self.hidden.contains(id)),
                 "invalid Over Limit link to {}",
                 link.finisher
             );
             // A replacement inherits the selected command's recipient.
-            for id in &link.replace {
+            if !replace {
+                continue;
+            }
+            for id in inputs {
                 ensure!(
                     id != &self.guard
                         && entries.get(id)?.rules.capabilities.target == output.target,
@@ -253,13 +243,10 @@ pub struct FormTrack {
 }
 
 /// A hidden finisher follows contact or replaces a command at activation.
-#[symphonia_script::asset(sparse(after, replace, minimum_level), strict, PartialEq)]
+#[symphonia_script::asset(sparse(minimum_level), strict, PartialEq)]
 pub struct OverlimitLink {
-    pub after: Vec<crate::arte::document::Key>,
-    pub replace: Vec<crate::arte::document::Key>,
+    pub trigger: crate::battle_rules::MartialTrigger,
     pub finisher: crate::arte::document::Key,
-    #[serde(default)]
-    pub hold_attack: bool,
     pub minimum_level: u8,
 }
 
@@ -278,23 +265,19 @@ pub struct EquipmentProperties {
     pub stat_bonuses: Vec<ExStatBonus>,
     pub tp_discount: TpDiscount,
     pub rescue: Option<EquipmentRescue>,
-    pub immunities: std::collections::BTreeSet<EquipmentAilment>,
-    pub ailments: std::collections::BTreeSet<EquipmentAilment>,
+    /// Equipment suppresses forced ailments without curing persistent ones.
+    pub immunities: crate::battle_conditions::ConditionSet,
+    pub ailments: crate::battle_conditions::ConditionSet,
+    pub intrinsic: crate::battle_conditions::ConditionSet,
     pub hp_regeneration: u8,
     pub tp_regeneration: u8,
     pub movement_bonus: i16,
     pub experience_percent: u8,
-    pub ailment_resistance: bool,
-    pub short_stun: bool,
-    pub faster_casting: bool,
-    pub kill_hp_recovery: bool,
-    pub kill_tp_recovery: bool,
     pub physical_damage_boost: bool,
     pub physical_damage_reduction: bool,
     pub magic_damage_boost: bool,
     pub gald_one_and_a_half: bool,
     pub gald_double: bool,
-    pub defense_halved: bool,
     pub quick_escape: bool,
     pub kills_damage: bool,
     /// Named status-page descriptions; these never select gameplay effects.
@@ -326,19 +309,18 @@ pub struct StatusData {
 }
 impl StatusData {
     pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
-        ensure!(
+        requirements!("invalid equipment effects" =>
             self.equipment_effects
                 .iter()
                 .all(|(id, e)| !e.suppresses.contains(id)
                     && e.suppresses
                         .iter()
-                        .all(|i| self.equipment_effects.contains_key(i)))
-                && items.values().all(|i| i
-                    .properties
-                    .descriptions
-                    .iter()
-                    .all(|id| self.equipment_effects.contains_key(id))),
-            "invalid equipment effects"
+                        .all(|i| self.equipment_effects.contains_key(i))),
+            items.values().all(|i| i
+                .properties
+                .descriptions
+                .iter()
+                .all(|id| self.equipment_effects.contains_key(id)))
         );
         Ok(())
     }

@@ -74,7 +74,7 @@ pub(crate) fn require_owner<T: crate::resources::Resource>(
     key: &crate::resources::Key<T>,
     character: fn(&T) -> &Key,
 ) -> Result<()> {
-    let actual = character(library.catalogue::<T>()?.get(key)?);
+    let actual = character(library.entry(key)?);
     if actual != owner {
         return crate::resources::property(
             r#"$["character"]"#,
@@ -110,11 +110,9 @@ fn validate_finishers(
     owner: &Key,
     key: &crate::battle_rules::ProfileKey,
 ) -> Result<()> {
-    let profile = library
-        .catalogue::<crate::battle_rules::Character>()?
-        .get(key)?;
+    let profile = library.entry(key)?;
     let sheet = crate::resources::Key::<Learning>::new(owner.as_str())?;
-    let learning = library.catalogue::<Learning>()?.get(&sheet).ok();
+    let learning = library.entry(&sheet).ok();
     for (index, rule) in profile.finishers.iter().enumerate() {
         for arte in rule.required_artes() {
             ensure!(
@@ -159,20 +157,17 @@ impl crate::resources::Resource for Entry {
             )?;
         }
         if let Some(role) = self.native_role {
-            ensure!(
-                library.native_key::<Self>(role as u32)? == *owner,
-                "native character role belongs to another owner"
+            requirements!("native character role belongs to another owner" =>
+                library.native_key::<Self>(role as u32)? == *owner
             );
         }
         if let Some(slot) = self.native_actor_slot {
-            ensure!(
-                PartyCharacterId::try_from(slot).is_ok(),
-                "invalid native party actor slot {slot}"
-            );
-            ensure!(
-                library.native_key::<Self>(u32::try_from(slot)?)? == *owner,
-                "native party actor slot {slot} belongs to another character"
-            );
+            requirements! {
+                "invalid native party actor slot {slot}" =>
+                    PartyCharacterId::try_from(slot).is_ok();
+                "native party actor slot {slot} belongs to another character" =>
+                    library.native_key::<Self>(u32::try_from(slot)?)? == *owner;
+            }
         }
         Ok(())
     }
@@ -190,9 +185,7 @@ impl crate::resources::Resource for Learning {
         library: &crate::library::Library,
     ) -> Result<()> {
         // A character may exist before it becomes playable.
-        let character = library
-            .catalogue::<Entry>()?
-            .get(&Key::new(sheet.as_str())?)?;
+        let character = library.entry(&Key::new(sheet.as_str())?)?;
         if let Some(profile) = &character.battle {
             crate::arte::document::validate_profile_skills(library, profile, self.keys())?;
         }
@@ -264,11 +257,10 @@ impl Gain {
 
 fn units(stat: Statistic, points: f64, maximum: u16) -> Result<u16> {
     let value = points * stat.scale();
-    ensure!(
-        value.is_finite()
-            && (0. ..=f64::from(maximum)).contains(&value)
-            && (value - value.round()).abs() < 1e-8,
-        "invalid {stat:?} value: HP/TP use whole points, other stats use tenths"
+    requirements!("invalid {stat:?} value: HP/TP use whole points, other stats use tenths" =>
+        value.is_finite(),
+        (0. ..=f64::from(maximum)).contains(&value),
+        (value - value.round()).abs() < 1e-8
     );
     Ok(value.round() as u16)
 }
@@ -281,7 +273,6 @@ pub(crate) fn prepare(
 ) -> Result<BTreeMap<Key, CharacterDefinition>> {
     let mut prepared = BTreeMap::new();
     let characters = files.catalogue::<Entry>()?;
-    let artes = files.catalogue::<crate::arte::document::Entry>()?;
     for (owner, allowed_techniques) in learning {
         let entry = characters.get(&owner)?;
         let initial = entry
@@ -314,20 +305,6 @@ pub(crate) fn prepare(
             .try_into()
             .unwrap();
         character.allowed_techniques = allowed_techniques;
-        for key in &character.allowed_techniques {
-            let arte = artes.get(key)?;
-            if let Some(level) = arte.learning_level()
-                && arte.rules.learning.route.is_none()
-                && arte.rules.learning.parent.is_none()
-                && arte.rules.learning.prerequisites.is_empty()
-            {
-                character
-                    .level_techniques
-                    .entry(level)
-                    .or_default()
-                    .push(key.clone());
-            }
-        }
         prepared.insert(owner, character);
     }
     Ok(prepared)

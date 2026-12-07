@@ -1,5 +1,6 @@
 //! Actor contact geometry.
 use anyhow::{Result, ensure};
+use resonance_content::requirements;
 
 pub use resonance_content::battle_projectile::HitShape;
 
@@ -44,34 +45,25 @@ pub(crate) struct HurtPoint {
     pub radius: f32,
 }
 
-/// Actor contact geometry and effect origins.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Body {
-    pub scale: f32,
-    /// Effect origin in actor-local units.
-    pub center_offset: [f32; 3],
-    /// None is an actor without a contact body.
-    pub collider: Option<Collider>,
-}
-
-impl Default for Body {
-    fn default() -> Self {
-        Self {
-            scale: 1.,
-            center_offset: [0.; 3],
-            collider: None,
-        }
+state_record! {
+    /// Actor contact geometry and effect origins.
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct Body {
+        fn default() -> Self {}
+        pub scale: f32 = 1.,
+        /// Effect origin in actor-local units.
+        pub center_offset: [f32; 3],
+        /// None is an actor without a contact body.
+        pub collider: Option<Collider>,
     }
 }
 
 impl Body {
     pub(crate) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.scale.is_finite()
-                && self.scale > 0.
-                && self.center_offset.iter().all(|v| v.is_finite())
-                && self.collider.is_none_or(|c| c.validate(self.scale)),
-            "invalid battle body"
+        requirements!("invalid battle body" =>
+            self.scale.is_finite(), self.scale > 0.,
+            self.center_offset.iter().all(|v| v.is_finite()),
+            self.collider.is_none_or(|c| c.validate(self.scale))
         );
         Ok(())
     }
@@ -88,7 +80,7 @@ impl crate::Battle {
         height: f32,
         placement: Option<resonance_content::animation::Matrix>,
     ) -> impl Iterator<Item = HurtPoint> + '_ {
-        let actor = &self.actors[id.index()];
+        let actor = &self.actors[id];
         // A held target follows its attachment after ordinary model placement.
         let placement = placement.filter(|_| !self.is_captured(id));
         let prepared = actor.body.collider.and_then(|_| {
@@ -166,7 +158,7 @@ pub(crate) fn polar_point(angles: [f32; 3], radius: f32) -> [f32; 3] {
 
 /// All shape tests include their boundaries. GroundCircle tests root height; Ring scales only
 /// its vertical extent.
-pub(crate) fn overlaps(
+pub(crate) fn impact_point(
     shape: HitShape,
     dimensions: [f32; 2],
     center: [f32; 3],
@@ -174,17 +166,14 @@ pub(crate) fn overlaps(
     point: HurtPoint,
     target_scale: f32,
     target_y: f32,
-) -> Result<bool> {
+) -> Result<Option<[f32; 3]>> {
     let [radius, height] = dimensions;
     let hurt_radius = point.radius * target_scale;
     let horizontal = radius.mul_add(attack_scale, hurt_radius);
     let vertical = height.mul_add(attack_scale, hurt_radius);
-    ensure!(
-        horizontal.is_finite() && vertical.is_finite(),
-        "actor contact bounds overflow"
-    );
+    requirements!("actor contact bounds overflow" => horizontal.is_finite(), vertical.is_finite());
     let delta: [f32; 3] = std::array::from_fn(|i| point.center[i] - center[i]);
-    Ok(match shape {
+    let overlaps = match shape {
         HitShape::Box => {
             delta[0].abs() <= horizontal
                 && delta[1].abs() <= vertical
@@ -194,7 +183,7 @@ pub(crate) fn overlaps(
         HitShape::GroundCircle => target_y <= 0.1 && planar(delta) <= horizontal,
         HitShape::Ring { width } => {
             if delta[1].abs() > vertical {
-                return Ok(false);
+                return Ok(None);
             }
             let distance = planar(delta);
             let end = radius + width;
@@ -202,7 +191,13 @@ pub(crate) fn overlaps(
             distance >= radius.min(end) - hurt_radius && distance <= radius.max(end) + hurt_radius
         }
         HitShape::Sphere => crate::distance::length(delta) <= horizontal,
-    })
+    };
+    // Place feedback on the same scaled receiving surface we tested, in
+    // the planar direction from the marker to the point.
+    Ok(overlaps.then(|| {
+        let normal = crate::distance::planar_direction(center, point.center, [0.; 3]);
+        std::array::from_fn(|i| point.center[i] + normal[i] * hurt_radius)
+    }))
 }
 
 fn planar([x, _, z]: [f32; 3]) -> f32 {
@@ -218,7 +213,7 @@ mod tests {
         let mut actor = crate::tests::actor(crate::Side::Enemy);
         actor.body.collider = Some(Collider::standing(20., 120.));
         let touches = |actor: &crate::Actor, at: [f32; 3]| {
-            overlaps(
+            impact_point(
                 HitShape::Sphere,
                 [1., 0.],
                 at,
@@ -227,6 +222,7 @@ mod tests {
                 actor.body.scale,
                 actor.position[1],
             )
+            .map(|point| point.is_some())
         };
         for height in [0., 60., 120.] {
             assert!(touches(&actor, [0., height, 0.])?);
@@ -280,7 +276,7 @@ mod tests {
     }
 
     fn check(shape: HitShape, center: [f32; 3], root_y: f32) -> bool {
-        overlaps(
+        impact_point(
             shape,
             [2., 1.],
             [0.; 3],
@@ -290,6 +286,7 @@ mod tests {
             root_y,
         )
         .unwrap()
+        .is_some()
     }
 
     #[test]
@@ -313,7 +310,7 @@ mod tests {
     #[test]
     fn rings_keep_unscaled_radial_bounds_and_allow_negative_width() {
         let hit = |width, x, y| {
-            overlaps(
+            impact_point(
                 HitShape::Ring { width },
                 [10., 1.],
                 [0.; 3],
@@ -326,6 +323,7 @@ mod tests {
                 0.,
             )
             .unwrap()
+            .is_some()
         };
         assert!(hit(-4., 5., 5.)); // [6, 10] expanded by hurt radius 2, height 3+2.
         assert!(!hit(-4., 3., 0.));

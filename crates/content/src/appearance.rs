@@ -73,8 +73,7 @@ mod tests {
         assert_eq!(costume_frame(colette, &flags), 2);
         assert_eq!(forced_face(colette, 1000), Some(15));
         flags.remove(&StoryFlag::ColetteAlternateCrystalAppearance.raw());
-        assert_eq!(costume_frame(colette, &flags), 0);
-        assert_eq!(forced_face(colette, 2000), None);
+        crate::observe!(costume_frame(colette, &flags) => 0, forced_face(colette, 2000) => None);
     }
 
     #[test]

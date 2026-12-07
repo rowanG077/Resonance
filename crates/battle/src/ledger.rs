@@ -1,7 +1,8 @@
 //! Combat statistics and grade accounting.
 use crate::conditions::{ConditionSet, PHYSICAL_AILMENTS};
 use crate::{ActorId, Battle, BattlePhase, Difficulty, PreparedBattle, Side};
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use resonance_content::requirements;
 
 mod achievements;
 pub use achievements::{ActorAchievements, TitleMilestone};
@@ -43,7 +44,7 @@ state_record! {
         pub items: Vec<u8> = vec![0; actors],
         /// Ordered successful learning events, separate from current membership and counts.
         pub technique_acquisitions: Vec<crate::learning::TechniqueAcquisition>,
-        reward_exclusions: Vec<ActorId>,
+        reward_exclusions: crate::ActorSet,
         grade: i16,
         rank: Difficulty = rank,
         finalized: bool,
@@ -56,13 +57,11 @@ impl Ledger {
     }
 
     pub fn reward_eligible(&self, actor: ActorId) -> bool {
-        !self.reward_exclusions.contains(&actor)
+        !self.reward_exclusions.contains(actor)
     }
 
     pub(crate) fn exclude_reward(&mut self, actor: ActorId) {
-        if self.reward_eligible(actor) {
-            self.reward_exclusions.push(actor);
-        }
+        self.reward_exclusions.insert(actor);
     }
 
     pub(crate) fn item_effect(&mut self) {
@@ -148,23 +147,19 @@ impl Battle {
             .iter()
             .filter(|a| a.side == Side::Party)
             .collect();
-        ensure!(
-            self.phase() == BattlePhase::Results
-                && self.terminal.result == Some(crate::BattleResult::Victory)
-                && !self.ledger.finalized
-                && (-8..=8).contains(&level_difference)
-                && party_conditions.len() == party.len(),
-            "invalid or repeated result grade construction"
+        requirements!("invalid or repeated result grade construction" =>
+            self.phase() == BattlePhase::Results,
+            self.terminal.result == Some(crate::BattleResult::Victory), !self.ledger.finalized,
+            (-8..=8).contains(&level_difference),
+            party_conditions.len() == party.len()
         );
         party.sort_by_key(|actor| actor.control_slot.index());
         let ledger = &mut self.ledger;
-        ledger.adjust(0);
-        match ledger.elapsed_ticks {
-            0..=300 => ledger.adjust(100),
-            301..=900 => ledger.adjust(50),
-            2400.. => ledger.adjust(0),
-            _ => {}
-        }
+        ledger.adjust(match ledger.elapsed_ticks {
+            0..=300 => 100,
+            301..=900 => 50,
+            _ => 0,
+        });
         for (slot, (actor, &conditions)) in party.into_iter().zip(party_conditions).enumerate() {
             if actor.hp >= actor.equipment.max_hp {
                 ledger.adjust(25);
@@ -278,18 +273,11 @@ mod tests {
         let mut battle = victory(vec![actor]);
         battle.ledger.grade = 490;
         battle.ledger.elapsed_ticks = 300;
-        assert_eq!(
-            battle
-                .finalize_grade(&[ConditionSet::EMPTY], &[-100], 0)
-                .unwrap(),
-            800
+        resonance_content::observe!(
+            battle.finalize_grade(&[ConditionSet::EMPTY], &[-100], 0).unwrap() => 800,
+            battle.finalize_grade(&[ConditionSet::EMPTY], &[-100], 0).is_err(),
+            battle.ledger.grade() => 800,
         );
-        assert!(
-            battle
-                .finalize_grade(&[ConditionSet::EMPTY], &[-100], 0)
-                .is_err()
-        );
-        assert_eq!(battle.ledger.grade(), 800);
     }
 
     #[test]

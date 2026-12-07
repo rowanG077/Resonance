@@ -47,18 +47,11 @@ field_api! {
     treasure::kind(CHEST) -> KIND => |h, a, _| answer(chest(h, a[0])?.kind as i32);
     #[values]
     treasure::reward(CHEST) -> REWARD => |h, a, _| {
-        Ok(NativeResult::TypedValues(
-            match &chest(h, a[0].as_scalar()?)?.reward {
-                TreasureReward::Item(item) => vec![
-                    NativeValue::Scalar(RewardTag::Item as i32),
-                    ResourceLibrary::asset(item),
-                ],
-                TreasureReward::Gald(amount) => vec![
-                    NativeValue::Scalar(RewardTag::Gald as i32),
-                    NativeValue::Scalar(i32::from(*amount)),
-                ],
-            },
-        ))
+        let (tag, reward) = match &chest(h, a[0].as_scalar()?)?.reward {
+            TreasureReward::Item(item) => (RewardTag::Item, ResourceLibrary::asset(item)),
+            TreasureReward::Gald(amount) => (RewardTag::Gald, i32::from(*amount).into()),
+        };
+        Ok(NativeResult::TypedValues(vec![(tag as i32).into(), reward]))
     };
     #[scalar]
     treasure::mark_opened(CHEST) => |h, a, _| {
@@ -70,14 +63,8 @@ field_api! {
     actors::animate(ACTOR, Type::F32, Bool) => |h, a, _| {
         let tick = h.world.tick;
         let clip = animation(h, a[0])?;
-        clip.seek(
-            if a[2] != 0 {
-                clip.duration_ticks as f32
-            } else {
-                0.
-            },
-            tick,
-        );
+        let frame = if a[2] != 0 { clip.duration_ticks as f32 } else { 0. };
+        clip.seek(frame, tick);
         clip.rate = f32::from_bits(a[1] as u32);
         DONE
     };
@@ -85,21 +72,13 @@ field_api! {
     actors::animation_finished(ACTOR) -> Bool => |h, a, _| {
         let tick = h.world.tick;
         let clip = animation(h, a[0])?;
-        let done = if clip.repeat {
-            false
-        } else if clip.rate < 0. {
-            clip.elapsed(tick, 0) <= 0.
-        } else {
-            clip.elapsed(tick, 0) >= clip.duration_ticks as f32
-        };
-        answer(done)
+        answer(!clip.repeat && clip.reached_endpoint(tick, clip.rate))
     };
     #[scalar]
     actors::stop_animation(ACTOR) => |h, a, _| {
         let tick = h.world.tick;
         let clip = animation(h, a[0])?;
-        let frame = clip.sample(tick, 0, clip.duration_ticks as f32);
-        clip.seek(frame, tick);
+        clip.hold_pose(tick);
         clip.rate = 0.;
         DONE
     };

@@ -1,26 +1,23 @@
 //! Resolve Steam battle voice roles before decoding actor profiles.
-use crate::{
-    battle_enemy_profile::{enemy_profile_with_voices, party_profile_with_voices},
-    battle_voices,
-    prelude::*,
-};
+use crate::{battle_enemy_profile::read_profile, battle_voices, prelude::*};
 use resonance_content::battle_profile::Profile;
 
 pub(crate) fn party(image: &PeImage) -> Result<Vec<Profile>> {
     use symphonia_constants::PartyCharacterId::{Kratos, Raine, Regal, Zelos};
     ensure!(
-        image.slice(0x442ad3, 14)?
-            == [
+        image.matches(
+            0x442ad3,
+            &[
                 0xc1, 0xe6, 9, 0x8d, 0xb6, 0x18, 0x1d, 0x8e, 0, 0xb9, 0x80, 0, 0, 0
-            ],
+            ]
+        )?,
         "party profile layout changed"
     );
     let selectors = battle_voices::selectors(image)?;
     let request = |at| battle_voices::requested_role(image, &selectors, at);
     let aid_received = request(0x466fc2)?;
-    ensure!(
-        aid_received == request(0x46709a)? && aid_received == request(0x413bc3)?,
-        "party aid roles disagree"
+    requirements!("party aid roles disagree" =>
+        aid_received == request(0x46709a)?, aid_received == request(0x413bc3)?
     );
     let item_for_ally = request(0x466f57)?;
     let healing_target_lost = request(0x42674c)?;
@@ -42,8 +39,7 @@ pub(crate) fn party(image: &PeImage) -> Result<Vec<Profile>> {
                         Some(battle_voices::role(healing_target_lost, row)?);
                 }
             }
-            party_profile_with_voices(row, voices)
-                .with_context(|| format!("party profile {}", index + 1))
+            read_profile(row, None, voices).with_context(|| format!("party profile {}", index + 1))
         },
     )?;
     battle_voices::party_extras(image, &mut profiles)?;
@@ -56,7 +52,7 @@ pub(crate) fn enemy(bytes: &[u8], nodes: &[String], selectors: &[u32]) -> Result
     if let Some(voices) = &mut voices {
         voices.enemy_victory = battle_voices::sound(word(bytes, 0xac)?)?;
     }
-    enemy_profile_with_voices(bytes, nodes, voices)
+    read_profile(bytes, Some(nodes), voices)
 }
 
 /// Steam adjusts MO radii after reading the bone name. Both spacing and
@@ -95,53 +91,36 @@ mod tests {
     use super::*;
     use resonance_content::battle_conditions::Condition;
 
-    #[test]
-    fn only_enemy_profiles_ignore_the_unused_immunity_bit() -> Result<()> {
-        let mut row = [0; 512];
-        row[0x84..0x88].copy_from_slice(&1_f32.to_le_bytes());
-        row[0x18..0x20].copy_from_slice(&0x60_u64.to_le_bytes());
-        let nodes = vec!["body".to_owned()];
-        let profile = enemy(&row, &nodes, &[])?;
-        assert!(party_profile_with_voices(&row, None).is_err());
-        assert!(profile.immunities.contains(Condition::Petrified));
-        assert_eq!(profile.head_anchor.bone, "body");
-        row[0x18..0x20].copy_from_slice(&0x20_u64.to_le_bytes());
-        assert_eq!(enemy(&row, &nodes, &[])?.immunities, profile.immunities);
-        row[0x18..0x20].copy_from_slice(&(1_u64 << 46).to_le_bytes());
-        assert!(enemy(&row, &nodes, &[]).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn shifted_fields_and_whole_condition_masks_use_the_shared_decoder() -> Result<()> {
-        let mut row = [0; 512];
-        row[0x10..0x18].copy_from_slice(&(1_u64 << 32).to_le_bytes());
-        row[0x18..0x20].copy_from_slice(&0x20_u64.to_le_bytes());
-        row[0x20..0x24].copy_from_slice(&3.5_f32.to_le_bytes());
-        row[0x84..0x88].copy_from_slice(&1_f32.to_le_bytes());
-        row[0xa0..0xa4].copy_from_slice(&0.5_f32.to_le_bytes());
-        row[0xb1] = 20;
-        row[0xb2..0xb4].copy_from_slice(&200_i16.to_le_bytes());
-        row[0xb4..0xb8].copy_from_slice(&1.5_f32.to_le_bytes());
-        row[0x114..0x118].copy_from_slice(&[16, 32, 48, 176]);
-        row[0x127] = 3;
-        row[0x130] = 0x11;
-        let profile = party_profile_with_voices(&row, None)?;
-        assert!(profile.initial_conditions.contains(Condition::Quartz));
-        assert!(profile.immunities.contains(Condition::Petrified));
-        assert_eq!(profile.walk_speed, 3.5);
-        assert_eq!(
-            (
-                profile.overlimit_gain,
-                profile.initial_overlimit,
-                profile.overlimit_scale
-            ),
-            (20, 200, 1.5)
-        );
-        assert_eq!(profile.shadow.unwrap().color, [16, 32, 48, 176]);
-        assert_eq!(profile.armor, 3);
-        assert!(profile.weapon_styles[0].before_body && profile.weapon_styles[0].additive);
-        assert!(party_profile_with_voices(&row[..511], None).is_err());
-        Ok(())
+    scenarios! {
+        setup {
+            let mut row = native_row!(512; 0x84 => 1f32, 0x18 => 0x20u64);
+        }
+        only_enemy_profiles_ignore_the_unused_immunity_bit {
+            let nodes = ["body".to_owned()];
+            let read = |row: &[u8]| enemy(row, &nodes, &[]);
+            let baseline = read(&row)?.immunities;
+            native_row!(mut row; 0x18 => 0x60u64);
+            let profile = read(&row)?;
+            observe!(
+                read_profile(&row, None, None).is_err(),
+                profile.immunities.contains(Condition::Petrified),
+                profile.head_anchor.bone => "body", profile.immunities => baseline,
+            );
+            native_row!(mut row; 0x18 => 1u64 << 46);
+        } => [read(&row).is_err()];
+        shifted_fields_and_whole_condition_masks_use_the_shared_decoder {
+            native_row!(mut row;
+                0x10 => 1u64 << 32, 0x20 => 3.5f32, 0xa0 => 0.5f32,
+                0xb1 => 20u8, 0xb2 => 200i16, 0xb4 => 1.5f32,
+                0x114 => u32::from_le_bytes([16, 32, 48, 176]), 0x127 => 3u8, 0x130 => 0x11u8,
+            );
+            let p = read_profile(&row, None, None)?;
+        } => [
+            p.initial_conditions.contains(Condition::Quartz), p.immunities.contains(Condition::Petrified),
+            p.walk_speed => 3.5, p.overlimit_gain => 20, p.initial_overlimit => 200, p.overlimit_scale => 1.5,
+            p.shadow.unwrap().color => [16, 32, 48, 176], p.armor => 3,
+            p.weapon_styles[0].before_body && p.weapon_styles[0].additive,
+            read_profile(&row[..511], None, None).is_err(),
+        ];
     }
 }

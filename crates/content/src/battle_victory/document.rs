@@ -7,8 +7,6 @@ use std::collections::BTreeMap;
 
 pub type NamedEvent = Event<crate::sound::Key, crate::sound::Key>;
 
-mod groups;
-pub use groups::{NamedGroup, NamedSelection, RandomBits};
 pub const SELECTORS: [&str; 5] = [
     "healthy-party",
     "injured-leader",
@@ -63,9 +61,12 @@ pub fn capture<'a>(
             ensure!(!cancelled(), "victory preparation cancelled");
             if let Some(group) = diagnostics.attempt(
                 &format!("{GROUPS} row {index}"),
-                serde_json::from_value::<NamedGroup>(row)
+                serde_json::from_value::<Group>(row)
                     .map_err(anyhow::Error::from)
-                    .and_then(NamedGroup::prepare),
+                    .and_then(|group| {
+                        group.validate()?;
+                        Ok(group)
+                    }),
             )? {
                 result.groups.push(group);
             }

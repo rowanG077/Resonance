@@ -25,15 +25,7 @@ pub fn cuboid(low: [f32; 3], high: [f32; 3]) -> CollisionGroup {
     CollisionGroup {
         surface: 0,
         vertices: (0..8)
-            .map(|corner| {
-                std::array::from_fn(|axis| {
-                    if corner & (1 << axis) == 0 {
-                        low[axis]
-                    } else {
-                        high[axis]
-                    }
-                })
-            })
+            .map(|corner| std::array::from_fn(|axis| [low, high][(corner >> axis) & 1][axis]))
             .collect(),
         triangles: vec![
             [0, 2, 1],
@@ -123,66 +115,17 @@ pub fn options(difficulties: [&str; 3]) -> crate::options::Document {
 pub fn enemy_profile_body() -> crate::battle_profile::ProfileBody {
     use crate::{
         battle_conditions::{Condition, ConditionSet},
-        battle_profile,
+        battle_profile::*,
     };
-    battle_profile::ProfileBody {
-        marker_radii: Default::default(),
-        sole_points: Default::default(),
-        hosted_body: None,
-        walk_speed: 5.,
-        run_speed: 10.,
-        turn_ticks: 8,
-        idle_ticks: 0,
-        idle_variation: 0,
-        initial_motion: 0,
-        initial_motion_override: 0,
-        body_alpha: 255,
-        expressions: vec![],
-        weapon_styles: Default::default(),
-        initial_conditions: ConditionSet::EMPTY,
-        immunities: ConditionSet::of(&[Condition::Stun, Condition::ShortStun]),
-        intrinsic_conditions: ConditionSet::EMPTY,
-        recoil_weight: battle_profile::RecoilWeight::Heavy,
-        species: battle_profile::Species::Human,
-        stun_resistance: 35,
-        stagger_threshold: 100,
-        stagger_ticks: 45,
-        guard_reduction: 75,
-        guard_pressure_limit: 999,
-        traits: battle_profile::ProfileTraits {
-            flying: true,
-            fixed_height: true,
-            clear_pending_on_hit: true,
-            recover_in_air: true,
-            ..Default::default()
-        },
-        armor: 3,
-        center_offset: [10., 80., -5.],
-        target_anchor: battle_profile::TargetAnchor::Reference(
-            battle_profile::TargetOrigin::Center,
-        ),
-        head_anchor: battle_profile::HeadAnchor {
-            bone: "root".into(),
-            offset: [0.; 3],
-        },
-        model_scale: 1.5,
-        shadow: None,
-        effect_scale: 0.9,
-        passive_effects: vec![],
-        idle_effect: None,
-        movement_effect: None,
-        size: battle_profile::Size::Huge,
-        aerial_guard_motion: None,
-        death_motion: 0,
-        overlimit_bone: "root".into(),
-        overlimit_scale: 1.,
-        overlimit_gain: 0,
-        initial_overlimit: 0,
-        ground_offset: 50.,
-        casting: battle_profile::Casting {
-            base_ticks: 90,
-            release_start: 0.,
-            ..Default::default()
-        },
-    }
+    serde_json::from_value(serde_json::json!({
+        "walk_speed": 5., "run_speed": 10., "turn_ticks": 8, "idle_ticks": 0, "idle_variation": 0,
+        "immunities": ConditionSet::of(&[Condition::Stun, Condition::ShortStun]),
+        "recoil_weight": RecoilWeight::Heavy, "species": Species::Human,
+        "stun_resistance": 35, "stagger_ticks": 45, "guard_pressure_limit": 999,
+        "traits": {"flying":true, "fixed_height":true, "clear_pending_on_hit":true, "recover_in_air":true},
+        "armor": 3, "center_offset":[10.,80.,-5.], "target_anchor":"center",
+        "head_anchor": {"bone":"root"}, "model_scale": 1.5, "shadow":null,
+        "effect_scale":0.9, "size":Size::Huge, "overlimit_bone":"root", "ground_offset":50.,
+        "casting": Casting { base_ticks:90, release: crate::battle_action::ActionPose {start:0., ..Casting::default().release}, ..Default::default() },
+    })).expect("heavy enemy profile")
 }

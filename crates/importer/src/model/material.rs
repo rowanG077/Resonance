@@ -46,10 +46,7 @@ impl Materials {
     }
 
     pub fn tints(&self) -> Vec<[f32; 4]> {
-        self.records
-            .iter()
-            .map(|m| [1., 1., 1., m.opacity])
-            .collect()
+        map_rows(&self.records, |m| [1., 1., 1., m.opacity])
     }
 }
 
@@ -97,27 +94,21 @@ fn wrap(flags: u16) -> [resonance_content::TextureWrap; 2] {
 
 pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Materials> {
     source.slice(section, 80)?;
-    let records = source.table(section + 24, 40)?;
-    let assignments = source.table(section + 32, 6)?;
-    let states = source.table(section + 40, 20)?;
+    let records = source.parallel(
+        section,
+        [(24, 40), (40, 20)],
+        "material state count mismatch",
+    )?;
     let textures = source.table(section + 72, 8)?;
-    ensure!(
-        records.count == states.count,
-        "material state count mismatch"
-    );
-    let slots = assignments.read(|at| {
-        let texture = source.half(at + 2)?;
-        ensure!(
-            usize::from(texture) < textures.count,
-            "material texture out of bounds"
-        );
+    let slots = read_rows(source.table(section + 32, 6)?, |at| {
+        native!(reader source; texture: u16 @ at + 2 =>
+            usize::from(texture) < textures.len(), "material texture out of bounds");
         Ok(Slot {
             kind: source.half(at)?,
             texture,
         })
     })?;
-    let records = read_rows(0..records.count, |i| {
-        let at = records.at(i);
+    let records = read_rows(records, |[at, state]| {
         let count = source.half(at + 8)? as usize;
         let first = source.half(at + 12)? as usize;
         ensure!(count <= 8, "too many material texture stages");
@@ -125,24 +116,26 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Materials> {
         let parameter = if shader == 0 {
             None
         } else {
-            let parameters = source.table(at + 32, 4)?;
-            ensure!(parameters.count >= 5, "missing material parameter binding");
-            Some(source.word(parameters.at(4))? as usize)
+            let parameter = source
+                .table(at + 32, 4)?
+                .nth(4)
+                .context("missing material parameter binding")?;
+            Some(source.word(parameter)? as usize)
         };
         // Texture count and the state table key select the pixel shader.
         // Programs 203/204 sample alpha and RGB from separate stages.
         // Programs 205/206 use the same slot kinds with a different key
         // and multiply RGB.
         let pixel_key = if shader == 3 {
-            let key = source.table(states.at(i) + 8, 4)?;
-            (key.count == 4)
-                .then(|| source.words(key.start))
+            let mut key = source.table(state + 8, 4)?;
+            (key.len() == 4)
+                .then(|| source.words(key.next().unwrap()))
                 .transpose()?
         } else {
             None
         };
         Ok(Material {
-            name: source.name(states.at(i) + 16)?,
+            name: source.name(state + 16)?,
             variation_flags: source.half(at + 4)?,
             outline: true,
             parameter,
@@ -157,7 +150,7 @@ pub(super) fn read(source: &Reader<'_>, section: usize) -> Result<Materials> {
             ..Default::default()
         })
     })?;
-    let textures = textures.read(|at| {
+    let textures = read_rows(textures, |at| {
         let name = source.name(at)?;
         crate::source::validate_name(&format!("{name}.totexb_d"))?;
         Ok(Texture {

@@ -12,9 +12,8 @@ pub(super) struct Atlas<'a> {
 
 impl<'a> Atlas<'a> {
     pub(super) fn new(pixels: RgbaImage, table: Option<&'a Table>) -> Result<Self> {
-        ensure!(
-            pixels.dimensions() == (2048, 1024),
-            "unsupported native HUD atlas dimensions"
+        requirements!("unsupported native HUD atlas dimensions" =>
+            pixels.dimensions() == (2048, 1024)
         );
         Ok(Self {
             pixels,
@@ -116,9 +115,8 @@ impl<'a> Atlas<'a> {
         let mut copy = |palette, rect: &mut [u16; 4]| -> Result<()> {
             let source = self.page(palette)?;
             let [u, v, width, height] = rect.map(u32::from);
-            ensure!(
-                u + width <= 512 && v + height <= 512 && width <= 124 && height <= 60,
-                "invalid command atlas cell"
+            requirements!("invalid command atlas cell" =>
+                u + width <= 512, v + height <= 512, width <= 124, height <= 60
             );
             let x = tile % 4 * 128 + 2;
             let y = tile / 4 * 64 + 2;
@@ -165,23 +163,14 @@ impl<'a> Atlas<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::effect_atlas::Remap;
     #[test]
     fn palette_cells_restore_their_original_coordinates_without_recoloring_other_roles()
     -> Result<()> {
         let mut pixels = RgbaImage::from_pixel(2048, 1024, image::Rgba([5, 7, 11, 255]));
-        for y in 20..36 {
-            for x in 1200..1216 {
-                pixels.put_pixel(x, y, image::Rgba([40, 80, 120, 255]));
-            }
-        }
-        let table = Table {
-            rows: vec![Remap {
-                palette: 17,
-                source: [10., 10., 18., 18.],
-                packed: [600., 10., 608., 18.],
-            }],
-        };
+        let patch = RgbaImage::from_pixel(16, 16, image::Rgba([40, 80, 120, 255]));
+        image::imageops::replace(&mut pixels, &patch, 1200, 20);
+        let table =
+            crate::battle_fixtures::remaps(17, [([10., 10., 18., 18.], [600., 10., 608., 18.])]);
         let atlas = Atlas::new(pixels, Some(&table))?;
         assert_eq!(atlas.page(17)?.get_pixel(26, 26).0, [40, 80, 120, 255]);
         assert_eq!(atlas.page(16)?.get_pixel(26, 26).0, [5, 7, 11, 255]);

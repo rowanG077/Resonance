@@ -4,14 +4,13 @@ use super::*;
 pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result<()> {
     // Overworld dust draws all four frames from the CLOUDTEX package.
     // Field dust uses a separate SAND package.
-    ensure!(
-        image.matches(0x4b6ddf, &[0xe8, 0x2c, 0x65, 0xff, 0xff])?
-            && image.matches(
-                0x4ad3e3,
-                &[0x68, 0x5c, 0xfe, 0x8d, 0, 0xb9, 0x5c, 0xfe, 0x8d, 0]
-            )?
-            && image.matches(0x4ad480, &[0x8d, 0x88, 0x58, 0xfe, 0x8d, 0])?,
-        "world dust texture consumer changed"
+    requirements!("world dust texture consumer changed" =>
+        image.matches(0x4b6ddf, &[0xe8, 0x2c, 0x65, 0xff, 0xff])?,
+        image.matches(
+            0x4ad3e3,
+            &[0x68, 0x5c, 0xfe, 0x8d, 0, 0xb9, 0x5c, 0xfe, 0x8d, 0]
+        )?,
+        image.matches(0x4ad480, &[0x8d, 0x88, 0x58, 0xfe, 0x8d, 0])?
     );
     let package = source.package(image.text(0x8dfe5c)?)?;
     ensure!(package.len() == 4, "world dust frame count changed");
@@ -23,9 +22,8 @@ pub(super) fn cook(source: &Source, library: &Path, image: &pe::Image) -> Result
             &format!("world/effects/dust-{index}.ktx2"),
             false,
         )?;
-        ensure!(
-            (image.width, image.height) == (32, 32),
-            "unexpected world dust dimensions"
+        requirements!("unexpected world dust dimensions" =>
+            (image.width, image.height) == (32, 32)
         );
     }
     Ok(())

@@ -53,13 +53,13 @@ impl Point {
 }
 
 /// One pinned FLAC block for a streaming player, or an entire resident effect.
-pub(crate) struct Page {
+pub struct Page {
     start: u32,
     pub format: Format,
     pub pcm: Vec<i16>,
 }
 impl Page {
-    pub(crate) fn resident(format: Format, pcm: Vec<i16>) -> Self {
+    pub fn resident(format: Format, pcm: Vec<i16>) -> Self {
         Self {
             start: 0,
             format,
@@ -86,8 +86,15 @@ impl Page {
         })
     }
 
-    pub(crate) fn frame(&self, position: &mut u64, repeat: Option<Range<u32>>) -> Option<[f32; 2]> {
-        let point = Point::at(position, crate::SOURCE_RATE, self.format.frames, repeat)?;
+    /// Sample a resident page on a rational clock. Only forward playback
+    /// advances the caller's cursor; a voice may override the recorded rate.
+    pub fn frame(
+        &self,
+        position: &mut u64,
+        output_rate: u32,
+        repeat: Option<Range<u32>>,
+    ) -> Option<[f32; 2]> {
+        let point = Point::at(position, output_rate, self.format.frames, repeat)?;
         let pcm = if self.pcm.is_empty() {
             [0.; 2] // A silent placeholder owns only a frame clock.
         } else {
@@ -203,6 +210,22 @@ impl Player {
         self.pages.truncate(1);
         self.pages.push_front(page);
         Ok(sample)
+    }
+
+    /// Fill a mixer block at control-quantum gain. The caller owns the
+    /// silence after a one-shot and its exact retirement on the mixer clock.
+    pub fn block(
+        &mut self,
+        output: &mut [[f32; 2]; crate::BLOCK_FRAMES],
+        mix: impl Fn([f32; 2], usize) -> [f32; 2],
+    ) -> Result<usize> {
+        for (index, frame) in output.iter_mut().enumerate() {
+            let Some(pcm) = self.next_frame()? else {
+                return Ok(index);
+            };
+            *frame = mix(pcm, index / crate::CONTROL_FRAMES);
+        }
+        Ok(output.len())
     }
 
     /// PCM units before volume controls and final mix/clipping. None means a

@@ -1,6 +1,5 @@
 use super::*;
 use crate::{Activity, ActorAvailability, Power, RescueKind, tests::assert_cue};
-use std::sync::Arc;
 
 #[test]
 fn rescued_contact_keeps_the_target_and_awards_no_kill_rewards() -> Result<()> {
@@ -12,7 +11,7 @@ fn rescued_contact_keeps_the_target_and_awards_no_kill_rewards() -> Result<()> {
     battle.set_diagnostics(resonance_content::diagnostics::Diagnostics::new(false));
     let mut definition = crate::tests::contact_projectile(false, false);
     definition.contact.as_mut().unwrap().hit.power = Power::Fixed(54);
-    tests::emit_projectile(&mut battle, Arc::new(definition), ActionId(1))?;
+    crate::tests::fire(&mut battle, definition, 1, 0, [0.; 3])?;
     let birth = battle.idle()?;
     assert!(!birth.projectiles[0].contact_active);
     assert_eq!(battle.actors[1].hp, 1);
@@ -34,7 +33,7 @@ fn rescued_contact_keeps_the_target_and_awards_no_kill_rewards() -> Result<()> {
         }
     );
     assert!(!battle.is_diagnostic());
-    assert_cue!(not frame.cues,Cue::Defeated{..});
+    assert_cue!(not frame.cues, Cue::Defeated { .. });
     assert!(battle.timed_hold_remaining().is_some());
     Ok(())
 }

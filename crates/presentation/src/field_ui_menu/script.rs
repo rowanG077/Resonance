@@ -18,11 +18,13 @@ fn role(command: usize, piece: usize) -> DrawRole {
     DrawRole::Script((command * PIECES + piece) as u16)
 }
 
-pub(in crate::field_ui) fn scene_depth(band: DepthBand, panel: bool, command: usize) -> f32 {
-    band.at(
-        if panel { PANEL } else { OVERLAY },
-        role(command, 0).depth(),
-    )
+impl DepthBand {
+    pub(crate) fn scene_depth(self, panel: bool, command: usize) -> f32 {
+        self.at(
+            if panel { PANEL } else { OVERLAY },
+            role(command, 0).depth(),
+        )
+    }
 }
 
 impl MenuArtwork {
@@ -53,7 +55,7 @@ impl MenuArtwork {
         };
         self.set_page(Some(ActivePage::External));
         let result = self
-            .begin_drawing(preferences, tick)
+            .begin_drawing(preferences, MenuFrame { tick, ..default() })
             .and_then(|mut draw| {
                 draw.script_overlay(&frame.commands)?;
                 Ok(draw.batches)
@@ -92,12 +94,12 @@ impl Clip {
         ]))
     }
 
-    pub(super) fn apply(self, batch: &mut Batch, start: usize) {
+    pub(super) fn apply(self, cell: &mut UiQuad) {
         let [x, y, right, bottom] = self.0;
         if x.is_finite() {
-            batch.clip_axis::<0>(start, x - 320., right - 320.);
+            cell.clip_axis::<0>(x - 320., right - 320.);
         }
-        batch.clip_vertical(start, 240. - y, 240. - bottom);
+        cell.clip_axis::<1>(240. - y, 240. - bottom);
     }
 }
 
@@ -113,12 +115,14 @@ impl Runs {
     fn append(&mut self, command: usize, batches: DrawBatches, clip: Option<Clip>) {
         for (piece, ((plane, _, material), mut batch)) in batches.into_iter().enumerate() {
             if let Some(clip) = clip {
-                clip.apply(&mut batch, 0);
+                for cell in batch.iter_mut() {
+                    clip.apply(cell);
+                }
             }
             if let Some(key) = self.previous
                 && key.2 == material
             {
-                self.output.get_mut(&key).unwrap().append(batch);
+                self.output.get_mut(&key).unwrap().append(&mut batch);
             } else {
                 let key = (plane, role(command, piece), material);
                 self.output.insert(key, batch);
@@ -128,7 +132,7 @@ impl Runs {
     }
 }
 
-impl Drawing<'_> {
+impl<'a> Drawing<'a> {
     /// Draw a checked primitive either immediately or while replaying a display list.
     pub(super) fn primitive(&mut self, command: &Draw) -> Result<()> {
         match *command {
@@ -203,18 +207,22 @@ impl Drawing<'_> {
         self.script_layer(OVERLAY, commands)
     }
 
-    pub(super) fn battle_overlays(
+    /// Each task numbers its display list from zero. Reserve the first
+    /// overlay plane for an editor whenever it is present, even if its list
+    /// is empty, so battle commands always appear above editor geometry.
+    pub(super) fn paint_scripts(
         &mut self,
-        editor: Option<&ScriptFrame>,
-        command: Option<&ScriptFrame>,
+        owner: Owner<'a>,
+        page: Option<&ScriptFrame>,
+        overlay: Option<&ScriptFrame>,
     ) -> Result<()> {
-        // Each task numbers its display list from zero. Keep the command
-        // overlay on its own plane above the editor, even for matching materials.
-        if let Some(frame) = editor.filter(|f| !f.commands.is_empty()) {
-            self.script_overlay(&frame.commands)?;
+        if let Some(frame) = page.filter(|f| f.themed()) {
+            Canvas::new(self, frame, owner).run()?;
         }
-        if let Some(frame) = command.filter(|f| !f.commands.is_empty()) {
-            self.script_layer(OVERLAY + usize::from(editor.is_some()), &frame.commands)?;
+        for (i, frame) in [page, overlay].into_iter().flatten().enumerate() {
+            if !frame.commands.is_empty() {
+                self.script_layer(OVERLAY + i, &frame.commands)?;
+            }
         }
         Ok(())
     }
@@ -275,23 +283,25 @@ mod tests {
     #[test]
     fn nested_clips_follow_panel_motion_and_preserve_atlas_bounds_and_gradients() {
         let mut batch = quad();
-        batch.colors[0][0] = 0.;
-        batch.colors[3][0] = 0.;
-        batch.colors[0][1] = 0.;
-        batch.colors[1][1] = 0.;
+        batch[0].colors[0][0] = 0.;
+        batch[0].colors[3][0] = 0.;
+        batch[0].colors[0][1] = 0.;
+        batch[0].colors[1][1] = 0.;
         let offset = [-10., 14.];
         let parent = Clip::new([35., 0., 64., 70.], offset, None);
         let child = Clip::new([10., 14., 75., 84.], offset, Some(parent));
-        child.apply(&mut batch, 0);
-        assert_eq!(batch.positions[0], [-295., 210., 0.]);
-        assert_eq!(batch.positions[2], [-245., 150., 0.]);
-        assert_eq!(batch.uv, [[13., 14.], [23., 14.], [23., 34.], [13., 34.]]);
-        assert_eq!(batch.clipped_bounds[&0], [8., 4., 28., 44.]);
-        assert_eq!(batch.colors[0], [0.25, 0.25, 1., 1.]);
-        assert_eq!(batch.colors[2], [0.75, 0.75, 1., 1.]);
+        child.apply(&mut batch[0]);
+        resonance_content::observe!(
+            batch[0].positions[0] => [-295., 210., 0.],
+            batch[0].positions[2] => [-245., 150., 0.],
+            batch[0].uv => [[13., 14.], [23., 14.], [23., 34.], [13., 34.]],
+            batch[0].source.unwrap() => [8., 4., 28., 44.],
+            batch[0].colors[0] => [0.25, 0.25, 1., 1.],
+            batch[0].colors[2] => [0.75, 0.75, 1., 1.],
+        );
         let empty = Clip::new([150., 0., 1., 1.], offset, Some(child));
-        empty.apply(&mut batch, 0);
-        assert_eq!(batch.positions[0], batch.positions[2]);
+        empty.apply(&mut batch[0]);
+        assert_eq!(batch[0].positions[0], batch[0].positions[2]);
     }
 
     #[test]
@@ -307,16 +317,14 @@ mod tests {
         let order: Vec<_> = runs
             .output
             .iter()
-            .map(|(&(plane, layer, material), batch)| {
-                (plane, layer, material, batch.positions.len())
-            })
+            .map(|(&(plane, layer, material), batch)| (plane, layer, material, batch.len()))
             .collect();
         assert_eq!(
             order,
             [
-                (OVERLAY, role(0, 0), FONT, 8),
-                (OVERLAY, role(2, 0), ATLAS, 4),
-                (OVERLAY, role(3, 0), FONT, 4),
+                (OVERLAY, role(0, 0), FONT, 2),
+                (OVERLAY, role(2, 0), ATLAS, 1),
+                (OVERLAY, role(3, 0), FONT, 1),
             ]
         );
     }
@@ -327,7 +335,7 @@ mod tests {
             for (panel, plane) in [(true, PANEL), (false, OVERLAY)] {
                 let mut last = band.at(plane, DrawRole::Content.depth());
                 for command in 0..MAX_COMMANDS {
-                    let depth = scene_depth(band, panel, command);
+                    let depth = band.scene_depth(panel, command);
                     assert!(depth > last);
                     last = band.at(plane, role(command, PIECES - 1).depth());
                     assert!(last > depth);
@@ -356,7 +364,7 @@ mod tests {
         assert!(menu.preview().is_none());
         menu.prime_page()?;
         assert!(menu.preview().is_some());
-        menu.install_scripts(fixture.scripts.clone())?;
+        menu.install_scripts(fixture.scripts())?;
         let mut stage = fixture.stage()?;
         for expected in [1, 0] {
             test_support::press(&mut menu, &[], 1)?;
@@ -440,8 +448,7 @@ mod tests {
         draw.script_overlay(&frame.commands)?;
         let mut canvas = Canvas::new(&mut draw, &frame, Owner::Menu(&menu));
         let actor = canvas.scene_actor(0)?;
-        assert!(actor.present);
-        assert_eq!((actor.x, actor.y), (90, 50));
+        resonance_content::observe!(actor.present, (actor.x, actor.y) => (90, 50));
         for (key, batch) in stock {
             assert!(draw.batches[&key] == batch);
         }
@@ -452,18 +459,17 @@ mod tests {
                 continue;
             }
             let z = DepthBand::Field.at(plane, layer.depth());
-            if z < scene_depth(DepthBand::Field, false, 4) {
-                before |= batch
-                    .positions
-                    .iter()
-                    .zip(&batch.colors)
-                    .any(|(point, color)| {
+            if z < DepthBand::Field.scene_depth(false, 4) {
+                before |= batch.iter().any(|q| {
+                    q.positions.iter().zip(&q.colors).any(|(point, color)| {
                         *point == [-270., 210., 0.] && *color == rgba([255, 0, 0, 128])
-                    });
+                    })
+                });
             } else {
-                after |= batch
-                    .positions
-                    .contains(&[80. - 320., 240. - 50. * 480. / 448., 0.]);
+                after |= batch.iter().any(|q| {
+                    q.positions
+                        .contains(&[80. - 320., 240. - 50. * 480. / 448., 0.])
+                });
             }
         }
         assert!(before && after);
@@ -472,6 +478,7 @@ mod tests {
             panic!("expected the screen image to be drawn on top");
         };
         assert_eq!(fixture.art.texture(*slot)?.path, "menus/main/thumb.ktx2");
+        let image = image.only();
         assert_eq!(image.uv, [[4., 2.], [12., 2.], [12., 8.], [4., 8.]]);
         assert_eq!(image.positions[0], [-240., 150., 0.]);
         assert_eq!(image.positions[2], [-200., 120., 0.]);
@@ -486,10 +493,10 @@ mod tests {
         assert_eq!(portrait.batches.len(), 1);
         let ((_, _, texture), batch) = portrait.batches.first_key_value().unwrap();
         assert_eq!(*texture, MaterialKey::Texture(PORTRAITS));
-        assert_eq!(batch.uv[2], [328., 80.]);
-        assert_eq!(batch.uv[6], [328., 320.]);
-        assert_eq!(&batch.colors[..6], &[rgba([255, 255, 255, 200]); 6]);
-        assert_eq!(&batch.colors[6..], &[[1., 1., 1., 0.]; 2]);
+        assert_eq!(batch[0].uv[2], [328., 80.]);
+        assert_eq!(batch[1].uv[2], [328., 320.]);
+        assert_eq!(&batch.colors()[..6], &[rgba([255, 255, 255, 200]); 6]);
+        assert_eq!(&batch.colors()[6..], &[[1., 1., 1., 0.]; 2]);
         Ok(())
     }
 }

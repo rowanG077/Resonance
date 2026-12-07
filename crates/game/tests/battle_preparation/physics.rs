@@ -30,7 +30,6 @@ impl ColdEncounter {
         skills: [Option<resonance_content::ex_skills::Key>; 4],
         configure: impl Fn(&mut Actor),
     ) -> Result<FixtureBattle> {
-        let menus = &self.menus;
         let mut party = self.party(&[character])?;
         let owner = &party.formation[0];
         party.settings.battle_controls = [0; 4];
@@ -62,9 +61,8 @@ impl ColdEncounter {
         member.base_stats[1] = 500;
         member.hp = 9000;
         member.tp = 500;
-        let assets = self.capture(&party, formation, DefeatPolicy::ResumeEvent)?;
+        let assets = self.capture_for(&party, formation, DefeatPolicy::ResumeEvent)?;
         let prepared = assets.prepare_fixture(
-            menus,
             opening_options(&self.files, 1)?,
             |_| Ok(None),
             |actors| {
@@ -209,74 +207,231 @@ fn cast_after_normals(battle: &mut FixtureBattle, count: u8, spell: TechniqueId)
     )
 }
 
-#[test]
-#[ignore = "requires current named battle assets; CPU only"]
-fn published_spells_cancel_normal_recovery_and_allow_another_normal_chain() -> Result<()> {
-    let fixture = ColdEncounter::load()?;
-    for (character, spell, mode, full_chain) in [
-        (6, 213, Control::Manual, false),
-        (6, 221, Control::SemiAuto, true),
-        (9, 213, Control::SemiAuto, true),
-        (9, 221, Control::Manual, false),
-    ] {
-        let mut battle = fixture.battle(character, &[spell], mode)?;
-        let owner = ActorId::from_index(0)?;
-        let count = if full_chain {
-            battle.actors()[0].equipment.normal_combo_limit
-        } else {
-            1
-        };
-        let tp = battle.actors()[0].tp;
-        let spell_id = technique_id(&fixture.files, spell)?;
-        let uses = battle.technique_uses(owner, spell_id);
-        assert_eq!(uses, Some(0));
-        let mut total_hits = 0;
-        for cycle in 0..4 {
-            let case = format!(
-                "character {character}, spell {spell}, {mode:?}, full chain {full_chain}, cycle {cycle}"
-            );
-            total_hits +=
-                cast_after_normals(&mut battle, count, spell_id).with_context(|| case.clone())?;
-            // Admission initializes the chant. Only the guard callback can release it.
-            let guard = battle.step(buttons(false, None, true))?;
-            assert_eq!(battle.activity(owner), Activity::Recovering, "{case}");
-            battle.step(BattleInput::default())?;
-            let actor = &battle.actors()[0];
-            observe!(case;
-                battle.activity(owner) => Activity::Idle;
-                !guard.cues.iter().any(|cue| matches!(cue, Cue::Released { .. }));
-                actor.tp => (tp + total_hits as u16).min(actor.equipment.max_tp);
-                battle.technique_uses(owner, spell_id) => uses;
-                total_hits => usize::from(count) * (cycle + 1), "missed a normal";
-                battle.actors()[1].reaction.combo_hits => total_hits as i32, "received combo dropped";
+resonance_content::scenarios! {
+    "requires current named battle assets; CPU only";
+    setup { let fixture = ColdEncounter::load()?; }
+
+    published_spells_cancel_normal_recovery_and_allow_another_normal_chain {
+        for (character, spell, mode, full_chain) in [
+            (6, 213, Control::Manual, false),
+            (6, 221, Control::SemiAuto, true),
+            (9, 213, Control::SemiAuto, true),
+            (9, 221, Control::Manual, false),
+        ] {
+            let mut battle = fixture.battle(character, &[spell], mode)?;
+            let owner = ActorId::from_index(0)?;
+            let count = if full_chain {
+                battle.actors()[0].equipment.normal_combo_limit
+            } else {
+                1
+            };
+            let tp = battle.actors()[0].tp;
+            let spell_id = technique_id(&fixture.files, spell)?;
+            let uses = battle.technique_uses(owner, spell_id);
+            assert_eq!(uses, Some(0));
+            let mut total_hits = 0;
+            for cycle in 0..4 {
+                let case = format!(
+                    "character {character}, spell {spell}, {mode:?}, full chain {full_chain}, cycle {cycle}"
+                );
+                total_hits +=
+                    cast_after_normals(&mut battle, count, spell_id).with_context(|| case.clone())?;
+                // Admission initializes the chant. Only the guard callback can release it.
+                let guard = battle.step(buttons(false, None, true))?;
+                assert_eq!(battle.activity(owner), Activity::Recovering, "{case}");
+                battle.step(BattleInput::default())?;
+                let actor = &battle.actors()[0];
+                observe!(case;
+                    battle.activity(owner) => Activity::Idle;
+                    !guard.cues.iter().any(|cue| matches!(cue, Cue::Released { .. }));
+                    actor.tp => (tp + total_hits as u16).min(actor.equipment.max_tp);
+                    battle.technique_uses(owner, spell_id) => uses;
+                    total_hits => usize::from(count) * (cycle + 1), "missed a normal";
+                    battle.actors()[1].reaction.combo_hits => total_hits as i32, "received combo dropped";
+                );
+            }
+            assert!(!battle.is_diagnostic());
+        }
+    }
+
+    published_demon_fang_picks_up_lloyd_knockdowns {
+        let target = ActorId::from_index(1)?;
+        // Cornered Twin Tiger Blade and Hunting Beast retain pickup windows
+        // of 38 and 29 updates when Lloyd regains control.
+        for (arte, expected_window, fang) in [(9, 38, 1), (9, 38, 2), (9, 38, 3), (22, 29, 1)] {
+            let mut battle = fixture.battle(1, &[arte, fang], Control::Manual)?;
+            battle.place_pair(650., 110.)?;
+            let (hit, before, window) = first_pickup_contact(&fixture, &mut battle, arte, fang, false)?;
+            let reaction = &battle.actors()[1].reaction;
+            observe!(format_args!("arte {arte}, fang {fang}");
+                window => expected_window;
+                !hit.suppresses_reaction();
+                battle.activity(target) => Activity::Hurt;
+                reaction.combo_hits => before + 1;
+                reaction.recoil.kind => resonance_battle::RecoilKind::Normal;
             );
         }
-        assert!(!battle.is_diagnostic());
     }
-    Ok(())
-}
 
-#[test]
-#[ignore = "requires current named battle assets; CPU only"]
-fn published_demon_fang_picks_up_lloyd_knockdowns() -> Result<()> {
-    let fixture = ColdEncounter::load()?;
-    let target = ActorId::from_index(1)?;
-    // Cornered Twin Tiger Blade and Hunting Beast retain pickup windows
-    // of 38 and 29 updates when Lloyd regains control.
-    for (arte, expected_window, fang) in [(9, 38, 1), (9, 38, 2), (9, 38, 3), (22, 29, 1)] {
-        let mut battle = fixture.battle(1, &[arte, fang], Control::Manual)?;
-        battle.place_pair(650., 110.)?;
-        let (hit, before, window) = first_pickup_contact(&fixture, &mut battle, arte, fang, false)?;
-        let reaction = &battle.actors()[1].reaction;
-        observe!(format_args!("arte {arte}, fang {fang}");
-            window => expected_window;
-            !hit.suppresses_reaction();
-            battle.activity(target) => Activity::Hurt;
-            reaction.combo_hits => before + 1;
-            reaction.recoil.kind => resonance_battle::RecoilKind::Normal;
-        );
+    published_beast_pickup_uses_an_early_demonic_chaos_chain {
+        // Retain both tight pickups and their late/open negatives. Demonic Chaos
+        // can replace the end of Beast before recovery completes.
+        for (mode, corner, distance, chain, pickup) in [
+            (Control::Manual, true, 110., true, true),
+            (Control::SemiAuto, true, 170., true, true),
+            (Control::Manual, true, 110., false, false),
+            (Control::SemiAuto, false, 110., true, false),
+        ] {
+            let mut battle = fixture.battle(1, &[20, 3], mode)?;
+            let origin = if corner { 650. } else { 0. };
+            battle.place_pair(origin, distance)?;
+            let (hit, before, _) = first_pickup_contact(&fixture, &mut battle, 20, 3, chain)?;
+            let expected = if pickup {
+                Activity::Hurt
+            } else {
+                Activity::KnockedDown
+            };
+            observe!(format_args!("{mode:?}, corner={corner}, distance={distance}, chain={chain}");
+                !hit.suppresses_reaction() => pickup;
+                battle.actors()[1].reaction.combo_hits => before + i32::from(pickup);
+                battle.activity(ActorId::from_index(1)?) => expected;
+            );
+        }
     }
-    Ok(())
+
+    published_late_pickups_preserve_reaction_poses_and_enemy_model_parts {
+        let owner = native_key::<resonance_content::characters::Entry>(&fixture.files, 1)?;
+        let catalogue = &fixture.session.rules.ex_skills;
+        let follow = resonance_content::menu_data::ex_effect::FOLLOW_UP;
+        let skill = catalogue.characters[&owner]
+            .levels
+            .iter()
+            .flatten()
+            .find(|key| catalogue.skills[*key].effects.contains(&follow))
+            .context("Lloyd has no declared Follow Up skill")?;
+        // Retain reaction poses and Sword Dancer's hidden first-stage parts;
+        // stale geometry can manufacture pickups that the original game rejects.
+        for (mode, arte, formation, follow_up, corner) in [
+            (Control::Manual, 20, 1, false, true),
+            (Control::SemiAuto, 20, 1, true, true),
+            (Control::SemiAuto, 9, 1, false, false),
+            (Control::Manual, 9, 1, true, false),
+            (Control::Manual, 9, 87, false, false),
+            (Control::Manual, 9, 462, false, false),
+        ] {
+            let skills = [follow_up.then(|| skill.clone()), None, None, None];
+            let mut battle =
+                fixture.battle_with_loadout(1, &[arte, 1], mode, formation, skills, |actor| {
+                    // The recorded targets flinch on the opening slash. Start with the
+                    // Steam Dragon Knight's one hit of armor already spent.
+                    actor.reaction.armor.received = actor.reaction.armor.threshold;
+                })?;
+            assert_eq!(
+                battle.actors()[0].equipment.reaction_ex.follow_up,
+                follow_up
+            );
+            if corner {
+                battle.place_pair(650., 110.)?;
+            }
+            let (hit, before, _) = first_pickup_contact(&fixture, &mut battle, arte, 1, false)?;
+            let reaction = &battle.actors()[1].reaction;
+            observe!(format_args!("{mode:?}, arte={arte}, formation={formation}, follow_up={follow_up}");
+                hit.protection => resonance_battle::HitProtection::Reduced;
+                battle.activity(ActorId::from_index(1)?) => Activity::KnockedDown;
+                reaction.combo_hits => before;
+                reaction.stagger.window => 0;
+            );
+        }
+    }
+
+    published_lloyd_pickup_loops_preserve_the_combo_and_exhaust_the_window {
+        let owner = ActorId::from_index(0)?;
+        let target = ActorId::from_index(1)?;
+        // Isolate window exhaustion with one route per control mode and arena edge.
+        for (arte, mode, side) in [(9, Control::Manual, -1.), (22, Control::SemiAuto, 1.)] {
+            let mut battle = fixture.battle_with_recipient(1, &[arte, 1], mode, |actor| {
+                actor.reaction.stun.resistance = u8::MAX;
+            })?;
+            // Placement preserves physical facing. Turn through ordinary
+            // input before moving the idle actors to either arena edge.
+            battle.step(BattleInput::from(ControlInput {
+                stick: [(side * 80.) as i8, 0],
+                ..ControlInput::neutral(owner)
+            }))?;
+            for _ in 0..40 {
+                battle.step(BattleInput::default())?;
+            }
+            battle.restore_fixture_placement(owner, [side * 650., 0., 0.], Some(side * 90.))?;
+            battle.restore_fixture_placement(target, [side * 760., 0., 0.], Some(-side * 90.))?;
+            let opening = technique_id(&fixture.files, arte)?;
+            let fang = technique_id(&fixture.files, 1)?;
+            battle.combo_step(Some(opening))?;
+            let arcane = battle.prepared_technique(owner, opening).unwrap().action;
+            let mut windows = Vec::new();
+            let mut exhausted = false;
+            for cycle in 0..24 {
+                let mut started = 0;
+                for _ in 0..240 {
+                    let frame = battle.combo_step(None)?;
+                    started += starts(&frame, owner, arcane);
+                    if battle.activity(owner) == Activity::Idle {
+                        break;
+                    }
+                }
+                observe!("queued arcane arte";
+                    started => 1, "queued arcane arte did not execute exactly once";
+                    battle.activity(owner) => Activity::Idle;
+                );
+                let hits = battle.hits;
+                assert_eq!(
+                    battle.activity(target),
+                    Activity::KnockedDown,
+                    "arte={arte}, {mode:?}, side={side}, cycle={cycle}, hits={hits}, positions={:?}",
+                    battle
+                        .actors()
+                        .iter()
+                        .map(|actor| actor.position)
+                        .collect::<Vec<_>>()
+                );
+                assert!(
+                    battle.actors()[0].tp >= 4,
+                    "TP exhaustion masked window exhaustion"
+                );
+                windows.push(battle.actors()[1].reaction.stagger.window);
+                let before = battle.hits;
+                for command in [Some(fang), None, Some(opening)] {
+                    battle.combo_step(command)?;
+                }
+                let mut contact = None;
+                for _ in 0..120 {
+                    let frame = battle.combo_step(None)?;
+                    contact = contacts(&frame).next().map(|(_, hit)| hit);
+                    if contact.is_some() {
+                        break;
+                    }
+                }
+                let hit = contact.context("Demon Fang missed instead of testing the window")?;
+                if hit.suppresses_reaction() {
+                    assert!(cycle >= 3, "short established pickup route regressed");
+                    assert_eq!(hit.protection, resonance_battle::HitProtection::Reduced);
+                    assert_eq!(battle.activity(target), Activity::KnockedDown);
+                    assert_eq!(battle.actors()[1].reaction.stagger.window, 0);
+                    assert_eq!(battle.hits, before);
+                    exhausted = true;
+                    break;
+                }
+                assert_eq!(battle.activity(target), Activity::Hurt);
+                assert_eq!(battle.hits, before + 1);
+            }
+            assert!(exhausted, "route never reached its pickup limit");
+            assert!(windows.windows(2).all(|pair| pair[1] < pair[0]));
+            let hits = battle.hits;
+            eprintln!(
+                "pickup limit: arte={arte}, {mode:?}, side={side}, hits={hits}, idle windows={windows:?}"
+            );
+            assert!(!battle.is_diagnostic());
+        }
+    }
 }
 
 fn assigned(technique: TechniqueId) -> BattleInput {
@@ -359,177 +514,4 @@ fn first_pickup_contact(
         }
     }
     bail!("follow-up projectile never contacted its recipient")
-}
-
-#[test]
-#[ignore = "requires current named battle assets; CPU only"]
-fn published_beast_pickup_uses_an_early_demonic_chaos_chain() -> Result<()> {
-    let fixture = ColdEncounter::load()?;
-    // Retain both tight pickups and their late/open negatives. Demonic Chaos
-    // can replace the end of Beast before recovery completes.
-    for (mode, corner, distance, chain, pickup) in [
-        (Control::Manual, true, 110., true, true),
-        (Control::SemiAuto, true, 170., true, true),
-        (Control::Manual, true, 110., false, false),
-        (Control::SemiAuto, false, 110., true, false),
-    ] {
-        let mut battle = fixture.battle(1, &[20, 3], mode)?;
-        let origin = if corner { 650. } else { 0. };
-        battle.place_pair(origin, distance)?;
-        let (hit, before, _) = first_pickup_contact(&fixture, &mut battle, 20, 3, chain)?;
-        let expected = if pickup {
-            Activity::Hurt
-        } else {
-            Activity::KnockedDown
-        };
-        observe!(format_args!("{mode:?}, corner={corner}, distance={distance}, chain={chain}");
-            !hit.suppresses_reaction() => pickup;
-            battle.actors()[1].reaction.combo_hits => before + i32::from(pickup);
-            battle.activity(ActorId::from_index(1)?) => expected;
-        );
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires current named battle assets; CPU only"]
-fn published_late_pickups_preserve_reaction_poses_and_enemy_model_parts() -> Result<()> {
-    let fixture = ColdEncounter::load()?;
-    let owner = native_key::<resonance_content::characters::Entry>(&fixture.files, 1)?;
-    let catalogue = &fixture.menus.ex_skills;
-    let follow = resonance_content::menu_data::ex_effect::FOLLOW_UP;
-    let skill = catalogue.characters[&owner]
-        .levels
-        .iter()
-        .flatten()
-        .find(|key| catalogue.skills[*key].effects.contains(&follow))
-        .context("Lloyd has no declared Follow Up skill")?;
-    // Retain reaction poses and Sword Dancer's hidden first-stage parts;
-    // stale geometry can manufacture pickups that the original game rejects.
-    for (mode, arte, formation, follow_up, corner) in [
-        (Control::Manual, 20, 1, false, true),
-        (Control::SemiAuto, 20, 1, true, true),
-        (Control::SemiAuto, 9, 1, false, false),
-        (Control::Manual, 9, 1, true, false),
-        (Control::Manual, 9, 87, false, false),
-        (Control::Manual, 9, 462, false, false),
-    ] {
-        let skills = [follow_up.then(|| skill.clone()), None, None, None];
-        let mut battle =
-            fixture.battle_with_loadout(1, &[arte, 1], mode, formation, skills, |actor| {
-                // The recorded targets flinch on the opening slash. Start with the
-                // Steam Dragon Knight's one hit of armor already spent.
-                actor.reaction.armor.received = actor.reaction.armor.threshold;
-            })?;
-        assert_eq!(
-            battle.actors()[0].equipment.reaction_ex.follow_up,
-            follow_up
-        );
-        if corner {
-            battle.place_pair(650., 110.)?;
-        }
-        let (hit, before, _) = first_pickup_contact(&fixture, &mut battle, arte, 1, false)?;
-        let reaction = &battle.actors()[1].reaction;
-        observe!(format_args!("{mode:?}, arte={arte}, formation={formation}, follow_up={follow_up}");
-            hit.protection => resonance_battle::HitProtection::Reduced;
-            battle.activity(ActorId::from_index(1)?) => Activity::KnockedDown;
-            reaction.combo_hits => before;
-            reaction.stagger.window => 0;
-        );
-    }
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires current named battle assets; CPU only"]
-fn published_lloyd_pickup_loops_preserve_the_combo_and_exhaust_the_window() -> Result<()> {
-    let fixture = ColdEncounter::load()?;
-    let owner = ActorId::from_index(0)?;
-    let target = ActorId::from_index(1)?;
-    // Isolate window exhaustion with one route per control mode and arena edge.
-    for (arte, mode, side) in [(9, Control::Manual, -1.), (22, Control::SemiAuto, 1.)] {
-        let mut battle = fixture.battle_with_recipient(1, &[arte, 1], mode, |actor| {
-            actor.reaction.stun.resistance = u8::MAX;
-        })?;
-        // Placement preserves physical facing. Turn through ordinary
-        // input before moving the idle actors to either arena edge.
-        battle.step(BattleInput::from(ControlInput {
-            stick: [(side * 80.) as i8, 0],
-            ..ControlInput::neutral(owner)
-        }))?;
-        for _ in 0..40 {
-            battle.step(BattleInput::default())?;
-        }
-        battle.restore_fixture_placement(owner, [side * 650., 0., 0.], Some(side * 90.))?;
-        battle.restore_fixture_placement(target, [side * 760., 0., 0.], Some(-side * 90.))?;
-        let opening = technique_id(&fixture.files, arte)?;
-        let fang = technique_id(&fixture.files, 1)?;
-        battle.combo_step(Some(opening))?;
-        let arcane = battle.prepared_technique(owner, opening).unwrap().action;
-        let mut windows = Vec::new();
-        let mut exhausted = false;
-        for cycle in 0..24 {
-            let mut started = 0;
-            for _ in 0..240 {
-                let frame = battle.combo_step(None)?;
-                started += starts(&frame, owner, arcane);
-                if battle.activity(owner) == Activity::Idle {
-                    break;
-                }
-            }
-            assert_eq!(
-                started, 1,
-                "queued arcane arte did not execute exactly once"
-            );
-            assert_eq!(battle.activity(owner), Activity::Idle);
-            let hits = battle.hits;
-            assert_eq!(
-                battle.activity(target),
-                Activity::KnockedDown,
-                "arte={arte}, {mode:?}, side={side}, cycle={cycle}, hits={hits}, positions={:?}",
-                battle
-                    .actors()
-                    .iter()
-                    .map(|actor| actor.position)
-                    .collect::<Vec<_>>()
-            );
-            assert!(
-                battle.actors()[0].tp >= 4,
-                "TP exhaustion masked window exhaustion"
-            );
-            windows.push(battle.actors()[1].reaction.stagger.window);
-            let before = battle.hits;
-            for command in [Some(fang), None, Some(opening)] {
-                battle.combo_step(command)?;
-            }
-            let mut contact = None;
-            for _ in 0..120 {
-                let frame = battle.combo_step(None)?;
-                contact = contacts(&frame).next().map(|(_, hit)| hit);
-                if contact.is_some() {
-                    break;
-                }
-            }
-            let hit = contact.context("Demon Fang missed instead of testing the window")?;
-            if hit.suppresses_reaction() {
-                assert!(cycle >= 3, "short established pickup route regressed");
-                assert_eq!(hit.protection, resonance_battle::HitProtection::Reduced);
-                assert_eq!(battle.activity(target), Activity::KnockedDown);
-                assert_eq!(battle.actors()[1].reaction.stagger.window, 0);
-                assert_eq!(battle.hits, before);
-                exhausted = true;
-                break;
-            }
-            assert_eq!(battle.activity(target), Activity::Hurt);
-            assert_eq!(battle.hits, before + 1);
-        }
-        assert!(exhausted, "route never reached its pickup limit");
-        assert!(windows.windows(2).all(|pair| pair[1] < pair[0]));
-        let hits = battle.hits;
-        eprintln!(
-            "pickup limit: arte={arte}, {mode:?}, side={side}, hits={hits}, idle windows={windows:?}"
-        );
-        assert!(!battle.is_diagnostic());
-    }
-    Ok(())
 }

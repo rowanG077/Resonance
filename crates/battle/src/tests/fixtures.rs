@@ -3,7 +3,7 @@ use crate::*;
 use crate::{ResourceId, conditions::Condition};
 use resonance_content::animation::Skeleton;
 use resonance_content::battle_effect::{EffectOperation, ParticleBirth, ScheduledEvent};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 pub(crate) fn actor(side: Side) -> Actor {
     Actor {
@@ -17,6 +17,19 @@ pub(crate) fn actor(side: Side) -> Actor {
                 ..crate::EquipmentAttributes::new(100, 40, crate::CombatStats::default())
             },
         )
+    }
+}
+
+impl From<Side> for Actor {
+    fn from(side: Side) -> Self {
+        actor(side)
+    }
+}
+
+impl Actor {
+    pub(crate) fn at(mut self, position: [f32; 3]) -> Self {
+        self.position = position;
+        self
     }
 }
 
@@ -34,6 +47,12 @@ pub(crate) fn actor_with_collider(side: Side, radius: f32) -> Actor {
 }
 
 impl PreparedBattle {
+    pub(crate) fn bind_action(&mut self, owner: ActorId, action: ActionDefinition) -> ActionKey {
+        let key = self.resources.actions.insert(action);
+        assign_action(self, owner.index(), key);
+        key
+    }
+
     pub(crate) fn trained(
         self,
         actor: ActorId,
@@ -57,16 +76,23 @@ impl PreparedBattle {
         })
     }
 
+    pub(crate) fn action_mut(&mut self, index: usize) -> &mut ActionDefinition {
+        Arc::make_mut(&mut self.resources.actions.entries[index])
+    }
+
     pub(crate) fn attack_mut(&mut self, index: usize) -> &mut PreparedAttack {
-        attack_mut(Arc::make_mut(&mut self.resources.actions.entries[index]))
+        attack_mut(self.action_mut(index))
     }
 }
 
-pub(crate) fn prepare_actors(actors: Vec<Actor>, seed: u64) -> PreparedBattle {
+pub(crate) fn prepare_actors(
+    actors: impl IntoIterator<Item = impl Into<Actor>>,
+    seed: u64,
+) -> PreparedBattle {
     PreparedBattle::new(
         actors
             .into_iter()
-            .map(|actor| (actor, Default::default()))
+            .map(|actor| (actor.into(), Default::default()))
             .collect(),
         Default::default(),
         seed,
@@ -74,23 +100,32 @@ pub(crate) fn prepare_actors(actors: Vec<Actor>, seed: u64) -> PreparedBattle {
     .unwrap()
 }
 
-pub(crate) fn prepared(actors: Vec<Actor>, end_at: u16) -> PreparedBattle {
+pub(crate) fn prepared(
+    actors: impl IntoIterator<Item = impl Into<Actor>>,
+    end_at: u16,
+) -> PreparedBattle {
     prepared_action(actors, action(end_at))
 }
 
-pub(crate) fn prepared_action(actors: Vec<Actor>, action: ActionDefinition) -> PreparedBattle {
+pub(crate) fn prepared_action(
+    actors: impl IntoIterator<Item = impl Into<Actor>>,
+    action: ActionDefinition,
+) -> PreparedBattle {
     let mut prepared = prepare_actors(actors, 1);
-    let key = prepared.resources.actions.insert(action);
-    assign_action(&mut prepared, 0, key);
+    prepared.bind_action(ActorId(0), action);
     prepared
 }
 
-pub(crate) fn action_request(actor: u8, action: ActionKey, target: u8) -> ActionRequest {
-    ActionRequest {
-        actor: ActorId(actor),
-        action,
-        target: ActorId(target),
+pub(crate) fn button(pressed: bool) -> ButtonInput {
+    ButtonInput {
+        pressed,
+        held: pressed,
+        released: false,
     }
+}
+
+pub(crate) fn action_request(actor: u8, action: ActionKey, target: u8) -> ActionRequest {
+    ActorId(actor).request(action, ActorId(target))
 }
 
 impl Battle {
@@ -142,63 +177,16 @@ impl crate::prepare::BattleResources {
     }
 }
 
-pub(crate) fn technique(action: crate::ActionKey, catalogue: u16) -> PreparedTechnique {
-    PreparedTechnique {
-        action,
-        catalogue: TechniqueId(catalogue),
-        player_range: [0., 120.],
-        ai_range: [0., 120.],
-        capabilities: TechniqueCapabilities::default(),
-        element: None,
-    }
+pub(crate) fn technique(action: ActionKey, catalogue: u16) -> PreparedTechnique {
+    PreparedTechnique::new(action, TechniqueId(catalogue))
 }
 
 pub(crate) fn enemy_choice(action: ActionKey) -> EnemyChoice {
-    EnemyChoice {
-        action,
-        physical_arte: false,
-        weight: 1,
-        chain_group: 0,
-        followup_chance: 0,
-        requirements: Default::default(),
-        target_policy: None,
-        target_allies: false,
-        return_to_formation: false,
-        returning: None,
-        return_speed: None,
-        guard_chance: 0,
-        range: [0, 0],
-        tp: 0,
-        approach_minimum: 0.,
-        approach_range: 120.,
-        approach: None,
-    }
+    EnemyChoice::new(action)
 }
 
 pub(crate) fn enemy_decision(choices: Vec<EnemyChoice>) -> EnemyDecisionDefinition {
-    EnemyDecisionDefinition {
-        enemy_id: EnemyId(0),
-        engagement: resonance_content::battle_action::Engagement {
-            nearby: 300.,
-            small_party_limit: 2,
-            normal_capacity: 3,
-            unrestricted_difficulty: 2,
-            unrestricted_capacity: 8,
-            back_row_roll: 100.try_into().unwrap(),
-        },
-        disabled_choices: Vec::new(),
-        strategy: TargetPolicy::Nearest,
-        difficulty: Difficulty::Normal,
-        choices,
-        back_row: vec![],
-        walk_speed: 2.,
-        walk_override: None,
-        cast_override: None,
-        behavior: None,
-        walk_motion: None,
-        run_motion: None,
-        turn_ticks: 8,
-    }
+    EnemyDecisionDefinition::new(EnemyId(0), choices)
 }
 
 /// Give a focused fixture a real technique or enemy choice. Enemy choices stay
@@ -251,7 +239,7 @@ pub(crate) fn revive(
 }
 
 pub(crate) fn action(end_at: u16) -> ActionDefinition {
-    ActionDefinition::attack(attack(end_at), 0)
+    ActionDefinition::timeline(end_at, 0, [])
 }
 
 pub(crate) fn cast(duration: u32, cost: u16) -> ActionDefinition {
@@ -319,7 +307,7 @@ pub(crate) fn attack(end_at: u16) -> PreparedAttack {
 
 pub(crate) fn attack_pose(model: u32, clip: u16, rate: f32, blend: u8) -> AttackPose {
     AttackPose {
-        motion: MotionBinding {
+        clip: MotionBinding {
             model: ResourceId(model),
             clip,
         },
@@ -335,31 +323,19 @@ pub(crate) fn fixed_melee(hit: HitRule, radius: f32, half_height: f32) -> Arc<Me
     Arc::new(MeleeDefinition {
         hit,
         trail: None,
-        volume: MeleeVolume::Fixed {
-            offset: [0.; 3],
-            radius,
-            half_height,
-        },
+        duration: 1,
+        attachments: MeleeVolume::Fixed([0.; 3]),
+        radius,
+        height: half_height,
+        shape: HitShape::Cylinder,
     })
 }
 
 /// Neutral physical hit. Each scenario specifies only the properties it exercises.
 pub(crate) fn hit() -> HitRule {
     HitRule {
-        sound: None,
-        effect_on_guard: false,
-        effect: None,
-        overlimit_pause: false,
-        condition: None,
-        arte: false,
-        reaction: Default::default(),
-        kind: DamageKind::Slash,
-        power: Power::Normal,
         element: HitElement::Neutral,
-        prevents_defeat: false,
-        finisher_grade: false,
-        hp_drain: false,
-        guard: GuardRule::default(),
+        ..Default::default()
     }
 }
 
@@ -367,17 +343,15 @@ pub(crate) fn contact_projectile(clashes: bool, survives_contact: bool) -> Proje
     let mut definition = projectile_definition();
     definition.birth = None;
     definition.contact = Some(ProjectileContact {
-        hit: hit(),
-        cooldown: 120,
-        repeat_limit: 0,
+        hit: HitRule {
+            cooldown: 120,
+            ..hit()
+        },
         radius: 5.,
         height: 5.,
-        shape: HitShape::Sphere,
-        offset: [0.; 3],
-        radius_growth: 0.,
-        height_growth: 0.,
         survives_contact,
         clashes,
+        ..Default::default()
     });
     definition
 }
@@ -386,10 +360,7 @@ pub(crate) fn projectile_definition() -> ProjectileDefinition {
     ProjectileDefinition {
         lifetime: Some(20),
         clamp_ground: true,
-        birth: Some(EffectAppearance {
-            resource: ResourceId(37),
-            member: 28,
-        }),
+        birth: Some(EffectAppearance::fixture(37, 28)),
         ..Default::default()
     }
 }
@@ -404,56 +375,61 @@ pub(crate) fn heal(percent: u8) -> RecoveryBenefit {
 pub(crate) fn recovery(
     at: u16,
     targets: RecoveryTargets,
-    benefit: impl Into<SpellBenefit>,
+    benefit: RecoveryBenefit,
 ) -> SpellRecovery {
     SpellRecovery {
         at,
         duration: 1,
         targets,
-        benefits: vec![benefit.into()],
+        benefits: vec![benefit],
         effect: None,
         effect_placement: Default::default(),
         flash: None,
     }
 }
 
-pub(crate) fn volley() -> crate::PreparedSpell {
-    let mut projectile = projectile_definition();
-    projectile.birth = None;
-    crate::PreparedSpell {
-        projectiles: [0, 8, 16]
+pub(crate) fn volley() -> PreparedSpell {
+    salvo(SpellOrigin::Caster, 16, [0, 8, 16])
+}
+
+pub(crate) fn salvo(
+    origin: SpellOrigin,
+    duration: u16,
+    shots: impl IntoIterator<Item = u16>,
+) -> PreparedSpell {
+    let projectile = launch_projectile();
+    PreparedSpell {
+        projectiles: shots
             .into_iter()
-            .map(|at| crate::SpellProjectile::new(at, Arc::new(projectile.clone())))
+            .map(|tick| SpellProjectile::new(tick, projectile.clone()))
             .collect(),
-        ..crate::PreparedSpell::new(crate::SpellOrigin::Caster, 16)
+        ..PreparedSpell::new(origin, duration)
     }
 }
 
+pub(crate) fn launch_projectile() -> Arc<ProjectileDefinition> {
+    Arc::new(ProjectileDefinition {
+        birth: None,
+        ..projectile_definition()
+    })
+}
+
 pub(crate) fn effect_frame() -> BattleFrame {
+    static ACTORS: LazyLock<Vec<ActorFrame>> = LazyLock::new(|| {
+        prepare_actors([Side::Party, Side::Enemy], 1)
+            .finish()
+            .unwrap()
+            .snapshot()
+            .actors
+    });
     BattleFrame {
-        actors: [Side::Party, Side::Enemy]
-            .map(|side| {
-                let state = actor(side);
-                ActorFrame {
-                    effect_center: state.effect_origin(),
-                    state,
-                    activity: Activity::Idle,
-                    paralysis_recoil: false,
-                    normal_landing_attack: false,
-                    cast_releasing: false,
-                    cast_target: None,
-                    stun_remaining: 0,
-                    stun_struggling: false,
-                }
-            })
-            .to_vec(),
+        actors: ACTORS.clone(),
         ..Default::default()
     }
 }
 
 pub(crate) fn particle_definition(member: u16) -> ParticleDefinition {
     use resonance_content::battle_effect::{ParticleTemplate, declaration::Declaration};
-    use std::sync::LazyLock;
     static TEMPLATE: LazyLock<ParticleTemplate> = LazyLock::new(|| {
         #[derive(serde::Deserialize)]
         struct Fixture {
@@ -505,11 +481,8 @@ pub(crate) fn attach_weapon(
         effect_interval: None,
         layers: vec![crate::WeaponLayerDefinition {
             resource: ResourceId(body.resource.0 + 1),
-            skeleton: body.skeleton.clone(),
-            motions: body.motions.clone(),
-            playback: crate::WeaponPlayback::Rigid,
             secondary_motion: vec![],
-            texture_animation: None,
+            ..crate::model::tests::weapon_layer(body, 0, crate::WeaponPlayback::Rigid)
         }],
         links: vec![],
     }));
@@ -520,50 +493,14 @@ pub(crate) fn model_definition(
     resource: u32,
     motions: impl IntoIterator<Item = (u16, f32)>,
 ) -> ModelDefinition {
-    use resonance_content::animation::Motion;
-    let motions: Vec<_> = motions.into_iter().collect();
-    ModelDefinition {
-        tint: [64, 64, 64, 255],
-        body_spheres: vec![],
-        sole_points: None,
-        reception_spheres: None,
-        defeat_appearance: crate::DefeatAppearance::Retain,
-        resource: ResourceId(resource),
-        initial: Playback {
-            clip: motions[0].0,
-            frame: 0.,
-            rate: 0.5,
-            repeat: true,
-        },
-        skeleton: Skeleton::single("root"),
-        motions: motions
-            .into_iter()
-            .map(|(clip, duration_frames)| {
-                (
-                    clip,
-                    Motion {
-                        duration_frames,
-                        tracks: vec![],
-                    }
-                    .into(),
-                )
-            })
-            .collect(),
-        secondary_motion: vec![],
-        pose_attractions: Default::default(),
-        reactions: Default::default(),
-        idle_motions: [None; 2],
-        idle_expression: [0; 4],
-        active_expression: [0; 4],
-        forced_eye_frame: None,
-        blinks: vec![],
-        weapon_motion_slots: Default::default(),
-        weapon_fallbacks: Default::default(),
-        weapons: vec![],
-
-        shadow: None,
-        suppress_root_translation: [false; 3],
-    }
+    use resonance_content::animation::fixture;
+    let mut motions = motions.into_iter().peekable();
+    let initial = Playback::new(motions.peek().unwrap().0, 0., 0.5, true);
+    let mut body = ModelDefinition::new(ResourceId(resource), Skeleton::single("root"), initial);
+    body.motions = motions
+        .map(|(slot, duration)| (slot, fixture::clip(duration, []).into()))
+        .collect();
+    body
 }
 
 pub(crate) fn models(
@@ -587,10 +524,11 @@ pub(crate) fn camera_shot(duration: u16, vertical_fov_degrees: f32) -> AttackEve
         yaw,
         pitch: 5.,
     });
-    AttackEvent::CameraShot(Arc::new(CameraShot {
+    resonance_content::battle_action::Command::CameraShot(Arc::new(CameraShot {
         vertical_fov_degrees,
         keys: keys.into(),
     }))
+    .into()
 }
 
 /// Count-only fixtures use an explicit catalogue with no automatic learning recipes.
@@ -618,13 +556,15 @@ impl LearningFixture {
         actor: ActorId,
         current: &[u16],
         counts: &[(u16, u16)],
-    ) -> anyhow::Result<crate::learning::TechniqueLearningMember> {
-        use crate::learning::{LearningCatalogue, LearningEntry, TechniqueLearningMember};
+    ) -> anyhow::Result<crate::learning::LearningMember> {
+        use crate::learning::{LearningCatalogue, LearningEntry};
 
         let enabled = self.elemental_learning;
-        let member = LearningCatalogue::new(Arc::new(self.build()))?
-            .with_elemental_learning(enabled)
-            .prepare_member(LearningEntry {
+        LearningCatalogue::new(&self.build())?.prepare_member(
+            actor,
+            LearningEntry {
+                learn_elemental_artes: enabled,
+                learn_both_arte_paths: false,
                 character: learning_owner(),
                 level: 1,
                 balance: 0,
@@ -634,8 +574,8 @@ impl LearningFixture {
                     .iter()
                     .map(|&(id, count)| (TechniqueId(id), count))
                     .collect(),
-            })?;
-        Ok(TechniqueLearningMember { actor, member })
+            },
+        )
     }
 
     pub fn build(mut self) -> resonance_content::arte::Catalogue {
@@ -671,7 +611,7 @@ pub(crate) fn counted_techniques(
     actor: ActorId,
     current: &[u16],
     counts: &[(u16, u16)],
-) -> crate::learning::TechniqueLearningMember {
+) -> crate::learning::LearningMember {
     let ids: std::collections::BTreeSet<_> = current
         .iter()
         .copied()

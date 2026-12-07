@@ -1,8 +1,9 @@
 //! Immutable bytes captured from current named content. Media streams retain their own handles.
 use crate::{
     diagnostics::Diagnostics,
-    library::{Override, OverrideChain, script_input},
-    media::StorageKey,
+    library::{Library, Override, OverrideChain, Snapshot, StreamReader, script_input},
+    media::{Binding, StorageKey},
+    resources::{Catalogue, Key, Resource},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -10,28 +11,38 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) type Bytes = BTreeMap<StorageKey, Arc<[u8]>>;
-type Bindings = BTreeMap<String, crate::media::Binding>;
-
-#[derive(Clone)]
-pub(crate) struct Startup {
-    pub(crate) bytes: Arc<Bytes>,
-    pub(crate) bindings: Arc<Bindings>,
+/// Startup and scene selections have the same representation. Sharing these
+/// three sets never retains a scene's streams, diagnostic report or counters.
+#[derive(Clone, Default)]
+pub(crate) struct Inputs {
+    pub(crate) bytes: Arc<BTreeMap<StorageKey, Arc<[u8]>>>,
+    pub(crate) bindings: Arc<BTreeMap<String, Binding>>,
+    /// Songs and sounds can share a FLAC. Opening a stream does not make
+    /// any of its public aliases resident.
     resident_recordings: Arc<BTreeSet<String>>,
+}
+
+impl Inputs {
+    fn include_bindings(&mut self, other: &Self) {
+        Arc::make_mut(&mut self.resident_recordings)
+            .extend(other.resident_recordings.iter().cloned());
+        Arc::make_mut(&mut self.bindings).extend(
+            other
+                .bindings
+                .iter()
+                .map(|(name, binding)| (name.clone(), binding.clone())),
+        );
+    }
 }
 
 /// Selected inputs shared by an in-progress snapshot and its prepared views.
 #[derive(Clone, Default)]
 pub(crate) struct Captured {
-    pub(crate) bytes: Arc<Bytes>,
+    pub(crate) local: Inputs,
+    pub(crate) common: Option<Inputs>,
     /// Only streams explicitly requested for later playback. Ordinary decoder
     /// inputs keep their own handles and expire when their snapshots close.
-    pub(crate) pinned: BTreeMap<StorageKey, crate::library::StreamReader>,
-    pub(crate) bindings: Arc<Bindings>,
-    /// A song and a sound can share a FLAC. Only names read for their bytes
-    /// count as resident, even if a stream opens from the same cached file.
-    resident_recordings: Arc<BTreeSet<String>>,
-    pub(crate) common: Option<Startup>,
+    pub(crate) pinned: BTreeMap<StorageKey, StreamReader>,
     pub(crate) disk_bytes: u64,
     pub(crate) overrides: Overrides,
 }
@@ -87,10 +98,12 @@ impl Overrides {
 }
 
 impl Captured {
-    pub(crate) fn binding(&self, name: &str) -> Option<&crate::media::Binding> {
-        self.bindings
-            .get(name)
-            .or_else(|| self.common.as_ref()?.bindings.get(name))
+    fn inputs(&self) -> impl DoubleEndedIterator<Item = &Inputs> {
+        std::iter::once(&self.local).chain(&self.common)
+    }
+
+    pub(crate) fn binding(&self, name: &str) -> Option<&Binding> {
+        self.inputs().find_map(|inputs| inputs.bindings.get(name))
     }
 
     fn key(&self, name: &str) -> Option<StorageKey> {
@@ -102,23 +115,20 @@ impl Captured {
     }
 
     fn resident_recording(&self, name: &str) -> bool {
-        self.resident_recordings.contains(name)
-            || self
-                .common
-                .as_ref()
-                .is_some_and(|c| c.resident_recordings.contains(name))
+        self.inputs()
+            .any(|inputs| inputs.resident_recordings.contains(name))
     }
 
     pub(crate) fn record_resident(&mut self, name: &str, key: &StorageKey) -> bool {
         if key.layer.is_some() && key.as_str().ends_with(".flac") && !self.resident_recording(name)
         {
-            Arc::make_mut(&mut self.resident_recordings).insert(name.into());
+            Arc::make_mut(&mut self.local.resident_recordings).insert(name.into());
             return true;
         }
         false
     }
 
-    fn get_member(&self, name: &str, binding: &crate::media::Binding) -> Option<&Arc<[u8]>> {
+    fn get_member(&self, name: &str, binding: &Binding) -> Option<&Arc<[u8]>> {
         if binding.extension() == "flac" && !self.resident_recording(name) {
             return None;
         }
@@ -134,17 +144,16 @@ impl Captured {
     }
 
     pub(crate) fn get_key(&self, key: &StorageKey) -> Option<&Arc<[u8]>> {
-        self.bytes.get(key).or_else(|| {
-            self.common
-                .as_ref()
-                .filter(|_| !script_input(key.as_str()))?
-                .bytes
-                .get(key)
+        self.local.bytes.get(key).or_else(|| {
+            if script_input(key.as_str()) {
+                return None;
+            }
+            self.common.as_ref()?.bytes.get(key)
         })
     }
 
     pub(crate) fn record(&mut self, key: &StorageKey, bytes: Arc<[u8]>) {
-        Arc::make_mut(&mut self.bytes).insert(key.clone(), bytes);
+        Arc::make_mut(&mut self.local.bytes).insert(key.clone(), bytes);
     }
 }
 
@@ -152,7 +161,7 @@ impl Captured {
 pub struct Files {
     pub(crate) captured: Captured,
     diagnostics: Diagnostics,
-    library: Option<crate::library::Library>,
+    library: Option<Library>,
     #[cfg(any(test, feature = "test-support"))]
     // Keep the original selection for each outstanding explicit metadata edit.
     edited_metadata: BTreeMap<String, Option<Arc<[u8]>>>,
@@ -175,9 +184,7 @@ impl Files {
         }
     }
 
-    pub fn catalogue<T: crate::resources::Resource>(
-        &self,
-    ) -> Result<&crate::resources::Catalogue<T>> {
+    pub fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>> {
         self.namespace()?.catalogue()
     }
 
@@ -208,25 +215,22 @@ impl Files {
         Ok(Arc::new(value))
     }
 
-    pub fn resource<T: crate::resources::Resource>(
-        &self,
-        key: &crate::resources::Key<T>,
-    ) -> Result<&T> {
+    pub fn resource<T: Resource>(&self, key: &Key<T>) -> Result<&T> {
         ensure!(
             self.contains_key(&key.entry_path()),
             "unprepared resource {key}"
         );
-        self.catalogue::<T>()?.get(key)
+        self.namespace()?.entry(key)
     }
 
-    fn namespace(&self) -> Result<&crate::library::Library> {
+    fn namespace(&self) -> Result<&Library> {
         self.library()
             .context("prepared content namespace is unavailable")
     }
 
     /// The effective named namespace for a later, explicit preparation boundary
     /// such as a paused model viewer. Captured bytes themselves remain immutable.
-    pub fn library(&self) -> Option<&crate::library::Library> {
+    pub fn library(&self) -> Option<&Library> {
         #[cfg(any(test, feature = "test-support"))]
         if !self.edited_metadata.is_empty() {
             return None;
@@ -241,30 +245,24 @@ impl Files {
         self
     }
 
-    pub(crate) fn startup_bytes(&self) -> Result<Startup> {
+    pub(crate) fn startup_bytes(&self) -> Result<Inputs> {
         ensure!(
             self.captured.common.is_none(),
             "startup inputs cannot inherit a scene"
         );
-        Ok(Startup {
-            bytes: self.captured.bytes.clone(),
-            bindings: self.captured.bindings.clone(),
-            resident_recordings: self.captured.resident_recordings.clone(),
-        })
+        Ok(self.captured.local.clone())
     }
 
     pub fn from_snapshot(
-        snapshot: crate::library::Snapshot,
+        snapshot: Snapshot,
         cancelled: impl Fn() -> bool,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
         ensure!(!cancelled(), "asset preparation cancelled");
         Ok(Self {
             captured: snapshot.captured,
-            diagnostics,
             library: Some(snapshot.library),
-            #[cfg(any(test, feature = "test-support"))]
-            edited_metadata: BTreeMap::new(),
+            ..Self::new(diagnostics)
         })
     }
 
@@ -272,17 +270,15 @@ impl Files {
     /// discover dependencies, for example action-selected battle audio. Bytes
     /// are shared; this neither reopens paths nor starts a second snapshot.
     pub fn capture_snapshot(
-        snapshot: &crate::library::Snapshot,
+        snapshot: &Snapshot,
         cancelled: impl Fn() -> bool,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
         ensure!(!cancelled(), "asset preparation cancelled");
         Ok(Self {
             captured: snapshot.captured.clone(),
-            diagnostics,
             library: Some(snapshot.library.clone()),
-            #[cfg(any(test, feature = "test-support"))]
-            edited_metadata: BTreeMap::new(),
+            ..Self::new(diagnostics)
         })
     }
 
@@ -299,16 +295,10 @@ impl Files {
             "prepared inputs belong to different content namespaces"
         );
         self.captured.pinned.extend(other.captured.pinned.clone());
-        let recordings = Arc::make_mut(&mut self.captured.resident_recordings);
-        recordings.extend(other.captured.resident_recordings.iter().cloned());
-        if let Some(common) = &other.captured.common {
-            recordings.extend(common.resident_recordings.iter().cloned());
+        // Import common mappings first, then let the local view take precedence.
+        for inputs in other.captured.inputs().rev() {
+            self.captured.local.include_bindings(inputs);
         }
-        Arc::make_mut(&mut self.captured.bindings).extend(
-            other
-                .bindings()
-                .map(|(key, value)| (key.clone(), value.clone())),
-        );
         let selected = |path: &str| {
             other.contains_key(path)
                 || other
@@ -336,44 +326,38 @@ impl Files {
     /// Script sources are recaptured on each entry, even for a shared namespace.
     /// Compare the selected modules without decoding or copying their contents.
     pub fn same_script_sources(&self, other: &Self) -> bool {
-        fn modules(files: &Files) -> impl Iterator<Item = (&StorageKey, &Arc<[u8]>)> {
-            // Script inputs are always local to a capture, never inherited.
-            files
-                .captured
-                .bytes
-                .range(StorageKey::from("scripts/")..)
-                .take_while(|(path, _)| {
-                    path.layer.is_none() && path.as_str().starts_with("scripts/")
-                })
-                .filter(|(path, _)| path.as_str().ends_with(".sym"))
-        }
         self.library()
             .zip(other.library())
             .is_some_and(|(a, b)| a.same_namespace(b))
-            && modules(self).eq(modules(other))
+            && self.modules().eq(other.modules())
+    }
+
+    // Executable inputs are always local, even during startup inheritance.
+    fn modules(&self) -> impl Iterator<Item = (&str, &Arc<[u8]>)> {
+        self.captured
+            .local
+            .bytes
+            .range(StorageKey::from("scripts/")..)
+            .take_while(|(path, _)| path.layer.is_none() && path.as_str().starts_with("scripts/"))
+            .filter_map(|(path, bytes)| {
+                path.as_str()
+                    .ends_with(".sym")
+                    .then_some((path.as_str(), bytes))
+            })
     }
 
     /// Authored code comes from the captured bytes, without a second disk read.
     pub fn script_sources(&self) -> Result<BTreeMap<String, String>> {
-        self.iter()
-            .filter_map(|(path, bytes)| {
-                path.strip_prefix("scripts/")
-                    .and_then(|path| path.strip_suffix(".sym"))
-                    .map(|module| (path, module, bytes))
-            })
-            .map(|(path, module, bytes)| {
-                Ok((
-                    module.replace('/', "::"),
-                    std::str::from_utf8(bytes)
-                        .with_context(|| format!("invalid cooked script UTF-8: {path}"))?
-                        .to_owned(),
-                ))
+        self.modules()
+            .map(|(path, bytes)| {
+                crate::preparation::module(path, bytes)
+                    .with_context(|| format!("invalid cooked script UTF-8: {path}"))
             })
             .collect()
     }
-    pub fn resolve(&self, name: &str) -> Result<crate::media::Binding> {
+    pub fn resolve(&self, name: &str) -> Result<Binding> {
         if !name.contains('#') {
-            return Ok(crate::media::Binding::file(name));
+            return Ok(Binding::file(name));
         }
         self.captured
             .binding(name)
@@ -381,13 +365,13 @@ impl Files {
             .with_context(|| format!("unprepared media {name}"))
     }
 
-    pub fn bindings(&self) -> impl Iterator<Item = (&String, &crate::media::Binding)> {
-        self.captured.bindings.iter().chain(
+    pub fn bindings(&self) -> impl Iterator<Item = (&String, &Binding)> {
+        self.captured.local.bindings.iter().chain(
             self.captured
                 .common
                 .iter()
                 .flat_map(|c| c.bindings.iter())
-                .filter(|(name, _)| !self.captured.bindings.contains_key(*name)),
+                .filter(|(name, _)| !self.captured.local.bindings.contains_key(*name)),
         )
     }
 
@@ -398,7 +382,7 @@ impl Files {
         self.read_optional(path)
             .with_context(|| format!("unprepared cooked resource {path}"))
     }
-    pub fn stream(&self, path: &str) -> Result<crate::library::StreamReader> {
+    pub fn stream(&self, path: &str) -> Result<StreamReader> {
         self.captured
             .pinned
             .get(&self.captured.key(path).context("unknown media stream")?)
@@ -406,7 +390,7 @@ impl Files {
             .with_context(|| format!("unprepared media stream {path}"))
     }
     fn stored(&self) -> impl Iterator<Item = (&StorageKey, &Arc<[u8]>)> {
-        let mut own = self.captured.bytes.iter().peekable();
+        let mut own = self.captured.local.bytes.iter().peekable();
         let mut common = self
             .captured
             .common
@@ -451,16 +435,6 @@ impl Files {
     pub fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
         crate::library::decode(&self.read(path)?).with_context(|| format!("decode {path}"))
     }
-    /// An omitted declaration has its default value. A declared file must exist
-    /// in this preparation and decode successfully.
-    pub fn json_or_default<T: serde::de::DeserializeOwned + Default>(
-        &self,
-        path: Option<&str>,
-    ) -> Result<T> {
-        path.map(|path| self.json(path))
-            .transpose()
-            .map(Option::unwrap_or_default)
-    }
     /// Read a field from this captured named namespace.
     pub fn field(&self, key: &crate::field::document::Key) -> Result<crate::field::FieldAssets> {
         self.resource(key)?.assemble(
@@ -468,6 +442,16 @@ impl Files {
             self.library().context("field has no metadata namespace")?,
             self,
         )
+    }
+
+    /// Let fixture variants share captured inputs while keeping failures and
+    /// severity policies local to one preparation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_diagnostics(self, diagnostics: Diagnostics) -> Self {
+        Self {
+            diagnostics,
+            ..self
+        }
     }
 
     pub fn diagnostics(&self) -> &Diagnostics {
@@ -507,7 +491,7 @@ impl Files {
         self.edit_metadata(&path, Some(&bytes));
         let key = self.captured.key(&path).expect("unknown media member");
         self.captured.record_resident(&path, &key);
-        Arc::make_mut(&mut self.captured.bytes).insert(key, bytes);
+        Arc::make_mut(&mut self.captured.local.bytes).insert(key, bytes);
     }
     pub fn remove(&mut self, path: &str) {
         self.edit_metadata(path, None);
@@ -516,16 +500,9 @@ impl Files {
         };
         // Explicit editing APIs materialize the inherited view locally. Runtime
         // preparations keep startup bytes shared and immutable.
-        let bytes = Arc::make_mut(&mut self.captured.bytes);
         if let Some(common) = self.captured.common.take() {
-            Arc::make_mut(&mut self.captured.resident_recordings)
-                .extend(common.resident_recordings.iter().cloned());
-            Arc::make_mut(&mut self.captured.bindings).extend(
-                common
-                    .bindings
-                    .iter()
-                    .map(|(key, value)| (key.clone(), value.clone())),
-            );
+            self.captured.local.include_bindings(&common);
+            let bytes = Arc::make_mut(&mut self.captured.local.bytes);
             for (path, value) in common
                 .bytes
                 .iter()
@@ -534,14 +511,12 @@ impl Files {
                 bytes.entry(path.clone()).or_insert_with(|| value.clone());
             }
         }
-        bytes.remove(&key);
+        Arc::make_mut(&mut self.captured.local.bytes).remove(&key);
     }
     pub fn clear(&mut self) {
         self.library = None;
         self.edited_metadata.clear();
-        self.captured.bytes = Default::default();
-        self.captured.bindings = Default::default();
-        self.captured.resident_recordings = Default::default();
+        self.captured.local = Inputs::default();
         self.captured.pinned.clear();
         self.captured.common = None;
     }
@@ -556,7 +531,7 @@ mod tests {
         let fixture = crate::library::tests::Fixture::new();
         fixture.write("base/scripts/menu/load.sym", b"first");
         let library = fixture.open(&[])?;
-        let capture = |mut snapshot: crate::library::Snapshot| {
+        let capture = |mut snapshot: Snapshot| {
             crate::preparation::scripts(&mut snapshot, &|| false)?;
             Files::from_snapshot(snapshot, || false, Diagnostics::default())
         };
@@ -567,7 +542,7 @@ mod tests {
             Arc::from(b"scene".as_slice()),
         );
         assert!(common.same_script_sources(&scene));
-        assert!(!common.same_script_sources(&capture(fixture.open(&[])?.snapshot())?));
+        assert!(!common.same_script_sources(&capture(fixture.snapshot(&[])?)?));
         fixture.write("base/scripts/menu/load.sym", b"second");
         assert!(!common.same_script_sources(&capture(library.snapshot_with(&common)?)?));
         scene.remove("scripts/menu/load.sym");

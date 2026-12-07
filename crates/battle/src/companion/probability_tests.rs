@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::observe;
 
 #[test]
 fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()> {
@@ -46,17 +47,14 @@ fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()
         for _ in 0..samples {
             expected.next_u16();
         }
-        assert_eq!(battle.advance_ai_combo(AI, None)?, samples > 0);
-        assert_eq!(battle.random, expected);
+        observe!(battle.advance_ai_combo(AI, None)? => samples > 0, battle.random => expected);
         if samples > 0 {
-            assert_eq!(
-                battle.runtime[2].combo.buffered,
-                Some(BufferedAction::Technique(base.action))
+            observe!(
+                battle.runtime[2].combo.buffered => Some(BufferedAction::Technique(base.action)),
+                battle.chain_technique_available(AI, base.action, None),
             );
-            assert!(battle.chain_technique_available(AI, base.action, None));
             let (action, alternate) = battle.elemental_action(AI, base.action);
-            assert_eq!(action, base.action);
-            assert!(alternate.is_some());
+            observe!(action => base.action, alternate.is_some());
             expected.next_u16();
             assert_eq!(battle.random, expected);
         }
@@ -65,107 +63,55 @@ fn automatic_combo_previews_luck_after_sampling_and_spell_retries() -> Result<()
     for (luck, allowed) in [(0, false), (800, true)] {
         battle.actors[2].equipment.luck = luck;
         let mut random = battle.random;
-        assert_eq!(
-            battle.chain_descriptor_available(AI, base.action, None),
-            allowed
+        observe!(
+            battle.chain_descriptor_available(AI, base.action, battle.random, None) => allowed,
+            battle.random => random,
         );
-        assert_eq!(battle.random, random);
         let (action, alternate) = battle.elemental_action(AI, base.action);
-        assert_eq!(action == base.action, allowed);
-        assert_eq!(alternate.is_some(), allowed);
+        observe!(action == base.action => allowed, alternate.is_some() => allowed);
         random.next_u16();
         assert_eq!(battle.random, random);
     }
     Ok(())
 }
 
-#[test]
-fn combo_probability_gate_preserves_short_circuit_draw_order() -> Result<()> {
-    // Level, completed normal links, TP, throwing, seed, observed residues,
-    // admission. Residues exercise both sides of each probability boundary.
-    for (level, links, tp, throwing, seed, residues, admitted) in [
-        (30, 2, 100, false, 0, &[][..], true),
-        (30, 2, 30, false, 52, &[(100, 24)][..], true),
-        (30, 2, 30, false, 11, &[(100, 25)][..], false),
-        (15, 0, 100, false, 0, &[(8, 0)][..], true),
-        (15, 0, 100, false, 14, &[(8, 1)][..], false),
-        (30, 0, 100, false, 0, &[][..], false),
-        (30, 0, 100, true, 0, &[][..], true),
-        (30, 2, 30, true, 158, &[(100, 49)][..], true),
-        (30, 2, 30, true, 3462, &[(100, 50), (100, 24)][..], true),
-        (
-            30,
-            2,
-            30,
-            true,
-            220734,
-            &[(100, 50), (100, 25), (100, 49)][..],
-            true,
-        ),
-        (
-            30,
-            2,
-            30,
-            true,
-            586229,
-            &[(100, 50), (100, 25), (100, 50)][..],
-            false,
-        ),
-        (15, 0, 30, true, 484, &[(100, 50), (8, 0)][..], true),
-        (
-            15,
-            0,
-            30,
-            true,
-            113054,
-            &[(100, 50), (8, 1), (100, 49)][..],
-            true,
-        ),
-        (
-            15,
-            0,
-            30,
-            true,
-            280646,
-            &[(100, 50), (8, 1), (100, 50)][..],
-            false,
-        ),
-    ] {
-        let mut prepared = prepared_combo_arte(false)?;
-        prepared.actors[2].equipment.stats.level = level;
-        prepared.actors[2].equipment.max_tp = 100;
-        prepared.actors[2].tp = tp;
-        let definition = prepared.resources.companion_mut(2);
-        definition.tactics.throws = throwing.then(crate::tests::companion_throws);
-        definition.limits[5].tp_reserve_percent = 30;
-        let mut battle = prepared.finish()?;
-        battle.runtime[2].combo.normal_links = links;
-        let mut random = Random::new(seed);
-        let mut expected = random;
-        for &(modulus, residue) in residues {
-            assert_eq!(expected.next_u16() % modulus, residue, "seed {seed}");
-        }
-        let strategy = battle.prepared.actor_setup[2]
-            .companion
-            .as_ref()
-            .unwrap()
-            .resolve([1, 6, 2])?;
-        assert_eq!(
-            battle
-                .selector(&mut random, Some(strategy))
-                .offensive_combo_admitted(Some(crate::control::NormalState::Attack(if throwing {
-                    NormalAttack::Thrust
-                } else {
-                    NormalAttack::Neutral
-                }))),
-            admitted,
-            "seed {seed}, level {level}, links {links}, TP {tp}, throwing {throwing}"
-        );
-        assert_eq!(
-            random.state(),
-            expected.state(),
-            "seed {seed}: draw count/order"
-        );
+scenarios! {
+    // Residues exercise both sides of each probability boundary.
+    combo_probability_gate_preserves_short_circuit_draw_order(
+        @owned mut p = prepared_combo_arte(false)?;
+        (level, links, tp, throwing, seed, residues, admitted) in [
+            (30, 2, 100, false, 0, &[][..], true),
+            (30, 2, 30, false, 52, &[(100, 24)][..], true),
+            (30, 2, 30, false, 11, &[(100, 25)][..], false),
+            (15, 0, 100, false, 0, &[(8, 0)][..], true),
+            (15, 0, 100, false, 14, &[(8, 1)][..], false),
+            (30, 0, 100, false, 0, &[][..], false),
+            (30, 0, 100, true, 0, &[][..], true),
+            (30, 2, 30, true, 158, &[(100, 49)][..], true),
+            (30, 2, 30, true, 3462, &[(100, 50), (100, 24)][..], true),
+            (30, 2, 30, true, 220734, &[(100, 50), (100, 25), (100, 49)][..], true),
+            (30, 2, 30, true, 586229, &[(100, 50), (100, 25), (100, 50)][..], false),
+            (15, 0, 30, true, 484, &[(100, 50), (8, 0)][..], true),
+            (15, 0, 30, true, 113054, &[(100, 50), (8, 1), (100, 49)][..], true),
+            (15, 0, 30, true, 280646, &[(100, 50), (8, 1), (100, 50)][..], false),
+        ]
+    ) {
+        {
+            p.actors[AI].equipment.stats.level = level;
+            p.actors[AI].equipment.max_tp = 100;
+            p.actors[AI].tp = tp;
+            let definition = p.resources.companion_mut(2);
+            definition.tactics.throws = throwing.then(crate::tests::companion_throws);
+            definition.limits[5].tp_reserve_percent = 30;
+            let mut b = p.finish()?;
+            b.runtime[AI].combo.normal_links = links;
+            let mut random = Random::new(seed);
+            let mut expected = random;
+            for &(modulus, residue) in residues {
+                assert_eq!(expected.next_u16() % modulus, residue, "seed {seed}");
+            }
+            let role = if throwing { Thrust } else { Neutral };
+            let decision = b.moderate(&mut random)?.offensive_combo_admitted(Some(Attack(role)));
+        } => [decision => admitted, random.state() => expected.state()];
     }
-    Ok(())
 }

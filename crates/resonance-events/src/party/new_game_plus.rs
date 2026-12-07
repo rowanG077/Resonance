@@ -1,4 +1,5 @@
 use super::{Member, Party, SessionData};
+use crate::ScriptResult;
 use anyhow::{Context, Result, ensure};
 use resonance_content::grade::{Benefit, MAX_GRADE, Shop};
 use std::collections::BTreeSet;
@@ -39,8 +40,7 @@ impl Member {
         );
         // A carried title must unlock the outfit. Story variants restart with the run.
         if selected.contains(&Benefit::Titles)
-            && let Some(rules) = &data.rules
-            && previous.costume_title(&rules.titles).is_some()
+            && previous.costume_title(&data.rules.titles).is_some()
         {
             self.costume.clone_from(&previous.costume);
         }
@@ -115,22 +115,15 @@ impl Party {
             member.apply_starting_hp(selected);
         }
         for previous in &self.members {
-            let index = next
-                .acquire_member(data, &previous.character)
-                .map_err(anyhow::Error::msg)?;
+            let index = next.acquire_member(data, &previous.character).runtime()?;
             let member = &mut next.members[index];
             member.inherit(previous, selected, data);
             [member.hp, member.tp] = member.maximum_vitals();
         }
         if has(Benefit::ExGems) {
-            let rules = data
-                .rules
-                .as_ref()
-                .context("EX gem definitions are missing")?;
-            for id in &rules.ex_skills.gem_items {
+            for id in &data.rules.ex_skills.gem_items {
                 if let Some(&count) = self.items.get(id) {
-                    next.change_item(data, id, i32::from(count))
-                        .map_err(anyhow::Error::msg)?;
+                    next.change_item(data, id, i32::from(count)).runtime()?;
                 }
             }
         }
@@ -172,18 +165,24 @@ impl Party {
     }
 
     pub fn stack_limit(&self) -> u8 {
-        if self.new_game_plus.benefits.contains(&Benefit::ThirtyItems) {
-            30
-        } else {
-            resonance_content::session::DEFAULT_ITEM_STACK_LIMIT
-        }
+        self.new_game_plus
+            .stack_limit(resonance_content::session::DEFAULT_ITEM_STACK_LIMIT)
     }
 
-    pub fn item_limit(&self, item: &resonance_content::session::ItemDefinition) -> u8 {
-        if item.stack_limit > 1 && self.new_game_plus.benefits.contains(&Benefit::ThirtyItems) {
-            item.stack_limit.max(self.stack_limit())
+    pub fn item_limit(&self, item: &resonance_content::items::Entry) -> u8 {
+        self.new_game_plus.item_limit(item)
+    }
+}
+
+impl State {
+    pub(super) fn item_limit(&self, item: &resonance_content::items::Entry) -> u8 {
+        self.stack_limit(item.stack_limit())
+    }
+    fn stack_limit(&self, base: u8) -> u8 {
+        if base > 1 && self.benefits.contains(&Benefit::ThirtyItems) {
+            base.max(30)
         } else {
-            item.stack_limit
+            base
         }
     }
 }
@@ -371,16 +370,12 @@ mod tests {
             memory.write(0x188, S32, 200).unwrap();
             data.initial.items.insert(key(3), 1);
             world.start_new_game_plus(&mut memory, &data).unwrap();
-            assert_eq!(memory.read(0x40, S32).unwrap(), 0);
-            assert_eq!(
-                memory.read(0x188, S32).unwrap(),
-                if carry { 200 } else { 0 }
-            );
-            assert_eq!(world.played_ticks, if carry { 900 } else { 0 });
-            assert_eq!(world.reset_play_time, !carry);
-            assert_eq!(
-                world.event_flags,
-                carry.then_some(850).into_iter().collect()
+            resonance_content::observe!(
+                memory.read(0x40, S32).unwrap() => 0,
+                memory.read(0x188, S32).unwrap() => if carry { 200 } else { 0 },
+                world.played_ticks => if carry { 900 } else { 0 },
+                world.reset_play_time => !carry,
+                world.event_flags => carry.then_some(850).into_iter().collect(),
             );
             let party = world.party.as_mut().unwrap();
             assert_eq!((party.game_clears, party.grade_hundredths), (2, 12345));
@@ -391,14 +386,13 @@ mod tests {
             assert!(party.found_items.contains(&key(3)));
             assert_eq!(party.found_items.contains(&key(1)), carry);
             let member = &party.members[0];
-            assert_eq!(member.name.as_deref(), Some("Player"));
-            assert_eq!(member.ailments, Default::default());
-            assert_eq!(member.hp, if carry { 600 } else { 100 });
-            assert_eq!(member.affinity, if carry { 42 } else { 0 });
-            assert!(member.techniques.is_empty());
-            assert_eq!(
-                member.technique_uses.get(&key(10)).copied(),
-                carry.then_some(123)
+            resonance_content::observe!(
+                member.name.as_deref() => Some("Player"),
+                member.ailments => Default::default(),
+                member.hp => if carry { 600 } else { 100 },
+                member.affinity => if carry { 42 } else { 0 },
+                member.techniques.is_empty(),
+                member.technique_uses.get(&key(10)).copied() => carry.then_some(123),
             );
             party.change_item(&data, &key(1), 50).unwrap();
             party.change_item(&data, &key(3), 50).unwrap();
@@ -413,9 +407,11 @@ mod tests {
         let mut data = data();
         data.initial.members.truncate(7);
         data.initial.recipes.insert(key(0));
-        let recruit = data.characters.get_mut(&key(7)).unwrap();
-        recruit.techniques.insert(key(10));
-        recruit.shortcuts[0] = Some(key(10));
+        let recruit = &mut data.characters.get_mut(&key(7)).unwrap().initial;
+        recruit.techniques.push(key(10));
+        recruit
+            .shortcuts
+            .insert(resonance_content::characters::Direction::Neutral, key(10));
         for (benefit, starting_hp) in [(Benefit::IncreasedHp, 600), (Benefit::MinimumHp, 160)] {
             let mut party = roster(&data);
             assert!(party.add_member(&data, &key(7)).unwrap());

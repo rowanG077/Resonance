@@ -30,7 +30,7 @@ fn equipped_artwork_binds_without_attaching_inventory_models() -> Result<()> {
     ] {
         let owner = prepared.results.actors[slot].0;
         let key = native_key::<resonance_content::items::Entry>(&fixture.files, item)?;
-        let handle = fixture.menus.item_ui_handle(&key)?;
+        let handle = fixture.session.rules.item_ui_handle(&key)?;
         let bundle = prepared
             .core
             .models()
@@ -56,13 +56,9 @@ fn equipped_artwork_binds_without_attaching_inventory_models() -> Result<()> {
         .filter(|weapon| owners.contains(&weapon.owner))
         .map(|weapon| weapon.resource)
         .collect();
-    assert!(
-        equipped.is_subset(&shown),
-        "equipped models must be visible"
-    );
-    assert!(
-        inventory.is_disjoint(&shown),
-        "inventory artwork must stay detached"
+    observe!("equipped render models";
+        equipped.is_subset(&shown), "equipped models must be visible";
+        inventory.is_disjoint(&shown), "inventory artwork must stay detached";
     );
     assert!(frame.weapons.iter().all(|weapon| {
         weapon

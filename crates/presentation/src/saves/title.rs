@@ -88,9 +88,7 @@ fn prepare(world: &mut World) {
         let resident = world.resource::<loading::Resident>();
         let files = resident
             .files
-            .read()
-            .unwrap()
-            .clone()
+            .get()
             .context("title menu needs prepared UI resources")?;
         let ui = world
             .get_resource::<crate::field_ui::Resident>()
@@ -193,7 +191,7 @@ fn advance(
     }
     if menu.closed {
         if let Some(mut selector) = selector {
-            selector.merge_retained(&menu.ui);
+            selector.ui_mut().merge_retained(&menu.ui);
         }
         commands.remove_resource::<TitleMenu>();
         pending.reset_edges();

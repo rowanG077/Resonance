@@ -19,6 +19,20 @@ pub fn arte(id: u16) -> resonance_content::arte::document::Key {
     Key::new(format!("battle/artes/test-{id:03}")).unwrap()
 }
 
+/// A minimal doll that can enter the party and supply battle-form metadata.
+#[allow(dead_code)]
+pub fn battle_form() -> resonance_content::menu_data::BattleForm {
+    let skills = ["ex-skills/test"; 4];
+    let levels = [skills; 4];
+    serde_json::from_value(json!({
+        "model":"battle/party/test", "profile":"battle/profiles/test",
+        "artes":[arte(1)], "guard":arte(1), "normal_combo_limit":3,
+        "shortcuts":[null,null,null,null],
+        "ex_skills":{"name":"Test","initial":skills,"board":{"levels":levels,"compounds":{}}}
+    }))
+    .unwrap()
+}
+
 pub fn write(root: &Path, path: &str, value: &impl serde::Serialize) -> Result<()> {
     let path = root.join(path);
     std::fs::create_dir_all(path.parent().unwrap())?;
@@ -141,22 +155,12 @@ pub fn library_with_roster(
             }),
         )?;
     }
-    let mut groups = serde_json::Map::new();
-    for (group, count) in ["action", "skill_magic", "position"]
-        .into_iter()
-        .zip(STRATEGY_COUNTS)
-    {
-        groups.insert(
-            group.into(),
-            json!({"name":"", "options":(0..count).map(|id|json!({
-            "name":format!("choice-{id}"),"text":{"name":format!("Option {id}"),"description":[""]},
-            "lane":if group=="position"&&id>0 {Some("front")} else {None}
-        })).collect::<Vec<_>>()}),
-        );
-    }
-    let presets = ["First", "Second", "Third"].map(|name| json!({
-        "name":name,"default":{"action":"choice-0","skill_magic":"choice-0","position":"choice-0"}
-    }));
+    let groups = STRATEGY_COUNTS.map(|count| {
+        (0..count)
+            .map(|id| json!({"text":{"name":format!("Option {id}"),"description":[""]}}))
+            .collect::<Vec<_>>()
+    });
+    let presets = ["First", "Second", "Third"].map(|name| json!({"name":name,"default":[0,0,0]}));
     use resonance_content::menu_data as menu;
     let effects: BTreeMap<_, _> = menu::MealEffect::ALL
         .into_iter()
@@ -166,10 +170,9 @@ pub fn library_with_roster(
         path,
         json!({
             (resonance_content::strategy::PATH): {
-                "groups":groups,"presets":presets, "default_position":"front", "labels":{},
-                "keyboard":{"rows":vec!["A".repeat(10);9],"actions":{
-                    "move_right":"","move_left":"","delete":"","confirm":"","cancel":"","initial":""
-                }}
+                "groups":groups,"group_labels":["","",""],"presets":presets,
+                "positions":vec!["front";6],"default_position":"front","labels":{},
+                "keyboard":"A".repeat(90),"keys":[" "," "," ","","","","","",""]
             },
             "ex-skills/test/skill.jsonc":{"text":{"name":"Skill","description":""}},
             (resonance_content::ex_skills::PATH):{
@@ -184,7 +187,7 @@ pub fn library_with_roster(
                 "heading":"Craft", "confirmation":"Craft this?", "yes":"Yes", "no":"No",
                 "missing_materials":"Missing materials", "inventory_full":"Inventory full"
             }},
-            (menu::WORLD_MAP_PATH):{"names":{"sylvarant":"Sylvarant","tethe_alla":"Tethe'alla"},"field_locations":{}},
+            (menu::WORLD_MAP_PATH):{"names":["Sylvarant","Tethe'alla"],"field_locations":{}},
             (menu::MONSTER_BOOK_PATH):{"labels":{}},
             (menu::PRESENTATION_PATH):{
                 "labels":{},"items":{
@@ -204,6 +207,7 @@ pub fn library_with_roster(
     Ok((root, library))
 }
 
+#[allow(dead_code)] // Some script fixtures exercise only the source library.
 pub fn files(library: &Library) -> Result<Arc<Files>> {
     let snapshot = library.metadata_snapshot()?;
     Ok(Arc::new(Files::from_snapshot(

@@ -7,11 +7,12 @@ fn all_divide_release_reuse_and_fresh_battle_lifetime() {
         set_effect(&mut candidate, 38, effect);
         let mut battle = candidate.finish().unwrap();
         let mut storage = Storage::new(38, 2);
-        assert!(!battle.all_divide_active() && !battle.all_multiply_active());
+        let flags = |b: &Battle| (b.all_divide_active(), b.all_multiply_active());
+        let expected = (effect == Effect::AllDivide, effect == Effect::AllMultiply);
+        assert_eq!(flags(&battle), (false, false));
         for count in 1..=2 {
-            let frame = use_item(&mut battle, &mut storage, request(38, 0));
-            assert_eq!(battle.all_divide_active(), effect == Effect::AllDivide);
-            assert_eq!(battle.all_multiply_active(), effect == Effect::AllMultiply);
+            let frame = storage.release(&mut battle, request(38, 0));
+            assert_eq!(flags(&battle), expected);
             assert_eq!(battle.ledger.items[0], count);
             assert_eq!(battle.ledger.grade(), -5 * count as i16);
             assert_eq!(storage.inventory.get(&38).copied().unwrap_or(0), 2 - count);
@@ -30,9 +31,8 @@ fn all_divide_release_reuse_and_fresh_battle_lifetime() {
                     .iter()
                     .all(|actor| actor.conditions.effective().is_empty())
             );
-            advance(&mut battle, &mut storage, 300);
-            assert_eq!(battle.all_divide_active(), effect == Effect::AllDivide);
-            assert_eq!(battle.all_multiply_active(), effect == Effect::AllMultiply);
+            storage.advance(&mut battle, 300);
+            assert_eq!(flags(&battle), expected);
         }
         // The flag belongs to one encounter, independently of retained inventory.
         assert!(!super::battle().all_divide_active());
@@ -46,7 +46,7 @@ fn all_divide_invalidated_target_does_not_activate_or_spend() {
         battle.set_diagnostics(Diagnostics::new(false));
         let mut storage = stage(&mut battle, request(38, 1), 1);
         battle.actors[1].availability = availability;
-        step(&mut battle, &mut storage);
+        storage.tick(&mut battle);
         assert!(!battle.all_divide_active(), "{availability:?}");
         storage.assert_cancelled(&battle, 38, 1);
         assert_eq!(battle.ledger.grade(), 0);
@@ -57,10 +57,10 @@ fn all_divide_invalidated_target_does_not_activate_or_spend() {
 fn all_divide_leaves_item_recovery_unchanged() {
     let mut battle = battle();
     let (_, mut storage) = consume(&mut battle, request(38, 0), 1);
-    advance(&mut battle, &mut storage, 120);
+    storage.advance(&mut battle, 120);
     battle.actors[1].hp = 1;
     storage.inventory.insert(1, 1);
-    use_item(&mut battle, &mut storage, request(1, 1));
+    storage.release(&mut battle, request(1, 1));
     assert_eq!(battle.actors[1].hp, 99); // 328 * 30 / 100 = 98, unaffected.
     assert!(battle.all_divide_active());
 }

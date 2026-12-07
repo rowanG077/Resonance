@@ -2,8 +2,9 @@ use super::catalog::Caller;
 use super::*;
 use crate::battle::command::View;
 use crate::menu::Drafts;
-use crate::menu::techniques::Context as Combat;
+use crate::menu::techniques::Combat;
 use anyhow::{Result, bail};
+use resonance_content::requirements;
 use resonance_events::menu::{Request, Target};
 use resonance_events::party::Party;
 use std::mem::take;
@@ -11,29 +12,75 @@ use std::mem::take;
 const STACK_LIMIT: usize = 16;
 const INSTRUCTION_LIMIT: u32 = 100_000;
 
-/// One sample is shared by the update and any direct handoffs. Layout and
-/// initial presentation may borrow the same live data but never consume input.
-#[derive(Clone, Copy, Default)]
-struct Sample<'a> {
+/// One successful controller transaction, regardless of which scene lends
+/// it a party or an input sample. Only the scene owner commits its request.
+#[derive(Default)]
+pub struct Visit {
+    pub cue: Option<ServiceCue>,
+    pub closed: bool,
+    pub battle: Option<crate::battle::command::MenuOrder>,
+    pub(crate) changed: bool,
+    pub(crate) service: Option<Service>,
+    pub(crate) edit: Option<crate::menu::techniques::Edit>,
+    pub(crate) order: service::Request,
+    pub(crate) title: Option<title::State>,
+}
+
+impl Visit {
+    pub(crate) fn raw_cue(&self) -> Option<i16> {
+        self.cue.map(ServiceCue::raw)
+    }
+}
+
+/// A child and its first layout must observe the parent's request. The
+/// rollback image stays local to the tick and never escapes to a caller.
+#[derive(Default)]
+pub(super) struct Tick<'a> {
+    before: Option<Box<PartySnapshot>>,
     input: FieldInput,
     action: Input,
     combat: Option<Combat<'a>>,
     service: Option<ServiceView<'a>>,
+    pub(super) effects: Visit,
+    pub(super) underlay: bool,
 }
 
-/// Exactly one continuation per VM. Only ui::push expects a return value.
-#[derive(Clone, PartialEq, Eq)]
-enum Resume {
-    Start,
-    NextTick,
-    Open(Key),
-    // Both scalar and typed pushes validate the reply before popping the child.
-    Push(Key),
+impl<'a> Tick<'a> {
+    pub(super) fn vendor(service: ServiceView<'a>) -> Self {
+        Self {
+            service: Some(service),
+            ..Default::default()
+        }
+    }
 }
 
-impl Resume {
+/// Only an input tick advances the simulation clock. An external scene
+/// may have already resolved an action, including an explicit idle sample.
+enum Step {
+    Prime,
+    Layout,
+    Advance(FieldInput, Option<Input>),
+}
+
+/// A task owns its continuation. A freshly mounted task hasn't published
+/// a frame. Only ui::push suspends with a return slot to fill.
+#[derive(Clone, Default)]
+enum Controller {
+    #[default]
+    Lazy,
+    Prepared(Vm),
+    Tick(Vm),
+    Open(Vm, Key),
+    Push(Vm, Key),
+}
+
+impl Controller {
+    fn fresh(&self) -> bool {
+        matches!(self, Self::Lazy | Self::Prepared(_))
+    }
+
     fn expects_reply(&self) -> bool {
-        matches!(self, Self::Push(_))
+        matches!(self, Self::Push(..))
     }
 }
 
@@ -62,10 +109,9 @@ struct Instance {
     // that page's operations. Only admission grants the capability.
     admission: Option<Page>,
     opening: Opening,
-    vm: Option<Vm>,
+    controller: Controller,
     locals: ui::Slots,
     drafts: Arc<Drafts>,
-    resume: Resume,
     result: i32,
     frame: Frame,
 }
@@ -86,15 +132,8 @@ pub(crate) struct Runtime {
     pub(super) battle: Option<battle::State>,
     // A suspended battle lends its filtered roster for one VM tick.
     pub(in crate::menu) draft: Option<Box<Party>>,
-    pub(in crate::menu) edit: Option<crate::menu::techniques::Edit>,
-    pub(super) title: Option<title::State>,
-    pub(super) edited_service: Option<Service>,
-    pub(super) field_request: service::Request,
     pub(in crate::menu) pending: Option<Page>,
     pub(in crate::menu) defer_repeat: bool,
-    // An update and its subsequent layout are one transaction. Keep the
-    // lazy snapshot until the final frame (including a new child) succeeds.
-    pub(super) pending_edit: Option<Box<PartySnapshot>>,
     catalog: Option<Arc<Catalog>>,
     stack: Vec<Instance>,
     // Only allocated by step_traced. A debugger can inspect a final update
@@ -115,7 +154,7 @@ impl Runtime {
         self.stack.last_mut().unwrap()
     }
 
-    fn catalog(&self) -> Result<&Arc<Catalog>> {
+    pub(super) fn catalog(&self) -> Result<&Arc<Catalog>> {
         self.catalog.as_ref().context("missing menu catalogue")
     }
 
@@ -140,7 +179,7 @@ impl Runtime {
     pub(super) fn has_waiter(&self) -> bool {
         self.current().editor.is_some()
             || matches!(self.stack.as_slice(), [.., parent, _]
-                 if matches!(parent.resume, Resume::Open(_) | Resume::Push(_)))
+                 if matches!(parent.controller, Controller::Open(..) | Controller::Push(..)))
     }
 
     // A scene can construct its root before loading the catalogue. The VM
@@ -160,10 +199,9 @@ impl Runtime {
             } else {
                 Opening::Idle
             },
-            vm,
+            controller: vm.map_or(Controller::Lazy, Controller::Prepared),
             locals: Default::default(),
             drafts: Default::default(),
-            resume: Resume::Start,
             result: 0,
             frame: Frame {
                 instance: self.serial,
@@ -182,7 +220,7 @@ impl crate::menu::Resources {
     }
 }
 
-impl Catalog {
+impl InstalledScreen {
     /// Check the installed controller, including its nominal types, before
     /// suspending another screen or replacing an existing field menu.
     fn start_controller(
@@ -195,54 +233,23 @@ impl Catalog {
         // asset references still have to declare the exact installed type.
         let (expected, args) = match request {
             Some(r) => (Some(r.interface.as_ref()), r.values.as_slice()),
-            None if caller == Caller::Engine && self.automatic_editor(key) => {
+            None if caller == Caller::Engine && Page::editor(self.access).is_some() => {
                 (Some(&*editor::INTERFACE), &editor::CURRENT[..])
             }
             None => (None, &[][..]),
         };
-        let program = self.controller(key, caller, expected)?;
+        self.check(key, caller, expected)?;
+        let program = &self.program;
         Vm::with_values(program.clone(), program.entry(), args)
             .with_context(|| format!("starting menu screen {key}"))
     }
 }
 
 impl Menu {
-    fn push_screen(&mut self, key: Key, admission: Option<Page>) -> Result<()> {
-        let vm = self.child_controller(&key, Caller::Engine, None)?;
-        self.mount_child(key, admission, vm);
-        Ok(())
-    }
-
     // Only the strip can lend a new child the battle roster and canvas.
     // An admitted editor already has both.
     fn can_push_script(&self) -> bool {
         self.scripts.battle.is_none() || self.battle_child_active() || self.scripts.strip()
-    }
-
-    fn child_controller(
-        &self,
-        key: &Key,
-        caller: Caller,
-        request: Option<&ScreenRequest>,
-    ) -> Result<Vm> {
-        ensure!(
-            self.scripts.stack.len() < STACK_LIMIT,
-            "menu stack limit exceeded"
-        );
-        let catalog = self.scripts.catalog()?;
-        let access = catalog.screens.get(key).map(|s| s.access);
-        ensure!(
-            self.can_push_script() || access != Some(Service::Script),
-            "open {key} from the battle strip, outside target or item selection"
-        );
-        catalog.start_controller(key, caller, request)
-    }
-
-    fn mount_child(&mut self, key: Key, admission: Option<Page>, vm: Vm) {
-        if let Some(parent) = self.scripts.stack.last_mut() {
-            parent.locals = take(&mut self.ui.instance);
-        }
-        self.scripts.mount(key, admission, Some(vm));
     }
 
     fn pop_screen(&mut self) {
@@ -313,7 +320,7 @@ impl Menu {
     /// suspended VM. A script-only child can also present as Page::Main.
     pub fn can_change_language(&self) -> bool {
         matches!(self.scripts.stack.as_slice(), [root] if root.admission == Some(Page::Main)
-            && matches!(root.resume, Resume::Start | Resume::NextTick))
+            && !matches!(root.controller, Controller::Open(..) | Controller::Push(..)))
             && self.settled()
     }
 
@@ -380,12 +387,12 @@ impl Menu {
             self.scripts.battle.is_some(),
             "expected the battle command screen"
         );
-        View::Editor(page).page().map_err(anyhow::Error::msg)?;
+        View::Editor(page).page().runtime()?;
         if self.awaiting_battle_editor() {
             ensure!(self.page() == page, "wrong battle editor request");
         } else {
             ensure!(!self.battle_child_active(), "battle editor already open");
-            self.push_screen(Key::new(page.screen())?, Some(page))?;
+            self.visit(Key::new(page.screen())?, Entry::Battle(page), None, None)?;
         }
         // The very first layout must see the admitted page, before the next
         // live input sample refreshes the command snapshot.
@@ -407,7 +414,7 @@ impl Menu {
     /// original controller can continue without inventing a reply.
     fn unwind_to_caller(&mut self) {
         let interrupted =
-            self.scripts.stack.len() > 1 && self.scripts.stack[0].resume.expects_reply();
+            self.scripts.stack.len() > 1 && self.scripts.stack[0].controller.expects_reply();
         self.unwind();
         if interrupted {
             let root = self.scripts.stack.pop().unwrap();
@@ -432,7 +439,7 @@ impl Menu {
         }
     }
 
-    fn main_links(&self) -> &[Key] {
+    pub(super) fn main_links(&self) -> &[catalog::Link] {
         self.scripts
             .catalog
             .as_ref()
@@ -441,33 +448,29 @@ impl Menu {
     }
 
     pub fn main_entries(&self) -> impl ExactSizeIterator<Item = (Option<Page>, &str)> {
-        self.main_links().iter().map(|key| {
-            let catalog = self.scripts.catalog.as_ref().unwrap();
-            let page = catalog.destination(key).ok().flatten();
-            let entry = &catalog.screens[key].entries[Page::Main.screen()];
-            (page, entry.label.as_str())
-        })
+        self.main_links()
+            .iter()
+            .map(|link| (Page::editor(link.access), link.entry.label.as_str()))
     }
 
-    pub(super) fn link_enabled(&self, key: &Key, from_main: bool) -> bool {
-        let catalog = self.scripts.catalog.as_ref().unwrap();
-        match catalog.destination(key) {
-            Err(_) => false,
-            // The catalogue already checks that script entries are untyped.
-            Ok(None) => self.can_push_script(),
-            Ok(Some(page)) => {
-                (from_main && page.screen() == key.as_str() || self.can_enter_field_page())
-                    && self.field_service(catalog.screens[key].access)
+    pub(super) fn link_enabled(&self, link: &catalog::Link, from_main: bool) -> bool {
+        match Page::editor(link.access) {
+            None => link.access == Service::Script && self.can_push_script(),
+            Some(page) => {
+                (from_main && page.screen() == link.key.as_str() || self.can_enter_field_page())
+                    && self.field_service(link.access)
             }
         }
     }
 
     pub fn main_entry_key(&self, index: usize) -> Option<&Key> {
-        self.main_links().get(index)
+        self.main_links().get(index).map(|link| &link.key)
     }
 
     pub fn main_entry_index(&self, key: &str) -> Option<usize> {
-        self.main_links().iter().position(|k| k.as_str() == key)
+        self.main_links()
+            .iter()
+            .position(|link| link.key.as_str() == key)
     }
 
     /// The command owning this branch, including when a System popup has
@@ -476,7 +479,7 @@ impl Menu {
         let stack = &self.scripts.stack;
         let command = match stack.as_slice() {
             [main, child, ..] if main.admission == Some(Page::Main) => {
-                if let Resume::Open(key) | Resume::Push(key) = &main.resume {
+                if let Controller::Open(_, key) | Controller::Push(_, key) = &main.controller {
                     return key.as_str();
                 }
                 child
@@ -496,7 +499,7 @@ impl Menu {
 
     pub fn script_frame(&self) -> Option<&Frame> {
         let s = self.scripts.stack.last()?;
-        (s.vm.is_some() && s.resume != Resume::Start).then_some(&s.frame)
+        (!s.controller.fresh()).then_some(&s.frame)
     }
     pub fn script_key(&self) -> Option<&Key> {
         self.scripts.stack.last().map(|i| &i.key)
@@ -572,7 +575,7 @@ impl Menu {
         let Target::Script { key, input } = &caller.target else {
             // Imported scenario menus always return zero, even when driven
             // by a replacement controller that sets its own result.
-            return operation.complete(Some(0)).map_err(anyhow::Error::msg);
+            return operation.complete(Some(0)).runtime();
         };
         match (&self.scripts.outcome, input) {
             (RootOutcome::Scalar(value), None) => events.finish_screen_choice(operation, *value),
@@ -636,6 +639,8 @@ impl Menu {
             && !self.closed
     }
 
+    /// Resolve every incoming screen through the same gate before releasing
+    /// a parent VM or consuming its private cursor and pending reply.
     fn visit(
         &mut self,
         key: Key,
@@ -643,110 +648,161 @@ impl Menu {
         request: Option<&ScreenRequest>,
         cue: Option<ServiceCue>,
     ) -> Result<Option<ServiceCue>> {
-        let catalog = self.scripts.catalog()?;
-        let root = matches!(entry, Entry::Root(_));
-        let caller = match entry {
-            Entry::Root(caller) => caller,
-            Entry::Push => Caller::Menu,
-            _ => Caller::Engine,
+        use Entry::*;
+        let target = self.scripts.catalog()?.screen(&key)?;
+        let access = target.access;
+        let page = match entry {
+            Subview(page) => page,
+            Pending(page) | Battle(page) => Some(page),
+            Root(Caller::Event) => Page::editor(access),
+            Root(_) => None,
+            _ => {
+                requirements!("page operation unavailable on {key}" => access != Service::Scene);
+                Page::editor(access)
+            }
         };
-        let (vm, page) = if root {
-            let vm = catalog.start_controller(&key, caller, request)?;
-            let page = (caller == Caller::Event)
-                .then(|| catalog.destination(&key))
-                .transpose()?
-                .flatten();
-            (vm, page)
+        let caller = if let Root(caller) = entry {
+            caller
         } else {
-            let page = catalog.destination(&key)?;
-            (self.child_controller(&key, caller, request)?, page)
+            ensure!(
+                self.scripts.stack.len() < STACK_LIMIT,
+                "menu stack limit exceeded"
+            );
+            if access == Service::Script && !self.can_push_script() {
+                bail!("open {key} from the battle strip, outside target or item selection");
+            }
+            if entry == Push {
+                Caller::Menu
+            } else {
+                Caller::Engine
+            }
         };
+        let vm = target.start_controller(&key, caller, request)?;
         let character = self.character;
         if let Some(page) = page
-            && !self.admit_editor(catalog.screens[&key].access, page, request)
+            && matches!(entry, Root(_) | Push | Activate | Picker)
+            && !self.admit_editor(access, page, request)
         {
             // A failed selection is normal gameplay. Finish a typed call or
             // resume the requesting task without suspending a second frame.
             match entry {
-                Entry::Root(_) => {
+                Root(_) => {
                     self.scripts.outcome = RootOutcome::Typed(editor::UNAVAILABLE.into());
                     self.closed = true;
                 }
-                Entry::Push => {
-                    // A dynamic link cannot supply defaults for a typed contract.
+                Push => {
                     ensure!(request.is_some(), "menu screen {key} is unavailable");
                     self.complete_unavailable()?;
                 }
-                _ => {
-                    self.scripts.current_mut().resume = Resume::NextTick;
-                    return Ok(Some(ServiceCue::Error));
-                }
+                _ => return Ok(Some(ServiceCue::Error)),
             }
             return Ok(cue);
         }
-        if root {
-            self.scripts.stack.clear();
-            self.ui.instance = Default::default();
-            self.scripts.pending = None;
-            self.direct = caller == Caller::Event;
-        } else if entry == Entry::Picker {
-            // A rejected wearer leaves the picker live. Once accepted,
-            // Main waits for the selected command as a direct activation.
-            self.back(Page::Main);
-            let main = self.scripts.current_mut();
-            if main.resume != Resume::Start {
-                main.resume = Resume::Open(key.clone());
-            }
-        }
-        self.mount_child(key, page, vm);
-        self.begin_opening();
-        if page.is_some() && (root || request.is_some()) {
-            self.scripts.current_mut().editor = Some(EditorCall {
+
+        let mut editor = (page.is_some() && (matches!(entry, Root(_)) || request.is_some()))
+            .then_some(EditorCall {
                 character,
                 forwarded: None,
             });
+        let mut rename = None;
+        match entry {
+            Root(caller) => {
+                self.scripts.stack.clear();
+                self.ui.instance = Default::default();
+                self.scripts.pending = None;
+                self.direct = caller == Caller::Event;
+            }
+            Picker => self.back(Page::Main),
+            Subview(Some(Page::Rename)) => rename = Some(take(&mut self.drafts_mut().rename)),
+            Pending(_) if self.page() == Page::Character => self.back(Page::Main),
+            Pending(_) if self.page() == Page::System && self.scripts.has_waiter() => {
+                editor = self.scripts.current_mut().editor.take();
+                self.pop_screen();
+            }
+            _ => {}
+        }
+        if let Some(parent) = self.scripts.stack.last_mut() {
+            // A failed selection leaves the picker live. Once accepted,
+            // Main owns the activation even when a picker made the request.
+            if matches!(entry, Activate | Picker) {
+                parent.controller = match take(&mut parent.controller) {
+                    Controller::Tick(vm) | Controller::Open(vm, _) | Controller::Push(vm, _) => {
+                        Controller::Open(vm, key.clone())
+                    }
+                    fresh => fresh,
+                };
+            }
+            parent.locals = take(&mut self.ui.instance);
+        }
+        self.scripts.mount(key, page, Some(vm));
+        self.scripts.current_mut().editor = editor;
+        if let Some(draft) = rename {
+            self.drafts_mut().rename = draft;
+        }
+        if !matches!(entry, Battle(_)) {
+            self.begin_opening();
+        }
+        if matches!(entry, Pending(Page::Slots(_))) {
+            self.slot_consent = None;
+            if self.slots.is_none() {
+                self.queue_file(crate::menu::Command::ReadSlots);
+            }
         }
         Ok(cue)
     }
 
     // A tick can run multiple VMs. Drafts and UI are copy-on-write. The
     // heavier party snapshot is taken only on the first admitted edit.
-    pub(super) fn transaction<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+    fn transaction(&mut self, mut tick: Tick<'_>, step: Step) -> Result<Visit> {
         let origin = self.scripts.current();
         let (id, drafts) = (origin.frame.instance, origin.drafts.clone());
         let mut ui = self.ui.clone();
         let committed = self.customize.committed;
-        let result = run(self);
-        let party = self.scripts.pending_edit.take();
-        if result.is_err() {
-            // Neither a return nor a title preference can be published before
-            // the entire layout (including a child's first frame) succeeds.
-            self.scripts.outcome = RootOutcome::Cancelled;
-            self.customize.committed = committed;
-            let active = self.script_instance() == id;
-            let stack = &mut self.scripts.stack;
-            if let Some(origin) = stack.iter_mut().find(|s| s.frame.instance == id) {
-                origin.drafts = drafts;
-                if !active {
-                    origin.locals = take(&mut ui.instance);
+        let outcome = match step {
+            Step::Prime => self.prime_stack(&mut tick),
+            Step::Layout => self.publish_layout(&mut tick).map(|()| None),
+            Step::Advance(input, resolved) => {
+                tick.input = input;
+                self.run_menu(&mut tick, resolved)
+            }
+        };
+        match outcome {
+            Ok(cue) => {
+                tick.effects.cue = cue;
+                tick.effects.changed = self.party_changed;
+                tick.effects.closed = self.closed;
+                Ok(tick.effects)
+            }
+            Err(error) => {
+                // Preserve the failed scene identity while undoing edits to
+                // the originating instance, even if a child is active now.
+                self.scripts.outcome = RootOutcome::Cancelled;
+                self.customize.committed = committed;
+                let active = self.script_instance() == id;
+                let stack = &mut self.scripts.stack;
+                if let Some(origin) = stack.iter_mut().find(|s| s.frame.instance == id) {
+                    origin.drafts = drafts;
+                    if !active {
+                        origin.locals = take(&mut ui.instance);
+                    }
                 }
-            }
-            if !active {
-                ui.instance = take(&mut self.ui.instance);
-            }
-            self.ui = ui;
-            if let Some(party) = party {
-                party.restore(self);
+                if !active {
+                    ui.instance = take(&mut self.ui.instance);
+                }
+                self.ui = ui;
+                if let Some(party) = tick.before {
+                    party.restore(self);
+                }
+                Err(error)
             }
         }
-        result
     }
 
     fn script_failure(&mut self, error: anyhow::Error) -> i16 {
         // Preserve the failed scene identity for diagnostics and cleanup,
         // but never expose a partial frame or a resumable controller.
         self.unwind();
-        self.scripts.stack[0].vm = None;
+        self.scripts.stack[0].controller = Controller::Lazy;
         self.cancel();
         self.report_failure("Menu script failed", error);
         ServiceCue::Error.raw()
@@ -782,27 +838,45 @@ impl Menu {
         if self.escape(input) {
             return Some(ServiceCue::Cancel.raw());
         }
-        match self.transaction(|menu| menu.run_menu(input, None, None, None)) {
-            Ok(cue) => cue.map(ServiceCue::raw),
+        match self.transaction(Tick::default(), Step::Advance(input, None)) {
+            Ok(writes) => writes.raw_cue(),
             Err(error) => Some(self.script_failure(error)),
         }
     }
 
-    /// Field, combat and service menus all use this dispatch path. A scene
-    /// can resolve input on its own clock and lend its data for this tick.
-    pub(super) fn run_menu(
+    /// The caller collects scene orders only after every pass has yielded.
+    /// Behind an editor only the battle strip can translate its controller.
+    pub(super) fn external(
         &mut self,
-        raw: FieldInput,
+        input: FieldInput,
+        action: Option<Input>,
+        mut tick: Tick<'_>,
+    ) -> Result<Visit> {
+        requirements!("missing battle editor" => !tick.underlay || self.battle_child_active());
+        if (!tick.underlay && self.closed) || self.escape(input) {
+            tick.effects.closed = true;
+            return Ok(tick.effects);
+        }
+        self.transaction(tick, Step::Advance(input, action))
+    }
+
+    fn run_menu(
+        &mut self,
+        sample: &mut Tick<'_>,
         resolved: Option<Input>,
-        combat: Option<Combat<'_>>,
-        service: Option<ServiceView<'_>>,
     ) -> Result<Option<ServiceCue>> {
+        if sample.underlay {
+            sample.action = resolved.flatten();
+            let managed = self.scripts.stack[0].frame.managed;
+            let pass = if managed { Pass::Update } else { Pass::Inline };
+            let (_, cue) = self.resume(pass, sample)?;
+            if managed && !self.closed {
+                self.resume(Pass::Layout, sample)?;
+            }
+            return Ok(cue);
+        }
         self.prepare_scripts()?;
-        let mut sample = Sample {
-            combat,
-            service,
-            ..Default::default()
-        };
+        let raw = sample.input;
         if self.controlled() && self.busy && matches!(self.page(), Page::Monsters | Page::Figurines)
         {
             self.publish_layout(sample)?;
@@ -814,7 +888,6 @@ impl Menu {
         let navigation = raw.navigation();
         let held = navigation.map(|(held, _)| held);
         let mut repeat = self.repeat.clone();
-        sample.input = raw;
         sample.action = resolved.unwrap_or_else(|| {
             let directions = std::array::from_fn(|i| {
                 let (held, pressed) = navigation[i];
@@ -838,7 +911,7 @@ impl Menu {
         Ok(cue)
     }
 
-    fn run_frame(&mut self, sample: Sample<'_>) -> Result<Option<ServiceCue>> {
+    fn run_frame(&mut self, sample: &mut Tick<'_>) -> Result<Option<ServiceCue>> {
         let inline = (!self.controlled())
             .then(|| self.resume(Pass::Inline, sample))
             .transpose()?;
@@ -862,9 +935,11 @@ impl Menu {
         }
 
         let mut cue = None;
-        let mut handoffs = 0;
         if !self.busy {
-            while !self.closed && self.controlled() {
+            for handoffs in 1..=STACK_LIMIT {
+                if self.closed || !self.controlled() {
+                    break;
+                }
                 let id = self.script_instance();
                 let (transition, sound) = self.resume(Pass::Update, sample)?;
                 let handoff = matches!(transition, Transition::Back { handoff: true, .. });
@@ -874,18 +949,15 @@ impl Menu {
                 }
                 ensure!(id != self.script_instance(), "invalid page handoff");
                 self.prime_stack(sample)?;
-                handoffs += 1;
                 ensure!(handoffs < STACK_LIMIT, "too many menu handoffs in a tick");
             }
         }
         self.clamp_party_view();
         if !self.returned_to_strip() {
-            if self.controlled() {
-                if !self.closed || self.page() == Page::Main {
-                    self.publish_layout(sample)?;
-                }
-            } else if !self.closed {
-                cue = cue.or(self.prime_stack(sample)?);
+            match self.controlled() {
+                true if !self.closed || self.page() == Page::Main => self.publish_layout(sample)?,
+                false if !self.closed => cue = cue.or(self.prime_stack(sample)?),
+                _ => {}
             }
         }
         Ok(cue)
@@ -901,26 +973,7 @@ impl Menu {
             .pending
             .take()
             .context("no pending destination")?;
-        // System can itself be the root of an event call. Resolve the
-        // handoff before removing the only VM that can report its failure.
-        let key = Key::new(page.screen())?;
-        let vm = self.child_controller(&key, Caller::Engine, None)?;
-        let mut editor = None;
-        if self.page() == Page::Character {
-            self.back(Page::Main);
-        } else if self.page() == Page::System && self.scripts.has_waiter() {
-            editor = self.scripts.current_mut().editor.take();
-            self.pop_screen();
-        }
-        self.mount_child(key, Some(page), vm);
-        self.scripts.current_mut().editor = editor;
-        self.begin_opening();
-        if matches!(page, Page::Slots(_)) {
-            self.slot_consent = None;
-            if self.slots.is_none() {
-                self.queue_file(crate::menu::Command::ReadSlots);
-            }
-        }
+        self.visit(Key::new(page.screen())?, Entry::Pending(page), None, None)?;
         Ok(())
     }
 
@@ -939,16 +992,6 @@ impl Menu {
             Transition::Visit(key, entry, request) => {
                 return self.visit(key, entry, request.as_ref(), cue);
             }
-            Transition::Show(key, admission) => {
-                // Items and Status validate the target before the closing slide.
-                let rename =
-                    (admission == Some(Page::Rename)).then(|| take(&mut self.drafts_mut().rename));
-                self.push_screen(key, admission)?;
-                if let Some(rename) = rename {
-                    self.drafts_mut().rename = rename;
-                }
-                self.begin_opening();
-            }
             Transition::Back {
                 fallback, arrival, ..
             } => {
@@ -965,29 +1008,29 @@ impl Menu {
     }
 
     fn complete_unavailable(&mut self) -> Result<()> {
-        let caller = self.scripts.current_mut();
-        let vm = caller.vm.as_mut().context("missing typed screen caller")?;
+        let Controller::Push(vm, _) = &mut self.scripts.current_mut().controller else {
+            bail!("missing typed screen caller");
+        };
         vm.complete_screen(&editor::UNAVAILABLE)?;
         Ok(())
     }
 
     pub(in crate::menu) fn refresh_layout(&mut self) -> Result<()> {
         if self.controlled() && !self.closed {
-            self.transaction(|menu| menu.publish_layout(Default::default()))?;
+            self.transaction(Tick::default(), Step::Layout)?;
         }
         Ok(())
     }
 
-    fn publish_layout(&mut self, sample: Sample<'_>) -> Result<()> {
+    fn publish_layout(&mut self, sample: &mut Tick<'_>) -> Result<()> {
         // An update suspended on ui::push still has to finish. Its last
         // complete frame stays visible until the next input tick.
-        if self.scripts.current().resume.expects_reply() {
+        if self.scripts.current().controller.expects_reply() {
             return Ok(());
         }
         let (transition, _) = self.resume(Pass::Layout, sample)?;
-        ensure!(
-            matches!(transition, Transition::Stay) && self.controlled(),
-            "a page layout must yield with ui::next_tick()"
+        requirements!("a page layout must yield with ui::next_tick()" =>
+            matches!(transition, Transition::Stay), self.controlled()
         );
         Ok(())
     }
@@ -1010,25 +1053,17 @@ impl Menu {
     /// Publish an initial frame with neutral input, without advancing the
     /// scene controller or letting one Confirm affect two screens.
     pub fn prime(&mut self) -> Result<Option<i16>> {
-        self.prime_with_service(None)
+        self.prime_with(Tick::default())
     }
 
-    pub(super) fn prime_with_service(
-        &mut self,
-        service: Option<ServiceView<'_>>,
-    ) -> Result<Option<i16>> {
-        self.transaction(|menu| {
-            menu.prime_stack(Sample {
-                service,
-                ..Default::default()
-            })
-        })
-        .map(|cue| cue.map(ServiceCue::raw))
+    pub(super) fn prime_with(&mut self, tick: Tick<'_>) -> Result<Option<i16>> {
+        let result = self.transaction(tick, Step::Prime)?;
+        Ok(result.raw_cue())
     }
 
-    fn prime_stack(&mut self, sample: Sample<'_>) -> Result<Option<ServiceCue>> {
+    fn prime_stack(&mut self, sample: &mut Tick<'_>) -> Result<Option<ServiceCue>> {
         let mut cue = None;
-        while !self.closed && self.scripts.current().resume == Resume::Start {
+        while !self.closed && self.scripts.current().controller.fresh() {
             // The battle owner lends the roster and combat context together.
             // A linked screen may query either during its very first layout.
             if self.scripts.strip()
@@ -1047,45 +1082,33 @@ impl Menu {
     fn resume(
         &mut self,
         pass: Pass,
-        sample: Sample<'_>,
+        sample: &mut Tick<'_>,
     ) -> Result<(Transition, Option<ServiceCue>)> {
-        let depth = self
-            .scripts
-            .stack
-            .len()
-            .checked_sub(1)
-            .context("missing active screen")?;
-        self.resume_at(depth, pass, sample)
-    }
-
-    fn resume_at(
-        &mut self,
-        depth: usize,
-        pass: Pass,
-        sample: Sample<'_>,
-    ) -> Result<(Transition, Option<ServiceCue>)> {
-        let active = depth + 1 == self.scripts.stack.len();
+        let active = !sample.underlay;
+        let count = self.scripts.stack.len();
+        ensure!(count > 0, "missing active screen");
+        let depth = if active { count - 1 } else { 0 };
         let instance = &mut self.scripts.stack[depth];
         let key = instance.key.clone();
         let catalog = self.scripts.catalog.clone().unwrap();
-        let program = catalog.program(&key)?;
-        let vm = match instance.vm.take() {
-            Some(vm) => vm,
-            None => catalog.start_controller(&key, Caller::Engine, None)?,
-        };
+        let screen = catalog.screen(&key)?;
         // Inline entry may consume the edge. A neutral prime or layout must not.
         let (input, action) = match pass {
             Pass::Start | Pass::Layout => Default::default(),
             _ => (sample.input, sample.action),
         };
-        let resume = &instance.resume;
-        let pass = if *resume == Resume::Start {
+        let controller = take(&mut instance.controller);
+        let pass = if controller.fresh() {
             Pass::Start
         } else {
             pass
         };
-        let managed = pass == Pass::Update && resume.expects_reply() && instance.frame.managed;
-        let complete = matches!(resume, Resume::NextTick | Resume::Open(_));
+        let managed = pass == Pass::Update && controller.expects_reply() && instance.frame.managed;
+        let (vm, complete) = match controller {
+            Controller::Lazy => (screen.start_controller(&key, Caller::Engine, None)?, false),
+            Controller::Prepared(vm) | Controller::Push(vm, _) => (vm, false),
+            Controller::Tick(vm) | Controller::Open(vm, _) => (vm, true),
+        };
         if self.notice.is_some() && self.popup_notice != self.notice {
             self.popup_notice.clone_from(&self.notice);
         }
@@ -1094,6 +1117,8 @@ impl Menu {
             ui.instance.clone_from(&instance.locals);
         }
         Host {
+            before: &mut sample.before,
+            effects: &mut sample.effects,
             access: instance.admission,
             entering: active && instance.opening != Opening::Idle && pass != Pass::Update,
             frame: Frame {
@@ -1107,7 +1132,7 @@ impl Menu {
             menu: self,
             catalog: &catalog,
             key: &key,
-            program,
+            screen,
             pass,
             root: depth == 0,
             combat: sample.combat,
@@ -1140,8 +1165,7 @@ impl Menu {
         }
         let parent = &mut self.scripts.stack[depth - 1];
         // Complete the caller inside the child transaction. It runs on its own next tick.
-        if parent.resume.expects_reply() {
-            let caller = parent.vm.as_mut().context("missing screen caller")?;
+        if let Controller::Push(caller, _) = &mut parent.controller {
             match reply {
                 Some(values) => caller.complete_screen(&values)?,
                 None => caller.complete(Some(result), memory)?,
@@ -1161,18 +1185,13 @@ impl Host<'_> {
         let outcome = vm
             .run(self, memory, INSTRUCTION_LIMIT)
             .map_err(|error| anyhow::anyhow!("{error} at {:?}", vm.source_trace(error.pc)))?;
-        ensure!(
-            !matches!(self.pass, Pass::Update | Pass::Layout) || self.frame.managed,
-            "controller omitted page::begin()"
-        );
-        ensure!(
-            !self.panel && self.scene.is_none() && self.clip_depth == 0,
-            "unfinished draw scope"
-        );
-        ensure!(
-            self.frame.panel.is_none() || self.frame.themed(),
-            "a party panel requires a stock background"
-        );
+        requirements! {
+            "controller omitted page::begin()" =>
+                !matches!(self.pass, Pass::Update | Pass::Layout) || self.frame.managed;
+            "unfinished draw scope" => !self.panel, self.scene.is_none(), self.clip_depth == 0;
+            "a party panel requires a stock background" =>
+                self.frame.panel.is_none() || self.frame.themed();
+        }
         Ok(outcome.event)
     }
 
@@ -1188,28 +1207,23 @@ impl Host<'_> {
         let event = self
             .execute(&mut vm, &mut memory, complete)
             .with_context(|| format!("menu {}", self.key))?;
-        let typed = catalog::interface(self.program).is_some();
+        let typed = catalog::interface(&self.screen.program).is_some();
         let menu = self.menu;
         let instance = &mut menu.scripts.stack[depth];
-        if active {
-            if self.pass != Pass::Update {
-                instance.opening = Opening::Idle;
-            }
-        } else {
-            instance.locals.clone_from(&self.frame.ui.instance);
-        }
-        instance.result = self.result;
-        // A battle strip and its editor borrow shared scopes but keep separate local state.
+        // The battle strip and its editor share all but their local slots.
         let mut ui = self.frame.ui.clone();
         if !active {
+            instance.locals = ui.instance;
             ui.instance = take(&mut menu.ui.instance);
+        } else if self.pass != Pass::Update {
+            instance.opening = Opening::Idle;
         }
+        instance.result = self.result;
         menu.ui = ui;
         let mut transition = self.transition;
         if event == RunEvent::Halted {
-            ensure!(
-                matches!(transition, Transition::Stay | Transition::Leave),
-                "cannot navigate while returning"
+            requirements!("cannot navigate while returning" =>
+                matches!(transition, Transition::Stay | Transition::Leave)
             );
             transition = match instance.admission {
                 // Automatic commands preserve the header's slide and return
@@ -1231,21 +1245,16 @@ impl Host<'_> {
         }
         // A save belongs to the issuing browser, even on a handoff.
         let key = self.key;
-        ensure!(
-            !menu.busy || matches!(transition, Transition::Stay),
-            "cannot leave {key} with a pending operation"
+        requirements!("cannot leave {key} with a pending operation" =>
+            !menu.busy || matches!(transition, Transition::Stay)
         );
-        if matches!(transition, Transition::Visit(..) | Transition::Show(..)) {
-            ensure!(active, "cannot navigate during a battle editor");
-            ensure!(
-                menu.scripts.pending.is_none(),
-                "destination already committed"
-            );
-            let battle = menu.scripts.battle.as_ref();
-            ensure!(
-                battle.is_none_or(|s| s.submission.is_none()),
-                "cannot open a child and submit a battle order together"
-            );
+        if matches!(transition, Transition::Visit(..)) {
+            requirements! {
+                "cannot navigate during a battle editor" => active;
+                "destination already committed" => menu.scripts.pending.is_none();
+                "cannot open a child and submit a battle order together" =>
+                    self.effects.battle.is_none();
+            }
         }
         if matches!(transition, Transition::Leave) {
             let forwarded = instance
@@ -1261,15 +1270,13 @@ impl Host<'_> {
             };
             menu.leave(depth, reply, self.result, &mut memory)?;
         } else {
-            instance.vm = Some(vm);
-            instance.resume = match &transition {
-                Transition::Visit(key, Entry::Push, _) => Resume::Push(key.clone()),
-                Transition::Visit(key, ..) => Resume::Open(key.clone()),
-                _ => Resume::NextTick,
+            instance.controller = match &transition {
+                Transition::Visit(key, Entry::Push, _) => Controller::Push(vm, key.clone()),
+                _ => Controller::Tick(vm),
             };
             // Keep the last complete frame on a mid-update or inline push.
             if self.pass != Pass::Update
-                && !(self.pass == Pass::Inline && instance.resume.expects_reply())
+                && !(self.pass == Pass::Inline && instance.controller.expects_reply())
             {
                 instance.frame = self.frame;
             }
@@ -1278,52 +1285,7 @@ impl Host<'_> {
     }
 }
 
-#[derive(Default)]
-pub(crate) struct EditorVisit {
-    pub cue: Option<ServiceCue>,
-    pub closed: bool,
-    pub changed: bool,
-    pub service: Option<Service>,
-    pub edit: Option<crate::menu::techniques::Edit>,
-}
-
 impl Menu {
-    // An editor owns the page and the clock. The root may translate its
-    // input, but may neither navigate the editor nor consume its VM reply.
-    pub(super) fn battle_command_input(
-        &mut self,
-        raw: FieldInput,
-        action: Input,
-    ) -> Result<ExternalStep> {
-        ensure!(self.scripts.stack.len() >= 2, "missing battle editor");
-        if self.escape(raw) {
-            return Ok(ExternalStep {
-                cue: None,
-                closed: true,
-            });
-        }
-        self.transaction(|menu| {
-            let managed = menu.scripts.stack[0].frame.managed;
-            let pass = if managed { Pass::Update } else { Pass::Inline };
-            let (_, cue) = menu.resume_at(
-                0,
-                pass,
-                Sample {
-                    input: raw,
-                    action,
-                    ..Default::default()
-                },
-            )?;
-            if managed && !menu.closed {
-                menu.resume_at(0, Pass::Layout, Default::default())?;
-            }
-            Ok(ExternalStep {
-                cue: cue.map(ServiceCue::raw),
-                closed: menu.closed,
-            })
-        })
-    }
-
     /// Lend the live roster to the script without constructing a field save.
     /// Successful layout returns the edited draft. Combat applies any live
     /// effects before publishing it to the persistent party.
@@ -1332,33 +1294,23 @@ impl Menu {
         party: &mut Option<Box<Party>>,
         input: Option<(FieldInput, Input)>,
         combat: Option<Combat<'_>>,
-    ) -> Result<EditorVisit> {
+    ) -> Result<Visit> {
         ensure!(party.is_some(), "missing battle menu party");
         self.scripts.draft = party.take();
-        self.scripts.edited_service = None;
         self.party_changed = false;
-        let result = self.transaction(|menu| {
-            if menu.closed {
-                Ok(None)
-            } else if let Some((raw, action)) = input {
-                menu.run_menu(raw, Some(action), combat, None)
-            } else {
-                menu.prime_stack(Sample {
-                    combat,
-                    ..Default::default()
-                })
-            }
-        });
-        let edit = self.scripts.edit.take();
-        let changed = self.party_changed;
+        let tick = Tick {
+            combat,
+            ..Default::default()
+        };
+        let step = match input {
+            Some((raw, action)) if !self.closed => Step::Advance(raw, Some(action)),
+            _ => Step::Prime,
+        };
+        let result = self.transaction(tick, step);
         *party = self.scripts.draft.take();
-        let cue = result.with_context(|| format!("battle editor {}", self.page().screen()))?;
-        Ok(EditorVisit {
-            cue,
-            closed: self.closed || (self.scripts.battle.is_some() && !self.battle_child_active()),
-            service: self.scripts.edited_service.take(),
-            changed,
-            edit,
-        })
+        let mut visit =
+            result.with_context(|| format!("battle editor {}", self.page().screen()))?;
+        visit.closed |= self.scripts.battle.is_some() && !self.battle_child_active();
+        Ok(visit)
     }
 }

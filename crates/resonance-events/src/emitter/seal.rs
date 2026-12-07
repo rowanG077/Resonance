@@ -1,5 +1,5 @@
 //! Seal layers finish independently after their source stops emitting.
-use super::{Source, Visit};
+use super::{ParticleRandom, Source, Visit};
 use crate::{
     effect::{BillboardEffect, Fade, SEAL_SPARK_SPRITE, STAR_SPRITE},
     world::random,
@@ -12,15 +12,11 @@ const PULSE_INTERVAL: u32 = 5;
 const GLOW_GROWTH: f32 = 10.;
 const WHITE_PALETTE: u16 = 33;
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum Phase {
-    #[default]
-    Idle,
-    Release,
-    Pulsing,
-    Collapse,
-    Done,
-}
+const IDLE: u8 = 0;
+const RELEASE: u8 = 1;
+const PULSING: u8 = 2;
+const COLLAPSE: u8 = 3;
+pub(super) const DONE: u8 = 4;
 
 parameters! {
     Seal {
@@ -30,17 +26,13 @@ parameters! {
         3 => spark_lifetime: u32 => NONNEGATIVE,
         4 => spark_speed: f32,
     }
-    state {
-        phase: Phase,
-    }
 }
 
 impl Seal {
-    pub fn emit(&mut self, Visit { src, rng, out }: Visit<'_>) {
-        use Phase::*;
-        let (size, lifetime, alpha, growth, fade) = match self.phase {
-            Idle => {
-                let size = self.size + (random(rng) & 15) as f32;
+    pub fn emit(&mut self, Visit { src, rng, out }: Visit<'_, '_>, phase: &mut u8) {
+        let (size, lifetime, alpha, growth, fade) = match *phase {
+            IDLE => {
+                let size = self.size + rng.sample(16);
                 out.push(src.glow(self.palette, 5, size, 143, 0.));
                 let pulse = self.size + 30. + (src.clock as f32).to_radians().sin() * 20.;
                 out.push(src.glow(self.palette + 3, 2, pulse, 32, 0.));
@@ -56,11 +48,11 @@ impl Seal {
                 }
                 return;
             }
-            Release => (self.size, 181, 200, GLOW_GROWTH, Fade::Linear(-2.)),
-            Pulsing if src.clock.is_multiple_of(PULSE_INTERVAL) => {
+            RELEASE => (self.size, 181, 200, GLOW_GROWTH, Fade::Linear(-2.)),
+            PULSING if src.clock.is_multiple_of(PULSE_INTERVAL) => {
                 (self.size, 31, 100, GLOW_GROWTH, Fade::tail(30))
             }
-            Collapse => (self.size * 5., 301, 150, -3., Fade::Linear(0.)),
+            COLLAPSE => (self.size * 5., 301, 150, -3., Fade::Linear(0.)),
             _ => return,
         };
         for color in [WHITE_PALETTE, self.palette] {
@@ -71,11 +63,11 @@ impl Seal {
             glow.fade = fade;
             out.push(glow);
         }
-        if matches!(self.phase, Release) {
+        if *phase == RELEASE {
             self.burst(Visit { src, rng, out }, true);
-            self.phase = Pulsing;
-        } else if matches!(self.phase, Collapse) {
-            self.phase = Done;
+            *phase = PULSING;
+        } else if *phase == COLLAPSE {
+            *phase = DONE;
         }
     }
 
@@ -87,8 +79,8 @@ impl Seal {
         rng: &mut u32,
     ) -> (BillboardEffect, [f32; 3]) {
         let color = 65 + (random(rng) & 31) as u16;
-        let spin = super::signed(rng, 3.);
-        let direction = super::random_rotation([1.; 3], rng);
+        let spin = rng.signed(3.);
+        let direction = rng.tumble([1.; 3]);
         let mut p = src.particle(color, lifetime + 1);
         p.recipe = sprite;
         p.size = [self.spark_size; 2];
@@ -97,7 +89,7 @@ impl Seal {
         (p, direction)
     }
 
-    fn burst(&self, Visit { src, rng, out }: Visit<'_>, release: bool) {
+    fn burst(&self, Visit { src, rng, out }: Visit<'_, '_>, release: bool) {
         for _ in 0..if release { RELEASE_SPARKS } else { IDLE_SPARKS } {
             let sprite = if random(rng).is_multiple_of(2) {
                 SEAL_SPARK_SPRITE
@@ -110,7 +102,7 @@ impl Seal {
                 if release { self.spark_lifetime } else { 30 },
                 rng,
             );
-            let distance = super::stream::spread(rng, (self.size / 2.) as u32) as f32;
+            let distance = rng.spread((self.size / 2.) as u32) as f32;
             for (position, direction) in p.position.iter_mut().zip(direction) {
                 *position += direction * distance;
             }

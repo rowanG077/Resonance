@@ -8,22 +8,59 @@ pub fn frames_from_millis(milliseconds: u64) -> Result<u64> {
         .div_ceil(1000))
 }
 
-/// Integer control interpolation with an exact endpoint and no accumulated rounding.
-pub struct Ramp {
-    initial: i32,
-    target: i32,
-    elapsed: u64,
-    duration: u64,
+/// A closed range excludes infinities and NaN as well as out-of-range levels.
+pub(crate) fn normalized(gain: f32) -> bool {
+    (0.0..=1.0).contains(&gain)
 }
 
-impl Ramp {
-    pub fn new(initial: i32, target: i32, duration_frames: u64) -> Self {
+/// Interpolate an admitted 16.16 position, holding the table's last endpoint.
+pub(crate) fn table_gain<T: Copy + Into<i32>>(table: &[T], position: u32) -> i32 {
+    let index = (position >> 16) as usize;
+    let current = table[index].into();
+    let next = table[(index + 1).min(table.len() - 1)].into();
+    (current << 16) + (position & 65535) as i32 * (next - current)
+}
+
+fn check_endpoints(initial: f32, target: f32) -> Result<()> {
+    ensure!(
+        normalized(initial) && normalized(target),
+        "invalid group volume"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+pub struct Linear<T> {
+    initial: T,
+    target: T,
+    elapsed: u64,
+    pub(crate) duration: u64,
+}
+
+impl<T> Linear<T> {
+    fn between(initial: T, target: T, duration: u64) -> Self {
         Self {
             initial,
             target,
             elapsed: 0,
-            duration: duration_frames,
+            duration,
         }
+    }
+    pub fn advance(&mut self, frames: u64) {
+        self.elapsed = self.elapsed.saturating_add(frames).min(self.duration);
+    }
+    pub fn finished(&self) -> bool {
+        self.elapsed >= self.duration
+    }
+}
+
+/// Integer control interpolation with an exact endpoint and no accumulated rounding.
+pub type Ramp = Linear<i32>;
+pub type Fade = Linear<f32>;
+
+impl Ramp {
+    pub fn new(initial: i32, target: i32, duration_frames: u64) -> Self {
+        Self::between(initial, target, duration_frames)
     }
 
     pub fn value(&self) -> i32 {
@@ -34,42 +71,15 @@ impl Ramp {
             + (i128::from(self.target) - i128::from(self.initial)) * i128::from(self.elapsed)
                 / i128::from(self.duration)) as i32
     }
-
-    pub fn advance(&mut self, frames: u64) {
-        self.elapsed = self.elapsed.saturating_add(frames).min(self.duration);
-    }
-
-    pub fn finished(&self) -> bool {
-        self.elapsed >= self.duration
-    }
 }
-
-#[derive(Clone, Copy)]
-pub struct Fade {
-    initial: f32,
-    target: f32,
-    elapsed: u64,
-    duration: u64,
-}
-
 impl Fade {
     pub fn new(initial: f32, target: f32, duration_ms: u64) -> Result<Self> {
         Self::from_frames(initial, target, frames_from_millis(duration_ms)?)
     }
 
     pub fn from_frames(initial: f32, target: f32, duration: u64) -> Result<Self> {
-        ensure!(
-            [initial, target]
-                .into_iter()
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(&v)),
-            "invalid group volume"
-        );
-        Ok(Self {
-            initial,
-            target,
-            elapsed: 0,
-            duration,
-        })
+        check_endpoints(initial, target)?;
+        Ok(Self::between(initial, target, duration))
     }
 
     pub fn value(&self) -> f32 {
@@ -94,10 +104,6 @@ impl Fade {
         (f64::from(self.initial) + (f64::from(self.target) - f64::from(self.initial)) * progress)
             as f32
     }
-
-    pub fn advance(&mut self, frames: u64) {
-        self.elapsed = self.elapsed.saturating_add(frames).min(self.duration);
-    }
 }
 
 /// Native title sessions and diagnostic previews fade their final mixed output.
@@ -120,21 +126,17 @@ impl ControlFade {
     }
 
     pub fn new(initial: f32, target: f32, duration_ms: u16) -> Result<Self> {
-        ensure!(
-            [initial, target]
-                .into_iter()
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(&v)),
-            "invalid group volume"
-        );
+        check_endpoints(initial, target)?;
+        let instant = duration_ms == 0;
         Ok(Self {
-            value: if duration_ms == 0 { target } else { initial },
+            value: if instant { target } else { initial },
             previous: initial,
             target,
-            progress: if duration_ms == 0 { 0.0 } else { 1.0 },
-            step: if duration_ms == 0 {
-                0.0
+            progress: if instant { 0. } else { 1. },
+            step: if instant {
+                0.
             } else {
-                1280.0 / (f32::from(duration_ms) * 256.0)
+                1280. / (f32::from(duration_ms) * 256.)
             },
         })
     }
@@ -175,6 +177,11 @@ impl Startup {
             master.advance_block();
         }
         Ok(Self { master, sequence })
+    }
+
+    /// The cue bus follows the master without the sequence fade.
+    pub fn master(&self) -> f32 {
+        self.master.value()
     }
 
     pub fn value_at(&mut self, frame: u64) -> f32 {

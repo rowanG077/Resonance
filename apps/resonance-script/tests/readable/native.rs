@@ -1,113 +1,86 @@
 use crate::*;
 
-fn compact_source(result: &Decompilation) -> String {
-    result
-        .source
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn check_field_actor_selectors(source: &str) {
-    assert_contains_all(
-        source,
-        &[
-            "actor_id: scenario::ActorSelector::Controlled",
-            "actor_id: scenario::ActorSelector::MainScenery",
-            "actor_id: scenario::ActorSelector::SecondScenery",
-            "actor_id: scenario::ActorSelector::ThirdScenery",
-            "actor_id: scenario::ActorSelector::FourthScenery",
-        ],
-    );
-}
-
-fn command_names(source: &str, prefix: &str, names: impl Iterator<Item = &'static str>) {
-    for name in names {
-        let expected = format!("{prefix}::{name}");
+fn command_names<T: symphonia_constants::KnownId>(source: &str, prefix: &str) {
+    for command in T::ALL {
+        let expected = format!("{prefix}::{}", command.name());
         assert!(source.contains(&expected), "missing {expected} in {source}");
+    }
+}
+
+impl Rendering {
+    fn compact_source(&self) -> String {
+        self.source.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+    fn check_field_actor_selectors(&self) {
+        self.prefixed(
+            "actor_id: scenario::ActorSelector::",
+            &[
+                "Controlled",
+                "MainScenery",
+                "SecondScenery",
+                "ThirdScenery",
+                "FourthScenery",
+            ],
+        );
     }
 }
 
 #[test]
 fn sealed_save_points_name_only_the_persisted_unlock_flag() {
-    let body = "native::create_sealed_save_point(s16(850), u16(491), s32(73), u16(850));
-        native::create_sealed_save_point(0, 0, 0, (849 + 1));
-        native::create_sealed_save_point(0, 0, 0, 9999);
-        result = 850;";
-
-    let result = render_body(Unspecified, body).shows(&[
-        "x: 850,",
-        "y: u16(491),",
-        "z: s32(73),",
-        "unlock_flag: u16(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked)",
-        "encoded(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked, 849 + 1)",
-        "unlock_flag: 9999",
-        "result = 850;",
-    ]);
-    let flags = result
-        .origin("create_sealed_save_point")
-        .collect::<Vec<_>>();
-    assert_eq!(flags.len(), 3);
-    assert!(
-        flags
-            .iter()
-            .all(|id| { id.domain == "story::StoryFlag" && id.parameter == "unlock_flag" })
+    let (_, result) = projections! {
+        Unspecified, "native::create_sealed_save_point({});", "result = 850;";
+        "s16(850), u16(491), s32(73), u16(850)" =>
+            "unlock_flag: u16(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked)";
+        "0, 0, 0, (849 + 1)" =>
+            "encoded(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked, 849 + 1)";
+        "0, 0, 0, 9999" => "unlock_flag: 9999";
+    };
+    assert_contains_all(
+        &result.source,
+        &["x: 850,", "y: u16(491),", "z: s32(73),", "result = 850;"],
     );
+    let flags = result.origin("create_sealed_save_point").map(|id| {
+        assert_eq!(id.domain, "story::StoryFlag");
+        assert_eq!(id.parameter, "unlock_flag");
+        (id.value, id.symbolic)
+    });
     assert_eq!(
-        flags
-            .iter()
-            .map(|id| (id.value, id.symbolic))
-            .collect::<Vec<_>>(),
+        flags.collect::<Vec<_>>(),
         [(850, true), (850, true), (9999, false)]
     );
 }
 
 #[test]
 fn battle_music_distinguishes_automatic_encodings_from_tracks_and_stop_controls() {
-    let mut body = String::new();
-    for music in [
-        "s16(-1)", "u16(0)", "s32(87)", "(86 + 1)", "-2", "32768", "65535", "30000",
-    ] {
-        body.push_str(&format!(
-            "result = native::start_battle(4, 13, 0, {music}, 0, 0, 0, 0, 0, 0, 0, 0);"
-        ));
-    }
-    body.push_str("result = -1; result = 0;");
-
-    render_body(Unspecified, &body)
-        .shows(&[
-            "music_id: s16(battle::BattleMusicSelection::Automatic)",
-            "music_id: u16(battle::BattleMusicSelection::AutomaticEncodedZero)",
-            "music_id: s32(music::MusicId::TheStruggleToSurvive)",
-            "encoded(music::MusicId::TheStruggleToSurvive, 86 + 1)",
-            "music_id: -2",
-            "music_id: 32768",
-            "music_id: 65535",
-            "music_id: 30000",
-            "result = -1;",
-            "result = 0;",
-        ])
+    let (_, result) = projections! {
+        Unspecified, "result = native::start_battle(4, 13, 0, {}, 0, 0, 0, 0, 0, 0, 0, 0);",
+        "result = -1; result = 0;";
+        "s16(-1)" => "music_id: s16(battle::BattleMusicSelection::Automatic)";
+        "u16(0)" => "music_id: u16(battle::BattleMusicSelection::AutomaticEncodedZero)";
+        "s32(87)" => "music_id: s32(music::MusicId::TheStruggleToSurvive)";
+        "(86 + 1)" => "encoded(music::MusicId::TheStruggleToSurvive, 86 + 1)";
+        "-2" => "music_id: -2";
+        "32768" => "music_id: 32768";
+        "65535" => "music_id: 65535";
+        "30000" => "music_id: 30000";
+    };
+    result
+        .shows(&["result = -1;", "result = 0;"])
         .omits(&["MusicControl::", "MusicId::Placeholder0"]);
 }
 
 #[test]
 fn trigger_query_kinds_use_record_types_and_supplied_names() {
-    let body = "result = native::trigger_exists(u16(1), 1302);
-        result = native::trigger_exists(s32(2), 1302);
-        result = native::trigger_exists(3, 1302);
-        result = native::trigger_exists(0, 1302);
-        result = native::trigger_exists(4, 1302); result = 3;";
-    let bytes = compile_body(body);
-    render(Unspecified, &bytes)
-        .shows(&[
-            "u16(scenario::TriggerKind::Touch)",
-            "s32(scenario::TriggerKind::Automatic)",
-            "kind: scenario::TriggerKind::Confirmed",
-            "kind: 0",
-            "kind: 4",
-            "result = 3;",
-        ])
-        .omits(&["EventKind::"]);
+    let (bytes, result) = projections! {
+        Unspecified, "result = native::trigger_exists({}, 1302);",
+        "result = 3;";
+        "u16(1)" => "u16(scenario::TriggerKind::Touch)";
+        "s32(2)" => "s32(scenario::TriggerKind::Automatic)";
+        "3" => "kind: scenario::TriggerKind::Confirmed";
+        "0" => "kind: 0";
+        "4" => "kind: 4";
+    };
+    result.shows(&["result = 3;"]).omits(&["EventKind::"]);
     let mut modules = ModuleEdits::default();
     modules
         .scenario(&bytes, &[("Confirmed = 3,", "ModConfirmed = 3,")])
@@ -120,28 +93,17 @@ fn trigger_query_kinds_use_record_types_and_supplied_names() {
 
 #[test]
 fn dialogue_timer_and_yellow_flags_preserve_masks_widths_and_custom_definitions() {
-    let body = "native::configure_dialogue(0, 1, -2, 4, 0, 0, 0, 0);
-        native::configure_dialogue(0, u16(512), -2, 4, 0, 0, 0, 0);
-        native::configure_dialogue(0, s32(513), -2, 4, 0, 0, 0, 0);
-        native::configure_dialogue(0, s32(8704), -2, 4, 0, 0, 0, 0);
-        result = 512;";
-    let bytes = compile_body(body);
-    let result = render(Unspecified, &bytes).shows(&[
-        "flags: scenario::DialogueFlag::TimedClose",
-        "flags: u16(scenario::DialogueFlag::Yellow)",
-        "s32(flags(scenario::DialogueFlag::TimedClose, scenario::DialogueFlag::Yellow))",
-        "result = 512;",
-    ]);
-    assert!(
-        result
-            .domain("scenario::DialogueFlag")
-            .any(|id| id.value == 8704 && id.partial_mask)
-    );
-    assert!(
-        result
-            .source
-            .contains("scenario::DialogueFlag::Yellow, 0x2000")
-    );
+    let (bytes, result) = projections! {
+        Unspecified, "native::configure_dialogue(0, {}, -2, 4, 0, 0, 0, 0);",
+        "result = 512;";
+        "1" => "flags: scenario::DialogueFlag::TimedClose";
+        "u16(512)" => "flags: u16(scenario::DialogueFlag::Yellow)";
+        "s32(513)" =>
+            "s32(flags(scenario::DialogueFlag::TimedClose, scenario::DialogueFlag::Yellow))";
+        "s32(8704)" => "scenario::DialogueFlag::Yellow, 0x2000";
+    };
+    result.has("result = 512;");
+    result.any(|id| id.domain == "scenario::DialogueFlag" && id.value == 8704 && id.partial_mask);
 
     let mut modules = ModuleEdits::default();
     let custom = modules
@@ -195,16 +157,12 @@ fn emitter_parameter_properties_preserve_slots_widths_and_supplied_names() {
         .shows(&["actor_id: 113, property: 123, value: 122", "result = 113;"]);
     for slot in 0..10 {
         let name = format!("scenario::ActorProperty::EmitterParameter{slot}");
-        assert!(result.source.contains(&format!("u16({name})")));
-        assert!(result.source.contains(&format!("s32({name})")));
+        result.has(&format!("u16({name})"));
+        result.has(&format!("s32({name})"));
     }
-    assert_eq!(
-        result
-            .domain("scenario::ActorProperty")
-            .filter(|id| id.symbolic)
-            .count(),
-        20
-    );
+    result.matching(20, |id| {
+        id.domain == "scenario::ActorProperty" && id.symbolic
+    });
 
     let mut modules = ModuleEdits::default();
     modules
@@ -231,7 +189,7 @@ fn treasure_save_flags_and_gald_encoding_keep_item_and_story_domains_separate() 
         native::set_event_bit(22);",
     )
     .replace("use std::story;", "use std::story; use std::treasure;");
-    let bytes = scenario::compile("loot", &text, definitions()).unwrap();
+    let bytes = assemble("loot", &text);
     let result = render(Field, &bytes).shows(&[
         "treasure::TreasureFlag::TrietRuins0219LemonGel",
         "items::ItemId::LemonGel",
@@ -239,12 +197,9 @@ fn treasure_save_flags_and_gald_encoding_keep_item_and_story_domains_separate() 
         "u16(treasure::TreasureRewardEncoding::GaldBase)",
         "story::StoryFlag::RheairdsAvailable",
     ]);
-    assert!(
-        result
-            .domain("treasure::TreasureRewardEncoding")
-            .any(|id| id.parameter == "reward_base")
-    );
-    assert!(!result.domain("items::ItemId").any(|id| id.value == 1024));
+    result
+        .any(|id| id.domain == "treasure::TreasureRewardEncoding" && id.parameter == "reward_base");
+    result.matching(0, |id| id.domain == "items::ItemId" && id.value == 1024);
 }
 
 #[test]
@@ -263,9 +218,9 @@ fn ordinary_spawn_domains_follow_the_field_emote_and_battle_branches() {
         "resource_id: 363",
         "speed_or_emote_duration: native::random_mod(",
     ]);
-    assert_eq!(field.identities.len(), 4);
+    field.total(4);
     field.occurrences("ActorSelector::Controlled", 1);
-    assert!(!field.source.contains("SorcerersRingStation"));
+    field.occurrences("SorcerersRingStation", 0);
 
     let mut partial_sources = ModuleEdits::default();
     partial_sources.remove_enums(
@@ -281,14 +236,10 @@ fn ordinary_spawn_domains_follow_the_field_emote_and_battle_branches() {
             "actor_id: 999999",
             "speed_or_emote_duration: native::random_mod(",
         ]);
-        assert!(
-            result
-                .ids()
-                .all(|id| id.domain == "characters::CharacterId")
-        );
+        result.all(|id| id.domain == "characters::CharacterId");
     }
     assert_diagnostic(
-        scenario::decompile_with_context(&bytes, &partial, Field),
+        scenario::decompile(&bytes, &partial, Field, ShiftJis),
         "missing std::scenario::ActorBehavior definitions",
     );
 }
@@ -319,15 +270,15 @@ fn model_node_queries_name_field_selectors_and_distinguish_names_from_body_parts
             "body_part: 56",
             "actor_id: characters::CharacterId::Colette",
         ]);
-        check_field_actor_selectors(&result.source);
-        assert_eq!(result.identities.len(), 13);
-        assert!(result.ids().any(|id| {
+        result.check_field_actor_selectors();
+        result.total(13);
+        result.any(|id| {
             id.native == "set_actor_node_visibility"
                 && id.parameter == "actor_id"
                 && id.domain == "scenario::ActorSelector"
                 && id.value == 999996
-        }));
-        assert!(result.ids().all(|id| id.parameter != "name_index"));
+        });
+        result.all(|id| id.parameter != "name_index");
         result.numeric(1);
     }
     for context in [Battle, Unspecified] {
@@ -362,17 +313,13 @@ fn attachment_queries_name_field_actors_and_preserve_battle_ignored_operands() {
             "actor_id: 1, bone_index: -1",
             "actor_id: 999999, bone_index: -1",
         ]);
-        check_field_actor_selectors(&result.source);
-        assert_eq!(result.identities.len(), 7);
-        assert!(
-            result
-                .ids()
-                .all(|id| id.parameter == "actor_id" && id.symbolic)
-        );
+        result.check_field_actor_selectors();
+        result.total(7);
+        result.all(|id| id.parameter == "actor_id" && id.symbolic);
     }
     for context in [Battle, Unspecified] {
         let result = render(context, &bytes).shows(&["actor_id: 999999, bone_index: 84"]);
-        assert!(result.identities.is_empty(), "{}", result.source);
+        result.total(0);
     }
 }
 
@@ -412,8 +359,8 @@ fn bone_rotation_and_scale_signatures_distinguish_axes_slots_and_duration() {
             "controller_slot: 8",
             "actor_id: characters::CharacterId::Raine",
         ]);
-        assert!(!result.ids().any(|id| id.parameter == "bone_index"));
-        assert_eq!(result.identities.len(), 8);
+        result.matching(0, |id| id.parameter == "bone_index");
+        result.total(8);
         result.numeric(1);
     }
     for context in [Battle, Unspecified] {
@@ -443,30 +390,32 @@ fn session_commands_type_only_consumed_toggle_values_and_keep_ignored_expression
     let bytes = compile_body(&body);
     for context in [Field, Unspecified] {
         let result = render(context, &bytes);
-        command_names(
+        command_names::<symphonia_constants::SessionCommand>(
             &result.source,
             "command: scenario::SessionCommand",
-            symphonia_constants::SessionCommand::ALL
-                .iter()
-                .map(|command| command.name()),
+        );
+        result.prefixed(
+            "value: ",
+            &[
+                "scenario::SessionToggle::Query",
+                "scenario::SessionToggle::Disabled",
+                "scenario::SessionToggle::Enabled",
+                "2",
+                "65535",
+                "native::random_mod(",
+                "u16(scenario::SessionToggle::Enabled)",
+            ],
         );
         assert_contains_all(
             &result.source,
             &[
-                "value: scenario::SessionToggle::Query",
-                "value: scenario::SessionToggle::Disabled",
-                "value: scenario::SessionToggle::Enabled",
-                "value: 2",
-                "value: 65535",
                 "command: 9, value: -1",
                 "command: memory::i32[0x0810], value: -1",
                 "command: scenario::SessionCommand::GameClearCount, value: 0",
-                "value: native::random_mod(",
                 "encoded(scenario::SessionCommand::LeaderLocked, 3 + 9)",
-                "value: u16(scenario::SessionToggle::Enabled)",
             ],
         );
-        assert_eq!(result.identities.len(), 72);
+        result.total(72);
         result.count("scenario::SessionToggle", 31);
         result.numeric(13);
     }
@@ -515,13 +464,11 @@ fn scenery_animation_domains_follow_each_handlers_layer_routing() {
             "flags: 64",
             "frame: 178",
         ]);
-        assert!(
-            !result
-                .ids()
-                .any(|id| id.native != "configure_scenery_animation"
-                    && id.parameter == "layer"
-                    && matches!(id.value, 4 | 999980 | 999997 | 999998))
-        );
+        result.matching(0, |id| {
+            id.native != "configure_scenery_animation"
+                && id.parameter == "layer"
+                && matches!(id.value, 4 | 999980 | 999997 | 999998)
+        });
         result.count("resources::FieldAnimationId", 3);
     }
     for context in [Battle, Unspecified] {
@@ -550,11 +497,11 @@ fn builtin_sphere_uses_optional_selected_names_and_explicit_scene_overrides() {
         *resources = resources.replace("Sphere = 24,", replacement);
         let result = render_with(Field, &bytes, &modules.definitions());
         if let Some(name) = expected {
-            assert!(result.source.contains(name));
+            result.has(name);
         } else {
-            assert!(!result.source.contains("BuiltinFieldModelId"));
+            result.occurrences("BuiltinFieldModelId", 0);
         }
-        assert!(result.source.contains("resource_id: 25"));
+        result.has("resource_id: 25");
     }
     let scene_enum = "\npub enum Field0373ModelId { CustomMarker = 24, }\n";
     let marker = "resources::Field0373ModelId::CustomMarker";
@@ -602,13 +549,15 @@ fn ring_station_source_names_only_the_model_and_keeps_the_skipped_expression() {
             "resource_id: resources::BuiltinFieldModelId::Sphere",
             "resource_id: -1",
         ]);
-        assert_eq!(result.identities.len(), 4);
-        assert!(result.ids().all(|id| id.native == "create_ring_station"
-            && id.parameter == "resource_id"
-            && matches!(
-                id.domain.as_str(),
-                "resources::FieldModelId" | "resources::BuiltinFieldModelId"
-            )));
+        result.total(4);
+        result.all(|id| {
+            id.native == "create_ring_station"
+                && id.parameter == "resource_id"
+                && matches!(
+                    id.domain.as_str(),
+                    "resources::FieldModelId" | "resources::BuiltinFieldModelId"
+                )
+        });
         assert_eq!(
             result
                 .ids()
@@ -627,11 +576,7 @@ fn void_natives_are_only_valid_as_statements() {
         "native::enable_mapped_input() + 1;",
         "native::despawn_actor(native::enable_mapped_input());",
     ] {
-        let error = scenario::compile("void-call", &source(body), definitions()).unwrap_err();
-        assert!(
-            error.to_string().contains("does not return a value"),
-            "{error}"
-        );
+        reject_body("void-call", body, "does not return a value");
     }
 }
 
@@ -644,10 +589,7 @@ fn sound_argument_aliases_do_not_reorder_or_escape_their_native_signature() {
         "native::set_actor_ambient_sound(actor_id: 400, sound_id: 30, channel: 127, radius: 800);",
         "native::play_sound(sound_id: 30, raw_velocity: 0, channel: 90, note: 0, note: 1);",
     ] {
-        let error = scenario::compile("bad-sound-label", &source(body), definitions())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("unexpected parameter"), "{body}\n{error}");
+        reject_body("bad-sound-label", body, "unexpected parameter");
     }
 }
 
@@ -659,19 +601,12 @@ fn location_caption_overlay_key_is_named_only_at_its_field_constructor() {
     for context in [Field, FieldScene(29), Battle, World, Skit, Unspecified] {
         let result = render(context, &bytes);
         let named = matches!(context, Field | FieldScene(_));
-        assert_eq!(
-            result
-                .source
-                .matches("scenario::OverlayActorId::LocationCaption")
-                .count(),
-            if named { 2 } else { 0 }
+        result.occurrences(
+            "scenario::OverlayActorId::LocationCaption",
+            if named { 2 } else { 0 },
         );
         if named {
-            assert!(
-                result
-                    .source
-                    .contains("encoded(scenario::OverlayActorId::LocationCaption, 1000000 - 11)")
-            );
+            result.has("encoded(scenario::OverlayActorId::LocationCaption, 1000000 - 11)");
         }
         assert_contains_all(
             &result.source,
@@ -687,43 +622,40 @@ fn location_caption_overlay_key_is_named_only_at_its_field_constructor() {
 
 #[test]
 fn automatic_animation_keeps_ignored_flags_numeric_and_preserves_their_encodings() {
+    let ignored = [
+        "u16(8)",
+        "s32(60)",
+        "s16(16)",
+        "20",
+        "(4 + 16)",
+        "1",
+        "0",
+        "-1",
+        "(memory::i32[0x0814] += 1)",
+    ];
     let mut body = String::new();
-    for flags in [
-        "u16(8)", "s32(60)", "s16(16)", "20", "(4 + 16)", "1", "0", "-1",
-    ] {
+    for flags in ignored {
         body.push_str(&format!(
             "native::configure_actor_animation(1, 0, 0, 0, {flags});"
         ));
     }
     body.push_str(
-        "native::configure_actor_animation(1, 0, 0, 0, (memory::i32[0x0814] += 1));
-        native::configure_actor_animation(1, -1, 12, 0, 8);
+        "native::configure_actor_animation(1, -1, 12, 0, 8);
         native::configure_actor_animation(1, memory::i32[0x0810], 12, 0, 8);",
     );
-
     let bytes = compile_body(&body);
     for context in [Field, FieldScene(13), World, Skit, Unspecified] {
         let result = render(context, &bytes);
         result.count("scenario::AnimationFlag", 2);
         result.occurrences("AnimationFlag::Once", 2);
-        assert_contains_all(
-            &result.source,
-            &[
-                "flags: u16(8)",
-                "flags: s32(60)",
-                "flags: s16(16)",
-                "flags: 20",
-                "flags: 4 + 16",
-                "flags: 1",
-                "flags: 0",
-                "flags: -1",
-                "flags: memory::i32[0x0814] += 1",
-            ],
-        );
-        assert_eq!(
-            result.source.contains("AnimationSource::Automatic"),
-            context != Unspecified
-        );
+        for flags in ignored {
+            let bare = flags
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .unwrap_or(flags);
+            result.has(&format!("flags: {bare}"));
+        }
+        result.contains("AnimationSource::Automatic", context != Unspecified);
     }
     // Battle resource0 resolves a resource directly. Its flags are consumed.
     let battle = render(Battle, &bytes)
@@ -743,32 +675,33 @@ fn model_animation_slots_require_the_current_model_selector() {
         native::configure_actor_animation(1, -2, 12, 0, 8);";
 
     let bytes = compile_body(body);
-    for (context, count) in [
-        (Field, 3),
-        (FieldScene(13), 3),
-        (Battle, 0),
-        (World, 0),
-        (Skit, 0),
-        (Unspecified, 0),
-    ] {
+    for context in [Field, FieldScene(13), Battle, World, Skit, Unspecified] {
+        let count = if matches!(context, Field | FieldScene(_)) {
+            3
+        } else {
+            0
+        };
         let result = render(context, &bytes);
         result.count("scenario::AnimationSlot", count);
-        assert_eq!(
-            result.source.contains("AnimationSource::Automatic"),
-            !matches!(context, Battle | Unspecified)
+        result.contains(
+            "AnimationSource::Automatic",
+            !matches!(context, Battle | Unspecified),
         );
         if count != 0 {
+            result.prefixed(
+                "resource_index: ",
+                &[
+                    "u16(scenario::AnimationSlot::Idle)",
+                    "s16(scenario::AnimationSlot::Default)",
+                    "u16(12)",
+                    "s32(12)",
+                    "s16(12)",
+                    "12",
+                ],
+            );
             assert_contains_all(
                 &result.source,
-                &[
-                    "resource_index: u16(scenario::AnimationSlot::Idle)",
-                    "resource_index: s16(scenario::AnimationSlot::Default)",
-                    "encoded(scenario::AnimationSlot::Idle, 8 + 4)",
-                    "resource_index: u16(12)",
-                    "resource_index: s32(12)",
-                    "resource_index: s16(12)",
-                    "resource_index: 12",
-                ],
+                &["encoded(scenario::AnimationSlot::Idle, 8 + 4)"],
             );
         }
     }
@@ -819,23 +752,20 @@ fn operand_context_distinguishes_resources_grid_coordinates_and_update_sentinels
             "skill: scenario::ExGemUpdate",
             "skill: characters::ExSkillId",
         ]);
-    assert!(!result.ids().any(|id| id.value == 201));
-    assert!(!result.ids().any(|id| id.native == "configure_dialogue"
-        && id.parameter == "actor_id"
-        && id.domain != "scenario::DialogueGrid"));
-    assert_eq!(
-        result
-            .domain("scenario::AnimationSlot")
-            .filter(|id| id.value == 0)
-            .count(),
-        1
-    );
+    result.matching(0, |id| id.value == 201);
+    result.matching(0, |id| {
+        id.native == "configure_dialogue"
+            && id.parameter == "actor_id"
+            && id.domain != "scenario::DialogueGrid"
+    });
+    result.matching(1, |id| {
+        id.domain == "scenario::AnimationSlot" && id.value == 0
+    });
 }
 
 #[test]
 fn world_transfers_name_landmarks_without_retyping_field_coordinates() {
-    let result = render_body(
-        Unspecified,
+    let result = render_plain(
         "native::change_field(3000, s32(2), 0, 0, 2);
         native::change_field((3000 + 1), (260 + 7), 0, 0, 2);
         native::change_field(5, 2, 0, 0, 2);
@@ -859,21 +789,9 @@ fn world_transfers_name_landmarks_without_retyping_field_coordinates() {
             ("play_world_cinematic", 3000, true)
         ]
     );
-    assert!(
-        result
-            .source
-            .contains("s32(locations::WorldLocationId::Iselia)")
-    );
-    assert!(
-        result
-            .source
-            .contains("encoded(locations::WorldLocationId::FoojiMountains, 260 + 7)")
-    );
-    assert!(
-        result
-            .source
-            .contains("locations::WorldLocationId::ThodaGeyser")
-    );
+    result.has("s32(locations::WorldLocationId::Iselia)");
+    result.has("encoded(locations::WorldLocationId::FoojiMountains, 260 + 7)");
+    result.has("locations::WorldLocationId::ThodaGeyser");
     let landmarks: Vec<_> = result
         .domain("locations::WorldLocationId")
         .map(|id| {
@@ -916,13 +834,12 @@ fn shared_overlay_resources_use_image_names_without_retyping_animation_sources()
         "result = 68611;",
     ]);
     result.count("resources::FieldOverlayId", 2);
-    assert!(
-        result
-            .domain("resources::FieldModelId")
-            .any(|id| id.native == "configure_actor_animation"
-                && id.value == 68611
-                && !id.symbolic)
-    );
+    result.any(|id| {
+        id.domain == "resources::FieldModelId"
+            && id.native == "configure_actor_animation"
+            && id.value == 68611
+            && !id.symbolic
+    });
 
     let moved = sources.replace_members(
         "std::resources",
@@ -930,24 +847,19 @@ fn shared_overlay_resources_use_image_names_without_retyping_animation_sources()
     );
     let result = render_with(Field, &bytes, &moved);
     result.identity("resources::FieldOverlayId", 68611, false);
-    assert!(
-        result
-            .source
-            .contains("packed_resource: resources::FieldOverlayId::RadialBurstForMod")
-    );
+    result.has("packed_resource: resources::FieldOverlayId::RadialBurstForMod");
 
     sources.remove_enums("std::resources", &["FieldOverlayId"]);
     let partial = sources.definitions();
     assert_diagnostic(
-        scenario::decompile_with_context(&bytes, &partial, Field),
+        scenario::decompile(&bytes, &partial, Field, ShiftJis),
         "missing std::resources::FieldOverlayId definitions",
     );
 }
 
 #[test]
 fn sound_default_selectors_follow_consuming_branches_and_preserve_encoding() {
-    let result = render_body(
-        Unspecified,
+    let result = render_plain(
         "native::play_sound(30, s16(255), u16(255), s32(255));
         native::play_sound(-1, 0, 255, 0);
         native::play_sound(-1, 0, 255, 255);
@@ -967,7 +879,7 @@ fn sound_default_selectors_follow_consuming_branches_and_preserve_encoding() {
         native::configure_sound(0, memory::i32[0x0810], 255);
         result = 255;",
     );
-    let compact = compact_source(&result);
+    let compact = result.compact_source();
     assert_contains_all(
         &compact,
         &[
@@ -996,8 +908,7 @@ fn sound_default_selectors_follow_consuming_branches_and_preserve_encoding() {
 
 #[test]
 fn sound_control_names_require_the_original_slot_branch_and_keep_encoding() {
-    let result = render_body(
-        Unspecified,
+    let result = render_plain(
         "native::play_sound(-1, 0, 255, 0);
         native::play_sound(s16(-1), 0, 255, 4);
         native::play_sound((0 - 1), 0, 255, (1 + 2));
@@ -1022,13 +933,9 @@ fn sound_control_names_require_the_original_slot_branch_and_keep_encoding() {
         "result = -1;",
     ]);
     result.count("scenario::SoundControl", 3);
-    assert_eq!(
-        result
-            .domain("effects::EffectId")
-            .filter(|id| id.value == -1 && !id.symbolic)
-            .count(),
-        3
-    );
+    result.matching(3, |id| {
+        id.domain == "effects::EffectId" && id.value == -1 && !id.symbolic
+    });
     result.identity("scenario::SoundSlotOperation", 255, false);
 }
 
@@ -1049,7 +956,7 @@ fn domain_metadata_resolves_selectors_catalogues_bitmasks_and_packed_titles() {
         result = native::load_portrait(851968);
         native::set_portrait_talking(1, 714523);")
         .replace("use std::story;", "use std::story; use std::scenario;");
-    let bytes = scenario::compile("typed", &text, definitions()).unwrap();
+    let bytes = assemble("typed", &text);
     let result = render(Field, &bytes).shows(&[
         "scenario::WaitCondition::Ticks",
         "scenario::ActorSelector::Controlled",
@@ -1086,14 +993,11 @@ fn camera_track_commands_name_only_playback_options_and_command_specific_ids() {
     body.push_str("result = native::configure_camera_track((4 + 1),u16(0)); result = native::configure_camera_track(5,255); result = native::configure_camera_track(11,999999); result = native::configure_camera_track(12,999999); result = native::configure_camera_track(memory::i32[0x814],1); result = native::configure_camera_track(15,native::random_mod(2)); result = 1;");
 
     let result = render_body(FieldScene(372), &body);
-    command_names(
+    command_names::<symphonia_constants::CameraTrackCommand>(
         &result.source,
         "scenario::CameraTrackCommand",
-        symphonia_constants::CameraTrackCommand::ALL
-            .iter()
-            .map(|command| command.name()),
     );
-    let compact = compact_source(&result);
+    let compact = result.compact_source();
     assert_contains_all(
         &compact,
         &[
@@ -1132,7 +1036,7 @@ fn battle_camera_control_slots_and_relative_facing_keep_their_native_contexts() 
     let bytes = compile_body(&body);
     for context in [Battle, FieldScene(372)] {
         let result = render(context, &bytes);
-        let compact = compact_source(&result);
+        let compact = result.compact_source();
         assert_contains_all(
             &compact,
             &[
@@ -1146,12 +1050,9 @@ fn battle_camera_control_slots_and_relative_facing_keep_their_native_contexts() 
             ],
         );
         if context == Battle {
-            command_names(
+            command_names::<symphonia_constants::BattleCameraCommand>(
                 &compact,
                 "battle::BattleCameraCommand",
-                symphonia_constants::BattleCameraCommand::ALL
-                    .iter()
-                    .map(|command| command.name()),
             );
             assert_contains_all(
                 &compact,
@@ -1166,10 +1067,14 @@ fn battle_camera_control_slots_and_relative_facing_keep_their_native_contexts() 
                 ],
             );
             result.count("battle::BattleCameraCommand", 13);
-            assert!(!result.ids().any(|id| matches!(
-                id.domain.as_str(),
-                "scenario::MovementFacing" | "characters::CharacterId" | "scenario::ActorSelector"
-            )));
+            result.matching(0, |id| {
+                matches!(
+                    id.domain.as_str(),
+                    "scenario::MovementFacing"
+                        | "characters::CharacterId"
+                        | "scenario::ActorSelector"
+                )
+            });
         } else {
             result.count("battle::BattleCameraCommand", 0);
             assert_contains_all(

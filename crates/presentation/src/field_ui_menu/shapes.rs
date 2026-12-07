@@ -19,14 +19,21 @@ pub(super) fn line(draw: &mut Drawing<'_>, [x0, y0]: [f32; 2], [x1, y1]: [f32; 2
         [x1 + dx, y1 + dy],
         [x0 + dx, y0 + dy],
     ];
-    let start = draw.batch(FONT).positions.len();
     let offset = draw.offset;
-    draw.quad(FONT, [0., 0., 1., 1.], [0.5; 4], [0., 0., 0., 1.]);
-    for (vertex, [x, y]) in draw.batch(FONT).positions[start..].iter_mut().zip(points) {
-        let [x, y] = [x + offset[0], y + offset[1]];
-        let [x, y, _, _] = overlay_rect([x, y, x, y]);
-        *vertex = [x - 320., 240. - y, 0.];
-    }
+    draw.shape(
+        (DrawRole::Text, FONT),
+        [0.; 4],
+        [0.5; 4],
+        [[0., 0., 0., 1.]; 4],
+        0.,
+        |line| {
+            for (vertex, [x, y]) in line.positions.iter_mut().zip(points) {
+                let [x, y] = [x + offset[0], y + offset[1]];
+                let [x, y, _, _] = overlay_rect([x, y, x, y]);
+                *vertex = [x - 320., 240. - y, 0.];
+            }
+        },
+    );
 }
 
 #[cfg(test)]

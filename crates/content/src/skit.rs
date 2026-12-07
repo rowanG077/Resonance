@@ -1,6 +1,6 @@
 //! Prepared skit availability and notification text, independent of save data.
-use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use anyhow::Result;
+use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const TILE_SIZE: u32 = 8;
@@ -19,8 +19,9 @@ pub struct SkitCatalog {
     pub portrait_catalogue: crate::resources::Catalogue<document::portraits::Document>,
     /// Catalogue order for the Katz' Village replay service.
     pub preview_order: Vec<document::Key>,
-    #[serde(default)]
-    pub portraits: BTreeMap<u32, PortraitAsset>,
+    /// Only selected poses have verified pixel densities. Cutouts and tracks
+    /// stay with their admitted document, even across a scene reload.
+    pub portrait_scales: BTreeMap<u32, [u32; 2]>,
     #[serde(flatten)]
     pub native_portraits: document::portraits::Bindings,
     #[serde(skip)]
@@ -29,23 +30,6 @@ pub struct SkitCatalog {
     pub voice_bindings: crate::resources::NativeBindings<crate::sound::Definition>,
 }
 
-fn allow_skip() -> bool {
-    true
-}
-fn is_allowed(value: &bool) -> bool {
-    *value
-}
-
-/// Original images stay independent; each portrait maintains its own tile canvas.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PortraitAsset {
-    pub size: [u32; 2],
-    /// Stored pixels per tile coordinate, shared by every image of the portrait
-    /// so that its tiles can be combined without resampling.
-    pub scale: [u32; 2],
-    pub images: Vec<document::portraits::Cutout>,
-    pub tracks: BTreeMap<String, document::portraits::NamedTrack>,
-}
 #[symphonia_script::asset(strict, Default, PartialEq, Eq)]
 pub struct PortraitRecipe {
     pub tracks: [Vec<PortraitFrame>; 3],
@@ -68,10 +52,11 @@ pub struct PortraitTile {
 }
 #[derive(Debug, Clone, Serialize)]
 pub struct SkitMedia {
-    /// Silent timing tracks need no audio payload. Cooking verifies their PCM.
-    pub voice: Option<crate::field_audio::Voice>,
-    pub frames: u32,
-    pub sample_rate: u32,
+    /// The original clock is shared by recorded and silent cues. The scene
+    /// applies its speed once, after any per-recording rate override.
+    pub source: crate::field_audio::speech::Clock,
+    pub recording: Option<String>,
+    pub playback_rate: u32,
 }
 
 #[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
@@ -89,6 +74,10 @@ impl SkitCatalog {
     pub fn portrait_handle(&self, key: &document::portraits::Key) -> Result<u32> {
         Ok(u32::try_from(self.portrait_catalogue.resolve(key)?)?)
     }
+    pub fn portrait(&self, id: u32) -> Option<&document::portraits::Document> {
+        self.portrait_scales.get(&id)?;
+        Some(&self.portrait_catalogue.entry(id as usize).ok()?.1)
+    }
     pub fn native_portrait(&self, selector: u32) -> Result<u32> {
         self.portrait_handle(self.native_portraits.portraits.target(selector)?)
     }
@@ -97,18 +86,15 @@ impl SkitCatalog {
         for (_, definition) in self.definitions.iter() {
             definition.validate()?;
         }
-        ensure!(
-            self.preview_order
-                .iter()
-                .all(|key| self.definitions.get(key).is_ok()),
-            "unavailable skit replay script"
-        );
-        ensure!(
-            self.voices
-                .values()
-                .all(|m| m.frames > 0 && crate::field_audio::VOICE_RATES.contains(&m.sample_rate)),
-            "invalid skit media clock"
-        );
+        requirements! {
+            "unavailable skit replay script" =>
+                self.preview_order
+                    .iter()
+                    .all(|key| self.definitions.get(key).is_ok());
+            "invalid skit media clock" =>
+                self.voices.values().all(|m| m.source.frames > 0
+                    && crate::field_audio::VOICE_RATES.contains(&m.playback_rate));
+        }
         Ok(())
     }
 }

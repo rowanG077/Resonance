@@ -1,7 +1,7 @@
 //! Checked writes into a staged asset library.
 use crate::prelude::*;
 use resonance_content::{
-    action,
+    SceneClip, action,
     animation::{BankWriter, Motion, Skeleton},
     localization::{self, Language},
     media::Binding,
@@ -18,6 +18,18 @@ pub(crate) type AssetFiles = Vec<AssetFile>;
 /// Address all staged assets relative to their library root. A read may
 /// resolve to a packed member, while every write produces a checked, loose file.
 pub(crate) trait Stage: AsRef<Path> {
+    /// Inspect the whole stage before changing it, including files a
+    /// particular pass will skip. All resulting names are root-relative.
+    fn files(&self) -> Result<Vec<PathBuf>> {
+        let root = self.as_ref();
+        let mut files = Vec::new();
+        inspect_files(root, &mut |path| {
+            files.push(path.strip_prefix(root)?.to_owned());
+            Ok(())
+        })?;
+        Ok(files)
+    }
+
     fn save_bytes(&self, path: impl AsRef<Path>, data: &[u8]) -> Result<()> {
         write(&self.as_ref().join(path), data)
     }
@@ -32,23 +44,6 @@ pub(crate) trait Stage: AsRef<Path> {
 
     fn publish<T: Resource>(&self, key: &Key<T>, data: &T) -> Result<()> {
         resource(self.as_ref(), key, data)
-    }
-
-    /// Resolve aliases inside the supplied owner scope. Reuse the published
-    /// media but let the caller set selector-specific properties on its copy.
-    fn shared_entry<K: Ord, T: Resource>(
-        &self,
-        owners: &mut BTreeMap<K, Key<T>>,
-        source: K,
-        target: &Key<T>,
-        cook: impl FnOnce() -> Result<T>,
-    ) -> Result<T> {
-        if let Some(owner) = owners.get(&source) {
-            return self.entry(owner);
-        }
-        let value = cook()?;
-        owners.insert(source, target.clone());
-        Ok(value)
     }
 
     fn entry<T: Resource>(&self, key: &Key<T>) -> Result<T> {
@@ -138,18 +133,12 @@ pub fn copy_localizations(assets: &Path, stage: &Path, path: &str) -> Result<()>
     Ok(())
 }
 
-pub fn clip(
-    motion: String,
-    resource_slot: u16,
-    animation_resource: Option<u32>,
-) -> resonance_content::SceneClip {
-    resonance_content::SceneClip {
+pub fn clip(motion: String, resource_slot: u16, animation_resource: Option<u32>) -> SceneClip {
+    SceneClip {
         motion,
-        joints: Default::default(),
         resource_slot,
-        duration_seconds: 0.,
         animation_resource,
-        pose_chains: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -198,8 +187,30 @@ impl Clips {
         )
     }
 
-    /// Two native slots may carry identical bytes yet be edited separately.
-    pub fn share(&mut self, name: &str, existing: &str) -> Result<String> {
+    /// Native slots with identical payloads still need individually addressable
+    /// clip names. Only reuse within this bank and the caller's decoder.
+    pub fn bind<K: Ord>(
+        &mut self,
+        cache: &mut BTreeMap<K, SceneClip>,
+        payload: K,
+        name: &str,
+        resource_slot: u16,
+        bake: impl FnOnce(&mut Self, &K) -> Result<SceneClip>,
+    ) -> Result<SceneClip> {
+        if let Some(clip) = cache.get(&payload) {
+            let motion = self.share(name, &clip.motion)?;
+            return Ok(SceneClip {
+                motion,
+                resource_slot,
+                ..clip.clone()
+            });
+        }
+        let clip = bake(self, &payload)?;
+        cache.insert(payload, clip.clone());
+        Ok(clip)
+    }
+
+    fn share(&mut self, name: &str, existing: &str) -> Result<String> {
         let entry = existing
             .split_once('#')
             .filter(|(bank, _)| *bank == self.bank)
@@ -354,10 +365,10 @@ pub fn family<T: Resource>(
 }
 
 pub(crate) fn inspect(path: &Path) -> Result<()> {
-    inspect_files(path, &mut |_| {})
+    inspect_files(path, &mut |_| Ok(()))
 }
 
-pub fn inspect_files(path: &Path, visit: &mut impl FnMut(&Path)) -> Result<()> {
+fn inspect_files(path: &Path, visit: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         !metadata.file_type().is_symlink() && (metadata.is_file() || metadata.is_dir()),
@@ -369,7 +380,7 @@ pub fn inspect_files(path: &Path, visit: &mut impl FnMut(&Path)) -> Result<()> {
             inspect_files(&entry?.path(), visit)?;
         }
     } else {
-        visit(path);
+        visit(path)?;
     }
     Ok(())
 }
@@ -424,7 +435,8 @@ mod tests {
             assert!(Destination::new(&alternate, &[&source]).is_err());
             assert!(Destination::new(&alternate.join("child"), &[&source]).is_err());
         }
-        for path in ["items/old/item.jsonc", "audio/old.flac", "movies/old.m1v"] {
+        let previous = ["items/old/item.jsonc", "audio/old.flac", "movies/old.m1v"];
+        for path in previous {
             write(&output.join(path), b"previous output")?;
         }
         let legacy = output.join("content.json");
@@ -437,27 +449,23 @@ mod tests {
             version: resonance_content::library::VERSION - 1,
             game: resonance_content::library::GAME.into(),
         };
-        json(
-            &output.join(resonance_content::library::DESCRIPTOR),
-            &old_layout,
-        )?;
+        output.save(resonance_content::library::DESCRIPTOR, &old_layout)?;
         assert!(check_layout(&output).is_err());
         assert_eq!(fs::read(output.join("audio/old.flac"))?, b"previous output");
         crate::descriptor::cook(&output)?;
-        assert!(Destination::new(&source, &[&source]).is_err());
-        assert!(Destination::new(directory.path(), &[&source]).is_err());
-        assert!(Destination::new(&source.join("output"), &[&source]).is_err());
+        for path in [source.as_path(), directory.path(), &source.join("output")] {
+            assert!(Destination::new(path, &[&source]).is_err(), "{path:?}");
+        }
         check_layout(&output)?;
         // A script refresh replaces scripts and the stock menu declarations.
         write(&output.join("scripts/obsolete.script"), b"previous")?;
         write(&output.join("menus/extra/screen.jsonc"), b"custom")?;
         crate::cook_scripts(&output)?;
-        assert!(!output.join("scripts/obsolete.script").exists());
-        assert_eq!(
-            fs::read(output.join("menus/extra/screen.jsonc"))?,
-            b"custom"
+        observe!(
+            !output.join("scripts/obsolete.script").exists(),
+            fs::read(output.join("menus/extra/screen.jsonc"))? => b"custom",
         );
-        for path in ["items/old/item.jsonc", "audio/old.flac", "movies/old.m1v"] {
+        for path in previous {
             assert_eq!(fs::read(output.join(path))?, b"previous output");
         }
         write(&output.join("obsolete/unused.bin"), b"previous output")?;
@@ -475,15 +483,13 @@ mod path_tests {
 
     #[test]
     fn filesystem_asset_paths_use_portable_separators_and_stay_relative() -> Result<()> {
+        let portable = "meshes/monsters/assassin/animations/motion-23.glb";
         for path in [
-            "meshes/monsters/assassin/animations/motion-23.glb",
+            portable,
             r"meshes/monsters\assassin\animations\motion-23.glb",
             r"meshes\monsters\assassin\animations\motion-23.glb",
         ] {
-            assert_eq!(
-                asset_path(Path::new(path))?,
-                "meshes/monsters/assassin/animations/motion-23.glb"
-            );
+            assert_eq!(asset_path(Path::new(path))?, portable);
         }
         for path in [
             "",

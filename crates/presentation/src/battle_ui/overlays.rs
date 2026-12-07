@@ -404,6 +404,8 @@ impl super::Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::fixtures::actor_id;
+    use resonance_content::observe;
 
     #[test]
     fn labels_follow_the_displayed_lens_and_hold_it_across_camera_cuts() {
@@ -440,9 +442,9 @@ mod tests {
         use super::super::fixtures;
         use resonance_battle::{Cue, Rejection};
         let mut warnings = BTreeMap::new();
-        let actor = ActorId::from_index(0)?;
-        let ally = ActorId::from_index(1)?;
-        let enemy = ActorId::from_index(2)?;
+        let actor = actor_id(0);
+        let ally = actor_id(1);
+        let enemy = actor_id(2);
         let mut frame = fixtures::frame(2, 1);
         frame.cues.push(Cue::Rejected {
             actor,
@@ -461,16 +463,13 @@ mod tests {
             })
             .into();
         advance_tp_warnings(&mut warnings, &frame, 1)?;
-        assert_eq!(warnings.len(), 2);
-        assert_eq!(warnings[&actor].remaining, 60);
+        observe!(warnings.len() => 2, warnings[&actor].remaining => 60);
         frame.cues.truncate(1);
         advance_tp_warnings(&mut warnings, &frame, 59)?;
-        assert_eq!(warnings[&actor].remaining, 60);
-        assert_eq!(warnings[&ally].remaining, 1);
+        observe!(warnings[&actor].remaining => 60, warnings[&ally].remaining => 1);
         frame.cues.clear();
         advance_tp_warnings(&mut warnings, &frame, 0)?;
-        assert_eq!(warnings[&actor].remaining, 60);
-        assert_eq!(warnings[&ally].remaining, 1);
+        observe!(warnings[&actor].remaining => 60, warnings[&ally].remaining => 1);
         advance_tp_warnings(&mut warnings, &frame, 1)?;
         assert!(!warnings.contains_key(&ally));
         Ok(())
@@ -480,7 +479,7 @@ mod tests {
     fn battle_end_clears_tp_warnings_even_with_a_rejection() -> Result<()> {
         use super::super::fixtures;
         use resonance_battle::{BattleResult, Cue, Rejection};
-        let actor = ActorId::from_index(0)?;
+        let actor = actor_id(0);
         for retired in [false, true] {
             let mut warnings = BTreeMap::from([(actor, TpWarning::new())]);
             let mut frame = fixtures::frame(1, 0);
@@ -520,18 +519,18 @@ mod tests {
         let mut warning = TpWarning::new();
         let mut batch = Batch::default();
         warning.draw(&font, "TP", midpoint, &mut batch)?;
-        assert_eq!(batch.positions.len(), 16);
-        assert_eq!(batch.positions[0][0] + 320., midpoint[0] - 20.);
-        assert_eq!(batch.positions[8][0] + 320., midpoint[0] + 8.);
-        let initial_colors = batch.colors.clone();
+        assert_eq!(batch.len(), 4);
+        assert_eq!(batch[0].positions[0][0] + 320., midpoint[0] - 20.);
+        assert_eq!(batch[2].positions[0][0] + 320., midpoint[0] + 8.);
+        let initial_colors = batch.colors();
         warning.advance(4);
         let mut batch = Batch::default();
         warning.draw(&font, "TP", fixed, &mut batch)?;
-        assert_ne!(batch.colors, initial_colors);
+        assert_ne!(batch.colors(), initial_colors);
         warning.advance(4);
         let mut batch = Batch::default();
         warning.draw(&font, "TP", fixed, &mut batch)?;
-        assert_eq!(batch.colors, initial_colors);
+        assert_eq!(batch.colors(), initial_colors);
         Ok(())
     }
 
@@ -539,7 +538,7 @@ mod tests {
     fn labels_replace_cancel_and_expire() {
         let mut labels = BTreeMap::new();
         use resonance_battle::Cue;
-        let owner = ActorId::from_index(2).unwrap();
+        let owner = actor_id(2);
         let captions = Captions::default();
         let mut frame = super::super::fixtures::frame(3, 0);
         let mut send = |labels: &mut _, cue| {

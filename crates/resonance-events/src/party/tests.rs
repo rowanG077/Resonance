@@ -1,17 +1,18 @@
 use super::*;
-use crate::{EventRuntime, GameWorld, ResourceLibrary, SavedProgress};
+use crate::{GameWorld, ResourceLibrary, SavedProgress};
+use resonance_content::observe;
 use resonance_content::{
     menu_data::{self, MenuData, Technique, TechniqueUse::*, Title},
     resources::{Key, Resource},
-    session::{CharacterDefinition, ItemDefinition, StatGrowth},
+    session::{CharacterDefinition, StatGrowth},
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
+use symphonia_constants::ItemCategory;
 use symphonia_constants::ServiceCue::{self, Recovery, Remedy};
 
 use super::native_test_source as native_source;
-use crate::bytecode::{decode, scenario, script};
-use symphonia_script::NativeCall;
+use crate::scene::{self, commands};
 
 pub(super) fn roster(data: &SessionData) -> Party {
     Party::new(data, Default::default()).unwrap()
@@ -21,25 +22,6 @@ pub(super) fn sample() -> (SessionData, Party) {
     let data = data();
     let party = roster(&data);
     (data, party)
-}
-
-pub(super) fn native_runtime(
-    data: Arc<SessionData>,
-    world: GameWorld,
-    words: Vec<u16>,
-) -> EventRuntime {
-    let resources = ResourceLibrary {
-        library: data.namespace.clone(),
-        session_data: Some(data),
-        ..Default::default()
-    };
-    EventRuntime::with_state(
-        decode(words).unwrap(),
-        Arc::new(resources),
-        world,
-        Default::default(),
-    )
-    .unwrap()
 }
 
 #[track_caller]
@@ -76,15 +58,11 @@ pub(super) fn target(owner: u8, id: u16) -> TechniqueShortcut {
 fn script_item_and_title_selectors_keep_their_width() {
     use symphonia_script::vm::{NativeAssetResolver, NativeValue};
 
-    let (_root, library) = native_source::library_with(|root| {
-        native_source::write(
-            root,
-            "bindings/items.jsonc",
-            &json!({
-                "1": native_source::item(1), "32769": native_source::item(2)
-            }),
-        )
-    })
+    let (_root, library) = fixture::package(json!({
+        "bindings/items.jsonc": {
+            "1": native_source::item(1), "32769": native_source::item(2)
+        }
+    }))
     .unwrap();
     let resources = ResourceLibrary {
         library: Some(library),
@@ -122,27 +100,27 @@ fn script_item_and_title_selectors_keep_their_width() {
     }
 }
 
+fn native() -> &'static SessionData {
+    static SOURCE: std::sync::OnceLock<SessionData> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| {
+        // Slots zero and ten are extra playable owners in the arithmetic cases.
+        let (_root, library) = fixture::package(json!({
+            "characters/test-0/character.jsonc":{"name":"Zero"},
+            "characters/test-10/character.jsonc":{"name":"Ten"},
+            "costumes/test-0/costume.jsonc":{"character":"characters/test-0"},
+            "costumes/test-10/costume.jsonc":{"character":"characters/test-10"}
+        }))
+        .unwrap();
+        let mut data = fixture::session(&library).unwrap();
+        data.experience = vec![0, 0, 10, 30, 60];
+        for character in data.characters.values_mut() {
+            character.initial.techniques.clear();
+        }
+        data
+    })
+}
 pub(crate) fn native_data() -> SessionData {
-    static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
-        std::sync::OnceLock::new();
-    let library = SOURCE.get_or_init(|| {
-        native_source::library_with(|root| {
-            let path = resonance_content::session::PARTY_RULES;
-            let mut rules: Value = serde_json::from_slice(&std::fs::read(root.join(path))?)?;
-            rules["experience"] = json!([0, 0, 10, 30, 60]);
-            native_source::write(root, path, &rules)?;
-            for id in 1..=9 {
-                let path = native_source::character(id).entry_path();
-                let mut row: Value = serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
-                row["initial"]["techniques"] = json!([]);
-                native_source::write(root, &path, &row)?;
-            }
-            Ok(())
-        })
-        .unwrap()
-        .1
-    });
-    SessionData::load(&native_source::files(library).unwrap()).unwrap()
+    native().clone()
 }
 
 pub(crate) fn key<T: Resource>(id: u16) -> Key<T> {
@@ -157,10 +135,25 @@ pub(super) fn table<T: Resource, V>(
 }
 
 pub(crate) fn data() -> SessionData {
+    let mut rules = technique_menu();
+    rules.items.extend(table(0..4, |id| {
+        let mut item = equipment();
+        if id != 0 {
+            item.category = ItemCategory::Sword;
+        }
+        if id == 3 {
+            item.stack_limit = Some(1);
+        }
+        item
+    }));
+    rules
+        .techniques
+        .extend(table(10..13, |_| Technique::default()));
+    rules.titles.insert(key(10), title(10));
     SessionData {
-        rules: None,
-        namespace: None,
-        experience: vec![0, 0, 10, 30, 60],
+        rules: Arc::new(rules),
+        namespace: native().namespace.clone(),
+        experience: native().experience.clone(),
         initial: resonance_content::session::NewGameDefaults {
             start_field: key(0),
             start_position: [0.; 3],
@@ -175,40 +168,21 @@ pub(crate) fn data() -> SessionData {
             gald: 0,
             recipes: BTreeSet::new(),
         },
-        items: table(0..4, |id| ItemDefinition {
-            equipment_kind: (id != 0).then_some(symphonia_constants::EquipmentClass::Weapon),
-            allowed_characters: resonance_content::items::Characters::Group(
-                resonance_content::items::CharacterGroup::All,
-            ),
-            stack_limit: if id == 3 { 1 } else { 20 },
-        }),
         characters: table(0..9, |id| CharacterDefinition {
-            costume: key(id),
-            title: key(id),
-            titles: [key(id)].into(),
-            cooking: BTreeMap::new(),
-            ex_skills: Default::default(),
-            ex_gems: [0; 4],
-            compound_ex_skills: BTreeSet::new(),
-            recent_compound_ex_skills: BTreeSet::new(),
-            technique_balance: 0,
-            affinity: 0,
-            level: 1,
-            experience: 0,
+            initial: serde_json::from_value(json!({
+                "costume":format!("costumes/test-{id}"),"title":format!("titles/test-{id}"),
+                "titles":[format!("titles/test-{id}")], "stats":{}, "luck":10, "overlimit":50
+            }))
+            .unwrap(),
             base_stats: [100, 20, 30, 40, 50, 60, 70],
-            luck: 10,
-            overlimit: 50,
-            equipment: Default::default(),
-            techniques: BTreeSet::new(),
             allowed_techniques: vec![key(10)],
-            shortcuts: Default::default(),
             growth: std::array::from_fn(|_| StatGrowth {
                 base: 1,
                 random: 1,
                 title_bonus: 0,
             }),
-            level_techniques: [(2, vec![key(10)])].into(),
         }),
+        automatic_levels: [(key(10), 2)].into(),
     }
 }
 
@@ -229,8 +203,7 @@ fn crafting_checks_combined_materials_and_capacity_before_mutating_inventory() {
             party.items.insert(key(3), 1);
         }
         let before = party.items.clone();
-        assert_eq!(party.craft(&data, &recipe(1, 3)), Err(expected));
-        assert_eq!(party.items, before);
+        observe!(party.craft(&data, &recipe(1, 3)) => Err(expected), party.items => before);
     }
     party.items.remove(&key(3));
     // The second recipe consumes its own result, even at the stack limit.
@@ -260,21 +233,76 @@ fn field_damage_leaves_one_hp_without_reviving_or_spending_tp() {
         member.hp = hp;
     }
     party.damage_hp_percent(10);
-    assert_eq!([0, 1, 2, 3].map(|i| party.members[i].hp), [1, 0, 90, 1]);
-    assert_eq!(party.members[2].tp, 20);
+    observe!([0, 1, 2, 3].map(|i| party.members[i].hp) => [1, 0, 90, 1], party.members[2].tp => 20);
 }
 
-#[test]
-fn saved_overlimit_is_a_percentage() {
-    let mut data = data();
-    for percentage in [0, 100] {
-        data.characters.get_mut(&key(0)).unwrap().overlimit = percentage;
-        let mut party = roster(&data);
-        party.validate(&data).unwrap();
-        for invalid in [101, 255] {
-            party.members[0].overlimit = invalid;
-            assert!(party.validate(&data).is_err());
+resonance_content::scenarios! {
+    setup { let mut data = data(); }
+
+    saved_overlimit_is_a_percentage {
+        for percentage in [0, 100] {
+            data.characters.get_mut(&key(0)).unwrap().initial.overlimit = percentage;
+            let mut party = roster(&data);
+            party.validate(&data).unwrap();
+            for invalid in [101, 255] {
+                party.members[0].overlimit = invalid;
+                assert!(party.validate(&data).is_err());
+            }
         }
+    }
+
+    current_techniques_and_forgotten_use_counts_survive_save_restore {
+        let character = data.characters.get_mut(&key(0)).unwrap();
+        character.allowed_techniques = vec![key(10), key(11)];
+        character.initial.techniques = vec![key(10)];
+        let added = key::<resonance_content::characters::Entry>(10);
+        let mut definition = character.clone();
+        definition.initial.title = key(10);
+        definition.initial.titles = [key(10)].into();
+        definition.initial.costume = key(10);
+        data.characters.insert(added.clone(), definition);
+        let mut party = roster(&data);
+        party.formation = data.initial.members[..MAX_FORMATION_SIZE].to_vec();
+        observe!(!party.add_member(&data, &added).unwrap(), party.member(&added).is_none());
+        party.formation = data.initial.formation.clone();
+        assert!(party.add_member(&data, &added).unwrap());
+        assert!(!party.add_member(&data, &added).unwrap());
+        assert_eq!(party.members.last().unwrap().character, added);
+        party.members[0].technique_uses.insert(key(11), 42);
+        let mut saved = SavedProgress::new(party);
+        saved.random_state = 7;
+        let encoded = snapshot(&saved);
+        let restored: crate::SavedProgress = serde_json::from_value(encoded.clone()).unwrap();
+        let party = restored.into_state(&data).unwrap().party.unwrap();
+    } => [
+        party.members[0].techniques => [key(10)].into(),
+        party.members[0].technique_uses[&key(11)] => 42,
+        party.members.last().unwrap().character => added,
+        snapshot(&party) => encoded["party"],
+    ];
+
+    starting_techniques_are_not_limited_to_a_64_bit_mask {
+        let character = data.characters.get_mut(&key(0)).unwrap();
+        character.allowed_techniques = (1..=65).map(key).collect();
+        character.initial.techniques = character.allowed_techniques.clone();
+        data.automatic_levels = table(1..66, |_| 2);
+        let party = roster(&data);
+    } => [party.members[0].techniques.len() => 65];
+
+    zero_maximum_hp_cannot_revive_and_small_revivals_restore_one_hp {
+        data.characters.get_mut(&key(0)).unwrap().base_stats[0] = 0;
+        let mut party = roster(&data);
+        party.validate(&data)?;
+        assert!(!party.members[0].revive(30));
+        party.heal(|| 0);
+        assert!(party.members[0].knocked_out());
+        party.validate(&data)?;
+        party.raise_level(&data, 0, 2, None, || 0).unwrap();
+        assert_eq!(party.members[0].hp, 1);
+        party.validate(&data)?;
+        party.members[0].hp = 0;
+        observe!(party.members[0].revive(30), party.members[0].hp => 1);
+        party.validate(&data)?;
     }
 }
 
@@ -288,76 +316,16 @@ fn new_game_starts_with_empty_battle_history() {
 }
 
 #[test]
-fn current_techniques_and_forgotten_use_counts_survive_save_restore() {
-    let mut data = data();
-    let character = data.characters.get_mut(&key(0)).unwrap();
-    character.allowed_techniques = vec![key(10), key(11)];
-    character.techniques = [key(10)].into();
-    let added = key::<resonance_content::characters::Entry>(10);
-    let definition = character.clone();
-    data.characters.insert(added.clone(), definition);
-    let mut party = roster(&data);
-    party.formation = data.initial.members[..MAX_FORMATION_SIZE].to_vec();
-    assert!(!party.add_member(&data, &added).unwrap());
-    assert!(party.member(&added).is_none());
-    party.formation = data.initial.formation.clone();
-    assert!(party.add_member(&data, &added).unwrap());
-    assert!(!party.add_member(&data, &added).unwrap());
-    assert_eq!(party.members.last().unwrap().character, added);
-    party.members[0].technique_uses.insert(key(11), 42);
-    let mut saved = SavedProgress::new(party);
-    saved.random_state = 7;
-    let encoded = snapshot(&saved);
-    let restored: crate::SavedProgress = serde_json::from_value(encoded.clone()).unwrap();
-    let party = restored.into_state(&data).unwrap().party.unwrap();
-    assert_eq!(party.members[0].techniques, [key(10)].into());
-    assert_eq!(party.members[0].technique_uses[&key(11)], 42);
-    assert_eq!(party.members.last().unwrap().character, added);
-    assert_eq!(snapshot(&party), encoded["party"]);
-}
-
-#[test]
-fn starting_techniques_are_not_limited_to_a_64_bit_mask() {
-    let mut data = data();
-    let character = data.characters.get_mut(&key(0)).unwrap();
-    character.allowed_techniques = (1..=65).map(key).collect();
-    character.techniques = character.allowed_techniques.iter().cloned().collect();
-    character.level_techniques = [(2, character.allowed_techniques.clone())].into();
-    let party = roster(&data);
-    assert_eq!(party.members[0].techniques.len(), 65);
-}
-
-#[test]
 fn field_leaders_need_hp_and_cannot_be_petrified() {
     let (data, mut party) = sample();
     for hp in [0, 1] {
         let member = &mut party.members[0];
         member.hp = hp;
-        assert_eq!(member.knocked_out(), hp == 0);
-        assert_eq!(member.can_lead_field(), hp != 0);
+        observe!(member.knocked_out() => hp == 0, member.can_lead_field() => hp != 0);
         party.validate(&data).unwrap();
     }
     party.members[0].ailments.petrified = true;
     assert!(!party.members[0].can_lead_field());
-    party.validate(&data).unwrap();
-}
-
-#[test]
-fn zero_maximum_hp_cannot_revive_and_small_revivals_restore_one_hp() {
-    let mut data = data();
-    data.characters.get_mut(&key(0)).unwrap().base_stats[0] = 0;
-    let mut party = roster(&data);
-    party.validate(&data).unwrap();
-    assert!(!party.members[0].revive(30));
-    party.heal(|| 0);
-    assert!(party.members[0].knocked_out());
-    party.validate(&data).unwrap();
-    party.raise_level(&data, 0, 2, None, || 0).unwrap();
-    assert_eq!(party.members[0].hp, 1);
-    party.validate(&data).unwrap();
-    party.members[0].hp = 0;
-    assert!(party.members[0].revive(30));
-    assert_eq!(party.members[0].hp, 1);
     party.validate(&data).unwrap();
 }
 
@@ -381,8 +349,8 @@ fn level_acquisition_uses_catalogue_order_and_preserves_disabled_membership() {
         let mut data = data();
         let member = data.characters.get_mut(&key(0)).unwrap();
         member.allowed_techniques = vec![key(12), key(10), key(11)];
-        member.techniques = [key(11)].into();
-        member.level_techniques = [(2, vec![key(10), key(11), key(12)])].into();
+        member.initial.techniques = vec![key(11)];
+        data.automatic_levels = table(10..13, |_| 2);
 
         let mut party = roster(&data);
         party.members[0].disabled_techniques.insert(key(11));
@@ -393,24 +361,20 @@ fn level_acquisition_uses_catalogue_order_and_preserves_disabled_membership() {
         } else {
             party.raise_level(&data, 0, 2, None, || 0).unwrap();
         }
-        assert_eq!(
-            party.members[0].techniques,
-            [key(10), key(11), key(12)].into()
+        observe!(
+            party.members[0].techniques => [key(10), key(11), key(12)].into(),
+            party.members[0].disabled_techniques => [key(11)].into(),
+            party.members[0].active_shortcuts() => [Some(key(12)), Some(key(10)), None, None],
+            party.members[0].technique_uses.is_empty(),
         );
-        assert_eq!(party.members[0].disabled_techniques, [key(11)].into());
-        assert_eq!(
-            party.members[0].active_shortcuts(),
-            [Some(key(12)), Some(key(10)), None, None]
-        );
-        assert!(party.members[0].technique_uses.is_empty());
         party.validate(&data).unwrap();
     }
 }
 
 #[test]
 fn event_acquisition_preserves_disabled_choices_shortcuts_and_use_counts() {
-    let main = script(&[(NativeCall::LearnTechnique, &[1, 10])]);
-    let words = scenario(&main, &[(2, 42, &script(&[]))]);
+    let main = commands![LearnTechnique(1, 10)];
+    let program = scene::program(&main, &[(2, 42, &commands![])], None);
     for already_learned in [false, true] {
         let data = native_data();
 
@@ -425,7 +389,7 @@ fn event_acquisition_preserves_disabled_choices_shortcuts_and_use_counts() {
             party: Some(party),
             ..Default::default()
         };
-        let mut events = native_runtime(Arc::new(data), world, words.clone());
+        let mut events = scene::runtime(program.clone(), fixture::resources(data), world);
         events.step().unwrap();
         let member = &events.world.party.as_ref().unwrap().members[0];
         assert_eq!(member.techniques, [arte.clone()].into());
@@ -445,11 +409,7 @@ fn title(character: u16) -> Title {
 }
 
 pub(super) fn equipment() -> menu_data::Item {
-    serde_json::from_value(json!({
-        "category":0,"battle_usable":false,"equipment_stats":([0;7]),
-        "price":0,"transforms_to":null
-    }))
-    .unwrap()
+    serde_json::from_value(json!({"category":"unclassified","characters":"all"})).unwrap()
 }
 
 pub(super) fn technique_menu() -> MenuData {
@@ -523,7 +483,7 @@ fn saved_titles_are_checked_against_each_characters_prepared_rules() {
     let mut data = data();
     let mut menus = technique_menu();
     menus.titles.extend(table(10..50, |_| title(0)));
-    data.rules = Some(Arc::new(menus));
+    data.rules = Arc::new(menus);
     let mut party = roster(&data);
     party.members[0].title = key(32);
     party.members[0].titles.insert(key(32));
@@ -540,7 +500,7 @@ fn saved_titles_are_checked_against_each_characters_prepared_rules() {
         let invalid: Party = serde_json::from_value(invalid).unwrap();
         assert!(invalid.validate(&data).is_err());
     }
-    data.rules = None;
+    data.rules = Arc::new(technique_menu());
     assert!(loaded.validate(&data).is_err());
     roster(&data).validate(&data).unwrap();
 }
@@ -552,8 +512,8 @@ fn menu_forgetting_preserves_use_counts_and_clears_assignments() {
     let mut data = data();
     let character = data.characters.get_mut(&key(0)).unwrap();
     character.allowed_techniques = (1..=7).map(key).collect();
-    character.level_techniques.clear();
-    character.techniques = character.allowed_techniques.iter().cloned().collect();
+    data.automatic_levels.clear();
+    character.initial.techniques = character.allowed_techniques.clone();
     let mut party = roster(&data);
     party.formation = vec![key(0), key(1), key(2)];
     party.members[1].techniques.insert(key(10));
@@ -578,16 +538,15 @@ fn menu_forgetting_preserves_use_counts_and_clears_assignments() {
     party.members[0].doll_progress = Some(DollProgress::default());
     assert!(!party.forget_technique(&menus, 0, &key(2)).unwrap());
     party.members[0].doll_progress = None;
-    assert!(!party.forget_technique(&menus, 0, &key(1)).unwrap());
-    assert!(party.forget_technique(&menus, 0, &key(2)).unwrap());
-    assert_eq!(party.members[0].techniques, [key(1)].into());
-    assert_eq!(party.members[0].technique_uses[&key(2)], 500);
-    assert!(party.members[0].disabled_techniques.is_empty());
-    assert_eq!(
-        party.members[0].active_shortcuts(),
-        [Some(key(1)), None, None, None]
+    observe!(
+        !party.forget_technique(&menus, 0, &key(1)).unwrap(),
+        party.forget_technique(&menus, 0, &key(2)).unwrap(),
+        party.members[0].techniques => [key(1)].into(),
+        party.members[0].technique_uses[&key(2)] => 500,
+        party.members[0].disabled_techniques.is_empty(),
+        party.members[0].active_shortcuts() => [Some(key(1)), None, None, None],
+        party.members[2].assist_shortcuts()[0] => None,
     );
-    assert_eq!(party.members[2].assist_shortcuts()[0], None);
     party.validate(&data).unwrap();
 }
 
@@ -598,12 +557,12 @@ fn disabling_both_arte_paths_cleans_the_whole_roster_without_losing_counts() {
     for (id, route) in [(2, 1), (3, 2), (4, 3)] {
         menus.techniques.get_mut(&key(id)).unwrap().route = route;
     }
-    data.rules = Some(Arc::new(menus));
+    data.rules = Arc::new(menus);
     for character in data.characters.values_mut() {
         character.allowed_techniques = vec![key(1), key(2), key(3), key(4)];
-        character.techniques = character.allowed_techniques.iter().cloned().collect();
-        character.level_techniques.clear();
+        character.initial.techniques = character.allowed_techniques.clone();
     }
+    data.automatic_levels.clear();
     let mut party = roster(&data);
     for (index, member) in party.members.iter_mut().enumerate() {
         member.technique_balance = [-100, 0, 100][index % 3];
@@ -708,11 +667,10 @@ fn field_techniques_heal_cure_revive_and_reject_without_spending_tp() {
     target.queued_buffs.insert(StatBuff::AttackUp);
     cast(&mut party, &menus, 3, 0, 5, false, Some(Remedy));
     let target = &mut party.members[0];
-    assert_eq!(
-        (target.hp, target.tp, target.ailments),
-        (40, 0, Ailments::default())
+    observe!(
+        (target.hp, target.tp, target.ailments) => (40, 0, Ailments::default()),
+        party.members[3].tp => 52,
     );
-    assert_eq!(party.members[3].tp, 52);
     party.members[0].ailments = ALL_AILMENTS;
     cast(&mut party, &menus, 3, 0, 6, false, Some(Remedy));
     assert!(party.members[0].ailments.is_empty());
@@ -764,9 +722,9 @@ fn only_a_learned_guard_uses_max_tp_for_a_shared_arte() {
     );
     menus.special_guards.insert(key(0), arte.clone());
     let mut data = data();
-    data.rules = Some(Arc::new(menus));
+    data.rules = Arc::new(menus);
     let mut party = roster(&data);
-    let menus = data.rules.as_ref().unwrap();
+    let menus = &data.rules;
     assert_eq!(party.members[0].technique_cost(menus, &arte, false), 8);
     for member in &mut party.members[..2] {
         member.techniques.insert(arte.clone());
@@ -781,147 +739,142 @@ fn only_a_learned_guard_uses_max_tp_for_a_shared_arte() {
 #[test]
 fn equipment_and_save_point_skills_apply_the_actual_cast_cost() {
     use resonance_content::menu_data::TpDiscount;
-    let mut menus = technique_menu();
-    let item = equipment();
-    menus.items = (0..3).map(|id| (key(id), item.clone())).collect();
-    menus.items.get_mut(&key(1)).unwrap().properties.tp_discount = TpDiscount::Third;
-    menus.items.get_mut(&key(2)).unwrap().properties.tp_discount = TpDiscount::Half;
     let mut data = data();
-    for id in [1, 2] {
-        data.items.get_mut(&key(id)).unwrap().equipment_kind =
-            Some(symphonia_constants::EquipmentClass::Accessory);
+    let menus = Arc::make_mut(&mut data.rules);
+    for (id, discount) in [(1, TpDiscount::Third), (2, TpDiscount::Half)] {
+        let item = &mut menus.items[&key(id)];
+        item.category = ItemCategory::Ring;
+        item.properties.tp_discount = discount;
     }
-    data.rules = Some(Arc::new(menus.clone()));
     let mut party = roster(&data);
+    let menus = &data.rules;
     party.formation = vec![key(0), key(3)];
     party.members[3].techniques.insert(key(4));
     party.members[3].equipment[3] = Some(key(1));
-    assert_eq!(party.members[3].technique_cost(&menus, &key(4), false), 5);
+    assert_eq!(party.members[3].technique_cost(menus, &key(4), false), 5);
     party.members[3].equipment[3] = Some(key(2));
-    assert_eq!(party.members[3].technique_cost(&menus, &key(4), false), 4);
+    assert_eq!(party.members[3].technique_cost(menus, &key(4), false), 4);
     party.items.insert(key(1), 1);
     assert!(party.set_ex_gem(&data, 3, 0, 1).unwrap());
     assert!(party.set_ex_skill(&data, 3, 0, &key(31)).unwrap());
     party.members[0].hp = 1;
     party.members[3].tp = 1;
-    assert_eq!(party.members[3].technique_cost(&menus, &key(4), true), 1);
-    cast(&mut party, &menus, 3, 0, 4, false, None);
-    cast(&mut party, &menus, 3, 0, 4, true, Some(Recovery));
+    assert_eq!(party.members[3].technique_cost(menus, &key(4), true), 1);
+    cast(&mut party, menus, 3, 0, 4, false, None);
+    cast(&mut party, menus, 3, 0, 4, true, Some(Recovery));
     assert_eq!((party.members[0].hp, party.members[3].tp), (31, 0));
-    cast(&mut party, &menus, 3, 0, 4, true, None);
+    cast(&mut party, menus, 3, 0, 4, true, None);
 }
 
-#[test]
-fn ailments_and_queued_buffs_roundtrip() {
-    let (data, mut party) = sample();
-    for petrified in [false, true] {
-        let ailments = Ailments {
-            petrified,
-            ..ALL_AILMENTS
+resonance_content::scenarios! {
+    setup { let (data, mut party) = sample(); }
+
+    ailments_and_queued_buffs_roundtrip {
+        for petrified in [false, true] {
+            let ailments = Ailments {
+                petrified,
+                ..ALL_AILMENTS
+            };
+            party.members[0].ailments = ailments;
+            party.members[0]
+                .queued_buffs
+                .insert(StatBuff::MagicDefenseUp);
+            let value = snapshot(&party);
+            let loaded: Party = serde_json::from_value(value.clone()).unwrap();
+            observe!(
+                loaded.members[0].ailments => ailments,
+                loaded.members[0].queued_buffs => [StatBuff::MagicDefenseUp].into(),
+            );
+            loaded.validate(&data).unwrap();
+            assert_eq!(snapshot(&loaded), value);
+        }
+        let native = snapshot(&party);
+        for missing in ["ailments", "queued_buffs"] {
+            let mut incomplete = native.clone();
+            incomplete["members"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(missing);
+            assert!(serde_json::from_value::<Party>(incomplete).is_err());
+        }
+        let mut legacy = native;
+        legacy["members"][0]["conditions"] = json!(0);
+    } => [serde_json::from_value::<Party>(legacy).is_err()];
+
+    equipment_transfers_items_and_tracks_stack_limits_and_discoveries {
+        party.change_item(&data, &key(1), 3).unwrap();
+        party.change_item(&data, &key(2), 1).unwrap();
+        party.equip(&data, 0, &key(1), EquipSource::Scenario)?;
+        assert_eq!(party.items[&key(1)], 2);
+        party.equip(&data, 0, &key(2), EquipSource::Scenario)?;
+        assert_eq!(party.items[&key(1)], 3);
+        assert!(!party.items.contains_key(&key(2)));
+        assert_eq!(party.members[0].equipment[0], Some(key(2)));
+        party.equip_slot(&data, 0, 0, None)?;
+        assert_eq!(party.items[&key(2)], 1);
+        assert_eq!(party.members[0].equipment[0], None);
+        assert!(party.change_item(&data, &key(3), 10).unwrap());
+        assert_eq!(party.items[&key(3)], 1);
+        assert!(!party.change_item(&data, &key(3), 1).unwrap());
+        party.change_item(&data, &key(3), -8).unwrap();
+    } => [
+        !party.items.contains_key(&key(3)),
+        party.found_items.contains(&key(3)), party.recent_items[0] => key(3),
+    ];
+
+    an_equipment_swap_with_no_room_leaves_inventory_and_equipment_intact {
+        party.change_item(&data, &key(3), 1).unwrap();
+        party.equip(&data, 0, &key(3), EquipSource::Scenario)?;
+        party.change_item(&data, &key(3), 1).unwrap();
+        party.change_item(&data, &key(1), 2).unwrap();
+        let before = party.items.clone();
+        for equip in [true, false] {
+            let result = if equip {
+                party.equip(&data, 0, &key(1), EquipSource::Scenario)
+            } else {
+                party.equip_slot(&data, 0, 0, None)
+            };
+            assert!(result.is_err(), "equip {equip}");
+            assert_eq!(party.items, before);
+            assert_eq!(party.members[0].equipment[0], Some(key(3)));
+        }
+    }
+
+    malformed_equipped_item_is_a_transaction_error_without_partial_swap {
+        party.change_item(&data, &key(1), 1).unwrap();
+        party.members[0].equipment[0] = Some(key(u16::MAX));
+        let attempt = |p: &mut Party, d: &SessionData| {
+            unchanged(p, |p| p.equip_slot(d, 0, 0, Some(&key(1))))
+                .unwrap_err()
+                .to_string()
         };
-        party.members[0].ailments = ailments;
-        party.members[0]
-            .queued_buffs
-            .insert(StatBuff::MagicDefenseUp);
-        let value = snapshot(&party);
-        let loaded: Party = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(loaded.members[0].ailments, ailments);
+        assert_eq!(attempt(&mut party, &data), "unknown equipped item");
+        party.members[0].equipment[0] = None;
+        let mut stale = data.clone();
+        stale.rules = Arc::new(technique_menu());
+        party.bind_rules(&stale);
+        party.validate(&data)?;
         assert_eq!(
-            loaded.members[0].queued_buffs,
-            [StatBuff::MagicDefenseUp].into()
+            attempt(&mut party, &data),
+            "equipment properties were not prepared for item items/test-1"
         );
-        loaded.validate(&data).unwrap();
-        assert_eq!(snapshot(&loaded), value);
-    }
-    let native = snapshot(&party);
-    for missing in ["ailments", "queued_buffs"] {
-        let mut incomplete = native.clone();
-        incomplete["members"][0]
-            .as_object_mut()
+        stale
+            .characters
+            .get_mut(&key(0))
             .unwrap()
-            .remove(missing);
-        assert!(serde_json::from_value::<Party>(incomplete).is_err());
-    }
-    let mut legacy = native;
-    legacy["members"][0]["conditions"] = json!(0);
-    assert!(serde_json::from_value::<Party>(legacy).is_err());
-}
-
-#[test]
-fn equipment_transfers_items_and_tracks_stack_limits_and_discoveries() {
-    let (data, mut party) = sample();
-    party.change_item(&data, &key(1), 3).unwrap();
-    party.change_item(&data, &key(2), 1).unwrap();
-    party.equip(&data, 0, &key(1)).unwrap();
-    assert_eq!(party.items[&key(1)], 2);
-    party.equip(&data, 0, &key(2)).unwrap();
-    assert_eq!(party.items[&key(1)], 3);
-    assert!(!party.items.contains_key(&key(2)));
-    assert_eq!(party.members[0].equipment[0], Some(key(2)));
-    party.unequip(&data, 0, 0).unwrap();
-    assert_eq!(party.items[&key(2)], 1);
-    assert_eq!(party.members[0].equipment[0], None);
-    assert!(party.change_item(&data, &key(3), 10).unwrap());
-    assert_eq!(party.items[&key(3)], 1);
-    assert!(!party.change_item(&data, &key(3), 1).unwrap());
-    party.change_item(&data, &key(3), -8).unwrap();
-    assert!(!party.items.contains_key(&key(3)));
-    assert!(party.found_items.contains(&key(3)));
-    assert_eq!(party.recent_items[0], key(3));
-}
-
-#[test]
-fn an_equipment_swap_with_no_room_leaves_inventory_and_equipment_intact() {
-    let (data, mut party) = sample();
-    party.change_item(&data, &key(3), 1).unwrap();
-    party.equip(&data, 0, &key(3)).unwrap();
-    party.change_item(&data, &key(3), 1).unwrap();
-    party.change_item(&data, &key(1), 2).unwrap();
-    let before = party.items.clone();
-    for equip in [true, false] {
-        let result = if equip {
-            party.equip(&data, 0, &key(1))
-        } else {
-            party.unequip(&data, 0, 0)
-        };
-        assert!(result.is_err(), "equip {equip}");
-        assert_eq!(party.items, before);
-        assert_eq!(party.members[0].equipment[0], Some(key(3)));
-    }
-}
-
-#[test]
-fn malformed_equipped_item_is_a_transaction_error_without_partial_swap() {
-    let mut data = data();
-    let mut party = roster(&data);
-    party.change_item(&data, &key(1), 1).unwrap();
-    party.members[0].equipment[0] = Some(key(u16::MAX));
-    let attempt = |p: &mut Party, d: &SessionData| {
-        unchanged(p, |p| p.equip_slot(d, 0, 0, Some(&key(1))))
-            .unwrap_err()
-            .to_string()
-    };
-    assert_eq!(attempt(&mut party, &data), "unknown equipped item");
-    party.members[0].equipment[0] = None;
-    data.rules = Some(Arc::new(technique_menu()));
-    party.bind_rules(&data);
-    party.validate(&data).unwrap();
-    assert_eq!(
-        attempt(&mut party, &data),
-        "equipment properties were not prepared for item items/test-1"
-    );
-    data.characters.get_mut(&key(0)).unwrap().equipment[0] = Some(key(1));
-    assert!(Party::new(&data, Default::default()).is_err());
+            .initial
+            .equipment
+            .insert(resonance_content::titles::Slot::Weapon, key(1));
+    } => [Party::new(&stale, Default::default()).is_err()];
 }
 
 #[test]
 fn saved_equipment_and_edits_share_slot_and_character_eligibility() {
     let mut data = data();
-    data.items.get_mut(&key(1)).unwrap().allowed_characters =
-        resonance_content::items::Characters::Named(vec![key(0)]);
-    data.items.get_mut(&key(2)).unwrap().equipment_kind =
-        Some(symphonia_constants::EquipmentClass::Accessory);
-    data.items.get_mut(&key(3)).unwrap().equipment_kind = None;
+    let items = &mut Arc::make_mut(&mut data.rules).items;
+    items[&key(1)].characters = resonance_content::items::Characters::Named(vec![key(0)]);
+    items[&key(2)].category = ItemCategory::Ring;
+    items[&key(3)].category = ItemCategory::Unclassified;
     let mut party = roster(&data);
     party.validate(&data).unwrap(); // Empty equipment is valid.
     for id in 1..=3 {
@@ -936,9 +889,20 @@ fn saved_equipment_and_edits_share_slot_and_character_eligibility() {
         saved.members[member].equipment[slot] = Some(key(id));
         assert!(saved.validate(&data).is_err());
         let owner = key(member as u16);
-        data.characters.get_mut(&owner).unwrap().equipment[slot] = Some(key(id));
+        let slot = resonance_content::titles::Slot::ALL[slot];
+        data.characters
+            .get_mut(&owner)
+            .unwrap()
+            .initial
+            .equipment
+            .insert(slot, key(id));
         assert!(Party::new(&data, Default::default()).is_err());
-        data.characters.get_mut(&owner).unwrap().equipment[slot] = None;
+        data.characters
+            .get_mut(&owner)
+            .unwrap()
+            .initial
+            .equipment
+            .remove(&slot);
     }
     assert!(party.equip_slot(&data, 0, 0, Some(&key(1))).unwrap());
     for slot in [3, 4] {
@@ -949,10 +913,10 @@ fn saved_equipment_and_edits_share_slot_and_character_eligibility() {
         party.members[0].equipment,
         [Some(key(1)), None, None, Some(key(2)), Some(key(2)), None]
     );
-    party.unequip(&data, 0, 0).unwrap();
+    party.equip_slot(&data, 0, 0, None).unwrap();
     party.validate(&data).unwrap();
     assert_eq!(party.items[&key(1)], 2);
-    data.rules = Some(Arc::new(technique_menu()));
+    Arc::make_mut(&mut data.rules).items.shift_remove(&key(2));
     assert_eq!(
         party.validate(&data).unwrap_err().to_string(),
         format!(
@@ -966,11 +930,8 @@ fn saved_equipment_and_edits_share_slot_and_character_eligibility() {
 #[test]
 fn field_growth_and_healing_use_saved_gameplay_randomness() {
     let data = Arc::new(native_data());
-    let main = script(&[
-        (NativeCall::RaisePartyMemberLevel, &[1, 3]),
-        (NativeCall::AdjustPartyVitals, &[0]),
-    ]);
-    let words = scenario(&main, &[]);
+    let main = commands![RaisePartyMemberLevel(1, 3), AdjustPartyVitals(0)];
+    let program = scene::program(&main, &[], None);
     let gameplay = crate::GameplayRandom::new(41);
     let run = |cosmetic| {
         let mut party = roster(&data);
@@ -982,7 +943,7 @@ fn field_growth_and_healing_use_saved_gameplay_randomness() {
             gameplay_random: gameplay,
             ..Default::default()
         };
-        let events = native_runtime(data.clone(), world, words.clone());
+        let events = scene::runtime(program.clone(), fixture::resources(data.clone()), world);
         assert_eq!(events.world.random_state, cosmetic);
         assert_ne!(events.world.gameplay_random, gameplay);
         let party = events.world.party.unwrap();
@@ -1016,13 +977,12 @@ fn level_recovery_and_currency_update_persistent_state() {
             3
         })
         .unwrap();
-    assert_eq!(draws, 14);
-    assert_eq!(party.members[0].experience, 30);
-    assert_eq!(party.members[0].hp, 104);
-    assert_eq!(party.members[0].tp, 24);
-    assert_eq!(
-        party.members[0].active_shortcuts(),
-        [Some(key(10)), None, None, None]
+    observe!(
+        draws => 14,
+        party.members[0].experience => 30,
+        party.members[0].hp => 104,
+        party.members[0].tp => 24,
+        party.members[0].active_shortcuts() => [Some(key(10)), None, None, None],
     );
     party
         .raise_level(&data, 0, 2, None, || {
@@ -1082,12 +1042,9 @@ fn battle_growth_preserves_experience_vitals_and_technique_owner_order() {
     let mut data = data();
     let member = data.characters.get_mut(&key(0)).unwrap();
     member.allowed_techniques = vec![key(12), key(10), key(11), key(13), key(14), key(99)];
-    member.level_techniques = [
-        (2, vec![key(10), key(11), key(12), key(99)]),
-        (3, vec![key(13)]),
-        (4, vec![key(14)]),
-    ]
-    .into();
+    data.automatic_levels = table(10..13, |_| 2);
+    data.automatic_levels
+        .extend([(key(99), 2), (key(13), 3), (key(14), 4)]);
     member.growth[0].random = 0;
     let mut party = roster(&data);
     party.members[0].techniques.insert(key(99));
@@ -1115,16 +1072,15 @@ fn battle_growth_preserves_experience_vitals_and_technique_owner_order() {
         )
         .unwrap();
     assert_eq!(draws, 14); // Even a zero-random growth range consumes a draw.
-    assert_eq!(party.members[0].level, 3);
-    assert_eq!(party.members[0].experience, 37);
-    assert_eq!((party.members[0].hp, party.members[0].tp), (17, 3));
-    assert_eq!(party.members[0].ailments.poison, Poison::Mild);
-    assert_eq!(party.members[0].base_stats[0], 104);
-    assert_eq!(learned.techniques, [key(12), key(10), key(13)]);
-    assert_eq!(learned.notices, [key(10), key(13)]);
-    assert_eq!(
-        party.members[0].active_shortcuts(),
-        [Some(key(12)), Some(key(10)), Some(key(13)), None]
+    observe!(
+        party.members[0].level => 3,
+        party.members[0].experience => 37,
+        (party.members[0].hp, party.members[0].tp) => (17, 3),
+        party.members[0].ailments.poison => Poison::Mild,
+        party.members[0].base_stats[0] => 104,
+        learned.techniques => [key(12), key(10), key(13)],
+        learned.notices => [key(10), key(13)],
+        party.members[0].active_shortcuts() => [Some(key(12)), Some(key(10)), Some(key(13)), None],
     );
     party
         .gain_experience(&data, 0, 0, [1; 7], |_| Ok(true), || panic!("no new level"))

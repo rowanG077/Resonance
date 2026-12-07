@@ -1,12 +1,10 @@
 //! Steam enemy packages contain a halfword section directory and absolute member pointers.
 use crate::{
-    audio_effects, battle_martial::Catalogue, battle_profiles, battle_voices, monsters::section,
-    prelude::*,
+    battle_martial::Catalogue, battle_profiles, battle_voices, monsters::section, prelude::*,
 };
 use resonance_content::{
     action, arte,
-    battle_action::{ActionPose, EnemyActions, EnemyEvent, EnemyExecution},
-    battle_voice::Sound,
+    battle_action::{EnemyActions, EnemyEvent, EnemyExecution},
 };
 
 mod carried;
@@ -21,6 +19,9 @@ pub(crate) use owner::cook;
 type ArteKeys = NativeBindings<arte::document::Entry>;
 
 struct ActionBindings<'a> {
+    source: &'a Source,
+    common: Package<'a>,
+    banks: battle_voices::EnemyBanks,
     martial: Catalogue,
     keys: ArteKeys,
     spells: BTreeMap<u16, arte::document::Key>,
@@ -40,17 +41,6 @@ fn float(data: &[u8], at: usize) -> Result<f32> {
     le::Floats(data, "native enemy number").get(at)
 }
 
-fn recovery_pose(clip: u8, rate: f32, blend: u8, repeat: bool) -> ActionPose {
-    ActionPose {
-        clip: clip.into(),
-        start: 0.,
-        end: None,
-        rate,
-        blend,
-        repeat,
-    }
-}
-
 fn attachment_slot(name: &str) -> Option<u8> {
     let (prefix, suffix) = name.split_at_checked(2)?;
     if prefix.eq_ignore_ascii_case("kk") {
@@ -60,26 +50,13 @@ fn attachment_slot(name: &str) -> Option<u8> {
     }
 }
 
-fn elapsed(at: u16, holds: &[(u16, u8)]) -> u16 {
-    at + holds
-        .iter()
-        .filter(|(start, _)| *start < at)
-        .map(|(_, ticks)| u16::from(*ticks))
-        .sum::<u16>()
-}
-
 fn physical_effect(bytes: &[u8], effect: u16) -> Result<u16> {
     let start = word(bytes, 0x1cc)? as usize;
     ensure!(start >= 0x1f8, "physical contact has no enemy effect bank");
     // Aliases may address the original bounded package tail beyond the bank's
     // declared roots. Do not bound this read by the next member.
-    let bank = bytes
-        .get(start..)
-        .context("enemy effect bank exceeds package")?;
-    ensure!(
-        bank.starts_with(b"ef1\0") && bank.len() >= 40,
-        "invalid enemy effect bank"
-    );
+    let bank = lookup!(bytes[start..] => "enemy effect bank exceeds package")?;
+    requirements!("invalid enemy effect bank" => bank.starts_with(b"ef1\0"), bank.len() >= 40);
     if effect < u16::from(bank[4]) {
         return Ok(effect);
     }
@@ -156,9 +133,8 @@ mod tests {
         let localized = Library::open_with_languages(root, &[], "french", "english")?;
         for (key, expected) in [(&changed, "Stop"), (&other, "Attention")] {
             let action = localized.snapshot().capture_resource(key)?;
-            assert_eq!(
-                action.enemy().context("missing attack")?.events(),
-                track(expected)?.events()
+            observe!(
+                action.enemy().context("missing attack")?.events() => track(expected)?.events(),
             );
         }
         Ok(())
@@ -166,18 +142,13 @@ mod tests {
 
     #[test]
     fn physical_effect_aliases_require_the_original_empty_program() -> Result<()> {
-        let mut bytes = vec![0; 0x1f8 + 64];
-        bytes[0x1cc..0x1d0].copy_from_slice(&0x1f8u32.to_le_bytes());
-        let bank = &mut bytes[0x1f8..];
-        bank[..4].copy_from_slice(b"ef1\0");
-        bank[4] = 2;
-        bank[12..16].copy_from_slice(&40u32.to_le_bytes());
-        bank[24..28].copy_from_slice(&48u32.to_le_bytes());
-        bank[40..48].copy_from_slice(&[0, 0, 254, 0, 0, 0, 0, 0]);
-        bank[54..56].copy_from_slice(&8u16.to_le_bytes());
-        assert_eq!(physical_effect(&bytes, 1)?, 1);
-        assert_eq!(physical_effect(&bytes, 2)?, 0);
-        assert!(physical_effect(&bytes, 3).is_err());
+        let mut bytes = native_row!(0x1f8; 0x1cc => 0x1f8u32).to_vec();
+        bytes.extend(native_row!(64;
+            0 => u32::from_le_bytes(*b"ef1\0"), 4 => 2u8, 12 => 40u32, 24 => 48u32,
+            42 => 254u8, 54 => 8u16,
+        ));
+        let lookup = |id| physical_effect(&bytes, id);
+        observe!(lookup(1)? => 1, lookup(2)? => 0, lookup(3).is_err());
         bytes[0x1f8 + 42] = 0;
         assert!(physical_effect(&bytes, 2).is_err());
         Ok(())

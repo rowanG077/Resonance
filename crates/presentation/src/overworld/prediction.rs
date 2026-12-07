@@ -1,4 +1,6 @@
 use super::*;
+use crate::field_view::prediction::{Endpoint, Key};
+use resonance_events::Fork;
 
 #[allow(clippy::too_many_arguments)] // Scene endpoints and independent Bevy presentation resources.
 pub(super) fn update(
@@ -29,18 +31,15 @@ pub(super) fn update(
     if scene.session.menu.is_some() {
         input.menu = input.menu.for_menu_prediction();
     }
-    let key = crate::field_view::prediction::Key::World(source, input);
-    prediction.predict(key, || {
+    let key = Key::World(source, input);
+    prediction.predict(key, |sources| {
         let _timer = crate::performance::smoothing_profile::Timer::start(0);
-        let mut fork = resonance_events::OperationFork::default();
         let mut next = Scene {
-            session: scene.session.fork_for_prediction(&mut fork),
+            session: scene.session.fork(sources),
             package: scene.package.clone(),
             selected_models: scene.selected_models.clone(),
-            marker_presentations: scene.marker_presentations.clone(),
             alternates: scene.alternates.clone(),
             sky: scene.sky,
-            generation: scene.generation.clone(),
             landmarks: scene.landmarks.clone(),
             pending_step: None,
             animation: scene.animation.clone(),
@@ -54,9 +53,9 @@ pub(super) fn update(
                 && next.session.events.world.world_transition.is_none()
                 && next.session.world_destination().is_none()
             {
-                crate::field_view::prediction::Endpoint::World(next, fork)
+                Endpoint::World(next)
             } else {
-                crate::field_view::prediction::Endpoint::Hold(fork)
+                Endpoint::Hold
             },
         )
     });

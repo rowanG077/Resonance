@@ -86,7 +86,7 @@ impl Owner {
             return Ok(());
         }
         screen.set_battle_command(&self.snapshot(session));
-        screen.set_battle_targets(session.page.targets(battle)?);
+        screen.set_battle_targets(session.view.targets(battle)?);
         let started = screen.0.prime().and_then(|_| {
             // Reopening a child here would bypass editor admission and can
             // repeatedly launch the same failing screen.
@@ -106,13 +106,13 @@ impl Owner {
         &mut self,
         script: &mut Script,
         input: Input,
-    ) -> (MenuOrder, Option<i16>) {
+    ) -> (MenuOrder, Option<symphonia_constants::ServiceCue>) {
         let Some(screen) = script.active() else {
             return (MenuOrder::Close, None);
         };
         match screen.advance_battle(input) {
-            Ok((step, _)) if step.closed => (MenuOrder::Close, step.cue),
-            Ok((step, order)) => (order.unwrap_or(MenuOrder::Idle), step.cue),
+            Ok(step) if step.closed => (MenuOrder::Close, step.cue),
+            Ok(step) => (step.battle.unwrap_or(MenuOrder::Idle), step.cue),
             Err(error) => {
                 self.script_failed(script, error);
                 (MenuOrder::Close, None)
@@ -148,8 +148,8 @@ mod tests {
         ui.set_encounter("battle", 2);
         ui.retain("preference", 3);
         owner.close_script(&mut script);
-        assert_eq!(owner.memory().ui.snapshot().len(), 1);
-        assert_eq!(owner.memory().ui.value("preference"), Some(3));
+        assert_eq!(owner.memory().snapshot().len(), 1);
+        assert_eq!(owner.memory().value("preference"), Some(3));
         owner.open_script(&mut script, &frame(View::Strip), None);
         let ui = script.screen.as_ref().unwrap().ui();
         assert_eq!(ui.value("temporary"), None);
@@ -165,16 +165,13 @@ mod tests {
             ..Default::default()
         };
         owner.open_script(&mut missing, &frame(View::Strip), None);
-        assert!(owner.take_failure().is_some());
-        assert_eq!(
-            owner.advance_script(&mut missing, Input::confirm()).0,
-            MenuOrder::Close
+        observe!("missing command script";
+            owner.take_failure().is_some();
+            owner.advance_script(&mut missing, Input::confirm()).0 => MenuOrder::Close;
         );
 
         let first = ActorId::from_index(7)?;
-        let tech = View::TechTarget {
-            target: Some(first),
-        };
+        let tech = super::super::test_tech(first);
         let strip = "battle::submit(battle::Order::Strip(Command::Tech, battle::Request::Open, false, false, false, false));";
         for (view, decision) in [
             (
@@ -200,7 +197,7 @@ mod tests {
                 "battle::submit(battle::Order::Target(1, true, false));",
             ),
             (
-                View::Inventory(list(3)),
+                View::Inventory(list(3).into(), None),
                 "battle::submit(battle::Order::Items(battle::Request::Target, 4));",
             ),
         ] {
@@ -255,7 +252,7 @@ mod tests {
         let mut branch = script.clone();
         let (order, cue) = owner.advance_script(&mut branch, Input::step(1));
         assert!(matches!(order, MenuOrder::Strip { .. }));
-        assert_eq!(cue, Some(1));
+        assert_eq!(cue, Some(symphonia_constants::ServiceCue::Navigate));
         assert!(has_text(&branch, "Equipment") && has_text(&branch, "Unavailable"));
         assert!(has_text(&script, "Strategy"));
         command.view = View::Editor(Page::Strategy);

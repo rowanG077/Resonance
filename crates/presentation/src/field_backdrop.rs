@@ -39,6 +39,9 @@ impl Backdrop {
         tile.size = self.size;
         tile.rgba = [self.shade, self.shade, self.shade, 255];
         tile.blend = Some(Blend::Alpha);
-        world.billboards.insert(i32::MIN + index as i32, tile);
+        world
+            .effects
+            .billboards
+            .insert(i32::MIN + index as i32, tile);
     }
 }

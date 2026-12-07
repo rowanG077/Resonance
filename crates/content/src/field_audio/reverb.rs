@@ -1,1 +1,1 @@
-pub use resonance_audio::reverb::{Buses, Parameters, optional};
+pub use resonance_audio::reverb::{Buses, Parameters, Presets};

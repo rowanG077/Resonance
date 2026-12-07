@@ -7,6 +7,8 @@ use resonance_battle::{
     EffectModelParent as Attachment, ParticleFrame, ParticleGeometry, ParticleOriginAttachment,
 };
 use resonance_content::animation::{Matrix, multiply, pose::Palette};
+#[cfg(test)]
+use resonance_content::battle_action::Command as Op;
 
 fn scalar(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -157,13 +159,11 @@ impl Cache {
         if self.key != Some(key) {
             self.prepare(key, from, particles, to);
         }
-        for (index, out) in self.frame.actors.iter_mut().enumerate() {
-            if let Some(b) = to.frame.actors.get(index) {
-                let a = &from.actors[index];
-                if nearby(a.position, b.position) {
-                    out.position = vector(a.position, b.position, t);
-                    out.heading = angle(a.heading, b.heading, t);
-                }
+        let actors = from.actors.iter().zip(&to.frame.actors);
+        for (out, (a, b)) in self.frame.actors.iter_mut().zip(actors) {
+            if nearby(a.position, b.position) {
+                out.position = vector(a.position, b.position, t);
+                out.heading = angle(a.heading, b.heading, t);
             }
         }
         // A cut or a rounded midpoint directly above the focus holds both pose and lens.
@@ -516,8 +516,13 @@ fn geometry(a: &ParticleGeometry, b: &ParticleGeometry, out: &mut ParticleGeomet
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::battle::fixtures::actor_id;
     use crate::battle_view::fixtures::{bones, particle_model, particles};
-    use resonance_battle::{ActorShadowFrame, GroundedHost, ModelFrame, ResourceId};
+    use resonance_battle::{
+        ActorShadowFrame, GroundedHost, ModelFrame, ResourceId, WeaponAttachment, WeaponFrame,
+    };
+    use resonance_content::observe;
+    use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3};
 
     fn model() -> ModelFrame {
         ModelFrame {
@@ -527,8 +532,32 @@ mod tests {
                 color: [0, 0, 0, 128],
             }),
             bones: bones([Mat4::IDENTITY; 64]),
-            ..crate::battle::fixtures::model(ActorId::from_index(0).unwrap())
+            ..crate::battle::fixtures::model(actor_id(0))
         }
+    }
+
+    fn armed(owner: ModelFrame) -> BattleFrame {
+        BattleFrame {
+            weapons: vec![weapon(&owner)],
+            models: vec![owner],
+            ..default()
+        }
+    }
+
+    fn joint(model: &ModelFrame, index: usize) -> Mat4 {
+        Mat4::from_cols_array_2d(&model.world) * Mat4::from_cols_array_2d(&model.bones[index])
+    }
+
+    fn turning_pair() -> (BattleFrame, prediction::Endpoint) {
+        let mut owner = model();
+        owner.bones = bones([Mat4::from_translation(Vec3::X * 50.)]);
+        let from = BattleFrame {
+            models: vec![owner],
+            ..default()
+        };
+        let mut to = endpoint(from.clone());
+        to.frame.models[0].world = Mat4::from_rotation_y(FRAC_PI_2).to_cols_array_2d();
+        (from, to)
     }
 
     fn endpoint(frame: BattleFrame) -> prediction::Endpoint {
@@ -540,34 +569,20 @@ mod tests {
 
     #[test]
     fn turning_actor_keeps_inertial_cloth_shape_and_animated_pin_and_guide() {
-        use resonance_content::animation::{Bone, Skeleton as Rig, Transform as Trs};
+        use resonance_content::animation::Skeleton as Rig;
         let pin = Vec3::X * 5.;
         let free = Vec3::new(5., 0., -15.);
         let world = |t: f32| Mat4::from_rotation_y(3.1 * t);
         let twist = |t: f32| Quat::from_rotation_z((178. * t - 89.).to_radians());
         let authored = |t: f32| Quat::from_rotation_y(1.6 * t);
         let frame = |t| {
-            let rig = Rig {
-                bones: [pin, Vec3::NEG_Z * 10., Vec3::NEG_Z * 10.]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, position)| Bone {
-                        name: i.to_string(),
-                        parent: i.checked_sub(1).map(|parent| parent as u16),
-                        parent_transform: None,
-                        shadow_bounds: true,
-                        bind: Trs {
-                            translation: position.to_array(),
-                            rotation: if i == 0 {
-                                authored(t).to_array()
-                            } else {
-                                Quat::IDENTITY.to_array()
-                            },
-                            ..Trs::default()
-                        },
-                    })
-                    .collect(),
-            };
+            let mut rig = Rig::roots(["0", "1", "2"]);
+            rig.bones[0].bind.translation = pin.to_array();
+            rig.bones[0].bind.rotation = authored(t).to_array();
+            for (parent, bone) in rig.bones[1..].iter_mut().enumerate() {
+                bone.parent = Some(parent as u16);
+                bone.bind.translation = (Vec3::NEG_Z * 10.).to_array();
+            }
             let mut bones = Palette::bind(&rig).unwrap();
             // The held pin lags the animation and the free joint counter-rotates.
             let held_pin = world(t).transform_point3(pin) + Vec3::Y * t;
@@ -607,16 +622,15 @@ mod tests {
                 guide,
             ];
             for (i, expected) in expected.into_iter().enumerate() {
-                let actual = Mat4::from_cols_array_2d(&body.world)
-                    * Mat4::from_cols_array_2d(&body.bones[i]);
+                let actual = joint(body, i);
                 assert!(actual.abs_diff_eq(expected, 0.0001), "joint {i} at {t}");
             }
         }
     }
 
-    fn weapon(owner: &ModelFrame) -> resonance_battle::WeaponFrame {
-        let attachment = resonance_battle::WeaponAttachment::Bone(0);
-        resonance_battle::WeaponFrame {
+    fn weapon(owner: &ModelFrame) -> WeaponFrame {
+        let attachment = WeaponAttachment::Bone(0);
+        WeaponFrame {
             attachment: Some(attachment),
             tint: owner.tint,
             material: owner.material,
@@ -629,8 +643,8 @@ mod tests {
     #[test]
     fn only_a_child_still_attached_follows_the_host_lift() {
         let host = model().actor;
-        let child = ActorId::from_index(1).unwrap();
-        let other = ActorId::from_index(2).unwrap();
+        let child = actor_id(1);
+        let other = actor_id(2);
         let frame = |lift: f32, binding, visible| {
             let mut owner = model();
             owner.sole_points = Some(Arc::from([(1, [0.; 3])]));
@@ -685,7 +699,7 @@ mod tests {
             owner.bones = bones(heights.map(|h| Mat4::from_translation(Vec3::Y * h)));
             owner.ground_soles();
             let mut victim = ModelFrame {
-                actor: ActorId::from_index(1).unwrap(),
+                actor: actor_id(1),
                 grounded_host: Some(GroundedHost::Lift {
                     host: owner.actor,
                     source: owner.actor,
@@ -694,7 +708,7 @@ mod tests {
             };
             victim.world[3][1] = 40.;
             let child = ModelFrame {
-                actor: ActorId::from_index(2).unwrap(),
+                actor: actor_id(2),
                 grounded_host: Some(GroundedHost::Joint(victim.actor, 0)),
                 ..model()
             };
@@ -717,13 +731,12 @@ mod tests {
             assert_eq!(body.sole_lift, y - scalar(2., 6., t));
             assert_eq!(body.particle_world, from.models[1].particle_world);
             let victim = &rendered.models[0];
-            assert_eq!(victim.world[3][1], 40. + body.sole_lift);
-            assert_eq!(rendered.weapons[1].world, victim.world);
-            assert_eq!(rendered.models[2].world, victim.world);
-            assert_eq!(rendered.weapons[2].world, victim.world);
-            assert_eq!(
-                rendered.weapons[0].world,
-                resonance_battle::WeaponAttachment::Bone(0).world(body)
+            observe!(
+                victim.world[3][1] => 40. + body.sole_lift,
+                rendered.weapons[1].world => victim.world,
+                rendered.models[2].world => victim.world,
+                rendered.weapons[2].world => victim.world,
+                rendered.weapons[0].world => WeaponAttachment::Bone(0).world(body),
             );
         }
     }
@@ -738,14 +751,10 @@ mod tests {
             owner.particle_world = owner.world;
             owner.sole_points = Some(Arc::from([(0, sole.to_array())]));
             owner.bones = bones([Mat4::from_rotation_z(angle)]);
-            BattleFrame {
-                weapons: vec![weapon(&owner)],
-                models: vec![owner],
-                ..Default::default()
-            }
+            armed(owner)
         };
-        let from = frame(-std::f32::consts::FRAC_PI_3);
-        let mut to = endpoint(frame(std::f32::consts::FRAC_PI_3));
+        let from = frame(-FRAC_PI_3);
+        let mut to = endpoint(frame(FRAC_PI_3));
         let mut glow = particles(1)?.remove(0);
         glow.origin = [0., 1., 0.];
         glow.origin_attachment = Some(ParticleOriginAttachment {
@@ -761,41 +770,28 @@ mod tests {
             let (rendered, output) =
                 cache.sample((1, 1), &from, std::slice::from_ref(&glow), &to, alpha);
             let body = &rendered.models[0];
-            let ankle = resonance_battle::WeaponAttachment::Bone(0).world(body);
+            let ankle = WeaponAttachment::Bone(0).world(body);
             let height = Mat4::from_cols_array_2d(&ankle).transform_point3(sole).y;
             assert!(height.abs() < 0.0001, "sole height {height} at {alpha}");
             assert_eq!(rendered.weapons[0].world, ankle);
             assert_eq!(output[0].origin[1], ankle[3][1]);
             assert_eq!(body.particle_world, from.models[0].particle_world);
         }
-        assert_eq!(from.models[0].world[3][1], 1.);
-        assert_eq!(to.frame.models[0].world[3][1], 1.);
+        observe!(from.models[0].world[3][1] => 1., to.frame.models[0].world[3][1] => 1.);
         Ok(())
     }
 
     #[test]
     fn weapons_follow_rendered_owner_bones() {
-        let mut owner = model();
-        owner.bones = bones([Mat4::from_translation(Vec3::X * 50.)]);
-        let weapon = weapon(&owner);
-        let from = BattleFrame {
-            models: vec![owner],
-            weapons: vec![weapon],
-            ..Default::default()
-        };
-        let mut to = endpoint(from.clone());
-        to.frame.models[0].world =
-            Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2).to_cols_array_2d();
-        to.frame.weapons[0].world = (Mat4::from_cols_array_2d(&to.frame.models[0].world)
-            * Mat4::from_cols_array_2d(&to.frame.models[0].bones[0]))
-        .to_cols_array_2d();
+        let (mut from, mut to) = turning_pair();
+        from.weapons.push(weapon(&from.models[0]));
+        to.frame.weapons.clone_from(&from.weapons);
+        to.frame.weapons[0].world = joint(&to.frame.models[0], 0).to_cols_array_2d();
         let mut cache = Cache::default();
         for alpha in [0., 0.25, 0.5, 0.75, 0.999] {
             let (rendered, _) = cache.sample((1, 1), &from, &[], &to, alpha);
             let owner = &rendered.models[0];
-            let expected = (Mat4::from_cols_array_2d(&owner.world)
-                * Mat4::from_cols_array_2d(&owner.bones[0]))
-            .to_cols_array_2d();
+            let expected = joint(owner, 0).to_cols_array_2d();
             assert_eq!(rendered.weapons[0].world, expected);
         }
         // A pending detach still renders the current binding up to the committed tick.
@@ -803,7 +799,7 @@ mod tests {
         let (rendered, _) = cache.sample((1, 2), &from, &[], &to, 0.5);
         assert_eq!(
             rendered.weapons[0].world,
-            resonance_battle::WeaponAttachment::Bone(0).world(&rendered.models[0])
+            WeaponAttachment::Bone(0).world(&rendered.models[0])
         );
         // Once detached, flight placement interpolates independently of the owner.
         let mut detached = from.clone();
@@ -815,8 +811,7 @@ mod tests {
         to.frame.weapons[0].attachment = from.weapons[0].attachment;
         to.frame.models[0].resource = ResourceId(99);
         let (rendered, _) = cache.sample((1, 4), &from, &[], &to, 0.5);
-        assert_eq!(rendered.models, from.models);
-        assert_eq!(rendered.weapons, from.weapons);
+        observe!(rendered.models => from.models, rendered.weapons => from.weapons);
     }
 
     #[test]
@@ -829,13 +824,13 @@ mod tests {
         let mut to = endpoint(from.clone());
         to.frame.update += 1;
         to.frame.models[0].world = Mat4::from_translation(Vec3::X * 10.).to_cols_array_2d();
-        to.frame.models[0].bones = bones([Mat4::from_rotation_z(std::f32::consts::FRAC_PI_2); 64]);
+        to.frame.models[0].bones = bones([Mat4::from_rotation_z(FRAC_PI_2); 64]);
         to.frame.models[0].texture_layers = [1; 4];
         let mut cache = Cache::default();
         let (frame, _) = cache.sample((17, 1), &from, &[], &to, 0.5);
         let address = frame.models[0].bones.as_ptr();
         assert_eq!(frame.models[0].world[3][0], 5.);
-        assert!((frame.models[0].bones[0][0][0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.0001);
+        assert!((frame.models[0].bones[0][0][0] - FRAC_1_SQRT_2).abs() < 0.0001);
         assert_eq!(frame.models[0].texture_layers, [0; 4]);
         let calls = resonance_game::simulation_memory::system_calls();
         for n in 0..300 {
@@ -870,8 +865,7 @@ mod tests {
         to.frame.camera.as_mut().unwrap().eye[0] = 1000.;
         let mut cache = Cache::default();
         let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.9);
-        assert_eq!(frame.models, from.models);
-        assert_eq!(frame.camera, from.camera);
+        observe!(frame.models => from.models, frame.camera => from.camera);
         to.frame.models[0].resource = ResourceId(1);
         to.frame.models[0].world[3][0] = 1000.;
         let (frame, _) = cache.sample((1, 2), &from, &[], &to, 0.9);
@@ -905,15 +899,15 @@ mod tests {
         };
         let mut attack = PreparedAttack::new(5);
         attack.events = vec![
-            (0, AttackEvent::CameraShot(shot.into())),
-            (2, AttackEvent::Turn(15.)),
-            (3, AttackEvent::CameraShot(cut.into())),
+            (0, AttackEvent::Command(Op::CameraShot(shot.into()))),
+            (2, AttackEvent::Command(Op::Turn(15.))),
+            (3, AttackEvent::Command(Op::CameraShot(cut.into()))),
         ];
         let mut owner = crate::test_support::actor(Side::Party, 100, 20);
         owner.position = [-80., 0., 0.];
         owner.heading = 90.;
         owner.body.scale = 1.5;
-        let actor = ActorId::from_index(0)?;
+        let actor = actor_id(0);
         let mut battle = crate::test_support::prepare_attack(owner, attack)?
             .with_camera(CameraDefinition {
                 leader: actor,
@@ -925,20 +919,16 @@ mod tests {
         battle.step(
             ActionRequest {
                 actor,
-                target: ActorId::from_index(1)?,
+                target: actor_id(1),
                 action: ActionKey(0),
             }
             .into(),
         )?;
         let from = battle.step(Default::default())?;
         let a = from.camera.unwrap();
-        assert!(
-            Vec3::from(a.focus).abs_diff_eq(Vec3::new(-50., 90., -3.), 0.001),
-            "{a:?}"
-        );
-        assert!(
-            Vec3::from(a.eye).abs_diff_eq(Vec3::new(599.519, 840., 1122.), 0.002),
-            "{a:?}"
+        observe!(format_args!("shot {a:?}");
+            Vec3::from(a.focus).abs_diff_eq(Vec3::new(-50.,90.,-3.),0.001);
+            Vec3::from(a.eye).abs_diff_eq(Vec3::new(599.519,840.,1122.),0.002);
         );
         let to = endpoint(battle.step(Default::default())?);
         // Ghost Wolf turns quickly enough to exceed the ordinary camera cut threshold.
@@ -952,8 +942,7 @@ mod tests {
         let cut = endpoint(battle.step(Default::default())?);
         assert_eq!(cut.frame.camera_fov_degrees, Some(70.));
         let (shown, _) = cache.sample((2, 2), &to.frame, &[], &cut, 0.5);
-        assert_eq!(shown.camera, to.frame.camera);
-        assert_eq!(shown.camera_fov_degrees, Some(40.));
+        observe!(shown.camera => to.frame.camera, shown.camera_fov_degrees => Some(40.));
         Ok(())
     }
 
@@ -984,8 +973,7 @@ mod tests {
         assert_eq!(frame.camera_fov_degrees, Some(35.));
         // The same cache entry now samples a midpoint rounded onto the focus in X and Z.
         let (frame, _) = cache.sample((1, 1), &from, &[], &to, 0.5);
-        assert_eq!(frame.camera, from.camera);
-        assert_eq!(frame.camera_fov_degrees, from.camera_fov_degrees);
+        observe!(frame.camera => from.camera, frame.camera_fov_degrees => from.camera_fov_degrees);
     }
 
     #[test]
@@ -1032,27 +1020,21 @@ mod tests {
     }
     #[test]
     fn model_particles_follow_rendered_bones_and_nested_parents() -> Result<()> {
-        use resonance_battle::{EffectModelAttachment, EffectModelFrame, EffectModelParent};
-        let mut owner = model();
-        owner.bones = bones([Mat4::from_translation(Vec3::X * 50.)]);
-        let from = BattleFrame {
-            models: vec![owner],
-            ..Default::default()
-        };
+        use resonance_battle::{EffectModelAttachment, EffectModelFrame};
+        let (from, mut to) = turning_pair();
         let mut current = particles(2)?;
         let parent_id = current[0].id;
-        for (i, particle) in current.iter_mut().enumerate() {
-            let parent = if i == 0 {
-                EffectModelParent::Actor {
-                    actor: from.models[0].actor,
-                    bone: 0,
-                }
-            } else {
-                EffectModelParent::Particle {
-                    particle: parent_id,
-                    bone: 0,
-                }
-            };
+        let parents = [
+            Attachment::Actor {
+                actor: from.models[0].actor,
+                bone: 0,
+            },
+            Attachment::Particle {
+                particle: parent_id,
+                bone: 0,
+            },
+        ];
+        for (i, (particle, parent)) in current.iter_mut().zip(parents).enumerate() {
             let local = Mat4::from_translation(Vec3::Y * 3.);
             particle.model = Some(EffectModelFrame {
                 world: (Mat4::from_translation(Vec3::X * (50. + i as f32 * 10.))
@@ -1065,9 +1047,6 @@ mod tests {
                 ..particle_model(10, Vec3::X * 10.)
             });
         }
-        let mut to = endpoint(from.clone());
-        to.frame.models[0].world =
-            Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2).to_cols_array_2d();
         to.particles = current.clone();
         for p in &mut to.particles {
             let model = p.model.as_mut().unwrap();
@@ -1109,8 +1088,7 @@ mod tests {
                     alpha,
                 );
                 let owner = &rendered.models[0];
-                let mut expected = Mat4::from_cols_array_2d(&owner.world)
-                    * Mat4::from_cols_array_2d(&owner.bones[0]);
+                let mut expected = joint(owner, 0);
                 for particle in output {
                     let model = particle.model.as_ref().unwrap();
                     if particle.id == parent_id {
@@ -1140,9 +1118,7 @@ mod tests {
             p.model.as_mut().unwrap().attachment = None;
         }
         let (rendered, output) = cache.sample((1, 6), &from, &current, &to, 0.5);
-        let expected = Mat4::from_cols_array_2d(&rendered.models[0].world)
-            * Mat4::from_cols_array_2d(&rendered.models[0].bones[0])
-            * Mat4::from_translation(Vec3::Y * 3.);
+        let expected = joint(&rendered.models[0], 0) * Mat4::from_translation(Vec3::Y * 3.);
         assert!(
             Mat4::from_cols_array_2d(&output[0].model.as_ref().unwrap().world)
                 .abs_diff_eq(expected, 0.0001)
@@ -1161,21 +1137,13 @@ mod tests {
             (0., 0., Some(-1000)),
             (0.3, 0.3, Some(0)),
         ] {
-            let owner = model();
-            let weapon = resonance_battle::WeaponFrame {
-                normal_draw_override: None,
-                texture: Some(WeaponTextureFrame {
-                    texture: 0,
-                    offset: [0., start],
-                    scroll_position: travel.map(|_| [0; 2]),
-                }),
-                ..weapon(&owner)
-            };
-            let from = BattleFrame {
-                models: vec![owner],
-                weapons: vec![weapon],
-                ..Default::default()
-            };
+            let mut from = armed(model());
+            from.weapons[0].normal_draw_override = None;
+            from.weapons[0].texture = Some(WeaponTextureFrame {
+                texture: 0,
+                offset: [0., start],
+                scroll_position: travel.map(|_| [0; 2]),
+            });
             let mut to = endpoint(from.clone());
             let target = to.frame.weapons[0].texture.as_mut().unwrap();
             target.offset[1] = end;

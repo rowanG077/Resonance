@@ -1,5 +1,7 @@
 //! Keyed enemy gameplay rules and the native projectile decoder product.
 use super::*;
+#[cfg(test)]
+use crate::observe;
 use crate::{
     battle_action::{self as action, EnemyActions, TargetPolicy},
     battle_profile::Profile,
@@ -129,8 +131,8 @@ pub(crate) mod tests {
                 "guard_pressure_limit":1,"armor":0,"center_offset":[0.0,0.0,0.0],
                 "target_anchor":"center","head_anchor":{"bone":"root"},
                 "shadow":null,"size":"small","death_motion":"idle","overlimit_bone":"root",
-                "casting":{"base_ticks":1,"opening_clip":"walk","opening_rate":1.0,"opening_blend":0,
-                    "release_clip":"walk","release_rate":1.0,"release_blend":0,"release_start":0.0}
+                "casting":{"base_ticks":1,"opening":{"clip":"walk","rate":1.0,"blend":0},
+                    "release":{"clip":"walk","rate":1.0,"blend":0,"start":0.0}}
             },
             "actions":{"rows":[choice.clone(),choice],"policy":{}}
         }))?)
@@ -159,74 +161,72 @@ pub(crate) mod tests {
         let f = Fixture::new();
         f.enemy("test")?;
         let key = enemy::Key::new("battle/enemies/test")?;
+        // Observe every enemy row, even when both point at the same action.
+        fn attacks(enemy: &enemy::Captured) -> impl Iterator<Item = Result<&keyed::Definition>> {
+            enemy.definition.actions.rows.iter().map(|row| {
+                let key = row
+                    .execution
+                    .as_ref()
+                    .and_then(Execution::action)
+                    .context("missing action")?;
+                enemy.actions.get(key)
+            })
+        }
+        let capture = |layers: &[&str]| -> Result<_> {
+            let mut snapshot = f.snapshot(layers)?;
+            let enemy = enemy::capture(&mut snapshot, &key, &Diagnostics::new(true), &|| false)?;
+            Ok((snapshot, enemy))
+        };
         let projectile_key = keyed::ProjectileKey::new("battle/projectiles/seed")?;
         let projectile = projectile()?;
-        f.publish(
-            "base",
-            &projectile_key.entry_path(),
-            serde_json::to_value(&projectile)?,
-        );
+        let publish = |layer, shot: &keyed::Projectile| -> Result<()> {
+            f.publish(
+                layer,
+                &projectile_key.entry_path(),
+                serde_json::to_value(shot)?,
+            );
+            Ok(())
+        };
+        publish("base", &projectile)?;
         let action_key = keyed::Key::new("battle/artes/test")?;
         let unused = keyed::Key::new("battle/artes/earlier")?;
         for id in [&unused, &action_key] {
             f.publish("base", &id.entry_path(), action(json!(projectile_key)));
         }
-        let original = f.open(&[])?;
-        let mut previous = original.snapshot();
-        enemy::capture(&mut previous, &key, &Diagnostics::new(true), &|| false)?;
+        let (mut previous, _) = capture(&[])?;
         let mut edited = projectile.clone();
         edited.velocity[2] = 42.;
-        f.publish(
-            "mod",
-            &projectile_key.entry_path(),
-            serde_json::to_value(&edited)?,
-        );
-        let selected = f.open(&["mod"])?;
-        let mut snapshot = selected.snapshot();
-        let captured = enemy::capture(&mut snapshot, &key, &Diagnostics::new(true), &|| false)?;
+        publish("mod", &edited)?;
+        let (mut snapshot, captured) = capture(&["mod"])?;
+        let selected = snapshot.library();
         // A selected view has dense local handles and shares the original definition.
         let all = selected.catalogue::<keyed::Definition>()?;
         let subset = captured
             .actions
             .select([action_key.clone(), action_key.clone()])?;
-        assert_eq!(subset.len(), 1);
-        assert_eq!(subset.key(0)?, &action_key);
-        assert!(subset.entry(1).is_err());
-        assert!(subset.select([unused]).is_err());
-        assert!(std::ptr::eq(
-            subset.get(&action_key)?,
-            all.get(&action_key)?
-        ));
-        assert_eq!(
-            (
-                captured.actions.len(),
-                selected.catalogue::<keyed::Projectile>()?.len()
-            ),
-            (1, 1)
+        observe!(
+            subset.len() => 1,
+            subset.key(0)? => &action_key,
+            subset.entry(1).is_err(),
+            subset.select([unused]).is_err(),
+            std::ptr::eq(subset.get(&action_key)?, all.get(&action_key)?),
+            (captured.actions.len(), selected.catalogue::<keyed::Projectile>()?.len()) => (1, 1),
+            captured.definition.actions.rows.len() => 2,
         );
-        assert_eq!(captured.definition.actions.rows.len(), 2);
-        for row in &captured.definition.actions.rows {
-            let action = captured.actions.get(
-                row.execution
-                    .as_ref()
-                    .and_then(Execution::action)
-                    .context("missing action")?,
-            )?;
+        for action in attacks(&captured) {
+            let action = action?;
             let keyed::Execution::Martial(attack) = &action.execution else {
                 panic!("missing attack")
             };
-            assert_eq!(
-                attack.events.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
-                [2, 5]
-            );
+            let ticks: Vec<_> = attack.events.iter().map(|(tick, _)| *tick).collect();
+            assert_eq!(ticks, [2, 5]);
             for (_, event) in &attack.events {
                 let keyed::Event::Projectile { member, .. } = event else {
                     panic!("missing projectile")
                 };
                 assert_eq!(member, &projectile_key);
                 let actual = snapshot.capture_resource(member)?;
-                assert_eq!(actual.velocity[2], 42.);
-                assert_eq!(actual.bindings.hit, projectile.bindings.hit);
+                observe!(actual.velocity[2] => 42., actual.bindings.hit => projectile.bindings.hit);
             }
         }
         assert_eq!(previous.capture_resource(&projectile_key)?.velocity[2], 1.);
@@ -250,35 +250,18 @@ pub(crate) mod tests {
             &action_key.entry_path(),
             json!({"execution":{"kind":"enemy","track":track}}),
         );
-        let mut replaced = f.open(&["override"])?.snapshot();
-        let captured = enemy::capture(&mut replaced, &key, &Diagnostics::new(true), &|| false)?;
+        let (mut replaced, captured) = capture(&["override"])?;
         assert_eq!(captured.actions.len(), 1);
         assert!(snapshot.capture_resource(&action_key)?.enemy().is_none());
         let actual = replaced.capture_resource(&action_key)?;
-        let bytes = serde_json::to_vec(&actual)?;
-        let decoded: keyed::Definition = serde_json::from_slice(&bytes)?;
-        assert_eq!(
-            serde_json::to_value(decoded)?,
-            serde_json::to_value(&actual)?
-        );
-        for row in &captured.definition.actions.rows {
-            let execution = captured
-                .actions
-                .get(
-                    row.execution
-                        .as_ref()
-                        .and_then(Execution::action)
-                        .context("missing enemy action")?,
-                )?
-                .enemy()
-                .context("missing enemy track")?;
+        crate::check::same_value(crate::check::round_trip(&actual)?, &actual)?;
+        for action in attacks(&captured) {
+            let execution = action?.enemy().context("missing enemy track")?;
             let EnemyExecution::Attack(attack) = execution else {
                 panic!("missing enemy attack")
             };
-            assert_eq!(
-                attack.events.iter().map(|(at, _)| *at).collect::<Vec<_>>(),
-                [2, 5, 8, 9]
-            );
+            let ticks: Vec<_> = attack.events.iter().map(|(tick, _)| *tick).collect();
+            assert_eq!(ticks, [2, 5, 8, 9]);
             for (_, event) in &attack.events[..2] {
                 let EnemyEvent::Projectile {
                     definition, hit, ..
@@ -286,10 +269,9 @@ pub(crate) mod tests {
                 else {
                     panic!("missing enemy projectile")
                 };
-                assert_eq!(definition.velocity[2], 1.);
-                assert_eq!(
-                    serde_json::to_value(hit)?,
-                    serde_json::to_value(&projectile.bindings.hit)?
+                observe!(
+                    definition.velocity[2] => 1.,
+                    serde_json::to_value(hit)? => serde_json::to_value(&projectile.bindings.hit)?,
                 );
             }
             for (index, (_, event)) in attack.events[2..].iter().enumerate() {
@@ -298,10 +280,9 @@ pub(crate) mod tests {
                     | (1, EnemyEvent::ContinueContact(contact)) => contact,
                     _ => panic!("missing ordered enemy contact"),
                 };
-                assert_eq!(contact.duration, 2);
-                assert_eq!(
-                    serde_json::to_value(contact.hit)?,
-                    serde_json::to_value(&projectile.bindings.hit)?
+                crate::observe!("contact round trip";
+                    contact.duration => 2;
+                    serde_json::to_value(contact.hit)? => serde_json::to_value(&projectile.bindings.hit)?;
                 );
             }
         }
@@ -343,34 +324,19 @@ pub(crate) mod tests {
     fn undefined_names_and_inline_projectile_copies_are_rejected() -> Result<()> {
         let f = Fixture::new();
         f.enemy("test")?;
-        f.publish(
-            "base",
-            "battle/artes/test/action.jsonc",
-            action(json!("battle/projectiles/missing")),
-        );
-        assert!(format!("{:#}", f.open(&[]).unwrap_err()).contains("battle/projectiles/missing"));
+        let path = "battle/artes/test/action.jsonc";
         // Martial events require named projectiles even though enemy tracks embed them.
-        f.publish(
-            "base",
-            "battle/artes/test/action.jsonc",
-            action(serde_json::to_value(projectile()?)?),
-        );
-        assert!(f.open(&[]).is_err());
+        crate::check::cases! { |shot| f.admit("base",path,action(shot));
+            json!("battle/projectiles/missing") => ["battle/projectiles/missing"];
+            serde_json::to_value(projectile()?)? => [];
+        }
         let first = keyed::ProjectileKey::new("battle/projectiles/first")?;
         let second = keyed::ProjectileKey::new("battle/projectiles/second")?;
         let mut shot = projectile()?;
-        let publish = |key: &keyed::ProjectileKey, doc: &keyed::Projectile| -> Result<()> {
-            f.publish("base", &key.entry_path(), serde_json::to_value(doc)?);
-            Ok(())
-        };
-        f.publish(
-            "base",
-            "battle/artes/test/action.jsonc",
-            action(json!(first)),
-        );
-        publish(&second, &shot)?;
+        f.base(path, action(json!(first)));
+        f.replace(&second, &shot);
         shot.bindings.rebound = Some(second.clone());
-        publish(&first, &shot)?;
+        f.replace(&first, &shot);
         let library = f.open(&[])?;
         let chain = keyed::Projectile::rebound_chain(library.catalogue()?, &first)?;
         assert_eq!(
@@ -378,13 +344,13 @@ pub(crate) mod tests {
             [&first, &second]
         );
         shot.bindings.rebound = Some(first);
-        publish(&second, &shot)?;
-        let mut snapshot = f.open(&[])?.snapshot();
+        f.replace(&second, &shot);
+        let mut snapshot = f.snapshot(&[])?;
         let action = keyed::Key::new("battle/artes/test")?;
-        let error = keyed::capture(&mut snapshot, &action, &|| false)
-            .err()
-            .context("cyclic projectile was captured")?;
-        assert!(format!("{error:#}").contains("cyclic projectile rebound"));
+        crate::library::tests::expect_failure(
+            keyed::capture(&mut snapshot, &action, &|| false),
+            &["cyclic projectile rebound"],
+        );
         Ok(())
     }
 }

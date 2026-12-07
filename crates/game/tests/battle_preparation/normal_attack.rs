@@ -17,13 +17,11 @@ pub(super) fn resources(
     member: &resonance_events::party::Member,
     model: &resonance_battle::ModelDefinition,
 ) -> Result<(
-    Vec<ActionDefinition>,
+    resonance_battle::ActionDefinitions,
     Arc<resonance_battle::ControlDefinition>,
 )> {
     let mut resources = ActionResources::default();
-    let library = files
-        .library()
-        .context("normal fixture requires a library")?;
+    let library = namespace(files)?;
     let mut snapshot = library.snapshot();
     let body = library
         .catalogue::<resonance_content::costumes::Entry>()?
@@ -50,40 +48,25 @@ pub(super) fn resources(
         resonance_content::battle_effect::TINTS_PATH,
         resonance_content::preparation::JSON_LIMIT,
     )?;
-    let recoil = battle::recoil::Parameters::load(files)?;
+    let recoil = resonance_content::battle_rules::recoil(files)?;
     let profile = profiles.member(&member.character)?;
-    let bindings = resonance_content::battle_normal::document::Role::ALL
-        .into_iter()
-        .map(|role| {
-            let normal = &profile.normal_attacks[&role];
-            let attack = battle::normal::prepare(
-                &battle::normal::Resources {
-                    voices_enabled: profile.profile.voices.is_some(),
-                    recoil: &recoil,
-                    model: Some(model),
-                    null_motions: &null_motions,
-                    common: &common,
-                    tints: Some(&tints),
-                },
-                track(files, normal)?,
-                &mut resources,
-                &mut |request| Ok(Some(request)),
-            )?;
-            Ok(resonance_battle::ActionDefinition::normal(
-                attack, role, normal,
-            ))
-        })
-        .collect::<Result<_>>()?;
-    let controls = resonance_battle::NormalAttack::ALL.map(|role| {
-        resonance_battle::NormalControl::bind(
-            &profile.normal_attacks[&role],
-            resonance_battle::ActionKey(role as usize),
-        )
-    });
-    let definition = battle::control::party(
-        &profile.profile.body,
-        controls,
-        battle::control::motions(Some(model)),
-    );
-    Ok((bindings, Arc::new(definition)))
+    let actor = battle::normal::Resources {
+        voices_enabled: profile.profile.voices.is_some(),
+        recoil: &recoil,
+        model: Some(model),
+        null_motions: &null_motions,
+        common: &common,
+        tints: Some(&tints),
+    };
+    let mut bindings = resonance_battle::ActionDefinitions::default();
+    let controls = battle::control::party(profile, Some(model), |normal, role| {
+        let attack = battle::normal::prepare(
+            &actor,
+            track(files, normal)?,
+            &mut resources,
+            &mut |request| Ok(Some(request)),
+        )?;
+        Ok(bindings.insert(ActionDefinition::normal(attack, role, normal)))
+    })?;
+    Ok((bindings, controls))
 }

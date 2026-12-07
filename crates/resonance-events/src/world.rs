@@ -1,5 +1,4 @@
 use crate::animation::{Animation, slot};
-use crate::prediction::Fork;
 use crate::{Operation, ResourceLibrary};
 use resonance_content::{
     characters::Key as CharacterKey,
@@ -49,26 +48,29 @@ pub enum ActorRole {
     Interaction,
 }
 
-/// Model properties sampled together during a field update.
-#[derive(Debug, Clone, Copy)]
-pub struct FieldModelPose {
-    pub draw_layer: i8,
-    pub tint: [u8; 3],
-    pub blend: Option<crate::effect::Blend>,
-    pub depth_write: bool,
-    pub toon_lighting: Option<u8>,
-    pub secondary_motion_disabled: bool,
-    pub position: [f32; 3],
-    actor_visible: bool,
-    model_hidden: bool,
-    pub opacity: u8,
-    pub casts_shadow: bool,
-    pub shadow_alpha: u8,
-    pub shadow_radius: f32,
-    pub texture_variant: u8,
-    texture_variant_frames: Option<u8>,
-    pub costume_frame: u8,
-    pub mouth: Option<Face>,
+scene_state! {
+    /// Model properties sampled together during a field update.
+    #[derive(Debug, Clone, Copy)]
+    pub struct FieldModelPose {
+        pub draw_layer: i8 = actor.draw_layer,
+        pub tint: [u8; 3] = actor.tint,
+        pub blend: Option<crate::effect::Blend> = actor.blend,
+        pub depth_write: bool = actor.depth_write,
+        pub toon_lighting: Option<u8> = actor.toon_lighting,
+        pub secondary_motion_disabled: bool = actor.appearance.secondary_motion_disabled,
+        pub position: [f32; 3] = actor.model_position(),
+        actor_visible: bool = actor.visible,
+        model_hidden: bool = actor.appearance.model_hidden,
+        pub opacity: u8 = actor.opacity,
+        pub casts_shadow: bool = actor.casts_shadow,
+        pub shadow_alpha: u8 = actor.shadow_alpha,
+        pub shadow_radius: f32 = actor.radius,
+        pub texture_variant: u8 = actor.appearance.expression,
+        texture_variant_frames: Option<u8> = actor.appearance.texture_variant_frames,
+        pub costume_frame: u8 = actor.appearance.costume_frame,
+        pub mouth: Option<Face> = actor.appearance.mouth,
+    }
+    fn sample(actor: &Actor) -> Self;
 }
 
 impl FieldModelPose {
@@ -89,16 +91,20 @@ pub(crate) struct FieldModelSample {
     controlled: bool,
 }
 
-/// Animation controllers configured while the previous field model was still on screen.
-#[derive(Clone)]
-pub struct FieldModelStart {
-    pub instance: u64,
-    model_resource: Option<u32>,
-    pub tick: u32,
-    pub effect_tick: u32,
-    pub animation: Option<Animation>,
-    pub scenery_animations: Vec<Animation>,
-    pub wings: Option<crate::Wings>,
+scene_state! {
+    /// Animation controllers configured while the previous field model was still on screen.
+    #[derive(Debug, Clone)]
+    pub struct FieldModelStart {
+        pub instance: u64 = actor.instance,
+        model_resource: Option<u32> = actor.model_resource(),
+        pub tick: u32 = tick,
+        pub effect_tick: u32 = effect_tick,
+        pub animation: Option<Animation> = actor.field_model_animation().cloned(),
+        pub scenery_animations: Vec<Animation> =
+            actor.scenery_animations.values().cloned().collect(),
+        pub wings: Option<crate::Wings> = actor.wings.clone(),
+    }
+    fn capture(actor: &Actor, tick: u32, effect_tick: u32) -> Self;
 }
 
 /// Retain the selector type when a script chooses a model before spawning it.
@@ -124,36 +130,7 @@ pub(crate) enum MotionControl {
     Timed(u32),
 }
 
-// State declarations own both their initial values and their prediction policy.
-// Every field must choose whether to copy, clone, or detach live operations.
-// Unspecified initial values use Default.
-macro_rules! world_state {
-    (@initial) => { Default::default() };
-    (@initial $value:expr) => { $value };
-    (@snapshot $source:expr, $fork:ident, copy) => { $source };
-    (@snapshot $source:expr, $fork:ident, clone) => { $source.clone() };
-    (@snapshot $source:expr, $fork:ident, fork) => { $source.fork($fork) };
-    ($(#[$attr:meta])* pub struct $name:ident {
-        $($(#[$doc:meta])* $vis:vis $field:ident: $ty:ty $(= $value:expr)? => $policy:ident,)*
-    }) => {
-        $(#[$attr])*
-        pub struct $name {
-            $($(#[$doc])* $vis $field: $ty,)*
-        }
-        impl Default for $name {
-            fn default() -> Self {
-                Self { $($field: world_state!(@initial $($value)?),)* }
-            }
-        }
-        impl Fork for $name {
-            fn fork(&self, fork: &mut crate::OperationFork) -> Self {
-                Self { $($field: world_state!(@snapshot self.$field, fork, $policy),)* }
-            }
-        }
-    };
-}
-
-world_state! {
+scene_state! {
 #[derive(Debug, Clone)]
 pub struct Actor {
     /// A removed actor completes its current presentation before being reclaimed.
@@ -165,6 +142,8 @@ pub struct Actor {
     pub instance: u64 => copy,
     pub(crate) update_order: usize => copy,
     pub(crate) authored_handle: Option<i32> => copy,
+    /// Duplicate models have independent physical slots but share one script ID.
+    pub(crate) duplicate_of: Option<i32> => copy,
     pub resource: Option<u32> => copy,
     pub character: Option<CharacterKey> => clone,
     pub party_member: bool => copy,
@@ -172,6 +151,10 @@ pub struct Actor {
     pub native_resource: Option<u32> => copy,
     pub position: [f32; 3] => copy,
     pub(crate) sampled_field_model: Option<FieldModelSample> => clone,
+    /// At most one displaced model survives until the next field update.
+    pub(crate) held_model: Option<Box<Actor>> => fork,
+    /// Initial blend state of the actor that replaced a displayed predecessor.
+    pub(crate) model_start: Option<Box<FieldModelStart>> => clone,
     pub(crate) visual_lift: Option<crate::projectile::VisualLift> => fork,
     pub chain_impulses: BTreeMap<u32, crate::projectile::ChainImpulse> => fork,
     pub visible: bool = true => copy,
@@ -347,11 +330,6 @@ impl Actor {
         self.ambient_modulation
     }
 
-    /// Native model-less emitters draw particles instead of an actor model.
-    pub fn is_model_less_emitter(&self) -> bool {
-        self.resource.is_none() && self.emitter.is_some()
-    }
-
     pub fn model_resource(&self) -> Option<u32> {
         self.appearance.model.or(self.resource)
     }
@@ -367,28 +345,6 @@ impl Actor {
         }
     }
 
-    fn live_field_pose(&self) -> FieldModelPose {
-        FieldModelPose {
-            draw_layer: self.draw_layer,
-            tint: self.tint,
-            blend: self.blend,
-            depth_write: self.depth_write,
-            toon_lighting: self.toon_lighting,
-            secondary_motion_disabled: self.appearance.secondary_motion_disabled,
-            position: self.model_position(),
-            actor_visible: self.visible,
-            model_hidden: self.appearance.model_hidden,
-            opacity: self.opacity,
-            casts_shadow: self.casts_shadow,
-            shadow_alpha: self.shadow_alpha,
-            shadow_radius: self.radius,
-            texture_variant: self.appearance.expression,
-            texture_variant_frames: self.appearance.texture_variant_frames,
-            costume_frame: self.appearance.costume_frame,
-            mouth: self.appearance.mouth,
-        }
-    }
-
     /// Scripts run after the field models update and can immediately read their own writes.
     pub fn sample_field_model(&mut self, controlled: bool) {
         // Reset out-of-range expressions when sampling the model.
@@ -398,16 +354,26 @@ impl Actor {
             self.appearance.expression = 0;
         }
         self.sampled_field_model = Some(FieldModelSample {
-            pose: self.live_field_pose(),
+            pose: FieldModelPose::sample(self),
             animation: self.animation.clone(),
             controlled,
         });
     }
 
+    pub(crate) fn retain_field_model(&mut self) {
+        if self.sampled_field_model.is_some() && self.held_model.is_none() {
+            self.held_model = Some(Box::new(self.clone()));
+        }
+    }
+
+    fn presented(&self) -> &Actor {
+        self.held_model.as_deref().unwrap_or(self)
+    }
+
     pub fn field_model_pose(&self) -> FieldModelPose {
         self.sampled_field_model
             .as_ref()
-            .map_or_else(|| self.live_field_pose(), |sample| sample.pose)
+            .map_or_else(|| FieldModelPose::sample(self), |sample| sample.pose)
     }
 
     pub fn field_model_animation(&self) -> Option<&Animation> {
@@ -628,6 +594,18 @@ impl Actor {
             ..Self::default()
         }
     }
+    /// A simulation slot without a rendered model or physical contacts.
+    pub(crate) fn marker(position: [f32; 3]) -> Self {
+        let mut actor = Self::empty(position);
+        actor.visual_only();
+        actor.visible = false;
+        actor.contact = ActorContact::None;
+        actor
+    }
+    pub(crate) fn forward(&self, distance: f32) -> [f32; 3] {
+        let (sin, cos) = self.heading.to_radians().sin_cos();
+        [sin * distance, -cos * distance, 0.]
+    }
     pub fn face(&mut self, heading: f32) {
         self.heading = heading.rem_euclid(360.);
         self.target_heading = self.heading;
@@ -742,15 +720,10 @@ impl Actor {
         if self.wings.is_some() {
             return;
         }
-        let speed = match (
-            controlled,
-            self.enemy.is_some(),
-            self.motion.is_none(),
-            moving,
-        ) {
-            (true, ..) => 20.,
-            (_, true, true, _) => 4.,
-            (_, false, _, true) => self.turn_speed * 2.,
+        let speed = match self.enemy {
+            _ if controlled => 20.,
+            Some(_) if self.motion.is_none() => 4.,
+            None if moving => self.turn_speed * 2.,
             _ => self.turn_speed,
         };
         let delta = self.heading_delta();
@@ -925,32 +898,32 @@ pub enum BoneTarget {
     Name(String),
     Index(u16),
 }
-#[derive(Debug, Clone)]
-pub struct BoneAdjustment {
-    pub bone: BoneTarget,
-    /// Native node setters replace the local rotation; skeletal adjustments add to it.
-    pub absolute_rotation: bool,
-    /// Angles in model coordinates, after the native's integer half-angle conversion.
-    pub angles: [f32; 3],
-    pub from: [f32; 3],
-    pub duration_ticks: u32,
-    pub start_tick: u32,
-    pub translation: Option<BoneTranslation>,
-    pub scale: Option<BoneScale>,
+scene_state! {
+    #[derive(Debug, Clone)]
+    pub struct BoneAdjustment {
+        pub bone: BoneTarget = bone,
+        /// Native node setters replace the local rotation; skeletal adjustments add to it.
+        pub absolute_rotation: bool,
+        /// Angles in model coordinates, after the native's integer half-angle conversion.
+        pub angles: [f32; 3],
+        pub from: [f32; 3],
+        pub duration_ticks: u32 = 1,
+        pub start_tick: u32 = start_tick,
+        pub translation: Option<BoneTranslation>,
+        pub scale: Option<BoneScale>,
+    }
+    pub(crate) fn new(bone: BoneTarget, start_tick: u32) -> Self;
 }
-/// Absolute local scale, retaining the bind-pose contribution until the tween ends.
-/// The renderer supplies the model's bind scale; interrupted tweens stay continuous.
-#[derive(Debug, Clone)]
-pub struct BoneScale {
-    from: [f32; 3],
-    bind_weight: f32,
-    to: [f32; 3],
-    duration: u32,
-    start: u32,
-}
-impl BoneScale {
-    pub fn new(previous: Option<&Self>, to: [f32; 3], duration: u32, tick: u32) -> Self {
-        Self::from_sample(previous, to, duration, tick, tick)
+scene_state! {
+    /// Absolute local scale, retaining the bind-pose contribution until the tween ends.
+    /// The renderer supplies the model's bind scale; interrupted tweens stay continuous.
+    #[derive(Debug, Clone)]
+    pub struct BoneScale {
+        from: [f32; 3] = previous.map_or([0.; 3], |p| p.sample(tick, [0.; 3])),
+        bind_weight: f32 = previous.map_or(1., |p| p.bind_weight * (1. - p.fraction(tick))),
+        to: [f32; 3] = to,
+        duration: u32 = duration.max(1),
+        start: u32 = start,
     }
     pub(crate) fn from_sample(
         previous: Option<&Self>,
@@ -958,14 +931,11 @@ impl BoneScale {
         duration: u32,
         tick: u32,
         start: u32,
-    ) -> Self {
-        Self {
-            from: previous.map_or([0.; 3], |p| p.sample(tick, [0.; 3])),
-            bind_weight: previous.map_or(1., |p| p.bind_weight * (1. - p.fraction(tick))),
-            to,
-            duration: duration.max(1),
-            start,
-        }
+    ) -> Self;
+}
+impl BoneScale {
+    pub fn new(previous: Option<&Self>, to: [f32; 3], duration: u32, tick: u32) -> Self {
+        Self::from_sample(previous, to, duration, tick, tick)
     }
     fn fraction(&self, tick: u32) -> f32 {
         bone_fraction(tick, self.start, self.duration)
@@ -1007,24 +977,12 @@ fn bone_fraction(tick: u32, first_tick: u32, duration: u32) -> f32 {
         .map_or(0, |age| age.saturating_add(1));
     updates.min(duration) as f32 / duration.max(1) as f32
 }
-#[derive(Debug, Clone)]
-pub struct CameraTrack {
-    pub resource: u32,
-    pub start_tick: u32,
-    pub(crate) frame: f32,
-    pub(crate) sampled_frames: [f32; 2],
-    pub(crate) rate: f32,
-    pub(crate) playing: bool,
-    pub(crate) repeat: u8,
-    pub(crate) completed: bool,
-    pub(crate) target_actor: i32,
-    pub(crate) target_offset: [f32; 3],
-}
-world_state! {
+pub use crate::camera::CameraTrack;
+
+scene_state! {
 pub struct GameWorld {
     /// Distinct nonfatal lookup failures, retained for diagnostics and logged once.
     pub warnings: BTreeSet<String> => clone,
-    pub(crate) authored_actors: BTreeMap<i32, i32> => clone,
     pub(crate) ring: crate::ring::Controller => fork,
     pub(crate) fog_effects: BTreeMap<i32, crate::camera::FogEffect> => fork,
     pub tick: u32 => copy,
@@ -1042,12 +1000,7 @@ pub struct GameWorld {
     pub menu_request: Option<crate::menu::Request> => fork,
     pub screen_request: Option<crate::session_screen::Request> => fork,
     pub actors: BTreeMap<i32, Actor> => fork,
-    /// Model instances retained across script edits until the next field model update.
-    pub(crate) retained_field_models: BTreeMap<i32, Actor> => fork,
-    /// Incoming instances as configured on the update that still displayed their predecessors.
-    pub(crate) field_model_starts: BTreeMap<i32, FieldModelStart> => clone,
     pub(crate) sampled_angel_progress: Option<i32> => copy,
-    pub(crate) duplicate_actors: BTreeMap<i32, i32> => clone,
     pub(crate) automatic_wings: Option<(u64, u64)> => copy,
     pub(crate) actor_order: Vec<i32> => clone,
     pub(crate) next_actor_instance: u64 => copy,
@@ -1119,14 +1072,9 @@ pub struct GameWorld {
     pub emotes: BTreeMap<usize, Emote> => clone,
     pub damage_numbers: crate::field_damage::DamageNumbers => clone,
     pub paralysis: Option<crate::effect::Paralysis> => copy,
-    pub billboards: BTreeMap<i32, crate::effect::BillboardEffect> => fork,
+    pub effects: crate::effect::Pool => fork,
     pub(crate) station_transfers: Vec<crate::effect::station::Transfer> => fork,
-    pub(crate) effect_changes: Vec<(i32, u32, crate::effect::property::Change)> => clone,
-    pub(crate) particles_before_update: i32 => copy,
-    pub effect_palette: crate::effect::Palette => clone,
     pub effect_textures: BTreeMap<u8, (u32, u8)> => clone,
-    pub model_particles: BTreeMap<i32, crate::model_particle::ModelParticle> => fork,
-    pub refractions: BTreeMap<i32, crate::effect::RefractionPulse> => fork,
     pub random_state: u32 => copy,
     pub gameplay_random: crate::GameplayRandom => copy,
     pub battle_request: Option<crate::battle::Request> => fork,
@@ -1136,7 +1084,6 @@ pub struct GameWorld {
     pub(crate) loaded_resources: BTreeMap<i32, (crate::ResourceKind, u32)> => clone,
     pub resource_requests: Vec<crate::ResourceRequest> => fork,
     pub(crate) operations: crate::operation::OperationScope => fork,
-    pub(crate) next_particle: i32 => copy,
 }
 }
 
@@ -1173,7 +1120,7 @@ pub struct FieldTransition {
     pub map: FieldKey,
     pub position: [f32; 3],
     pub heading: f32,
-    pub camera: Option<crate::camera::EntryCamera>,
+    pub camera: Option<crate::camera::FieldCamera>,
     pub operation: Operation,
 }
 
@@ -1250,7 +1197,7 @@ impl GameWorld {
 impl GameWorld {
     pub(crate) fn remove_actor(&mut self, id: i32) {
         self.actors.remove(&id);
-        self.billboards.retain(|_, p| p.owner != Some(id));
+        self.effects.billboards.retain(|_, p| p.owner != Some(id));
         // A movement wait can remove the anchor after this tick's emote update.
         self.emotes.retain(|_, emote| emote.actor != id);
         self.overlays.remove(&id);
@@ -1268,8 +1215,9 @@ impl GameWorld {
         destination: &SceneDestination,
         resources: &ResourceLibrary,
     ) -> Result<(), String> {
+        use SceneDestination::*;
         match destination {
-            SceneDestination::Field {
+            Field {
                 field,
                 position,
                 heading,
@@ -1281,19 +1229,18 @@ impl GameWorld {
                     return Err("invalid field destination".into());
                 }
             }
-            SceneDestination::Landmark { key, .. } => {
+            Landmark { key, .. } => {
                 resources.entry(key)?;
             }
-            SceneDestination::ResumeWorld => {
+            ResumeWorld
                 if self
                     .party
                     .as_ref()
-                    .and_then(|party| party.travel.overworld.as_ref())
-                    .is_none()
-                {
-                    return Err("world resume has no return position".into());
-                }
+                    .is_none_or(|p| p.travel.overworld.is_none()) =>
+            {
+                return Err("world resume has no return position".into());
             }
+            ResumeWorld => {}
         }
         Ok(())
     }
@@ -1316,22 +1263,21 @@ impl GameWorld {
     ) -> Result<(), String> {
         self.check_transition()?;
         self.validate_destination(&destination, resources)?;
-        match destination {
+        let target = match destination {
             SceneDestination::Field {
                 field,
                 position,
                 heading,
             } => {
-                self.request_field(field, position, heading, None)?;
+                return self.request_field(field, position, heading, None).map(drop);
             }
             SceneDestination::Landmark { key, direction } => {
-                self.request_world_target(WorldTarget::Landmark { key, direction }, resources)?;
+                WorldTarget::Landmark { key, direction }
             }
-            SceneDestination::ResumeWorld => {
-                self.request_world_target(WorldTarget::Resume, resources)?;
-            }
-        }
-        Ok(())
+            SceneDestination::ResumeWorld => WorldTarget::Resume,
+        };
+        resources.require_world()?;
+        self.publish_world(target).map(drop)
     }
     pub fn request_world_target(
         &mut self,
@@ -1339,8 +1285,7 @@ impl GameWorld {
         resources: &ResourceLibrary,
     ) -> Result<Operation, String> {
         self.check_transition()?;
-        let world = Key::<Overworld>::new("world").map_err(|e| format!("{e:#}"))?;
-        resources.entry(&world)?;
+        resources.require_world()?;
         match &target {
             WorldTarget::Resume => {
                 self.validate_destination(&SceneDestination::ResumeWorld, resources)?
@@ -1355,12 +1300,11 @@ impl GameWorld {
             } => {
                 resources.entry(key)?;
                 if let Some(original) = original {
-                    let bindings = resources
+                    type Bindings = NativeBindings<cinematics::Presentation>;
+                    let target = resources
                         .namespace()?
-                        .document::<NativeBindings<cinematics::Presentation>>(cinematics::BINDINGS)
-                        .map_err(|e| format!("{e:#}"))?;
-                    let target = bindings
-                        .target(u32::from(*original))
+                        .document::<Bindings>(cinematics::BINDINGS)
+                        .and_then(|b| b.target(u32::from(*original)))
                         .map_err(|e| format!("{e:#}"))?;
                     if target != key {
                         return Err("cinematic provenance does not match its binding".into());
@@ -1376,6 +1320,9 @@ impl GameWorld {
                 }
             }
         }
+        self.publish_world(target)
+    }
+    fn publish_world(&mut self, target: WorldTarget) -> Result<Operation, String> {
         let operation = self.operations.begin()?;
         self.world_transition = Some(WorldTransition {
             target,
@@ -1384,7 +1331,6 @@ impl GameWorld {
         self.input_enabled = false;
         Ok(operation)
     }
-    /// The original selector is decoded once; ordinary requests never retain it as identity.
     pub fn request_world(
         &mut self,
         location: u16,
@@ -1392,26 +1338,43 @@ impl GameWorld {
         following: Option<SceneDestination>,
         resources: &ResourceLibrary,
     ) -> Result<Operation, String> {
-        let target = if (513..=526).contains(&location) {
-            WorldTarget::Cinematic {
-                key: resources.native_key("world_cinematic", u32::from(location))?,
+        self.request_world_target(
+            resources.world_target(location, direction, following)?,
+            resources,
+        )
+    }
+}
+
+impl ResourceLibrary {
+    fn require_world(&self) -> Result<(), String> {
+        let world = Key::<Overworld>::new("world").map_err(|e| format!("{e:#}"))?;
+        self.entry(&world).map(|_| ())
+    }
+
+    /// Decode the original selector once. Only cinematics retain it as provenance.
+    pub(crate) fn world_target(
+        &self,
+        location: u16,
+        direction: i16,
+        following: Option<SceneDestination>,
+    ) -> Result<WorldTarget, String> {
+        use WorldTarget::*;
+        let id = u32::from(location);
+        Ok(match location {
+            513..=526 => Cinematic {
+                key: self.native_key("world_cinematic", id)?,
                 original: Some(location),
                 following: following.ok_or("cinematic requires a destination")?,
-            }
-        } else {
-            if following.is_some() {
+            },
+            _ if following.is_some() => {
                 return Err("ordinary world entry cannot have a cinematic continuation".into());
             }
-            if location == 0 {
-                WorldTarget::Resume
-            } else {
-                WorldTarget::Landmark {
-                    key: resources.native_key("world_location", u32::from(location))?,
-                    direction,
-                }
-            }
-        };
-        self.request_world_target(target, resources)
+            0 => Resume,
+            _ => Landmark {
+                key: self.native_key("world_location", id)?,
+                direction,
+            },
+        })
     }
 }
 
@@ -1663,17 +1626,18 @@ impl GameWorld {
     /// Instance keys belonging to a script actor, including duplicate scene models.
     pub fn scene_actor_ids(&self, script: i32) -> impl Iterator<Item = i32> + '_ {
         std::iter::once(script).chain(
-            self.duplicate_actors
+            self.actors
                 .iter()
-                .filter_map(move |(&id, &key)| (key == script).then_some(id)),
+                .filter_map(move |(&id, actor)| (actor.duplicate_of == Some(script)).then_some(id)),
         )
     }
 
-    pub(crate) fn scene_actor_key(&self, script: i32) -> Result<i32, String> {
+    pub(crate) fn scene_actor_key(&self, script: i32, actor: &mut Actor) -> Result<i32, String> {
         // Retired models survive one presentation, but no longer own the script ID.
         if self.actors.get(&script).is_none_or(|actor| actor.retiring) {
             return Ok(script);
         }
+        actor.duplicate_of = Some(script);
         self.unaddressable_actor_key()
     }
 
@@ -1692,18 +1656,14 @@ impl GameWorld {
 
     pub(crate) fn despawn_scene_actors(&mut self, script: i32, resources: &ResourceLibrary) {
         self.remove_emotes(script);
-        let duplicates: Vec<_> = self
-            .duplicate_actors
-            .extract_if(.., |_, key| *key == script)
-            .map(|(id, _)| id)
-            .collect();
-        for id in std::iter::once(script).chain(duplicates) {
+        let ids: Vec<_> = self.scene_actor_ids(script).collect();
+        for id in ids {
             let actor = self.actors.remove(&id);
             let clear_particles = actor
                 .as_ref()
                 .and_then(|a| a.emitter.as_ref())
                 .is_none_or(crate::emitter::Emitter::clear_particles);
-            for particle in self.billboards.values_mut() {
+            for particle in self.effects.billboards.values_mut() {
                 if particle.owner != Some(id) {
                     continue;
                 }
@@ -1726,6 +1686,7 @@ impl GameWorld {
             }
             if clear_particles {
                 for particle in self
+                    .effects
                     .refractions
                     .values_mut()
                     .filter(|p| p.owner == Some(id))
@@ -1738,6 +1699,7 @@ impl GameWorld {
                 && resources.actor_model(&actor).is_some()
             {
                 actor.retiring = true;
+                actor.duplicate_of = None;
                 actor.emitter = None;
                 self.actors.insert(id, actor);
             }
@@ -1745,54 +1707,24 @@ impl GameWorld {
         }
     }
 
-    /// Keep the first sampled instance when a script changes model data in place.
-    pub(crate) fn retain_field_model(&mut self, id: i32) {
-        if let Some(actor) = self.actors.get(&id) {
-            Self::retain_sampled_actor(&mut self.retained_field_models, id, actor);
-        }
-    }
-
-    pub(crate) fn retain_sampled_actor(
-        retained: &mut BTreeMap<i32, Actor>,
-        id: i32,
-        actor: &Actor,
-    ) {
-        if actor.sampled_field_model.is_some() {
-            retained.entry(id).or_insert_with(|| actor.clone());
-        }
-    }
-
     pub(crate) fn advance_field_models(&mut self) {
-        self.field_model_starts.retain(|id, start| {
-            self.actors.get(id).is_some_and(|actor| {
-                actor.instance == start.instance
-                    && actor.animation.as_ref().is_some_and(|animation| {
-                        animation.start_tick <= actor.first_update_tick
-                            && animation.blend_weight(self.tick) < 1.
-                    })
-            })
-        });
-        for (id, previous) in std::mem::take(&mut self.retained_field_models) {
-            if let Some(actor) = self.actors.get(&id)
-                && actor.instance != previous.instance
-            {
-                self.field_model_starts.insert(
-                    id,
-                    FieldModelStart {
-                        instance: actor.instance,
-                        model_resource: actor.model_resource(),
-                        tick: self.tick,
-                        effect_tick: self.effect_tick,
-                        animation: actor.field_model_animation().cloned(),
-                        scenery_animations: actor.scenery_animations.values().cloned().collect(),
-                        wings: actor.wings.clone(),
-                    },
-                );
-            }
-        }
         self.actors.retain(|_, actor| {
             if actor.retiring {
                 return false;
+            }
+            if actor
+                .held_model
+                .take()
+                .is_some_and(|held| actor.instance != held.instance)
+            {
+                let start = FieldModelStart::capture(actor, self.tick, self.effect_tick);
+                actor.model_start = Some(Box::new(start));
+            } else if actor.model_start.is_some()
+                && actor.animation.as_ref().is_none_or(|a| {
+                    a.start_tick > actor.first_update_tick || a.blend_weight(self.tick) >= 1.
+                })
+            {
+                actor.model_start = None;
             }
             actor.sampled_field_model = None;
             actor.rendered_eye_frame = None;
@@ -1808,7 +1740,7 @@ impl GameWorld {
     /// Animation setup to sample when binding a replacement actor's new skeleton.
     pub fn field_model_start(&self, id: i32) -> Option<&FieldModelStart> {
         let current = self.field_model_actor(id)?;
-        let start = self.field_model_starts.get(&id)?;
+        let start = current.model_start.as_deref()?;
         let animation = current.field_model_animation();
         (start.instance == current.instance
             && start.model_resource == current.model_resource()
@@ -1817,31 +1749,32 @@ impl GameWorld {
     }
 
     pub fn field_model_actor(&self, id: i32) -> Option<&Actor> {
-        let actor = self.actors.get(&id)?;
-        Some(self.retained_field_models.get(&id).unwrap_or(actor))
+        self.actors.get(&id).map(Actor::presented)
     }
 
     /// Isolate capture subjects even when the field is paused on an earlier model pose.
     pub fn isolate_field_models(&mut self, visible: &[i32]) {
-        let models = self
-            .actors
-            .iter_mut()
-            .chain(&mut self.retained_field_models);
-        for (id, actor) in models {
-            let hidden = !visible.contains(id);
+        let hide = |actor: &mut Actor, hidden| {
             actor.appearance.model_hidden = hidden;
             actor.casts_shadow = false;
             if let Some(sample) = &mut actor.sampled_field_model {
                 sample.pose.model_hidden = hidden;
                 sample.pose.casts_shadow = false;
             }
+        };
+        for (id, actor) in &mut self.actors {
+            let hidden = !visible.contains(id);
+            if let Some(held) = &mut actor.held_model {
+                hide(held, hidden);
+            }
+            hide(actor, hidden);
         }
     }
 
     /// Present an explicitly staged actor immediately when capturing a pose between updates.
     pub fn resample_field_model(&mut self, id: i32) {
-        self.retained_field_models.remove(&id);
         if let Some(actor) = self.actors.get_mut(&id) {
+            actor.held_model = None;
             actor.sample_field_model(id == self.controlled_actor);
         }
     }
@@ -1849,7 +1782,7 @@ impl GameWorld {
     pub fn field_model_actors(&self) -> impl Iterator<Item = (&i32, &Actor)> {
         self.actors
             .iter()
-            .map(|(id, actor)| (id, self.retained_field_models.get(id).unwrap_or(actor)))
+            .map(|(id, actor)| (id, actor.presented()))
     }
 
     /// Controlled actor first, followed by stable simulation order.
@@ -1861,7 +1794,9 @@ impl GameWorld {
         actor.instance = self.next_actor_instance;
         actor.first_update_tick = self.tick + 1;
         actor.visible_from = actor.first_update_tick;
-        if let Some(previous) = self.actors.get(&id) {
+        actor.model_start = None;
+        actor.held_model = None;
+        if let Some(mut previous) = self.actors.remove(&id) {
             actor.update_order = previous.update_order;
             if previous.visible
                 && !previous.appearance.model_hidden
@@ -1869,6 +1804,12 @@ impl GameWorld {
             {
                 actor.visible_from = previous.visible_from;
             }
+            actor.held_model = previous.held_model.take().or_else(|| {
+                previous
+                    .sampled_field_model
+                    .is_some()
+                    .then(|| Box::new(previous))
+            });
         } else {
             // At least one of the first n + 1 update slots is vacant.
             let mut used = vec![false; self.actors.len() + 1];
@@ -1883,21 +1824,17 @@ impl GameWorld {
         if !self.actor_order.contains(&id) {
             self.actor_order.push(id);
         }
-        match self.actors.insert(id, actor) {
-            Some(previous) if previous.sampled_field_model.is_some() => {
-                self.retained_field_models.entry(id).or_insert(previous);
-            }
-            None => {
-                self.retained_field_models.remove(&id);
-            }
-            Some(_) => {}
-        }
+        self.actors.insert(id, actor);
     }
     pub(crate) fn sync_actor_order(&mut self) {
         self.actor_order.retain(|id| self.actors.contains_key(id));
-        for &id in self.actors.keys() {
-            if !self.actor_order.contains(&id) {
-                self.actor_order.push(id);
+        // insert_actor appends new ids immediately. Only direct map edits can
+        // leave missing entries once we prune the stale ones above.
+        if self.actor_order.len() < self.actors.len() {
+            for &id in self.actors.keys() {
+                if !self.actor_order.contains(&id) {
+                    self.actor_order.push(id);
+                }
             }
         }
         self.actor_order
@@ -2077,10 +2014,9 @@ mod tests {
             let mut actor = Actor::new(17, [0.; 3]);
             actor.motion = Some(super::ActorMotion { target, speed: 2. });
             actor.step_motion(true);
-            assert_eq!(actor.target_heading, script);
-            assert_eq!(
-                crate::battle_event::battle_heading(actor.target_heading),
-                battle
+            resonance_content::observe!(
+                actor.target_heading => script,
+                crate::battle_event::battle_heading(actor.target_heading) => battle,
             );
         }
     }

@@ -1,11 +1,13 @@
 //! Field scene instances: shared cooked assets, independent actor state.
-use crate::native::DistanceFog;
+use crate::{model_asset::asset_ready, native::DistanceFog};
+use resonance_content::requirements;
 #[path = "field_backdrop.rs"]
 mod backdrop;
 #[cfg(test)]
 mod interpolation_tests;
 #[path = "field_lighting.rs"]
 mod lighting;
+pub(crate) mod observer;
 #[path = "field_panorama.rs"]
 mod panorama;
 pub(crate) mod prediction;
@@ -15,10 +17,11 @@ pub(crate) use shadows::Shared as SharedShadows;
 #[path = "field_water.rs"]
 pub(crate) mod water;
 use super::{
-    camera::TitleProjection,
     draw_order::{ActorPhase, DrawOrder, Layer},
     field_audit::{self as audit, Applied, Request},
+    field_effects, field_model_particles, field_ui, field_weapons,
     materials::{TitleOutput, TitleSurface},
+    new_game::{FieldPackage, Session},
 };
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::{
@@ -30,17 +33,20 @@ use bevy::{
 };
 use bevy::{
     ecs::system::SystemParam,
-    image::{
-        CompressedImageFormatSupport, CompressedImageFormats, ImageLoaderSettings, ImageSampler,
-    },
+    image::{CompressedImageFormatSupport, CompressedImageFormats},
     prelude::*,
 };
 pub(super) use prediction::Prediction;
-use resonance_content::field::{DrawStage, FieldAssets, MODEL_DRAW_SPAN, SCENERY_RESOURCE_BASE};
+use resonance_content::field::{
+    DrawStage, FieldAssets, MODEL_DRAW_SPAN, SCENERY_RESOURCE_BASE,
+    document::{Model, ModelKey},
+};
+use resonance_content::library::Library;
+use resonance_content::menu_data::CustomizeSettings;
 use resonance_events::effect::Blend;
 use resonance_events::input::{Button, Buttons};
 use resonance_events::{Face, effect::LightPosition};
-use resonance_game::field::{FieldInput, FieldSession};
+use resonance_game::field::{FieldEntry, FieldInput, FieldSession};
 pub use sequence::{CaptureMoment, FieldControls, FieldScene, FieldSequence};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -53,9 +59,6 @@ use std::{
 mod retirement_tests;
 #[path = "field_sequence.rs"]
 mod sequence;
-#[derive(Resource)]
-pub(super) struct Session(pub FieldSession);
-
 #[derive(Resource)]
 pub(super) struct RecoverField;
 
@@ -84,15 +87,7 @@ impl Failures<'_, '_> {
         if !self.skip("field menu rendering", error) {
             return false;
         }
-        if let Some(menu) = &mut field.menu {
-            menu.recover_render_failure();
-        } else if let Some(shop) = &mut field.shop {
-            shop.closed = true;
-        } else if let Some(crafting) = &mut field.crafting {
-            crafting.closed = true;
-        } else if field.casino.is_some()
-            && let Err(error) = field.close_casino()
-        {
+        if let Err(error) = field.recover_menu_render_failure() {
             self.fatal("closing casino", error);
             return false;
         }
@@ -122,25 +117,10 @@ fn recover(world: &mut World) {
     }
 }
 
-fn has_session(state: State, recovery: Option<Res<RecoverField>>) -> bool {
-    recovery.is_none()
-        && (state.live.as_ref().is_some_and(|s| s.is_field()) || state.checkpoint.is_some())
-}
-#[derive(SystemParam)]
-pub(super) struct State<'w> {
-    pub(super) checkpoint: Option<Res<'w, Session>>,
-    pub(super) live: Option<Res<'w, super::new_game::Session>>,
-}
-impl State<'_> {
-    pub(super) fn get(&self) -> &FieldSession {
-        if let Some(session) = &self.checkpoint {
-            return &session.0;
-        }
-        self.live
-            .as_ref()
-            .expect("field renderer needs a session")
-            .field()
-    }
+pub(super) type State<'w> = Res<'w, Session>;
+
+fn has_session(state: Option<State>, recovery: Option<Res<RecoverField>>) -> bool {
+    recovery.is_none() && state.is_some_and(|s| s.is_field())
 }
 
 pub(super) fn visibility(show: bool) -> Visibility {
@@ -161,9 +141,9 @@ impl Plugin for FieldPlugin {
             .init_resource::<Controls>()
             .add_systems(
                 Update,
-                super::field_ui::subtitles
+                field_ui::subtitles
                     .after(super::movie::update)
-                    .after(load_live)
+                    .after(load_scene)
                     .run_if(super::battle::field_presenting),
             )
             .add_systems(
@@ -183,7 +163,7 @@ impl Plugin for FieldPlugin {
                 (
                     (
                         retire_live,
-                        load_live,
+                        load_scene,
                         load_costumes,
                         super::field_resources::update,
                         recover,
@@ -211,7 +191,7 @@ impl Plugin for FieldRendering {
     fn build(&self, app: &mut App) {
         use super::{field_animation as animation, field_pose as model, field_weapons as weapons};
         app.init_resource::<weapons::EquipmentCache>();
-        super::field_ui::install(app);
+        field_ui::install(app);
         super::materials::install(app);
         super::sparse_animation::affine::install(app);
         super::field_refraction::install(app);
@@ -226,9 +206,8 @@ impl Plugin for FieldRendering {
                 PostUpdate,
                 (
                     (
-                        pose,
                         sample_poses(),
-                        super::field_model_particles::sync,
+                        field_model_particles::sync,
                         camera,
                         panorama::render,
                     )
@@ -236,8 +215,6 @@ impl Plugin for FieldRendering {
                         // The loading cover and scene fades scale this brightness.
                         .before(super::loading::black_hold),
                     (
-                        animation::face_camera,
-                        model::bones,
                         super::secondary_motion::apply,
                         animation::prepare_prediction,
                         weapons::render,
@@ -249,7 +226,7 @@ impl Plugin for FieldRendering {
                         weapons::publish,
                         model::finish_models,
                         shadows::pose,
-                        super::field_effects::render,
+                        field_effects::render,
                         fog,
                         water::render,
                         actor_layers,
@@ -286,24 +263,20 @@ fn field_art_ready(art: Option<Res<Art>>) -> bool {
 // Battle return can remove actors after Update's preparation. Reconcile
 // render entities before evaluating the resumed pose.
 fn sample_poses() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
-    (
-        retire_instances,
-        shadows::sync,
-        super::field_animation::sample,
-    )
+    (retire_instances, shadows::sync, pose)
         .chain()
         .run_if(resource_exists::<Art>)
 }
 fn scene_systems() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
     (
         prediction::update,
-        super::field_weapons::prepare,
+        field_weapons::prepare,
         prepare,
         audit::begin,
         (
             instances,
-            super::field_weapons::instances,
-            super::field_model_particles::spawn,
+            field_weapons::instances,
+            field_model_particles::spawn,
         )
             .chain()
             .run_if(field_art_ready),
@@ -340,7 +313,7 @@ impl Controls {
         input
     }
 }
-type Graphics = (Art, super::field_effects::Artwork);
+type Graphics = (Art, field_effects::Artwork);
 /// A live field package keeps its GPU resources while another scene is shown.
 /// Art points back weakly; retiring either side cannot form an ownership cycle.
 pub(super) type CachedGraphics = Arc<Mutex<Option<Graphics>>>;
@@ -351,8 +324,6 @@ pub(super) struct Art {
     pub(super) map: resonance_content::field::document::Key,
     pub(super) models: BTreeMap<u32, Vec<Part>>,
     pub(super) failed_models: BTreeSet<u32>,
-    pub(super) environment: resonance_content::field::FieldEnvironment,
-    texture_animations: Vec<resonance_content::field::FieldTextureAnimation>,
     instances: BTreeMap<i32, Vec<Entity>>,
     pub(super) ready: bool,
     pub(super) gpu: Option<u32>,
@@ -378,7 +349,7 @@ pub(super) fn actor_layers(
     for (entity, actor, current) in &geometry {
         let desired = if water.spec.reflection_only_actors.contains(&actor.0) {
             RenderLayers::layer(water::REFLECTION_LAYER)
-        } else if water.reflects(actor.0, state.get().events.world.controlled_actor) {
+        } else if water.reflects(actor.0, state.events.world.controlled_actor) {
             RenderLayers::from_layers(&[0, water::REFLECTION_LAYER])
         } else {
             RenderLayers::layer(0)
@@ -395,6 +366,68 @@ pub(super) use super::model_asset::Part;
 #[derive(Component, Clone, Copy)]
 pub(super) struct ActorGeometry(pub i32);
 
+/// Static draw metadata is resolved once per bound mesh. Actor bodies and
+/// weapon replacements publish the same ordering without revisiting materials.
+pub(super) struct ModelDraw {
+    pub(super) entity: Entity,
+    pub(super) slot: usize,
+    node: usize,
+    phase: ActorPhase,
+    order: u32,
+}
+
+impl ModelDraw {
+    pub(super) fn bind(
+        commands: &mut Commands,
+        actor: i32,
+        part: &Part,
+        model: &crate::model_asset::Instance,
+        surfaces: &[Handle<TitleSurface>],
+    ) -> Vec<Self> {
+        let mut draws = Vec::new();
+        model.bind_materials(commands, surfaces, |mut draw, node, slot| {
+            draw.insert((ActorGeometry(actor), DrawOrder(Layer::Scene(0), 0, 0)));
+            draws.push(Self {
+                entity: draw.id(),
+                node,
+                slot,
+                phase: ActorPhase::for_material(&part.spec, slot),
+                order: part.spec.materials[slot].draw_order,
+            });
+        });
+        draws
+    }
+
+    pub(super) fn order(
+        &self,
+        orders: &mut Query<&mut DrawOrder>,
+        actor: usize,
+        layer: i8,
+        stage: Option<Layer>,
+        pass: u32,
+    ) {
+        if let Ok(mut order) = orders.get_mut(self.entity) {
+            let layer = stage.unwrap_or_else(|| Layer::field_actor(layer, self.phase));
+            order.set_if_neq(DrawOrder::field_model(
+                layer,
+                actor,
+                self.order + pass * MODEL_DRAW_SPAN,
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn body(entity: Entity) -> Self {
+        Self {
+            entity,
+            node: 0,
+            slot: 0,
+            phase: ActorPhase::Body,
+            order: 0,
+        }
+    }
+}
+
 #[derive(Component)]
 pub(super) struct ActorPart {
     pub(super) actor: i32,
@@ -406,8 +439,7 @@ pub(super) struct ActorPart {
     pub(super) winding: super::field_pose::Winding,
     pub(super) prepared: bool,
     pub(super) disabled: bool,
-    /// Model node index and live entity for each successfully bound draw.
-    pub(super) geometry: Vec<(usize, Entity)>,
+    pub(super) geometry: Vec<ModelDraw>,
     pub(super) active_clip: Option<usize>,
     shadow_anchor: Option<Entity>,
 }
@@ -471,6 +503,14 @@ impl ActorPart {
         Ok((order, part))
     }
 
+    pub(super) fn primary_clip(
+        &self,
+        actor: &resonance_events::Actor,
+        model: &Part,
+    ) -> Option<usize> {
+        self.clip_index(actor.field_model_animation()?, &model.spec.clips)
+    }
+
     /// Local clips belong to the bound model, which a costume can replace.
     pub(super) fn clip_index(
         &self,
@@ -490,7 +530,7 @@ impl ActorPart {
 }
 impl Art {
     /// Re-entering the same map can capture a different script and set of models.
-    pub(super) fn belongs_to(&self, session: &super::new_game::Session) -> bool {
+    pub(super) fn belongs_to(&self, session: &Session) -> bool {
         session.field_key() == Some(&self.map)
             && std::ptr::eq(
                 self.cache.as_ptr(),
@@ -583,17 +623,17 @@ pub(super) fn save_point_drawn(world: &World, actor: i32) -> bool {
 }
 
 pub(super) fn save_point_diagnostic(world: &World) -> serde_json::Value {
-    let Some(session) = world.get_resource::<super::new_game::Session>() else {
+    let Some(session) = world.get_resource::<Session>() else {
         return serde_json::json!([]);
     };
     let art = world.get_resource::<Art>();
     let surfaces = world.get_resource::<Assets<TitleSurface>>();
-    serde_json::json!(session.events().world.save_points.iter().map(|point| {
+    serde_json::json!(session.events.world.save_points.iter().map(|point| {
         let passes: Vec<_> = art.and_then(|art| art.instances.get(&point.actor)).into_iter().flatten().filter_map(|&entity| {
             let part = world.get::<ActorPart>(entity)?;
             Some(serde_json::json!({
                 "pass":part.pass, "clip":part.active_clip,
-                "meshes":part.geometry.iter().filter_map(|(_, entity)| world.get::<GlobalTransform>(*entity))
+                "meshes":part.geometry.iter().filter_map(|draw| world.get::<GlobalTransform>(draw.entity))
                     .map(|transform| transform.to_matrix().to_cols_array()).collect::<Vec<_>>(),
                 "materials":part.materials.iter().filter_map(|handle| surfaces.and_then(|surfaces| surfaces.get(handle)))
                     .map(|material| serde_json::json!({"uv_offsets":material.uv_offsets.to_array(),
@@ -601,7 +641,7 @@ pub(super) fn save_point_diagnostic(world: &World) -> serde_json::Value {
             }))
         }).collect();
         serde_json::json!({"actor":point.actor,"resource":point.resource,"active":point.active,
-            "born":point.born,"age":session.events().tick().saturating_sub(point.born),
+            "born":point.born,"age":session.events.tick().saturating_sub(point.born),
             "glow_scale":point.glow_scale,"drawn":save_point_drawn(world, point.actor),"passes":passes})
     }).collect::<Vec<_>>())
 }
@@ -618,8 +658,8 @@ pub(super) fn retire_models<M: Component>(world: &mut World) {
 
 /// A warm restart keeps meshes, clips, textures and compiled materials alive.
 pub(super) fn reset_live(world: &mut World) {
-    super::field_weapons::retire(world);
-    retire_models::<super::field_model_particles::Part>(world);
+    field_weapons::retire(world);
+    retire_models::<field_model_particles::Part>(world);
     if let Some(mut art) = world.get_resource_mut::<Art>() {
         art.retaining_output = false;
         art.model_revision = Arc::new(());
@@ -653,15 +693,16 @@ struct Models<'w, 's> {
     particles: Query<'w, 's, &'static crate::field_model_particles::Part>,
 }
 impl Models<'_, '_> {
-    fn ready(&self, session: &super::new_game::Session) -> bool {
+    fn ready(&self, session: &Session) -> bool {
         let Some(art) = &self.art else { return false };
-        let world = &session.field().events.world;
+        let world = &session.events.world;
         art.ready
             && art.belongs_to(session)
             && art.has_actor_instances(world)
             && self.parts.iter().all(|part| part.prepared)
             && self.particles.iter().count()
                 == world
+                    .effects
                     .model_particles
                     .values()
                     .map(|p| art.models.get(&p.resource).map_or(1, Vec::len))
@@ -671,17 +712,17 @@ impl Models<'_, '_> {
 
 pub(super) fn ready(world: &mut World) -> bool {
     let mut system =
-        bevy::ecs::system::SystemState::<(State, Models, super::field_weapons::Readiness)>::new(
+        bevy::ecs::system::SystemState::<(Option<State>, Models, field_weapons::Readiness)>::new(
             world,
         );
     let (state, models, weapons) = system.get(world).expect("field readiness resources");
-    state.live.as_ref().is_some_and(|session| {
-        session.is_field() && weapons.ready(&state.get().events.world) && models.ready(session)
+    state.as_ref().is_some_and(|session| {
+        session.is_field() && weapons.ready(&session.events.world) && models.ready(session)
     })
 }
 
 pub(super) fn retire_live(world: &mut World) {
-    if let Some(session) = world.get_resource::<super::new_game::Session>()
+    if let Some(session) = world.get_resource::<Session>()
         && session.is_field()
         && world
             .get_resource::<Art>()
@@ -689,10 +730,10 @@ pub(super) fn retire_live(world: &mut World) {
     {
         return;
     }
-    super::field_weapons::retire(world);
+    field_weapons::retire(world);
     let art = world.remove_resource::<Art>();
-    let ui = world.remove_resource::<super::field_ui::Artwork>();
-    let effects = world.remove_resource::<super::field_effects::Artwork>();
+    let ui = world.remove_resource::<field_ui::Artwork>();
+    let effects = world.remove_resource::<field_effects::Artwork>();
     if let (Some(mut art), Some(mut ui), Some(mut effects)) = (art, ui, effects) {
         if let Some(panorama) = &mut art.panorama {
             panorama.despawn(world);
@@ -704,7 +745,7 @@ pub(super) fn retire_live(world: &mut World) {
         for entity in std::mem::take(&mut art.instances).into_values().flatten() {
             world.despawn(entity);
         }
-        retire_models::<super::field_model_particles::Part>(world);
+        retire_models::<field_model_particles::Part>(world);
         ui.despawn(world);
         effects.despawn(world);
         art.retaining_output = false;
@@ -714,90 +755,95 @@ pub(super) fn retire_live(world: &mut World) {
             *cache.lock().unwrap() = Some((art, effects));
         }
     }
-    if !world.contains_resource::<super::new_game::Session>() {
-        world.insert_resource(super::field_weapons::EquipmentCache::default());
+    if !world.contains_resource::<Session>() {
+        world.insert_resource(field_weapons::EquipmentCache::default());
     }
 }
 
-#[allow(clippy::too_many_arguments)] // Bevy resources for atomic scene artwork preparation.
-fn load_live(
+/// Both restoration and headless capture use the exact same artwork, texture
+/// formats and layout preparation. Only live scenes may recover a cached GPU
+/// submission or delay unselected costumes.
+#[allow(clippy::too_many_arguments)]
+fn load_scene(
     mut commands: Commands,
-    session: Option<Res<super::new_game::Session>>,
+    live: Option<Res<Session>>,
+    capture: Option<Res<Checkpoint>>,
     art: Option<Res<Art>>,
     server: Res<AssetServer>,
     formats: Option<Res<CompressedImageFormatSupport>>,
-    ui_resident: Res<super::field_ui::Resident>,
-    shared_effects: Option<Res<super::field_effects::Shared>>,
+    ui_resident: Res<field_ui::Resident>,
+    shared_effects: Option<Res<field_effects::Shared>>,
     shared_shadows: Option<Res<SharedShadows>>,
-    mut materials: ResMut<Assets<super::field_ui::Surface>>,
+    mut materials: ResMut<Assets<field_ui::Surface>>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
-    mut controls: ResMut<Controls>,
+    mut controls: Option<ResMut<Controls>>,
     mut failures: Failures,
 ) {
     profile_span!("field live load");
-    let Some(session) = session else {
-        return;
-    };
-    if art.is_some() || session.overworld().is_some() {
+    if art.is_some() {
         return;
     }
-    let files = session.files();
-    let Some(mut ui) = failures.require(
-        "field artwork preparation",
-        super::field_ui::Artwork::load_with(
-            session.field_assets(),
-            &server,
-            &mut materials,
-            &mut images,
-            formats.map_or(CompressedImageFormats::NONE, |formats| formats.0),
-            &files,
-            &ui_resident,
-        ),
-    ) else {
+    let Some(session) = live.filter(|s| s.is_field()) else {
+        return;
+    };
+    let package = session.field_package();
+    let assets = &package.assets;
+    let files = &package.menu.files;
+    let formats = formats.map_or(CompressedImageFormats::NONE, |f| f.0);
+    let ui = field_ui::Artwork::load_with(
+        assets,
+        &server,
+        &mut materials,
+        &mut images,
+        formats,
+        files,
+        &ui_resident,
+    );
+    let Some(mut ui) = failures.require("field artwork preparation", ui) else {
         return;
     };
     ui.prepare(&mut commands, &mut materials);
-    let cached = session.field_package().graphics.clone();
-    if let Some((art, effects)) = cached.lock().unwrap().take() {
+    let cache = &package.graphics;
+    if capture.is_none()
+        && let Some((art, effects)) = cache.lock().unwrap().take()
+    {
         commands.insert_resource(art);
         commands.insert_resource(ui);
         commands.insert_resource(effects);
         commands.remove_resource::<super::loading::FieldPrefetch>();
-        controls.input = Default::default();
+        controls.as_mut().unwrap().input = default();
         return;
     }
-    let Some(effects) = failures.require(
-        "field effect preparation",
-        super::field_effects::Artwork::load(
-            session.field_assets(),
-            &server,
-            &mut meshes,
-            &mut surfaces,
-            &files,
-            shared_effects.as_deref(),
-        ),
-    ) else {
+    let effects = field_effects::Artwork::load(
+        package,
+        &server,
+        &mut meshes,
+        &mut surfaces,
+        shared_effects.as_deref(),
+    );
+    let Some(effects) = failures.require("field effect preparation", effects) else {
         return;
     };
     commands.insert_resource(effects);
     commands.insert_resource(ui);
-    let Some((selected, deferred)) = failures.require(
-        "field costume selection",
-        costume_selection(&session.events().world, &files),
-    ) else {
-        return;
+    let mut art = if capture.is_none() {
+        let selection = Costumes::live(&session.events.world, files);
+        let Some(costumes) = failures.require("field costume selection", selection) else {
+            return;
+        };
+        let mut art = load_art(assets, &server, costumes.parts(assets));
+        art.cache = Arc::downgrade(cache);
+        controls.as_mut().unwrap().clear_actions();
+        art
+    } else {
+        load_art(assets, &server, Costumes::default().parts(assets))
     };
-    let mut art = load_art_selected(session.field_assets(), &server, |resource| {
-        !deferred.contains(&resource) || selected.contains(&resource)
-    });
     if let Some(shared) = shared_shadows.as_deref() {
         art.shadows.reuse(shared);
     }
-    art.cache = Arc::downgrade(&cached);
     commands.insert_resource(art);
-    controls.clear_actions();
 }
 
 pub(super) fn schedule_controls<M>(
@@ -823,11 +869,7 @@ pub(super) struct Devices<'w, 's> {
 }
 impl Devices<'_, '_> {
     pub fn read(&mut self) -> crate::input::PhysicalState {
-        use crate::input::PhysicalState;
-        let mut physical = PhysicalState::keyboard(&self.keys);
-        for pad in &self.pads {
-            physical.merge(&PhysicalState::gamepad(pad));
-        }
+        let mut physical = crate::input::PhysicalState::devices(&self.keys, &self.pads);
         physical.track_edges(&mut self.previous);
         physical
     }
@@ -846,7 +888,7 @@ pub(super) fn gather_controls(
     mut devices: Devices,
     mut controls: ResMut<Controls>,
     testing: Option<Res<super::testing::Controls>>,
-    mut session: Option<ResMut<super::new_game::Session>>,
+    mut session: Option<ResMut<Session>>,
     mut title: Option<ResMut<super::saves::title::TitleMenu>>,
     preferences: Option<Res<super::config::Preferences>>,
 ) {
@@ -856,30 +898,37 @@ pub(super) fn gather_controls(
         *controls = Controls::default();
         return;
     }
-    let capture_map = crate::input::active_menu(
+    let capture = crate::input::active_menu(
         session.as_ref().and_then(|session| session.menu()),
         title.as_ref().map(|title| &title.0),
     )
-    .and_then(|(_, menu)| menu.preferences())
-    .map(|settings| settings.keymap.clone())
-    .unwrap_or_else(|| crate::input::settings(session.as_deref(), preferences.as_deref()).keymap);
+    .filter(|(_, menu)| menu.needs_physical_capture())
+    .map(|(_, menu)| {
+        // The editor navigates on defaults, but records the current mapping.
+        let settings = menu
+            .preferences()
+            .or_else(|| session.as_ref()?.menu()?.preferences());
+        let party = session.as_ref().and_then(|s| s.events.world.party.as_ref());
+        let map = settings
+            .map(|s| &s.keymap)
+            .unwrap_or_else(|| crate::input::active_keymap(None, party, preferences.as_deref()));
+        physical.capture_inputs(map)
+    });
     // Idle menus are reads, not simulation changes. Only a pending capture
     // receives mutable access and invalidates its owner's prediction.
-    let captured = crate::input::active_menu(
-        session.as_mut().and_then(|session| {
-            session
-                .reborrow()
-                .filter_map_unchanged(|session| session.menu_mut())
-        }),
-        title
-            .as_mut()
-            .map(|title| title.reborrow().map_unchanged(|title| &mut title.0)),
-    )
-    .is_some_and(|(_, mut menu)| {
-        menu.needs_physical_capture()
-            && menu.capture_physical(&physical.capture_inputs(&capture_map))
-    });
-    if captured {
+    if let Some(inputs) = capture
+        && let Some((_, mut menu)) = crate::input::active_menu(
+            session.as_mut().and_then(|session| {
+                session
+                    .reborrow()
+                    .filter_map_unchanged(|session| session.menu_mut())
+            }),
+            title
+                .as_mut()
+                .map(|title| title.reborrow().map_unchanged(|title| &mut title.0)),
+        )
+        && menu.capture_physical(&inputs)
+    {
         *controls = Controls::default();
         return;
     }
@@ -890,9 +939,9 @@ pub(super) fn gather_controls(
     .map(|(_, menu)| menu);
     let party = session
         .as_ref()
-        .and_then(|session| session.events().world.party.as_ref());
+        .and_then(|session| session.events.world.party.as_ref());
     let map = crate::input::active_keymap(menu, party, preferences.as_deref());
-    let preview = physical.camera(&map);
+    let preview = physical.camera(map);
     let previous_scroll = controls.input.scroll_direction;
     controls.input.scroll_direction = i8::from(preview.y > 0.5) - i8::from(preview.y < -0.5);
     for (index, sign) in [1, -1].into_iter().enumerate() {
@@ -904,49 +953,44 @@ pub(super) fn gather_controls(
     controls.input.position_pressed[1] |= preview.x > 0.5 && previous_x <= 0.5;
     controls.input.preview_direction = preview.to_array();
     let previous_direction = controls.input.direction;
-    controls.input.direction = (physical.movement(&map) + physical.orders(&map))
+    controls.input.direction = (physical.movement(map) + physical.orders(map))
         .clamp_length_max(1.)
         .to_array();
     let mut held = Buttons::default();
     let mut tapped = Buttons::default();
     for (button, actions) in Button::ACTIONS {
-        let down = actions.iter().any(|&a| physical.down(&map, a));
-        held = held.with(button, down);
-        let pressed = actions.iter().any(|&a| match button {
-            Button::Left | Button::Right | Button::Down | Button::Up => {
-                physical.digital_edge(&map, a)
-            }
-            _ => physical.edge(&map, a),
-        });
+        held = held.with(button, actions.iter().any(|&a| physical.down(map, a)));
+        // A short stick deflection must survive between fixed updates. Digital
+        // edges still count independently of the resolved movement vector.
+        let direction = match button {
+            Button::Left => Some((0, -1.)),
+            Button::Right => Some((0, 1.)),
+            Button::Up => Some((1, 1.)),
+            Button::Down => Some((1, -1.)),
+            _ => None,
+        };
+        let pressed = if let Some((axis, sign)) = direction {
+            actions.iter().any(|&a| physical.digital_edge(map, a))
+                || controls.input.direction[axis] * sign > 0.5
+                    && previous_direction[axis] * sign <= 0.5
+        } else {
+            actions.iter().any(|&a| physical.edge(map, a))
+        };
         tapped = tapped.with(button, pressed);
-    }
-    // Analog navigation must retain a short deflection just like a D-pad tap.
-    for (axis, sign, button) in [
-        (0, -1., Button::Left),
-        (0, 1., Button::Right),
-        (1, 1., Button::Up),
-        (1, -1., Button::Down),
-    ] {
-        tapped = tapped.with(
-            button,
-            tapped.contains(button)
-                || (controls.input.direction[axis] * sign > 0.5
-                    && previous_direction[axis] * sign <= 0.5),
-        );
     }
     // Retain taps until the simulation consumes them, even across a press and release.
     controls.input.pressed_buttons = controls.input.pressed_buttons.union(tapped);
     controls.input.held_buttons = held;
-    controls.input.run = !physical.down(&map, A::Walk);
+    controls.input.run = !physical.down(map, A::Walk);
 }
 
 #[allow(clippy::too_many_arguments)] // The fixed update waits for CPU and GPU preparation.
 pub(super) fn advance_live(
-    mut session: Option<ResMut<super::new_game::Session>>,
+    mut session: Option<ResMut<Session>>,
     display: Res<super::display::Display>,
     art: Option<Res<Art>>,
-    weapons: super::field_weapons::Readiness,
-    mut ui: Option<ResMut<super::field_ui::Artwork>>,
+    weapons: field_weapons::Readiness,
+    mut ui: Option<ResMut<field_ui::Artwork>>,
     images: Res<Assets<Image>>,
     server: Res<AssetServer>,
     parts: Query<&ActorPart>,
@@ -975,10 +1019,10 @@ pub(super) fn advance_live(
     }
     if !resident.active.load(std::sync::atomic::Ordering::Acquire)
         || !session.ready_for_field
-        || session.events().world.blocked_by_movie()
-        || session.field().events.world.field_transition.is_some()
-        || session.field().events.battle_pending()
-        || !session.field().events.world.resource_requests.is_empty()
+        || session.events.world.blocked_by_movie()
+        || session.events.world.field_transition.is_some()
+        || session.events.battle_pending()
+        || !session.events.world.resource_requests.is_empty()
     {
         controls.clear_actions();
         return;
@@ -986,7 +1030,7 @@ pub(super) fn advance_live(
     let Some(art) = art.filter(|a| a.ready && a.belongs_to(session)) else {
         return;
     };
-    if !weapons.ready(&session.field().events.world) {
+    if !weapons.ready(&session.events.world) {
         return;
     }
     let Some(ui) = &mut ui else {
@@ -1002,7 +1046,7 @@ pub(super) fn advance_live(
             return;
         }
     }
-    match ui.skit_ready(session.field().active_skit.as_ref(), &images, &server) {
+    match ui.skit_ready(session.active_skit.as_ref(), &images, &server) {
         Ok(true) => {}
         Ok(false) => {
             controls.clear_actions();
@@ -1018,9 +1062,7 @@ pub(super) fn advance_live(
         controls.wait_for_menu(session.menu());
         return;
     }
-    if parts.iter().any(|part| !part.prepared)
-        || !art.has_actor_instances(&session.field().events.world)
-    {
+    if parts.iter().any(|part| !part.prepared) || !art.has_actor_instances(&session.events.world) {
         controls.clear_actions();
         return;
     }
@@ -1032,7 +1074,7 @@ pub(super) fn advance_live(
         scenario.acknowledge_input();
     }
     if let Some(memory) = &menu_memory
-        && &memory.ui != session.field().menu_memory()
+        && &memory.ui != session.menu_memory()
     {
         session.field_mut().set_menu_memory(memory.ui.clone());
     }
@@ -1043,9 +1085,9 @@ pub(super) fn advance_live(
         session.ready_for_field = false;
         failures.fatal("field update", error);
     } else if let Some(memory) = &mut menu_memory
-        && &memory.ui != session.field().menu_memory()
+        && &memory.ui != session.menu_memory()
     {
-        memory.ui.clone_from(session.field().menu_memory());
+        memory.ui.clone_from(session.menu_memory());
     }
 }
 
@@ -1058,7 +1100,6 @@ pub(super) fn fog(
     // applies GX's curve.
     let (mut color, mut start, mut end) =
         state
-            .get()
             .events
             .world
             .fog()
@@ -1069,7 +1110,7 @@ pub(super) fn fog(
     if let Some((next, a)) = prediction
         .as_ref()
         .and_then(|p| p.field()?.events.world.fog().map(|f| (f, p.alpha)))
-        && state.get().events.world.fog().is_some()
+        && state.events.world.fog().is_some()
     {
         let current = color.to_linear();
         let target = next.color.map(|v| f32::from(v) / 255.);
@@ -1100,22 +1141,19 @@ fn camera(
     credits: Option<Res<super::credits::Playback>>,
     prediction: Res<Prediction>,
 ) {
-    if state.live.as_ref().is_some_and(|s| !s.ready_for_field) {
+    if !state.ready_for_field {
         return;
     }
     clear.0 = Color::BLACK;
-    let Some(camera) = &state.get().events.world.field_camera else {
+    let Some(camera) = &state.events.world.field_camera else {
         return;
     };
     for (mut transform, mut projection) in &mut cameras {
         *transform = prediction.camera_transform(camera);
-        *projection = Projection::custom(TitleProjection(PerspectiveProjection {
-            fov: prediction.camera_fov(camera).to_radians(),
-            aspect_ratio: display.as_ref().map_or(4. / 3., |d| d.0.aspect()),
-            near: super::camera::FIELD_NEAR,
-            far: super::camera::FIELD_FAR,
-            ..default()
-        }));
+        *projection = super::camera::field(
+            prediction.camera_fov(camera).to_radians(),
+            display.as_ref().map_or(4. / 3., |d| d.0.aspect()),
+        );
         applied.ack(Request::Camera);
     }
     // Field UI composites the fade after scene saturation and before dialogue.
@@ -1134,19 +1172,16 @@ fn camera(
 #[allow(clippy::too_many_arguments)] // Dialogue state, glyph meshes, and projected actor attachments.
 fn ui(
     mut commands: Commands,
-    (mut live, mut checkpoint): (
-        Option<ResMut<super::new_game::Session>>,
-        Option<ResMut<Session>>,
-    ),
+    mut session: ResMut<Session>,
     server: Res<AssetServer>,
     mut prediction: Option<ResMut<Prediction>>,
-    mut art: ResMut<super::field_ui::Artwork>,
+    mut art: ResMut<field_ui::Artwork>,
     (display, mut credits): (
         Option<Res<super::display::Display>>,
         Option<ResMut<super::credits::Playback>>,
     ),
     mut images: ResMut<Assets<Image>>,
-    mut materials: ResMut<Assets<super::field_ui::Surface>>,
+    mut materials: ResMut<Assets<field_ui::Surface>>,
     roots: Query<(Entity, &ActorPart, &super::field_animation::Rig)>,
     children: Query<&Children>,
     names: Query<&Name>,
@@ -1161,17 +1196,10 @@ fn ui(
 ) {
     art.set_prompt_device(prompt_device.device());
     art.resolution = display.map_or(super::Resolution::default(), |d| d.0);
-    if live
-        .as_ref()
-        .is_some_and(|session| !session.ready_for_field)
-    {
+    if !session.ready_for_field {
         return;
     }
-    let field = checkpoint
-        .as_ref()
-        .map(|session| &session.0)
-        .or_else(|| live.as_ref().map(|session| session.field()))
-        .expect("field UI session");
+    let field = session.field();
     use Request::*;
     let world = &field.events.world;
     if !art.ready(&images) {
@@ -1257,12 +1285,7 @@ fn ui(
         Ok(true) => {}
         Ok(false) => applied.loading(Menu),
         Err(error) => {
-            let field = checkpoint
-                .as_mut()
-                .map(|s| &mut s.0)
-                .or_else(|| live.as_mut().map(|s| s.field_mut()))
-                .unwrap();
-            failures.menu_page(field, error);
+            failures.menu_page(session.field_mut(), error);
             return;
         }
     }
@@ -1313,87 +1336,100 @@ fn ui(
     }
 }
 
-/// Defer alternative costume artwork while retaining each character's declared default.
-pub(super) fn deferred_costumes(
-    namespace: &resonance_content::library::Library,
-) -> Result<BTreeSet<u32>> {
-    let costumes = namespace.catalogue::<resonance_content::costumes::Entry>()?;
-    let models = namespace.catalogue::<resonance_content::field::document::Model>()?;
-    let mut defaults = BTreeSet::new();
-    for initial in namespace
-        .catalogue::<resonance_content::characters::Entry>()?
-        .values()
-        .filter_map(|character| character.initial.as_ref())
-    {
-        if let Some(model) = &costumes.get(&initial.costume)?.field {
-            defaults.insert(model);
+/// Only alternative outfits are deferred. Selected variants load at entry or
+/// on demand. Default outfits and non-costume models are always resident.
+#[derive(Default)]
+pub(super) struct Costumes(BTreeMap<u32, bool>);
+impl Costumes {
+    pub(super) fn for_party<'a>(
+        library: &Library,
+        selected: impl IntoIterator<Item = &'a ModelKey>,
+    ) -> Result<Self> {
+        let costumes = library.catalogue::<resonance_content::costumes::Entry>()?;
+        let models = library.catalogue::<Model>()?;
+        let mut defaults = BTreeSet::new();
+        for initial in library
+            .catalogue::<resonance_content::characters::Entry>()?
+            .values()
+            .filter_map(|c| c.initial.as_ref())
+        {
+            if let Some(model) = &costumes.get(&initial.costume)?.field {
+                defaults.insert(model);
+            }
+        }
+        let mut options = Self(
+            costumes
+                .values()
+                .filter_map(|c| c.field.as_ref())
+                .filter(|model| !defaults.contains(model))
+                .map(|model| Ok((u32::try_from(models.resolve(model)?)?, false)))
+                .collect::<Result<_>>()?,
+        );
+        for model in selected {
+            options.select(u32::try_from(models.resolve(model)?)?);
+        }
+        Ok(options)
+    }
+
+    fn select(&mut self, model: u32) {
+        if let Some(selected) = self.0.get_mut(&model) {
+            *selected = true;
         }
     }
-    costumes
-        .values()
-        .filter_map(|costume| costume.field.as_ref())
-        .filter(|model| !defaults.contains(model))
-        .map(|model| Ok(u32::try_from(models.resolve(model)?)?))
+    fn live(
+        world: &resonance_events::GameWorld,
+        files: &resonance_content::prepared::Files,
+    ) -> Result<Self> {
+        let library = files
+            .library()
+            .context("field metadata namespace is unavailable")?;
+        let party = world
+            .party
+            .as_ref()
+            .map(|p| party_costume_keys(p, library))
+            .transpose()?
+            .unwrap_or_default();
+        let mut options = Self::for_party(library, &party)?;
+        for model in world
+            .actors
+            .values()
+            .filter_map(|actor| actor.model_resource())
+        {
+            options.select(model);
+        }
+        Ok(options)
+    }
+
+    pub(super) fn parts<'a>(
+        &self,
+        field: &'a FieldAssets,
+    ) -> impl Iterator<Item = (u32, &'a [resonance_content::ScenePart])> {
+        field
+            .actors
+            .iter()
+            .filter(move |actor| self.0.get(&actor.resource) != Some(&false))
+            .map(|actor| (actor.resource, actor.parts.as_slice()))
+            .chain(field.parts.iter().map(|part| {
+                (
+                    SCENERY_RESOURCE_BASE + u32::from(part.resource),
+                    std::slice::from_ref(part),
+                )
+            }))
+    }
+}
+pub(super) fn party_costume_keys(
+    party: &resonance_events::party::Party,
+    namespace: &Library,
+) -> Result<BTreeSet<ModelKey>> {
+    party
+        .members
+        .iter()
+        .filter_map(|m| m.costume.field_model(namespace).transpose())
         .collect()
 }
 
-pub(super) fn party_costume_keys(
-    party: &resonance_events::party::Party,
-    namespace: &resonance_content::library::Library,
-) -> Result<BTreeSet<resonance_content::field::document::ModelKey>> {
-    let mut selected = BTreeSet::new();
-    for member in &party.members {
-        if let Some(model) = member.costume.field_model(namespace)? {
-            selected.insert(model);
-        }
-    }
-    Ok(selected)
-}
-pub(super) fn selected_costume_keys(
-    world: &resonance_events::GameWorld,
-    namespace: &resonance_content::library::Library,
-) -> Result<BTreeSet<resonance_content::field::document::ModelKey>> {
-    world
-        .party
-        .as_ref()
-        .map(|party| party_costume_keys(party, namespace))
-        .transpose()
-        .map(Option::unwrap_or_default)
-}
-
-pub(super) fn selected_costumes(
-    world: &resonance_events::GameWorld,
-    namespace: &resonance_content::library::Library,
-) -> Result<BTreeSet<u32>> {
-    let models = namespace.catalogue::<resonance_content::field::document::Model>()?;
-    let mut selected = selected_costume_keys(world, namespace)?
-        .iter()
-        .map(|key| Ok(u32::try_from(models.resolve(key)?)?))
-        .collect::<Result<BTreeSet<_>>>()?;
-    selected.extend(
-        world
-            .actors
-            .values()
-            .filter_map(|actor| actor.model_resource()),
-    );
-    Ok(selected)
-}
-
-fn costume_selection(
-    world: &resonance_events::GameWorld,
-    files: &resonance_content::prepared::Files,
-) -> Result<(BTreeSet<u32>, BTreeSet<u32>)> {
-    let namespace = files
-        .library()
-        .context("field metadata namespace is unavailable")?;
-    Ok((
-        selected_costumes(world, namespace)?,
-        deferred_costumes(namespace)?,
-    ))
-}
-
 fn load_costumes(
-    session: Option<Res<super::new_game::Session>>,
+    session: Option<Res<Session>>,
     art: Option<ResMut<Art>>,
     server: Res<AssetServer>,
     resident: Res<super::loading::Resident>,
@@ -1406,15 +1442,14 @@ fn load_costumes(
         return;
     };
     let files = session.files();
-    let Some((selected, deferred)) = failures.require(
+    let Some(costumes) = failures.require(
         "field costume selection",
-        costume_selection(&session.events().world, &files),
+        Costumes::live(&session.events.world, &files),
     ) else {
         return;
     };
     for actor in &session.field_assets().actors {
-        if deferred.contains(&actor.resource)
-            && selected.contains(&actor.resource)
+        if costumes.0.get(&actor.resource) == Some(&true)
             && !art.models.contains_key(&actor.resource)
             && !art.failed_models.contains(&actor.resource)
         {
@@ -1425,56 +1460,27 @@ fn load_costumes(
     }
 }
 
-pub(super) fn model_parts(
-    field: &FieldAssets,
-    include_actor: impl Fn(u32) -> bool,
-) -> impl Iterator<Item = (u32, &[resonance_content::ScenePart])> {
-    field
-        .actors
-        .iter()
-        .filter(move |actor| include_actor(actor.resource))
-        .map(|actor| (actor.resource, actor.parts.as_slice()))
-        .chain(field.parts.iter().map(|part| {
-            (
-                SCENERY_RESOURCE_BASE + u32::from(part.resource),
-                std::slice::from_ref(part),
-            )
-        }))
-}
-
 pub(super) fn load_toon_ramp(
     field: &FieldAssets,
     server: &AssetServer,
     loads: &super::loading::LoadTasks,
 ) -> Handle<Image> {
-    server
-        .load_builder()
-        .with_guard(loads.ticket())
-        .with_settings(|s: &mut ImageLoaderSettings| {
-            s.sampler = ImageSampler::linear();
-        })
-        .load(field.toon_ramp.clone())
+    crate::model_asset::linear_image(server, field.toon_ramp.clone(), Some(loads))
 }
 
-fn load_art(manifest: &FieldAssets, server: &AssetServer) -> Art {
-    load_art_selected(manifest, server, |_| true)
-}
-
-fn load_art_selected(
+fn load_art<'a>(
     manifest: &FieldAssets,
     server: &AssetServer,
-    include: impl Fn(u32) -> bool,
+    parts: impl Iterator<Item = (u32, &'a [resonance_content::ScenePart])>,
 ) -> Art {
     let loads = super::loading::LoadTasks::default();
-    let models = model_parts(manifest, include)
+    let models = parts
         .map(|(resource, parts)| (resource, Part::group(parts, server, &loads)))
         .collect();
     Art {
         cache: Weak::new(),
         cacheable: true,
         map: manifest.key.clone(),
-        texture_animations: manifest.texture_animations.clone(),
-        environment: manifest.environment.clone(),
         models,
         failed_models: BTreeSet::new(),
         instances: BTreeMap::new(),
@@ -1497,10 +1503,7 @@ fn load_art_selected(
 }
 
 #[cfg(test)]
-pub(super) fn prepared_live_test_art(
-    session: &super::new_game::Session,
-    server: &AssetServer,
-) -> Art {
+pub(super) fn prepared_live_test_art(session: &Session, server: &AssetServer) -> Art {
     let mut art = prepared_test_art(session.field_assets(), server);
     art.cache = Arc::downgrade(&session.field_package().graphics);
     art
@@ -1508,24 +1511,9 @@ pub(super) fn prepared_live_test_art(
 
 #[cfg(test)]
 pub(super) fn prepared_test_art(manifest: &FieldAssets, server: &AssetServer) -> Art {
-    let mut manifest = manifest.clone();
-    manifest.actors.clear();
-    manifest.parts.clear();
-    let mut art = load_art(&manifest, server);
+    let mut art = load_art(manifest, server, std::iter::empty());
     art.ready = true;
     art
-}
-
-fn asset_ready(server: &AssetServer, id: bevy::asset::UntypedAssetId) -> Result<bool> {
-    if let Some((bevy::asset::LoadState::Failed(error), _, _)) = server.get_load_states(id) {
-        anyhow::bail!("asset {:?} failed to load: {error}", server.get_path(id));
-    }
-    if let Some(bevy::asset::RecursiveDependencyLoadState::Failed(error)) =
-        server.get_recursive_dependency_load_state(id)
-    {
-        anyhow::bail!("asset {:?} dependency failed: {error}", server.get_path(id));
-    }
-    Ok(server.is_loaded_with_dependencies(id))
 }
 
 pub(super) fn image_ready(
@@ -1565,16 +1553,18 @@ fn prepare(
     } = &mut *art;
     models.retain(|resource, parts| {
         let result = parts.iter_mut().try_fold(true, |ready, part| {
-            let resolved = part.layout.is_some();
+            let resolved = part.plan.is_some();
             let loaded = part
                 .resolve(&mut assets)
                 .with_context(|| format!("model {resource}, {}", part.spec.mesh))?;
             if !resolved
-                && let Some(layout) = &part.layout
+                && let Some(plan) = &part.plan
                 && *resource == SCENERY_RESOURCE_BASE + u32::from(part.spec.resource)
                 && DrawStage::scenery(part.spec.resource) == Some(DrawStage::Foreground)
             {
-                for (primitives, material) in layout.meshes.iter().zip(&mut part.spec.materials) {
+                for (primitives, material) in
+                    plan.layout.meshes.iter().zip(&mut part.spec.materials)
+                {
                     // Translucent light panels must not occlude later scenery.
                     // Solid meshes keep depth between faces even if vertex opacity
                     // varies by one 4-bit alpha step, as on Flanoir’s statues.
@@ -1593,9 +1583,8 @@ fn prepare(
                     }
                 }
             }
-            ensure!(
-                loaded || !timed_out,
-                "model {resource} did not load within 30 seconds"
+            requirements!("model {resource} did not load within 30 seconds" =>
+                loaded || !timed_out
             );
             Ok::<_, anyhow::Error>(ready && loaded)
         });
@@ -1629,10 +1618,7 @@ fn prepare(
     let mut check = |image: &Handle<Image>, description: &str| -> Result<()> {
         let loaded =
             asset_ready(&assets.server, image.id().untyped())? && assets.images.contains(image);
-        ensure!(
-            loaded || !timed_out,
-            "{description} did not load within 30 seconds"
-        );
+        requirements!("{description} did not load within 30 seconds" => loaded || !timed_out);
         ready &= loaded;
         Ok(())
     };
@@ -1664,7 +1650,7 @@ fn instances(
     mut missing_models: Local<BTreeSet<(resonance_content::field::document::Key, u32)>>,
 ) {
     profile_span!("field instances");
-    let world = &session.get().events.world;
+    let world = &session.events.world;
     for (&id, actor) in world.field_model_actors() {
         if let Some(entities) = art.instances.get(&id) {
             if !entities.is_empty()
@@ -1730,10 +1716,8 @@ fn instances(
                         .or_else(|| names.first());
                     actor_part.shadow_anchor = anchor.and_then(|name| model.named_entity(name));
                 }
-                model.bind_materials(&mut commands, &actor_part.materials, |mut draw, node, _| {
-                    actor_part.geometry.push((node, draw.id()));
-                    draw.insert(ActorGeometry(id));
-                });
+                actor_part.geometry =
+                    ModelDraw::bind(&mut commands, id, part, &model, &actor_part.materials);
                 super::field_animation::bind(&mut commands, world, root, &actor_part, part, &model);
                 commands.entity(root).insert(actor_part);
                 root
@@ -1744,7 +1728,7 @@ fn instances(
 }
 
 fn retire_instances(mut commands: Commands, mut art: ResMut<Art>, session: State) {
-    let actors = &session.get().events.world.actors;
+    let actors = &session.events.world.actors;
     art.instances.retain(|id, entities| {
         if actors.contains_key(id) {
             return true;
@@ -1794,24 +1778,28 @@ pub(super) fn actor_transform(
 
 #[allow(clippy::too_many_arguments)] // Independent scene instances, materials, and animation players.
 fn pose(
-    mut commands: Commands,
     prediction: Option<Res<Prediction>>,
     session: State,
     art: Res<Art>,
-    mut roots: Query<(&mut ActorPart, &mut Transform, &mut Visibility)>,
+    mut roots: Query<(Entity, &mut ActorPart, &mut Transform, &mut Visibility)>,
+    mut animation: super::field_animation::Sampling,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut node_visibility: Query<&mut Visibility, Without<ActorPart>>,
     mut draw_orders: Query<&mut DrawOrder>,
-    mut applied: ResMut<Applied>,
-    effects: Res<super::field_effects::Artwork>,
+    effects: Res<field_effects::Artwork>,
     mut failures: Failures,
     mut tracks: Local<crate::scene::TextureTracks>,
 ) {
     profile_span!("field pose");
-    let session = session.get();
+    let assets = session.field_assets();
+    let session = session.field();
     let world = &session.events.world;
     let tick = session.events.tick();
-    for (mut instance, mut transform, mut visibility) in &mut roots {
+    let camera = world
+        .field_camera
+        .as_ref()
+        .map(|camera| camera_transform(camera).rotation);
+    for (root, mut instance, mut transform, mut visibility) in &mut roots {
         if instance.disabled {
             *visibility = Visibility::Hidden;
             continue;
@@ -1861,7 +1849,7 @@ fn pose(
         });
         let reaction_tint = world
             .pose_tint(instance.actor)
-            .or_else(|| actor.enemy.as_ref()?.stun_effect()?.tint(tick))
+            .or_else(|| Some(actor.enemy.as_ref()?.stun_effect()?.tint(tick)))
             .map_or(Vec3::ONE, |color| {
                 Vec3::from_array(color.map(f32::from))
                     / f32::from(resonance_events::effect::NEUTRAL_TINT)
@@ -1888,10 +1876,10 @@ fn pose(
         {
             tint.w += (f32::from(n.field_model_pose().opacity) / 255. - tint.w) * a;
         }
-        let mut scenery_lighting = lighting::resolve(&art.environment, world, instance.actor);
+        let mut scenery_lighting = lighting::resolve(&assets.environment, world, instance.actor);
         if let Some((session, _, alpha)) = future {
             scenery_lighting = scenery_lighting.lerp(
-                lighting::resolve(&art.environment, &session.events.world, instance.actor),
+                lighting::resolve(&assets.environment, &session.events.world, instance.actor),
                 alpha,
             );
         }
@@ -1945,7 +1933,7 @@ fn pose(
         }
         *transform = actor_transform(actor, instance.actor, instance.pass, world, wing_echo);
         tracks.sample(
-            &art.texture_animations,
+            &assets.texture_animations,
             instance.actor,
             world,
             future.map(|(session, _, alpha)| (&session.events.world, alpha)),
@@ -1954,11 +1942,7 @@ fn pose(
             let tint = tint * part.outline_tint(material);
             let mut offsets = Vec4::ZERO;
             let mut uv_scales = Vec4::ONE;
-            for (stage, binding) in [&material.color, &material.multiply]
-                .into_iter()
-                .enumerate()
-            {
-                let Some(binding) = binding else { continue };
+            for (stage, binding) in material.stages() {
                 let mut uv = [0.; 2];
                 if let Some(layer) = &wing_layer
                     && binding.texture == layer.uv_texture
@@ -1981,7 +1965,7 @@ fn pose(
                             }
                         };
                         *v += f32::from(frame) / 16.;
-                        applied.ack(Request::Eyes(instance.actor));
+                        animation.applied.ack(Request::Eyes(instance.actor));
                     }
                     if channels.mouth == Some(binding.texture) {
                         let frame = match pose.mouth {
@@ -1992,7 +1976,7 @@ fn pose(
                             _ => 0,
                         };
                         *v += f32::from(frame) / 8.;
-                        applied.ack(Request::Mouth(instance.actor));
+                        animation.applied.ack(Request::Mouth(instance.actor));
                     }
                     if channels.costume == Some(binding.texture) {
                         *v += f32::from(pose.costume_frame) / 4.;
@@ -2040,22 +2024,14 @@ fn pose(
         }
         // Fades can stop at one byte of opacity; omit the whole model so it
         // cannot leave invisible depth coverage behind.
-        *visibility = if tint.w > 1. / 255.
-            && pose.visible()
-            && world.tick >= actor.visible_from
-            && !actor.animation_culled
-            && wing_layer.as_ref().is_none_or(|layer| layer.visible)
-            && !(sealed && instance.pass != 0)
-        {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        let animation = actor.field_model_animation().and_then(|a| {
-            instance
-                .clip_index(a, &part.spec.clips)
-                .map(|index| (a, index))
-        });
+        visibility.set_if_neq(self::visibility(
+            tint.w > 1. / 255.
+                && pose.visible()
+                && world.tick >= actor.visible_from
+                && !actor.animation_culled
+                && wing_layer.as_ref().is_none_or(|layer| layer.visible)
+                && !(sealed && instance.pass != 0),
+        ));
         let fixed_stage = if save_point.is_some() {
             Some(Layer::FieldOverlay(0))
         } else if (SCENERY_RESOURCE_BASE..=SCENERY_RESOURCE_BASE + u32::from(u16::MAX))
@@ -2065,49 +2041,39 @@ fn pose(
         } else {
             None
         };
-        let pass_order = u32::from(instance.pass) * MODEL_DRAW_SPAN;
-        let draw_order = |index: usize| {
-            let layer = fixed_stage.unwrap_or_else(|| {
-                Layer::field_actor(pose.draw_layer, ActorPhase::for_material(&part.spec, index))
-            });
-            DrawOrder::field_model(
-                layer,
-                actor_order,
-                part.spec.materials[index].draw_order + pass_order,
-            )
-        };
-        let model = part.layout.as_ref().expect("resolved actor layout");
-        let animated_hidden = super::field_animation::hidden_joints(part, actor, &instance, world);
+        let model = &part.resolved().layout;
+        instance.prepared |= !model.nodes.is_empty();
+        let animated_hidden =
+            animation.commit((root, &instance), part, actor, world, wing_echo, camera);
         let hidden_nodes = &actor.appearance.hidden_nodes;
-        for &(node_index, entity) in &instance.geometry {
-            let node = &model.nodes[node_index];
-            let material = node.draw.as_ref().expect("bound model draw").slot.0;
-            if let Ok(mut order) = draw_orders.get_mut(entity) {
-                order.set_if_neq(draw_order(material));
-            } else {
-                commands.entity(entity).insert(draw_order(material));
-            }
+        for draw in &instance.geometry {
+            draw.order(
+                &mut draw_orders,
+                actor_order,
+                pose.draw_layer,
+                fixed_stage,
+                u32::from(instance.pass),
+            );
+            let node = &model.nodes[draw.node];
             // Check every ancestor because a script can hide a group
             // whose meshes all belong to child joints.
             let hidden = (!hidden_nodes.is_empty() || !animated_hidden.is_empty())
                 && model.bone_chain(node).any(|joint| {
                     hidden_nodes.contains(&(joint as u16)) || animated_hidden.contains(&joint)
                 });
-            let visibility = if hidden {
-                Visibility::Hidden
-            } else {
-                Visibility::Inherited
-            };
-            if let Ok(mut current) = node_visibility.get_mut(entity) {
-                current.set_if_neq(visibility);
+            if let Ok(mut current) = node_visibility.get_mut(draw.entity) {
+                current.set_if_neq(self::visibility(!hidden));
             }
         }
-        instance.active_clip = animation.map(|(_, index)| index);
-        instance.prepared |= !model.nodes.is_empty();
+        instance.active_clip = instance.primary_clip(actor, part);
         if instance.prepared {
-            applied.ack(Request::Actor(instance.actor, instance.part));
+            animation
+                .applied
+                .ack(Request::Actor(instance.actor, instance.part));
             if let Some((index, _)) = save_point {
-                applied.ack(Request::SavePoint(index, instance.pass));
+                animation
+                    .applied
+                    .ack(Request::SavePoint(index, instance.pass));
             }
         }
     }
@@ -2117,16 +2083,10 @@ fn pose(
 mod input_tests;
 
 pub fn capture_classroom(root: &Path, output: &Path, tick: Option<u32>) -> Result<()> {
-    capture_field(
-        root,
-        output,
-        CaptureTarget {
-            at: tick.map_or(CaptureMoment::Control, |update| CaptureMoment::Tick {
-                update,
-            }),
-            ..Default::default()
-        },
-    )
+    let at = tick.map_or(CaptureMoment::Control, |update| CaptureMoment::Tick {
+        update,
+    });
+    FieldSequenceRenderer::new(root)?.still(output, at, None, None)
 }
 
 pub fn capture_classroom_probe(
@@ -2134,31 +2094,23 @@ pub fn capture_classroom_probe(
     output: &Path,
     probe: &super::ClassroomProbe,
 ) -> Result<()> {
-    capture_field(
-        root,
-        output,
-        CaptureTarget {
-            probe: Some(probe),
-            ..Default::default()
-        },
-    )
+    FieldSequenceRenderer::new(root)?.still(output, CaptureMoment::Control, Some(probe), None)
 }
 
 pub fn capture_setup(
     root: &Path,
     output: &Path,
     tick: u32,
-    preferences: Option<&resonance_content::menu_data::CustomizeSettings>,
+    preferences: Option<&CustomizeSettings>,
 ) -> Result<()> {
-    capture_field(
-        root,
+    let at = CaptureMoment::Tick { update: tick };
+    FieldSequenceRenderer::new(root)?.render(
         output,
-        CaptureTarget {
-            scene: FieldScene::NewGame,
-            at: CaptureMoment::Tick { update: tick },
-            preferences,
-            ..Default::default()
-        },
+        &FieldScene::NewGame,
+        &at,
+        None,
+        preferences,
+        None,
     )
 }
 
@@ -2167,24 +2119,13 @@ pub fn capture_dialogue(
     output: &Path,
     prefix: &str,
     hold_ticks: u32,
-    preferences: Option<&resonance_content::menu_data::CustomizeSettings>,
+    preferences: Option<&CustomizeSettings>,
 ) -> Result<()> {
-    capture_field(
-        root,
-        output,
-        CaptureTarget {
-            at: CaptureMoment::Dialogue {
-                prefix: prefix.into(),
-                hold_updates: hold_ticks,
-            },
-            preferences,
-            ..Default::default()
-        },
-    )
-}
-
-fn capture_field(root: &Path, output: &Path, target: CaptureTarget<'_>) -> Result<()> {
-    capture_field_cached(&mut FieldSequenceRenderer::new(root)?, output, target)
+    let at = CaptureMoment::Dialogue {
+        prefix: prefix.into(),
+        hold_updates: hold_ticks,
+    };
+    FieldSequenceRenderer::new(root)?.still(output, at, None, preferences)
 }
 
 /// Consecutive frames from real scripts; no audio device or movie decoder.
@@ -2192,20 +2133,11 @@ pub fn capture_field_sequence(root: &Path, output: &Path, sequence: &FieldSequen
     FieldSequenceRenderer::new(root)?.capture(output, sequence)
 }
 
-#[derive(Default)]
-struct CaptureTarget<'a> {
-    scene: FieldScene,
-    at: CaptureMoment,
-    probe: Option<&'a super::ClassroomProbe>,
-    preferences: Option<&'a resonance_content::menu_data::CustomizeSettings>,
-    sequence: Option<&'a FieldSequence>,
-}
-
 /// Reuse prepared field data while giving each comparison a fresh simulation and renderer.
 pub struct FieldSequenceRenderer {
     root: PathBuf,
     library: resonance_content::library::Library,
-    packages: BTreeMap<resonance_content::field::document::Key, super::new_game::FieldPackage>,
+    packages: BTreeMap<resonance_content::field::document::Key, Arc<FieldPackage>>,
 }
 impl FieldSequenceRenderer {
     pub fn new(root: &Path) -> Result<Self> {
@@ -2217,459 +2149,332 @@ impl FieldSequenceRenderer {
         })
     }
     pub fn capture(&mut self, output: &Path, sequence: &FieldSequence) -> Result<()> {
-        sequence.validate()?;
-        capture_field_cached(
-            self,
+        self.render(
             output,
-            CaptureTarget {
-                scene: sequence.scene.clone(),
-                at: sequence.at.clone(),
-                probe: sequence.probe.as_ref(),
-                sequence: Some(sequence),
-                ..Default::default()
-            },
+            &sequence.scene,
+            &sequence.at,
+            sequence.probe.as_ref(),
+            None,
+            Some(sequence),
         )
     }
-}
-fn capture_field_cached(
-    renderer: &mut FieldSequenceRenderer,
-    output: &Path,
-    target: CaptureTarget<'_>,
-) -> Result<()> {
-    let resolution = target.sequence.map_or(Default::default(), |s| s.resolution);
-    let setup_prompt = matches!(target.scene, FieldScene::NewGame);
-    let (dialogue_prefix, dialogue_hold_ticks) = match &target.at {
-        CaptureMoment::Dialogue {
-            prefix,
-            hold_updates,
-        } => {
-            ensure!(
-                !prefix.is_empty() && *hold_updates <= 3600,
-                "invalid dialogue checkpoint"
-            );
-            (Some(prefix.as_str()), *hold_updates)
-        }
-        _ => (None, 0),
-    };
-    let probe = target.probe;
-    let checkpoint = target.scene.checkpoint();
-    let scene_entry = matches!(target.scene, FieldScene::Arrival { .. });
-    let (mut assets, mut session, files) = if setup_prompt {
-        let entry = super::new_game::Session::capture_start(
-            &renderer.library,
+    fn still(
+        &mut self,
+        output: &Path,
+        at: CaptureMoment,
+        probe: Option<&super::ClassroomProbe>,
+        preferences: Option<&CustomizeSettings>,
+    ) -> Result<()> {
+        self.render(
+            output,
+            &FieldScene::Classroom,
+            &at,
+            probe,
+            preferences,
             None,
-            None,
-            &mut Default::default(),
-            Default::default(),
-            || false,
-        )?;
-        {
+        )
+    }
+    fn render(
+        &mut self,
+        output: &Path,
+        scene: &FieldScene,
+        at: &CaptureMoment,
+        probe: Option<&super::ClassroomProbe>,
+        preferences: Option<&CustomizeSettings>,
+        sequence: Option<&FieldSequence>,
+    ) -> Result<()> {
+        let script = sequence.map(FieldSequence::validate).transpose()?.flatten();
+        let resolution = sequence.map_or(Default::default(), |s| s.resolution);
+        let setup_prompt = matches!(scene, FieldScene::NewGame);
+        let (dialogue_prefix, dialogue_hold_ticks) = match at {
+            CaptureMoment::Dialogue {
+                prefix,
+                hold_updates,
+            } => {
+                requirements!("invalid dialogue checkpoint" =>
+                    !prefix.is_empty(), *hold_updates <= 3600
+                );
+                (Some(prefix.as_str()), *hold_updates)
+            }
+            _ => (None, 0),
+        };
+        let (mut package, mut session) = if setup_prompt {
+            let entry = Session::start(&self.library, None)?;
             let super::new_game::Scene::Field(field) = entry.scene else {
                 unreachable!()
             };
-            (
-                field.package.assets.clone(),
-                field.session,
-                field.package.files.clone(),
-            )
-        }
-    } else {
-        let map = match checkpoint {
-            Some(checkpoint) => checkpoint.field.clone(),
-            None => renderer
-                .library
-                .native_key::<resonance_content::field::document::Definition>(
-                    symphonia_constants::FieldId::Iselia0340.into(),
-                )?,
-        };
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            renderer.packages.entry(map.clone())
-        {
-            entry.insert(super::new_game::FieldPackage::capture(
-                &renderer.library,
-                &map,
-                &mut Default::default(),
-                || false,
-                resonance_content::diagnostics::Diagnostics::new(true),
-            )?);
-        }
-        let mut package = renderer.packages[&map].clone();
-        if let Some(script) = target.scene.script() {
-            package.program = resonance_game::field::PreparedProgram::decode(
-                &script
-                    .iter()
-                    .flat_map(|v| v.to_be_bytes())
-                    .collect::<Vec<_>>(),
-            )?;
-        }
-        let assets = package.assets.clone();
-        let entry = if let Some(checkpoint) = checkpoint {
-            let data = package.data.clone();
-            let available_fields = package.files.catalogue()?.clone();
-            if scene_entry {
-                ensure!(
-                    checkpoint.position.iter().all(|v| v.is_finite())
-                        && checkpoint.heading.is_finite()
-                        && (0.0..360.0).contains(&checkpoint.heading),
-                    "invalid scene entry location"
-                );
-                // Scripted arrivals can start above the floor; they are not saves.
-                resonance_game::field::FieldEntry {
-                    allow_incomplete_scripts: checkpoint.allow_incomplete_scripts,
-                    play_time: resonance_game::clock::PlayTime::resume(checkpoint.played_ticks),
-                    persistent: checkpoint.progress.clone().into_state(&data)?,
-                    data: Some(data),
-                    available_fields,
-                    position: checkpoint.position,
-                    heading: checkpoint.heading,
-                    camera: checkpoint
-                        .camera
-                        .clone()
-                        .map(resonance_game::field::CameraEntry::Restore),
-                    ..Default::default()
-                }
-            } else {
-                checkpoint.clone().entry(&assets, data, available_fields)?
-            }
+            (field.package, field.session)
         } else {
-            resonance_game::field::FieldEntry {
-                persistent: resonance_events::PersistentState {
-                    party: Some(resonance_events::party::Party::new(
-                        &package.data,
-                        Default::default(),
-                    )?),
-                    ..Default::default()
-                },
-                available_fields: package.files.catalogue()?.clone(),
-                ..Default::default()
-            }
-        };
-        let mut session = package.enter(entry)?;
-        if let Some(checkpoint) = checkpoint.filter(|_| !scene_entry) {
-            let data = session
-                .events
-                .resources()
-                .session_data
-                .clone()
-                .context("capture session data missing")?;
-            super::new_game::initialize_checkpoint(&mut session, checkpoint, &data)?;
-        }
-        (assets, session, package.files.clone())
-    };
-    let target_dialogue = |player: &resonance_game::dialogue::DialoguePlayer| {
-        dialogue_prefix.is_some_and(|prefix| {
-            !player.closed
-                && player.operation.is_pending()
-                && player.current().text().starts_with(prefix)
-        })
-    };
-    let reached = |session: &FieldSession| match &target.at {
-        CaptureMoment::Control => session.events.world.input_enabled,
-        CaptureMoment::Tick { update } => session.events.tick() >= *update,
-        CaptureMoment::Dialogue { .. } => session
-            .dialogue
-            .values()
-            .any(|p| target_dialogue(p) && p.fully_revealed() && p.accepts_input()),
-    };
-    let mut ready_since = BTreeMap::new();
-    for update in 0..20000 {
-        if reached(&session) {
-            break;
-        }
-        if let Some(movie) = &session.events.world.movie
-            && movie.operation.is_pending()
-        {
-            movie.operation.complete(None).map_err(anyhow::Error::msg)?;
-        }
-        let interact = !setup_prompt
-            && session.dialogue.values().any(|player| {
-                if player.closed
-                    || player.persistent
-                    || target_dialogue(player)
-                    || !player.voice_finished()
-                    || !player.fully_revealed()
-                {
-                    return false;
+            let map = match scene {
+                FieldScene::Arrival { checkpoint, .. } | FieldScene::Restore { checkpoint } => {
+                    checkpoint.field.clone()
                 }
-                let since = ready_since
-                    .entry((player.operation.id(), player.page))
-                    .or_insert(update);
-                update - *since >= 120
-            });
-        if let Some(camera) = &mut session.events.world.field_camera {
-            camera.view_aspect_ratio = resolution.aspect();
+                _ => self
+                    .library
+                    .native_key(symphonia_constants::FieldId::Iselia0340.into())?,
+            };
+            use std::collections::btree_map::Entry;
+            let stored = match self.packages.entry(map) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let package = FieldPackage::capture(
+                        &self.library,
+                        entry.key(),
+                        &mut default(),
+                        || false,
+                        resonance_content::diagnostics::Diagnostics::new(true),
+                    )?;
+                    entry.insert(Arc::new(package))
+                }
+            };
+            // Only scripted arrivals and isolated effects fork a prepared package.
+            let mut package = stored.clone();
+            if let Some(script) = script {
+                Arc::make_mut(&mut package).program = script;
+            }
+            let available_fields = package.menu.files.catalogue()?.clone();
+            let data = &package.menu.session;
+            let entry = match scene {
+                FieldScene::Arrival { checkpoint, .. } => {
+                    checkpoint.clone().arrival(data, available_fields)?
+                }
+                FieldScene::Restore { checkpoint } => {
+                    checkpoint
+                        .clone()
+                        .entry(&package.assets, data, available_fields)?
+                }
+                _ => {
+                    let mut entry = FieldEntry {
+                        available_fields,
+                        ..default()
+                    };
+                    entry.persistent.party =
+                        Some(resonance_events::party::Party::new(data, default())?);
+                    entry
+                }
+            };
+            let mut session = package.enter(entry)?;
+            if let FieldScene::Restore { checkpoint } = scene {
+                super::new_game::initialize_checkpoint(
+                    &mut session,
+                    checkpoint,
+                    &package.menu.session,
+                )?;
+            }
+            (package, session)
+        };
+        let target_dialogue = |player: &resonance_game::dialogue::DialoguePlayer| {
+            dialogue_prefix.is_some_and(|prefix| {
+                !player.closed
+                    && player.operation.is_pending()
+                    && player.current().text().starts_with(prefix)
+            })
+        };
+        let reached = |session: &FieldSession| match at {
+            CaptureMoment::Control => session.events.world.input_enabled,
+            CaptureMoment::Tick { update } => session.events.tick() >= *update,
+            CaptureMoment::Dialogue { .. } => session
+                .dialogue
+                .values()
+                .any(|p| target_dialogue(p) && p.fully_revealed() && p.accepts_input()),
+        };
+        let mut ready_since = BTreeMap::new();
+        for update in 0..20000 {
+            if reached(&session) {
+                break;
+            }
+            if let Some(movie) = &session.events.world.movie
+                && movie.operation.is_pending()
+            {
+                movie.operation.complete(None).map_err(anyhow::Error::msg)?;
+            }
+            let interact = !setup_prompt
+                && session.dialogue.values().any(|player| {
+                    if player.closed
+                        || player.persistent
+                        || target_dialogue(player)
+                        || !player.voice_finished()
+                        || !player.fully_revealed()
+                    {
+                        return false;
+                    }
+                    let since = ready_since
+                        .entry((player.operation.id(), player.page))
+                        .or_insert(update);
+                    update - *since >= 120
+                });
+            if let Some(camera) = &mut session.events.world.field_camera {
+                camera.view_aspect_ratio = resolution.aspect();
+            }
+            session.events.world.audio_commands.clear();
+            session.step(FieldInput {
+                pressed_buttons: Buttons::default().with(Button::Accept, interact),
+                ..Default::default()
+            })?;
         }
-        session.events.world.audio_commands.clear();
-        session.step(FieldInput {
-            pressed_buttons: Buttons::default().with(Button::Accept, interact),
-            ..Default::default()
-        })?;
-    }
-    ensure!(reached(&session), "classroom checkpoint was not reached");
-    for _ in 0..dialogue_hold_ticks {
-        session.step(FieldInput::default())?;
-        session.events.world.audio_commands.clear();
-    }
-    if let Some(probe) = probe {
-        probe.apply(&mut session)?;
-    }
-    let preferences = target
-        .preferences
-        .or_else(|| probe.and_then(|p| p.preferences.as_ref()));
-    if let Some(preferences) = preferences {
-        preferences.validate()?;
-        let data = session
-            .events
-            .resources()
-            .session_data
-            .clone()
-            .context("capture session data missing")?;
-        let party = session
-            .events
-            .world
-            .party
-            .get_or_insert(resonance_events::party::Party::new(
-                &data,
-                Default::default(),
-            )?);
-        party.settings.preferences = preferences.clone();
-    }
-    if target
-        .sequence
-        .is_some_and(|sequence| sequence.isolation.is_some())
-    {
-        assets.panorama = None;
-        assets.water = None;
-    }
-    let mut app = App::new();
-    super::scene::capture_app(
-        &mut app,
-        &renderer.root,
-        &files,
-        resolution,
-        // Capture readiness must observe the completed preceding render.
-        super::renderer::default_plugins()
-            .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
-        std::time::Duration::ZERO,
-    );
-    app.world()
-        .resource::<super::loading::Resident>()
-        .active
-        .store(true, std::sync::atomic::Ordering::Release);
-    app.add_plugins(FieldRendering)
-        .insert_resource(Session(session))
-        .insert_resource(Manifest(assets))
-        .insert_resource(Root { files })
-        .insert_resource(super::display::OutputStage::Framebuffer)
-        .insert_resource(Checkpoint {
-            output: output.into(),
-            since: Instant::now(),
-            settled: 0,
-            requested: false,
-            probe: probe.cloned(),
-            dialogue_hold_ticks,
-        })
-        .insert_resource(ClearColor(Color::BLACK))
-        .add_systems(Startup, (setup, super::display::initialize).chain())
-        .add_systems(
-            Update,
-            (
-                scene_systems().in_set(FieldPreparation),
-                super::skin_bounds,
-                capture.run_if(not(resource_exists::<sequence::Recording>)),
-            )
-                .chain(),
+        ensure!(reached(&session), "classroom checkpoint was not reached");
+        for _ in 0..dialogue_hold_ticks {
+            session.step(FieldInput::default())?;
+            session.events.world.audio_commands.clear();
+        }
+        if let Some(probe) = probe {
+            probe.apply(&mut session)?;
+        }
+        let preferences = preferences.or_else(|| probe.and_then(|p| p.preferences.as_ref()));
+        if let Some(preferences) = preferences {
+            preferences.validate()?;
+            let data = &package.menu.session;
+            let party =
+                session
+                    .events
+                    .world
+                    .party
+                    .get_or_insert(resonance_events::party::Party::new(
+                        data,
+                        Default::default(),
+                    )?);
+            party.settings.preferences = preferences.clone();
+        }
+        if sequence.is_some_and(|sequence| sequence.isolation.is_some()) {
+            let assets = &mut Arc::make_mut(&mut package).assets;
+            assets.panorama = None;
+            assets.water = None;
+        }
+        let mut app = App::new();
+        super::scene::capture_app(
+            &mut app,
+            &self.root,
+            &package.menu.files,
+            resolution,
+            // Capture readiness must observe the completed preceding render.
+            super::renderer::default_plugins()
+                .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>(),
+            std::time::Duration::ZERO,
         );
-    super::renderer::configure(&mut app);
-    super::field_warm::install_capture(&mut app);
-    let failure = target
-        .sequence
-        .map(|s| sequence::install(&mut app, output, s))
-        .transpose()?;
-    let exit = app.run();
-    if let Some(failure) = failure {
-        failure.result()?;
+        app.world()
+            .resource::<super::loading::Resident>()
+            .active
+            .store(true, std::sync::atomic::Ordering::Release);
+        app.add_plugins(FieldRendering)
+            .insert_resource(Session::from_field(session, package))
+            .insert_resource(super::display::OutputStage::Framebuffer)
+            .insert_resource(Checkpoint {
+                snapshot: observer::Snapshot::new(output),
+                probe: probe.cloned(),
+                dialogue_hold_ticks,
+            })
+            .insert_resource(ClearColor(Color::BLACK))
+            .add_systems(
+                Startup,
+                (load_scene, setup, super::display::initialize).chain(),
+            )
+            .add_systems(
+                Update,
+                (
+                    scene_systems().in_set(FieldPreparation),
+                    super::skin_bounds,
+                    capture.run_if(not(resource_exists::<sequence::Recording>)),
+                )
+                    .chain(),
+            );
+        super::renderer::configure(&mut app);
+        super::field_warm::install_capture(&mut app);
+        if let Some(spec) = sequence {
+            sequence::install(&mut app, output, spec)?;
+        }
+        observer::run(&mut app, "field capture failed")
     }
-    ensure!(exit == AppExit::Success, "field capture failed");
-    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)] // Device-free capture's asset and render-target setup.
 fn setup(
-    mut commands: Commands,
-    server: Res<AssetServer>,
-    formats: Option<Res<CompressedImageFormatSupport>>,
-    manifest: Res<Manifest>,
+    mut target: observer::Target,
     session: Res<Session>,
-    mut images: ResMut<Assets<Image>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut outputs: ResMut<Assets<TitleOutput>>,
-    root: Res<Root>,
-    mut ui_materials: ResMut<Assets<super::field_ui::Surface>>,
-    mut surfaces: ResMut<Assets<TitleSurface>>,
-    display: Res<super::display::Display>,
     device: Res<bevy::render::renderer::RenderDevice>,
     mut exit: crate::diagnostics::Fatal,
 ) {
-    let size = match display.0.validate(device.limits().max_texture_dimension_2d) {
-        Ok(()) => display.0,
+    let size = match target
+        .display
+        .0
+        .validate(device.limits().max_texture_dimension_2d)
+    {
+        Ok(()) => target.display.0,
         Err(error) => {
             exit.fail("field render resolution", error);
             super::Resolution::default()
         }
     };
-    let effects = super::field_effects::Artwork::load(
-        &manifest.0,
-        &server,
-        &mut meshes,
-        &mut surfaces,
-        &root.files,
-        None,
-    )
-    .expect("validated cooked field effects");
-    commands.insert_resource(effects);
-    let mut ui = super::field_ui::Artwork::load_with(
-        &manifest.0,
-        &server,
-        &mut ui_materials,
-        &mut images,
-        formats.map_or(CompressedImageFormats::NONE, |formats| formats.0),
-        &root.files,
-        &crate::field_ui::Resident::default(),
-    )
-    .expect("validated cooked dialogue artwork");
-    ui.prepare(&mut commands, &mut ui_materials);
-    commands.insert_resource(ui);
-    let (source, quad) = crate::display::Targets::capture(
-        &mut commands,
-        &mut images,
-        &mut meshes,
-        &mut outputs,
+    let camera = session.events.world.field_camera.as_ref().unwrap();
+    let quad = target.camera(
         size,
+        (
+            Camera3d {
+                depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT
+                    | TextureUsages::TEXTURE_BINDING)
+                    .into(),
+                ..default()
+            },
+            camera_transform(camera),
+            super::camera::field(camera.fov_degrees().to_radians(), size.aspect()),
+        ),
     );
-    commands.entity(quad).insert(super::display::OutputQuad);
-    let camera = session.0.events.world.field_camera.as_ref().unwrap();
-    commands.spawn((
-        Camera3d {
-            depth_texture_usages: (TextureUsages::RENDER_ATTACHMENT
-                | TextureUsages::TEXTURE_BINDING)
-                .into(),
-            ..default()
-        },
-        Msaa::Off,
-        RenderTarget::Image(source.into()),
-        super::FieldCamera,
-        Camera {
-            order: -1,
-            ..default()
-        },
-        camera_transform(camera),
-        Projection::custom(TitleProjection(PerspectiveProjection {
-            fov: camera.fov_degrees().to_radians(),
-            aspect_ratio: size.aspect(),
-            near: super::camera::FIELD_NEAR,
-            far: super::camera::FIELD_FAR,
-            ..default()
-        })),
-    ));
-    commands.insert_resource(load_art(&manifest.0, &server));
+    target
+        .commands
+        .entity(quad)
+        .insert(super::display::OutputQuad);
 }
 
-#[allow(clippy::too_many_arguments)] // Snapshot readiness, actor evidence, and GPU readback.
 fn capture(
     mut commands: Commands,
     mut checkpoint: ResMut<Checkpoint>,
-    art: Res<Art>,
-    parts: Query<&ActorPart>,
-    framebuffer: Res<super::Framebuffer>,
-    ready: Res<super::RenderReady>,
-    refraction: Res<super::field_refraction::Ready>,
-    session: Res<Session>,
-    dialogue_art: Res<super::field_ui::Artwork>,
+    scene: observer::Frame,
     mut exit: crate::diagnostics::Fatal,
-    roots: Query<(Entity, &ActorPart)>,
-    children: Query<&Children>,
-    bones: Query<(&Name, &Transform, &GlobalTransform)>,
 ) {
-    if checkpoint.requested {
+    let snapshot = &mut checkpoint.snapshot;
+    if !snapshot.pending(&mut exit, "classroom capture", 120) {
         return;
     }
-    if checkpoint.since.elapsed().as_secs() > 120 {
-        exit.fail("classroom capture", anyhow::anyhow!("timed out"));
+    if !scene.settled() {
+        snapshot.settled = 0;
         return;
     }
-    if !art.ready
-        || art.gpu.is_none()
-        || parts.is_empty()
-        || parts.iter().any(|p| !p.prepared)
-        || !ready.0.load(std::sync::atomic::Ordering::Acquire)
-        || !refraction.get()
-    {
-        checkpoint.settled = 0;
+    snapshot.settled += 1;
+    if snapshot.settled < 20 {
         return;
     }
-    checkpoint.settled += 1;
-    if checkpoint.settled < 20 {
-        return;
-    }
-    checkpoint.requested = true;
-    let path = checkpoint.output.clone();
-    let nodes = |root| {
-        children
-            .iter_descendants(root)
-            .filter_map(|entity| bones.get(entity).ok())
-            .map(|(name, local, global)| {
-                serde_json::json!({"name":name.as_str(),
-            "translation":local.translation.to_array(),"rotation":local.rotation.to_array(),
-            "world":global.to_matrix().to_cols_array()})
-            })
-    };
-    let pose_nodes: Vec<_> = roots
+    let session = scene.field.field();
+    let actor_poses: Vec<_> = scene
+        .roots
         .iter()
-        .filter(|(_, p)| p.actor == 1 && p.part == 0)
-        .flat_map(|(root, _)| nodes(root))
+        .filter(|(_, part)| part.part == 0)
+        .map(|(root, part)| {
+            let nodes: Vec<_> = scene.nodes(root).collect();
+            serde_json::json!({"actor":part.actor, "nodes":nodes})
+        })
         .collect();
-    let actor_poses: Vec<_> = roots.iter().filter(|(_,p)|p.part==0)
-        .map(|(root,p)| serde_json::json!({"actor":p.actor,"nodes":nodes(root).collect::<Vec<_>>()})).collect();
-    let state = serde_json::json!({"kind":"classroom-development-checkpoint","audio_device":false,"tick":session.0.events.tick(),
+    let state = serde_json::json!({"kind":"classroom-development-checkpoint","audio_device":false,"tick":session.events.tick(),
         "registered_probe":checkpoint.probe,
-        "billboards":session.0.events.world.billboards.iter().map(|(id,p)|serde_json::json!({"id":id,"age":session.0.events.tick()-p.born,"position":p.position,"size":p.size,"size_delta":p.size_delta,"rotation":p.rotation,"angular_velocity":p.angular_velocity,"alpha":p.alpha(session.0.events.tick())})).collect::<Vec<_>>(),
+        "billboards":session.events.world.effects.billboards.iter().map(|(id,p)|serde_json::json!({"id":id,"age":session.events.tick()-p.born,"position":p.position,"size":p.size,"size_delta":p.size_delta,"rotation":p.rotation,"angular_velocity":p.angular_velocity,"alpha":p.alpha(session.events.tick())})).collect::<Vec<_>>(),
         "dialogue_hold_ticks":checkpoint.dialogue_hold_ticks,
-        "dialogue_preferences":session.0.events.world.party.as_ref().map(|p|&p.settings.preferences),
-        "dialogue_layouts":dialogue_art.diagnostic_layouts(&session.0),
+        "dialogue_preferences":session.events.world.party.as_ref().map(|p|&p.settings.preferences),
+        "dialogue_layouts":scene.ui.diagnostic_layouts(session),
         "actor_poses":actor_poses,
-        "controlled_pose":pose_nodes,
-        "dialogue": session.0.dialogue.iter().filter(|(_,p)| !p.closed).map(|(slot,p)|serde_json::json!({"slot":slot,"visible":p.visible,"text":p.current().glyphs.iter().take(p.visible).map(|g|g.character).collect::<String>()})).collect::<Vec<_>>(),
-        "actors":session.0.events.world.actors.iter().map(|(id,a)|serde_json::json!({"id":id,"position":a.position,"heading":a.heading,"animation":a.animation.as_ref().map(|a|serde_json::json!({"resource":a.resource,"slot":a.slot,"start_tick":a.start_tick,"sample":a.sample(session.0.events.tick(),0,a.duration_ticks as f32)}))})).collect::<Vec<_>>(),
-        "input_enabled":session.0.events.world.input_enabled,"camera":session.0.events.world.field_camera.as_ref().map(|c|serde_json::json!({"position":c.position,"target":c.target,"fov_degrees":c.fov_degrees()}))});
-    commands.spawn(Screenshot(framebuffer.0.clone())).observe(
-        move |event: On<ScreenshotCaptured>, mut exit: crate::diagnostics::Fatal| {
-            match crate::screenshot::write(&event.image, &path, Some(&state)) {
-                Ok(()) => {
-                    exit.success();
-                }
-                Err(error) => {
-                    exit.fail("classroom capture failed", error);
-                }
-            }
-        },
+        "controlled_pose":scene.pose(1),
+        "dialogue": session.dialogue.iter().filter(|(_,p)| !p.closed).map(|(slot,p)|serde_json::json!({"slot":slot,"visible":p.visible,"text":p.current().glyphs.iter().take(p.visible).map(|g|g.character).collect::<String>()})).collect::<Vec<_>>(),
+        "actors":session.events.world.actors.iter().map(|(id,a)|serde_json::json!({"id":id,"position":a.position,"heading":a.heading,"animation":a.animation.as_ref().map(|a|serde_json::json!({"resource":a.resource,"slot":a.slot,"start_tick":a.start_tick,"sample":a.sample(session.events.tick(),0,a.duration_ticks as f32)}))})).collect::<Vec<_>>(),
+        "input_enabled":session.events.world.input_enabled,"camera":session.events.world.field_camera.as_ref().map(|c|serde_json::json!({"position":c.position,"target":c.target,"fov_degrees":c.fov_degrees()}))});
+    checkpoint.snapshot.save(
+        &mut commands,
+        &scene.target,
+        state,
+        "classroom capture failed",
     );
 }
 
 #[derive(Resource)]
-struct Checkpoint {
-    output: PathBuf,
-    since: Instant,
-    settled: u32,
-    requested: bool,
+pub(super) struct Checkpoint {
+    snapshot: observer::Snapshot,
     probe: Option<super::ClassroomProbe>,
     dialogue_hold_ticks: u32,
-}
-#[derive(Resource)]
-struct Manifest(FieldAssets);
-#[derive(Resource)]
-struct Root {
-    files: std::sync::Arc<resonance_content::prepared::Files>,
 }
 
 fn light_uniforms(

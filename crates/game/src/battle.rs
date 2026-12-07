@@ -7,9 +7,8 @@ pub mod command;
 pub mod companion;
 mod conditions;
 pub mod contact_audio;
-pub mod contact_feedback;
 pub mod control;
-pub mod death;
+mod death;
 mod defense_system;
 pub mod effect_program;
 pub mod encounter;
@@ -19,6 +18,8 @@ pub mod entry;
 pub mod escape;
 pub mod event;
 pub mod feedback;
+#[cfg(test)]
+mod fixtures;
 mod hit;
 pub mod items;
 pub mod learning;
@@ -30,7 +31,6 @@ pub mod party;
 mod pattern_spells;
 pub mod profile;
 mod projectile;
-pub mod recoil;
 pub mod resident_spells;
 pub mod results;
 pub mod rewards;
@@ -86,30 +86,22 @@ impl EffectResource {
     /// Discover child effects in the requesting bank before merging appearances.
     /// A member can spawn itself, so the pending list also records visited slots.
     fn expand(&self, members: &mut Vec<u16>) {
-        if let Some(bank) = &self.bank {
-            let mut next = 0;
-            while let Some(&member) = members.get(next) {
-                next += 1;
-                for event in bank.programs.get(usize::from(member)).into_iter().flatten() {
-                    if let resonance_content::battle_effect::EffectOperation::Spawn {
-                        particle, ..
-                    } = event.operation
-                        && let Some(template) = bank
-                            .actors
-                            .get(usize::from(particle))
-                            .and_then(|actor| actor.template().ok())
-                    {
-                        for child in [
-                            template.bounce_effect,
-                            template.floor_effect,
-                            template.periodic_effect.map(|effect| effect.member),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            if !members.contains(&child) {
-                                members.push(child);
-                            }
+        use resonance_content::battle_effect::EffectOperation::Spawn;
+        let Some(bank) = &self.bank else { return };
+        let mut next = 0;
+        while let Some(&member) = members.get(next) {
+            next += 1;
+            let Some(events) = bank.programs.get(usize::from(member)) else {
+                continue;
+            };
+            for event in events {
+                if let Spawn { particle, .. } = event.operation
+                    && let Some(actor) = bank.actors.get(usize::from(particle))
+                    && let Ok(template) = actor.template()
+                {
+                    for child in template.children() {
+                        if !members.contains(&child) {
+                            members.push(child);
                         }
                     }
                 }
@@ -160,15 +152,12 @@ impl ActionResources {
         member: u16,
     ) -> Result<resonance_battle::EffectAppearance> {
         self.register(std::borrow::Cow::Borrowed(bank), vec![member])?;
-        Ok(resonance_battle::EffectAppearance {
-            resource: bank.resource,
-            member,
-        })
+        Ok(bank.resource.effect(member))
     }
 
     pub(crate) fn prepare_effects(
         &self,
-        cache: &effect_program::cache::Cache,
+        cache: &resonance_battle::EffectLibrary,
         sound: &mut impl FnMut(u16) -> Result<Option<resonance_battle::Sound>>,
         diagnostics: &resonance_content::diagnostics::Diagnostics,
     ) -> Result<Vec<resonance_battle::EffectBank>> {

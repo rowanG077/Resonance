@@ -1,9 +1,10 @@
 //! Resolve the final menu namespace before starting a menu or a prediction.
 mod link;
 
-use super::{Mode, Page, Service, editor};
+use super::{Page, Service, editor};
 use crate::authored::{self, Resources};
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{
     diagnostics::Diagnostics,
     font::{BitmapFont, DialogueArt, Spacing},
@@ -21,33 +22,7 @@ use symphonia_script::{
     Program,
     authored::{SCREEN_KIND, ScreenInterface, TextReferenceKind, Type},
 };
-use symphonia_script_compiler::{ScriptKind, SourceResolver, compile};
-
-// Direct engine calls have no script asset to check at link time.
-const ENGINE_ROOTS: &[&str] = &[
-    "menus/title",
-    "menus/battle",
-    "menus/shop",
-    "menus/crafting",
-    "menus/casino",
-    Page::Main.screen(),
-    Page::Slots(Mode::Save).screen(),
-    Page::Slots(Mode::Load).screen(),
-    Page::Customize.screen(),
-    Page::GradeShop.screen(),
-    // The battle command strip and the shop open these editors directly.
-    Page::Tech.screen(),
-    Page::Unison.screen(),
-    Page::Strategy.screen(),
-    Page::Equip.screen(),
-    // Item destinations are selected by gameplay data.
-    Page::Collection.screen(),
-    Page::Monsters.screen(),
-    Page::Figurines.screen(),
-    Page::Manual.screen(),
-    Page::WorldMap.screen(),
-    Page::Rename.screen(),
-];
+use symphonia_script_compiler::{ScriptKind, SourceResolver, Target};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Caller {
@@ -56,19 +31,36 @@ pub(super) enum Caller {
     Event,
 }
 
-/// Multiple screens can select the same immutable program. Each open instance
-/// creates its own VM and uses its own screen's labels and images.
+/// The installed command belongs to its parent, in final display order.
+/// Keep the authored key for callers and resolve its caption just once.
+#[derive(Debug, Clone)]
+pub(super) struct Link {
+    pub key: Key,
+    pub access: Service,
+    pub entry: menu_screen::Entry,
+    pub translation: Option<String>,
+}
+
+/// A controller, its optional painter and its granted capabilities are
+/// installed together. Aliases share code but keep their own images and links.
+#[derive(Debug, Clone)]
+pub struct InstalledScreen {
+    pub program: Arc<Program>,
+    pub paint: Option<super::Paint>,
+    pub(super) access: Service,
+    pub(super) images: std::collections::BTreeSet<String>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
-    pub programs: BTreeMap<Key, Arc<Program>>,
-    pub paints: BTreeMap<Key, super::Paint>,
-    pub entries: BTreeMap<Key, Vec<Key>>,
-    pub screens: BTreeMap<Key, Screen>,
+    pub screens: BTreeMap<Key, InstalledScreen>,
+    // A standalone scene can expose root links even without installing Main.
+    pub(super) commands: BTreeMap<Key, Arc<[Link]>>,
     pub font: Option<Arc<BitmapFont>>,
     pub library: Option<Library>,
 }
 
-fn stock_files() -> BTreeMap<String, Arc<[u8]>> {
+pub(super) fn stock_files() -> BTreeMap<String, Arc<[u8]>> {
     resonance_script_content::menu_files()
         .map(|(path, source)| (path, Arc::from(source.as_bytes())))
         .collect()
@@ -84,28 +76,6 @@ fn menu_library(mut files: BTreeMap<String, Arc<[u8]>>) -> Result<Library> {
 }
 
 impl Catalog {
-    /// Public field services are independent of the controller's asset key.
-    pub(super) fn destination(&self, key: &Key) -> Result<Option<Page>> {
-        let screen = self
-            .screens
-            .get(key)
-            .with_context(|| format!("unknown menu screen {key}"))?;
-        let access = screen.access;
-        ensure!(
-            access != Service::Scene,
-            "page operation unavailable on {key}"
-        );
-        Ok(Page::EDITORS
-            .iter()
-            .find_map(|&(id, page)| (id == access).then_some(page)))
-    }
-
-    pub(super) fn automatic_editor(&self, key: &Key) -> bool {
-        self.screens
-            .get(key)
-            .is_some_and(|s| !matches!(s.access, Service::Script | Service::Scene))
-    }
-
     /// Link the published controllers once for callers without a cooked screen.
     /// Keep these separate so a mod's command list never acquires implicit links.
     pub fn stock() -> Result<Arc<Self>> {
@@ -149,20 +119,23 @@ impl Catalog {
             library: Some(library.clone()),
             ..Self::default()
         };
-        for (key, screen) in library.catalogue::<Screen>()?.iter() {
+        let screens = library.catalogue::<Screen>()?;
+        let mut links = BTreeMap::<Key, Vec<Link>>::new();
+        let art = LazyLock::new(|| library.document::<MenuArt>("ui/menu.jsonc").ok());
+        for (key, screen) in screens.iter() {
             let mut link = |name: &'_ str, drawing: bool| -> Result<Arc<Program>> {
                 let cache_key = (name.to_owned(), drawing);
                 if let Some(program) = compiled.get(&cache_key) {
                     return Ok(program.clone());
                 }
-                let module = if drawing {
-                    symphonia_script_compiler::compile_menu_painter(name, sources, &painters)?
+                let target = if drawing {
+                    Target::Painter(&painters)
                 } else {
-                    compile(name, sources, &natives)?
+                    Target::Program(&natives)
                 };
-                ensure!(
-                    module.kind == ScriptKind::Menu,
-                    "expected `script menu;` for {name}"
+                let module = target.compile(name, sources)?;
+                requirements!("expected `script menu;` for {name}" =>
+                    module.kind == ScriptKind::Menu
                 );
                 authored::prepare_resources(&module.program, &mut resources)?;
                 let program = Arc::new(module.program);
@@ -171,50 +144,65 @@ impl Catalog {
             };
             let program = link(&screen.module, false)
                 .with_context(|| format!("prepare {} from {}", key.entry_path(), screen.module))?;
-            if let Some(name) = &screen.paint {
-                catalog.paints.insert(
-                    key.clone(),
-                    super::Paint {
-                        module: Arc::from(name.as_str()),
-                        program: link(name, true)
-                            .with_context(|| format!("prepare {} from {name}", key.entry_path()))?,
-                        library: library.clone(),
-                        session: None,
-                        context: None,
-                    },
-                );
-            }
+            let paint = match &screen.paint {
+                Some(name) => Some(super::Paint {
+                    module: Arc::from(name.as_str()),
+                    program: link(name, true)
+                        .with_context(|| format!("prepare {} from {name}", key.entry_path()))?,
+                    library: library.clone(),
+                    session: None,
+                    context: None,
+                }),
+                None => None,
+            };
             for (parent, entry) in &screen.entries {
+                let translation = art
+                    .as_ref()
+                    .and_then(|art| art.labels.get(&entry.label))
+                    .cloned();
                 resources
-                    .message(catalog.label(entry).0)
+                    .message(translation.as_deref().unwrap_or(&entry.label))
                     .with_context(|| format!("entry label in {} for {parent}", key.entry_path()))?;
-                catalog
-                    .entries
-                    .entry(parent.clone())
-                    .or_default()
-                    .push(key.clone());
+                links.entry(parent.clone()).or_default().push(Link {
+                    key: key.clone(),
+                    access: screen.access,
+                    entry: entry.clone(),
+                    translation,
+                });
             }
-            catalog.screens.insert(key.clone(), screen.clone());
-            catalog.programs.insert(key.clone(), program);
+            catalog.screens.insert(
+                key.clone(),
+                InstalledScreen {
+                    program,
+                    paint,
+                    access: screen.access,
+                    images: screen.images.keys().cloned().collect(),
+                },
+            );
+        }
+        for (parent, mut rows) in links {
+            // Key order breaks ties because catalogue traversal is sorted.
+            rows.sort_by_key(|row| row.entry.order);
+            catalog.commands.insert(parent, rows.into());
         }
         // Editor access always carries the editor contract, even on an alias.
-        for (key, screen) in &catalog.screens {
-            let editor = catalog.automatic_editor(key);
-            if let Some((access, _)) = Page::EDITORS
-                .iter()
-                .find(|(_, page)| page.screen() == key.as_str())
-            {
-                ensure!(
-                    screen.access == *access,
-                    "stock editor {key} requires {access:?} access"
+        for (key, screen) in screens.iter() {
+            let editor = Page::editor(screen.access).is_some();
+            if let Some(access) = Page::required_access(key.as_str()) {
+                requirements!("stock editor {key} requires {access:?} access" =>
+                    screen.access == access
                 );
-            } else if ENGINE_ROOTS.contains(&key.as_str()) {
+            } else if Page::ENGINE_ROOTS.contains(&key.as_str()) {
                 ensure!(!editor, "engine screen {key} cannot request editor access");
             } else if screen.access == Service::Script && screen.entries.is_empty() {
                 // Only explicit script callers determine this screen's interface.
                 continue;
             }
-            catalog.controller(key, Caller::Engine, editor.then_some(&editor::INTERFACE))?;
+            catalog.screens[key].check(
+                key,
+                Caller::Engine,
+                editor.then_some(&editor::INTERFACE),
+            )?;
         }
         // Resolve forward references only after every mod override is in place.
         for ((module, _), program) in &compiled {
@@ -222,43 +210,14 @@ impl Catalog {
                 .check_screen_links(program, Caller::Menu)
                 .with_context(|| format!("check menu links in {module}"))?;
         }
-        for (parent, children) in &mut catalog.entries {
-            // Catalogue traversal is in key order. Preserve that order for ties.
-            children.sort_by_key(|child| catalog.screens[child].entries[parent].order);
-        }
         catalog.font = font;
         Ok(catalog)
     }
 
-    pub(super) fn program(&self, key: &Key) -> Result<&Arc<Program>> {
-        self.programs
+    pub(super) fn screen(&self, key: &Key) -> Result<&InstalledScreen> {
+        self.screens
             .get(key)
             .with_context(|| format!("unprepared menu screen {key}"))
-    }
-
-    /// Both static linking and dynamic dispatch use the final installed
-    /// controller. Check the contract before changing any caller state.
-    pub(super) fn controller(
-        &self,
-        key: &Key,
-        caller: Caller,
-        expected: Option<&ScreenInterface>,
-    ) -> Result<&Arc<Program>> {
-        let target = self.program(key)?;
-        let actual = interface(target);
-        ensure!(
-            expected == actual,
-            "screen interface mismatch for {key}: expected {}, installed {}",
-            describe(expected),
-            describe(actual)
-        );
-        if caller == Caller::Event {
-            ensure!(
-                self.screens[key].access != Service::Scene,
-                "screen {key} requires script access or a typed editor request when opened with ui::open"
-            );
-        }
-        Ok(target)
     }
 
     pub(crate) fn check_event_links(&self, program: &Program) -> Result<()> {
@@ -270,8 +229,9 @@ impl Catalog {
             return Ok(());
         };
         for asset in module.assets.iter().filter(|a| a.kind == SCREEN_KIND) {
-            self.controller(
-                &Key::new(&asset.path)?,
+            let key = Key::new(&asset.path)?;
+            self.screen(&key)?.check(
+                &key,
                 caller,
                 module.screen_assets.get(&asset.index).map(Arc::as_ref),
             )?;
@@ -279,14 +239,34 @@ impl Catalog {
         Ok(())
     }
 
-    /// Stock captions use keys from the active menu artwork. A mod can also
-    /// supply its own translated caption directly on an incoming link.
-    pub(super) fn label<'a>(&'a self, entry: &'a menu_screen::Entry) -> (&'a str, bool) {
-        self.library
-            .as_ref()
-            .and_then(|library| library.document::<MenuArt>("ui/menu.jsonc").ok())
-            .and_then(|art| art.labels.get(&entry.label))
-            .map_or((&entry.label, false), |label| (label.as_str(), true))
+    pub(super) fn links(&self, parent: &str) -> &[Link] {
+        self.commands.get(parent).map_or(&[], AsRef::as_ref)
+    }
+}
+
+impl InstalledScreen {
+    /// Both static linking and dynamic dispatch use the final installed
+    /// controller. Check the contract before changing any caller state.
+    pub(super) fn check(
+        &self,
+        key: &Key,
+        caller: Caller,
+        expected: Option<&ScreenInterface>,
+    ) -> Result<()> {
+        let actual = interface(&self.program);
+        ensure!(
+            expected == actual,
+            "screen interface mismatch for {key}: expected {}, installed {}",
+            describe(expected),
+            describe(actual)
+        );
+        if caller == Caller::Event {
+            ensure!(
+                self.access != Service::Scene,
+                "screen {key} requires script access or a typed editor request when opened with ui::open"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -319,7 +299,7 @@ pub fn check(library: &Library) -> Result<()> {
     let catalog = Catalog::from_sources(library, &sources)?;
     catalog.check_field_links(&sources, &mut snapshot)?;
     // Only the game checker needs a complete library.
-    for &root in ENGINE_ROOTS {
+    for &root in Page::ENGINE_ROOTS {
         ensure!(
             catalog.screens.contains_key(root),
             "missing engine menu screen {root}"
@@ -381,7 +361,7 @@ impl Resources for ScreenResources<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(super) mod tests {
     use super::*;
 
@@ -394,24 +374,32 @@ pub(super) mod tests {
         )
     }
 
+    #[cfg(test)]
     pub(in super::super) fn main_screen(entries: &[(&str, &str)]) -> Result<crate::menu::Menu> {
         let mut menu = crate::menu::Menu::new(Page::Main, None, false);
         menu.install_scripts(Arc::new(prepare(&library(entries)?)?))?;
         Ok(menu)
     }
 
+    #[cfg(test)]
     pub(in super::super) fn prepare(library: &Library) -> Result<Catalog> {
+        prepare_with(library, Diagnostics::default())
+    }
+
+    fn prepare_with(library: &Library, diagnostics: Diagnostics) -> Result<Catalog> {
         let mut snapshot = library.snapshot();
         menu_screen::capture_images(&mut snapshot, &Diagnostics::new(true), &|| false)?;
         preparation::scripts(&mut snapshot, &|| false)?;
-        Catalog::prepare(&Files::from_snapshot(
-            snapshot,
-            || false,
-            Default::default(),
-        )?)
+        Catalog::prepare(&Files::from_snapshot(snapshot, || false, diagnostics)?)
     }
 
     impl Catalog {
+        /// Prepare just the authored screens under test, including their painters.
+        pub fn fixture(entries: &[(&str, &str)]) -> Result<Self> {
+            prepare_with(&library(entries)?, Diagnostics::new(true))
+        }
+
+        #[cfg(test)]
         pub(crate) fn stock_overlay(overrides: &[(&str, &str)]) -> Result<Self> {
             let mut files = stock_files();
             files.extend(
@@ -424,6 +412,7 @@ pub(super) mod tests {
     }
 
     /// Exercise a controller in the same graph as gameplay, including return routes.
+    #[cfg(test)]
     pub(crate) fn controller(name: &str, from: &str, to: &str) -> Result<Catalog> {
         let path = format!("scripts/menu/{name}.sym");
         if from.is_empty() {
@@ -445,25 +434,25 @@ pub(super) mod tests {
             })
             .to_string()
         };
-        let files = library(&[
-            ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-            ("menus/z/screen.jsonc", &entry(1)),
-            ("menus/a/screen.jsonc", &entry(1)),
-            ("menus/k/screen.jsonc", &entry(0)),
-            ("scripts/screen.sym", "script menu; pub task run() {}"),
-        ])?;
+        let files = library(&menu_pack! {
+            screen "main" => "screen";
+            manifest "z" => &entry(1);
+            manifest "a" => &entry(1);
+            manifest "k" => &entry(0);
+            script "screen" => "script menu; pub task run() {}";
+        })?;
         let catalog = prepare(&files)?;
         let main = Key::new("menus/main")?;
-        let children = &catalog.entries[&main];
-        let keys: Vec<_> = children.iter().map(Key::as_str).collect();
-        assert_eq!(keys, ["menus/k", "menus/a", "menus/z"]);
-        assert!(Arc::ptr_eq(
-            &catalog.programs[&main],
-            &catalog.programs[&children[0]]
-        ));
+        let children = &catalog.commands[&main];
+        let keys: Vec<_> = children.iter().map(|link| link.key.as_str()).collect();
+        observe!("resolved screen order";
+            keys => ["menus/k", "menus/a", "menus/z"];
+            Arc::ptr_eq(&catalog.screens[&main].program, &catalog.screens[&children[0].key].program);
+        );
         Ok(())
     }
 
+    #[cfg(test)]
     #[track_caller]
     pub(in super::super) fn expect_error<T>(result: Result<T>, fragments: &[&str]) {
         let Err(error) = result else {
@@ -478,6 +467,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(test)]
     #[track_caller]
     pub(super) fn rejected(files: &Library, reason: &str) {
         expect_error(check(files), &[reason]);
@@ -497,20 +487,18 @@ pub(super) mod tests {
             asset Missing: ui::Screen = "menus/missing";
             pub task run() {}
         "#;
-        for (source, reason) in [
-            ("script menu; task run() {}", "pub task run()"),
-            ("script field; pub task run() {}", "expected `script menu;`"),
-            (missing, "missing menu-screen resource menus/missing"),
-            (
-                "script menu; pub task run(x: i32) -> i32 { return x; }",
-                "screen interface mismatch for menus/main",
-            ),
-        ] {
-            let files = library(&[
-                ("menus/main/screen.jsonc", r#"{"module":"screen"}"#),
-                ("scripts/screen.sym", source),
-            ])?;
+        script_faults! { |source, reason| {
+            let files = library(&menu_pack! {
+                screen "main" => "screen";
+                script "screen" => source;
+            })?;
             rejected(&files, reason);
+        }
+            "pub task run()" => "script menu; task run() {}";
+            "expected `script menu;`" => "script field; pub task run() {}";
+            "missing menu-screen resource menus/missing" => missing;
+            "screen interface mismatch for menus/main" =>
+                "script menu; pub task run(x: i32) -> i32 { return x; }";
         }
         Ok(())
     }

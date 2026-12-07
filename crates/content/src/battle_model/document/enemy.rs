@@ -2,39 +2,50 @@
 use super::*;
 use crate::model_preview::ModelPreview;
 
+/// Resolving the model key and named joints changes the bindings, never the
+/// inventory of independently animated components, carried models or trails.
 #[symphonia_script::asset(sparse, strict)]
-pub struct Definition {
-    pub attachment_nodes: BTreeMap<u8, String>,
-    #[required]
-    pub model: crate::model_preview::Key,
-    pub secondary_body: Option<Secondary>,
+#[serde(bound(
+    deserialize = "B: Deserialize<'de> + Default, P: Deserialize<'de>, M: Deserialize<'de>, T: Deserialize<'de>"
+))]
+pub struct Definition<
+    B = BTreeMap<u8, String>,
+    P = crate::model_preview::Key,
+    M = Model,
+    T = TrailDefinition,
+> {
+    #[serde(default, rename = "attachment_nodes")]
+    pub body: B,
+    #[serde(rename = "model")]
+    pub preview: P,
+    /// An independent body component sharing the actor's action clock.
+    pub secondary_body: Option<Secondary<M>>,
+    /// Formation-selected vertical atlas rows on the primary body.
     pub body_variant: Option<crate::AtlasChannel>,
     pub attached_models: Vec<AttachedModel>,
-    pub attachments: BTreeMap<u8, Model>,
+    pub attachments: BTreeMap<u8, M>,
     pub uv_animation: BTreeMap<u8, AttachmentAnimation>,
-    pub weapon_variants: BTreeMap<u8, Variant>,
-    pub trails: BTreeMap<u8, TrailDefinition>,
+    /// Encounter overrides for carried slot zero.
+    pub weapon_variants: BTreeMap<u8, Variant<M, T>>,
+    pub trails: BTreeMap<u8, T>,
 }
 
 #[symphonia_script::asset(strict)]
-pub struct Secondary {
+pub struct Secondary<M = Model> {
     pub model_slot: u8,
     pub motion_offset: u16,
-    pub model: Model,
+    pub model: M,
 }
 
 #[symphonia_script::asset(omit_none, strict)]
-pub struct Variant {
-    pub model: Model,
-    pub trail: Option<TrailDefinition>,
+#[serde(bound(deserialize = "M: Deserialize<'de>, T: Deserialize<'de>"))]
+pub struct Variant<M = Model, T = TrailDefinition> {
+    pub model: M,
+    pub trail: Option<T>,
     pub animation: Option<AttachmentAnimation>,
 }
 
-#[derive(Debug)]
-pub struct Captured {
-    pub preview: ModelPreview,
-    pub source: Enemy,
-}
+pub type Captured = Definition<Rig, ModelPreview, ModelPart, Trail>;
 
 pub fn capture(
     snapshot: &mut Snapshot,
@@ -45,8 +56,8 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Option<Captured>> {
     ensure!(!cancelled(), "enemy model preparation cancelled");
-    let mut preview: ModelPreview = snapshot.capture_resource(&definition.model)?;
-    let model_path = definition.model.entry_path();
+    let mut preview: ModelPreview = snapshot.capture_resource(&definition.preview)?;
+    let model_path = definition.preview.entry_path();
     let mut loader = ModelLoader::new(snapshot, diagnostics, cancelled);
     for part in &mut preview.parts {
         // A failed preview mesh can be omitted. Once decoded, the declared
@@ -63,15 +74,14 @@ pub fn capture(
     let primary = &preview.parts[0].scene;
     let body = Rig::from_glb(
         &snapshot.read(&primary.mesh, ASSET_LIMIT)?,
-        &definition.attachment_nodes,
+        &definition.body,
     )
     .with_context(|| path.to_owned())?;
-    ensure!(
+    requirements!("enemy motion is both empty and populated in {path}" =>
         primary
             .clips
             .iter()
-            .all(|clip| !null_motions.contains(&clip.resource_slot)),
-        "enemy motion is both empty and populated in {path}"
+            .all(|clip| !null_motions.contains(&clip.resource_slot))
     );
     for binding in &definition.attached_models {
         binding.transform.validate()?;
@@ -98,11 +108,7 @@ pub fn capture(
                 .get(&layer.scene.resource)
                 .unwrap_or(&model.rig.skeleton);
             ensure!(
-                skeleton
-                    .bones
-                    .iter()
-                    .map(|bone| &bone.name)
-                    .eq(layer.scene.bone_names.iter()),
+                layer.scene.matches_skeleton(skeleton),
                 "enemy component rig differs from model in {path}"
             );
         }
@@ -111,9 +117,8 @@ pub fn capture(
     let secondary_body = definition
         .secondary_body
         .map(|secondary| -> Result<_> {
-            ensure!(
-                secondary.motion_offset != 0,
-                "empty secondary motion offset in {path}"
+            requirements!("empty secondary motion offset in {path}" =>
+                secondary.motion_offset != 0
             );
             Ok(SecondaryBody {
                 model_slot: secondary.model_slot,
@@ -155,15 +160,13 @@ pub fn capture(
     ensure!(!cancelled(), "enemy model preparation cancelled");
     Ok(Some(Captured {
         preview,
-        source: Enemy {
-            body,
-            secondary_body,
-            body_variant: definition.body_variant,
-            attached_models: definition.attached_models,
-            attachments,
-            uv_animation: definition.uv_animation,
-            weapon_variants,
-            trails,
-        },
+        body,
+        secondary_body,
+        body_variant: definition.body_variant,
+        attached_models: definition.attached_models,
+        attachments,
+        uv_animation: definition.uv_animation,
+        weapon_variants,
+        trails,
     }))
 }

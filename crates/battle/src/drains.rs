@@ -14,7 +14,7 @@ impl Battle {
         if damage <= 0 || self.actor(owner)?.hp <= 0 {
             return Ok(());
         }
-        let actor = &mut self.actors[owner.index()];
+        let actor = &mut self.actors[owner];
         let boosted = match kind {
             RecoveryKind::Hp => actor.equipment.recovery.life_drain,
             RecoveryKind::Tp => actor.equipment.recovery.spirit_drain,
@@ -52,7 +52,7 @@ mod tests {
             owner.body.center_offset = [0., 15., 0.];
             owner.equipment.recovery.life_drain = hp_bonus;
             owner.equipment.recovery.spirit_drain = tp_bonus;
-            let mut battle = prepare_actors(vec![owner], 1).finish()?;
+            let mut battle = prepare_actors([owner], 1).finish()?;
             let mut cues = vec![];
             let bonus = if kind == RecoveryKind::Hp { 50 } else { 5 };
             battle.drain_contact(ActorId(0), 0, kind, percent, bonus, &mut cues)?;

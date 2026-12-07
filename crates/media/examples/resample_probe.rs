@@ -13,14 +13,17 @@ fn write(path: &Path, rate: u32, samples: &[[f32; 2]]) -> Result<()> {
             sample_format: hound::SampleFormat::Float,
         },
     )?;
-    for frame in samples {
-        for &sample in frame {
-            wave.write_sample(sample)?;
-        }
+    for &sample in samples.as_flattened() {
+        wave.write_sample(sample)?;
     }
     wave.finalize()?;
     Ok(())
 }
+fn tones(t: f64) -> [f64; 2] {
+    [(997., 0.2), (4001., 0.1)]
+        .map(|(frequency, gain)| gain * (std::f64::consts::TAU * frequency * t).sin())
+}
+
 fn main() -> Result<()> {
     let path = std::env::args().nth(1).expect("new output directory");
     let path = Path::new(&path);
@@ -30,18 +33,13 @@ fn main() -> Result<()> {
         .map(|frame| {
             let t = f64::from(frame) / f64::from(SOURCE_RATE);
             if t < 0.25 {
-                if frame == 1000 {
-                    [0.5, 0.]
-                } else if frame == 3000 {
-                    [0., -0.5]
-                } else {
-                    [0.; 2]
+                match frame {
+                    1000 => [0.5, 0.],
+                    3000 => [0., -0.5],
+                    _ => [0.; 2],
                 }
             } else if t < 1.25 {
-                [
-                    (0.2 * (std::f64::consts::TAU * 997. * t).sin()) as f32,
-                    (0.1 * (std::f64::consts::TAU * 4001. * t).sin()) as f32,
-                ]
+                tones(t).map(|v| v as f32)
             } else if t < 3.25 {
                 let x = t - 1.25;
                 let phase = std::f64::consts::TAU * (50. * x + 3200. * x * x);
@@ -78,9 +76,8 @@ fn main() -> Result<()> {
             .skip(rate as usize * 3 / 10)
         {
             let t = (frame as f64 + 1.0 + filter_delay.floor() - filter_delay) / f64::from(rate);
-            for (channel, frequency, gain) in [(0, 997., 0.2), (1, 4001., 0.1)] {
-                let expected = gain * (std::f64::consts::TAU * frequency * t).sin();
-                let delta = f64::from(sample[channel]) - expected;
+            for (&actual, expected) in sample.iter().zip(tones(t)) {
+                let delta = f64::from(actual) - expected;
                 energy += expected * expected;
                 error += delta * delta;
                 maximum = maximum.max(delta.abs());

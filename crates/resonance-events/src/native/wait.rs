@@ -74,11 +74,16 @@ impl NativeHost<'_> {
             (command, &NativeValue::Scalar(value)) => match command {
                 Ticks => {
                     require(value >= 0, "negative wait duration")?;
-                    Wait::Tick(self.world.tick.checked_add(value as u32).ok_or(if skit {
+                    // Only skits yield for a zero-duration wait.
+                    if skit && value == 0 {
+                        return self.suspend(Wait::Tick(self.world.tick));
+                    }
+                    let error = if skit {
                         "skit wait overflow"
                     } else {
                         "wait clock overflow"
-                    })?)
+                    };
+                    return self.wait_ticks(value as u32, error);
                 }
                 Resource => {
                     require(
@@ -146,15 +151,23 @@ impl NativeHost<'_> {
                 _ => return Err(self.unsupported_wait(i32::from(command.raw()))),
             },
         };
-        let mut wait = if matches!(condition, Wait::Tick(_)) {
-            condition
-        } else {
-            condition.service()
-        };
-        // Field services observe readiness immediately. Skits first observe it
-        // on the next update; both resume one update after that observation.
-        if !skit && wait.poll(self.world)? {
+        self.service_wait(condition, !skit)
+    }
+
+    pub(crate) fn wait_ticks(&mut self, duration: u32, overflow: &str) -> Reply {
+        if duration == 0 {
             return DONE;
+        }
+        let wake = self.world.tick.checked_add(duration).ok_or(overflow)?;
+        self.suspend(Wait::Tick(wake))
+    }
+
+    // Field services observe readiness immediately. Skits first observe it
+    // on the next update. Both resume one update after that observation.
+    pub(super) fn service_wait(&mut self, condition: Wait, poll_now: bool) -> Reply {
+        let mut wait = condition.service();
+        if poll_now {
+            wait.poll(self.world)?;
         }
         self.suspend(wait)
     }

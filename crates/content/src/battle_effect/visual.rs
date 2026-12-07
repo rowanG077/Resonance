@@ -1,5 +1,12 @@
 //! Render choices resolved while importing an effect.
 
+#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ParticleBlend {
+    Alpha,
+    Additive,
+    Subtractive,
+}
+
 #[symphonia_script::asset(sparse, PartialEq)]
 pub struct ParticleVisual {
     #[serde(default)]
@@ -10,8 +17,8 @@ pub struct ParticleVisual {
     pub texture: ParticleTexture,
     /// Sample the completed scene through the texture's opacity mask.
     pub scene_sample: Option<[i8; 2]>,
-    #[serde(with = "super::labels::blend")]
-    pub blend: u8,
+    #[required]
+    pub blend: ParticleBlend,
     #[initial(true)]
     pub depth_test: bool,
     pub depth_write: bool,
@@ -46,7 +53,54 @@ pub enum UvLayout {
     },
 }
 
-#[symphonia_script::asset(kind, Default, PartialEq)]
+impl UvLayout {
+    pub fn validate(self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !matches!(self, Self::AlternatingHalves { panels_per_half: 0 }),
+            "particle UV layout has no panels per half"
+        );
+        Ok(())
+    }
+
+    /// The atlas packer and live renderer must select the same signed
+    /// texel rectangle, including half-width panels and unsigned cycles.
+    pub fn panel(self, mut rect: [i32; 4], panel: u16, columns: u8) -> [i32; 4] {
+        let column = match self {
+            Self::Repeat => 0,
+            Self::Advance => panel,
+            Self::Cycle if columns == 0 => panel,
+            Self::Cycle => panel % u16::from(columns),
+            Self::HalfWidthCycle => {
+                rect[2] >>= 1;
+                panel % (u16::from(columns.max(1)) * 2)
+            }
+            Self::AlternatingHalves { panels_per_half } => {
+                rect[2] >>= 1;
+                (panel / u16::from(panels_per_half)) % 2
+            }
+        };
+        rect[0] += rect[2] * i32::from(column);
+        rect
+    }
+}
+
+#[symphonia_script::asset(
+    kind,
+    sparse(
+        flared,
+        hidden,
+        flat,
+        depth,
+        radius_step,
+        segment_offset,
+        fade_edge,
+        elliptical,
+        copy_axis,
+        local_copies
+    ),
+    Default,
+    PartialEq
+)]
 pub enum ParticleShape {
     NoDraw,
     #[default]
@@ -57,28 +111,21 @@ pub enum ParticleShape {
     SquareBand,
     Ring {
         segments: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         flared: bool,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         hidden: bool,
         uv_layout: UvLayout,
     },
     Orbit,
     RadialQuads {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         flat: bool,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-        advance_u: bool,
+        uv_layout: UvLayout,
     },
     BillboardTrail,
     Ribbon {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         depth: bool,
     },
     Spiral {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         radius_step: f32,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         segment_offset: [f32; 3],
         steps_per_segment: u8,
         uv_layout: UvLayout,
@@ -86,12 +133,10 @@ pub enum ParticleShape {
     Disc {
         segments: u8,
         /// Preserve the rim's hue while fading to transparent at its radius.
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         fade_edge: bool,
     },
     Shell {
         segments: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         elliptical: bool,
         uv_layout: UvLayout,
     },
@@ -102,9 +147,7 @@ pub enum ParticleShape {
         columns: u8,
     },
     VertexQuad {
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         copy_axis: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         local_copies: bool,
     },
     Unsupported {
@@ -145,8 +188,8 @@ impl ParticleTexture {
 
 #[symphonia_script::asset(sparse, Copy, PartialEq, Eq)]
 pub struct ModelVisual {
-    #[serde(with = "super::labels::blend")]
-    pub blend: u8,
+    #[required]
+    pub blend: ParticleBlend,
     pub lit: bool,
     #[initial(true)]
     pub depth_test: bool,

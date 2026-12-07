@@ -23,8 +23,10 @@ pub(super) fn describe(
 ) -> Result<(String, String)> {
     let mut location = match checkpoint {
         SceneCheckpoint::Field(field) if !field.starts_new_game_plus() => {
-            let map = data.rules.as_ref().map(|rules| &rules.world_map);
-            map.and_then(|map| map.locations.get(map.field_locations.get(&field.field)?))
+            let map = &data.rules.world_map;
+            map.field_locations
+                .get(&field.field)
+                .and_then(|id| map.locations.get(id))
                 .and_then(|location| caption(&location.name))
                 .map(str::to_owned)
                 .unwrap_or_else(|| field_label(field.field.as_str()))
@@ -33,8 +35,8 @@ pub(super) fn describe(
             let index = world.state()?.world.index();
             match data
                 .rules
-                .as_ref()
-                .and_then(|rules| rules.world_map_text().ok())
+                .world_map_text()
+                .ok()
                 .and_then(|text| caption(&text.names[index]))
             {
                 Some(name) => name.to_owned(),
@@ -103,7 +105,7 @@ mod tests {
     use crate::menu_fixture::{files, library_with, write};
     use resonance_content::{
         menu_data::{SYNOPSIS_COUNT, SYNOPSIS_MONTHS, WORLD_MAP_PATH},
-        overworld::{Mount, Position, TravelState, World},
+        overworld::{Position, TravelState, World},
     };
     use resonance_events::{EventRecord, SavedProgress, party::Party};
     use serde_json::json;
@@ -116,7 +118,7 @@ mod tests {
                 root,
                 WORLD_MAP_PATH,
                 &json!({
-                    "names":{"sylvarant":"Monde A","tethe_alla":"Monde B"},
+                    "names":["Monde A","Monde B"],
                     "field_locations":{"fields/test":"world/locations/port"}
                 }),
             )?;
@@ -176,7 +178,9 @@ mod tests {
         ]
         .into();
         assert_eq!(describe(&checkpoint, &data)?.1, "Retour");
-        data.namespace = None;
+        // Removing the journal leaves the location fallback available.
+        let (_empty, without_journal) = library_with(|_| Ok(()))?;
+        data.namespace = without_journal;
         assert!(describe(&checkpoint, &data)?.1.is_empty());
         if let SceneCheckpoint::Field(field) = &mut checkpoint {
             field.field =
@@ -189,16 +193,8 @@ mod tests {
         }
         assert_eq!(describe(&checkpoint, &data)?.0, checkpoint.location()?);
         let mut progress = checkpoint.into_progress();
-        progress.party.travel.overworld = Some(TravelState {
-            world: World::TetheAlla,
-            position: Position::from_map([3200., 3200., 0.])?,
-            heading: 0.,
-            camera_yaw: 0.,
-            alternate_perspective: false,
-            map_display: Default::default(),
-            mount: Mount::Foot,
-            altitude: 0.,
-        });
+        let position = Position::from_map([3200., 3200., 0.])?;
+        progress.party.travel.overworld = Some(TravelState::standing(World::TetheAlla, position));
         let world = SceneCheckpoint::World(resonance_game::overworld::Checkpoint {
             progress,
             played_ticks: 0,

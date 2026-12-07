@@ -33,10 +33,10 @@ fn ailment_chance_combines_luck_and_one_resistance_source() {
         let mut i = c.strike();
         i.draws.retain(|d| matches!(d, Ailment | AilmentResistance));
         let save = (equipment || skill) && incoming % 100 < 100 - luck / 20;
-        let expected = if save {
-            vec![Ailment, AilmentResistance]
+        let expected: &[Draw] = if save {
+            &[Ailment, AilmentResistance]
         } else {
-            vec![Ailment]
+            &[Ailment]
         };
         assert_eq!(i.draws, expected, "luck {luck} roll {incoming}");
         assert_eq!(i.label, label);
@@ -45,20 +45,16 @@ fn ailment_chance_combines_luck_and_one_resistance_source() {
     }
 }
 
-#[test]
-fn impossible_ailments_do_not_apply_or_report_resistance() {
-    let mut c = ailment();
-    c.target.equipment.damage.ailment_resistance = true;
-    c.rolls = vec![(Ailment, 0), (AilmentResistance, 0)];
-    c.check(
-        [(true, (None, false)), (false, (None, false))],
-        |c, immune| {
+resonance_content::scenarios! {
+    impossible_ailments_do_not_apply_or_report_resistance(c = ailment(); immune in [true, false]) {
+        {
+            c.target.equipment.damage.ailment_resistance = true;
+            c.rolls = vec![(Ailment, 0), (AilmentResistance, 0)];
             if immune {
                 c.target.conditions = Conditions::immune_to(Paralysis);
             } else {
                 c.rule.condition.as_mut().unwrap().chance = 0;
             }
-        },
-        |c, i| (i.label, c.target.conditions.effective().contains(Paralysis)),
-    );
+        } => [c.strike().label => None, !c.target.conditions.effective().contains(Paralysis)];
+    }
 }

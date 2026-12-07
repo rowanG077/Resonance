@@ -172,10 +172,8 @@ mod tests {
             let positions = vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.], [1., 1., 0.]];
             Mesh {
                 node: Some(2),
-                draw_group: 0,
                 flags: 0x51,
                 material,
-                base_texture: None,
                 name: "surface".into(),
                 texcoords: vec![
                     positions
@@ -189,13 +187,11 @@ mod tests {
                 joints: Some(vec![[0; 4]; 4]),
                 weights: Some(vec![[1., 0., 0., 0.]; 4]),
                 indices: indices.to_vec(),
+                ..Default::default()
             }
         }
         let mut model = Model {
-            rig: Rig {
-                nodes: vec![],
-                animation_bindings: Default::default(),
-            },
+            rig: Rig::default(),
             meshes: vec![
                 mesh(0, &[0, 1, 2, 1, 3, 2]),
                 mesh(1, &[1, 2, 0]),
@@ -214,13 +210,8 @@ mod tests {
                 textures: vec![],
             },
         };
-        let mut parameters = [0u8; 192];
-        parameters[0x90..0x94].copy_from_slice(&0x302u32.to_le_bytes());
-        parameters[0xac] = 1;
-        let base = Pass::read(&Reader(&parameters))?;
-        parameters.fill(0);
-        parameters[0x7c] = 1;
-        let overlay = Pass::read(&Reader(&parameters))?;
+        let base = Pass::read(&Reader(&native_row!(192; 0x90 => 0x302u32, 0xac => 1u8)))?;
+        let overlay = Pass::read(&Reader(&native_row!(192; 0x7c => 1u8)))?;
         model.materials.records[1].texture_pass = overlay;
         model.materials.records[2].texture_pass = overlay;
         combine(&mut model, false);
@@ -239,18 +230,16 @@ mod tests {
         assert!(model.meshes[0].indices.is_empty());
         for mesh in &model.meshes[1..] {
             for (i, p) in mesh.positions.iter().enumerate() {
-                assert_eq!(mesh.texcoords[0][i], [p[0], p[1]]);
-                assert_eq!(
-                    mesh.texcoords[1][i],
-                    [p[0] + f32::from(mesh.material), p[1]]
+                resonance_content::observe!(
+                    mesh.texcoords[0][i] => [p[0], p[1]],
+                    mesh.texcoords[1][i] => [p[0] + f32::from(mesh.material), p[1]],
                 );
             }
             let material = &model.materials.records[usize::from(mesh.material)];
-            assert_eq!(
-                material.draw_textures(mesh).collect::<Vec<_>>(),
-                [0, usize::from(mesh.material)]
+            resonance_content::observe!(
+                material.draw_textures(mesh).collect::<Vec<_>>() => [0, usize::from(mesh.material)],
+                material.textures.len() => 1,
             );
-            assert_eq!(material.textures.len(), 1);
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 //! Steam encounter records directly into the shared named formation catalogue.
 use crate::prelude::*;
-use crate::world_encounters::pool_source_key;
+use crate::world::encounters::pool_source_key;
 use crate::{monsters, package::Resident};
 use resonance_content::{
     battle_enemy::document as enemy,
@@ -22,23 +22,21 @@ fn read(package: &Resident, enemies: NativeBindings<enemy::Entry>) -> Result<Tab
     let (records, tail) = package
         .data(1, "missing Steam formations")?
         .as_chunks::<128>();
-    ensure!(tail.is_empty(), "invalid formation table");
-    ensure!(
-        records.iter().all(|row| row[88..].iter().all(|&b| b == 0)),
-        "unknown Steam formation suffix"
-    );
+    requirements! {
+        "invalid formation table" => tail.is_empty();
+        "unknown Steam formation suffix" =>
+            records.iter().all(|row| row[88..].iter().all(|&b| b == 0));
+    }
     let (pools, tail) = package
         .data(0, "missing Steam encounter pools")?
         .as_chunks::<64>();
-    ensure!(tail.is_empty(), "invalid encounter pool table");
-    ensure!(
-        pools.iter().all(|row| row[29..].iter().all(|&b| b == 0)),
-        "unknown Steam encounter pool suffix"
-    );
-    ensure!(
-        !records.is_empty() && records.len() <= usize::from(u16::MAX) + 1,
-        "invalid formation catalogue"
-    );
+    requirements! {
+        "invalid encounter pool table" => tail.is_empty();
+        "unknown Steam encounter pool suffix" =>
+            pools.iter().all(|row| row[29..].iter().all(|&b| b == 0));
+        "invalid formation catalogue" =>
+            !records.is_empty(), records.len() <= usize::from(u16::MAX) + 1;
+    }
     let table = Tables {
         records,
         pools,
@@ -50,19 +48,16 @@ fn read(package: &Resident, enemies: NativeBindings<enemy::Entry>) -> Result<Tab
         for slot in 0..row[5] {
             table.enemy(row, slot)?;
         }
-        ensure!(
-            actor_slots(row).iter().all(|&slot| slot < row[5]),
-            "formation refers to a missing enemy slot"
+        requirements!("formation refers to a missing enemy slot" =>
+            actor_slots(row).iter().all(|&slot| slot < row[5])
         );
     }
     for row in pools {
-        let count = word(row, 0)?;
-        ensure!((1..=6).contains(&count), "invalid encounter pool");
+        native!(le row; count: u32 @ 0 => (1..=6).contains(&count), "invalid encounter pool");
         for slot in 0..count as usize {
-            ensure!(
-                usize::from(half(row, 4 + slot * 2)?) < records.len()
-                    && half(row, 16 + slot * 2)? > 0,
-                "invalid encounter pool"
+            requirements!("invalid encounter pool" =>
+                usize::from(half(row, 4 + slot * 2)?) < records.len(),
+                half(row, 16 + slot * 2)? > 0
             );
         }
     }
@@ -91,10 +86,7 @@ fn prepare_pool(id: usize, row: &[u8; 64], pool: &mut FormationPool) -> Result<(
         choice.weight = weight;
         remaining -= weight;
     }
-    ensure!(
-        remaining == 0,
-        "Steam encounter pool {id} would fall back to formation zero"
-    );
+    requirements!("Steam encounter pool {id} would fall back to formation zero" => remaining == 0);
     Ok(())
 }
 
@@ -144,17 +136,14 @@ impl Tables<'_> {
         if groups.is_empty() {
             return Ok("empty-formation".into());
         }
-        Ok(groups
-            .into_iter()
-            .map(|(name, count)| {
-                if count == 1 {
-                    name
-                } else {
-                    format!("{name}-x{count}")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("-and-"))
+        Ok(map_rows(groups, |(name, count)| {
+            if count == 1 {
+                name
+            } else {
+                format!("{name}-x{count}")
+            }
+        })
+        .join("-and-"))
     }
 
     fn bindings(&self) -> Result<NativeBindings<battle_rules::Formation>> {
@@ -231,8 +220,7 @@ impl Tables<'_> {
         for (id, row) in self.records.iter().enumerate() {
             library.publish(bindings.target(id as u32)?, &self.formation(row)?)?;
         }
-        let mut pools = Vec::new();
-        for (id, row) in self.pools.iter().enumerate() {
+        let pools = read_rows(self.pools.iter().enumerate(), |(id, row)| {
             let key = pool_source_key(u16::try_from(id)?)?;
             let choices = read_table(0..word(row, 0)? as usize, |slot| {
                 Ok(WeightedFormation {
@@ -248,8 +236,8 @@ impl Tables<'_> {
             };
             prepare_pool(id, row, &mut pool)?;
             library.publish(&key, &pool)?;
-            pools.push((u32::try_from(id)?, key));
-        }
+            Ok((u32::try_from(id)?, key))
+        })?;
         library.save("bindings/formations.jsonc", &bindings)?;
         library.save(
             "bindings/encounter-pools.jsonc",

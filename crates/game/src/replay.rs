@@ -47,15 +47,15 @@ impl TitleReplay {
 
     pub fn held(&self, tick: u32) -> MenuInput {
         let mut held = MenuInput::default();
-        for span in &self.inputs {
-            if tick >= span.tick && tick - span.tick < span.duration {
-                for button in &span.buttons {
-                    match button {
-                        Button::Up => held.up = true,
-                        Button::Down => held.down = true,
-                        Button::Accept => held.accept = true,
-                    }
-                }
+        let active = self
+            .inputs
+            .iter()
+            .filter(|s| tick >= s.tick && tick - s.tick < s.duration);
+        for button in active.flat_map(|span| &span.buttons) {
+            match button {
+                Button::Up => held.up = true,
+                Button::Down => held.down = true,
+                Button::Accept => held.accept = true,
             }
         }
         held.reveal = held.up || held.down || held.accept;

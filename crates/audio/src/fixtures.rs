@@ -12,17 +12,9 @@ use crate::{
     sample::Sample,
     sequence::{BusFrame, LiveControls, shared::Synthesizer, stream::Stream},
 };
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::Arc};
 
-pub(super) const NOTE: Note = Note {
+pub const NOTE: Note = Note {
     macro_id: 1,
     key: 60,
     velocity: 100,
@@ -30,17 +22,39 @@ pub(super) const NOTE: Note = Note {
     priority: 1,
     max_voices: 1,
 };
-pub(super) const FULL_VELOCITY: Note = Note {
+pub const FULL_VELOCITY: Note = Note {
     velocity: 127,
     ..NOTE
 };
-pub(super) const SEQUENCE: VoiceSource = VoiceSource::Sequence {
-    group: 0,
-    program: 0,
-    drums: false,
-};
+pub const SEQUENCE: VoiceSource = channel(0, 0);
+pub const fn channel(group: u16, program: u8) -> VoiceSource {
+    VoiceSource::Sequence {
+        group,
+        program,
+        drums: false,
+    }
+}
 
-pub(super) fn note_event(tick: u32, source: VoiceSource, length: u16, note: Note) -> Event {
+impl Note {
+    pub const fn velocity(mut self, velocity: u8) -> Self {
+        self.velocity = velocity;
+        self
+    }
+    pub const fn program(mut self, id: u16) -> Self {
+        self.macro_id = id;
+        self
+    }
+    pub const fn polyphony(mut self, limit: u8) -> Self {
+        self.max_voices = limit;
+        self
+    }
+    pub const fn priority(mut self, priority: u8) -> Self {
+        self.priority = priority;
+        self
+    }
+}
+
+pub fn note_event(tick: u32, source: VoiceSource, length: u16, note: Note) -> Event {
     Event {
         tick,
         channel: 0,
@@ -52,41 +66,45 @@ pub(super) fn note_event(tick: u32, source: VoiceSource, length: u16, note: Note
     }
 }
 
-pub(super) const DIRECT: Command = Command::Interpolation {
-    mode: Interpolation::Direct,
-    coefficients: 0,
-};
-pub(super) const START_SAMPLE: Command = Command::StartSample { sample: 2 };
-pub(super) const WAIT_KEY_OFF: Command = Command::Wait {
-    milliseconds: None,
-    from_start: false,
-    key_off: true,
-    sample_end: false,
-};
-pub(super) const WAIT_FOREVER: Command = Command::Wait {
-    milliseconds: None,
-    from_start: false,
-    key_off: false,
-    sample_end: false,
-};
-pub(super) fn wait_ms(milliseconds: u16) -> Command {
-    Command::Wait {
-        milliseconds: Some(milliseconds),
-        from_start: false,
-        key_off: false,
-        sample_end: false,
-    }
+/// Owned, typed instructions for test scores. Importer tests use their own
+/// explicit named-field commands and the editable wire format as oracles.
+pub(crate) type Step = crate::data::Op<crate::data::VolumeCurve>;
+pub fn jump(program: u16, instruction: usize) -> Command {
+    Step::Jump(program, instruction).build()
+}
+pub fn level(offset: u8) -> Command {
+    Step::SetVolume(0, offset, None, false).build()
+}
+pub fn interpolation(mode: Interpolation, coefficients: u8) -> Command {
+    Step::Interpolation(mode, coefficients).build()
+}
+pub fn copy_register(destination: Variable, source: Variable) -> Command {
+    Step::Calculate(
+        destination,
+        crate::data::Arithmetic::Add,
+        source,
+        Operand::Constant(0),
+    )
+    .build()
+}
+
+pub const DIRECT: Command = Step::Interpolation(Interpolation::Direct, 0).build();
+pub const START_SAMPLE: Command = Step::StartSample(2).build();
+pub const WAIT_KEY_OFF: Command = Step::Wait(None, false, true, false).build();
+pub const WAIT_FOREVER: Command = Step::Wait(None, false, false, false).build();
+pub fn wait_ms(milliseconds: u16) -> Command {
+    Step::Wait(Some(milliseconds), false, false, false).build()
 }
 
 /// The editable command format is also the oracle for imported programs.
 #[track_caller]
-pub(super) fn authored(document: serde_json::Value) -> Vec<Command> {
+pub fn authored(document: serde_json::Value) -> Vec<Command> {
     serde_json::from_value(document).unwrap()
 }
 
 /// Write a direct-play voice in absolute milliseconds. Every row is a control
 /// boundary, including an empty row used to preserve a wait in a reference run.
-pub(super) fn timeline(end: u16, events: &[(u16, &[Command])]) -> Vec<Command> {
+pub fn timeline(end: u16, events: &[(u16, &[Command])]) -> Vec<Command> {
     let mut program = vec![DIRECT];
     let mut now = 0;
     for (at, commands) in events.iter().copied().chain([(end, &[Command::End][..])]) {
@@ -103,12 +121,12 @@ pub(super) fn timeline(end: u16, events: &[(u16, &[Command])]) -> Vec<Command> {
     program
 }
 
-pub(super) const DRY: [[f32; 5]; 2] = [[0., 0., 1., 0., 0.]; 2];
-pub(super) const SILENCE: BusFrame = [[0; 2]; 3];
+pub const DRY: [[f32; 5]; 2] = [[0., 0., 1., 0., 0.]; 2];
+pub const SILENCE: BusFrame = [[0; 2]; 3];
 
 /// All inputs to one validated score. The short loop has distinct samples on
 /// both sides of the join so phase errors are audible in exact PCM comparisons.
-pub(super) struct Scenario {
+pub struct Scenario {
     pub resources: Resources,
     pub score: Score,
     pub tables: Tables,
@@ -139,8 +157,24 @@ impl Default for Scenario {
 }
 
 impl Scenario {
+    pub fn coefficients(&mut self, bank: usize, step: i16) {
+        self.tables.coefficients.0[bank] = std::array::from_fn(|i| {
+            let shift = i as i16 * step;
+            [0, 0, 32767 - shift, shift]
+        });
+    }
+
+    pub fn opening(&mut self) -> &mut Vec<Command> {
+        self.resources.programs.get_mut(&1).unwrap()
+    }
     pub fn program(&mut self, id: u16, commands: impl Into<Vec<Command>>) {
         self.resources.programs.insert(id, commands.into());
+    }
+
+    pub fn layers<const N: usize>(&mut self, note: Note, programs: [u16; N]) {
+        *self.voices() = programs
+            .map(|id| note.program(id).polyphony(N as u8))
+            .into();
     }
 
     pub fn sample(&mut self) -> &mut Sample {
@@ -161,10 +195,11 @@ impl Scenario {
         sample.pcm = pcm;
     }
 
-    pub fn sound(&mut self, id: u16, length: u16, note: Note) {
+    pub fn sound(mut self, id: u16, length: u16, note: Note) -> Self {
         self.score.origin = ScoreOrigin::SoundEffect;
         self.score.first_events =
             vec![note_event(0, VoiceSource::SoundEffect { id }, length, note)];
+        self
     }
 
     pub fn voices(&mut self) -> &mut Vec<Note> {
@@ -200,94 +235,96 @@ impl Scenario {
         Stream::new(self.load(), looping).unwrap()
     }
 
-    pub fn editable(self, path: &str) -> crate::package::editable::Program {
-        use crate::package::editable::{Program, Sample};
-        let sample = &self.resources.samples[&2];
-        Program {
-            programs: self.resources.programs,
-            samples: BTreeMap::from([(
-                2,
-                Sample {
-                    silence: None,
-                    path: path.into(),
-                    key: sample.key,
-                    loop_start: sample.loop_start,
-                    loop_length: sample.loop_length,
-                },
-            )]),
-            score: self.score,
-            tables: self.tables,
-            reverbs: Some(self.reverbs),
-        }
+    #[track_caller]
+    pub fn start(self) -> (Synthesizer, Stream) {
+        let synth = Synthesizer::default();
+        let stream = synth.play(self);
+        (synth, stream)
     }
 }
 
-pub(super) fn select(target: ControlTarget) -> Command {
-    Command::SelectControl {
-        target,
-        source: Operand::Constant(0),
-        scale: 0,
+/// One authored cue, with the same program and instrument as the default scenario.
+pub fn editable(path: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "synthesized",
+        "programs": {"1":[START_SAMPLE, Command::End]},
+        "samples": {"2":{"path":path,"loop_start":2,"loop_length":2}},
+        "voices":[{"group":3,"notes":[{"program":1}]}],
+        "duration_ticks":100, "reverbs": crate::reverb::Presets::from(DRY)
+    })
+}
+
+pub fn with_tables(
+    mut read: impl FnMut(&str, usize) -> anyhow::Result<Arc<[u8]>>,
+) -> impl FnMut(&str, usize) -> anyhow::Result<Arc<[u8]>> {
+    move |path, limit| match path {
+        crate::effect::recipe::TABLES => Ok(serde_json::to_vec(&playback_tables())?.into()),
+        _ => read(path, limit),
     }
 }
-pub(super) fn set(destination: Variable, value: i16) -> Command {
+
+pub fn select(target: ControlTarget) -> Command {
+    Step::SelectControl(target, Operand::Constant(0), 0).build()
+}
+pub fn set(destination: Variable, value: i16) -> Command {
     Command::SetVariable { destination, value }
 }
-pub(super) fn branch_equal(left: Variable, right: Variable, instruction: usize) -> Command {
-    Command::Branch {
-        comparison: Comparison::Equal,
-        left,
-        right,
-        invert: false,
-        instruction,
-    }
+pub fn branch_equal(left: Variable, right: Variable, instruction: usize) -> Command {
+    Step::Branch(Comparison::Equal, left, right, false, instruction).build()
 }
-pub(super) fn spawn(program: u16, priority: u8, max_voices: u8) -> Command {
-    Command::SpawnMacro {
-        program,
-        instruction: 0,
-        key_offset: 0,
-        priority,
-        max_voices,
-    }
+pub fn spawn(program: u16, priority: u8, max_voices: u8) -> Command {
+    Step::SpawnMacro(program, 0, 0, priority, max_voices).build()
 }
-pub(super) fn message_trap(program: u16) -> Command {
-    Command::MessageTrap {
-        program,
-        instruction: 0,
-    }
+pub fn message_trap(program: u16) -> Command {
+    Step::MessageTrap(program, 0).build()
 }
-pub(super) fn send(program: u16) -> Command {
-    Command::SendMessage {
-        target: MessageTarget::Macro(program),
-        value: Variable::Local(0),
-    }
+pub fn send(program: u16) -> Command {
+    Step::SendMessage(MessageTarget::Macro(program), Variable::Local(0)).build()
 }
-pub(super) fn receive(destination: Variable) -> Command {
+pub fn receive(destination: Variable) -> Command {
     Command::ReceiveMessage { destination }
 }
 
-pub(super) fn audible(pcm: &[BusFrame]) -> bool {
-    pcm.iter().any(|frame| *frame != SILENCE)
+pub fn audible<T: Default + PartialEq>(pcm: &[T]) -> bool {
+    pcm.iter().any(|frame| *frame != T::default())
 }
 
-pub(super) fn release() -> LiveControls {
+pub const fn envelope(attack_ms: u16, sustain: u16, release_ms: u16) -> Command {
+    use crate::{data::Envelope::Ordinary, envelope::Parameters};
+    Step::Envelope(Ordinary(Parameters {
+        attack_ms,
+        decay_ms: 0,
+        sustain,
+        release_ms,
+    }))
+    .build()
+}
+
+pub fn priority(value: u16) -> LiveControls {
+    LiveControls {
+        priority: Some(value),
+        ..Default::default()
+    }
+}
+
+pub fn release() -> LiveControls {
     LiveControls {
         release: true,
         ..Default::default()
     }
 }
 
-pub(super) fn frames(milliseconds: u64) -> usize {
+pub fn frames(milliseconds: u64) -> usize {
     crate::volume::frames_from_millis(milliseconds).unwrap() as usize
 }
 
 /// Macro waits count in control quanta. Envelope ramps use the source clock.
-pub(super) fn control_deadline(milliseconds: u16) -> usize {
+pub fn control_deadline(milliseconds: u16) -> usize {
     usize::from(milliseconds) * crate::CONTROL_FRAMES
 }
 
 #[track_caller]
-pub(super) fn expect_error<T>(result: anyhow::Result<T>, expected: &str) {
+pub fn expect_error<T>(result: anyhow::Result<T>, expected: &str) {
     let error = result.err().expect("expected an error");
     assert!(
         format!("{error:#}").contains(expected),
@@ -295,10 +332,22 @@ pub(super) fn expect_error<T>(result: anyhow::Result<T>, expected: &str) {
     );
 }
 
+impl From<Scenario> for Arc<Loaded> {
+    fn from(case: Scenario) -> Self {
+        case.load()
+    }
+}
+
 impl Synthesizer {
     #[track_caller]
-    pub fn play(&self, cue: Arc<Loaded>) -> Stream {
-        Stream::in_synthesizer(cue, false, self).unwrap()
+    pub fn play(&self, cue: impl Into<Arc<Loaded>>) -> Stream {
+        Stream::in_synthesizer(cue.into(), false, self).unwrap()
+    }
+
+    #[track_caller]
+    pub fn next(&self, stream: &Stream) -> Option<BusFrame> {
+        self.advance().unwrap();
+        stream.shared_frame()
     }
 
     #[track_caller]
@@ -312,8 +361,7 @@ impl Synthesizer {
     pub fn block(&self, stream: &Stream) -> [BusFrame; BLOCK_FRAMES] {
         let mut block = [SILENCE; BLOCK_FRAMES];
         for frame in &mut block {
-            self.advance().unwrap();
-            *frame = stream.shared_frame().unwrap_or(SILENCE);
+            *frame = self.next(stream).unwrap_or(SILENCE);
         }
         block
     }
@@ -342,7 +390,14 @@ impl Stream {
     }
 }
 
-pub(super) fn playback_score() -> Score {
+/// Immediate full-level source used by live and offline transport traces.
+pub fn sustained_tone(tail: impl IntoIterator<Item = Command>) -> Vec<Command> {
+    let mut program = vec![DIRECT, envelope(0, 32767, 0), START_SAMPLE];
+    program.extend(tail);
+    program
+}
+
+pub fn playback_score() -> Score {
     Score {
         origin: ScoreOrigin::Sequence,
         initial_bpm_1024: 120 * 1024,
@@ -355,7 +410,7 @@ pub(super) fn playback_score() -> Score {
     }
 }
 
-pub(super) fn playback_tables() -> Tables {
+pub fn playback_tables() -> Tables {
     Tables {
         mix: mix::Tables {
             volume: [1.; 129],
@@ -377,22 +432,50 @@ pub(super) fn playback_tables() -> Tables {
     }
 }
 
-pub(super) struct TestDir(pub(super) PathBuf);
-impl Drop for TestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+/// Assert lengths explicitly so an early EOF cannot pass as a silent tail.
+pub trait TestPcm: Iterator<Item = [f32; 2]> + Sized {
+    #[track_caller]
+    fn expect_output(&mut self, frames: usize, expected: [f32; 2]) {
+        for frame in 0..frames {
+            assert_eq!(self.next(), Some(expected), "PCM frame {frame}");
+        }
+    }
+
+    #[track_caller]
+    fn samples(&mut self, count: usize) -> Vec<f32> {
+        let samples: Vec<_> = self.take(count / 2).flatten().collect();
+        assert_eq!(samples.len(), count, "short PCM window");
+        samples
     }
 }
+impl<T: Iterator<Item = [f32; 2]>> TestPcm for T {}
 
-impl TestDir {
-    pub(super) fn new() -> Self {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let root = Self(std::env::temp_dir().join(format!(
-            "resonance-music-test-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )));
-        fs::create_dir(&root.0).unwrap();
-        root
+/// Advance one effect on the production synth clock. Multiple takes can
+/// share the same synthesizer to probe the voice budget and random state.
+pub struct CuePlayer {
+    pub stream: crate::effect::Stream,
+    pub synth: Synthesizer,
+}
+impl CuePlayer {
+    pub fn new(sound: crate::effect::Prepared) -> anyhow::Result<Self> {
+        Self::start(&Synthesizer::default(), sound)
+    }
+    pub fn start(synth: &Synthesizer, sound: crate::effect::Prepared) -> anyhow::Result<Self> {
+        Ok(Self {
+            stream: crate::effect::Stream::in_synthesizer(sound, synth)?,
+            synth: synth.clone(),
+        })
+    }
+    pub fn tick(&mut self) -> anyhow::Result<Option<BusFrame>> {
+        self.controlled(LiveControls::default())
+    }
+    pub fn controlled(&mut self, controls: LiveControls) -> anyhow::Result<Option<BusFrame>> {
+        self.stream
+            .set_shared_controls([controls; CONTROLS_PER_BLOCK])?;
+        self.read()
+    }
+    pub fn read(&mut self) -> anyhow::Result<Option<BusFrame>> {
+        self.synth.advance()?;
+        Ok(self.stream.shared_frame())
     }
 }

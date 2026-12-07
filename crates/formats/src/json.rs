@@ -6,6 +6,11 @@ use serde::{
 use serde_json::Value;
 use std::fmt;
 
+macro_rules! scalars {
+    ($($visit:ident: $ty:ty),+) => {$(
+        fn $visit<E: de::Error>(self, value: $ty)->Result<Unique,E>{Ok(Unique(value.into()))}
+    )+};
+}
 struct Unique(Value);
 impl<'de> Deserialize<'de> for Unique {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -15,26 +20,12 @@ impl<'de> Deserialize<'de> for Unique {
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("JSON with unique object keys")
             }
-            fn visit_bool<E: de::Error>(self, value: bool) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
-            }
-            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
-            }
-            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
-            }
+            scalars!(visit_bool: bool, visit_i64:i64, visit_u64:u64, visit_str:&str, visit_string:String);
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Unique, E> {
                 Ok(Unique(Value::Number(
                     serde_json::Number::from_f64(value)
                         .ok_or_else(|| E::custom("non-finite JSON number"))?,
                 )))
-            }
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
-            }
-            fn visit_string<E: de::Error>(self, value: String) -> Result<Unique, E> {
-                Ok(Unique(value.into()))
             }
             fn visit_unit<E: de::Error>(self) -> Result<Unique, E> {
                 Ok(Unique(Value::Null))
@@ -62,52 +53,52 @@ impl<'de> Deserialize<'de> for Unique {
 
 pub fn decode(bytes: &[u8]) -> anyhow::Result<Value> {
     let mut json = bytes.to_vec();
-    let mut cursor = 0;
     let mut quoted = false;
-    while cursor < json.len() {
-        match json[cursor] {
-            b'\\' if quoted => cursor += 2,
-            b'"' => {
-                quoted = !quoted;
-                cursor += 1;
-            }
-            b'/' if !quoted && json.get(cursor + 1) == Some(&b'/') => {
-                while cursor < json.len() && !matches!(json[cursor], b'\r' | b'\n') {
-                    json[cursor] = b' ';
-                    cursor += 1;
-                }
-            }
-            b'/' if !quoted && json.get(cursor + 1) == Some(&b'*') => {
-                json[cursor..cursor + 2].fill(b' ');
-                cursor += 2;
-                while cursor + 1 < json.len() && &json[cursor..cursor + 2] != b"*/" {
-                    if json[cursor] != b'\n' && json[cursor] != b'\r' {
-                        json[cursor] = b' ';
+    let mut cursor = 0;
+    while let Some(&next) = json.get(cursor) {
+        let start = cursor;
+        cursor += 1;
+        match next {
+            b'\\' if quoted => cursor += 1,
+            b'"' => quoted = !quoted,
+            b'/' if !quoted => {
+                let Some((kind, body)) = json[cursor..].split_first() else {
+                    continue;
+                };
+                let length = match kind {
+                    b'/' => body
+                        .iter()
+                        .position(|b| matches!(b, b'\r' | b'\n'))
+                        .unwrap_or(body.len()),
+                    b'*' => {
+                        body.windows(2)
+                            .position(|w| w == b"*/")
+                            .ok_or_else(|| anyhow::anyhow!("unterminated JSONC comment"))?
+                            + 2
                     }
-                    cursor += 1;
+                    _ => continue,
+                };
+                cursor += 1 + length;
+                // Keep all original line numbers and columns for serde diagnostics.
+                for byte in &mut json[start..cursor] {
+                    if !matches!(*byte, b'\r' | b'\n') {
+                        *byte = b' ';
+                    }
                 }
-                anyhow::ensure!(cursor + 1 < json.len(), "unterminated JSONC comment");
-                json[cursor..cursor + 2].fill(b' ');
-                cursor += 2;
             }
             b'}' | b']' if !quoted => {
-                // Comments before the delimiter have already become whitespace.
-                // An empty collection cannot have a trailing separator.
-                if let Some(before) = json[..cursor].trim_ascii_end().strip_suffix(b",")
+                // Comments are whitespace now. Empty collections cannot have a separator.
+                if let Some(before) = json[..start].trim_ascii_end().strip_suffix(b",")
                     && !matches!(before.trim_ascii_end().last(), None | Some(b'{' | b'['))
                 {
                     let comma = before.len();
                     json[comma] = b' ';
                 }
-                cursor += 1;
             }
-            _ => cursor += 1,
+            _ => {}
         }
     }
-    let mut deserializer = serde_json::Deserializer::from_slice(&json);
-    let Unique(value) = Unique::deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(value)
+    Ok(serde_json::from_slice::<Unique>(&json)?.0)
 }
 
 /// Round-trip through JSON text to retain f32's short decimal spelling.
@@ -116,63 +107,67 @@ pub fn encode(value: &impl serde::Serialize) -> Result<Vec<u8>, serde_json::Erro
 }
 
 pub fn to_vec(value: &Value) -> Result<Vec<u8>, serde_json::Error> {
-    fn write(value: &Value, depth: usize, out: &mut String) -> Result<(), serde_json::Error> {
+    // Object members occupy their own line. Adjacent array scalars share a
+    // line up to the column limit. A complete array that fits is left compact.
+    fn write(value: &Value, indent: usize, out: &mut String) -> Result<(), serde_json::Error> {
+        const WIDTH: usize = 110;
+        let newline = |out: &mut String, spaces| {
+            out.push('\n');
+            out.extend(std::iter::repeat_n(' ', spaces));
+        };
+        let child = indent + 2;
         match value {
             Value::Object(fields) if !fields.is_empty() => {
-                out.push_str("{\n");
-                for (index, (key, value)) in fields.iter().enumerate() {
-                    out.push_str(&"  ".repeat(depth + 1));
-                    out.push_str(&serde_json::to_string(key)?);
-                    out.push_str(": ");
-                    write(value, depth + 1, out)?;
-                    if index + 1 != fields.len() {
+                out.push('{');
+                for (i, (key, value)) in fields.iter().enumerate() {
+                    if i > 0 {
                         out.push(',');
                     }
-                    out.push('\n');
+                    newline(out, child);
+                    out.push_str(&serde_json::to_string(key)?);
+                    out.push_str(": ");
+                    write(value, child, out)?;
                 }
-                out.push_str(&"  ".repeat(depth));
+                newline(out, indent);
                 out.push('}');
             }
-            Value::Array(values) => {
+            _ => {
                 let compact = serde_json::to_string(value)?;
-                if depth * 2 + compact.len() <= 110 {
+                let Some(values) = value.as_array().filter(|_| indent + compact.len() > WIDTH)
+                else {
                     out.push_str(&compact);
-                } else {
-                    out.push_str("[\n");
-                    let indent = "  ".repeat(depth + 1);
-                    let mut column = 0;
-                    let mut previous_scalar = false;
-                    for (index, value) in values.iter().enumerate() {
-                        let compact = serde_json::to_string(value)?;
-                        let scalar = !value.is_array() && !value.is_object();
-                        if index == 0 {
-                            out.push_str(&indent);
-                            column = indent.len();
-                        } else {
-                            out.push(',');
-                            if scalar && previous_scalar && column + compact.len() + 2 <= 110 {
-                                out.push(' ');
-                                column += 2;
-                            } else {
-                                out.push('\n');
-                                out.push_str(&indent);
-                                column = indent.len();
-                            }
-                        }
-                        if column + compact.len() <= 110 {
-                            out.push_str(&compact);
-                        } else {
-                            write(value, depth + 1, out)?;
-                        }
-                        column += compact.len();
-                        previous_scalar = scalar;
+                    return Ok(());
+                };
+                out.push('[');
+                let mut column = 0;
+                let mut adjacent = false;
+                for (i, element) in values.iter().enumerate() {
+                    let text = serde_json::to_string(element)?;
+                    let scalar = !element.is_array() && !element.is_object();
+                    if i > 0 {
+                        out.push(',');
                     }
-                    out.push('\n');
-                    out.push_str(&"  ".repeat(depth));
-                    out.push(']');
+                    if scalar && adjacent && column + text.len() + 2 <= WIDTH {
+                        out.push(' ');
+                        column += 2;
+                    } else {
+                        newline(out, child);
+                        column = child;
+                    }
+                    column += text.len();
+                    if column <= WIDTH {
+                        out.push_str(&text);
+                    } else {
+                        write(element, child, out)?;
+                    }
+                    adjacent = scalar;
                 }
+                if values.is_empty() {
+                    out.push('\n');
+                }
+                newline(out, indent);
+                out.push(']');
             }
-            value => out.push_str(&serde_json::to_string(value)?),
         }
         Ok(())
     }

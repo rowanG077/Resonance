@@ -3,7 +3,7 @@ use super::{
     NativeValue, Status, Value, Vm, VmError,
 };
 use crate::{
-    Program,
+    Place, Program,
     authored::{
         BinaryOp, Conversion, SCREEN_KIND, ScreenInterface, ScreenRequest, StateScope, Type,
         UnaryOp, ValueLayout,
@@ -40,67 +40,58 @@ fn check_slots(
     reference: &mut impl FnMut(usize, Type, &NativeValue) -> Execution,
 ) -> Execution {
     use ValueLayout::*;
-    let native_base =
-        native_base.or_else(|| matches!(layout,Scalar(ty) if ty.aggregate()).then_some(0));
+    let native = native_base.is_some() || matches!(layout, Scalar(ty) if ty.aggregate());
     let base = native_base.unwrap_or_default();
-    let mut offset = 0;
-    let mut field = |layout: &ValueLayout, offset: &mut usize| {
-        let end = *offset + layout.slots().ok_or(Fault::CallShape)?;
-        let nested = native_base.map(|base| base + *offset);
-        check_slots(program, &values[*offset..end], layout, nested, reference)?;
-        *offset = end;
-        Ok::<_, Fault>(())
+    // Tags and message IDs own their first slot. A selected payload uses the
+    // same field cursor as records, arrays and function parameters.
+    let tagged = matches!(
+        layout,
+        Variants(_) | Scalar(Type::Enum { .. } | Type::Message)
+    );
+    let mut offset = usize::from(tagged);
+    let mut fields = |layout: &ValueLayout, count: u16| {
+        let width = layout.slots().ok_or(Fault::CallShape)?;
+        if width == 0 {
+            return Ok(());
+        }
+        for _ in 0..count {
+            let start = offset;
+            offset += width;
+            check_slots(
+                program,
+                &values[start..offset],
+                layout,
+                native.then_some(base + start),
+                reference,
+            )?;
+        }
+        Ok(())
     };
-    let fault = match layout {
-        Scalar(crate::stdlib::TEXT) if native_base.is_none() => {
-            return Err(Fault::CallShape);
-        }
+    let padding = match layout {
+        Scalar(crate::stdlib::TEXT) if !native => return Err(Fault::CallShape),
         Managed(_) => return Err(Fault::CallShape),
-        Sequence(fields) => {
-            for member in fields {
-                field(member, &mut offset)?;
-            }
-            return Ok(());
+        Sequence(items) => return items.iter().try_for_each(|item| fields(item, 1)),
+        Scalar(Type::Record { fields: items, .. }) => {
+            return items
+                .iter()
+                .try_for_each(|item| fields(&Scalar(item.ty), 1));
         }
-        Scalar(Type::Record { fields, .. }) => {
-            for member in *fields {
-                field(&Scalar(member.ty), &mut offset)?;
-            }
-            return Ok(());
-        }
-        Array { .. } | Scalar(Type::Array { .. }) => {
-            // Empty elements have no domains to validate, even in nested arrays.
-            if values.is_empty() {
-                return Ok(());
-            }
-            let item = match layout {
-                Array { element, .. } => element.as_ref(),
-                Scalar(Type::Array { element, .. }) => &Scalar(**element),
-                _ => unreachable!(),
-            };
-            let width = item.slots().ok_or(Fault::CallShape)?;
-            for chunk in values.chunks_exact(width) {
-                let nested = native_base.map(|base| base + offset);
-                check_slots(program, chunk, item, nested, reference)?;
-                offset += width;
-            }
-            return Ok(());
-        }
+        // Avoid visiting empty elements of arbitrarily large nested arrays.
+        Array { element, len } => return fields(element, *len),
+        Scalar(Type::Array { element, len }) => return fields(&Scalar(**element), *len),
         Variants(variants) => {
             let tag = values[0].as_scalar().map_err(Fault::ResourceValue)?;
-            offset = 1;
-            field(variants.get(&tag).ok_or(Fault::CallShape)?, &mut offset)?;
+            fields(variants.get(&tag).ok_or(Fault::CallShape)?, 1)?;
             Fault::CallShape
         }
         Scalar(ty @ Type::Enum { variants, .. }) => {
             let tag = values[0].as_scalar().map_err(|_| Fault::Type(*ty))?;
-            let variant = variants
+            let case = variants
                 .iter()
                 .find(|v| v.tag == tag)
                 .ok_or(Fault::Type(*ty))?;
-            offset = 1;
-            for ty in variant.payload {
-                field(&Scalar(*ty), &mut offset)?;
+            for &ty in case.payload {
+                fields(&Scalar(ty), 1)?;
             }
             Fault::Type(*ty)
         }
@@ -111,18 +102,7 @@ fn check_slots(
         Scalar(ty) => {
             let first = values[0].as_scalar().map_err(Fault::ResourceValue)?;
             check_type(program, first, *ty)?;
-            if *ty == Type::Message {
-                offset = 1;
-                if let Some(template) = program
-                    .authored()
-                    .and_then(|module| module.templates.get(&(first as u32)))
-                {
-                    for parameter in &template.parameters {
-                        field(&Scalar(parameter.ty), &mut offset)?;
-                    }
-                }
-                Fault::Type(*ty)
-            } else {
+            if *ty != Type::Message {
                 if matches!(
                     ty,
                     Type::Handle(_) | Type::String | Type::TextReference { .. }
@@ -131,14 +111,20 @@ fn check_slots(
                 }
                 return Ok(());
             }
+            let module = program.authored().ok_or(Fault::CallShape)?;
+            if let Some(template) = module.templates.get(&(first as u32)) {
+                for parameter in &template.parameters {
+                    fields(&Scalar(parameter.ty), 1)?;
+                }
+            }
+            Fault::Type(*ty)
         }
     };
-    // Variants and bounded message substitutions share zero-filled tail slots.
     if values[offset..]
         .iter()
-        .any(|value| value != &NativeValue::Scalar(0))
+        .any(|v| v != &NativeValue::Scalar(0))
     {
-        return Err(fault);
+        return Err(padding);
     }
     if matches!(layout, Scalar(Type::Message)) {
         reference(base, Type::Message, &values[0])?;
@@ -148,15 +134,6 @@ fn check_slots(
 
 impl Vm {
     /// Validate host-supplied flattened arguments before preparation or activation.
-    pub fn validate_arguments(
-        program: &Program,
-        entry: u32,
-        arguments: &[i32],
-    ) -> Result<(), VmError> {
-        Self::validate_values(program, entry, &super::scalar_values(arguments), |_, _| {
-            Ok(())
-        })
-    }
     pub fn validate_values(
         program: &Program,
         entry: u32,
@@ -320,7 +297,42 @@ impl Vm {
         }
     }
 
-    pub(super) fn indexed_slot(&mut self, base: u16, len: u16) -> Execution<u16> {
+    pub(super) fn access(
+        &mut self,
+        host: &mut impl Host,
+        place: Place,
+        base: u16,
+        writing: bool,
+    ) -> Execution {
+        let take = |vm: &mut Self| writing.then(|| vm.pop()).transpose();
+        let (index, value) = match place {
+            Place::Path(path) => return self.access_path(base, path, writing),
+            Place::State | Place::StateAt(_) => {
+                let value = take(self)?.map(Value::into_native).transpose()?;
+                let index = match place {
+                    Place::StateAt(len) => self.indexed_slot(base, len)?,
+                    _ => base,
+                };
+                return self.state_slot(host, index, value);
+            }
+            Place::Local => (self.local(base)?, take(self)?),
+            Place::LocalAt(len) => {
+                // Indexed writes have the value above the index.
+                let value = take(self)?;
+                let slot = self.indexed_slot(base, len)?;
+                (self.local(slot)?, value)
+            }
+        };
+        match value {
+            Some(value) => {
+                self.locals[index] = value;
+                Ok(())
+            }
+            None => self.push(self.locals[index].clone()),
+        }
+    }
+
+    fn indexed_slot(&mut self, base: u16, len: u16) -> Execution<u16> {
         let index = self.pop()?.scalar_number()?;
         if index < 0 || index >= i32::from(len) {
             return Err(Fault::Bounds);
@@ -328,7 +340,7 @@ impl Vm {
         base.checked_add(index as u16).ok_or(Fault::Local)
     }
 
-    pub(super) fn state_slot(
+    fn state_slot(
         &mut self,
         host: &mut impl Host,
         index: u16,
@@ -408,8 +420,23 @@ impl Vm {
             self.arguments.truncate(start);
             return self.push(Value::scalar(handle));
         }
+        let entry = function.entry;
+        let size = function.locals;
+        self.enter_frame(index, size, pc, Some(next), start)?;
+        self.pc = entry;
+        Ok(())
+    }
+
+    pub(super) fn enter_frame(
+        &mut self,
+        index: u16,
+        size: u16,
+        pc: u32,
+        next: Option<u32>,
+        start: usize,
+    ) -> Execution {
         let base = self.locals.len();
-        let end = base + usize::from(function.locals);
+        let end = base + usize::from(size);
         if end > AUTHORED_LOCAL_LIMIT || self.frames.len() >= AUTHORED_CALL_LIMIT {
             return Err(Fault::AuthoredLimit);
         }
@@ -420,10 +447,9 @@ impl Vm {
             local_base: base,
             value_base: self.values.len(),
             argument_base: start,
-            return_pc: Some(next),
+            return_pc: next,
             call_pc: pc,
         });
-        self.pc = function.entry;
         Ok(())
     }
 

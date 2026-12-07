@@ -439,8 +439,7 @@ fn split_reserves_the_second_wager_and_cashes_both_hands_once() {
             Deal => Order::Wait,
             Hit | Again => Order::Cancel,
             Result => {
-                assert_eq!(chips, 800);
-                assert_eq!(table.payout, 400);
+                resonance_content::observe!(chips => 800, table.payout => 400);
                 Order::Advance
             }
             Bet => break,
@@ -448,6 +447,5 @@ fn split_reserves_the_second_wager_and_cashes_both_hands_once() {
         };
         table.step(order, &mut chips, PartyCharacterId::Lloyd, &mut random);
     }
-    assert_eq!(table.phase, Bet);
-    assert_eq!(chips, 1200);
+    resonance_content::observe!(table.phase => Bet, chips => 1200);
 }

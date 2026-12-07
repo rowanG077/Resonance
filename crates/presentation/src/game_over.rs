@@ -6,8 +6,9 @@ use crate::{
     materials::TitleOutput,
     session_screen,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use bevy::{camera::visibility::RenderLayers, prelude::*};
+use resonance_content::requirements;
 use resonance_game::game_over::{Cue, Destination, Screen};
 use std::sync::atomic::Ordering;
 use symphonia_constants::EffectId;
@@ -53,24 +54,17 @@ pub(super) fn install(app: &mut App) -> Result<()> {
 
 /// Called only with battle-warmed surfaces, after its cameras have retired.
 pub(super) fn enter(world: &mut World, art: GameOverArt) -> Result<()> {
-    ensure!(
-        !world.contains_resource::<Active>(),
-        "game-over screen already active"
-    );
-    ensure!(
-        art.ready(world.resource::<Assets<Image>>()),
-        "game-over artwork is not ready"
-    );
-    ensure!(
-        world.contains_resource::<new_game::Session>(),
-        "fatal defeat has no retained caller"
-    );
+    requirements! {
+        "game-over screen already active" => !world.contains_resource::<Active>();
+        "game-over artwork is not ready" => art.ready(world.resource::<Assets<Image>>());
+        "fatal defeat has no retained caller" => world.contains_resource::<new_game::Session>();
+    }
     for entity in art.entities() {
         world.entity_mut(entity).insert(RenderLayers::default());
     }
     set_cameras(world, true);
     TitleOutput::update(&mut world.resource_mut(), |b| *b = Vec4::X);
-    clear_title_input(world);
+    session_screen::reset_input(world);
     world.insert_resource(Active {
         screen: Screen::default(),
         art,
@@ -132,7 +126,7 @@ fn open_load(world: &mut World) -> Result<()> {
     });
     world.insert_resource(overlay);
     world.insert_resource(menu);
-    clear_title_input(world);
+    session_screen::reset_input(world);
     Ok(())
 }
 fn transition(world: &mut World) {
@@ -215,7 +209,7 @@ pub(super) fn retire_defeat(world: &mut World, audio: Option<audio::PlaybackAsse
     }
     world.resource_mut::<super::timing::Ready>().0 = false;
     TitleOutput::update(&mut world.resource_mut(), |b| *b = Vec4::X);
-    clear_title_input(world);
+    session_screen::reset_input(world);
     world.insert_resource(Returning(audio));
 }
 fn finish_return(world: &mut World) {
@@ -225,7 +219,7 @@ fn finish_return(world: &mut World) {
     let Some(Returning(audio)) = world.remove_resource::<Returning>() else {
         return;
     };
-    if let Some(audio) = audio.filter(|a| !a.is_empty()) {
+    if let Some(audio) = audio {
         let (source, control) = audio.session(false);
         world.resource_mut::<audio::MenuSounds>().control = Some(control);
         let source = world.resource_mut::<Assets<audio::GameAudio>>().add(source);
@@ -233,16 +227,6 @@ fn finish_return(world: &mut World) {
     }
 }
 
-fn clear_title_input(world: &mut World) {
-    let held = world.resource::<super::PendingInput>().held;
-    world.insert_resource(super::PendingInput {
-        held,
-        ..Default::default()
-    });
-    world
-        .resource_mut::<super::field_view::Controls>()
-        .clear_actions();
-}
 fn fail(world: &mut World, error: anyhow::Error) {
     let diagnostics = super::diagnostics::policy(world);
     if let Err(error) = diagnostics.report("game-over transition", error) {
@@ -273,12 +257,11 @@ mod tests {
             let diagnostics = resonance_content::diagnostics::Diagnostics::new(paranoid);
             world.insert_resource(crate::diagnostics::Diagnostics(diagnostics.clone()));
             world.init_resource::<Messages<AppExit>>();
-            assert_eq!(
-                audio_result(&mut world, Err(anyhow::anyhow!("missing cue"))),
-                !paranoid
+            resonance_content::observe!(
+                audio_result(&mut world, Err(anyhow::anyhow!("missing cue"))) => !paranoid,
+                diagnostics.has_errors(),
+                world.resource::<Messages<AppExit>>().is_empty() => !paranoid,
             );
-            assert!(diagnostics.has_errors());
-            assert_eq!(world.resource::<Messages<AppExit>>().is_empty(), !paranoid);
         }
     }
 }

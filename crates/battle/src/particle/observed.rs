@@ -1,5 +1,6 @@
 //! Advance an independently observed first frame through ordinary particle motion.
 use super::*;
+use resonance_content::requirements;
 
 /// Test support for checking an observed trajectory without replaying its RNG stream.
 /// The caller must validate the observed birth against its authored declaration.
@@ -13,18 +14,12 @@ impl FixtureParticle {
         origin: [f32; 3],
     ) -> Result<Self> {
         template.validate()?;
-        ensure!(
-            state.finite()
-                && origin.iter().all(|value| value.is_finite())
-                && template.lifetime.is_some()
-                && !template.follow_origin
-                && !template.follow_orientation
-                && template.owner_bone.is_none()
-                && template.follow_bone.is_none()
-                && template.bounce_effect.is_none()
-                && template.floor_effect.is_none()
-                && template.periodic_effect.is_none(),
-            "observed particle requires independent finite motion"
+        requirements!("observed particle requires independent finite motion" =>
+            state.finite(),
+            origin.iter().all(|value| value.is_finite()),
+            template.lifetime.is_some(), !template.follow_origin, !template.follow_orientation,
+            template.owner_bone.is_none(), template.follow_bone.is_none(),
+            template.children().next().is_none()
         );
         let definition = Arc::new(ParticleDefinition {
             member: 0,
@@ -46,14 +41,11 @@ impl FixtureParticle {
     }
 
     pub fn advance(&mut self) -> Result<()> {
-        ensure!(
-            self.0.lifetime.is_some_and(|life| self.0.age < life),
-            "observed particle outlived its declaration"
-        );
-        ensure!(
-            self.0.step(None, None)?.is_none(),
-            "unexpected particle callback"
-        );
+        requirements! {
+            "observed particle outlived its declaration" =>
+                self.0.lifetime.is_some_and(|life| self.0.age < life);
+            "unexpected particle callback" => self.0.step(None, None)?.is_none();
+        }
         Ok(())
     }
 }

@@ -44,7 +44,22 @@ pub fn decode<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_value(decode_value(bytes)?)?)
 }
 
-pub const VERSION: u32 = 160;
+/// Read and bound the input before calling this, so a shared admission never
+/// bypasses dependency capture, cancellation or the reader's own selection.
+pub(crate) fn decode_selected<T: de::DeserializeOwned + Clone + Send + Sync + 'static>(
+    reader: &impl crate::media::Reader,
+    path: &str,
+    bytes: &Arc<[u8]>,
+) -> Result<Arc<T>> {
+    if let Some(namespace) = reader.admissions()
+        && let Some(row) = namespace.index.selected_row::<T>(path, bytes)
+    {
+        return Ok(row);
+    }
+    decode(bytes).map(Arc::new)
+}
+
+pub const VERSION: u32 = 161;
 const ENGLISH: (&str, &str) = ("english", "english");
 /// The game contract, independent of the release used to import its content.
 pub const GAME: &str = "tales-of-symphonia";
@@ -60,16 +75,11 @@ pub struct Descriptor {
 
 impl Descriptor {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.version == VERSION,
-            "unsupported cooked layout {}; expected {VERSION}; recook the original game",
-            self.version
-        );
-        ensure!(
-            self.game == GAME,
-            "unsupported cooked game {}; expected {GAME}",
-            self.game
-        );
+        requirements! {
+            "unsupported cooked layout {}; expected {VERSION}; recook the original game", self.version =>
+                self.version == VERSION;
+            "unsupported cooked game {}; expected {GAME}", self.game => self.game == GAME;
+        }
         Ok(())
     }
 }
@@ -82,40 +92,7 @@ pub struct Mappings(BTreeMap<u32, String>);
 
 impl<'de> Deserialize<'de> for Mappings {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::new(MappingValues::<String>::deserialize(deserializer)?.0).map_err(de::Error::custom)
-    }
-}
-
-/// Canonical decimal IDs shared by typed catalogues.
-#[derive(Serialize)]
-#[serde(transparent)]
-pub(crate) struct MappingValues<T = serde_json::Value>(pub(crate) BTreeMap<u32, T>);
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for MappingValues<T> {
-    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor<T>(std::marker::PhantomData<T>);
-        impl<'de, T: Deserialize<'de>> de::Visitor<'de> for Visitor<T> {
-            type Value = MappingValues<T>;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("an object mapping decimal IDs to resources")
-            }
-            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
-                let mut entries = BTreeMap::new();
-                while let Some((key, target)) = map.next_entry::<String, T>()? {
-                    let id = key.parse::<u32>().map_err(de::Error::custom)?;
-                    if id.to_string() != key {
-                        return Err(de::Error::custom(format!(
-                            "noncanonical mapping ID {key:?}"
-                        )));
-                    }
-                    if entries.insert(id, target).is_some() {
-                        return Err(de::Error::custom(format!("duplicate mapping ID {id}")));
-                    }
-                }
-                Ok(MappingValues(entries))
-            }
-        }
-        deserializer.deserialize_map(Visitor(std::marker::PhantomData))
+        Self::new(symphonia_script::schema::id_table(deserializer)?).map_err(de::Error::custom)
     }
 }
 
@@ -238,42 +215,33 @@ fn ensure_regular(kind: fs::FileType, directory: bool, layer: &str, path: &str) 
 struct IndexedFile {
     layer: Option<usize>,
     overrides: Option<OverrideChain>,
-    /// Only composed files need extra state. Physical files keep a single
-    /// empty pointer, and replacement drops the previous script edits.
-    resolved: Option<Box<Resolved>>,
-}
-
-#[derive(Debug)]
-enum Resolved {
-    Document(metadata::Document),
-    Script(TextEdits),
+    document: Option<Box<metadata::Document>>,
 }
 
 impl IndexedFile {
-    fn document(&self) -> Option<&metadata::Document> {
-        match self.resolved.as_deref()? {
-            Resolved::Document(document) => Some(document),
-            Resolved::Script(_) => None,
+    fn select(
+        &mut self,
+        path: &str,
+        ordinal: usize,
+        layers: &[Layer],
+        edits: &mut HashMap<String, TextEdits>,
+    ) -> Result<()> {
+        // A localized member must agree with the ordinary entry in its own
+        // layer and the previous selection, including a base-language override.
+        if path.contains('#') && (ordinal != 0 || self.layer.is_some()) {
+            layers[ordinal].check_member_kind(path, self.layer.map(|id| &layers[id]))?;
         }
-    }
-
-    fn edits(&self) -> Option<&TextEdits> {
-        match self.resolved.as_deref()? {
-            Resolved::Script(edits) => Some(edits),
-            Resolved::Document(_) => None,
-        }
-    }
-
-    fn select(&mut self, path: &str, ordinal: usize, layers: &[Layer]) {
-        if let Some(previous) = self.layer.replace(ordinal) {
-            // A full script replaces the patched source, including its last edit.
-            let previous = self
-                .edits()
-                .and_then(|e| e.patches.last())
-                .map_or(previous, |p| p.0);
-            self.resolved = None;
+        if let Some(base) = self.layer.replace(ordinal)
+            && base != ordinal
+        {
+            // A whole script replaces its last patch as well as the original input.
+            let previous = edits
+                .remove(path)
+                .and_then(|mut edits| edits.patches.pop())
+                .map_or(base, |(layer, _)| layer);
             self.record_override(path, &layers[previous], &layers[ordinal]);
         }
+        Ok(())
     }
 
     fn record_override(&mut self, path: &str, previous: &Layer, replacement: &Layer) {
@@ -282,14 +250,6 @@ impl IndexedFile {
             previous: previous.name.clone(),
             replacement: replacement.name.clone(),
         });
-    }
-
-    fn open(&self, layers: &[Layer], path: &str) -> Result<Opened> {
-        let layer = &layers[self.layer.context("selected file has no source layer")?];
-        let source = self.edits().map_or(path, |edits| edits.source.as_str());
-        layer
-            .open(source)?
-            .with_context(|| format!("selected content resource disappeared: {source}"))
     }
 }
 
@@ -318,6 +278,8 @@ struct Index {
     audio_languages: Vec<TextLanguage>,
     layers: Vec<Layer>,
     files: BTreeMap<String, IndexedFile>,
+    // Diffs are rare and belong to script paths, never to metadata or media.
+    edits: HashMap<String, TextEdits>,
     directories: HashSet<String>,
     registry: &'static Registry,
     catalogues: BTreeMap<TypeId, Erased>,
@@ -326,7 +288,22 @@ struct Index {
 
 impl Index {
     fn document(&self, path: &str) -> Option<&metadata::Document> {
-        self.files.get(path)?.document()
+        self.files.get(path)?.document.as_deref()
+    }
+
+    fn selected(&self, path: &str, bytes: &Arc<[u8]>) -> Option<&metadata::Document> {
+        self.document(path)
+            .filter(|document| crate::same_bytes(&document.bytes, bytes))
+    }
+
+    fn open_file(&self, path: &str) -> Result<Opened> {
+        let ordinal = self.files[path]
+            .layer
+            .context("selected file has no source layer")?;
+        let source = self.edits.get(path).map_or(path, |edits| &edits.source);
+        self.layers[ordinal]
+            .open(source)?
+            .with_context(|| format!("selected content resource disappeared: {source}"))
     }
 
     /// Both script joins and a language's first table patch can inherit English.
@@ -348,9 +325,8 @@ impl Index {
     fn patch(&mut self, target: &str, ordinal: usize) -> Result<()> {
         let layers = &self.layers;
         let layer = &layers[ordinal];
-        ensure!(
-            target != "overlay.sym" && !target.ends_with(".patch.sym"),
-            "cannot diff an already executed metadata patch: {target}.patch"
+        requirements!("cannot diff an already executed metadata patch: {target}.patch" =>
+            target != "overlay.sym", !target.ends_with(".patch.sym")
         );
         if target.ends_with(".messages") && !self.files.contains_key(target) {
             let english = self
@@ -358,15 +334,17 @@ impl Index {
                 .with_context(|| format!("{}: {target}.patch needs a message table", layer.name))?;
             // Keep only the selection. Reopen the files lazily for each preparation.
             let base = &self.files[english];
-            let edits = base
-                .edits()
+            let edits = self
+                .edits
+                .get(english)
                 .cloned()
                 .unwrap_or_else(|| TextEdits::new(english));
             let inherited = IndexedFile {
                 layer: base.layer,
                 overrides: base.overrides.clone(),
-                resolved: Some(Box::new(Resolved::Script(edits))),
+                document: None,
             };
+            self.edits.insert(target.into(), edits);
             self.files.insert(target.into(), inherited);
         }
         let file = self
@@ -374,12 +352,14 @@ impl Index {
             .get_mut(target)
             .with_context(|| format!("{}: {target}.patch needs an inherited script", layer.name))?;
         let base = file.layer.context("script has no base layer")?;
-        let content = file
-            .resolved
-            .get_or_insert_with(|| Box::new(Resolved::Script(TextEdits::new(target))));
-        let Resolved::Script(edits) = content.as_mut() else {
-            anyhow::bail!("cannot apply a text diff to metadata: {target}");
-        };
+        ensure!(
+            file.document.is_none(),
+            "cannot apply a text diff to metadata: {target}"
+        );
+        let edits = self
+            .edits
+            .entry(target.into())
+            .or_insert_with(|| TextEdits::new(target));
         ensure!(
             base != ordinal || edits.source != target,
             "{} supplies both {target} and {target}.patch",
@@ -411,13 +391,10 @@ impl Index {
                 }
                 Kind::ScriptPatch => paths.push(path),
                 Kind::Resource => {
-                    if ordinal != 0 && path.contains('#') {
-                        self.check_member_kind(&path, &self.layers[ordinal])?;
-                    }
                     // Metadata is selected only when its layer is composed.
                     let file = self.files.entry(path.clone()).or_default();
                     if path == DESCRIPTOR || !path.ends_with(".jsonc") {
-                        file.select(&path, ordinal, &self.layers);
+                        file.select(&path, ordinal, &self.layers, &mut self.edits)?;
                     }
                     if path.ends_with(".sym") || path.ends_with(".jsonc") {
                         paths.push(path);
@@ -441,20 +418,11 @@ impl Index {
         // for a logical resource defined in a lower layer.
         let layer = &self.layers[ordinal];
         for path in layer.media.keys() {
-            let inherited = self
-                .files
-                .get(path)
-                .and_then(|f| f.layer)
-                .with_context(|| format!("{}: missing media owner {path}", layer.name))?;
-            if path.contains('#') {
-                self.check_member_kind(path, layer)?;
-            }
-            if inherited != ordinal {
-                self.files
-                    .get_mut(path)
-                    .unwrap()
-                    .select(path, ordinal, &self.layers);
-            }
+            self.files
+                .get_mut(path)
+                .filter(|file| file.layer.is_some())
+                .with_context(|| format!("{}: missing media owner {path}", layer.name))?
+                .select(path, ordinal, &self.layers, &mut self.edits)?;
         }
         Ok(paths)
     }
@@ -482,7 +450,6 @@ impl fmt::Debug for Index {
 #[derive(Clone)]
 struct Inputs {
     descriptor: Descriptor,
-    layers: Vec<Layer>,
     choices: selection::Choices,
     inventories: Vec<selection::Inventory>,
 }
@@ -517,28 +484,22 @@ impl Inputs {
         let mut layers = vec![base];
         for layer in mods {
             let name = &layer.name;
-            let source = &layer.source;
-            ensure!(
-                !name.trim().is_empty()
-                    && !name.chars().any(char::is_control)
-                    && names.insert(name.clone()),
-                "invalid or duplicate mod name {name:?}"
-            );
-            ensure!(
-                roots.insert(source.origin()),
-                "content layer is enabled twice: {}",
-                source.origin()
-            );
+            let origin = layer.source.origin();
+            requirements! {
+                "invalid or duplicate mod name {name:?}" =>
+                    !name.trim().is_empty(), !name.chars().any(char::is_control),
+                    names.insert(name.clone());
+                "content layer is enabled twice: {}", layer.source.origin() => roots.insert(origin);
+            }
             layers.push(layer);
         }
         let mut choices = selection::Choices::default();
         let inventories = layers
-            .iter_mut()
+            .into_iter()
             .map(|layer| choices.scan(layer))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
             descriptor,
-            layers,
             choices,
             inventories,
         })
@@ -548,20 +509,21 @@ impl Inputs {
         let (registry, root) = crate::resources::registry()?;
         let (language, audio_language) = self.choices.select(languages.unwrap_or(ENGLISH));
         if languages.is_some() {
-            for (layer, inventory) in self.layers.iter_mut().zip(&self.inventories) {
-                inventory.localize(layer, &language, &audio_language)?;
+            for inventory in &mut self.inventories {
+                inventory.localize(&language, &audio_language)?;
             }
         }
         let mut index = Index {
             descriptor: self.descriptor,
             language,
             audio_language,
-            layers: self.layers,
+            layers: Vec::with_capacity(self.inventories.len()),
             registry,
             languages: Vec::new(),
             audio_languages: Vec::new(),
             files: BTreeMap::new(),
             directories: HashSet::new(),
+            edits: HashMap::new(),
             catalogues: BTreeMap::new(),
             writers: BTreeMap::new(),
         };
@@ -637,15 +599,19 @@ impl Library {
     }
 
     pub(crate) fn admitted_metadata(&self, path: &str, bytes: &Arc<[u8]>) -> bool {
-        self.index
-            .document(path)
-            .is_some_and(|document| crate::same_bytes(&document.bytes, bytes))
+        self.index.selected(path, bytes).is_some()
             || path == DESCRIPTOR
                 && serde_json::to_vec_pretty(self.descriptor())
                     .is_ok_and(|selected| selected.as_slice() == bytes.as_ref())
     }
     pub fn catalogue<T: Resource>(&self) -> Result<&Catalogue<T>> {
         self.index.catalogue()
+    }
+
+    /// Look up the admitted row without capturing the underlying file.
+    /// Use Snapshot::resource when the selection must travel with the scene.
+    pub fn entry<T: Resource>(&self, key: &Key<T>) -> Result<&T> {
+        self.catalogue::<T>()?.get(key)
     }
 
     pub(crate) fn optional_document<T: Send + Sync + 'static>(
@@ -692,11 +658,8 @@ impl Library {
             .with_context(|| format!("unadmitted metadata document {document}"))?;
         self.catalogue::<T>()?;
         selected
-            .references
-            .get(T::FAMILY)
-            .into_iter()
-            .flat_map(|keys| keys.keys())
-            .map(|key| Key::new(key.clone()))
+            .resources(T::FAMILY)
+            .map(|(key, _)| Key::new(key))
             .collect()
     }
 
@@ -709,11 +672,11 @@ impl Library {
     ) -> Vec<&str> {
         self.index
             .document(document)
-            .and_then(|selected| selected.references.get(T::FAMILY)?.get(key.as_str()))
             .into_iter()
-            .flatten()
-            .map(String::as_str)
-            .filter(|property| property.starts_with(prefix))
+            .flat_map(|doc| doc.resources(T::FAMILY))
+            .filter_map(|(name, property)| {
+                (name == key.as_str() && property.starts_with(prefix)).then_some(property)
+            })
             .collect()
     }
 
@@ -957,7 +920,7 @@ impl Snapshot {
     }
     pub fn resource<T: Resource>(&mut self, key: &Key<T>) -> Result<&T> {
         self.read(&key.entry_path(), JSON_LIMIT)?;
-        self.catalogue::<T>()?.get(key)
+        self.library.entry(key)
     }
 
     pub fn capture_resource<T: Resource + Clone>(&mut self, key: &Key<T>) -> Result<T> {
@@ -968,16 +931,13 @@ impl Snapshot {
     /// preparation. Output Files own only those bytes, never this scene owner.
     pub fn reuse(&mut self, files: Arc<crate::prepared::Files>) -> Result<()> {
         // Views resolve first reads through their shared source alone.
-        ensure!(
-            self.source.is_none(),
-            "reused inputs must be chosen before a capture is shared"
-        );
-        ensure!(
-            files
-                .library()
-                .is_some_and(|library| self.uses_library(library)),
-            "reused inputs belong to a different content namespace"
-        );
+        requirements! {
+            "reused inputs must be chosen before a capture is shared" => self.source.is_none();
+            "reused inputs belong to a different content namespace" =>
+                files
+                    .library()
+                    .is_some_and(|library| self.uses_library(library));
+        }
         self.reused = Some(files);
         Ok(())
     }
@@ -1087,7 +1047,7 @@ impl Snapshot {
         if self.source.is_some() {
             let local = match request {
                 Request::Bytes { .. } => {
-                    self.captured.bytes.contains_key(path) || self.missing.contains(path)
+                    self.captured.local.bytes.contains_key(path) || self.missing.contains(path)
                 }
                 Request::Stream => self.streams.contains_key(path),
                 Request::Pin => false,
@@ -1106,9 +1066,8 @@ impl Snapshot {
                     return Ok(None);
                 }
                 let check = |bytes: &Arc<[u8]>| -> Result<_> {
-                    ensure!(
-                        bytes.len() <= limit,
-                        "content resource exceeds {limit} bytes: {path}"
+                    requirements!("content resource exceeds {limit} bytes: {path}" =>
+                        bytes.len() <= limit
                     );
                     Ok(Some(bytes.clone()))
                 };
@@ -1171,24 +1130,13 @@ impl Snapshot {
 
     /// Explicit metadata references can also point to ordinary files.
     /// Use the admitted value only when it belongs to the selected bytes and type.
-    pub(crate) fn selected_json<T: de::DeserializeOwned + Send + Sync + 'static>(
+    pub(crate) fn selected_json<T: de::DeserializeOwned + Clone + Send + Sync + 'static>(
         &mut self,
         path: &str,
         limit: usize,
     ) -> Result<Arc<T>> {
         let bytes = self.read(path, limit)?;
-        if let Some(document) = self.library.index.document(path)
-            && crate::same_bytes(&document.bytes, &bytes)
-            && let Some(value) = document
-                .typed
-                .as_ref()
-                .and_then(|value| value.clone().downcast::<T>().ok())
-        {
-            return Ok(value);
-        }
-        decode(&bytes)
-            .map(Arc::new)
-            .with_context(|| format!("decode content {path}"))
+        decode_selected(self, path, &bytes).with_context(|| format!("decode content {path}"))
     }
 
     pub fn json<T: de::DeserializeOwned>(&mut self, path: &str, limit: usize) -> Result<T> {
@@ -1196,13 +1144,10 @@ impl Snapshot {
     }
 
     pub fn field(&mut self, id: u32) -> Result<String> {
-        let key = self
-            .library
-            .native_key::<crate::field::document::Definition>(id)?;
-        self.library.resource_entry(
-            <crate::field::document::Definition as Resource>::FAMILY,
-            key.as_str(),
-        )
+        use crate::field::document::Definition;
+        let key = self.library.native_key::<Definition>(id)?;
+        self.library
+            .resource_entry(Definition::FAMILY, key.as_str())
     }
 
     pub fn movie(&mut self, id: u32) -> Result<String> {
@@ -1273,8 +1218,7 @@ impl Index {
         language: &str,
         limit: usize,
     ) -> Result<Script<'_>> {
-        let selected = &self.files[path];
-        let mut bytes = selected.open(&self.layers, path)?.read(limit)?;
+        let mut bytes = self.open_file(path)?.read(limit)?;
         let mut messages = None;
         if let Some(stem) = path.strip_suffix(".sym")
             && let Some(separator) = symphonia_script_compiler::message_separator(&bytes)
@@ -1290,7 +1234,7 @@ impl Index {
                 .into();
             messages = Some((name, table));
         }
-        if let Some(edits) = selected.edits() {
+        if let Some(edits) = self.edits.get(path) {
             for (ordinal, target) in &edits.patches {
                 bytes = apply_text_patch(&self.layers[*ordinal], target, &bytes, limit)?;
             }
@@ -1305,7 +1249,7 @@ impl Index {
         limit: usize,
     ) -> Result<(Opened, Option<&OverrideChain>)> {
         if !script_input(path) {
-            return Ok((self.files[path].open(&self.layers, path)?, None));
+            return Ok((self.open_file(path)?, None));
         }
         // Release the map before waiting for a single table or doing I/O.
         // Only a script can request another file here, never a table.
@@ -1354,9 +1298,8 @@ impl Library {
         use symphonia_script_compiler::message_separator;
 
         let index = &self.index;
-        let selected = &index.files[path];
-        if selected.edits().is_none() {
-            return selected.open(&index.layers, path)?.read(JSON_LIMIT);
+        if !index.edits.contains_key(path) {
+            return index.open_file(path)?.read(JSON_LIMIT);
         }
         let Script { bytes, messages } =
             index.read_script(&Default::default(), path, &index.language, JSON_LIMIT)?;
@@ -1396,10 +1339,7 @@ fn apply_text_patch(layer: &Layer, path: &str, base: &[u8], limit: usize) -> Res
         ensure!(!diff.hunks().is_empty(), "empty script patch");
         let base = std::str::from_utf8(base)?.replace("\r\n", "\n");
         let result = diffy::apply(&base, &diff)?;
-        ensure!(
-            result.len() <= limit,
-            "patched script exceeds {limit} bytes"
-        );
+        requirements!("patched script exceeds {limit} bytes" => result.len() <= limit);
         Ok(result.into_bytes().into())
     };
     apply().with_context(|| format!("{}: applying {patch} to {path}", layer.name))

@@ -1,5 +1,5 @@
 //! Authored placement and presentation for the shared team-attack sequence.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 #[symphonia_script::asset(strict, PartialEq)]
 pub struct Host {
@@ -36,32 +36,26 @@ impl Host {
 
     pub fn validate(&self) -> Result<()> {
         let prelude = &self.prelude;
-        ensure!(
-            self.placement.iter().all(Self::valid_direction),
-            "invalid Unison host placement"
-        );
-        ensure!(
-            prelude
-                .camera_eye
-                .iter()
-                .chain(&prelude.camera_target)
-                .chain([
-                    &self.minimum_distance,
-                    &self.short_weapon_penalty,
-                    &self.restore_height,
-                    &self.windup_rate,
-                    &prelude.first_x,
-                    &prelude.spacing,
-                ])
-                .all(|value| value.is_finite())
-                && self.minimum_distance > 0.
-                && self.short_weapon_penalty >= 0.
-                && self.restore_height >= 0.
-                && self.windup_rate > 0.
-                && prelude.spacing != 0.
-                && prelude.camera_eye != prelude.camera_target,
-            "invalid Unison host metadata"
-        );
+        requirements! {
+            "invalid Unison host placement" => self.placement.iter().all(Self::valid_direction);
+            "invalid Unison host metadata" =>
+                prelude
+                    .camera_eye
+                    .iter()
+                    .chain(&prelude.camera_target)
+                    .chain([
+                        &self.minimum_distance,
+                        &self.short_weapon_penalty,
+                        &self.restore_height,
+                        &self.windup_rate,
+                        &prelude.first_x,
+                        &prelude.spacing,
+                    ])
+                    .all(|value| value.is_finite()),
+                self.minimum_distance > 0., self.short_weapon_penalty >= 0.,
+                self.restore_height >= 0., self.windup_rate > 0.,
+                prelude.spacing != 0., prelude.camera_eye != prelude.camera_target;
+        }
         Ok(())
     }
 }

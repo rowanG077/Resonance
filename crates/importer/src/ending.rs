@@ -46,9 +46,8 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
             match character {
                 '@' => match chars.next().context("truncated credits control")? {
                     'c' => {
-                        ensure!(
-                            literal.is_empty() && !centered,
-                            "misplaced credits alignment"
+                        requirements!("misplaced credits alignment" =>
+                            literal.is_empty(), !centered
                         );
                         centered = true;
                     }
@@ -61,9 +60,8 @@ fn compile(text: &str, pictures: &[UiTexture]) -> Result<(Vec<Block>, i32)> {
                         literal.extend(std::iter::repeat_n('\t', pixels));
                     }
                     'f' => {
-                        ensure!(
-                            literal.is_empty() && chars.peek().is_none(),
-                            "misplaced credits page gap"
+                        requirements!("misplaced credits page gap" =>
+                            literal.is_empty(), chars.peek().is_none()
                         );
                         spacing = Some(PAGE_HEIGHT);
                     }
@@ -143,11 +141,9 @@ fn legacy_music(source: &Source, library: &Path, image: &PeImage) -> Result<bool
         .iter()
         .find(|&row| half(row, 0).ok() == Some(42156))
         .context("missing legacy ending music declaration")?;
-    let name = image.text(word(row, 4)?)?;
-    ensure!(
+    native!(name = image.text(word(row, 4)?)? =>
         half(row, 2)? == 4 && name.eq_ignore_ascii_case("tos_ending.adx"),
-        "ending music declaration changed"
-    );
+        "ending music declaration changed");
     let raw = source.root.join(audio_streams::RAW).join(name);
     let bytes = if source.contains(name)? {
         Some(source.require(name)?)
@@ -164,11 +160,10 @@ fn legacy_music(source: &Source, library: &Path, image: &PeImage) -> Result<bool
         .iter()
         .map(|(id, key)| (id, key.clone()))
         .collect::<BTreeMap<_, _>>();
-    ensure!(
+    requirements!("ending music already has a different owner" =>
         mappings
             .insert(42156, key.clone())
-            .is_none_or(|previous| previous == key),
-        "ending music already has a different owner"
+            .is_none_or(|previous| previous == key)
     );
     audio_streams::music(library, &key, &bytes)?;
     library.save(path, &NativeBindings::new(mappings)?)?;
@@ -210,8 +205,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let fin = source.package(artwork(51)?)?;
     let names = ["f", "i", "n", "dot"];
     ensure!(fin.len() == names.len(), "ending FIN image bank changed");
-    let mut letters = Vec::new();
-    for (index, name) in names.into_iter().enumerate() {
+    let letters = read_rows(names.into_iter().enumerate(), |(index, name)| {
         let texture = ui_images::cook(
             source,
             library,
@@ -219,25 +213,24 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             &format!("ui/ending/fin-{name}.ktx2"),
             false,
         )?;
-        letters.push(field_overlays::image(
+        Ok(field_overlays::image(
             texture.path,
             [texture.width, texture.height],
-        ));
-    }
+        ))
+    })?;
     library.save("ui/ending/fin.jsonc", &letters)?;
     let bytes = source.require(image.text(0x87417c)?)?;
     let text = Bank::parse(&bytes)?.plain(1, encoding_rs::SHIFT_JIS)?;
     let artwork = source.package(image.text(0x874110)?)?;
-    let mut pictures = Vec::new();
-    for index in 0..artwork.len() {
-        pictures.push(ui_images::cook(
+    let pictures = read_rows(0..artwork.len(), |index| {
+        ui_images::cook(
             source,
             library,
             artwork.name(index, "missing credits image")?,
             &format!("ui/credits/picture-{index:02}.ktx2"),
             false,
-        )?);
-    }
+        )
+    })?;
     let (blocks, height_pixels) = compile(&text, &pictures)?;
     let movie = image
         .text(0x874188)?

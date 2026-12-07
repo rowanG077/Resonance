@@ -19,25 +19,14 @@ const LAYERS: [usize; 4] = [0, 10, 12, 2];
 /// Steam's draw groups order overlapping translucent surfaces such as the sky and clouds.
 fn scenery_materials(part: &mut ScenePart, native: &model::Model) -> Result<()> {
     native.order_by_group(part);
-    for (mesh, material) in native
-        .meshes
-        .iter()
-        .filter(|mesh| !mesh.indices.is_empty())
-        .zip(&mut part.materials)
-    {
-        let slot = usize::from(mesh.material);
-        let record = &native.materials.records[slot];
+    for ((mesh, record), material) in native.draws().zip(&mut part.materials) {
         material.alpha_cutoff = record.alpha_cutoff()?;
         let vertex_alpha = |value: f32| value * record.opacity;
         let vertex_blend = mesh.colors.iter().any(|color| vertex_alpha(color[3]) < 1.);
         material.blend = material.additive
             || vertex_blend
             || material.multiply.is_some()
-            || record.draw_textures(mesh).any(|texture| {
-                native.materials.textures[texture].alpha[..255]
-                    .iter()
-                    .any(|&present| present)
-            });
+            || native.uses_alpha(mesh, record);
     }
     Ok(())
 }
@@ -52,7 +41,7 @@ fn unbound_geometry(
 ) -> Result<UnboundGeometry> {
     let member = package.name(16, "missing caller-textured geometry")?;
     let bank;
-    let descriptor = if member.to_ascii_lowercase().ends_with(".pac") {
+    let descriptor = if extension(member, "pac") {
         bank = source.package(member)?;
         for slot in 1..bank.len() {
             ensure!(
@@ -65,28 +54,22 @@ fn unbound_geometry(
         member
     };
     let owner = format!("{root}/models/caller-textured");
-    let (part, model, _) = model::cook(source, library, descriptor, &owner, "body")?;
+    let (part, model, _) = source.model(library, &owner).cook(descriptor, "body")?;
     ensure!(
         part.textures.is_empty(),
         "caller-textured model {descriptor} owns textures"
     );
-    let draws = model
-        .meshes
-        .iter()
-        .filter(|mesh| !mesh.indices.is_empty())
-        .enumerate()
-        .map(|(index, mesh)| Draw {
-            mesh: Some(index),
-            node: mesh
-                .node
-                .map(|node| part.bone_names[usize::from(node)].clone()),
-            model_node: mesh.node.map(usize::from),
-            draw_order: part.materials[index].draw_order,
-            preview_blend: part.materials[index].blend,
-            recipe: MaterialRecipe::Inherit,
-            textures: Vec::new(),
-        })
-        .collect();
+    let draws = map_rows(model.draws().enumerate(), |(index, (mesh, _))| Draw {
+        mesh: Some(index),
+        node: mesh
+            .node
+            .map(|node| part.bone_names[usize::from(node)].clone()),
+        model_node: mesh.node.map(usize::from),
+        draw_order: part.materials[index].draw_order,
+        preview_blend: part.materials[index].blend,
+        recipe: MaterialRecipe::Inherit,
+        textures: Vec::new(),
+    });
     let scene = physical_scene::Scene {
         mesh: part.mesh,
         bone_names: part.bone_names,
@@ -102,134 +85,160 @@ fn unbound_geometry(
     })
 }
 
-pub(crate) fn cook(source: &Source, library: &Path, fields: &[Field]) -> Result<()> {
-    for field in fields {
-        let id = field.id;
-        let root = field.key.as_str();
-        eprintln!("  Field scenery: {root} ({id})");
-        let bytes = field_directory::archive(source, id)?;
-        let package = Package::parse(bytes.as_ref())?;
-        let (update, draw) = field_directory::callbacks(&source.executable, id)?;
-        let mut parts = Vec::new();
-        for section in LAYERS {
-            let Some(descriptor) = package.reference(section)? else {
-                continue;
-            };
-            if !source.contains(descriptor)? {
-                eprintln!("    Source scenery is absent: {descriptor}");
-                continue;
-            }
-            let label = format!("part-{}", parts.len());
-            let (mut part, model, skeleton) =
-                model::cook(source, library, descriptor, root, &label).with_context(|| {
-                    format!("field {id} scenery section {section} ({descriptor})")
-                })?;
-            scenery_materials(&mut part, &model)?;
-            if let Some(name) = package.reference(section + 1)? {
-                let animation = Animation::read(&source.require(name)?)?;
-                // Sample only the channels that match this layer's rig.
-                // Empty reset clips still apply, unlike curves for a different rig.
-                if animation.binding(&model.rig) != crate::animation::Binding::Unmatched {
-                    let bytes = animation
-                        .bind(&model.rig, &skeleton)?
-                        .encode(&skeleton)
-                        .with_context(|| format!("field {id} scenery motion {name}"))?;
-                    let path = format!("{root}/animations/{label}-motion-0.glb");
-                    library.save_bytes(&path, &bytes)?;
-                    part.clips.push(output::clip(path, 0, None));
-                    part.autoplay = true;
-                }
-            }
-            part.resource = section as u16;
-            let stage = DrawStage::scenery(section as u16).context("unknown field layer")?;
-            for material in &mut part.materials {
-                material.draw_order += stage.offset();
-                material.depth_write = section != 2;
-            }
-            parts.push(part);
-        }
-        // These maps share the daytime sky that Steam keeps at Altessa's house.
-        let panorama = match package.reference(15)? {
-            _ if matches!(id, 29..=31 | 142 | 353 | 377 | 416 | 418 | 519..=521) => {
-                Some("fields/altessas-house-0138/textures/panorama.ktx2".to_owned())
-            }
-            Some(name) => match source.read(name)? {
-                Some(bytes) => {
-                    let descriptor = texture::Descriptor::read(&bytes)?;
-                    let image = descriptor.decode(&source.require(&descriptor.payload)?)?;
-                    let path = format!("{root}/textures/panorama.ktx2");
-                    library.save_bytes(&path, &image.ktx2()?)?;
-                    Some(path)
-                }
-                None => {
-                    eprintln!("    Source panorama is absent: {name}");
-                    None
-                }
-            },
-            None => None,
+/// Keep the same native rig and cooked skeleton until all event motions
+/// are bound. The scene document is written once, after those selections.
+pub(crate) struct Scenery {
+    pub scene: Scene,
+    pub rigs: BTreeMap<u16, (String, model::Rig, resonance_content::animation::Skeleton)>,
+}
+
+pub(crate) fn cook(
+    models: &crate::field_models::Models,
+    field: &Field,
+    package: &Package<'_>,
+    local: &mut BTreeMap<u32, String>,
+) -> Result<Scenery> {
+    let (source, library) = (models.source, models.library);
+    let (id, root) = (field.id, field.key.as_str());
+    let mut rigs = BTreeMap::new();
+    let (update, draw) = field_directory::callbacks(&source.executable, id)?;
+    let mut parts = Vec::new();
+    for section in LAYERS {
+        let Some(descriptor) = package.reference(section)? else {
+            continue;
         };
-        let mut cameras = Vec::new();
-        for entry in package.references(16) {
-            let (slot, name) = entry?;
-            if name.to_ascii_lowercase().ends_with(".cam") {
-                cameras.push((slot, name));
+        if !source.contains(descriptor)? {
+            eprintln!("    Source scenery is absent: {descriptor}");
+            continue;
+        }
+        let label = format!("part-{}", parts.len());
+        let (mut part, model, skeleton) = source
+            .model(library, root)
+            .cook(descriptor, &label)
+            .with_context(|| format!("field {id} scenery section {section} ({descriptor})"))?;
+        scenery_materials(&mut part, &model)?;
+        if let Some(name) = package.reference(section + 1)? {
+            let animation = Animation::read(&source.require(name)?)?;
+            // Sample only the channels that match this layer's rig.
+            // Empty reset clips still apply, unlike curves for a different rig.
+            if animation.binding(&model.rig) != crate::animation::Binding::Unmatched {
+                let bytes = animation
+                    .bind(&model.rig, &skeleton)?
+                    .encode(&skeleton)
+                    .with_context(|| format!("field {id} scenery motion {name}"))?;
+                let path = format!("{root}/animations/{label}-motion-0.glb");
+                library.save_bytes(&path, &bytes)?;
+                part.clips.push(output::clip(path, 0, None));
+                part.autoplay = true;
             }
         }
-        let mut camera_tracks = BTreeMap::new();
-        for (ordinal, &(slot, name)) in cameras.iter().enumerate() {
-            let Some(bytes) = source.read(name)? else {
-                eprintln!("    Source camera is absent: {name}");
-                continue;
-            };
-            let bytes = camera(&bytes).with_context(|| format!("field {id} camera {name}"))?;
-            let path = if cameras.len() == 1 {
-                format!("{root}/camera.glb")
-            } else {
-                format!("{root}/camera-{}.glb", ordinal + 1)
-            };
-            library.save_bytes(&path, &bytes)?;
-            camera_tracks.insert(LOCAL_MODEL_RESOURCES.start + (slot - 16) as u32, path);
+        part.resource = section as u16;
+        let stage = DrawStage::scenery(section as u16).context("unknown field layer")?;
+        for material in &mut part.materials {
+            material.draw_order += stage.offset();
+            material.depth_write = section != 2;
         }
-        let mut unbound = Vec::new();
-        if caller_textured_model(id, 16) {
-            unbound.push(unbound_geometry(source, library, &package, root)?);
-        }
-        let mut scene = Scene {
-            parts,
-            panorama,
-            camera_tracks,
-            unbound_geometry: unbound,
-            effects: settings::PATH.into(),
-            environment: environment::environment(&source.executable, id, update, draw)
-                .with_context(|| format!("field {id} atmosphere"))?,
-            texture_animations: controllers::read(&source.executable, id, update)
-                .with_context(|| format!("field {id} texture animations"))?,
-            overlays: field_overlays::cook(source, library, &package, field)?,
-            water: None,
-            contact_shadow: None,
-            toon_ramp: None,
-            blink: None,
-            particles: None,
-            save_point: None,
-        };
-        crate::corrections::scenery::apply(source, library, id, &package, &mut scene)?;
-        output::json(&library.join(root).join("scene.jsonc"), &scene)?;
+        rigs.insert(
+            part.resource,
+            (descriptor.to_ascii_lowercase(), model.rig, skeleton),
+        );
+        parts.push(part);
     }
-    Ok(())
+    // These maps share the daytime sky that Steam keeps at Altessa's house.
+    let panorama = match package.reference(15)? {
+        _ if matches!(id, 29..=31 | 142 | 353 | 377 | 416 | 418 | 519..=521) => {
+            Some("fields/altessas-house-0138/textures/panorama.ktx2".to_owned())
+        }
+        Some(name) => match source.read(name)? {
+            Some(bytes) => {
+                let descriptor = texture::Descriptor::read(&bytes)?;
+                let image = descriptor.decode(&source.require(&descriptor.payload)?)?;
+                let path = format!("{root}/textures/panorama.ktx2");
+                library.save_bytes(&path, &image.ktx2()?)?;
+                Some(path)
+            }
+            None => {
+                eprintln!("    Source panorama is absent: {name}");
+                None
+            }
+        },
+        None => None,
+    };
+    let mut extras = field_overlays::extras(source, package)?;
+    local.append(&mut extras.actors);
+    let mut camera_tracks = BTreeMap::new();
+    for (ordinal, &(selector, name)) in extras.cameras.iter().enumerate() {
+        let Some(bytes) = source.read(name)? else {
+            eprintln!("    Source camera is absent: {name}");
+            continue;
+        };
+        let bytes = camera(&bytes).with_context(|| format!("field {id} camera {name}"))?;
+        let path = if extras.cameras.len() == 1 {
+            format!("{root}/camera.glb")
+        } else {
+            format!("{root}/camera-{}.glb", ordinal + 1)
+        };
+        library.save_bytes(&path, &bytes)?;
+        camera_tracks.insert(selector, path);
+    }
+    let mut unbound = Vec::new();
+    if matches!(id, 125 | 499) {
+        unbound.push(unbound_geometry(source, library, package, root)?);
+    }
+    let mut scene = Scene {
+        parts,
+        panorama,
+        camera_tracks,
+        unbound_geometry: unbound,
+        effects: settings::PATH.into(),
+        environment: environment::environment(&source.executable, id, update, draw)
+            .with_context(|| format!("field {id} atmosphere"))?,
+        texture_animations: controllers::read(&source.executable, id, update)
+            .with_context(|| format!("field {id} texture animations"))?,
+        overlays: field_overlays::cook(models, field, extras)?,
+        water: None,
+        contact_shadow: None,
+        toon_ramp: None,
+        blink: None,
+        particles: None,
+        save_point: None,
+    };
+    crate::corrections::scenery::apply(source, library, id, package, &mut scene)?;
+    Ok(Scenery { scene, rigs })
 }
 
 pub(crate) fn camera(bytes: &[u8]) -> Result<Vec<u8>> {
-    ensure!(
-        bytes.starts_with(b"CAMM") && bytes.len().is_multiple_of(4),
-        "unsupported field camera"
+    requirements!("unsupported field camera" =>
+        bytes.starts_with(b"CAMM"), bytes.len().is_multiple_of(4)
     );
-    let mut bytes = bytes.to_vec();
-    // CAMM's payload consists of 32-bit scalar fields. Reuse the GC converter
-    // after changing numeric storage; its output already has the common clock.
-    for word in bytes.chunks_exact_mut(4).skip(1) {
-        word.reverse();
-    }
-    crate::world_cinematics::camera(&bytes)
+    use resonance_content::{CameraKey, camera_motion::CameraMotion};
+    // Both scene types use the same pairs of position and target key arrays.
+    let scalar = |at| {
+        le::chunk(bytes, at)
+            .copied()
+            .map(u32::from_le_bytes)
+            .context("truncated executable word")
+    };
+    let count = scalar(8)? as usize;
+    let target = scalar(4)? as usize + 12;
+    ensure!(
+        (2..=10_000).contains(&count),
+        "invalid cinematic camera key count"
+    );
+    let value = |at| scalar(at).map(f32::from_bits);
+    let keys = read_rows(0..count, |index| {
+        let position = 12 + index * 36;
+        let aim = target + index * 20;
+        native!(time = value(position)? => time == value(aim)?,
+            "camera position and target times differ");
+        Ok(CameraKey {
+            time,
+            position: read_array(|i| value(position + 4 + 4 * i))?,
+            target: read_array(|i| value(aim + 4 + 4 * i))?,
+            orientation: read_array(|i| value(position + 16 + 4 * i))?,
+        })
+    })?;
+    CameraMotion::from_keys(&keys)?.encode()
 }
 
 /// Attach the shared exit approach and swing to an indexed scenery hinge.
@@ -261,15 +270,9 @@ pub fn annotate_door(node: &mut Value) -> Result<()> {
             .replace('e', ".")
             .parse::<f32>()
     })?;
-    ensure!(
-        width.is_finite() && width.abs() <= 2000.,
-        "invalid door width"
-    );
-    let pull = name.contains("_PULL");
-    ensure!(
-        pull != name.contains("_PUSH"),
-        "door lacks push/pull direction"
-    );
+    requirements!("invalid door width" => width.is_finite(), width.abs() <= 2000.);
+    native!(pull = name.contains("_PULL") =>
+        pull != name.contains("_PUSH"), "door lacks push/pull direction");
     let distance = if pull && width < 0. {
         -45.287_f32
     } else {
@@ -282,12 +285,6 @@ pub fn annotate_door(node: &mut Value) -> Result<()> {
     node["extras"]["door_action"] = json!(if pull { "pull" } else { "push" });
     node["extras"]["door_angle_degrees"] = json!(angle);
     Ok(())
-}
-
-/// These resources receive images from their native effect callers. The GPL
-/// stores geometry; its texture input is supplied by the caller's draw contract.
-pub fn caller_textured_model(id: u32, section: usize) -> bool {
-    section == 16 && matches!(id, 125 | 499)
 }
 
 pub fn global_overlay_path(id: u32) -> Option<&'static str> {

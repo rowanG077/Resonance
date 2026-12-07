@@ -54,10 +54,14 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
         member.compound_ex_skills.clear();
         member.hp = 1;
         member.tp = 0;
-        let prepared_owner =
-            prepare_party_fixture(files, &fixture.menus, &party, vec![party_setup(1)])
-                .with_context(|| format!("prepare {name} normal timing owner"))?
-                .remove(0);
+        let prepared_owner = prepare_party_fixture(
+            files,
+            &fixture.session,
+            &party,
+            vec![PartySetup::stationary(1)],
+        )
+        .with_context(|| format!("prepare {name} normal timing owner"))?
+        .remove(0);
         let (mut owner, model) = (prepared_owner.actor, prepared_owner.model.unwrap());
         owner.hp = owner.equipment.max_hp;
         owner.movement.direction = [0., 0., 1.];
@@ -89,7 +93,7 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
                 let continuation = control.normals[selection].continuation;
                 playable.extend(continuation.fallback.map(|attack| attack as usize));
                 playable.extend(
-                    (0..bindings.len()).filter(|&i| continuation.directions & (1 << i) != 0),
+                    (0..control.normals.len()).filter(|&i| continuation.directions & (1 << i) != 0),
                 );
             }
             if previous == playable {
@@ -117,7 +121,7 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
                     ),
                     (target, Default::default()),
                 ],
-                bindings.to_vec().into(),
+                bindings.clone(),
                 0,
             )
             .with_context(|| format!("prepare {name} normal timing actions"))
@@ -150,11 +154,12 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
             let (mut voiced, mut sounded, mut recovered, mut completed) =
                 (false, false, false, false);
             let (mut effect, mut hit) = (false, false);
-            let opening_clip = match &bindings[selection].execution {
+            let key = control.normals[selection].action;
+            let opening_clip = match &bindings[key].execution {
                 resonance_battle::ActionExecution::Attack(attack) => {
                     attack.events.iter().find_map(|(_, event)| {
                         if let resonance_battle::AttackEvent::Pose(pose) = event {
-                            Some(pose.motion.clip)
+                            Some(pose.clip.clip)
                         } else {
                             None
                         }
@@ -164,7 +169,7 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
             };
             let mut first_card_pose = None;
             let mut card_changes = Vec::new();
-            let mut input = request(ids[0], ActionKey(selection), ids[1]);
+            let mut input = request(ids[0], key, ids[1]);
             for update in 0..180 {
                 let frame = step_and_animate(&mut active, std::mem::take(&mut input), true)?;
                 for cue in &frame.cues {

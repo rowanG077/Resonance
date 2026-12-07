@@ -35,11 +35,8 @@ fn title_images(
     output: &Path,
     localized: bool,
 ) -> Result<BTreeMap<&'static str, UiTexture>> {
-    let package = source.package("TITLE.PAC")?;
-    ensure!(
-        package.len() == TITLE.len(),
-        "unexpected title image directory"
-    );
+    native!(package = source.package("TITLE.PAC")? =>
+        package.len() == TITLE.len(), "unexpected title image directory");
     let mut images = BTreeMap::new();
     for (index, name) in TITLE.into_iter().enumerate() {
         let image = package.name(index, "missing title image")?;

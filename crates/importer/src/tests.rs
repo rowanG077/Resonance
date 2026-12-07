@@ -1,28 +1,71 @@
 //! Small end-to-end checks for an installed source or an already cooked library.
 //! Source conversion uses private temporary output; cooked-library checks are read-only.
 use super::*;
+use crate::prelude::read_table;
+use resonance_content::battle_action::Command as Op;
+use resonance_content::observe;
+use resonance_content::{cooking::Recipe, items::Entry as Item, movie};
 use resonance_content::{
     library::Library,
     resources::{Catalogue, Key, NativeBindings, Resource},
 };
+use resonance_formats::{gpu, texture};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::LazyLock,
 };
 
-fn json<T: serde::de::DeserializeOwned>(root: &Path, path: &str) -> Result<T> {
-    crate::authoring::read_json(root, path)
+/// An independently damaged copy for each operand. Native value types
+/// specify width and endianness just as they do in the valid fixture.
+macro_rules! rejects_native {
+    ($input:expr, $reader:expr $(, $prefixes:expr)?; $($at:expr => $value:expr),+ $(,)?) => {{
+        let bytes = &$input[..];
+        let read = $reader;
+        $(for end in $prefixes {
+            assert!(read(&bytes[..end]).is_err(), "accepted truncated input at {end}");
+        })?
+        $({
+            let (at, value) = ($at, $value);
+            let mut bad = bytes.to_vec();
+            $crate::battle_fixtures::native_row!(mut bad; at => value);
+            assert!(read(&bad).is_err(), "accepted {value:?} at offset {at}");
+        })+
+    }};
+}
+pub(crate) use rejects_native;
+
+fn reference_root() -> Result<PathBuf> {
+    Ok(std::env::var_os("RESONANCE_TEST_LIBRARY")
+        .context("set RESONANCE_TEST_LIBRARY")?
+        .into())
+}
+
+fn crop(image: &image::RgbaImage, [x, y, w, h]: [u32; 4]) -> image::RgbaImage {
+    image::imageops::crop_imm(image, x, y, w, h).to_image()
+}
+
+/// Atlas rectangles are in logical menu units, including those for fonts.
+fn packed(atlas: &image::RgbaImage, rect: [u32; 4]) -> image::RgbaImage {
+    crop(atlas, rect.map(|n| n * 2))
+}
+
+fn doubled(image: &image::RgbaImage) -> image::RgbaImage {
+    image::imageops::resize(
+        image,
+        image.width() * 2,
+        image.height() * 2,
+        image::imageops::FilterType::Nearest,
+    )
 }
 
 // Partial cooks can check their own published records before unrelated media
 // and battle references are available for complete Library admission.
 fn catalogue<T: Resource>(root: &Path, path: &str) -> Result<Catalogue<T>> {
-    let bindings: NativeBindings<T> = json(root, path)?;
-    let entries = bindings
-        .iter()
-        .map(|(_, key)| Ok((key.clone(), json(root, &key.entry_path())?)))
-        .collect::<Result<BTreeMap<_, _>>>()?;
+    let bindings: NativeBindings<T> = root.load(path)?;
+    let entries: BTreeMap<_, _> = read_table(bindings.iter(), |(_, key)| {
+        Ok((key.clone(), root.entry(key)?))
+    })?;
     Catalogue::new(entries)
 }
 
@@ -40,9 +83,7 @@ pub(crate) fn english_source() -> Result<&'static source::Source> {
 // Admit the read-only library once. Each consumer takes its own media snapshots.
 pub(crate) fn cooked_library() -> Result<&'static Library> {
     static LIBRARY: LazyLock<Result<Library>> = LazyLock::new(|| {
-        let root = PathBuf::from(
-            std::env::var_os("RESONANCE_TEST_LIBRARY").context("set RESONANCE_TEST_LIBRARY")?,
-        );
+        let root = reference_root()?;
         Library::open(&root, &[])
             .with_context(|| format!("open cooked test library {}", root.display()))
     });
@@ -58,17 +99,14 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     use resonance_content::menu::{MenuArt, Sprite, casino};
 
     fn encode(pixels: &image::RgbaImage) -> Result<Vec<u8>> {
-        resonance_formats::gpu::encode_rgba8(pixels.width(), pixels.height(), pixels.as_raw())
+        gpu::encode_rgba8(pixels.width(), pixels.height(), pixels.as_raw())
     }
     let source = english_source()?;
     let output = tempfile::tempdir()?;
     let root = output.path();
     dialogue::cook(source, root)?;
-    let dialogue: DialogueArt = json(root, DialogueArt::PATH)?;
-    assert_eq!(
-        dialogue.selection.row_offsets,
-        [0, 5, 9, 12, 14, 12, 9, 5, 0]
-    );
+    let dialogue: DialogueArt = root.load(DialogueArt::PATH)?;
+    observe!(dialogue.selection.row_offsets => [0, 5, 9, 12, 14, 12, 9, 5, 0]);
 
     let atlas = menu_art::sprites(source)?;
     items::cook(source, root, &atlas)?;
@@ -79,24 +117,21 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     let expected = encode(&atlas.pixels)?;
     let pixels = atlas.pixels.clone();
     menu_art::cook(source, root, atlas)?;
-    let menu: MenuArt = json(root, "ui/menu.jsonc")?;
+    let menu: MenuArt = root.load("ui/menu.jsonc")?;
     let ornate = &menu.windows[&1];
     let blade = menu.texture(ornate.cursor.context("missing ornate blade")?)?;
-    assert_eq!([blade.width, blade.height], [32, 32]);
-    assert_eq!(ornate.cursor_trail_alpha, 128);
-    assert_eq!(ornate.right_flourish_inset, [25, 37]);
-    assert_eq!(menu.windows[&2].right_flourish_inset, [23, 36]);
-    ensure!(
-        crate::output::read(&root.join(&blade.path))?
-            == encode(&ui_images::read(source, "MENUSTYLE1TEX_PIC013.TOTEXB_D")?)?,
-        "ornate cursor does not match the source blade"
-    );
     let texture = menu.texture(MenuArt::ATLAS_TEXTURE)?;
-    ensure!(
-        crate::output::read(&root.join(&texture.path))? == expected,
-        "menu atlas does not match packed texels"
+    let blade_image = ui_images::read(source, "MENUSTYLE1TEX_PIC013.TOTEXB_D")?;
+    let published = |path: &str| output::read(&root.join(path));
+    observe!("menu textures";
+        blade.size => [32, 32];
+        ornate.cursor_trail_alpha => 128;
+        ornate.right_flourish_inset => [25, 37];
+        menu.windows[&2].right_flourish_inset => [23, 36];
+        published(&blade.path)? == encode(&blade_image)?, "ornate cursor differs from source blade";
+        published(&texture.path)? == expected, "menu atlas differs from packed texels";
+        menu.sprites.item_category_size => Some([24, 24]);
     );
-    assert_eq!(menu.sprites.item_category_size, Some([24, 24]));
     for (group, index, size) in [
         (Sprite::Blackjack, casino::COLETTE, [198, 256]),
         (Sprite::Slots, casino::CABINET, [1024, 512]),
@@ -112,31 +147,24 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
         assert_ne!(slot, MenuArt::ATLAS_TEXTURE);
         assert!(root.join(&menu.texture(slot)?.path).is_file());
     }
-    let matches = |[x, y, w, h]: [u32; 4], image: &image::RgbaImage, name: &str| -> Result<()> {
-        ensure!(
-            (w * 2, h * 2) == image.dimensions(),
-            "packed dimensions differ for {name}"
-        );
-        ensure!(
-            image::imageops::crop_imm(&pixels, x * 2, y * 2, w * 2, h * 2).to_image() == *image,
-            "packed texels differ for {name}"
+    let matches = |rect: [u32; 4], image: &image::RgbaImage, name: &str| -> Result<()> {
+        observe!(name;
+            (rect[2] * 2, rect[3] * 2) => image.dimensions();
+            packed(&pixels, rect) == *image, "packed texels differ";
         );
         Ok(())
     };
-    let recipes: NativeBindings<resonance_content::cooking::Recipe> =
-        json(root, "bindings/recipes.jsonc")?;
+    let recipes: NativeBindings<Recipe> = root.load("bindings/recipes.jsonc")?;
     for (role, bank) in [
         (Sprite::Portraits, "FACETEX.PAC"),
         (Sprite::Items, "ITEMKINDICONTEX.PAC"),
         (Sprite::Recipes, "COOKTEX.PAC"),
     ] {
-        let data = source.require(bank)?;
-        let package = package::Package::parse(&data)?;
+        let package = source.package(bank)?;
         for index in 0..package.len() {
-            let name = package.reference(index)?.context("missing sprite")?;
+            let name = package.name(index, "missing sprite")?;
             let rect = if role == Sprite::Recipes {
-                let recipe: resonance_content::cooking::Recipe =
-                    json(root, &recipes.target(index as u32)?.entry_path())?;
+                let recipe = root.entry(recipes.target(index as u32)?)?;
                 let icon = recipe.icon.context("missing recipe icon")?;
                 assert_eq!(icon.image, texture.path);
                 icon.rect
@@ -146,12 +174,11 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
             matches(rect, &ui_images::read(source, name)?, name)?;
         }
     }
-    let items: NativeBindings<resonance_content::items::Entry> =
-        json(root, "bindings/items.jsonc")?;
+    let items: NativeBindings<Item> = root.load("bindings/items.jsonc")?;
     let read = |i| ui_images::read(source, &format!("MN_ITEMTEXDAT_PIC{i:03}_PIC000.TOTEXB_D"));
     matches(empty_slot.rect, &read(0)?, "empty inventory slot")?;
     for (index, key) in items.iter() {
-        let item: resonance_content::items::Entry = json(root, &key.entry_path())?;
+        let item = root.entry(key)?;
         let icon = item.icon.context("missing item icon")?;
         assert_eq!(icon.image, texture.path);
         let mut source_image = read(index)?;
@@ -166,35 +193,25 @@ fn installed_ui_preserves_menu_and_font_texels_at_authored_size() -> Result<()> 
     }
 
     dialogue_font::cook(source, root)?;
-    let font: resonance_content::font::BitmapFont = json(root, dialogue_font::PATH)?;
+    let font: resonance_content::font::BitmapFont = root.load(dialogue_font::PATH)?;
     let (_, atlas) = dialogue_font::atlas(source)?;
     let texture = crate::output::read(&root.join(&font.texture))?;
-    assert!(resonance_formats::gpu::is_native_compressed(&texture)?);
-    assert_eq!(
-        resonance_formats::texture::dimensions(&texture)?,
-        [atlas.width(), atlas.height()]
+    observe!(
+        gpu::is_native_compressed(&texture)?,
+        texture::dimensions(&texture)? => [atlas.width(), atlas.height()],
     );
     let latin = ui_images::read(source, "PAL_FONTB0.TOTEXB_D")?;
     for (character, slot) in [('é', u32::from(b'\xe9') + 160), ('‘', 37), ('’', 38)] {
-        let [x, y, w, h] = font.glyphs[&character].rect;
-        assert_eq!([w, h], [24, 24]);
-        assert_eq!(
-            image::imageops::crop_imm(&atlas, x * 2, y * 2, 48, 48).to_image(),
-            image::imageops::crop_imm(&latin, slot % 16 * 48, slot / 16 * 48, 48, 48).to_image()
+        let rect @ [_, _, w, h] = font.glyphs[&character].rect;
+        observe!(
+            [w, h] => [24, 24],
+            packed(&atlas, rect) => crop(&latin, [slot % 16 * 48, slot / 16 * 48, 48, 48]),
         );
     }
     assert_eq!(font.glyphs[&'’'].advance, font.glyphs[&'\''].advance);
     let kanji = ui_images::read(source, "FONTDATA_PIC019.TOTEXB_D")?;
     let [x, y, _, _] = font.glyphs[&'佇'].rect;
-    assert_eq!(
-        image::imageops::crop_imm(&atlas, x * 2, y * 2, 48, 48).to_image(),
-        image::imageops::resize(
-            &*image::imageops::crop_imm(&kanji, 0, 9 * 24, 24, 24),
-            48,
-            48,
-            image::imageops::FilterType::Nearest
-        )
-    );
+    observe!(packed(&atlas, [x, y, 24, 24]) => doubled(&crop(&kanji, [0, 9 * 24, 24, 24])));
     Ok(())
 }
 
@@ -208,10 +225,7 @@ fn cooked_vinheim_teleporter_preserves_transparent_effects() -> Result<()> {
         let key = library.native_key::<Definition>(field)?;
         let scene = library.document::<Scene>(&library.catalogue()?.get(&key)?.scene)?;
         let material = &scene.parts[part].materials[mesh];
-        assert!(
-            material.color.is_some() && material.multiply.is_some(),
-            "field {field}"
-        );
+        observe!(key; material.color.is_some(); material.multiply.is_some(););
     }
     let key = crate::authoring::source_key::<Model>(symphonia_constants::FieldModelId::CyanRing)?;
     let ring = library.catalogue()?.get(&key)?;
@@ -230,36 +244,35 @@ fn cooked_vinheim_teleporter_preserves_transparent_effects() -> Result<()> {
 fn cooked_fields_prepare_audio_movies_and_event_bindings() -> Result<()> {
     let library = cooked_library()?;
     for id in [1, 8, 37, 184, 332, 340, 374, 419, 519, 520, 521, 531, 535] {
+        use resonance_content::field::document::{Definition, capture_scene};
         let mut snapshot = library.snapshot();
-        let key = library.native_key::<resonance_content::field::document::Definition>(id)?;
+        let key = library.native_key::<Definition>(id)?;
         let (definition, field) =
-            resonance_content::field::document::capture_scene(&mut snapshot, &key, || false)
-                .with_context(|| format!("field {id}"))?;
-        ensure!(!field.actors.is_empty(), "field {id} has no actors");
-        ensure!(
-            !definition.audio.is_empty(),
-            "field {id} lost its audio selections"
-        );
+            capture_scene(&mut snapshot, &key, || false).with_context(|| format!("field {id}"))?;
+        observe!(key; !field.actors.is_empty(); !definition.audio.is_empty(););
         definition.audio.resolve(&mut snapshot)?;
         for movie in &definition.movies {
-            resonance_content::movie::capture(&mut snapshot, movie)?;
+            movie::capture(&mut snapshot, movie)?;
         }
         if id == 419 {
             // The Katz replay menu includes both openings and every story movie.
             for selector in (0..=13).filter(|&id| id != 9) {
-                let movie = library.native_key::<resonance_content::movie::Definition>(selector)?;
+                let movie = library.native_key::<movie::Definition>(selector)?;
                 assert!(definition.movies.contains(&movie), "missing {movie}");
             }
             for (story, replay) in [(1, 16), (8, 23)] {
                 let movie = |id| {
-                    let key = library.native_key::<resonance_content::movie::Definition>(id)?;
+                    let key = library.native_key::<movie::Definition>(id)?;
                     library.snapshot().capture_resource(&key)
                 };
                 let story = movie(story)?;
                 let replay = movie(replay)?;
-                assert_eq!(story.file, replay.file);
-                assert_eq!(story.audio, replay.audio);
-                assert!(story.subtitles.is_some() && replay.subtitles.is_none());
+                observe!(story.file;
+                    story.file => replay.file;
+                    story.audio => replay.audio;
+                    story.subtitles.is_some();
+                    replay.subtitles.is_none();
+                );
             }
         }
         if id == 37 {
@@ -275,26 +288,16 @@ fn cooked_fields_prepare_audio_movies_and_event_bindings() -> Result<()> {
         if (519..=521).contains(&id) {
             // The importer rebuilds Ymir's missing geometry on the original rig.
             let water = field.water.as_ref().context("missing Ymir water")?;
-            assert_eq!(
-                water.reflection_only_actors,
-                [resonance_content::field::scenery_actor(12)]
-            );
-            ensure!(
-                field.parts.iter().any(|part| part.resource == 12
-                    && !part.bone_names.is_empty()
-                    && !part.materials.is_empty()),
-                "field {id} lost the Ymir reflection"
+            observe!(key;
+                water.reflection_only_actors => [resonance_content::field::scenery_actor(12)];
+                field.parts.iter().any(|part| part.resource == 12 && !part.bone_names.is_empty()
+                    && !part.materials.is_empty()), "lost Ymir reflection";
             );
         }
         if id == 184 {
-            ensure!(
-                field
-                    .parts
-                    .iter()
-                    .flat_map(|part| &part.clips)
-                    .any(|clip| clip.animation_resource.is_some()),
-                "Tower of Salvation lost its event-driven scenery motion"
-            );
+            let mut clips = field.parts.iter().flat_map(|part| &part.clips);
+            observe!(key; clips.any(|clip| clip.animation_resource.is_some()),
+                "Tower of Salvation lost its event-driven scenery motion";);
         }
     }
     Ok(())
@@ -312,13 +315,12 @@ fn cooked_gameplay_definitions_initialize_and_save_party() -> Result<()> {
     let session = resonance_content::session::SessionData::load(&files)?;
     let monsters = session.catalogue::<Monster>()?;
     let figurines = session.catalogue::<Figurine>()?;
-    assert_eq!(monsters.len(), 257);
-    assert_eq!(figurines.len(), 297);
+    observe!(monsters.len() => 257, figurines.len() => 297);
     let last_monster = library.native_key::<Monster>(256)?;
     let last_figurine = library.native_key::<Figurine>(296)?;
     assert!(library.native_key::<Monster>(257).is_err());
     assert!(library.native_key::<Figurine>(297).is_err());
-    let menus = session.rules.as_ref().context("missing menu rules")?;
+    let menus = &session.rules;
     menus.validate_gameplay()?;
     menus.world_map.validate(&menus.items)?;
     let mut party = resonance_events::party::Party::new(&session, Default::default())?;
@@ -369,18 +371,14 @@ fn cooked_gameplay_definitions_initialize_and_save_party() -> Result<()> {
     let mut world = resonance_events::GameWorld::default();
     world.party = Some(party);
     let events = resonance_events::EventRuntime::with_state(
-        std::sync::Arc::new(program),
-        std::sync::Arc::new(resources),
+        program.into(),
+        resources.into(),
         world,
         Default::default(),
     )?;
+    let memory = events.memory();
     for (index, expected) in [0, 0, 1, 0, 0, 1].into_iter().enumerate() {
-        assert_eq!(
-            events
-                .memory()
-                .read(0x100 + index as u16 * 4, symphonia_script::Width::S32)?,
-            expected
-        );
+        observe!(memory.read(0x100 + index as u16 * 4, symphonia_script::Width::S32)? => expected);
     }
     Ok(())
 }
@@ -388,9 +386,7 @@ fn cooked_gameplay_definitions_initialize_and_save_party() -> Result<()> {
 #[test]
 #[ignore = "requires RESONANCE_TEST_LIBRARY pointing to the cooked Steam library"]
 fn cooked_audio_recordings_load_through_shared_players() -> Result<()> {
-    let root = PathBuf::from(
-        std::env::var_os("RESONANCE_TEST_LIBRARY").context("set RESONANCE_TEST_LIBRARY")?,
-    );
+    let root = reference_root()?;
     check_audio(cooked_library()?, &root)
 }
 
@@ -408,6 +404,7 @@ fn steam_audio_languages_share_one_voice_catalogue() -> Result<()> {
 }
 
 fn check_audio(library: &Library, root: &Path) -> Result<()> {
+    use resonance_audio::recording::Prepared;
     use resonance_content::{
         battle_voice::Sound,
         field_audio::{document, mix::Mix, speech},
@@ -428,9 +425,8 @@ fn check_audio(library: &Library, root: &Path) -> Result<()> {
     let mut looping = 0;
     for key in recording_keys(&bindings.music) {
         let path = &library.catalogue()?.get(key)?.file;
-        let recording = resonance_audio::recording::Prepared::from_source(
-            resonance_content::music::capture(&mut snapshot, path, &|| false)?,
-        )?;
+        let stream = resonance_content::music::capture(&mut snapshot, path, &|| false)?;
+        let recording = Prepared::from_source(stream)?;
         looping += usize::from(recording.repeat().is_some());
         let mut player = recording.start(32000)?;
         for _ in 0..320 {
@@ -440,7 +436,7 @@ fn check_audio(library: &Library, root: &Path) -> Result<()> {
     assert!(looping > 0);
     let mappings = &bindings.voices;
     let speech_count = mappings.iter().count();
-    assert!(mappings.iter().count() > 10000);
+    assert!(speech_count > 10000);
     mappings.target(0)?;
     // Native row 179 is also the shared theft selector. Arch Wind's
     // recording is itself at the shared Sephie selector, row 1308.
@@ -453,10 +449,8 @@ fn check_audio(library: &Library, root: &Path) -> Result<()> {
         (BattleStream::SephieSummon.raw(), 955),
         (BattleStream::ArchWindZelos.raw(), 1308),
     ] {
-        assert_eq!(
-            mappings.target(u32::from(selector))?.as_str(),
-            format!("audio/sounds/speech/btlstr/line-{row:04}")
-        );
+        let key = mappings.target(u32::from(selector))?;
+        observe!(selector; key.as_str() => format!("audio/sounds/speech/btlstr/line-{row:04}"););
     }
     let japanese = Library::open_with_languages(root, &[], "english", "japanese")?;
     assert_eq!(japanese.audio_language(), "japanese");
@@ -468,13 +462,11 @@ fn check_audio(library: &Library, root: &Path) -> Result<()> {
             let mut voice = library.snapshot();
             match source.resolve(&mut voice)? {
                 speech::Source::Wave(path) => {
-                    let recording = resonance_audio::recording::Prepared::from_source(
-                        voice.open_stream(&path)?,
-                    )?;
+                    let recording = Prepared::from_source(voice.open_stream(&path)?)?;
                     assert!(recording.frames() > 0);
                 }
                 speech::Source::Silence { silence, .. } => {
-                    silence.validate()?;
+                    silence.validate_speech()?;
                 }
             }
         }
@@ -485,15 +477,10 @@ fn check_audio(library: &Library, root: &Path) -> Result<()> {
     let mut prepare = |key: &sound::Key| {
         let mut effect = library.snapshot();
         let mut read = |path: &str, limit| effect.read(path, limit);
-        let path = sounds
+        sounds
             .get(key)?
-            .effect_file()
-            .context("expected an effect")?;
-        resonance_audio::effect::Definition::read(path, &mut read)?.prepare_in(
-            Some(mix.field_reverbs()),
-            &mut read,
-            &mut cache,
-        )
+            .clone()
+            .prepare_in(Some(mix.field_reverbs()), &mut read, &mut cache)
     };
     for key in recording_keys(&bindings.sounds) {
         prepare(key)?;
@@ -522,12 +509,11 @@ fn cooked_party_battle_models_load_through_shared_reader() -> Result<()> {
         field::document as field,
     };
     let library = cooked_library()?;
-    let bindings = library
-        .document::<BTreeMap<characters::Key, NativeBindings<document::PartyDefinition>>>(
-            "bindings/party-models.jsonc",
-        )?;
+    type Roster = BTreeMap<characters::Key, NativeBindings<document::PartyDefinition>>;
+    let bindings: &Roster = library.document("bindings/party-models.jsonc")?;
     let groups = library.document::<BTreeMap<String, field::ModelGroup>>(field::MODEL_GROUPS)?;
     let party = groups.get("party").context("missing field party roster")?;
+    let routes = library.document::<field::ModelMappings>(field::MODELS)?;
     let field_models = library.catalogue::<field::Model>()?;
     let mut body_meshes = BTreeSet::new();
     let diagnostics = Diagnostics::new(true);
@@ -537,11 +523,13 @@ fn cooked_party_battle_models_load_through_shared_reader() -> Result<()> {
         let owner = library.native_key::<characters::Entry>(character)?;
         for costume in 0..7u8 {
             let selector = costume_resource(character, costume);
-            let field_key = party.native_models.target(selector)?;
-            assert!(party.models.iter().any(|entry| &entry.model == field_key));
+            let field_key = routes.target(selector)?;
             let field = field_models.get(field_key)?;
-            assert_eq!(field.character.as_ref(), Some(&owner));
-            assert_eq!(field.native_resource, Some(selector));
+            observe!(field_key;
+                party.iter().any(|entry| entry.route() == Some((selector, field_key)));
+                field.character.as_ref() => Some(&owner);
+                field.native_resource => Some(selector);
+            );
             field.validate_definition()?;
             let body = field.parts.first().context("missing party field body")?;
             body_meshes.insert(&body.mesh);
@@ -560,42 +548,29 @@ fn cooked_party_battle_models_load_through_shared_reader() -> Result<()> {
                 .get(&owner)
                 .context("missing party models")?
                 .target(u32::from(costume))?;
-            let (_, model) = document::capture_party(&mut snapshot, key, &diagnostics, &|| false)?;
-            assert_eq!(model.parts.len(), 2);
-            assert!(model.parts[1].outline_color.is_some());
-            assert!(
-                model.parts[0]
-                    .clips
-                    .iter()
-                    .any(|clip| clip.resource_slot == 0)
-            );
-            assert!(!model.body.attachments.is_empty());
-            assert_eq!(
-                model.body.attachments.len(),
-                model
-                    .body
-                    .skeleton
-                    .bones
-                    .iter()
-                    .filter(|bone| bone.name.to_ascii_lowercase().starts_with("kk"))
-                    .count(),
-            );
-            if character == 1 {
+            let model = document::capture_party(&mut snapshot, key, &diagnostics, &|| false)?;
+            observe!(model.parts.len() => 2, model.parts[1].outline_color.is_some());
+            let clips = &model.parts[0].clips;
+            for slot in [0].into_iter().chain((character == 1).then_some(100)) {
                 assert!(
-                    model.parts[0]
-                        .clips
-                        .iter()
-                        .any(|clip| clip.resource_slot == 100)
+                    clips.iter().any(|clip| clip.resource_slot == slot),
+                    "{key}, slot {slot}"
                 );
             }
-            if character == 2 {
-                assert!(model.wings.is_some());
-            }
-            count += model.parts[0].clips.len();
+            let attachments = model.body.attachments.len();
+            let joints = &model.body.skeleton.bones;
+            let markers = joints
+                .iter()
+                .filter(|bone| bone.name.to_ascii_lowercase().starts_with("kk"));
+            observe!(key;
+                attachments > 0;
+                attachments => markers.count();
+                character != 2 || model.wings.is_some();
+            );
+            count += clips.len();
         }
     }
-    assert_eq!(body_meshes.len(), 55);
-    assert!(!diagnostics.has_errors());
+    observe!(body_meshes.len() => 55, !diagnostics.has_errors());
     eprintln!("Loaded 63 battle body selections with {count} bound motions");
     Ok(())
 }
@@ -607,24 +582,21 @@ fn enemy_portrait_is_cooked_without_a_particle_reference() -> Result<()> {
     let source = english_source()?;
     let output = tempfile::tempdir()?;
     battle_effects::cook_enemies(source, output.path(), output.path(), Some(&[21]))?;
-    let effects: Definition = json(
-        output.path(),
-        &format!(
-            "battle/enemies/{}/effects/effects.jsonc",
-            monsters::symbol(21)
-        ),
-    )?;
-    assert!(effects.templates.iter().all(|declaration| {
-        declaration
-            .particle_visual()
-            .ok()
-            .and_then(|visual| visual.texture.slot())
-            != Some(14)
-    }));
-    let icon = &effects.artwork.context("missing enemy artwork")?.textures[&14][0].images[0];
-    assert_eq!(icon.size, [32, 32]);
+    let name = monsters::symbol(21);
+    let effects: Definition = output
+        .path()
+        .load(&format!("battle/enemies/{name}/effects/effects.jsonc"))?;
+    let icon = &effects.art.context("missing enemy artwork")?.textures[&14][0].images[0];
     let bytes = crate::authoring::read_document(output.path(), &icon.path)?;
-    assert_eq!(resonance_formats::texture::dimensions(&bytes)?, [32, 32]);
+    let mut visuals = effects
+        .actors
+        .iter()
+        .filter_map(|actor| actor.particle_visual().ok());
+    observe!(name;
+        visuals.all(|visual| visual.texture.slot() != Some(14));
+        icon.size => [32, 32];
+        texture::dimensions(&bytes)? => [32, 32];
+    );
     Ok(())
 }
 
@@ -663,21 +635,18 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     techniques::cook(english, root, &technique_sound)?;
     let resident = tempfile::tempdir()?;
     let focused = techniques::casts(english, resident.path(), None)?;
-    let bindings: NativeBindings<Entry> = json(root, BINDINGS)?;
+    let bindings: NativeBindings<Entry> = root.load(BINDINGS)?;
     // Genis and the knights have Fire Ball. Enemy rows use the first matching arte.
     let spells = techniques::spell_actions(image)?;
-    assert_eq!(
-        &spells[&ResidentSpellId::FireBall.raw()],
-        bindings.target(66)?
-    );
+    observe!(&spells[&ResidentSpellId::FireBall.raw()] => bindings.target(66)?);
 
     let mut attacks = BTreeMap::new();
     let mut unavailable = Vec::new();
     let mut counts = [0; 3];
     for (id, key) in bindings.iter() {
-        let entry: Entry = json(root, &key.entry_path())?;
+        let entry = root.entry(key)?;
         let path = entry.action.entry_path();
-        let action: Definition = json(root, &path)?;
+        let action: Definition = root.load(&path)?;
         action.validate().with_context(|| format!("action {key}"))?;
         match action.execution {
             Execution::Technique {
@@ -691,19 +660,19 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     261 => Some(WeaponModel::Skill(14)),
                     _ => None,
                 };
-                assert_eq!(weapon_model, model, "{key}");
                 let skill = matches!(id, 51 | 153 | 200 | 228 | 249 | 260 | 261);
-                assert_eq!(entry.skill.is_some(), skill, "{key}");
                 let slot = match id {
                     29 => Some(1),
                     40 => Some(2),
                     259 => Some(3),
                     _ => None,
                 };
-                assert!(alternates.keys().copied().eq(slot), "{key}");
-                if id == 257 {
-                    assert_eq!(entry.menu.elemental_uses, 200);
-                }
+                observe!(key;
+                    weapon_model => model;
+                    entry.skill.is_some() => skill;
+                    alternates.keys().copied().eq(slot);
+                    id != 257 || entry.menu.elemental_uses == 200;
+                );
                 attacks.insert(id, (*track, variants, alternates));
             }
             Execution::Cast { release } => {
@@ -722,27 +691,26 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
                     Release::Timeline(_) => anyhow::bail!("unexpected timeline for {key}"),
                 };
                 counts[index] += 1;
-                assert_eq!(focused.contains(&id), index != 0, "{key}");
+                observe!(key; focused.contains(&id) => index != 0;);
                 if focused.contains(&id) {
-                    assert_eq!(
-                        output::read(&root.join(&path))?,
-                        output::read(&resident.path().join(&path))?
-                    );
+                    let bytes = |root: &Path| output::read(&root.join(&path));
+                    observe!(key; bytes(root)? => bytes(resident.path())?;);
                 }
             }
             Execution::Unavailable => unavailable.push(id),
             _ => anyhow::bail!("unexpected action for {key}"),
         }
     }
-    assert_eq!(attacks.len(), 143);
-    assert_eq!(counts, [81, 10, 20]);
-    assert_eq!(
-        unavailable,
-        [31, 32, 33, 47, 49, 53, 54, 55, 61, 87, 158, 166, 174]
+    observe!(
+        attacks.len() => 143,
+        counts => [81, 10, 20],
+        unavailable => [31, 32, 33, 47, 49, 53, 54, 55, 61, 87, 158, 166, 174],
     );
 
     let track = |id: u32| &attacks[&id].0;
     let speech = |line| technique_sound(Sound::Stream(line)).map(Some);
+    let voice = |line| -> Result<_> { Ok(Event::Voice(speech(line)?)) };
+    let cue = |id| -> Result<_> { Ok(Event::sound(technique_sound(Sound::Cue(id))?)) };
     let notice = |text: &str| Presentation::Notice {
         text: text.into(),
         duration: 90,
@@ -754,53 +722,42 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
         .context("missing Falcon's Crest presentation")?;
     assert!(crest.contains(&(130, notice("Falcon's Crest"))));
     let (main, _, alternates) = &attacks[&259];
-    assert_eq!(main.effect, Some(137));
-    assert_eq!(alternates[&3].effect, Some(138));
+    observe!(main.callbacks.effect => Some(137), alternates[&3].callbacks.effect => Some(138));
 
     // Ring Whirlwind's second take overlaps a shared selector.
     let choice = Choice {
         first_chance: 75,
         sounds: [speech(144)?, speech(battle_voices::stream_id(179)?)?],
     };
-    assert!(
+    observe!(
         track(45)
             .events
             .contains(&(0, Event::WeightedVoice(choice)))
     );
     let (zelos, variants, _) = &attacks[&207];
     let kratos = crate::authoring::source_key(PartyCharacterId::Kratos)?;
-    assert!(variants.keys().eq([&kratos]));
-    assert_eq!(kratos.as_str(), "battle/profiles/kratos");
+    observe!(variants.keys().eq([&kratos]), kratos.as_str() => "battle/profiles/kratos");
     for (row, line) in [(zelos, 505), (&variants[&kratos], 749)] {
-        assert!(row.events.contains(&(0, Event::Voice(speech(line)?))));
-        assert!(
-            row.events
-                .contains(&(8, Event::sound(technique_sound(Sound::Cue(826))?)))
-        );
+        assert!(row.events.contains(&(0, voice(line)?)));
+        assert!(row.events.contains(&(8, cue(826)?)));
     }
     for id in [223, 224] {
         let steal = track(id).steal.as_ref().context("missing steal attempt")?;
-        assert_eq!(steal.gald, id == 224);
-        assert_eq!(steal.luck_divisor.get(), 10);
-        assert_eq!(
-            steal.success_voice,
-            speech(BattleStream::ColetteStealSuccess.raw())?
-        );
-        assert_eq!(
-            steal.failure_voice,
-            speech(BattleStream::ColetteStealFailure.raw())?
-        );
-        assert!(
-            steal
-                .success_events
-                .contains(&(steal.attempt_at, Event::ReactionArmor(60)))
-        );
+        let take = |stream: BattleStream| speech(stream.raw());
+        let armor = (steal.attempt_at, Event::Command(Op::ReactionArmor(60)));
         let bonus = steal.bonus.as_ref().context("missing steal bonus")?;
-        assert!(bonus.at < steal.attempt_at);
-        assert_eq!(bonus.odds.minimum_uses, 200);
-        assert_eq!(bonus.odds.base_percent, 10);
-        assert_eq!(bonus.odds.luck_divisor.get(), 10);
-        assert_eq!(bonus.odds.max_count.get(), 3);
+        observe!(id;
+            steal.gald => id == 224;
+            steal.luck_divisor.get() => 10;
+            steal.success_voice => take(BattleStream::ColetteStealSuccess)?;
+            steal.failure_voice => take(BattleStream::ColetteStealFailure)?;
+            steal.success_events.contains(&armor);
+            bonus.at < steal.attempt_at;
+            bonus.odds.minimum_uses => 200;
+            bonus.odds.base_percent => 10;
+            bonus.odds.luck_divisor.get() => 10;
+            bonus.odds.max_count.get() => 3;
+        );
     }
 
     // Pow, Ice and Toss Hammer each emit a single shot with shared impact feedback.
@@ -809,17 +766,15 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
     assert_eq!(choice.minimum_uses, 200);
     assert_eq!(choice.luck_divisor.get(), 1u16 << image.byte(0x408417)?);
     let toss = &alternates[&choice.alternate];
-    assert_eq!(
-        toss.presentation.as_deref(),
-        Some([(0, notice("Toss Hammer"))].as_slice())
+    observe!(
+        toss.presentation.as_deref() => Some([(0, notice("Toss Hammer"))].as_slice()),
+        toss.events.contains(&(7, voice(177)?)),
     );
-    assert!(toss.events.contains(&(7, Event::Voice(speech(177)?))));
     let ice = track(257);
     assert!(ice.lucky_alternate.is_none() && toss.lucky_alternate.is_none());
     let birth = image.byte(0x4085b7)?;
     let mut impact = None;
     for (index, row) in [(0, pow), (1, ice), (2, toss)] {
-        assert!(row.hammer.is_none() && row.launches.is_empty());
         let mut throws = row.events.iter().filter_map(|(_, event)| match event {
             Event::EmitProjectile {
                 definition,
@@ -829,64 +784,62 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
             _ => None,
         });
         let (definition, hit, feedback) = throws.next().context("missing hammer throw")?;
-        assert!(throws.next().is_none());
-        assert_eq!(
-            definition.bindings.birth_effect.member,
-            birth.wrapping_add(index)
+        observe!(format_args!("hammer variant {index}");
+            row.hammer.is_none();
+            row.callbacks.launches.is_empty();
+            throws.next().is_none();
+            definition.bindings.birth_effect.member => birth.wrapping_add(index);
+            index != 1 || hit.element == HitElement::Element(Element::Ice);
+            hit.sound.is_none();
+            hit.effect.is_none();
         );
-        if index == 1 {
-            assert_eq!(hit.element, HitElement::Element(Element::Ice));
-        }
-        assert!(hit.sound.is_none() && hit.effect.is_none());
         let feedback = feedback.context("missing hammer feedback")?;
-        assert!(feedback.on_guard);
-        assert_eq!(*impact.get_or_insert(feedback), feedback);
+        observe!(feedback.on_guard, *impact.get_or_insert(feedback) => feedback);
     }
     for (id, operand) in [(41, 0x408748), (42, 0x4089ad)] {
         let row = track(id);
         let hammer = row.hammer.as_ref().context("missing repeated hammers")?;
-        assert!(row.lucky_alternate.is_none() && row.launches.len() >= 2);
-        assert!(matches!(
-            (id, &hammer.pattern),
-            (41, HammerPattern::Volley { .. }) | (42, HammerPattern::Ring { .. })
-        ));
         let [toss, ice] = hammer.variants.as_slice() else {
-            anyhow::bail!("missing repeated hammer variants");
+            anyhow::bail!("missing repeated hammer variants for {id}");
         };
-        assert!(matches!(toss.when, ProjectileCondition::Luck { .. }));
-        assert!(matches!(ice.when, ProjectileCondition::Element { .. }));
         let birth = image.byte(operand)?;
-        assert_eq!(hammer.fallback.birth_effect, birth);
-        assert_eq!(toss.projectile.birth_effect, birth.wrapping_add(2));
-        assert_eq!(ice.projectile.birth_effect, birth.wrapping_add(1));
+        observe!(id;
+            row.lucky_alternate.is_none();
+            row.callbacks.launches.len() >= 2;
+            matches!((id, &hammer.pattern),
+                (41, HammerPattern::Volley { .. }) | (42, HammerPattern::Ring { .. }));
+            matches!(toss.when, ProjectileCondition::Luck { .. });
+            matches!(ice.when, ProjectileCondition::Element { .. });
+            hammer.fallback.birth_effect => birth;
+            toss.projectile.birth_effect => birth.wrapping_add(2);
+            ice.projectile.birth_effect => birth.wrapping_add(1);
+        );
     }
 
     // The elemental variants replace the original shockwaves with earth contacts.
     for id in [4, 209, 255, 256] {
         let (main, variants, _) = &attacks[&id];
         for row in std::iter::once(main).chain(variants.values()) {
-            assert!(row.launches.is_empty());
+            assert!(row.callbacks.launches.is_empty());
             if matches!(id, 4 | 209) {
-                let pulses = &row.shockwaves;
+                let pulses = &row.callbacks.shockwaves;
                 assert!(!pulses.is_empty());
                 assert!(pulses.windows(2).all(|p| p[0].at < p[1].at));
                 for (i, pulse) in pulses.iter().enumerate() {
                     let operand = if i < 2 { 0x406f81 } else { 0x406f82 };
-                    assert_eq!(pulse.hit.recoil, image.byte(operand)?);
+                    assert_eq!(pulse.hit.recoil.0, image.byte(operand)?);
                 }
             } else {
-                assert!(row.shockwaves.is_empty());
-                assert!(
-                    row.events
-                        .iter()
-                        .any(|(_, e)| matches!(e, Event::Projectile { hit: Some(_), .. }))
-                );
-                let mut contacts = row.events.iter().filter_map(|(_, event)| match event {
+                let events = || row.events.iter().map(|(_, event)| event);
+                let contacts = events().filter_map(|event| match event {
                     Event::Contact(contact) => Some(contact.hit.element),
                     _ => None,
                 });
-                assert_eq!(contacts.next(), Some(HitElement::Element(Element::Earth)));
-                assert!(contacts.next().is_none());
+                observe!(id;
+                    row.callbacks.shockwaves.is_empty();
+                    events().any(|e| matches!(e, Event::Projectile { hit: Some(_), .. }));
+                    contacts.eq([HitElement::Element(Element::Earth)]);
+                );
             }
         }
     }
@@ -900,7 +853,7 @@ fn installed_arte_actions_include_all_tracks_and_releases() -> Result<()> {
         ),
     ] {
         let file = format!("localization/french/battle/artes/{arte}/action.jsonc");
-        let text: BTreeMap<String, String> = json(root, &file)?;
+        let text: BTreeMap<String, String> = root.load(&file)?;
         assert_eq!(text[&format!("/execution/{path}/1/notice/text")], expected);
     }
     Ok(())
@@ -913,9 +866,7 @@ fn installed_focused_arte_patches_match_all_languages() -> Result<()> {
     use serde_json::Value;
 
     let english = english_source()?;
-    let reference = PathBuf::from(
-        std::env::var_os("RESONANCE_TEST_LIBRARY").context("set RESONANCE_TEST_LIBRARY")?,
-    );
+    let reference = reference_root()?;
     let stage = tempfile::tempdir()?;
     let root = stage.path();
     let (_, martial) = techniques::cook(english, root, &technique_sound)?;
@@ -935,10 +886,10 @@ fn installed_focused_arte_patches_match_all_languages() -> Result<()> {
     for language in Language::ALL.into_iter().skip(1) {
         let prefix = path(language, "battle/artes/");
         let mut expected: BTreeMap<String, Value> =
-            json(&reference, &path(language, "battle.collection.jsonc"))?;
+            reference.load(&path(language, "battle.collection.jsonc"))?;
         expected.retain(|key, _| key.starts_with(&prefix));
         for key in files.iter().filter(|key| key.starts_with(&prefix)) {
-            assert_eq!(expected.remove(key), Some(json(root, key)?), "{key}");
+            assert_eq!(expected.remove(key), Some(root.load(key)?), "{key}");
         }
         assert!(
             expected.is_empty(),
@@ -953,7 +904,7 @@ fn installed_focused_arte_patches_match_all_languages() -> Result<()> {
 #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
 fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
     use resonance_content::{
-        arte, characters, grade, menu::Sprite, menu_data, overworld, strategy as orders,
+        characters, grade, menu::Sprite, menu_data, overworld, strategy as orders,
     };
     let base = tempfile::tempdir()?;
     let english = english_source()?;
@@ -964,43 +915,37 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
         let source = &english.localized(language);
         let stage;
         let (output, atlas) = if language == Language::English {
-            (
-                &base,
-                cook_tables(english, base.path(), &technique_sound, &mut |_| {})?.0,
-            )
+            let (atlas, _) = cook_tables(english, base.path(), &technique_sound, &mut |_| {})?;
+            (base.path(), atlas)
         } else {
             stage = tempfile::tempdir()?;
-            let tables = localization::tables(source, base.path(), stage.path())?;
-            (&stage, tables)
+            (
+                stage.path(),
+                localization::tables(source, base.path(), stage.path())?,
+            )
         };
         // These are the only regional cells in the shared icon sheet.
         for index in [1, 3] {
             let name = format!("TSGAGETEX_PIC{index:03}.TOTEXB_D");
             let frame = ui_images::read(source, &name)?;
-            assert_eq!(
-                frame == ui_images::read(english, &name)?,
-                matches!(language, Language::English | Language::German),
-                "{language:?} {name}"
-            );
-            let [x, y, w, h] = atlas.icon(Sprite::Technique, index)?.rect;
-            assert_eq!(frame.dimensions(), (w, h));
-            assert_eq!(
-                image::imageops::crop_imm(&atlas.pixels, x * 2, y * 2, w * 2, h * 2).to_image(),
-                image::imageops::resize(&frame, w * 2, h * 2, image::imageops::FilterType::Nearest),
-                "{language:?} {name}"
+            let rect @ [_, _, w, h] = atlas.icon(Sprite::Technique, index)?.rect;
+            let shared = matches!(language, Language::English | Language::German);
+            observe!(format_args!("{language:?} {name}");
+                (frame == ui_images::read(english,&name)?) => shared;
+                frame.dimensions() => (w, h);
+                packed(&atlas.pixels, rect) => doubled(&frame);
             );
         }
         let ui = menu_labels::read(source)?;
         assert_eq!(ui["blackjack_help_6"].split("{page}").count(), 3);
         assert!(ui["slots_help"].contains("{spin}"));
-        menu_settings::cook(source, output.path())?;
-        cook_menu_text(source, output.path(), &font, &mut |_| {})?;
-        world_landmarks::cook(source, output.path())?;
-        let rename: menu_data::RenameData = json(output.path(), menu_data::RENAME_PATH)?;
+        menu_settings::cook(source, output)?;
+        cook_menu_text(source, output, &font, &mut |_| {})?;
+        world_landmarks::cook(source, output)?;
+        let rename: menu_data::RenameData = output.load(menu_data::RENAME_PATH)?;
         rename.validate()?;
-        let strategy: orders::Document = json(output.path(), orders::PATH)?;
-        let characters =
-            catalogue::<characters::Entry>(output.path(), "bindings/characters.jsonc")?;
+        let strategy: orders::Document = output.load(orders::PATH)?;
+        let characters = catalogue::<characters::Entry>(output, "bindings/characters.jsonc")?;
         let rules = strategy.prepare(&characters)?;
         let captions = strategy.captions(&diagnostics)?;
         for (name, members) in captions
@@ -1016,48 +961,36 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
             .validate()
             .with_context(|| format!("{language:?} strategy preset {name:?}"))?;
         }
-        let shop: grade::Shop = json(output.path(), menu_data::GRADE_SHOP_PATH)?;
+        let shop: grade::Shop = output.load(menu_data::GRADE_SHOP_PATH)?;
         shop.validate()?;
         assert_eq!(shop.options.len(), 26);
-        let items =
-            catalogue::<resonance_content::items::Entry>(output.path(), "bindings/items.jsonc")?;
+        let items = catalogue::<Item>(output, "bindings/items.jsonc")?;
         assert_eq!(items.len(), 530);
         let crafting: menu_data::crafting::document::Document =
-            json(output.path(), menu_data::CRAFTING_PATH)?;
+            output.load(menu_data::CRAFTING_PATH)?;
         assert!(crafting.labels.texts().all(|text| !text.is_empty()));
-        let vendors = catalogue::<menu_data::crafting::Vendor>(
-            output.path(),
-            "bindings/crafting-vendors.jsonc",
-        )?;
+        let vendors =
+            catalogue::<menu_data::crafting::Vendor>(output, "bindings/crafting-vendors.jsonc")?;
         assert_eq!(vendors.len(), 22);
-        let synopsis: menu_data::SynopsisData = json(output.path(), menu_data::SYNOPSIS_PATH)?;
+        let synopsis: menu_data::SynopsisData = output.load(menu_data::SYNOPSIS_PATH)?;
         synopsis.validate()?;
-        assert_eq!(synopsis.entries.len(), menu_data::SYNOPSIS_COUNT);
-        assert_eq!(
-            journal_keys.get_or_insert_with(|| synopsis.mappings.clone()),
-            &synopsis.mappings,
-            "{language:?} changed saved journal event keys"
+        observe!(format_args!("{language:?}");
+            synopsis.entries.len() => menu_data::SYNOPSIS_COUNT;
+            journal_keys.get_or_insert_with(|| synopsis.mappings.clone()) => &synopsis.mappings,
+                "saved journal event keys changed";
         );
-        let locations =
-            catalogue::<overworld::Landmark>(output.path(), overworld::document::LOCATIONS)?;
+        let locations = catalogue::<overworld::Landmark>(output, overworld::document::LOCATIONS)?;
         let landmarks = overworld::Landmarks::from_catalogue(&locations)?;
-        assert_eq!(
-            landmarks
-                .worlds
-                .iter()
-                .flatten()
-                .filter(|entry| entry.guidepost.is_some())
-                .count(),
-            12
-        );
+        let places = landmarks.worlds.iter().flatten();
+        assert_eq!(places.filter(|e| e.guidepost.is_some()).count(), 12);
         let world_map: menu_data::world_map::document::Document =
-            json(output.path(), menu_data::WORLD_MAP_PATH)?;
-        let fields = field_directory::bindings(output.path())?;
+            output.load(menu_data::WORLD_MAP_PATH)?;
+        let fields = field_directory::bindings(output)?;
         for (field, location) in world_map.field_locations {
             fields.original(&field)?;
             locations.get(&location)?;
         }
-        let shops = catalogue::<menu_data::world_map::Shop>(output.path(), "bindings/shops.jsonc")?;
+        let shops = catalogue::<menu_data::world_map::Shop>(output, "bindings/shops.jsonc")?;
         assert_eq!(shops.len(), 52);
         for shop in shops.values() {
             assert!(!shop.stock.is_empty());
@@ -1068,7 +1001,7 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
                 shops.get(key)?;
             }
         }
-        let presentation: serde_json::Value = json(output.path(), menu_data::PRESENTATION_PATH)?;
+        let presentation: serde_json::Value = output.load(menu_data::PRESENTATION_PATH)?;
         let labels: BTreeMap<String, String> =
             serde_json::from_value(presentation["labels"].clone())?;
         for (key, label) in &labels {
@@ -1079,15 +1012,11 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
         }
         let captions: menu_data::ItemCaptions =
             serde_json::from_value(presentation["items"].clone())?;
-        assert_eq!(captions.item_categories.len(), 48);
-        assert_eq!(captions.inventory_categories.len(), 9);
+        observe!(captions.item_categories.len() => 48, captions.inventory_categories.len() => 9);
         let confirm = menu_data::MenuSpan::Button { sprite: 6 };
         let cancel = menu_data::MenuSpan::Button { sprite: 8 };
-        assert_eq!(
-            captions.item_group_prompt.unwrap().single_line()?.first(),
-            Some(&confirm)
-        );
-        let manual: menu_data::TrainingManual = json(output.path(), menu_data::MANUAL_PATH)?;
+        observe!(captions.item_group_prompt.unwrap().single_line()?.first() => Some(&confirm));
+        let manual: menu_data::TrainingManual = output.load(menu_data::MANUAL_PATH)?;
         let contains = |chapter: usize, topic: usize, button| {
             manual.chapters[chapter].topics[topic]
                 .paragraphs
@@ -1098,12 +1027,7 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
         assert!(contains(0, 1, &confirm)); // Basic attacks
         assert!(contains(1, 0, &confirm)); // EX Gem confirmation
         assert!(contains(5, 0, &cancel)); // Unison position two
-        assert!(
-            synopsis
-                .entries
-                .values()
-                .any(|entry| !entry.updates.is_empty())
-        );
+        assert!(synopsis.entries.values().any(|e| !e.updates.is_empty()));
         if language == Language::French {
             use symphonia_constants::TechniqueId;
             for (id, name) in [
@@ -1111,7 +1035,7 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
                 (TechniqueId::StormDance, "Danse orageuse"),
             ] {
                 let key = techniques::logical_key(id.raw().into())?;
-                let entry: arte::document::Entry = json(output.path(), &key.entry_path())?;
+                let entry = output.entry(&key)?;
                 assert_eq!(entry.text["name"], name);
             }
         }
@@ -1123,7 +1047,7 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
                 .collect();
             ensure!(!recipes.is_empty(), "missing crafting recipes");
             for key in recipes {
-                let recipe: menu_data::crafting::Recipe = json(output.path(), &key.entry_path())?;
+                let recipe = output.entry(key)?;
                 items.get(&recipe.result)?;
                 for (ingredient, count) in recipe.ingredients {
                     items.get(&ingredient)?;
@@ -1132,12 +1056,14 @@ fn installed_gameplay_menu_tables_prepare_in_all_languages() -> Result<()> {
             }
             assert_eq!(synopsis.record(0)?.title, "Light of the Oracle");
             assert_eq!(synopsis.months["january"], "Jan");
-            let mut unicode = strategy.clone();
-            unicode.keyboard["rows"][0] = serde_json::json!("éあCDEFGHIJ");
-            let captions = unicode.captions(&diagnostics)?;
-            assert_eq!(captions.keyboard()?.chars().count(), 90);
-            assert!(captions.keyboard()?.starts_with("éあ"));
-            unicode.keyboard["rows"][0] = serde_json::json!("short");
+            let mut unicode = strategy;
+            let original = unicode.captions(&diagnostics)?;
+            let tail: String = original.keyboard()?.chars().skip(10).collect();
+            unicode.keyboard = format!("éあCDEFGHIJ{tail}").into();
+            let edited = unicode.captions(&diagnostics)?;
+            let keyboard = edited.keyboard()?;
+            observe!(keyboard.chars().count() => 90, keyboard.starts_with("éあ"));
+            unicode.keyboard = keyboard.chars().take(89).collect::<String>().into();
             assert!(unicode.captions(&diagnostics).is_err());
         }
     }

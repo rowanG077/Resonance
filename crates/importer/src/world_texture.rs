@@ -51,20 +51,36 @@ fn color16(kind: u32, value: u16) -> Result<[u8; 4]> {
     })
 }
 
-fn cmpr_palette(block: &[u8]) -> Result<[[u8; 4]; 4]> {
-    let c0 = dol::u16(block, 0)?;
-    let c1 = dol::u16(block, 2)?;
-    let a = rgb565(c0);
-    let b = rgb565(c1);
-    let blend = |na: u16, nb: u16| {
-        std::array::from_fn(|i| ((u16::from(a[i]) * na + u16::from(b[i]) * nb) / (na + nb)) as u8)
-    };
-    Ok(if c0 > c1 {
-        [a, b, blend(5, 3), blend(3, 5)]
-    } else {
-        let average = blend(1, 1);
-        [a, b, average, [average[0], average[1], average[2], 0]]
-    })
+/// CMPR and BC encode the same two RGB565 endpoints. The console uses
+/// 5:3 interpolation and retains the midpoint RGB at zero alpha. BC uses
+/// rounded thirds and transparent black. BC2 and BC3 always store four colors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Palette {
+    Cmpr,
+    Bc1,
+    Opaque,
+}
+
+impl Palette {
+    pub fn colors(self, first: u16, second: u16) -> [[u8; 4]; 4] {
+        let a = rgb565(first);
+        let b = rgb565(second);
+        let blend = |x: u16, y: u16, round: u16| {
+            std::array::from_fn(|i| {
+                ((x * u16::from(a[i]) + y * u16::from(b[i]) + round) / (x + y)) as u8
+            })
+        };
+        let (low, high) = match (self, first <= second) {
+            (Self::Cmpr, true) => {
+                let mid = blend(1, 1, 0);
+                (mid, [mid[0], mid[1], mid[2], 0])
+            }
+            (Self::Bc1, true) => (blend(1, 1, 0), [0; 4]),
+            (Self::Cmpr, false) => (blend(5, 3, 0), blend(3, 5, 0)),
+            _ => (blend(2, 1, 1), blend(1, 2, 1)),
+        };
+        [a, b, low, high]
+    }
 }
 
 fn image(
@@ -93,7 +109,8 @@ fn image(
         let mut palettes = [[[0; 4]; 4]; 4];
         if format == 14 {
             for (palette, sub) in palettes.iter_mut().zip(block.as_chunks::<8>().0) {
-                *palette = cmpr_palette(sub)?;
+                native!(be sub; u16 { first: 0, second: 2 });
+                *palette = Palette::Cmpr.colors(first, second);
             }
         }
         for y in 0..block_height.min(height - top) {
@@ -146,8 +163,7 @@ fn image(
 }
 
 pub(crate) fn model_palette(model: &[u8]) -> Result<&[u8]> {
-    let start = dol::u32(model, 0)? as usize;
-    let end = dol::u32(model, 4)? as usize;
+    native!(be model; offset { start: 0, end: 4 });
     let tpl = lookup!(model[start..end] => "model palette exceeds source")?;
     ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "missing model TPL");
     Ok(tpl)
@@ -165,8 +181,7 @@ pub(crate) fn tpl_base_image(tpl: &[u8], index: usize) -> Result<Pixels> {
 }
 
 fn table_entry(tpl: &[u8], index: usize) -> Result<usize> {
-    let count = dol::u32(tpl, 4)? as usize;
-    ensure!(index < count, "texture index exceeds TPL");
+    native!(be tpl; count: offset @ 4 => index < count, "texture index exceeds TPL");
     Ok(dol::u32(tpl, 8)? as usize + index * 8)
 }
 
@@ -180,22 +195,21 @@ pub(crate) fn tpl_pixels(
 ) -> Result<Vec<Pixels>> {
     ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "invalid TPL header");
     let entry = table_entry(tpl, index)?;
-    let descriptor = dol::u32(tpl, entry)? as usize;
-    let width = usize::from(dol::u16(tpl, descriptor + 2)?);
-    let height = usize::from(dol::u16(tpl, descriptor)?);
-    ensure!(
-        (1..=4096).contains(&width) && (1..=4096).contains(&height),
-        "invalid texture dimensions"
-    );
-    let format = dol::u32(tpl, descriptor + 4)?;
+    native! { be tpl;
+        descriptor: offset @ entry;
+        index { width: descriptor + 2, height: descriptor };
+        check (1..=4096).contains(&width) && (1..=4096).contains(&height),
+            "invalid texture dimensions";
+        format: u32 @ descriptor + 4;
+    }
     let palette = if matches!(format, 8..=10) {
-        let header = dol::u32(tpl, entry + 4)? as usize;
-        ensure!(header != 0, "indexed texture has no palette");
-        let entries = usize::from(dol::u16(tpl, header)?);
-        ensure!(
-            explicit_tail || palette_offset < entries,
-            "indexed texture palette window exceeds its table"
-        );
+        native! { be tpl;
+            header: offset @ entry + 4;
+            check header != 0, "indexed texture has no palette";
+            entries: index @ header;
+            check explicit_tail || palette_offset < entries,
+                "indexed texture palette window exceeds its table";
+        }
         let capacity = match format {
             8 => 16,
             9 => 256,
@@ -208,10 +222,8 @@ pub(crate) fn tpl_pixels(
                 .checked_add(capacity)
                 .and_then(|entries| entries.checked_mul(2))
                 .context("indexed palette offset overflows")?;
-            let end = start
-                .checked_add(bytes)
-                .context("indexed palette window overflows")?;
-            ensure!(end <= tpl.len(), "indexed palette window exceeds TPL bytes");
+            native!(end = start.checked_add(bytes).context("indexed palette window overflows")? =>
+                end <= tpl.len(), "indexed palette window exceeds TPL bytes");
             capacity
         } else {
             capacity.min(entries - palette_offset)
@@ -220,10 +232,7 @@ pub(crate) fn tpl_pixels(
             color16(kind, dol::u16(tpl, start + index * 2)?)
         })?
     } else {
-        ensure!(
-            palette_offset == 0,
-            "unindexed texture has no palette windows"
-        );
+        requirements!("unindexed texture has no palette windows" => palette_offset == 0);
         Vec::new()
     };
     let mut offset = dol::u32(tpl, descriptor + 8)? as usize;
@@ -266,16 +275,17 @@ pub(crate) fn tpl_palette_capacity(tpl: &[u8], index: usize) -> Result<usize> {
     })
 }
 
+pub(super) fn wrap(value: u32, invalid: &str) -> Result<TextureWrap> {
+    match value {
+        0 => Ok(TextureWrap::Clamp),
+        1 => Ok(TextureWrap::Repeat),
+        2 => Ok(TextureWrap::Mirror),
+        _ => bail!("{invalid} {value}"),
+    }
+}
+
 pub(crate) fn sampler(tpl: &[u8], descriptor: usize) -> Result<Sampler> {
-    let wrap = |offset: usize| -> Result<TextureWrap> {
-        let value = dol::u32(tpl, descriptor + offset)?;
-        Ok(match value {
-            0 => TextureWrap::Clamp,
-            1 => TextureWrap::Repeat,
-            2 => TextureWrap::Mirror,
-            _ => bail!("invalid texture wrap {value}"),
-        })
-    };
+    let wrap = |offset: usize| wrap(dol::u32(tpl, descriptor + offset)?, "invalid texture wrap");
     let filter = |offset: usize| -> Result<Filter> {
         let value = dol::u32(tpl, descriptor + offset)?;
         Ok(match value {

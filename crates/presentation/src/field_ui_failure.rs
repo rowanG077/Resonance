@@ -23,7 +23,7 @@ pub(crate) fn update(world: &mut World) {
         for (key, y, size) in [("area_unavailable", 181., 23.), ("area_retry", 225., 19.)] {
             skit::centered(
                 &mut batch,
-                &art.font,
+                art.font(),
                 art.menu.label(key)?,
                 y,
                 size,
@@ -31,8 +31,8 @@ pub(crate) fn update(world: &mut World) {
                 false,
             )?;
         }
-        let geometry = batch.geometry([art.font.width, art.font.height]);
-        let material = art.dialogue.surfaces[FONT_ATLAS].clone();
+        let geometry = batch.geometry([art.font().width, art.font().height]);
+        let material = art.dialogue.font.clone();
         Ok((
             geometry,
             MeshMaterial2d(material),

@@ -225,3 +225,8 @@ For group exchanges, check `battle/victory/groups.jsonc`. Every entry in
 `requirements.conditions` must pass. Affection ranks start at zero.
 Exchange 27 uses `rank_below` 1 for Colette and `rank_at_least` 3 for Genis,
 so she must be first and he must be fourth or lower.
+
+An ordinary exchange uses `selection.gate` to test a 16-bit random draw.
+For example, `{"mask": 7, "accepted": 0}` passes when the lowest three
+bits are clear, giving a one-in-eight chance. The mask must be nonzero.
+Every bit set in `accepted` must also be set in `mask`.

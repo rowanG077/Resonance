@@ -1,21 +1,16 @@
 use super::*;
+use resonance_content::observe;
 use std::io::{Cursor, Write};
 
 pub(crate) fn fixture() -> (Vec<u8>, Vec<u8>) {
-    let mut header = vec![0; 40];
-    header[8..12].copy_from_slice(&32_u32.to_le_bytes());
-    header[12..16].copy_from_slice(&1_u32.to_le_bytes());
-    header[24..28].copy_from_slice(&24_u32.to_le_bytes());
-    header[28..32].copy_from_slice(&2_u32.to_le_bytes());
-    header.extend(name_hash("test.bin").to_le_bytes());
-    header.extend(0_u32.to_le_bytes());
+    let mut header = native_row!(48; 8 => 32u32, 12 => 1u32, 24 => 24u32, 28 => 2u32,
+        40 => name_hash("test.bin"))
+    .to_vec();
     for (name, offset) in [("test.bin", 0_u64), ("orphan.bin", 3)] {
-        header.extend(3_u64.to_le_bytes());
-        header.extend(3_u64.to_le_bytes());
-        header.extend(offset.to_le_bytes());
-        header.extend(name_hash(name).to_le_bytes());
-        header.extend(b"BIN\0\0\0\0\0\0\0");
-        header.extend([3, 0]);
+        let mut record = native_row!(40; 0 => 3u64, 8 => 3u64, 16 => offset,
+            24 => name_hash(name), 38 => 3u8);
+        record[28..31].copy_from_slice(b"BIN");
+        header.extend(record);
     }
     (header, b"abcxyz".to_vec())
 }
@@ -25,48 +20,29 @@ fn physical_records_include_unindexed_resources() -> Result<()> {
     let (bytes, data) = fixture();
     let directory = Directory::parse(&bytes, data.len() as u64)?;
     assert_eq!(directory.entries.len(), 2);
-    assert_eq!(
-        directory
-            .find("TEST.BIN")
-            .unwrap()
-            .read(&mut Cursor::new(&data))?,
-        b"abc"
+    let mut stream = Cursor::new(&data);
+    observe!(
+        directory.find("TEST.BIN").unwrap().read(&mut stream)? => b"abc",
+        directory.find("orphan.bin").is_none(),
+        !directory.entries[1].indexed,
+        directory.entries[1].read(&mut Cursor::new(&data))? => b"xyz",
     );
-    assert!(directory.find("orphan.bin").is_none());
-    assert!(!directory.entries[1].indexed);
-    assert_eq!(directory.entries[1].read(&mut Cursor::new(&data))?, b"xyz");
     // These names and hashes occur in the installed source's own references.
-    assert_eq!(name_hash("BTL_EV002.SO"), 0xb3f9_dff7);
-    assert_eq!(name_hash("FC_W236.SKP"), 0xba29_f632);
+    observe!(name_hash("BTL_EV002.SO") => 0xb3f9_dff7, name_hash("FC_W236.SKP") => 0xba29_f632);
     Ok(())
 }
 
 #[test]
 fn directory_rejects_truncation_bad_lookup_and_data_ranges() {
     let (header, data) = fixture();
-    for end in 0..header.len() {
-        assert!(
-            Directory::parse(&header[..end], data.len() as u64).is_err(),
-            "length {end}"
-        );
-    }
-    for (at, value) in [
-        (8, u32::MAX),
-        (24, u32::MAX),
-        (28, u32::MAX),
-        (44, 2),
-        (40, 0),
-    ] {
-        let mut broken = header.clone();
-        broken[at..at + 4].copy_from_slice(&value.to_le_bytes());
-        assert!(
-            Directory::parse(&broken, data.len() as u64).is_err(),
-            "offset {at}"
-        );
-    }
+    let read = |bytes: &[u8]| Directory::parse(bytes, data.len() as u64);
+    crate::tests::rejects_native!(header, read, 0..header.len();
+        8 => u32::MAX, 24 => u32::MAX, 28 => u32::MAX,
+        44 => 2u32, 40 => 0u32,
+    );
     assert!(Directory::parse(&header, 5).is_err());
     let mut broken = header;
-    broken[64..72].copy_from_slice(&u64::MAX.to_le_bytes());
+    native_row!(mut broken; 64 => u64::MAX);
     assert!(Directory::parse(&broken, u64::MAX).is_err());
 }
 

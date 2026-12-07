@@ -1,5 +1,6 @@
 //! Stored spell parameters and portrait schedules.
 use super::Scene;
+use crate::battle_action::positive;
 use anyhow::{Context, Result, ensure};
 
 #[symphonia_script::asset(kind, strict, PartialEq)]
@@ -17,19 +18,20 @@ pub struct CasterLift {
 }
 
 impl CasterLift {
+    pub fn landing(&self, gesture_tick: u16) -> u32 {
+        u32::from(self.fall_tick) + u32::from(self.rise_until.saturating_sub(gesture_tick))
+    }
+
     pub fn lift_height(&self, gesture_tick: u16) -> f32 {
         self.rise_speed * (f32::from(self.rise_until) - f32::from(gesture_tick))
     }
 
     fn validate(&self, gesture_tick: u16, lifetime: u16) -> Result<()> {
-        let rise = self.rise_until.saturating_sub(gesture_tick);
-        ensure!(
-            rise > 0
-                && self.fall_tick >= self.rise_until
-                && u32::from(self.fall_tick) + u32::from(rise) <= u32::from(lifetime)
-                && self.rise_speed > 0.
-                && self.lift_height(gesture_tick).is_finite(),
-            "invalid caster lift"
+        requirements!("invalid caster lift" =>
+            self.rise_until>gesture_tick,
+            self.fall_tick>=self.rise_until,
+            self.landing(gesture_tick)<=u32::from(lifetime),
+            positive(self.lift_height(gesture_tick))
         );
         Ok(())
     }
@@ -168,9 +170,17 @@ pub enum PatternPlacement {
 }
 
 #[symphonia_script::asset(kind, strict, omit_none, Copy, Default, PartialEq)]
-pub enum PatternPolicy {
+pub enum PatternPolicy<P = crate::battle_action::ActionPose, E = ()> {
     #[default]
     Static,
+    /// A support spell binds the transfer before its first recipient visit.
+    #[serde(skip)]
+    TransferRecovery {
+        appearance: E,
+        apex: f32,
+        speed: f32,
+        benefit: super::RecoveryBenefit,
+    },
     TrackGround {
         start: u16,
         end: u16,
@@ -178,7 +188,7 @@ pub enum PatternPolicy {
     },
     CasterPose {
         tick: u16,
-        gesture: crate::battle_action::ActionPose,
+        gesture: P,
         lift: Option<CasterLift>,
     },
     CaptureRecipient {
@@ -187,11 +197,59 @@ pub enum PatternPolicy {
     },
 }
 
+impl<P, E> PatternPolicy<P, E> {
+    /// Source ticks start at zero. A bound release includes its opening transition
+    /// and one final visit after the caster has landed.
+    pub fn validate(
+        &self,
+        origin: PatternOrigin,
+        lifetime: u16,
+        transition: Option<u16>,
+    ) -> Result<()> {
+        let active = |at: u16| transition.is_none_or(|last| at > last) && at < lifetime;
+        match *self {
+            Self::Static => {}
+            Self::TransferRecovery {
+                apex,
+                speed,
+                benefit,
+                ..
+            } => {
+                ensure!(
+                    transition.is_some(),
+                    "transfer recovery requires a support spell"
+                );
+                requirements!("invalid recovery transfer" =>
+                    origin==PatternOrigin::Caster, transition==Some(0),
+                    apex.is_finite(),positive(speed),benefit.invalid_reason().is_none()
+                );
+            }
+            Self::TrackGround { start, end, speed } => {
+                requirements!("invalid spell tracking interval" =>
+                    active(start),start<end,end<=lifetime,positive(speed)
+                );
+            }
+            Self::CasterPose { tick, lift, .. } => {
+                ensure!(active(tick), "caster gesture exceeds lifetime");
+                if let Some(lift) = lift {
+                    lift.validate(tick, lifetime - u16::from(transition.is_some()))?;
+                }
+            }
+            Self::CaptureRecipient { at, radius } => {
+                ensure!(active(at), "recipient capture exceeds lifetime");
+                ensure!(positive(radius), "invalid recipient capture radius");
+            }
+        }
+        Ok(())
+    }
+}
+
 #[symphonia_script::asset(omit_none, strict, Copy, PartialEq)]
-pub struct PatternEffect {
+pub struct PatternEffect<E = u16, T: Default + PartialEq = Option<u16>> {
     /// Omit for initialization, one update before active tick zero in a stored scene.
-    pub tick: Option<u16>,
-    pub member: u16,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub tick: T,
+    pub member: E,
     pub placement: PatternPlacement,
     pub heading_offset: Option<f32>,
     pub deferred: bool,
@@ -246,11 +304,14 @@ pub enum PatternAim {
     Captured,
     #[default]
     Live,
+    /// Aim at the retained origin's XZ and this absolute height.
     AtHeight(f32),
+    /// Resolve the body center independently for each shot.
     CasterAbove {
         center_height_scale: f32,
         height_offset: f32,
     },
+    /// Keep the allocation visit's aim for initialization on the next visit.
     ForwardCone {
         minimum_dot: f32,
         vertical_limit: f32,
@@ -272,9 +333,8 @@ impl SpellRecipe {
                 .as_ref()
                 .context("spell recipe portrait is missing")?;
             let alternate = matches!(cutin.enemy_portrait, Some(EnemyPortrait::Alternate { .. }));
-            ensure!(
-                portrait.images.len() == 1 + usize::from(alternate),
-                "spell recipe requires one image per portrait"
+            requirements!("spell recipe requires one image per portrait" =>
+                portrait.images.len() == 1 + usize::from(alternate)
             );
         }
         match self {
@@ -283,9 +343,8 @@ impl SpellRecipe {
                 ensure!(!summon.contacts.is_empty(), "empty summon contact schedule");
                 for contact in &summon.contacts {
                     // Arrival is tick zero. A callback at duration still launches before cleanup.
-                    ensure!(
-                        contact.tick <= scene.duration,
-                        "summon contact exceeds lifetime"
+                    requirements!("summon contact exceeds lifetime" =>
+                        contact.tick <= scene.duration
                     );
                     validate_projectile(scene, contact.projectile.into(), contact.hit_variant)?;
                 }
@@ -297,30 +356,24 @@ impl SpellRecipe {
 
 impl PatternCutin {
     fn validate(&self, lifetime: u16) -> Result<()> {
-        ensure!(
-            lifetime <= 3600 && self.tick < lifetime && self.duration > 0,
-            "invalid spell portrait schedule"
-        );
-        ensure!(
-            self.voices.iter().all(|(tick, _)| *tick < lifetime)
-                && self.voices.windows(2).all(|pair| pair[0].0 < pair[1].0),
-            "invalid spell voice schedule"
-        );
-        ensure!(
-            self.reveal.as_ref().is_none_or(|(tick, title, duration)| {
-                *duration > 0
-                    && *tick < lifetime
-                    && !title.is_empty()
-                    && !title.chars().any(char::is_control)
-            }),
-            "invalid spell title reveal"
-        );
-        ensure!(
-            self.deferred_notice.is_none_or(|(tick, duration)| {
-                self.reveal.is_none() && tick < lifetime && duration > 0
-            }),
-            "invalid deferred spell notice"
-        );
+        requirements! {
+            "invalid spell portrait schedule" =>
+                lifetime <= 3600, self.tick < lifetime, self.duration > 0;
+            "invalid spell voice schedule" =>
+                self.voices.iter().all(|(tick, _)| *tick < lifetime),
+                self.voices.windows(2).all(|pair| pair[0].0 < pair[1].0);
+            "invalid spell title reveal" =>
+                self.reveal.as_ref().is_none_or(|(tick, title, duration)| {
+                    *duration > 0
+                        && *tick < lifetime
+                        && !title.is_empty()
+                        && !title.chars().any(char::is_control)
+                });
+            "invalid deferred spell notice" =>
+                self.deferred_notice.is_none_or(|(tick, duration)| {
+                    self.reveal.is_none() && tick < lifetime && duration > 0
+                });
+        }
         Ok(())
     }
 }
@@ -351,14 +404,11 @@ impl PatternSpell {
     }
 
     fn validate(&self, lifetime: u16) -> Result<()> {
-        ensure!(
-            (46..=3600).contains(&lifetime),
-            "invalid pattern spell lifetime"
-        );
-        ensure!(
-            self.heading_offset.is_finite() && self.heading_offset.abs() <= 360.,
-            "invalid pattern spell heading"
-        );
+        requirements! {
+            "invalid pattern spell lifetime" => (46..=3600).contains(&lifetime);
+            "invalid pattern spell heading" =>
+                self.heading_offset.is_finite(), self.heading_offset.abs() <= 360.;
+        }
         match self.origin {
             PatternOrigin::SceneGround { toward_caster } => ensure!(
                 toward_caster.is_finite() && (0. ..=10000.).contains(&toward_caster),
@@ -370,38 +420,18 @@ impl PatternSpell {
         if let Some(cutin) = &self.cutin {
             cutin.validate(lifetime)?;
         }
-        match self.policy {
-            PatternPolicy::Static => {}
-            PatternPolicy::TrackGround { start, end, .. } => ensure!(
-                start < end && end <= lifetime,
-                "invalid spell tracking interval"
-            ),
-            PatternPolicy::CasterPose { tick, lift, .. } => {
-                ensure!(tick < lifetime, "caster gesture exceeds lifetime");
-                if let Some(lift) = lift {
-                    lift.validate(tick, lifetime)?;
-                }
-            }
-            PatternPolicy::CaptureRecipient { at, .. } => {
-                ensure!(at < lifetime, "recipient capture exceeds lifetime");
-            }
+        self.policy.validate(self.origin, lifetime, None)?;
+        requirements! {
+            "pattern effect exceeds lifetime" =>
+                self.effects
+                    .iter()
+                    .all(|effect| effect.tick.is_none_or(|tick| tick < lifetime));
+            "invalid pattern spell contact count" => self.contacts.len() <= 64;
+            "spell contacts are out of order" =>
+                self.contacts
+                    .windows(2)
+                    .all(|pair| pair[0].tick <= pair[1].tick);
         }
-        ensure!(
-            self.effects
-                .iter()
-                .all(|effect| effect.tick.is_none_or(|tick| tick < lifetime)),
-            "pattern effect exceeds lifetime"
-        );
-        ensure!(
-            self.contacts.len() <= 64,
-            "invalid pattern spell contact count"
-        );
-        ensure!(
-            self.contacts
-                .windows(2)
-                .all(|pair| pair[0].tick <= pair[1].tick),
-            "spell contacts are out of order"
-        );
         for contact in &self.contacts {
             ensure!(
                 contact.tick < lifetime,
@@ -424,11 +454,10 @@ fn validate_projectile<W>(scene: &Scene<W>, row: usize, hit_variant: Option<u8>)
 }
 
 fn validate_point(point: [f32; 3]) -> Result<()> {
-    ensure!(
+    requirements!("invalid pattern spell point" =>
         point
             .iter()
-            .all(|value| value.is_finite() && value.abs() <= 100000.),
-        "invalid pattern spell point"
+            .all(|value| value.is_finite() && value.abs() <= 100000.)
     );
     Ok(())
 }
@@ -507,91 +536,88 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[test]
-    fn tracking_and_capture_use_active_scene_ticks() {
-        let mut recipe = pattern();
-        let track = |start, end| PatternPolicy::TrackGround {
-            start,
-            end,
-            speed: 1.,
-        };
-        let capture = |at| PatternPolicy::CaptureRecipient { at, radius: 1. };
-        for policy in [track(0, 100), capture(0), capture(99)] {
-            recipe.policy = policy;
-            assert!(recipe.validate(100).is_ok(), "{policy:?}");
-        }
-        for policy in [
-            track(10, 10),
-            track(11, 10),
-            track(0, 101),
-            track(0, u16::MAX),
-            capture(100),
-            capture(u16::MAX),
-        ] {
-            recipe.policy = policy;
-            assert!(recipe.validate(100).is_err(), "{policy:?}");
-        }
-    }
+    crate::scenarios! {
+        setup { let recipe = pattern(); }
 
-    #[test]
-    fn forward_cone_supplies_its_own_velocity_for_stored_and_resident_contacts() -> Result<()> {
-        let mut stored = pattern();
-        let mut resident: crate::battle_projectile::ResidentSpell =
-            serde_json::from_value(serde_json::json!({
-                "duration": 100, "origin": {"kind": "caster"}, "contacts": [],
-                "hits": [{"kind": "magic", "power": "normal"}]
-            }))?;
-        let cone = PatternAim::ForwardCone {
-            minimum_dot: 0.5,
-            vertical_limit: 0.35,
-        };
-        let velocity = Some([1., 0., 0.]);
-        for (aim, velocity, valid) in [
-            (cone, None, true),
-            (cone, velocity, false),
-            (PatternAim::Live, velocity, true),
-        ] {
-            stored.contacts[0].aim = aim;
-            stored.contacts[0].velocity = velocity;
-            resident.contacts.clone_from(&stored.contacts);
-            assert_eq!(stored.validate(100).is_ok(), valid);
-            assert_eq!(resident.validate().is_ok(), valid);
+        tracking_and_capture_use_active_scene_ticks {
+            let track = |start, end| PatternPolicy::TrackGround {
+                start,
+                end,
+                speed: 1.,
+            };
+            let capture = |at| PatternPolicy::CaptureRecipient { at, radius: 1. };
+            let validate = |policy| {
+                let mut edited = recipe.clone();
+                edited.policy = policy;
+                edited.validate(100)
+            };
+            crate::check::cases! { validate;
+                track(0,100) => ok;
+                capture(0) => ok;
+                capture(99) => ok;
+                track(10,10) => [];
+                track(11,10) => [];
+                track(0,101) => [];
+                track(0,u16::MAX) => [];
+                capture(100) => [];
+                capture(u16::MAX) => [];
+            }
         }
-        Ok(())
-    }
 
-    #[test]
-    fn fixed_pattern_rejects_invalid_timing_and_nonfinite_geometry() {
-        let mut recipe = pattern();
-        assert!(recipe.validate(100).is_ok());
-        recipe.contacts.push(recipe.contacts[0].clone());
-        assert!(recipe.validate(100).is_ok());
-        recipe.contacts[1].tick -= 1;
-        assert!(recipe.validate(100).is_err());
-        recipe.contacts[1].tick = 100;
-        assert!(recipe.validate(100).is_err());
-        recipe.contacts[1].tick -= 1;
-        assert!(recipe.validate(100).is_ok());
-        recipe.contacts[0].offset[2] = f32::NAN;
-        assert!(recipe.validate(100).is_err());
-        recipe.contacts[0].offset[2] = 0.;
-        recipe.heading_offset = f32::INFINITY;
-        assert!(recipe.validate(100).is_err());
-    }
+        forward_cone_supplies_its_own_velocity_for_stored_and_resident_contacts {
+            let mut stored = recipe;
+            let mut resident: crate::battle_projectile::ResidentSpell =
+                serde_json::from_value(serde_json::json!({
+                    "duration": 100, "origin": {"kind": "caster"}, "contacts": [],
+                    "hits": [{"kind": "magic", "power": "normal"}]
+                }))?;
+            let cone = PatternAim::ForwardCone {
+                minimum_dot: 0.5,
+                vertical_limit: 0.35,
+            };
+            let velocity = Some([1., 0., 0.]);
+            for (aim, velocity, valid) in [
+                (cone, None, true),
+                (cone, velocity, false),
+                (PatternAim::Live, velocity, true),
+            ] {
+                stored.contacts[0].aim = aim;
+                stored.contacts[0].velocity = velocity;
+                resident.contacts.clone_from(&stored.contacts);
+                assert_eq!(stored.validate(100).is_ok(), valid);
+                assert_eq!(resident.validate().is_ok(), valid);
+            }
+        }
 
-    #[test]
-    fn scene_reader_validates_projectile_bindings_and_effect_dependencies() {
-        let mut entry = serde_json::json!({
-            "effects": "battle/scenes/test/effects.jsonc", "duration": 100,
-        });
-        assert!(read_scene(&entry).is_ok());
-        entry["spell_recipe"] = serde_json::to_value(SpellRecipe::FixedPattern(pattern())).unwrap();
-        let error = format!("{:#}", read_scene(&entry).unwrap_err());
-        assert!(error.contains("projectile is missing"), "{error}");
-        entry.as_object_mut().unwrap().remove("spell_recipe");
-        entry["effects"] = "missing-effects.json".into();
-        let error = format!("{:#}", read_scene(&entry).unwrap_err());
-        assert!(error.contains("missing fixture document"), "{error}");
+        fixed_pattern_rejects_invalid_timing_and_nonfinite_geometry {
+            let mut recipe = recipe;
+            assert!(recipe.validate(100).is_ok());
+            recipe.contacts.push(recipe.contacts[0].clone());
+            assert!(recipe.validate(100).is_ok());
+            recipe.contacts[1].tick -= 1;
+            assert!(recipe.validate(100).is_err());
+            recipe.contacts[1].tick = 100;
+            assert!(recipe.validate(100).is_err());
+            recipe.contacts[1].tick -= 1;
+            assert!(recipe.validate(100).is_ok());
+            recipe.contacts[0].offset[2] = f32::NAN;
+            assert!(recipe.validate(100).is_err());
+            recipe.contacts[0].offset[2] = 0.;
+            recipe.heading_offset = f32::INFINITY;
+        } => [recipe.validate(100).is_err()];
+
+        scene_reader_validates_projectile_bindings_and_effect_dependencies {
+            let entry = serde_json::json!({
+                "effects": "battle/scenes/test/effects.jsonc", "duration": 100,
+            });
+            assert!(read_scene(&entry).is_ok());
+            let recipe = serde_json::to_value(SpellRecipe::FixedPattern(recipe)).unwrap();
+            crate::check::cases! {
+                |(path,value)|read_scene(&crate::check::changed(&entry,path,value));
+                ("/spell_recipe",recipe) => ["projectile is missing"];
+                ("/effects","missing-effects.json".into()) => ["missing fixture document"];
+            }
+        }
     }
 
     pub(crate) fn summon_scene() -> serde_json::Value {
@@ -628,21 +654,16 @@ pub(crate) mod tests {
 
     #[test]
     fn summon_checks_callback_ticks_and_selected_hits() -> Result<()> {
-        let mut entry = summon_scene();
+        let entry = summon_scene();
         read_scene(&entry)?;
-        entry["spell_recipe"]["contacts"][1]["hit_variant"] = 0.into();
-        let error = format!("{:#}", read_scene(&entry).unwrap_err());
-        assert!(error.contains("no contact variant 0"), "{error}");
-        entry["spell_recipe"]["contacts"][1]["hit_variant"] = 1.into();
-        entry["projectiles"][0]["default_hit"] = 0.into();
-        assert!(read_scene(&entry).is_err());
-        entry["projectiles"][0]["default_hit"] = 1.into();
-        for tick in [101, u16::MAX] {
-            entry["spell_recipe"]["contacts"][0]["tick"] = tick.into();
-            assert!(read_scene(&entry).is_err());
+        crate::check::cases! {
+            |(path,value)| read_scene(&crate::check::changed(&entry,path,value));
+            ("/spell_recipe/contacts/1/hit_variant",0.into()) => ["no contact variant 0"];
+            ("/projectiles/0/default_hit",0.into()) => [];
+            ("/spell_recipe/contacts/0/tick",101.into()) => [];
+            ("/spell_recipe/contacts/0/tick",u16::MAX.into()) => [];
+            ("/spell_recipe/contacts",serde_json::json!([])) => [];
         }
-        entry["spell_recipe"]["contacts"] = serde_json::json!([]);
-        assert!(read_scene(&entry).is_err());
         Ok(())
     }
 }

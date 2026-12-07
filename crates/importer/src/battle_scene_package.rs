@@ -1,7 +1,7 @@
 //! Stored spell media. Scene rules, cut-ins and combat actions stay with Steam.
 
 use crate::{
-    battle_effect_media::{self, AtlasEntry, store},
+    battle_effect_media::{self, AtlasEntry, intern, store},
     character_models,
     prelude::*,
     world_gpl, world_motion, world_texture,
@@ -52,15 +52,13 @@ pub(crate) fn model(
                 character_models::dynamics(&mesh, &bindings, &scene.bone_names)?;
             for (index, motion) in motions.iter().enumerate() {
                 let Some(motion) = motion else { continue };
-                let bytes = world_motion::encode_bound(motion, &mesh, &bindings)?;
+                let motion = world_motion::Decoded::read(motion)?;
+                let mut skeleton = resonance_content::animation::Skeleton::from_glb(&mesh)?;
+                let bytes = motion.bind(&mut skeleton, &bindings)?.encode(&skeleton)?;
                 let path = store(files, format!("{stem}-animation-{index}.glb"), bytes);
                 let mut clip = output::clip(path, index as u16, None);
-                clip.pose_chains = character_models::pose_chains(
-                    motion,
-                    &bindings,
-                    &scene.bone_names,
-                    &scene.secondary_motion,
-                )?;
+                clip.pose_chains =
+                    motion.pose_chains(&bindings, &scene.bone_names, &scene.secondary_motion);
                 scene.clips.push(clip);
             }
         }
@@ -80,8 +78,7 @@ pub(crate) fn atlas(
     tpl: &[u8],
     owner: &str,
     slot: u8,
-    strides: &BTreeSet<u8>,
-    requested: &BTreeSet<(u8, u8)>,
+    requested: &BTreeMap<u8, BTreeSet<u8>>,
 ) -> Result<SceneAtlas> {
     ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "scene atlas is not a TPL");
     let count = dol::u32(tpl, 4)? as usize;
@@ -137,22 +134,22 @@ pub(crate) fn atlas(
         let default = AtlasEntry::selectors(&offsets, capacity);
         if capacity != 0 {
             let window = colors.min(capacity);
-            for &stride in strides.iter().filter(|&&stride| stride != 0) {
+            for &stride in requested.keys().filter(|&&stride| stride != 0) {
                 for selector in 0..=u8::MAX {
                     let offset = usize::from(selector) * usize::from(stride);
                     if offset + window > colors {
                         break;
                     }
-                    if let std::collections::btree_map::Entry::Vacant(e) = offsets.entry(offset) {
-                        e.insert(image_at(offset, None, false)?);
-                    }
+                    intern(&mut offsets, offset, |&at| image_at(at, None, false))?;
                 }
             }
         }
-        for &(stride, selector) in requested {
-            let offset = usize::from(stride) * usize::from(selector);
-            if stride != 0 && !offsets.contains_key(&offset) {
-                offsets.insert(offset, image_at(offset, None, true)?);
+        for (&stride, selectors) in requested {
+            if stride != 0 {
+                for &selector in selectors {
+                    let offset = usize::from(stride) * usize::from(selector);
+                    intern(&mut offsets, offset, |&at| image_at(at, None, true))?;
+                }
             }
         }
         let entry = AtlasEntry {
@@ -168,7 +165,7 @@ pub(crate) fn atlas(
     }
     ensure!(!entries.is_empty(), "scene atlas has no textures");
     let mut sets = BTreeMap::new();
-    for &stride in strides {
+    for &stride in requested.keys() {
         let set = AtlasEntry::register(&mut entries, |capacity| {
             if stride == 0 {
                 capacity
@@ -192,8 +189,8 @@ mod tests {
     #[test]
     fn sliding_windows_do_not_overwrite_deduplicated_pages() -> Result<()> {
         let tpl = include_bytes!("battle_scene_package/duplicate-palettes.tpl");
-        let strides = BTreeSet::from([8]);
-        let (atlases, sets, files) = atlas(tpl, "fixture", 0, &strides, &Default::default())?;
+        let strides = BTreeMap::from([(8, BTreeSet::new())]);
+        let (atlases, sets, files) = atlas(tpl, "fixture", 0, &strides)?;
         let names = files.iter().map(|(path, _)| path).collect::<BTreeSet<_>>();
         assert_eq!(names.len(), files.len());
         let image = atlases[0].palette_image(sets[&8], 1)?;

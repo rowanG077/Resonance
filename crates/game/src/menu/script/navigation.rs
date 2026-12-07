@@ -12,8 +12,8 @@ fn destination(key: &Key, allowed: &[Page]) -> Reply<Page> {
 }
 
 fn show(h: &mut Host<'_>, screen: &NativeValue) -> Reply {
-    h.require_update()?;
-    let key: Key = h.game_key(screen)?;
+    h.updating()?;
+    let key: Key = game_key(screen)?;
     let access = h.catalog.screens.get(&key).ok_or("unknown submenu")?.access;
     let admission = match (access, h.access) {
         (Service::Script, _) => None,
@@ -37,19 +37,17 @@ fn show(h: &mut Host<'_>, screen: &NativeValue) -> Reply {
         _ => return Err(format!("invalid submenu {key}")),
     };
     reject!(admission.is_some_and(|page| !h.menu.admit_page(page)));
-    h.navigate(Transition::Show(key, admission))?;
+    h.navigate(Transition::Visit(key, Entry::Subview(admission), None))?;
     scalar(true)
 }
 
 menu_api! {
-    navigation::close() => |h| {
-        h.require_update()?;
+    navigation::close() => |h = updating()| {
         h.require_page(h.menu.page() == Page::Main && h.menu.scripts.pending.is_none())?;
         h.menu.closed = true;
     };
     navigation::show(screen: SCREEN) -> Bool => values |h| { show(h, screen) };
-    navigation::back(mode: RETURN) => |h| {
-        h.require_update()?;
+    navigation::back(mode: RETURN) => |h = updating()| {
         h.require_plain_screen()?;
         reject!(
             h.menu.scripts.pending.is_some() || h.menu.scripts.has_waiter(),
@@ -77,26 +75,24 @@ menu_api! {
             handoff: mode == Return::ForwardInput as i32,
         })?;
     };
-    navigation::enter() => |h| {
-        h.require_update()?;
+    navigation::enter() => |h = updating()| {
         h.require_page(
             matches!(h.menu.page(), Page::Main | Page::Character)
                 && h.menu.scripts.pending.is_some(),
         )?;
         h.navigate(Transition::Enter)?;
     };
-    navigation::request(entry_index: usize) -> Bool => |h| {
-        h.require_update()?;
+    navigation::request(entry_index: usize) -> Bool => |h = updating()| {
         h.require_page(
             matches!(h.menu.page(), Page::Main | Page::Character)
                 && h.menu.scripts.pending.is_none(),
         )?;
-        let entry = h.menu.main_entry_key(entry_index).ok_or("invalid main command index")?;
-        let key = entry.clone();
-        reject!(!h.menu.link_enabled(&key, true));
+        let link = h.menu.main_links().get(entry_index).ok_or("invalid main command index")?;
+        reject!(!h.menu.link_enabled(link, true));
+        let key = link.key.clone();
         // Validate the wearer before confirming any editor. Only the stock
         // destination waits for the header slide before opening.
-        match h.catalog.destination(&key).script()? {
+        match Page::editor(link.access) {
             Some(page) if !h.menu.prepare_destination(page) => return scalar(false),
             Some(page) if page.screen() == key.as_str() => h.menu.scripts.pending = Some(page),
             _ => {
@@ -106,10 +102,9 @@ menu_api! {
         }
         true
     };
-    navigation::open_system(screen: SCREEN) -> Bool => values |h| {
-        h.require_update()?;
+    navigation::open_system(screen: SCREEN) -> Bool => values |h = updating()| {
         h.require_page(h.menu.page() == Page::System && h.menu.scripts.pending.is_none())?;
-        let page = destination(&h.game_key(screen)?, &[
+        let page = destination(&game_key(screen)?, &[
             Page::Slots(Mode::Save), Page::Slots(Mode::Load), Page::Customize,
         ])?;
         reject!(page == Page::Slots(Mode::Save) && !h.menu.at_save_point);

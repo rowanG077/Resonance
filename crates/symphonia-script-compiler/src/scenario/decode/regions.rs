@@ -30,9 +30,11 @@ pub(super) struct Regions<'a> {
 }
 
 impl<'a> Regions<'a> {
-    pub fn new(analysis: &'a scenario::Analysis, tasks: &BTreeSet<usize>) -> Self {
-        let base = analysis.header.code_base();
-        let mut boundaries = tasks.clone();
+    pub fn new(analysis: &'a scenario::Analysis, labels: &crate::scenario::Labels) -> Self {
+        let mut boundaries: BTreeSet<_> = labels
+            .iter()
+            .filter_map(|(&offset, label)| label.task.then_some(offset))
+            .collect();
         let mut incoming = BTreeMap::<_, Vec<_>>::new();
         for i in analysis.instructions.values() {
             if !analysis.instructions.contains_key(&i.end_pc()) {
@@ -40,7 +42,7 @@ impl<'a> Regions<'a> {
             }
             if let Some(target) = i.target() {
                 incoming
-                    .entry(base + target as usize * 2)
+                    .entry(analysis.header.offset(target))
                     .or_default()
                     .push(i.offset);
             }
@@ -48,7 +50,7 @@ impl<'a> Regions<'a> {
         let mut required = analysis
             .records
             .iter()
-            .map(|record| base + record.pc as usize * 2)
+            .map(|record| analysis.header.offset(record.pc))
             .collect::<BTreeSet<_>>();
         required.insert(analysis.header.auxiliary_offset());
         Self {
@@ -64,10 +66,6 @@ impl<'a> Regions<'a> {
 
     pub fn indent(&self) -> String {
         "    ".repeat(self.stack.len() + 1)
-    }
-
-    pub fn parent_indent(&self) -> String {
-        "    ".repeat(self.stack.len())
     }
 
     pub fn label(&mut self, out: &mut String, offset: usize, label: &str) {
@@ -103,8 +101,7 @@ impl<'a> Regions<'a> {
 
     fn jump(&self, at: usize) -> Option<usize> {
         let i = self.analysis.at_offset(at)?;
-        (i.encoding.mnemonic == "jump")
-            .then(|| self.analysis.header.code_base() + i.operand as usize * 2)
+        (i.encoding.mnemonic == "jump").then(|| self.analysis.header.offset(i.operand as u32))
     }
 
     fn predecessor(&self, offset: usize) -> Option<usize> {
@@ -179,7 +176,7 @@ impl<'a> Regions<'a> {
             let check = self.analysis.at_offset(body)?;
             let back = self.predecessor(end)?;
             if check.encoding.mnemonic != "branch_false"
-                || self.analysis.header.code_base() + check.operand as usize * 2 != exit
+                || self.analysis.header.offset(check.operand as u32) != exit
                 || self.jump(back)? != start
                 || back < check.end_offset()
             {

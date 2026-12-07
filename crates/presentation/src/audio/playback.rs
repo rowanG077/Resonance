@@ -1,14 +1,16 @@
 //! One Bevy session source combines music and a persistent cue studio.
-use super::{Feedback, MusicFrames, Recording, SHORT_LEAD_MS};
+use super::{Feedback, Recording, SHORT_LEAD_MS};
 use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
-use resonance_audio::playback::{ChannelCount, Decodable, SampleRate, Source};
+use resonance_audio::playback::{Decodable, Source};
 use resonance_audio::{
-    BLOCK_FRAMES,
-    cue::{Bank, Studio},
-    effect::Prepared as LoadedProgram,
+    BLOCK_FRAMES, CONTROL_FRAMES, CONTROLS_PER_BLOCK, cue::Studio,
+    effect::Prepared as LoadedProgram, recording::Player, volume::Startup,
 };
 use resonance_content::diagnostics::Diagnostics;
+#[cfg(test)]
+use resonance_content::observe;
+use resonance_content::requirements;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU32, Ordering},
@@ -17,23 +19,31 @@ use std::sync::{
 #[cfg(test)]
 use std::{fs, path::Path};
 
+type Cues = std::collections::BTreeMap<String, Arc<LoadedProgram>>;
 #[derive(Clone)]
 pub(crate) struct PlaybackAssets {
     music: Option<Arc<Recording>>,
-    cues: Option<Arc<Bank>>,
+    cues: Arc<Cues>,
+    reverbs: [[f32; 5]; 2],
     diagnostics: Diagnostics,
 }
 
-#[cfg(test)]
-pub(super) fn test_assets(music: Arc<Recording>, cues: Bank) -> PlaybackAssets {
-    PlaybackAssets {
-        music: Some(music),
-        cues: Some(Arc::new(cues)),
-        diagnostics: Diagnostics::new(true),
-    }
-}
-
 impl PlaybackAssets {
+    #[cfg(test)]
+    pub(super) fn test(music: Arc<Recording>, cues: Cues) -> Self {
+        Self {
+            music: Some(music),
+            cues: Arc::new(cues),
+            reverbs: super::fixtures::DRY,
+            diagnostics: Diagnostics::new(true),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cue_count(&self) -> usize {
+        self.cues.len()
+    }
+
     #[cfg(test)]
     pub(crate) fn cue_only(&self) -> Self {
         Self {
@@ -75,9 +85,8 @@ impl PlaybackAssets {
         let bank = snapshot
             .document::<startup::Cues>(&definition.cues)?
             .clone();
-        ensure!(
-            bank.version == startup::VERSION && !bank.cues.is_empty() && bank.cues.len() <= 1024,
-            "invalid title cue bank"
+        requirements!("invalid title cue bank" =>
+            bank.version == startup::VERSION, !bank.cues.is_empty(), bank.cues.len() <= 1024
         );
         for required in ["navigate", "confirm", "back", "error"] {
             ensure!(
@@ -86,7 +95,7 @@ impl PlaybackAssets {
             );
         }
         let reverbs = match bank.reverbs {
-            Some(reverbs) => reverbs,
+            Some(reverbs) => reverbs.into(),
             None => resonance_content::field_audio::mix::Mix::read(snapshot)?.field_reverbs(),
         };
         for parameters in reverbs {
@@ -95,38 +104,33 @@ impl PlaybackAssets {
         let mut samples = resonance_audio::package::SampleCache::default();
         let mut cues = std::collections::BTreeMap::new();
         for (name, key) in bank.cues {
-            ensure!(!cancelled(), "title audio preparation cancelled");
-            ensure!(
-                !name.is_empty() && name.len() <= 128,
-                "invalid title cue name"
-            );
+            requirements! {
+                "title audio preparation cancelled" => !cancelled();
+                "invalid title cue name" => !name.is_empty(), name.len() <= 128;
+            }
             let definition = snapshot.capture_resource(&key)?;
-            definition.require(sound::Role::Effect)?;
-            let sound::Definition::Effect { file } = definition else {
-                unreachable!()
-            };
-            let loaded = capture_program(snapshot, &file, reverbs, &mut samples, cancelled)
+            sound::Role::Effect.require(&definition)?;
+            let environment = definition.reverbs().is_none().then_some(reverbs);
+            let loaded = definition
+                .prepare_in(
+                    environment,
+                    &mut |path, limit| {
+                        ensure!(!cancelled(), "title audio preparation cancelled");
+                        snapshot.read(path, limit)
+                    },
+                    &mut samples,
+                )
                 .with_context(|| format!("title cue {name}: {key}"))?;
-            ensure!(
-                loaded.reverbs() == reverbs,
-                "cue uses a different effects studio"
-            );
-            cues.insert(name, loaded);
+            requirements!("cue uses a different effects studio" => loaded.reverbs()==reverbs);
+            cues.insert(name, Arc::new(loaded));
         }
         ensure!(!cancelled(), "title audio preparation cancelled");
         Ok(Self {
             music,
-            cues: Some(Arc::new(Bank {
-                sample_rate: resonance_audio::SOURCE_RATE,
-                reverbs,
-                cues,
-            })),
+            cues: Arc::new(cues),
+            reverbs,
             diagnostics,
         })
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.music.is_none() && self.cues.is_none()
     }
 
     pub fn session(self, full_intro: bool) -> (GameAudio, SoundControl) {
@@ -152,34 +156,9 @@ impl PlaybackAssets {
     }
 }
 
-fn capture_program(
-    snapshot: &mut resonance_content::library::Snapshot,
-    path: &str,
-    reverbs: [[f32; 5]; 2],
-    samples: &mut resonance_audio::package::SampleCache,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Arc<LoadedProgram>> {
-    anyhow::ensure!(!cancelled(), "title audio preparation cancelled");
-    let definition = resonance_audio::effect::Definition::read(path, &mut |path, limit| {
-        snapshot.read(path, limit)
-    })?;
-    let environment = definition.reverbs().is_none().then_some(reverbs);
-    let loaded = definition
-        .prepare_in(
-            environment,
-            &mut |path, limit| {
-                anyhow::ensure!(!cancelled(), "title audio preparation cancelled");
-                snapshot.read(path, limit)
-            },
-            samples,
-        )
-        .with_context(|| format!("prepare title program {path}"))?;
-    Ok(Arc::new(loaded))
-}
-
 #[derive(Clone)]
 pub(crate) struct SoundControl {
-    cues: Option<Arc<Bank>>,
+    cues: Arc<Cues>,
     send: SyncSender<Arc<LoadedProgram>>,
     feedback: Arc<Feedback<AtomicU32>>,
     diagnostics: Diagnostics,
@@ -203,8 +182,7 @@ impl SoundControl {
 
     pub fn play(&self, name: &str) -> Result<()> {
         let result = (|| {
-            let bank = self.cues.as_ref().context("missing cooked cue package")?;
-            let cue = bank
+            let cue = self
                 .cues
                 .get(name)
                 .with_context(|| format!("unknown sound cue {name}"))?;
@@ -248,14 +226,14 @@ pub(crate) struct GameAudio {
 }
 
 pub(crate) struct GameFrames {
-    music: Option<MusicFrames>,
+    music: Option<(Player, [f32; 128])>,
+    block: [[f32; 2]; BLOCK_FRAMES],
     studio: Option<Studio>,
-    cue_fade: resonance_audio::volume::ControlFade,
+    fade: Startup,
     requests: Option<Receiver<Arc<LoadedProgram>>>,
     feedback: Arc<Feedback<AtomicU32>>,
     stereo: bool,
     frame: u64,
-    right: Option<f32>,
     diagnostics: Diagnostics,
 }
 
@@ -270,18 +248,12 @@ impl GameFrames {
         let mut frames = Self {
             music: None,
             studio: None,
-            cue_fade: {
-                let mut fade = resonance_audio::volume::ControlFade::new(0., 1., 2000).unwrap();
-                for _ in 0..audio.master_lead_ms / 5 {
-                    fade.advance_block();
-                }
-                fade
-            },
+            block: [[0.; 2]; BLOCK_FRAMES],
+            fade: Startup::new(2000, 100, audio.master_lead_ms).expect("block-aligned title lead"),
             requests: None,
             feedback: audio.feedback.clone(),
             stereo: true,
             frame: 0,
-            right: None,
             diagnostics: audio.assets.diagnostics.clone(),
         };
         if let Err(error) = frames.initialize(audio) {
@@ -306,20 +278,18 @@ impl GameFrames {
         if let Some(music) = &audio.assets.music {
             self.music = self.diagnostics.attempt(
                 "title music initialization",
-                MusicFrames::start(music, audio.master_lead_ms),
+                music.start().map(|player| (player, music.gains)),
             )?;
         }
-        if let Some(bank) = &audio.assets.cues {
-            self.studio = self
-                .diagnostics
-                .attempt("title cue initialization", Studio::new(bank.reverbs))?;
-        }
+        self.studio = self.diagnostics.attempt(
+            "title cue initialization",
+            Studio::new(audio.assets.reverbs),
+        )?;
         self.requests = Some(requests);
         Ok(())
     }
 
     pub fn stop(&mut self) {
-        self.right = None;
         self.requests.take();
         self.music.take();
         self.studio.take();
@@ -331,14 +301,9 @@ impl GameFrames {
             let music_level = (settings & 0xff) as usize;
             let effects_level = ((settings >> 8) & 0xff) as f32 / 127.;
             self.stereo = settings & 0x1_0000 != 0;
-            if let Some(music) = &mut self.music {
-                music.level = music.gains[music_level];
-                music.mono = !self.stereo;
-            }
             if let Some(studio) = &mut self.studio {
-                studio.set_group_volume(self.cue_fade.value() * effects_level)?;
+                studio.set_group_volume(self.fade.master() * effects_level)?;
             }
-            self.cue_fade.advance_block();
             for cue in self.requests.iter().flat_map(|r| r.try_iter()) {
                 let result = self
                     .studio
@@ -349,17 +314,28 @@ impl GameFrames {
                     self.diagnostics.report("title cue playback", error)?;
                 }
             }
-        }
-        let mut output = [0.; 2];
-        if let Some(music) = &mut self.music {
-            match music.next_frame() {
-                Ok(frame) => output = frame,
-                Err(error) => {
+            // Cues and recording share one master. Only the recording also
+            // follows the sequence fade and quantizes before the final mix.
+            self.block.fill([0.; 2]);
+            let gains: [f32; CONTROLS_PER_BLOCK] = std::array::from_fn(|i| {
+                self.fade.value_at(self.frame + (i * CONTROL_FRAMES) as u64)
+            });
+            if let Some((music, levels)) = &mut self.music {
+                let result = music.block(&mut self.block, |mut pcm, quantum| {
+                    if !self.stereo {
+                        pcm = [(pcm[0] + pcm[1]) * 0.5; 2];
+                    }
+                    let gain = gains[quantum] * levels[music_level];
+                    pcm.map(|value| f32::from((value * gain) as i16) / 32768.)
+                });
+                if let Err(error) = result {
+                    self.block.fill([0.; 2]);
                     self.music = None;
                     self.diagnostics.report("title music playback", error)?;
                 }
             }
         }
+        let mut output = self.block[self.frame as usize % BLOCK_FRAMES];
         if let Some(studio) = &mut self.studio {
             let frame =
                 studio.next_frame(|error| self.diagnostics.report("title cue playback", error))?;
@@ -375,34 +351,23 @@ impl GameFrames {
 }
 
 impl Iterator for GameFrames {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
+    type Item = [f32; 2];
+    fn next(&mut self) -> Option<Self::Item> {
         self.requests.as_ref()?;
-        if let Some(right) = self.right.take() {
-            self.frame += 1;
-            self.feedback.rendered.store(self.frame, Ordering::Relaxed);
-            return Some(right);
-        }
-        let [left, right] = self
+        let samples = self
             .next_frame()
             .inspect_err(|error| {
                 store_error(&self.feedback.error, error);
                 self.stop();
             })
             .ok()?;
-        self.right = Some(right);
-        Some(left)
+        self.frame += 1;
+        self.feedback.rendered.store(self.frame, Ordering::Relaxed);
+        Some(samples)
     }
 }
 
-impl Source for GameFrames {
-    fn channels(&self) -> ChannelCount {
-        ChannelCount::new(2).unwrap()
-    }
-    fn sample_rate(&self) -> SampleRate {
-        SampleRate::new(resonance_audio::SOURCE_RATE).unwrap()
-    }
-}
+impl Source for GameFrames {}
 
 impl Decodable for GameAudio {
     type Decoder = GameFrames;
@@ -412,11 +377,22 @@ impl Decodable for GameAudio {
 }
 
 #[cfg(test)]
+impl Recording {
+    /// Exercise the title mixer with an empty cue bus.
+    pub(super) fn test_playback(self: &Arc<Self>) -> GameFrames {
+        PlaybackAssets::test(self.clone(), Cues::new())
+            .session(false)
+            .0
+            .decoder()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[path = "named_tests.rs"]
     mod named;
-    use crate::audio::fixtures::{DRY, Package, TestPcm, broken_score, program};
+    use crate::audio::fixtures::{DRY, Overlay, TestPcm, broken_score, program};
     use resonance_audio::SOURCE_RATE;
     use resonance_content::{
         field_audio::mix::{Mix, PATH as MIX},
@@ -425,32 +401,27 @@ mod tests {
     use serde_json::json;
 
     const MENU: &str = "audio/menu.jsonc";
-    const CUE: &str = "audio/sounds/test/cue/recipe.jsonc";
-    const BACK: &str = "audio/sounds/test/back/recipe.jsonc";
+    const CUE: &str = "audio/sounds/test/cue/sound.jsonc";
+    const BACK: &str = "audio/sounds/test/back/sound.jsonc";
 
-    fn disk_assets() -> Result<Package> {
-        use resonance_audio::data::{Command, Interpolation};
-        let root = Package::base()?;
+    fn disk_assets() -> Result<Overlay> {
+        use resonance_audio::{
+            data::Command,
+            fixtures::{DIRECT, START_SAMPLE},
+        };
+        let root = Overlay::base()?;
         root.mono("sample.flac", &[1000; 16], SOURCE_RATE)?;
         let mut cue = program("sample.flac");
         cue.programs.insert(
             1,
-            vec![
-                Command::Interpolation {
-                    mode: Interpolation::Direct,
-                    coefficients: 0,
-                },
-                Command::StartSample { sample: 1 },
+            resonance_audio::effect::recipe::ProgramSource::Inline(vec![
+                DIRECT,
+                START_SAMPLE,
                 Command::End,
-            ],
+            ]),
         );
-        cue.reverbs = Some(DRY);
-        let linear = cue.tables.mix.volume[..128].to_vec();
-        root.save(
-            MIX,
-            &Mix::from_native(linear.clone(), linear, None, DRY, DRY)?,
-        )?;
-        root.save(resonance_audio::effect::recipe::TABLES, &cue.tables)?;
+        cue.reverbs = Some(DRY.into());
+        root.audio_tables(DRY, DRY)?;
         for name in ["cue", "back"] {
             root.effect(&format!("audio/sounds/test/{name}"), &cue)?;
         }
@@ -459,7 +430,7 @@ mod tests {
             MENU,
             &startup::Cues::<&str> {
                 version: startup::VERSION,
-                reverbs: Some(DRY),
+                reverbs: Some(DRY.into()),
                 cues: [
                     ("navigate", cue),
                     ("confirm", cue),
@@ -501,9 +472,9 @@ mod tests {
         Ok(root)
     }
 
-    impl Package {
+    impl Overlay {
         fn title(&self) -> Result<PlaybackAssets> {
-            PlaybackAssets::load(self.path(), Diagnostics::new(true))
+            PlaybackAssets::load(&self.path(), Diagnostics::new(true))
         }
 
         fn stereo(
@@ -536,7 +507,7 @@ mod tests {
     }
 
     fn assets(diagnostics: Diagnostics) -> Result<PlaybackAssets> {
-        let mut assets = PlaybackAssets::load(disk_assets()?.path(), diagnostics)?;
+        let mut assets = PlaybackAssets::load(&disk_assets()?.path(), diagnostics)?;
         assets.music = None;
         Ok(assets)
     }
@@ -548,45 +519,42 @@ mod tests {
         Ok(samples)
     }
 
-    #[test]
-    fn menu_inherits_the_shared_mix_and_can_override_its_acoustics() -> Result<()> {
-        let root = disk_assets()?;
-        let reverbs = [[0.5, 0.5, 3., 0.5, 0.]; 2];
-        let linear: Vec<_> = (0..128).map(|v| v as f32 / 127.).collect();
-        let mix = Mix::from_native(
-            linear.clone(),
-            linear,
-            None,
-            reverbs,
-            [[0.5, 0.5, 2., 0.5, 0.]; 2],
-        )?;
-        root.save(MIX, &mix)?;
-        for path in [CUE, BACK] {
-            let mut program: serde_json::Value = root.read(path)?;
-            program.as_object_mut().unwrap().remove("reverbs");
-            root.save(path, &program)?;
+    resonance_content::scenarios! {
+        setup { let root = disk_assets()?; }
+        menu_inherits_the_shared_mix_and_can_override_its_acoustics {
+            let reverbs = [[0.5, 0.5, 3., 0.5, 0.]; 2];
+            let linear: Vec<_> = (0..128).map(|v| v as f32 / 127.).collect();
+            let mix = Mix::from_native(
+                linear.clone(),
+                linear,
+                None,
+                reverbs,
+                [[0.5, 0.5, 2., 0.5, 0.]; 2],
+            )?;
+            root.save(MIX, &mix)?;
+            for path in [CUE, BACK] {
+                let mut program: serde_json::Value = root.read(path)?;
+                program.as_object_mut().unwrap().remove("reverbs");
+                root.save(path, &program)?;
+            }
+            let mut cues: startup::Cues = root.read(MENU)?;
+            for (selection, expected) in [
+                (None, reverbs),
+                (Some(mix.battle_reverbs()), mix.battle_reverbs()),
+            ] {
+                cues.reverbs = selection.map(Into::into);
+                root.save(MENU, &cues)?;
+                assert_eq!(root.title()?.reverbs, expected);
+            }
         }
-        let mut cues: startup::Cues = root.read(MENU)?;
-        for (selection, expected) in [
-            (None, reverbs),
-            (Some(mix.battle_reverbs()), mix.battle_reverbs()),
-        ] {
-            cues.reverbs = selection;
-            root.save(MENU, &cues)?;
-            assert_eq!(root.title()?.cues.unwrap().reverbs, expected);
-        }
-        Ok(())
-    }
 
-    #[test]
-    fn menu_cues_accept_stereo_wave_replacements_and_finish() -> Result<()> {
-        let root = disk_assets()?;
-        root.stereo("replacement.flac", 480, 48000, [12000, -6000], None)?;
-        root.save(CUE, &json!({"kind":"wave", "audio":"replacement.flac"}))?;
-        let samples = root.title()?.render_cue("navigate", 37, 1600)?;
-        assert!(samples.chunks_exact(2).any(|s| s[0] > 0. && s[1] < 0.));
-        assert!(samples[1400..].iter().all(|sample| *sample == 0.));
-        Ok(())
+        menu_cues_accept_stereo_wave_replacements_and_finish {
+            root.stereo("replacement.flac", 480, 48000, [12000, -6000], None)?;
+            root.save(CUE, &json!({"kind":"effect", "file":"replacement.flac"}))?;
+            let samples = root.title()?.render_cue("navigate", 37, 1600)?;
+            assert!(samples.chunks_exact(2).any(|s| s[0] > 0. && s[1] < 0.));
+            assert!(samples[1400..].iter().all(|sample| *sample == 0.));
+        }
     }
 
     #[test]
@@ -598,8 +566,7 @@ mod tests {
                 let diagnostics = Diagnostics::new(paranoid);
                 let mut assets = assets(diagnostics.clone())?;
                 if delay == 0 {
-                    let bank = Arc::get_mut(assets.cues.as_mut().unwrap()).unwrap();
-                    bank.cues.insert("broken".into(), broken_score(2, DRY)?);
+                    Arc::make_mut(&mut assets.cues).insert("broken".into(), broken_score(2, DRY)?);
                 } else {
                     let (music, file) = Recording::test(&vec![[0; 2]; 8000], None)?;
                     file.set_len(0)?;
@@ -628,46 +595,40 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn request_and_duplicate_consumer_failures_follow_the_session_policy() -> Result<()> {
-        let expected = navigation_after(0)?;
-        for paranoid in [false, true] {
-            let diagnostics = Diagnostics::new(paranoid);
-            let (audio, control) = assets(diagnostics.clone())?.session(false);
-            let mut source = audio.decoder();
-            assert_eq!(control.play("missing").is_err(), paranoid);
-            assert_eq!(control.check().is_err(), paranoid);
-            control.play("navigate")?;
-            assert_eq!(source.samples(expected.len()), expected);
-            control.check()?;
-            assert!(diagnostics.has_errors());
-            assert_eq!(audio.decoder().next(), None);
-            assert_eq!(control.check().is_err(), paranoid);
+    resonance_content::scenarios! {
+        setup { let expected = navigation_after(0)?; }
+        request_and_duplicate_consumer_failures_follow_the_session_policy {
+            for paranoid in [false, true] {
+                let diagnostics = Diagnostics::new(paranoid);
+                let (audio, control) = assets(diagnostics.clone())?.session(false);
+                let mut source = audio.decoder();
+                assert_eq!(control.play("missing").is_err(), paranoid);
+                assert_eq!(control.check().is_err(), paranoid);
+                control.play("navigate")?;
+                assert_eq!(source.samples(expected.len()), expected);
+                control.check()?;
+                assert!(diagnostics.has_errors());
+                assert_eq!(audio.decoder().next(), None);
+                assert_eq!(control.check().is_err(), paranoid);
+            }
         }
-        Ok(())
-    }
 
-    #[test]
-    fn cue_requests_follow_source_blocks_and_stop_with_the_consumer() -> Result<()> {
-        let expected = navigation_after(0)?;
-        let (audio, control) = assets(Diagnostics::new(true))?.session(false);
-        let mut source = audio.decoder();
-        control.play("navigate")?;
-        assert_eq!(source.samples(6), expected[..6]);
-        assert_eq!(control.rendered_frames(), 3);
-        control.play("navigate")?;
-        assert_eq!(source.samples(314), expected[6..320]);
-        assert_eq!(control.rendered_frames(), 160);
-        let second = source.samples(320);
-        assert!(
-            second.iter().zip(&expected[320..]).any(|(a, b)| a > b),
-            "queued cue did not start at the next source block"
-        );
-        assert_eq!(control.rendered_frames(), 320);
-        assert!(control.play("missing").is_err());
-        source.stop();
-        assert!(source.next().is_none());
-        assert!(control.play("navigate").is_err());
-        Ok(())
+        cue_requests_follow_source_blocks_and_stop_with_the_consumer {
+            let (audio, control) = assets(Diagnostics::new(true))?.session(false);
+            let mut source = audio.decoder();
+            control.play("navigate")?;
+            observe!(source.samples(6) => expected[..6], control.rendered_frames() => 3);
+            control.play("navigate")?;
+            observe!(source.samples(314) => expected[6..320], control.rendered_frames() => 160);
+            let second = source.samples(320);
+            assert!(
+                second.iter().zip(&expected[320..]).any(|(a, b)| a > b),
+                "queued cue did not start at the next source block"
+            );
+            observe!(control.rendered_frames() => 320, control.play("missing").is_err());
+            source.stop();
+            assert!(source.next().is_none());
+            assert!(control.play("navigate").is_err());
+        }
     }
 }

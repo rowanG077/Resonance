@@ -93,7 +93,7 @@ menu_reads! {
         // A standalone party sample has no story checkpoint.
         let default = match h.menu() {
             Ok(menu) if menu.checkpoint.is_some() => menu.wearing_default_costume(m),
-            _ => h.session()?.characters.get(&m.character).is_some_and(|c| c.costume == m.costume),
+            _ => h.session()?.characters.get(&m.character).is_some_and(|c| c.initial.costume == m.costume),
         };
     } -> Profile {
         name_template: TEXT, title: TITLE, costume: TEXT, default_costume: Bool = default,
@@ -159,8 +159,7 @@ menu_reads! {
 }
 
 menu_api! {
-    status::begin_rename() -> RENAME => |h| {
-        h.require_update()?;
+    status::begin_rename() -> RENAME => |h = updating()| {
         h.require_page(h.menu.page() == Page::Status)?;
         let index = selected(h)?;
         if !h.menu.can_rename() { 0 } else if h.menu.open_rename(index) { 1 } else { 2 }
@@ -183,8 +182,9 @@ mod tests {
         titles::Key::new(format!("titles/extra-{i}")).unwrap()
     }
 
-    fn title_menu(scripts: Arc<Catalog>) -> anyhow::Result<Menu> {
-        let (session, mut data, mut party) = fixture();
+    fn title_menu(scripts: Catalog) -> anyhow::Result<Menu> {
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         let member = &mut party.members[0];
         let original = member.title.clone();
         for order in 1..=11 {
@@ -195,9 +195,14 @@ mod tests {
         }
         member.title = title(11);
         member.costume = costumes::Key::new("costumes/story")?;
-        let mut menu = field_menu(Page::Status, (session, data, party), Some(scripts));
+        let mut menu = field_menu(Page::Status, (session, party), Some(Arc::new(scripts)));
         menu.prime_page()?;
         Ok(menu)
+    }
+
+    #[track_caller]
+    fn enter_titles(menu: &mut Menu) {
+        resonance_content::observe!(tap(menu, Down) => Some(1), tap(menu, Accept) => Some(2));
     }
 
     #[test]
@@ -207,20 +212,17 @@ mod tests {
             "status::apply_choice(costumes, row)",
             "status::apply_choice(costumes, options.count)",
         )?;
-        let mut menu = title_menu(Arc::new(scripts))?;
+        let mut menu = title_menu(scripts)?;
         let outfit = menu.member().costume.clone();
-        tap(&mut menu, Down, Some(1));
-        tap(&mut menu, Accept, Some(2));
-        for _ in 0..7 {
-            assert_eq!(menu.step(Default::default()), None);
-        }
-        tap(&mut menu, Up, Some(1));
-        tap(&mut menu, Accept, None);
-        assert_eq!(menu.page(), Page::Titles);
-        assert_eq!(menu.ui.get("menu::status_state::title_closing", 0), 0);
-        assert!(!menu.party_changed);
-        assert_eq!(menu.member().title, title(11));
-        assert_eq!(menu.member().costume, outfit);
+        enter_titles(&mut menu);
+        menu.settle_for(7);
+        run_steps!(|key| tap(&mut menu, key);
+            [Up => Some(1), Accept => None] menu.page() => Page::Titles;
+            [] menu.ui.get("menu::status_state::title_closing", 0) => 0;
+            [] !menu.party_changed;
+            [] menu.member().title => title(11);
+            [] menu.member().costume => outfit;
+        );
         Ok(())
     }
 
@@ -231,10 +233,9 @@ mod tests {
             "navigation::back(Return::ForwardInput)",
             "game::page::leave()",
         )?;
-        let mut menu = title_menu(Arc::new(scripts))?;
+        let mut menu = title_menu(scripts)?;
         let status = menu.script_instance();
-        tap(&mut menu, Down, Some(1));
-        tap(&mut menu, Accept, Some(2));
+        enter_titles(&mut menu);
         assert_eq!(menu.page(), Page::Titles);
         for _ in 0..20 {
             menu.step(press(Cancel));
@@ -250,24 +251,18 @@ mod tests {
     fn a_mod_submenu_can_hand_input_back_without_scene_access() -> anyhow::Result<()> {
         let status = include_str!("../../../../../scripts/menu/status.sym")
             .replace("menus/titles", "menus/my-titles");
-        let catalog = Catalog::stock_overlay(&[
-            ("scripts/menu/status.sym", &status),
-            (
-                "menus/my-titles/screen.jsonc",
-                r#"{"module":"menu::titles","paint":"menu::paint::titles"}"#,
-            ),
-        ])?;
-        let mut menu = title_menu(Arc::new(catalog))?;
+        let catalog = Catalog::stock_overlay(&menu_pack! {
+            script "menu/status" => &status;
+            screen "my-titles" => "menu::titles", "menu::paint::titles";
+        })?;
+        let mut menu = title_menu(catalog)?;
         let caller = menu.script_instance();
-        tap(&mut menu, Down, Some(1));
-        tap(&mut menu, Accept, Some(2));
+        enter_titles(&mut menu);
         assert_eq!(menu.script_key().unwrap().as_str(), "menus/my-titles");
         assert_eq!(menu.page(), Page::Status);
         for (button, cue) in [(Cancel, 3), (Down, 1)] {
-            for _ in 0..7 {
-                assert_eq!(menu.step(Default::default()), None);
-            }
-            tap(&mut menu, button, Some(cue));
+            menu.settle_for(7);
+            assert_eq!(tap(&mut menu, button), Some(cue));
         }
         assert_eq!(menu.script_instance(), caller);
         assert_eq!(menu.ui.get("menu::status_state::focus", -1), 2);
@@ -277,11 +272,11 @@ mod tests {
     #[test]
     fn submenu_asset_cannot_authorize_saving() -> anyhow::Result<()> {
         let scripts = test_controller("status", "menus/titles", "menus/save")?;
-        let mut menu = title_menu(Arc::new(scripts))?;
-        tap(&mut menu, Down, Some(1));
+        let mut menu = title_menu(scripts)?;
+        assert_eq!(tap(&mut menu, Down), Some(1));
         assert_eq!(menu.step(press(Accept)), Some(ServiceCue::Error.raw()));
         assert!(menu.closed && menu.command().is_none());
-        assert!(format!("{:#}", menu.take_failure().unwrap()).contains("menus/save"));
+        menu.expect_fault("menus/save");
         Ok(())
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::observe;
 use crate::{action::Definition, resources::Resource};
 use anyhow::Result;
 use serde_json::json;
@@ -21,10 +22,9 @@ fn normal_actions_preserve_independent_timelines_without_character_bindings() ->
     track["events"][1][1]["contact"]["hit"]["power"] = json!({"percent":250});
     let changed: Definition = serde_json::from_value(edited.clone())?;
     changed.validate()?;
-    assert_eq!(serde_json::to_value(changed)?, edited);
-    assert_eq!(
-        serde_json::to_value(original.execution)?,
-        source["execution"]
+    crate::observe!("edited and original normal attacks";
+        serde_json::to_value(changed)? => edited;
+        serde_json::to_value(original.execution)? => source["execution"];
     );
 
     // Input policy belongs to the directional role in the battle profile.
@@ -45,7 +45,7 @@ fn direction_names_are_explicit_and_do_not_select_party_identity() -> Result<()>
     assert_eq!(choices.fallback, Some(Role::Finisher));
     assert_eq!(serde_json::to_value(&choices)?, document);
     assert_eq!(serde_json::to_value(Role::AerialThrust)?, "aerial-thrust");
-    assert!(serde_json::from_value::<Choices>(json!({"directions":["up"]})).is_err());
+    crate::check::unreadable::<Choices>(&json!({"directions":["up"]}));
     Ok(())
 }
 
@@ -76,8 +76,7 @@ fn structural_mapping_stops_in_field_and_nested_array_order() {
         },
         Ok,
     );
-    assert_eq!(result.unwrap_err(), "stop");
-    assert_eq!(*calls.borrow(), ["projectile", "hit"]);
+    observe!(result.unwrap_err() => "stop", *calls.borrow() => ["projectile", "hit"]);
     let voices = crate::battle_voice::Voices {
         hurt: [Some(1), Some(2)],
         defeat: Some(3),
@@ -88,6 +87,5 @@ fn structural_mapping_stops_in_field_and_nested_array_order() {
         calls.push(id);
         if id == 2 { Err("stop") } else { Ok(id) }
     });
-    assert_eq!(result.unwrap_err(), "stop");
-    assert_eq!(calls, [1, 2]);
+    observe!(result.unwrap_err() => "stop", calls => [1, 2]);
 }

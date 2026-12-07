@@ -1,48 +1,35 @@
-//! Field animation banks declare a motion or alias another bank by ID.
+//! A named bank owns its motion and per-rig overrides. Aliases inherit only
+//! the source motion and tracks, retaining their requested selector and rows.
 use super::*;
+
+#[symphonia_script::asset(sparse(rigs, joint_maps), strict, Default)]
+pub struct AnimationMappings {
+    #[asset_schema(as = "BTreeMap<u32, AnimationBank>")]
+    #[serde(deserialize_with = "banks")]
+    pub banks: BTreeMap<u32, AnimationBank>,
+    pub rigs: BTreeMap<String, Vec<AnimationJoint>>,
+    pub joint_maps: BTreeMap<String, crate::JointMap>,
+}
+
+#[symphonia_script::asset(sparse(bindings), strict)]
+pub struct AnimationBank {
+    pub name: String,
+    pub source: AnimationTarget,
+    pub bindings: Vec<AnimationBinding>,
+}
 
 #[symphonia_script::asset]
 #[serde(untagged, deny_unknown_fields)]
 pub enum AnimationTarget {
     Shared {
-        name: String,
         #[asset_schema(as = "crate::media::links::Motion")]
         motion: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tracks: Vec<AnimationJoint>,
     },
     Alias {
-        name: String,
         resource: u32,
     },
-}
-
-impl AnimationTarget {
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Shared { name, .. } | Self::Alias { name, .. } => name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, symphonia_script::AssetSchema)]
-#[serde(transparent)]
-pub struct AnimationMappings(pub BTreeMap<u32, AnimationTarget>);
-
-impl<'de> Deserialize<'de> for AnimationMappings {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let mappings =
-            Self(crate::library::MappingValues::<AnimationTarget>::deserialize(deserializer)?.0);
-        let mut resolved = BTreeMap::new();
-        for (&id, target) in &mappings.0 {
-            if matches!(target, AnimationTarget::Alias { .. }) {
-                mappings
-                    .resolve(id, &mut resolved)
-                    .map_err(serde::de::Error::custom)?;
-            }
-        }
-        Ok(mappings)
-    }
 }
 
 #[symphonia_script::asset(sparse(animated), omit_none, strict)]
@@ -53,71 +40,88 @@ pub struct AnimationJoint {
     pub animated: bool,
 }
 
-impl AnimationMappings {
-    pub fn iter(&self) -> impl Iterator<Item = (u32, &str)> {
-        self.0.iter().map(|(&id, target)| (id, target.name()))
-    }
+type Banks = BTreeMap<u32, AnimationBank>;
 
-    pub fn target(&self, id: u32) -> Result<&str> {
-        self.0
+fn banks<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Banks, D::Error> {
+    use serde::de::Error;
+    let banks: Banks = symphonia_script::schema::id_table(input)?;
+    let mut resolved = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    for (&id, bank) in &banks {
+        if !names.insert(&bank.name) {
+            return Err(D::Error::custom(format!(
+                "duplicate animation bank name {}",
+                bank.name
+            )));
+        }
+        if matches!(bank.source, AnimationTarget::Alias { .. }) {
+            resolve(&banks, id, &mut resolved).map_err(D::Error::custom)?;
+        }
+    }
+    Ok(banks)
+}
+
+// Avoid repeated walks through shared alias chains during admission.
+fn resolve(banks: &Banks, mut id: u32, resolved: &mut BTreeMap<u32, u32>) -> Result<u32> {
+    let mut visited = BTreeSet::new();
+    let source = loop {
+        if let Some(&known) = resolved.get(&id) {
+            break known;
+        }
+        let bank = banks
             .get(&id)
-            .map(AnimationTarget::name)
-            .context("unmapped animation resource")
-    }
+            .with_context(|| format!("unmapped animation resource {id}"))?;
+        match bank.source {
+            AnimationTarget::Shared { .. } => break id,
+            AnimationTarget::Alias { resource } => {
+                ensure!(visited.insert(id), "animation alias cycle at {id}");
+                id = resource;
+            }
+        }
+    };
+    resolved.extend(visited.into_iter().map(|alias| (alias, source)));
+    Ok(source)
+}
 
-    pub fn motion(&self, id: u32) -> Result<String> {
-        let (_, motion) = self.resolve(id, &mut BTreeMap::new())?;
-        crate::animation::validate_reference(motion)?;
-        Ok(motion.to_owned())
+impl AnimationMappings {
+    pub fn target(&self, id: u32) -> Result<&str> {
+        Ok(&self
+            .banks
+            .get(&id)
+            .context("unmapped animation resource")?
+            .name)
     }
 
     pub fn resource(&self, id: u32) -> Result<u32> {
-        Ok(self.resolve(id, &mut BTreeMap::new())?.0)
+        resolve(&self.banks, id, &mut BTreeMap::new())
     }
 
-    // Reuse resolved chains when checking every bank at admission.
-    fn resolve<'a>(
-        &'a self,
-        mut id: u32,
-        resolved: &mut BTreeMap<u32, (u32, &'a str)>,
-    ) -> Result<(u32, &'a str)> {
-        let mut visited = BTreeSet::new();
-        let source = loop {
-            if let Some(&source) = resolved.get(&id) {
-                break source;
-            }
-            match self
-                .0
-                .get(&id)
-                .with_context(|| format!("unmapped animation resource {id}"))?
-            {
-                AnimationTarget::Shared { motion, .. } => break (id, motion.as_str()),
-                AnimationTarget::Alias { resource, .. } => {
-                    ensure!(visited.insert(id), "animation alias cycle at {id}");
-                    id = *resource;
-                }
-            }
+    fn source(&self, id: u32) -> Result<(&str, &[AnimationJoint])> {
+        let target = &self.banks[&self.resource(id)?].source;
+        let AnimationTarget::Shared { motion, tracks } = target else {
+            unreachable!()
         };
-        resolved.extend(visited.into_iter().map(|alias| (alias, source)));
-        Ok(source)
+        crate::animation::validate_reference(motion)?;
+        Ok((motion, tracks))
     }
-}
 
-impl SharedBankBindings {
-    /// Dynamic banks use the same name-first, ID-fallback rule as the native
-    /// loader. Store each rig and bank once rather than their cross product.
+    pub fn motion(&self, id: u32) -> Result<&str> {
+        Ok(self.source(id)?.0)
+    }
+
+    /// Dynamic banks bind by original name when possible, otherwise by
+    /// numeric ID. Explicit overrides always take precedence for their parts.
     pub(super) fn fallback(
         &self,
         resource: u32,
-        motions: &AnimationMappings,
         models: &crate::resources::Catalogue<Model>,
         actors: &mut [ActorAssets],
     ) -> Result<()> {
-        let (source, motion) = motions.resolve(resource, &mut BTreeMap::new())?;
-        let Some(tracks) = self.tracks.get(&source) else {
+        let (motion, tracks) = self.source(resource)?;
+        if tracks.is_empty() {
             return Ok(());
-        };
-        crate::animation::validate_reference(motion)?;
+        }
+        let overrides = &self.banks[&resource].bindings;
         // First track wins duplicate names and IDs, as in a sequential scan.
         let mut names = BTreeMap::new();
         let mut ids = BTreeMap::new();
@@ -133,10 +137,8 @@ impl SharedBankBindings {
                 let Some(rig) = self.rigs.get(&target.mesh) else {
                     continue;
                 };
-                if self.banks.get(&resource).is_some_and(|rows| {
-                    rows.iter().any(|row| {
-                        row.actors.contains(model) && row.parts.contains(&(part_index as u16))
-                    })
+                if overrides.iter().any(|row| {
+                    row.actors.contains(model) && row.parts.contains(&(part_index as u16))
                 }) {
                     continue;
                 }
@@ -157,22 +159,11 @@ impl SharedBankBindings {
                     }
                     joints.insert(joint.name.clone(), track.map(|t| t.name.clone()));
                 }
-                let pose_chains = target
-                    .secondary_motion
-                    .chains
-                    .iter()
-                    .filter(|chain| {
-                        chain
-                            .joints
-                            .first()
-                            .is_some_and(|joint| animated.contains(joint.as_str()))
-                    })
-                    .map(|chain| chain.name.clone())
-                    .collect();
+                let pose_chains = target.secondary_motion.animated_chains(&animated);
                 let clip = SceneClip {
                     motion: motion.to_owned(),
                     joints: joints.into(),
-                    resource_slot: default_slot(),
+                    resource_slot: DEFAULT_SLOT,
                     pose_chains,
                     animation_resource: Some(resource),
                     duration_seconds: 0.,

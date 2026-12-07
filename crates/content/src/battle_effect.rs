@@ -4,18 +4,17 @@ pub mod document;
 mod labels;
 mod range;
 mod texture;
-pub use texture::EffectImage;
+pub use texture::{EffectImage, EffectTexture, Palette};
 pub mod timeline;
 pub mod visual;
-use serde::Serialize;
-use std::collections::BTreeMap;
 pub use timeline::*;
+pub use visual::ParticleBlend;
 
 pub const TINTS_PATH: &str = "battle/effects/tints.jsonc";
 
 /// Effect palettes, element colors and actor tint requests. Effect
 /// emission uses RGB; actor requests copy all four color bytes.
-#[symphonia_script::asset]
+#[symphonia_script::asset(Default)]
 pub struct Tints {
     pub palettes: [u8; 10],
     pub colors: [[u8; 4]; 10],
@@ -28,7 +27,7 @@ pub struct Tints {
     pub admission_colors: AdmissionColors,
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(Default)]
 pub struct ActorColors {
     pub recovery: [u8; 4],
     pub buff: [u8; 4],
@@ -36,7 +35,7 @@ pub struct ActorColors {
     pub debuff: [u8; 4],
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(Default)]
 pub struct AdmissionColors {
     pub basic: [u8; 4],
     pub advanced: [u8; 4],
@@ -61,56 +60,10 @@ impl Tints {
     }
 }
 
-/// Prepared recipes and schedules. Only `document` reads cooked effect banks;
-/// this in-memory aggregate has no serialized-input reader. Unsupported members
-/// remain cold until an encounter requests them.
-#[derive(Debug, Clone, Serialize)]
-pub struct SourceBank {
-    /// Runtime ownership for diagnostics and oracle binding, derived from the
-    /// current entry path. This is never serialized into an editable program.
-    #[serde(skip)]
-    pub document: Option<String>,
-
-    pub programs: Vec<Vec<ScheduledEvent>>,
-    pub actors: Vec<declaration::Declaration>,
-    /// Authored local names; native import pools have none until publication.
-    #[serde(skip)]
-    pub template_names: Vec<String>,
-    /// Shared presentation dependencies; unused members stay cold.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub art: Option<Art>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Art {
-    /// Native texture bank slot, then native texture index, then palette page.
-    pub textures: BTreeMap<u8, Vec<EffectTexture>>,
-    /// Effect model slots retained from the asset catalogue.
-    pub models: BTreeMap<u8, crate::battle_model::ModelPart>,
-}
-
-#[symphonia_script::asset(PartialEq)]
-#[serde(try_from = "texture::Definition", into = "texture::Definition")]
-pub struct EffectTexture {
-    pub images: Vec<EffectImage>,
-    pub sampler: crate::texture::Sampler,
-    /// A binding selects a set; each palette selector resolves to a prepared image.
-    pub palette_sets: Vec<Vec<Option<usize>>>,
-}
-
-impl EffectTexture {
-    pub fn palette_image(&self, set: u8, selector: u8) -> Result<usize> {
-        let image = self
-            .palette_sets
-            .get(usize::from(set))
-            .and_then(|set| set.get(usize::from(selector)))
-            .copied()
-            .flatten()
-            .context("effect palette selector is not prepared")?;
-        ensure!(image < self.images.len(), "effect palette image is missing");
-        Ok(image)
-    }
-}
+/// The source bank shares its schedule and particle representation with
+/// import and editing. Only its artwork has been resolved for playback.
+pub type SourceBank = document::Definition<u16, Art>;
+pub type Art = document::Artwork<crate::battle_model::ModelPart>;
 
 #[symphonia_script::asset(sparse(origin, step), kind, omit_none, PartialEq, Eq)]
 pub enum UvAnimation {
@@ -139,14 +92,19 @@ pub enum UvChange {
 }
 
 /// Each model particle owns its playback.
-#[symphonia_script::asset(omit_none, strict, Copy, PartialEq, Eq)]
+#[symphonia_script::asset(
+    omit_none,
+    strict,
+    sparse(repeat, program_animation),
+    Copy,
+    PartialEq,
+    Eq
+)]
 pub struct ModelBinding {
     pub slot: u8,
     pub animation: Option<u16>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub repeat: bool,
     pub reverse_at: Option<u8>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub program_animation: bool,
     pub attachment: Option<ModelAttachment>,
 }
@@ -159,20 +117,30 @@ pub struct ModelAttachment {
 }
 
 use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 
-#[symphonia_script::asset(PartialEq)]
+#[symphonia_script::asset(
+    sparse(
+        radius_velocity,
+        segment_size_step,
+        segment_offset,
+        segment_angle_step,
+        jitter,
+        phase,
+        phase_period,
+        velocity,
+        acceleration
+    ),
+    PartialEq
+)]
 pub enum ParticleGeometry {
     /// Sprites sampled along an orbit. Segment steps affect drawing, not time.
     BillboardTrail {
         size: [f32; 2],
         radius: f32,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         radius_velocity: f32,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         segment_size_step: [f32; 3],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         segment_offset: [f32; 3],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         segment_angle_step: f32,
         steps_per_segment: u8,
     },
@@ -181,34 +149,25 @@ pub enum ParticleGeometry {
     Ribbon {
         length: f32,
         width: f32,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         jitter: f32,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         phase: u8,
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         phase_period: i8,
     },
     /// A segmented spiral with ordinary dimension integration. Modifiers may
     /// reverse its per-segment angle independently of its angular velocity.
     Spiral {
         value: [f32; 3],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         velocity: [f32; 3],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         acceleration: [f32; 3],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         segment_angle_step: f32,
     },
     Size {
         value: [f32; 3],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         velocity: [f32; 3],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         acceleration: [f32; 3],
     },
     Quad {
         vertices: [[f32; 3]; 4],
-        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         velocity: [[f32; 3]; 4],
     },
     /// Camera-facing ribbon along the particle's last `geometry_count` steps.
@@ -223,12 +182,9 @@ pub enum ParticleGeometry {
 #[symphonia_script::asset(sparse, PartialEq)]
 pub struct ParticleState {
     /// Birth overrides for the authored per-segment displacement.
-    #[serde(default, skip_serializing_if = "segment_offset_unset")]
     pub segment_offset: [Option<f32>; 3],
     /// Constructor modifier override; absent values retain the prepared declaration.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[serde(with = "labels::blend::optional")]
-    pub blend: Option<u8>,
+    pub blend: Option<ParticleBlend>,
     pub cull_back: bool,
     pub ribbon_depth: bool,
     pub offset: [f32; 3],
@@ -250,10 +206,6 @@ pub struct ParticleState {
     pub effect_group: Option<u8>,
 }
 
-fn segment_offset_unset(value: &[Option<f32>; 3]) -> bool {
-    value.iter().all(Option::is_none)
-}
-
 /// Detached child emission driven by the parent particle's ordinary age.
 #[symphonia_script::asset(Copy, PartialEq, Eq, symphonia_script::TryMap)]
 pub struct PeriodicEffect<Child = u16> {
@@ -263,6 +215,7 @@ pub struct PeriodicEffect<Child = u16> {
 
 /// Particle motion parameters; rendering resources are bound at loading.
 #[symphonia_script::asset(sparse, PartialEq, symphonia_script::TryMap)]
+#[serde(bound(deserialize = "Child: serde::Deserialize<'de>"))]
 pub struct ParticleTemplate<Child = u16> {
     /// Advance while a cinematic holds ordinary battle effects.
     pub during_pause: bool,
@@ -291,13 +244,10 @@ pub struct ParticleTemplate<Child = u16> {
     /// Keep the particle above the floor without changing its downward motion.
     pub ground_clamp: bool,
     /// Emit this member from the same bank at each floor bounce.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub bounce_effect: Option<Child>,
     /// Emit once on crossing the floor without reflecting or clamping motion.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub floor_effect: Option<Child>,
     /// Emit a detached member on the first particle visit and each interval thereafter.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub periodic_effect: Option<PeriodicEffect<Child>>,
     pub element_tint: bool,
     #[required]
@@ -374,105 +324,109 @@ impl ParticleState {
     }
 }
 
+impl ParticleTemplate {
+    /// Traverse in emission order, including repeated uses of the same member.
+    pub fn children(&self) -> impl Iterator<Item = u16> {
+        [
+            self.bounce_effect,
+            self.floor_effect,
+            self.periodic_effect.map(|effect| effect.member),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
 impl<Child> ParticleTemplate<Child> {
+    /// Color and opacity pages visible without event-specific overrides.
+    pub fn palettes(&self) -> impl Iterator<Item = [u8; 2]> {
+        let frames = match &self.uv_animation {
+            Some(UvAnimation::Frames { frames, .. }) => frames.as_slice(),
+            _ => &[],
+        };
+        let initial = self.state.palettes;
+        std::iter::once(initial).chain(frames.iter().filter_map(move |frame| match frame.change {
+            UvChange::Palette { index } => Some([index, initial[1]]),
+            _ => None,
+        }))
+    }
+
     pub fn validate(&self) -> Result<()> {
         if let ParticleGeometry::MotionTrail { width, .. } = self.state.geometry {
-            ensure!(
-                width > 0. && self.state.geometry_count > 0 && self.owner_bone.is_none(),
-                "motion trail needs positive dimensions and world-space positions"
+            requirements!("motion trail needs positive dimensions and world-space positions" =>
+                width > 0., self.state.geometry_count > 0, self.owner_bone.is_none()
             );
         }
-        ensure!(
-            self.periodic_effect
-                .as_ref()
-                .is_none_or(|effect| effect.interval > 0
-                    && self.bounce_effect.is_none()
-                    && self.floor_effect.is_none()),
-            "periodic effect requires a positive interval without floor emission"
-        );
-        ensure!(
-            self.follow_bone.is_none()
-                || (self.owner_bone.is_none()
-                    && !self.follow_origin
-                    && !self.follow_orientation
-                    && !self.origin_motion
-                    && self.ground_restitution.is_none()
-                    && !self.ground_clamp
-                    && self.floor_effect.is_none()),
-            "bone position follow conflicts with another particle attachment"
-        );
-        ensure!(
-            !self.ground_clamp || (self.ground_restitution.is_none() && !self.follow_origin),
-            "floor clamp requires independent motion without restitution"
-        );
-        ensure!(
-            self.bounce_effect.is_none()
-                || (self.ground_restitution.is_some()
-                    && !self.follow_origin
-                    && self.owner_bone.is_none()),
-            "bounce effect requires independent floor motion"
-        );
-        ensure!(
-            self.floor_effect.is_none()
-                || (!self.follow_origin
-                    && self.owner_bone.is_none()
-                    && self.ground_restitution.is_none()
-                    && !self.ground_clamp),
-            "floor effect requires independent motion without reflection"
-        );
-        ensure!(
-            !(self.fixed_orientation && self.follow_orientation),
-            "conflicting particle orientation"
-        );
-        ensure!(
-            self.state.effect_group.is_none_or(|group| group < 16)
-                && (self.state.effect_group.is_none() || self.owner_bone.is_none()),
-            "invalid particle effect group"
-        );
-        ensure!(
-            self.owner_bone.is_none()
-                || (!self.follow_origin
-                    && !self.follow_orientation
-                    && self.model_elevation.is_none()
-                    && !self.ground_clamp
-                    && self.ground_restitution.is_none()),
-            "bone particle has incompatible world motion"
-        );
-        ensure!(
-            [
-                self.lifetime,
-                self.geometry_acceleration_until,
-                self.state.brighten_until
-            ]
-            .into_iter()
-            .all(|duration| duration.is_none_or(|duration| duration > 0)),
-            "zero particle duration"
-        );
-        ensure!(
-            self.state.blend.is_none_or(|blend| blend <= 1),
-            "particle blend override is not prepared"
-        );
-        ensure!(
-            self.state.finite()
-                && self.model_elevation.is_none_or(f32::is_finite)
-                && (!self.follow_orientation || self.follow_origin)
-                && self
+        requirements! {
+            "periodic effect requires a positive interval without floor emission" =>
+                self.periodic_effect
+                    .as_ref()
+                    .is_none_or(|effect| effect.interval > 0
+                        && self.bounce_effect.is_none()
+                        && self.floor_effect.is_none());
+            "bone position follow conflicts with another particle attachment" =>
+                self.follow_bone.is_none()
+                    || (self.owner_bone.is_none()
+                        && !self.follow_origin
+                        && !self.follow_orientation
+                        && !self.origin_motion
+                        && self.ground_restitution.is_none()
+                        && !self.ground_clamp
+                        && self.floor_effect.is_none());
+            "floor clamp requires independent motion without restitution" =>
+                !self.ground_clamp || (self.ground_restitution.is_none() && !self.follow_origin);
+            "bounce effect requires independent floor motion" =>
+                self.bounce_effect.is_none()
+                    || (self.ground_restitution.is_some()
+                        && !self.follow_origin
+                        && self.owner_bone.is_none());
+            "floor effect requires independent motion without reflection" =>
+                self.floor_effect.is_none()
+                    || (!self.follow_origin
+                        && self.owner_bone.is_none()
+                        && self.ground_restitution.is_none()
+                        && !self.ground_clamp);
+            "conflicting particle orientation" =>
+                !(self.fixed_orientation && self.follow_orientation);
+            "invalid particle effect group" =>
+                self.state.effect_group.is_none_or(|group| group < 16),
+                (self.state.effect_group.is_none() || self.owner_bone.is_none());
+            "bone particle has incompatible world motion" =>
+                self.owner_bone.is_none()
+                    || (!self.follow_origin
+                        && !self.follow_orientation
+                        && self.model_elevation.is_none()
+                        && !self.ground_clamp
+                        && self.ground_restitution.is_none());
+            "zero particle duration" =>
+                [
+                        self.lifetime,
+                        self.geometry_acceleration_until,
+                        self.state.brighten_until
+                    ]
+                    .into_iter()
+                    .all(|duration| duration.is_none_or(|duration| duration > 0));
+            "particle blend override is not prepared" =>
+                self.state.blend != Some(ParticleBlend::Subtractive);
+            "invalid particle transform" =>
+                self.state.finite(), self.model_elevation.is_none_or(f32::is_finite),
+                (!self.follow_orientation || self.follow_origin),
+                self
                     .ground_restitution
-                    .is_none_or(|v| v.is_finite() && v >= 0.)
-                && self
+                    .is_none_or(|v| v.is_finite() && v >= 0.),
+                self
                     .jerk
                     .iter()
                     .chain(&self.orbit_velocity)
-                    .all(|v| v.is_finite()),
-            "invalid particle transform"
-        );
+                    .all(|v| v.is_finite());
+        }
         match &self.uv_animation {
             Some(UvAnimation::Frames { frames, loop_start }) => {
-                ensure!(!frames.is_empty(), "empty particle UV animation");
-                ensure!(
-                    loop_start.is_none_or(|start| start < frames.len()),
-                    "particle UV loop outside animation"
-                );
+                requirements! {
+                    "empty particle UV animation" => !frames.is_empty();
+                    "particle UV loop outside animation" =>
+                        loop_start.is_none_or(|start| start < frames.len());
+                }
                 for frame in frames {
                     ensure!(frame.duration > 0, "zero particle UV frame duration");
                     if let UvChange::Rectangle { rect } = frame.change {
@@ -485,11 +439,11 @@ impl<Child> ParticleTemplate<Child> {
             }) => {
                 ensure!(*interval > 0, "zero particle UV scroll interval");
                 for (&origin, &extent) in origin.iter().zip(&self.state.uv[2..]) {
-                    ensure!(extent > 0, "nonpositive particle UV scroll extent");
-                    ensure!(
-                        i32::from(origin) + i32::from(extent) - 1 <= i32::from(i16::MAX),
-                        "particle UV scroll exceeds coordinate range"
-                    );
+                    requirements! {
+                        "nonpositive particle UV scroll extent" => extent > 0;
+                        "particle UV scroll exceeds coordinate range" =>
+                            i32::from(origin) + i32::from(extent) - 1 <= i32::from(i16::MAX);
+                    }
                 }
             }
             None => {}
@@ -498,7 +452,34 @@ impl<Child> ParticleTemplate<Child> {
     }
 }
 
+impl<Child, Media> Default for document::Definition<Child, Media> {
+    fn default() -> Self {
+        Self {
+            document: None,
+            programs: Vec::new(),
+            template_names: Vec::new(),
+            actors: Vec::new(),
+            art: None,
+        }
+    }
+}
+
 impl SourceBank {
+    pub fn with_textures(textures: BTreeMap<u8, Vec<EffectTexture>>) -> Self {
+        Self {
+            art: Some(Art {
+                textures,
+                models: Default::default(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub fn textures(&self) -> &BTreeMap<u8, Vec<EffectTexture>> {
+        static EMPTY: BTreeMap<u8, Vec<EffectTexture>> = BTreeMap::new();
+        self.art.as_ref().map_or(&EMPTY, |art| &art.textures)
+    }
+
     pub fn named_particle(&self, name: &str) -> Result<(u8, &ParticleTemplate)> {
         let index = self
             .template_names

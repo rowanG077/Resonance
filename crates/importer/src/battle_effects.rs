@@ -1,10 +1,10 @@
 //! Steam's wider effect records stop at the shared effect compiler boundary.
+use crate::battle_effect_media::intern;
 use crate::{
     audio_effects,
-    battle_effect_recipes::{Command, NativeBank, Pools, decode_effect_bank, modifier_layout},
+    battle_effect_recipes::{Command, NativeBank, Pools, Row, modifier_layout},
     effect_atlas, model, monsters,
     prelude::*,
-    preview_model,
 };
 use resonance_content::{
     battle_effect::{
@@ -15,7 +15,6 @@ use resonance_content::{
     },
     battle_model::document::Model,
 };
-use std::collections::btree_map::Entry;
 use symphonia_constants::MonsterId;
 
 mod atlases;
@@ -31,38 +30,6 @@ pub(crate) use model_color::normalize as normalize_model_color;
 pub(crate) use opacity::bind as bind_scene_opacity;
 pub(crate) use resident::cook as cook_resident;
 
-fn actor(bytes: &[u8; 360]) -> Result<[u8; 352]> {
-    ensure!(
-        word(bytes, 28)? == 0,
-        "expanded particle flags are not converted"
-    );
-    let mut row = [0; 352];
-    row[..20].copy_from_slice(&bytes[..20]);
-    row[20..24].copy_from_slice(&bytes[24..28]);
-    // Both editions store the per-update RGBA increments and decrements here.
-    // The GC renderer consumes each once. Doubling them makes sword arcs
-    // disappear halfway through their authored lifetime.
-    row[24..].copy_from_slice(&bytes[32..]);
-    for at in (8..18)
-        .step_by(2)
-        .chain((24..40).step_by(2))
-        .chain(std::iter::once(136))
-    {
-        row[at..at + 2].reverse();
-    }
-    for at in std::iter::once(20)
-        .chain((52..136).step_by(4))
-        .chain((152..352).step_by(4))
-    {
-        // Model playback occupies four byte fields; notices occupy a string union.
-        if row[0] == 3 && at == 212 || row[0] == 25 && at >= 176 {
-            continue;
-        }
-        row[at..at + 4].reverse();
-    }
-    Ok(row)
-}
-
 /// Modifier targets address the unexpanded declaration. Floating point operands
 /// use whole words; the remaining operands are independent halfwords.
 fn modifier(bytes: &[u8], mut at: usize, result: &mut Vec<u8>) -> Result<u32> {
@@ -74,9 +41,7 @@ fn modifier(bytes: &[u8], mut at: usize, result: &mut Vec<u8>) -> Result<u32> {
             return Ok(render_flags);
         }
         let (size, wide) = modifier_layout(opcode)?;
-        let row = bytes
-            .get(at..at + size)
-            .context("truncated Steam halfword")?;
+        let row = lookup!(bytes[at..at + size] => "truncated Steam halfword")?;
         let target = match (opcode, half(row, 2)?) {
             (21, _) => 0x14,
             (22, _) => 0x5c,
@@ -108,10 +73,7 @@ fn modifier(bytes: &[u8], mut at: usize, result: &mut Vec<u8>) -> Result<u32> {
 }
 
 fn pools(bytes: &[u8]) -> Result<Pools<'_>> {
-    ensure!(
-        bytes.len() >= 40 && bytes.starts_with(b"ef1\0"),
-        "invalid Steam effect bank"
-    );
+    requirements!("invalid Steam effect bank" => bytes.len() >= 40, bytes.starts_with(b"ef1\0"));
     let offsets: &[[u8; 4]; 6] = bytes[8..32].as_chunks::<4>().0.try_into()?;
     let pools = Pools::split(
         bytes,
@@ -126,10 +88,12 @@ fn pools(bytes: &[u8]) -> Result<Pools<'_>> {
     Ok(pools)
 }
 
-fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
+fn canonical(bytes: &[u8]) -> Result<NativeBank<'_>> {
     let pools = pools(bytes)?;
-    let (actors, _) = pools.actors.as_chunks::<360>();
-    let mut actors = read_rows(actors.iter(), actor)?;
+    let mut actors = read_rows(pools.actors.as_chunks::<360>().0, |bytes| {
+        requirements!("expanded particle flags are not converted" => word(bytes, 28)? == 0);
+        Ok(Row::Actor(bytes, word(bytes, 24)?))
+    })?;
     let (rows, tail) = pools.commands.as_chunks::<8>();
     ensure!(tail.is_empty(), "misaligned Steam effect commands");
     let (tracks, tail) = pools.uv.as_chunks::<12>();
@@ -140,46 +104,37 @@ fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
     let mut modifiers = vec![0; 20];
     let mut edits = BTreeMap::new();
     let mut variants = BTreeMap::new();
-    let mut commands = Vec::with_capacity(rows.len());
-    for row in rows {
+    let commands = read_rows(rows, |row| {
         let mut opcode = row[2];
         let value = word(row, 4)?;
         let operand = match opcode {
             252 => audio_effects::id(value as u16)?,
             253 | 0..=251 if value != 0 => {
-                let pointer = value as usize;
-                let (offset, flags) = match edits.entry(pointer) {
-                    Entry::Occupied(entry) => *entry.get(),
-                    Entry::Vacant(entry) => {
-                        let start = pointer
-                            .checked_sub(pools.modifier_offset)
-                            .filter(|&at| at < pools.modifiers.len())
-                            .context("effect modifier outside pool")?;
-                        let offset = u16::try_from(modifiers.len())
-                            .context("effect bank exceeds canonical offset range")?;
-                        let flags = modifier(pools.modifiers, start, &mut modifiers)?;
-                        *entry.insert((offset, flags))
-                    }
-                };
+                let &(offset, flags) = intern(&mut edits, value as usize, |pointer| {
+                    let start = pointer
+                        .checked_sub(pools.modifier_offset)
+                        .filter(|&at| at < pools.modifiers.len())
+                        .context("effect modifier outside pool")?;
+                    let offset = u16::try_from(modifiers.len())
+                        .context("effect bank exceeds canonical offset range")?;
+                    Ok((offset, modifier(pools.modifiers, start, &mut modifiers)?))
+                })?;
                 if flags != 0 {
                     ensure!(
                         opcode < 252,
                         "static render flags cannot change a retained particle"
                     );
-                    opcode = match variants.entry((opcode, flags)) {
-                        Entry::Occupied(entry) => *entry.get(),
-                        Entry::Vacant(entry) => {
-                            ensure!(actors.len() < 252, "too many effect declaration variants");
-                            let mut actor = *actors
-                                .get(usize::from(opcode))
-                                .context("modifier actor exceeds pool")?;
-                            let combined = u32::from_be_bytes(actor[20..24].try_into()?) | flags;
-                            actor[20..24].copy_from_slice(&combined.to_be_bytes());
-                            let variant = actors.len() as u8;
-                            actors.push(actor);
-                            *entry.insert(variant)
-                        }
-                    };
+                    opcode = *intern(&mut variants, (opcode, flags), |&(id, flags)| {
+                        ensure!(actors.len() < 252, "too many effect declaration variants");
+                        let slot = usize::from(id);
+                        let actor = lookup!(actors[slot] => "modifier actor exceeds pool")?;
+                        let Row::Actor(bytes, original) = *actor else {
+                            unreachable!()
+                        };
+                        let variant = actors.len() as u8;
+                        actors.push(Row::Actor(bytes, original | flags));
+                        Ok(variant)
+                    })?;
                 }
                 offset
             }
@@ -188,72 +143,37 @@ fn canonical(bytes: &[u8]) -> Result<NativeBank<'static>> {
             }
             _ => u16::try_from(value).context("expanded effect command operand")?,
         };
-        commands.push(Command {
-            age: half(row, 0)? as i16,
+        Ok(Command {
+            age: signed(row, 0)?,
             opcode,
             argument: row[3],
             operand,
-        });
-    }
-    let mut uv = Vec::with_capacity(tracks.len() * 10);
-    for row in tracks {
-        uv.extend_from_slice(&row[..2]);
-        for at in (4..12).step_by(2) {
-            uv.extend(half(row, at)?.to_be_bytes());
-        }
-    }
-    let mut roots = Vec::new();
-    for index in 0..usize::from(bytes[4]) {
+        })
+    })?;
+    let uv = map_rows(tracks, Row::Uv);
+    let roots = read_rows(0..usize::from(bytes[4]), |index| {
         let root = half(pools.roots, index * 2)? as i16;
         let root = usize::try_from(root).context("negative effect program root")?;
-        ensure!(
-            root.is_multiple_of(8) && root < pools.commands.len(),
-            "effect root outside commands"
+        requirements!("effect root outside commands" =>
+            root.is_multiple_of(8), root < pools.commands.len()
         );
-        roots.push(root / 8);
-    }
+        Ok(root / 8)
+    })?;
     for index in 0..usize::from(bytes[5]) {
-        let root = usize::from(half(pools.uv_roots, index * 2)?);
-        ensure!(
-            root.is_multiple_of(12) && root < pools.uv.len(),
-            "effect UV root outside pool"
-        );
+        native!(root = usize::from(half(pools.uv_roots, index * 2)?) =>
+            root.is_multiple_of(12) && root < pools.uv.len(), "effect UV root outside pool");
     }
     Ok(NativeBank {
-        actors: actors.into_flattened().into(),
+        actors,
         modifiers: modifiers.into(),
-        uv: uv.into(),
+        uv,
         commands,
         roots,
     })
 }
 
-/// Keep native palette strides distinct while the shared compiler interns
-/// declarations. The atlas writer replaces them with cooked palette sets.
-pub(crate) fn bind_stride(stride: u8, declaration: &mut Declaration) -> Result<()> {
-    if let Declaration::Particle { visual, .. } = declaration
-        && let ParticleTexture::Atlas { palette_set, .. } = &mut visual.texture
-    {
-        *palette_set = stride;
-    }
-    Ok(())
-}
-
-pub(crate) fn decode(
-    bytes: &[u8],
-    bones: &[String],
-    bind: impl FnMut(u8, &mut Declaration) -> Result<()>,
-) -> Result<Definition> {
-    decode_including(bytes, bones, &[], bind)
-}
-
-pub(crate) fn decode_including(
-    bytes: &[u8],
-    bones: &[String],
-    include: &[u8],
-    bind: impl FnMut(u8, &mut Declaration) -> Result<()>,
-) -> Result<Definition> {
-    decode_effect_bank(&canonical(bytes)?, bones, include, bind)
+pub(crate) fn decode(bytes: &[u8], bones: &[String], include: &[u8]) -> Result<Definition> {
+    canonical(bytes)?.decode(bones, include)
 }
 
 fn models(
@@ -269,9 +189,8 @@ fn models(
     let mut wings = BTreeSet::new();
     for row in monsters::attachments(package, metadata)? {
         if row[3] & 0x40 != 0 {
-            ensure!(
-                usize::from(row[0]) < count && row[3] == 0x70,
-                "layered wing attachment source recipe changed"
+            requirements!("layered wing attachment source recipe changed" =>
+                usize::from(row[0]) < count, row[3] == 0x70
             );
             wings.insert(row[0]);
         }
@@ -301,34 +220,27 @@ fn models(
         }
         let model_owner = format!("{owner}/models/model-{slot}");
         let layered_wing = wings.contains(&(slot as u8));
+        let writer = source.model(library, &model_owner);
         let (mut layers, mut native) = if layered_wing {
             // These source-declared additive wing layers have no outline or
             // character depth pass. Other effect models retain their existing
             // source-shell classification and rendering recipe.
-            ensure!(
-                outline.is_empty()
-                    && matches!(
-                        body.to_ascii_lowercase().as_str(),
-                        "bh00_obj003.tomdlb_d" | "bh22_obj004.tomdlb_d" | "ba03_obj001.tomdlb_d"
-                    ),
-                "layered wing source body or outline changed"
+            requirements!("layered wing source body or outline changed" =>
+                outline.is_empty(),
+                matches!(
+                    body.to_ascii_lowercase().as_str(),
+                    "bh00_obj003.tomdlb_d" | "bh22_obj004.tomdlb_d" | "ba03_obj001.tomdlb_d"
+                )
             );
-            let (scene, native) =
-                preview_model::part(source, library, body, &model_owner, "body", &motions)?;
+            let (scene, native, _) = writer.part(body, "body", &motions)?;
             (vec![crate::battle_effect_media::layer(scene)], native)
         } else {
-            let (preview, native) = preview_model::cook_with_outline(
-                source,
-                library,
-                [body, outline],
-                &model_owner,
-                &motions,
-                |model, scene| {
+            let (preview, native) =
+                writer.preview_with_outline([body, outline], &motions, |model, scene| {
                     Ok(!embedded_outline::present_with_clips(
                         model, library, scene,
                     )?)
-                },
-            )?;
+                })?;
             (preview.parts, native)
         };
         normalize_model_color(library, &layers[0].scene, &mut native)?;
@@ -347,14 +259,7 @@ fn models(
             part.animation = None;
             part.scene.autoplay = false;
         }
-        models.insert(
-            slot as u8,
-            Model {
-                attachment_nodes: Default::default(),
-                independent_layers: Default::default(),
-                layers,
-            },
-        );
+        models.insert(slot as u8, crate::battle_effect_media::layered(layers));
     }
     Ok(models)
 }
@@ -387,10 +292,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
         let native = monsters::member(&original, 0x1cc)?.context("missing base effect bank")?;
         let before = pools(native)?.actors;
         let after = pools(bank)?.actors;
-        ensure!(
-            before.len() == after.len(),
-            "changed effect actor count in {package}"
-        );
+        requirements!("changed effect actor count in {package}" => before.len() == after.len());
         let mut labels = BTreeMap::new();
         for (old, new) in before.chunks_exact(360).zip(after.chunks_exact(360)) {
             if old[0] != 25 || new[0] != 25 {
@@ -408,16 +310,14 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
             let new = encoding_rs::WINDOWS_1252
                 .decode_without_bom_handling_and_without_replacement(new)
                 .context("invalid localized effect notice")?;
-            ensure!(
-                !new.is_empty() && !new.chars().any(char::is_control),
-                "invalid notice in {package}"
-            );
-            ensure!(
-                labels
-                    .insert(old, new.clone())
-                    .is_none_or(|prior| prior == new),
-                "ambiguous effect notice in {package}"
-            );
+            requirements! {
+                "invalid notice in {package}" =>
+                    !new.is_empty(), !new.chars().any(char::is_control);
+                "ambiguous effect notice in {package}" =>
+                    labels
+                        .insert(old, new.clone())
+                        .is_none_or(|prior| prior == new);
+            }
         }
         if labels.is_empty() {
             continue;
@@ -444,7 +344,7 @@ fn restore_boost(effects: &mut Definition) -> Result<()> {
         .context("missing enemy ribbon")?;
     // Selector 26 misses the stat boost ribbon. Selector 34 covers it in
     // purple without recoloring the central glow or the ground effect.
-    effects.templates[index].template_mut()?.state.palettes[0] = 34;
+    effects.actors[index].template_mut()?.state.palettes[0] = 34;
     Ok(())
 }
 
@@ -467,13 +367,14 @@ pub(crate) fn cook_enemies(
                 monsters::reference(bytes, 0x18)?.context("missing enemy effect owner body")?,
             )?;
             let bones = model::Rig::read(&body)?.joint_names();
-            decode(bank, &bones, bind_stride)?
+            decode(bank, &bones, &[])?
         } else {
             Definition {
                 programs: Vec::new(),
                 template_names: Vec::new(),
-                templates: Vec::new(),
-                artwork: None,
+                document: None,
+                actors: Vec::new(),
+                art: None,
             }
         };
         let name = monsters::symbol(id);
@@ -486,7 +387,7 @@ pub(crate) fn cook_enemies(
             .sum();
         let models = models(source, library, bytes, &owner)?;
         let count = models.len();
-        definition.artwork = Some(Artwork::from_models(textures, models)?);
+        definition.art = Some(Artwork { textures, models });
         crate::battle_enemies::bind_carried_effects(
             source,
             library,
@@ -521,74 +422,82 @@ pub(crate) fn cook_enemies(
 mod tests {
     use super::*;
 
+    use resonance_content::battle_effect::{
+        EffectOperation::*,
+        ParticleBirth,
+        ParticleGeometry::Size,
+        ValueRange,
+        visual::ParticleShape::{NoDraw, SquareBand},
+    };
+
     fn particle(kind: u8, flags: u32) -> [u8; 360] {
-        let mut actor = [0; 360];
-        actor[0] = kind;
-        actor[2] = 255;
-        actor[24..28].copy_from_slice(&flags.to_le_bytes());
-        actor[58] = 255;
-        actor
+        native_row!(360; 0 => kind, 2 => 255u8, 24 => flags, 58 => 255u8)
     }
 
     fn scalar_edits(rows: &[(u16, u16, f32, u16)]) -> Vec<u8> {
         let mut edits = Vec::new();
         for &(opcode, target, literal, scratch) in rows {
-            edits.extend(opcode.to_le_bytes());
-            edits.extend(target.to_le_bytes());
-            edits.extend(literal.to_le_bytes());
-            edits.extend(u32::from(scratch).to_le_bytes());
+            edits.extend(native_row!(12; 0 => opcode, 2 => target, 4 => literal, 8 => scratch));
         }
         edits.extend(u16::MAX.to_le_bytes());
         edits
     }
 
-    fn fixture(actor: &[u8], edits: &[u8], commands: &[(u16, u8, u8, u32)]) -> Vec<u8> {
-        let modifier = 40 + actor.len();
-        let command = modifier + edits.len();
-        let uv = command + commands.len() * 8;
-        let mut bank = vec![0; uv + 2];
-        bank[..4].copy_from_slice(b"ef1\0");
-        bank[4] = 1;
-        for (index, offset) in [40, command, modifier, uv, uv, uv + 2]
-            .into_iter()
-            .enumerate()
-        {
-            bank[8 + index * 4..12 + index * 4].copy_from_slice(&(offset as u32).to_le_bytes());
+    type Command = (u16, u8, u8, u32);
+    fn fixture(actor: &[u8], edits: &[u8], commands: &[Command]) -> Vec<u8> {
+        let modifier = 40 + actor.len() as u32;
+        let command = modifier + edits.len() as u32;
+        let uv = command + commands.len() as u32 * 8;
+        let mut bank = native_row!(40;
+            0 => u32::from_le_bytes(*b"ef1\0"), 4 => 1u8,
+            8 => 40u32, 12 => command, 16 => modifier, 20 => uv, 24 => uv, 28 => uv + 2,
+        )
+        .to_vec();
+        bank.extend(actor);
+        bank.extend(edits);
+        for &(age, code, arg, value) in commands {
+            bank.extend(native_row!(8; 0 => age, 2 => code, 3 => arg, 4 => value));
         }
-        bank[40..modifier].copy_from_slice(actor);
-        bank[modifier..command].copy_from_slice(edits);
-        for (row, &(age, opcode, argument, operand)) in
-            bank[command..uv].chunks_exact_mut(8).zip(commands)
-        {
-            row[..2].copy_from_slice(&age.to_le_bytes());
-            row[2] = opcode;
-            row[3] = argument;
-            row[4..].copy_from_slice(&operand.to_le_bytes());
-        }
+        bank.extend([0; 2]);
         bank
+    }
+
+    fn compile(actor: &[u8], edits: &[u8], commands: &[Command]) -> Result<Definition> {
+        decode(&fixture(actor, edits, commands), &[], &[])
+    }
+
+    fn spawn(bank: &Definition, index: usize) -> (u8, &ParticleBirth) {
+        match &bank.programs[0][index].operation {
+            Spawn {
+                particle, birth, ..
+            } => (*particle, birth),
+            _ => panic!("expected particle birth {index}"),
+        }
+    }
+
+    fn delayed(bank: &Definition) -> &resonance_content::battle_effect::MotionChange {
+        match &bank.programs[0][1].operation {
+            SetMotion { motion, .. } => motion,
+            _ => panic!("expected delayed motion"),
+        }
     }
 
     #[test]
     fn correlated_scratch_addition_keeps_one_draw_and_scales_discrete_steps() -> Result<()> {
-        let mut edits = Vec::new();
-        for value in [11u16, 0x7ff8, 300, 0] {
-            edits.extend(value.to_le_bytes());
-        }
+        let mut edits = native_row!(8; 0 => 11u16, 2 => 0x7ff8u16, 4 => 300u16).to_vec();
         edits.extend(scalar_edits(&[
             (8, 0x7ff8, 60., 0x7ff8),
             (7, 0xb8, 0., 0x7ff8),
         ]));
-        let bank = fixture(&particle(5, 0), &edits, &[(0, 0, 0, 400), (1, 254, 0, 0)]);
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        let EffectOperation::Spawn { birth, .. } = &definition.programs[0][0].operation else {
-            panic!("size birth")
-        };
-        assert_eq!(birth.random_draws, 1);
-        assert!(birth.sums.is_empty());
-        let range = birth.size[0].context("missing doubled scratch range")?;
-        assert!((range.step - 0.2).abs() < f32::EPSILON);
-        assert_eq!(range.draw, Some(0));
-        let original = resonance_content::battle_effect::ValueRange {
+        let definition = compile(&particle(5, 0), &edits, &[(0, 0, 0, 400), (1, 254, 0, 0)])?;
+        let (_, birth) = spawn(&definition, 0);
+        observe!(birth.random_draws => 1, birth.parameters().all(|value| value.as_range().is_some()));
+        let range = birth.size[0]
+            .as_ref()
+            .and_then(|v| v.as_range())
+            .context("missing doubled scratch range")?;
+        observe!((range.step - 0.2).abs() < f32::EPSILON, range.draw => Some(0));
+        let original = ValueRange {
             min: -29.9,
             max: 29.9,
             step: 0.1,
@@ -608,27 +517,16 @@ mod tests {
         let mut edits = scalar_edits(&[(8, 0x68, -30., 0), (8, 0x7ffb, -30., 0)]);
         let copy = 400 + edits.len() as u32;
         edits.extend(scalar_edits(&[(7, 0x68, 0., 0x7ffb)]));
-        let bank = fixture(
-            &particle(14, 0x40000),
-            &edits,
-            &[
-                (0, 0, 0, 0),
-                (2, 253, 0, 400),
-                (3, 0, 0, copy),
-                (4, 254, 0, 0),
-            ],
-        );
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        let EffectOperation::SetMotion { motion, .. } = &definition.programs[0][1].operation else {
-            anyhow::bail!("missing delayed roll")
-        };
-        assert_eq!(motion.angles_add, Some([0., 0., -30.]));
-        let EffectOperation::Spawn { birth, .. } = &definition.programs[0][2].operation else {
-            anyhow::bail!("missing later birth")
-        };
-        assert_eq!(
-            birth.angles[2],
-            Some(resonance_content::battle_effect::ValueRange::fixed(-30.))
+        let commands = [
+            (0, 0, 0, 0),
+            (2, 253, 0, 400),
+            (3, 0, 0, copy),
+            (4, 254, 0, 0),
+        ];
+        let bank = compile(&particle(14, 0x40000), &edits, &commands)?;
+        observe!(
+            delayed(&bank).angles_add => Some([0., 0., -30.]),
+            spawn(&bank, 2).1.angles[2] => Some(ValueRange::fixed(-30.)),
         );
         Ok(())
     }
@@ -636,51 +534,32 @@ mod tests {
     #[test]
     fn retained_angular_velocity_addition_keeps_its_axis_and_prior_assignment() -> Result<()> {
         let edits = scalar_edits(&[(7, 0x70, 2.5, 0), (8, 0x70, -2.5, 0)]);
-        let bank = fixture(
-            &particle(14, 0x40000),
-            &edits,
-            &[(0, 0, 0, 0), (2, 253, 0, 400), (3, 254, 0, 0)],
+        let commands = [(0, 0, 0, 0), (2, 253, 0, 400), (3, 254, 0, 0)];
+        let bank = compile(&particle(14, 0x40000), &edits, &commands)?;
+        let motion = delayed(&bank);
+        observe!(
+            motion.angular_velocity => [None, Some(2.5), None],
+            motion.angular_velocity_add => Some([0., -2.5, 0.]),
         );
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        let EffectOperation::SetMotion { motion, .. } = &definition.programs[0][1].operation else {
-            panic!("delayed motion")
-        };
-        assert_eq!(motion.angular_velocity, [None, Some(2.5), None]);
-        assert_eq!(motion.angular_velocity_add, Some([0., -2.5, 0.]));
         Ok(())
     }
 
     #[test]
     fn constructor_render_flags_select_an_interned_static_declaration() -> Result<()> {
-        let mut edits = Vec::new();
-        for flags in [0x80000u32, 0x2000] {
-            edits.extend(21u16.to_le_bytes());
-            edits.extend(0x18u16.to_le_bytes());
-            edits.extend(flags.to_le_bytes());
-        }
-        edits.extend(u16::MAX.to_le_bytes());
-        let changed = (0, 0, 0, 400);
-        let bank = fixture(
-            &particle(5, 0),
-            &edits,
-            &[(0, 0, 0, 0), changed, changed, (1, 254, 0, 0)],
+        let edits = native_row!(18;
+            0 => 21u16, 2 => 0x18u16, 4 => 0x80000u32,
+            8 => 21u16, 10 => 0x18u16, 12 => 0x2000u32, 16 => u16::MAX,
         );
-        let normalized = canonical(&bank)?;
-        assert_eq!(normalized.actors.len(), 2 * 352);
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        let particles = definition.programs[0]
-            .iter()
-            .map(|event| {
-                let EffectOperation::Spawn { particle, .. } = event.operation else {
-                    panic!("particle constructor");
-                };
-                particle
-            })
-            .collect::<Vec<_>>();
-        assert_ne!(particles[0], particles[1]);
-        assert_eq!(particles[1], particles[2]);
-        for (particle, enabled) in [(particles[0], true), (particles[1], false)] {
-            let declaration = &definition.templates[usize::from(particle)];
+        let changed = (0, 0, 0, 400);
+        let commands = [(0, 0, 0, 0), changed, changed, (1, 254, 0, 0)];
+        let bank = fixture(&particle(5, 0), &edits, &commands);
+        assert_eq!(canonical(&bank)?.actor_count(), 2);
+        let definition = decode(&bank, &[], &[])?;
+        let [base, variant, repeat] = [0, 1, 2].map(|i| spawn(&definition, i).0);
+        assert_ne!(base, variant);
+        assert_eq!(variant, repeat);
+        for (particle, enabled) in [(base, true), (variant, false)] {
+            let declaration = &definition.actors[usize::from(particle)];
             assert_eq!(declaration.particle_visual()?.depth_test, enabled);
             assert_eq!(declaration.particle_visual()?.after_actor, !enabled);
             assert_eq!(declaration.template()?.draw_after_target, !enabled);
@@ -688,132 +567,89 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn square_band_controller_and_primary_only_color_flag_keep_the_common_contract() -> Result<()> {
-        let mut actor = particle(20, 0x8000_0008);
-        actor[48..52].copy_from_slice(&[0, 0, 0, 64]);
-        actor[52..56].copy_from_slice(&[3, 3, 3, 16]);
-        actor[188..192].copy_from_slice(&4f32.to_le_bytes());
-        actor[192..196].copy_from_slice(&300f32.to_le_bytes());
-        let bank = fixture(&actor, &[], &[(0, 0, 0, 0), (1, 254, 0, 0)]);
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        let declaration = &definition.templates[0];
-        assert_eq!(
-            declaration.particle_visual()?.geometry,
-            resonance_content::battle_effect::visual::ParticleShape::SquareBand
-        );
-        assert!(declaration.template()?.brighten_primary_only);
-        assert_eq!(declaration.template()?.state.brighten, [0, 0, 0, 64]);
-        assert_eq!(declaration.template()?.fade, [3, 3, 3, 16]);
-        assert!(matches!(
-            declaration.template()?.state.geometry,
-            resonance_content::battle_effect::ParticleGeometry::Size {
-                value: [0., 4., 300.],
-                ..
-            }
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn sound_only_bank_keeps_wide_sound_ids_without_an_actor_pool() -> Result<()> {
-        let bank = fixture(&[], &[], &[(0, 252, 2, 310), (1, 254, 0, 0)]);
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        assert!(definition.templates.is_empty());
-        assert!(matches!(
-            definition.programs[0][0].operation,
-            EffectOperation::Sound {
-                id: 822,
-                priority: 2
-            }
-        ));
-        let bytes = resonance_formats::json::encode(&definition)?;
-        let round_trip: Definition = resonance_content::library::decode(&bytes)?;
-        assert_eq!(round_trip.programs, definition.programs);
-        Ok(())
-    }
-
-    #[test]
-    fn large_actor_pool_decodes_without_truncation() -> Result<()> {
-        let mut actors = vec![0; 200 * 360];
-        for row in actors.chunks_exact_mut(360) {
-            row[0] = 22;
-            row[16..18].copy_from_slice(&8u16.to_le_bytes());
-            row[24..28].copy_from_slice(&0x1234u32.to_le_bytes());
+    scenarios! {
+        square_band_controller_and_primary_only_color_flag_keep_the_common_contract(
+            actor = particle(20, 0x8000_0008)
+        ) {
+            {
+                actor[48..52].copy_from_slice(&[0, 0, 0, 64]);
+                actor[52..56].copy_from_slice(&[3, 3, 3, 16]);
+                native_row!(mut actor; 188 => 4f32, 192 => 300f32);
+                let bank = compile(actor, &[], &[(0, 0, 0, 0), (1, 254, 0, 0)])?;
+                let declaration = &bank.actors[0];
+                let template = declaration.template()?;
+            } => [
+                declaration.particle_visual()?.geometry => SquareBand,
+                template.brighten_primary_only,
+                template.state.brighten => [0, 0, 0, 64],
+                template.fade => [3, 3, 3, 16],
+                matches!(template.state.geometry, Size { value: [0., 4., 300.], .. }),
+            ];
         }
-        let bank = fixture(&actors, &[], &[(0, 199, 0, 0), (1, 254, 0, 0)]);
-        let normalized = canonical(&bank)?;
-        assert!(normalized.actors.len() > usize::from(u16::MAX));
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        assert!(matches!(
-            definition.programs[0][0].operation,
-            EffectOperation::Shake {
-                duration: 8,
-                amplitude: 0x1234
-            }
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn unavailable_program_does_not_publish_its_valid_sound_prefix() -> Result<()> {
-        let mut bank = fixture(&[], &[], &[(0, 252, 2, 310)]);
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        assert!(matches!(
-            definition.programs[0].as_slice(),
-            [resonance_content::battle_effect::ScheduledEvent {
-                at: 0,
-                operation: EffectOperation::Unsupported { .. }
-            }]
-        ));
-        bank[8..12].fill(0);
-        assert!(decode(&bank, &[], |_, _| Ok(())).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn no_draw_controller_retains_its_shared_particle_timeline() -> Result<()> {
-        let mut actor = particle(14, 0);
-        actor[16..18].copy_from_slice(&6u16.to_le_bytes());
-        let bank = fixture(&actor, &[], &[(0, 0, 0, 0), (6, 254, 0, 0)]);
-        let definition = decode(&bank, &[], |_, _| Ok(()))?;
-        assert!(
-            matches!(definition.templates[0], Declaration::Particle { ref template, ref visual }
-            if template.lifetime == Some(7) && matches!(visual.geometry, resonance_content::battle_effect::visual::ParticleShape::NoDraw))
-        );
-        Ok(())
+        no_draw_controller_retains_its_shared_particle_timeline(actor = particle(14, 0)) {
+            {
+                native_row!(mut actor; 16 => 6u16);
+                let bank = compile(actor, &[], &[(0, 0, 0, 0), (6, 254, 0, 0)])?;
+                let declaration = &bank.actors[0];
+            } => [
+                declaration.template()?.lifetime => Some(7),
+                declaration.particle_visual()?.geometry => NoDraw,
+            ];
+        }
+        sound_only_bank_keeps_wide_sound_ids_without_an_actor_pool(
+            bank = compile(&[], &[], &[(0, 252, 2, 310), (1, 254, 0, 0)])?
+        ) {
+            {} => [
+                bank.actors.is_empty(),
+                bank.programs[0][0].operation => Sound { id: 822, priority: 2 },
+            ];
+            {
+                let bytes = resonance_formats::json::encode(&*bank)?;
+                let round_trip: Definition = resonance_content::library::decode(&bytes)?;
+            } => [round_trip.programs => bank.programs];
+        }
+        large_actor_pool_decodes_without_truncation(
+            actors = native_row!(360; 0 => 22u8, 16 => 8u16, 24 => 0x1234u32).repeat(200)
+        ) {
+            {
+                let bytes = fixture(actors, &[], &[(0, 199, 0, 0), (1, 254, 0, 0)]);
+            } => [canonical(&bytes)?.actor_count() * 360 > usize::from(u16::MAX)];
+            {
+                let bank = decode(&bytes, &[], &[])?;
+            } => [bank.programs[0][0].operation => Shake { duration: 8, amplitude: 0x1234 }];
+        }
+        unavailable_program_does_not_publish_its_valid_sound_prefix(
+            bytes = fixture(&[], &[], &[(0, 252, 2, 310)])
+        ) {
+            {
+                let bank = decode(bytes, &[], &[])?;
+            } => [
+                bank.programs[0].len() => 1,
+                bank.programs[0][0].at => 0,
+                matches!(bank.programs[0][0].operation, Unsupported { .. }),
+            ];
+            { bytes[8..12].fill(0); } => [decode(bytes, &[], &[]).is_err()];
+        }
     }
 
     #[test]
     fn model_byte_fields_and_relocated_float_edits_reach_shared_declarations() -> Result<()> {
         let mut actor = particle(3, 0x404);
-        actor[2] = 2;
-        actor[6] = 16;
-        for at in [184, 188, 192] {
-            actor[at..at + 4].copy_from_slice(&1f32.to_le_bytes());
-        }
-        actor[220] = 4;
-        actor[221] = 3;
+        native_row!(mut actor;
+            2 => 2u8, 6 => 16u8, 184 => 1f32, 188 => 1f32,
+            192 => 1f32, 220 => 4u8, 221 => 3u8,
+        );
         let edits = scalar_edits(&[(7, 0x3c, 2., 0)]);
         let bank = fixture(&actor, &edits, &[(0, 0, 250, 400), (1, 254, 0, 0)]);
-        let mut stride = None;
-        let definition = decode(&bank, &["root".into(), "EF00_ARM".into()], |value, _| {
-            stride = Some(value);
-            Ok(())
-        })?;
-        assert_eq!(stride, Some(16));
-        let Declaration::ModelParticle { binding, .. } = &definition.templates[0] else {
+        let native = canonical(&bank)?;
+        assert_eq!(native.actor(0)?[6], 16);
+        let definition = native.decode(&["root".into(), "EF00_ARM".into()], &[])?;
+        let Declaration::ModelParticle { binding, .. } = &definition.actors[0] else {
             anyhow::bail!("model declaration changed kind")
         };
         assert_eq!((binding.slot, binding.animation), (4, Some(3)));
-        let EffectOperation::Spawn { birth, .. } = &definition.programs[0][0].operation else {
-            anyhow::bail!("missing model birth")
-        };
-        assert_eq!(birth.origin_bone, Some(1));
-        assert_eq!(
-            birth.offset[0],
-            Some(resonance_content::battle_effect::ValueRange::fixed(2.))
-        );
+        let (_, birth) = spawn(&definition, 0);
+        observe!(birth.origin_bone => Some(1), birth.offset[0] => Some(ValueRange::fixed(2.).into()));
         Ok(())
     }
 }

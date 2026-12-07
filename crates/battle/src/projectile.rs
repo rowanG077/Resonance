@@ -1,6 +1,7 @@
 //! Projectile motion, contacts, and retirement.
 use crate::{ActionId, ActorId, Cue, HitShape};
 use anyhow::{Result, ensure};
+use resonance_content::requirements;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,23 +66,7 @@ pub struct ProjectileEffects {
 }
 
 /// Prepared contact parameters for the standard projectile group.
-#[derive(Debug, Clone)]
-pub struct ProjectileContact {
-    pub hit: crate::HitRule,
-    pub cooldown: u8,
-    /// Maximum successful hits per target; zero allows unlimited repeats.
-    pub repeat_limit: u8,
-    pub radius: f32,
-    pub height: f32,
-    pub shape: HitShape,
-    pub offset: [f32; 3],
-    /// Growth happens after submission, before the shared contact resolver.
-    pub radius_growth: f32,
-    pub height_growth: f32,
-    pub survives_contact: bool,
-    /// Colliding with an opposing attack disarms this projectile.
-    pub clashes: bool,
-}
+pub type ProjectileContact = resonance_content::battle_projectile::Contact<crate::HitRule>;
 
 /// Defaults to a stationary, persistent projectile with no contact or effects.
 #[derive(Debug, Clone, Default)]
@@ -110,14 +95,15 @@ impl ProjectileDefinition {
         source: &resonance_content::battle_projectile::Projectile<B>,
         offset: [f32; 3],
         mut hit: crate::HitRule,
-        cooldown: u8,
         birth: Option<EffectAppearance>,
         mut effects: ProjectileEffects,
     ) -> Self {
-        let contact = &source.contact;
-        hit.overlimit_pause = false;
-        hit.guard.enabled &= !contact.bypass_guard;
-        hit.reaction.direction = contact.recoil_direction;
+        let Ok(contact) = source.contact.try_map(|recoil_direction| {
+            hit.overlimit_pause = false;
+            hit.bypass_guard |= source.contact.bypass_guard;
+            hit.recoil_direction = recoil_direction;
+            Ok::<_, std::convert::Infallible>(hit)
+        });
         effects.spin_on_rebound = source
             .motion
             .response
@@ -133,19 +119,7 @@ impl ProjectileDefinition {
             birth,
             motion: source.motion.clone(),
             effects,
-            contact: Some(ProjectileContact {
-                hit,
-                cooldown,
-                repeat_limit: contact.repeat_limit,
-                radius: contact.radius,
-                height: contact.height,
-                shape: contact.shape,
-                offset: contact.offset,
-                radius_growth: contact.growth[0],
-                height_growth: contact.growth[1],
-                survives_contact: contact.survives_contact,
-                clashes: contact.clashes,
-            }),
+            contact: Some(contact),
         }
     }
 
@@ -162,9 +136,8 @@ impl ProjectileDefinition {
     pub(crate) fn validate_independent_launch(&self) -> Result<()> {
         let mut next = Some(self);
         while let Some(projectile) = next {
-            ensure!(
-                projectile.motion.origin != ProjectileOrigin::ContactFloor,
-                "contact_floor requires a melee follow-up"
+            requirements!("contact_floor requires a melee follow-up" =>
+                projectile.motion.origin != ProjectileOrigin::ContactFloor
             );
             projectile.validate_one()?;
             next = projectile.effects.rebound_projectile.as_deref();
@@ -173,99 +146,76 @@ impl ProjectileDefinition {
     }
 
     fn validate_one(&self) -> Result<()> {
-        ensure!(
-            self.lifetime.is_none_or(|duration| duration > 0)
-                && self.active.is_none_or(|[start, end]| start <= end),
-            "invalid projectile clock interval"
-        );
-        ensure!(
-            finite(self.velocity) && finite(self.acceleration) && finite(self.offset),
-            "invalid projectile transform"
-        );
+        requirements! {
+            "invalid projectile clock interval" =>
+                self.lifetime.is_none_or(|duration| duration > 0),
+                self.active.is_none_or(|[start, end]| start <= end);
+            "invalid projectile transform" =>
+                finite(self.velocity), finite(self.acceleration), finite(self.offset);
+        }
         let motion = &self.motion;
         let collides = self.contact.is_some();
         motion.validate_velocity_jitter()?;
         if let Some(jump) = motion.departure {
             let speeds = [jump.return_speed, jump.jump_speed, jump.ground_speed];
-            ensure!(
-                speeds.into_iter().all(positive)
-                    && finite(jump.ground_reference)
-                    && collides
-                    && motion.response.is_none()
-                    && motion.speed.is_none()
-                    && motion.steering.is_none()
-                    && self.clamp_ground,
-                "invalid projectile departure"
+            requirements!("invalid projectile departure" =>
+                speeds.into_iter().all(positive),
+                finite(jump.ground_reference),
+                collides,
+                motion.response.is_none(), motion.speed.is_none(), motion.steering.is_none(),
+                self.clamp_ground
             );
         }
         if let Some(reset) = motion.velocity_reset {
-            ensure!(
-                reset.age > 0 && reset.acceleration_scale.is_finite() && motion.speed.is_none(),
-                "invalid projectile velocity reset"
+            requirements!("invalid projectile velocity reset" =>
+                reset.age > 0, reset.acceleration_scale.is_finite(), motion.speed.is_none()
             );
         }
         if let Some(turn) = motion.turn {
-            ensure!(
-                turn.ticks > 0
-                    && finite([turn.braking, turn.acceleration])
-                    && motion.speed.is_some(),
-                "invalid projectile turn"
+            requirements!("invalid projectile turn" =>
+                turn.ticks > 0, finite([turn.braking, turn.acceleration]), motion.speed.is_some()
             );
         }
         let path = &motion.contact_path;
-        ensure!(
-            (path.is_empty() || collides)
-                && path
-                    .iter()
-                    .all(|points| !points.is_empty() && points.iter().copied().all(finite)),
-            "invalid projectile contact path"
+        requirements!("invalid projectile contact path" =>
+            (path.is_empty() || collides),
+            path.iter().all(|points| !points.is_empty() && points.iter().copied().all(finite))
         );
         let jitter = self.velocity.into_iter().zip(motion.velocity_jitter);
-        ensure!(
-            jitter
-                .into_iter()
-                .all(|(v, a)| (v.abs() + a.abs()).is_finite()),
-            "projectile velocity jitter overflows its velocity"
+        requirements!("projectile velocity jitter overflows its velocity" =>
+            jitter.into_iter().all(|(v, a)| (v.abs() + a.abs()).is_finite())
         );
         if let Some(response) = motion.response {
             let ricochet = response.ricochet || response.ricochet_on_deflect;
-            ensure!(
-                (response.bounce || ricochet || response.ground_ricochet)
-                    && response.restitution.is_finite()
-                    && (!ricochet || collides),
-                "invalid projectile response"
+            requirements!("invalid projectile response" =>
+                (response.bounce || ricochet || response.ground_ricochet),
+                response.restitution.is_finite(),
+                (!ricochet || collides)
             );
         }
         if let Some(bones) = motion.bone_direction {
-            ensure!(
-                bones.from != bones.to && !motion.aim_at_target,
-                "invalid projectile bone direction"
+            requirements!("invalid projectile bone direction" =>
+                bones.from != bones.to, !motion.aim_at_target
             );
         }
         let valid_steering = motion
             .steering
             .is_none_or(|s| nonnegative(s.blend) && s.end.is_none_or(|end| s.start < end));
-        ensure!(
-            motion.speed.is_none_or(positive) && valid_steering,
-            "invalid projectile steering"
+        requirements!("invalid projectile steering" =>
+            motion.speed.is_none_or(positive), valid_steering
         );
         let effects = &self.effects;
-        ensure!(
-            effects.trail.is_none_or(|(_, interval)| interval > 0)
-                && effects
-                    .shadow
-                    .is_none_or(|shadow| nonnegative(shadow.radius)),
-            "invalid projectile effect parameters"
+        requirements!("invalid projectile effect parameters" =>
+            effects.trail.is_none_or(|(_, interval)| interval > 0),
+            effects.shadow.is_none_or(|shadow| nonnegative(shadow.radius))
         );
         if let Some(contact) = &self.contact {
-            contact.hit.reaction.validate()?;
-            ensure!(
-                nonnegative(contact.radius)
-                    && nonnegative(contact.height)
-                    && finite([contact.radius_growth, contact.height_growth])
-                    && !matches!(contact.shape, HitShape::Ring { width } if !width.is_finite())
-                    && finite(contact.offset),
-                "invalid projectile contact"
+            contact.hit.recoil.validate()?;
+            requirements!("invalid projectile contact" =>
+                nonnegative(contact.radius), nonnegative(contact.height),
+                finite(contact.growth),
+                !matches!(contact.shape, HitShape::Ring { width } if !width.is_finite()),
+                finite(contact.offset)
             );
         }
         if let Some(seal) = self.effects.seal {
@@ -475,8 +425,54 @@ impl Projectile {
         self.rebound.take()
     }
 
-    pub fn pending_rebound_target(&self) -> Option<ActorId> {
-        self.rebound_target
+    /// Resolve steering before motion and emit the transitions caused by this step.
+    pub(crate) fn advance_motion(
+        &mut self,
+        actors: &[crate::Actor],
+        random: &mut crate::Random,
+        cues: &mut Vec<Cue>,
+    ) -> Result<()> {
+        let motion = &self.definition.motion;
+        let target = self
+            .rebound_target
+            .or(motion.turn.is_some().then_some(self.frame.target))
+            .or(motion.departure.is_some().then_some(self.frame.owner));
+        if let Some(target) = target {
+            self.target_point = actors[target].position;
+        }
+        let projectile = self.frame.id;
+        let departed = self.departed;
+        let moving = self.velocity != [0.; 3];
+        self.step()?;
+        if moving
+            && self.definition.motion.stop_on_ground
+            && self.velocity == [0.; 3]
+            && self.frame.position[1] == 0.
+        {
+            cues.push(Cue::ProjectileStopped { projectile });
+        }
+        if !departed
+            && self.departed
+            && let Some(animation) = self.definition.effects.departure_animation
+        {
+            cues.push(Cue::ProjectileDeparture {
+                projectile,
+                animation,
+            });
+        }
+        if let Some(rebound) = self.take_rebound() {
+            // Contact consumes the same roll as a ground rebound but uses no pitch.
+            let first = rebound != Rebound::Bounce;
+            let pitch = first
+                .then(|| f32::from(random.next_u16() % 360))
+                .filter(|_| rebound == Rebound::Ground);
+            cues.push(Cue::ProjectileRebound {
+                projectile,
+                first,
+                pitch,
+            });
+        }
+        Ok(())
     }
 
     pub fn take_rebound_projectile(&mut self) -> Option<(ActorId, Arc<ProjectileDefinition>)> {
@@ -548,10 +544,7 @@ impl Projectile {
                 *velocity = [0.; 3];
             }
         }
-        ensure!(
-            finite(*point) && finite(*velocity),
-            "projectile motion overflow"
-        );
+        requirements!("projectile motion overflow" => finite(*point), finite(*velocity));
         self.frame.age = age;
         if let Some(reset) = motion.velocity_reset
             && age == reset.age
@@ -610,8 +603,8 @@ impl Projectile {
                 && self.contact_received
                 && (self.ricocheted || !can_rebound)
                 && !contact.survives_contact;
-            self.radius += contact.radius_growth;
-            self.height += contact.height_growth;
+            self.radius += contact.growth[0];
+            self.height += contact.growth[1];
             ensure!(
                 finite([self.radius, self.height]),
                 "projectile contact growth overflow"
@@ -701,7 +694,7 @@ impl Projectile {
             }
         }
         let victim = &mut self.victims[actor.index()];
-        victim.cooldown = self.definition.contact.as_ref().unwrap().cooldown;
+        victim.cooldown = self.definition.contact.as_ref().unwrap().hit.cooldown;
         victim.hits = victim.hits.saturating_add(1);
         self.contact_received = true;
         self.deflected |= guarded;

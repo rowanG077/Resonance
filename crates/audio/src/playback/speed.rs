@@ -11,14 +11,18 @@ pub enum Speed {
 }
 
 impl Speed {
-    pub(crate) const fn tenths(self) -> u64 {
+    const fn ratio(self) -> (u64, &'static str) {
         match self {
-            Self::Tenth => 1,
-            Self::Fifth => 2,
-            Self::Half => 5,
-            Self::Normal => 10,
-            Self::Double => 20,
+            Self::Tenth => (1, "1/10X"),
+            Self::Fifth => (2, "1/5X"),
+            Self::Half => (5, "1/2X"),
+            Self::Normal => (10, "1X"),
+            Self::Double => (20, "2X"),
         }
+    }
+
+    pub(crate) const fn tenths(self) -> u64 {
+        self.ratio().0
     }
 
     pub fn factor(self) -> f64 {
@@ -26,12 +30,6 @@ impl Speed {
     }
 
     pub fn label(self) -> &'static str {
-        match self {
-            Self::Tenth => "1/10X",
-            Self::Fifth => "1/5X",
-            Self::Half => "1/2X",
-            Self::Normal => "1X",
-            Self::Double => "2X",
-        }
+        self.ratio().1
     }
 }

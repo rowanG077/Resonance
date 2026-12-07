@@ -37,16 +37,8 @@ pub(super) fn visual(declaration: &mut Declaration) -> &mut ParticleVisual {
 }
 
 pub(crate) fn particles(count: usize) -> Result<Vec<ParticleFrame>> {
-    use resonance_battle::{
-        AmbientEffect, EffectAppearance, EffectBank, EffectDefinition, Effects, ParticleDefinition,
-    };
-    use resonance_content::battle_effect::{EffectOperation, ScheduledEvent};
-    let declaration = masked_particle();
-    let particle = ParticleDefinition {
-        member: 0,
-        model: None,
-        data: declaration.particle()?,
-    };
+    use resonance_battle::{AmbientEffect, EffectLibrary, Effects};
+    use resonance_content::battle_effect::{EffectOperation, ScheduledEvent, SourceBank};
     let birth = ScheduledEvent {
         at: 0,
         operation: EffectOperation::Spawn {
@@ -56,24 +48,23 @@ pub(crate) fn particles(count: usize) -> Result<Vec<ParticleFrame>> {
             birth: Box::default(),
         },
     };
-    let definition = EffectDefinition {
-        events: vec![birth; count].into(),
-        particles: [(0, Arc::new(particle))].into(),
-    };
+    let source = Arc::new(SourceBank {
+        programs: vec![vec![birth; count]],
+        actors: vec![masked_particle()],
+        ..default()
+    });
     let diagnostics = Diagnostics::new(true);
-    let bank = EffectBank::new(
+    let bank = EffectLibrary::default().prepare(
+        &source,
         ResourceId(1),
-        BTreeMap::new(),
-        [(0, Arc::new(definition))].into(),
+        &[0],
+        default(),
         &mut |_| Ok(None),
         &diagnostics,
     )?;
     let mut effects =
         Effects::new(vec![bank], None, 1, diagnostics)?.with_ambient(Some(AmbientEffect {
-            appearance: EffectAppearance {
-                resource: ResourceId(1),
-                member: 0,
-            },
+            appearance: ResourceId(1).effect(0),
             interval: u16::MAX,
             translation: [0.; 3],
             yaw_degrees: 0.,

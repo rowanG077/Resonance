@@ -10,10 +10,10 @@ mod props;
 mod publication;
 mod ropes;
 use super::{
-    draw_order::{ActorPhase, DrawOrder, Layer},
-    field_view::{ActorPart, Art, Failures, State},
+    draw_order::DrawOrder,
+    field_view::{ActorPart, Art, Failures, ModelDraw, Part, State},
     materials::TitleSurface,
-    sparse_animation::{Binding, affine::Locals},
+    sparse_animation::affine::Locals,
 };
 use crate::sparse_animation::affine::{PoseEndpoint, PoseWorkspace};
 use anyhow::{Context as ContextExt, Result};
@@ -23,7 +23,6 @@ use bevy::{
 };
 use choreography::apply as choreograph;
 pub(super) use publication::publish;
-use resonance_content::battle_model::AttachmentTextureAnimation;
 use resonance_content::items::Key as ItemKey;
 use resonance_events::effect::Blend;
 pub(super) use ropes::render as strings;
@@ -84,7 +83,7 @@ pub(crate) fn without_models_for_test(world: &mut World) {
             .events
             .world,
     ) {
-        cache.equipment.insert(item, Equipment::ready(vec![]));
+        cache.equipment.insert(item.clone(), Equipment::default());
     }
     world.insert_resource(cache);
 }
@@ -160,7 +159,7 @@ impl EquipmentCache {
         let (binding, item) = selection(actor, world, &self.props)?;
         let request = match item {
             None => Request::Empty,
-            Some(item) => match self.equipment.get(item).filter(|m| m.ready) {
+            Some(item) => match self.loaded(item) {
                 None => Request::Pending,
                 Some(model) => model.part(binding).map_or(Request::Empty, |part| {
                     Request::Model(item, binding.slot, model, part)
@@ -211,14 +210,16 @@ pub(super) struct Instance {
     camera_facing: Vec<Entity>,
     materials: Vec<Handle<TitleSurface>>,
     winding: super::field_pose::Winding,
-    geometry: Vec<(usize, Entity)>,
+    geometry: Vec<ModelDraw>,
+    ages: [u32; 2],
+    continuous: bool,
     dynamics: Option<super::secondary_motion::Rig>,
     future: Option<(u64, Vec<PoseEndpoint>)>,
     choreography: Option<choreography::Mapping>,
     prepared: bool,
     sampled: bool,
     active: bool,
-    rope: Option<(Entity, Handle<Mesh>, Handle<TitleSurface>)>,
+    rope: Option<(Entity, crate::materials::GeometryData, Handle<TitleSurface>)>,
 }
 impl Instance {
     fn rig_key(&self, cache: &EquipmentCache) -> (Entity, ItemKey, u8, usize) {
@@ -248,6 +249,8 @@ impl Instance {
             camera_facing: Vec::new(),
             winding: Default::default(),
             geometry: Vec::new(),
+            ages: [0; 2],
+            continuous: false,
             dynamics: None,
             future: None,
             choreography: None,
@@ -264,18 +267,20 @@ pub(super) fn instances(
     mut commands: Commands,
     state: State,
     cache: Res<EquipmentCache>,
-    actors: Query<(Entity, &ActorPart)>,
+    actors: Query<(Entity, &ActorPart, Option<&crate::field_animation::Rig>)>,
     roots: Query<(Entity, &Instance)>,
+    art: Res<Art>,
+    mut failures: Failures,
     mut surfaces: ResMut<Assets<TitleSurface>>,
 ) {
-    let field = state.get();
+    let field = state.field();
     let world = &field.events.world;
     let mut remaining: BTreeMap<_, _> = roots
         .iter()
         .map(|(entity, r)| ((r.owner, &r.item, r.slot, r.layer), (entity, r.active)))
         .collect();
     let mut holding = BTreeSet::new();
-    for (owner, part) in &actors {
+    for (owner, part, rig) in &actors {
         if part.disabled {
             continue;
         }
@@ -313,10 +318,25 @@ pub(super) fn instances(
                 .binding(spec.bone_names.len())
                 .expect("validated equipment skeleton");
             root.camera_facing = live.facing();
-            live.bind_materials(&mut commands, &root.materials, |mut draw, _, slot| {
-                root.geometry.push((slot, draw.id()));
-                draw.insert(super::field_view::ActorGeometry(part.actor));
-            });
+            if let Some(rig) = rig {
+                let source = &art.models[&part.resource][part.part];
+                let grip = cache.props.grip(part.resource);
+                match choreography::Mapping::bind(source, layer, grip, rig, &live) {
+                    Ok(mapping) => root.choreography = Some(mapping),
+                    Err(error) => {
+                        failures.skip("field weapon choreography", error);
+                        commands.entity(entity).despawn();
+                        continue;
+                    }
+                }
+            }
+            root.geometry = ModelDraw::bind(
+                &mut commands,
+                part.actor,
+                &layer.art,
+                &live,
+                &root.materials,
+            );
             if model.has_dynamics(index)
                 && let Ok(chains) = spec.secondary_motion.prepare(&spec.bone_names)
             {
@@ -334,59 +354,18 @@ pub(super) fn instances(
     }
 }
 
-fn texture_offset(
-    animation: &AttachmentTextureAnimation,
-    age: u32,
-    fraction: f32,
-) -> (usize, [f32; 2]) {
-    match animation {
-        AttachmentTextureAnimation::Scroll {
-            texture,
-            step_milli_uv,
-            offset_milli_uv,
-        } => (
-            usize::from(*texture),
-            std::array::from_fn(|axis| {
-                ((i64::from(offset_milli_uv[axis])
-                    + i64::from(step_milli_uv[axis]) * i64::from(age))
-                    % 1000) as f32
-                    / 1000.
-                    + f32::from(step_milli_uv[axis]) * fraction / 1000.
-            }),
-        ),
-        AttachmentTextureAnimation::Atlas {
-            texture,
-            rows,
-            ticks_per_frame,
-            frames,
-        } => {
-            let frame = age / u32::from(ticks_per_frame.get());
-            let row = if frames.is_empty() {
-                (frame % u32::from(*rows)) as u8
-            } else {
-                frames[frame as usize % frames.len()]
-            };
-            (
-                usize::from(*texture),
-                [0., f32::from(row) / f32::from(*rows)],
-            )
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)] // Read bind poses before writing sampled transforms.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render(
     prediction: Res<super::field_view::Prediction>,
-    mut commands: Commands,
     state: State,
     cache: Res<EquipmentCache>,
-    actors: Query<(Entity, &ActorPart)>,
+    actors: Query<&ActorPart>,
     mut roots: Query<&mut Instance>,
     mut orders: Query<&mut DrawOrder>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     mut failures: Failures,
 ) {
-    let field = state.get();
+    let field = state.field();
     let world = &field.events.world;
     for mut root in &mut roots {
         root.sampled = false;
@@ -395,102 +374,109 @@ pub(super) fn render(
             continue;
         };
         let pose = actor.field_model_pose();
-        let Ok((_, owner)) = actors.get(root.owner) else {
+        let Ok(owner) = actors.get(root.owner) else {
             continue;
         };
         let Some(model) = cache.equipment.get(&root.item) else {
             continue;
         };
         let layer = &model.layers[root.layer];
-        let result = (|| -> Result<()> {
-            let age = field.effect_clock.tick().wrapping_sub(root.birth);
-            let fraction = effect_fraction(field, &prediction, root.actor, &cache.props);
-            let body_material = owner
-                .materials
-                .first()
-                .and_then(|handle| surfaces.get(handle))
-                .cloned();
-            let tint = body_material.as_ref().map_or_else(
-                || Vec3::ONE.extend(f32::from(pose.opacity) / 255.),
-                |body| body.tint,
+        // Material, clip and dynamics visits consume the same endpoints. A
+        // replacement or discontinuous prop holds the original age at both.
+        let next = prediction.field().filter(|next| {
+            let Some(future) = next.events.world.field_model_actor(root.actor) else {
+                return false;
+            };
+            super::field_view::prediction::continuous_pose(actor, future)
+                && selection(actor, world, &cache.props)
+                    == selection(future, &next.events.world, &cache.props)
+        });
+        root.continuous = next.is_some();
+        let age = field.effect_clock.tick().wrapping_sub(root.birth);
+        let end = next.map_or(age, |n| n.effect_clock.tick().wrapping_sub(root.birth));
+        root.ages = [age, end];
+        let fraction = if end == age.wrapping_add(1) {
+            prediction.alpha
+        } else {
+            0.
+        };
+        let animation = layer
+            .animation
+            .as_ref()
+            .map(|a| a.sample(u64::from(age), fraction));
+        if let Some(draw) = owner.geometry.first()
+            && let Ok(order) = orders.get(draw.entity)
+        {
+            let actor = order.1;
+            let pass = 2 + 4 * u32::from(root.slot);
+            for draw in &root.geometry {
+                draw.order(&mut orders, actor, pose.draw_layer, None, pass);
+            }
+        }
+        let body = owner
+            .materials
+            .first()
+            .and_then(|h| surfaces.get(h))
+            .cloned();
+        let base = body.as_ref().map_or_else(
+            || Vec3::ONE.extend(f32::from(pose.opacity) / 255.),
+            |b| b.tint,
+        );
+        root.sampled = true;
+        for (index, spec) in layer.art.spec.materials.iter().enumerate() {
+            let Some(mut surface) = surfaces.get_mut(&root.materials[index]) else {
+                failures.skip(
+                    "field weapon rendering",
+                    anyhow::anyhow!("missing field weapon material"),
+                );
+                root.sampled = false;
+                break;
+            };
+            let tint = base * layer.art.outline_tint(spec);
+            if let Some(body) = &body {
+                crate::materials::update_surface!(
+                    surface,
+                    field_light: body.field_light,
+                    shade_colors: body.shade_colors,
+                    ambient_color: body.ambient_color,
+                    ambient_modulation: body.ambient_modulation,
+                    scenery_lighting: body.scenery_lighting,
+                );
+            }
+            let ramp = match &body {
+                _ if layer.art.spec.outline_color_for(spec).is_some() => None,
+                Some(_) if layer.additive => None,
+                Some(body) => body.toon_ramp.clone(),
+                None => surface.toon_ramp.clone(),
+            };
+            let blend = if layer.additive {
+                Some(Blend::Additive)
+            } else {
+                pose.blend
+                    .or_else(|| crate::materials::scene_blend(spec, tint.w < 1.))
+            };
+            let mut offsets = layer
+                .uv_offsets
+                .get(index)
+                .copied()
+                .map(Vec4::from_array)
+                .unwrap_or_default();
+            if let Some(sample) = animation {
+                for (i, binding) in spec.stages() {
+                    if binding.texture == sample.texture {
+                        offsets[i * 2] += sample.offset[0];
+                        offsets[i * 2 + 1] += sample.offset[1];
+                    }
+                }
+            }
+            crate::materials::update_surface!(
+                surface,
+                tint: tint,
+                toon_ramp: ramp,
+                blend: blend,
+                uv_offsets: offsets,
+                depth_write: spec.depth_write && pose.depth_write && !layer.additive,
             );
-            let order = owner
-                .geometry
-                .first()
-                .and_then(|(_, entity)| orders.get(*entity).ok())
-                .copied();
-            for &(index, child) in &root.geometry {
-                let spec = &layer.art.spec.materials[index];
-                if let Some(order) = order {
-                    let next = DrawOrder(
-                        Layer::field_actor(
-                            pose.draw_layer,
-                            ActorPhase::for_material(&layer.art.spec, index),
-                        ),
-                        order.1,
-                        2 * resonance_content::field::MODEL_DRAW_SPAN
-                            + u32::from(root.slot) * 4 * resonance_content::field::MODEL_DRAW_SPAN
-                            + spec.draw_order,
-                    );
-                    if let Ok(mut order) = orders.get_mut(child) {
-                        *order = next;
-                    } else {
-                        commands.entity(child).insert(next);
-                    }
-                }
-                let mut surface = surfaces
-                    .get_mut(&root.materials[index])
-                    .context("missing field weapon material")?;
-                surface.tint = tint;
-                if let Some(body) = &body_material {
-                    surface.field_light = body.field_light;
-                    surface.shade_colors = body.shade_colors;
-                    surface.ambient_color = body.ambient_color;
-                    surface.ambient_modulation = body.ambient_modulation;
-                    surface.scenery_lighting = body.scenery_lighting;
-                    surface.toon_ramp = if layer.additive {
-                        None
-                    } else {
-                        body.toon_ramp.clone()
-                    };
-                }
-                if let Some(color) = layer.art.spec.outline_color_for(spec) {
-                    surface.tint *= Vec4::from_array(color.map(|value| f32::from(value) / 255.));
-                    surface.toon_ramp = None;
-                }
-                surface.blend = if layer.additive {
-                    Some(Blend::Additive)
-                } else {
-                    pose.blend
-                        .or_else(|| crate::materials::scene_blend(spec, surface.tint.w < 1.))
-                };
-                surface.depth_write = spec.depth_write && pose.depth_write && !layer.additive;
-                surface.uv_offsets = layer
-                    .uv_offsets
-                    .get(index)
-                    .copied()
-                    .map(Vec4::from_array)
-                    .unwrap_or_default();
-                if let Some(animation) = &layer.animation {
-                    let (texture, uv) = texture_offset(animation, age, fraction);
-                    for (stage, binding) in [&spec.color, &spec.multiply].into_iter().enumerate() {
-                        if binding
-                            .as_ref()
-                            .is_some_and(|binding| binding.texture == texture)
-                        {
-                            surface.uv_offsets[stage * 2] += uv[0];
-                            surface.uv_offsets[stage * 2 + 1] += uv[1];
-                        }
-                    }
-                }
-            }
-            Ok(())
-        })();
-        match result {
-            Ok(()) => root.sampled = true,
-            Err(error) => {
-                failures.skip("field weapon rendering", error);
-            }
         }
     }
 }
@@ -498,32 +484,6 @@ pub(super) fn render(
 const COMMITTED: u8 = 0;
 const FUTURE: u8 = 1;
 const DRAW: u8 = 2;
-
-fn next_actor<'a>(
-    field: &resonance_game::field::FieldSession,
-    prediction: &'a super::field_view::Prediction,
-    id: i32,
-    props: &props::Bindings,
-) -> Option<&'a resonance_game::field::FieldSession> {
-    let next = prediction.field()?;
-    let current = field.events.world.field_model_actor(id)?;
-    let future = next.events.world.field_model_actor(id)?;
-    (super::field_view::prediction::continuous_pose(current, future)
-        && selection(current, &field.events.world, props)
-            == selection(future, &next.events.world, props))
-    .then_some(next)
-}
-
-fn effect_fraction(
-    field: &resonance_game::field::FieldSession,
-    prediction: &super::field_view::Prediction,
-    id: i32,
-    props: &props::Bindings,
-) -> f32 {
-    next_actor(field, prediction, id, props)
-        .filter(|next| next.effect_clock.tick() == field.effect_clock.tick().wrapping_add(1))
-        .map_or(0., |_| prediction.alpha)
-}
 
 /// Only equipment with a secondary chain needs exact physics visits. Cache the
 /// solved poses for all draws that share this pair of actor endpoints.
@@ -569,7 +529,23 @@ fn sample<const VISIT: u8>(
     mut affine: ResMut<Locals>,
     mut failures: Failures,
 ) {
-    let current = state.get();
+    let current = state.field();
+    let fraction = match VISIT {
+        FUTURE => 1.,
+        DRAW => prediction.alpha,
+        _ => 0.,
+    };
+    let rotation = current.events.world.field_camera.as_ref().map(|camera| {
+        if VISIT == DRAW {
+            return prediction.camera_transform(camera).rotation;
+        }
+        let camera = if VISIT == FUTURE {
+            prediction.camera(camera).unwrap_or(camera)
+        } else {
+            camera
+        };
+        super::field_view::camera_transform(camera).rotation
+    });
     for mut root in &mut roots {
         if !root.sampled {
             continue;
@@ -580,21 +556,11 @@ fn sample<const VISIT: u8>(
         }
         let layer = &model.layers[root.layer];
         let root = &mut *root;
-        let age = current.effect_clock.tick().wrapping_sub(root.birth);
-        let next_age = next_actor(current, &prediction, root.actor, &cache.props)
-            .map_or(age, |next| {
-                next.effect_clock.tick().wrapping_sub(root.birth)
-            });
-        let fraction = match VISIT {
-            FUTURE => 1.,
-            DRAW => prediction.alpha,
-            _ => 0.,
-        };
         let result = (|| -> Result<()> {
             if let Some(index) = layer.clip {
                 let clip = &layer.art.spec.clips[index];
                 let motion = layer.art.motions[index].as_ref();
-                let ages = [age, next_age];
+                let ages = root.ages;
                 root.playback.sample(ages, || {
                     let duration = motion.duration_frames * resonance_content::ANIMATION_HZ
                         / resonance_content::animation::FRAME_HZ;
@@ -621,17 +587,7 @@ fn sample<const VISIT: u8>(
                     );
                 }
             }
-            if let Some(camera) = &current.events.world.field_camera {
-                let rotation = match VISIT {
-                    DRAW => prediction.camera_transform(camera).rotation,
-                    FUTURE => {
-                        super::field_view::camera_transform(
-                            prediction.camera(camera).unwrap_or(camera),
-                        )
-                        .rotation
-                    }
-                    _ => super::field_view::camera_transform(camera).rotation,
-                };
+            if let Some(rotation) = rotation {
                 for &entity in &root.camera_facing {
                     affine.face_camera(entity, &mut *transforms.get_mut(entity)?, rotation);
                 }
@@ -650,6 +606,7 @@ fn dynamics<const VISIT: u8>(
     (mut overlays, mut workspace): (Local<Vec<PoseEndpoint>>, Local<PoseWorkspace>),
     prediction: Res<super::field_view::Prediction>,
     state: State,
+    capture: Option<Res<crate::field_view::Checkpoint>>,
     cache: Res<EquipmentCache>,
     mut roots: Query<(Entity, &mut Instance)>,
     mut transforms: ParamSet<(
@@ -657,7 +614,7 @@ fn dynamics<const VISIT: u8>(
         (Query<&mut Transform>, ResMut<Locals>),
     )>,
 ) {
-    let field = state.get();
+    let field = state.field();
     let mut poses = BTreeMap::new();
     let mut locals = Vec::new();
     let mut future = BTreeMap::new();
@@ -693,8 +650,8 @@ fn dynamics<const VISIT: u8>(
                 continue;
             }
             let actor_id = root.actor;
-            let field = if VISIT == FUTURE {
-                next_actor(field, &prediction, actor_id, &cache.props).unwrap_or(field)
+            let field = if VISIT == FUTURE && root.continuous {
+                prediction.field().unwrap()
             } else {
                 field
             };
@@ -713,7 +670,7 @@ fn dynamics<const VISIT: u8>(
                     rotation,
                     None,
                     field.events.tick(),
-                    state.checkpoint.is_some(),
+                    capture.is_some(),
                     layer.art.pose_chains(layer.clip),
                 )
                 .is_none()

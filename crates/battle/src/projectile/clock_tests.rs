@@ -7,13 +7,7 @@ fn elapsed_time_and_trails_continue_past_short_clocks_until_optional_retirement(
             lifetime,
             active: Some([33_000, 40_000]),
             effects: ProjectileEffects {
-                trail: Some((
-                    EffectAppearance {
-                        resource: crate::ResourceId(1),
-                        member: 2,
-                    },
-                    10_000,
-                )),
+                trail: Some((EffectAppearance::fixture(1, 2), 10_000)),
                 ..Default::default()
             },
             ..Default::default()

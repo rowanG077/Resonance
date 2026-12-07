@@ -1,5 +1,10 @@
 use super::*;
-use crate::{action::Definition, resources::Resource};
+use crate::{
+    action::Definition,
+    check::{cases, changed},
+    library::tests::expect_failure,
+    resources::Resource,
+};
 use serde_json::{Value, json};
 
 const THIEF: &str = "battle/profiles/thief";
@@ -37,8 +42,7 @@ fn action(execution: Value) -> Result<Definition> {
 
 #[track_caller]
 fn rejects(execution: Value, expected: &str) -> Result<()> {
-    let error = format!("{:#}", action(execution)?.validate().unwrap_err());
-    assert!(error.contains(expected), "missing {expected:?} in {error}");
+    expect_failure(action(execution)?.validate(), &[expected]);
     Ok(())
 }
 
@@ -54,68 +58,57 @@ fn assert_round_trip(source: Value) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn native_contacts_keep_main_lucky_and_theft_tracks_and_explicit_overrides() -> Result<()> {
-    // Contacts have explicit zero power. Projectiles retain normal power.
-    assert_round_trip(technique())
-}
+crate::scenarios! {
+    setup { let source = technique(); }
 
-#[test]
-fn secondary_track_changes_remain_local_without_equal_recipe_aliases() -> Result<()> {
-    let mut edited = technique();
-    // Main and successful theft contacts must both stay at radius 30.
-    edited["variants"][THIEF]["events"][0][1]["contact"]["radius"] = json!(31.0);
-    edited["alternates"]["2"]["events"][0][1] =
-        json!({"projectile":{"member":"battle/projectiles/rebound"}});
-    assert_round_trip(edited)
-}
-
-#[test]
-fn technique_branches_are_exclusive_and_require_their_events_and_alternates() -> Result<()> {
-    let mut missing = technique();
-    missing["alternates"] = json!({});
-    rejects(missing, "missing lucky alternate 2")?;
-
-    let mut nested = technique();
-    nested["alternates"]["2"]["lucky_alternate"] = nested["track"]["lucky_alternate"].clone();
-    rejects(nested, "alternate tracks cannot use lucky_alternate")?;
-
-    let mut conflict = technique();
-    conflict["track"]["steal"] = conflict["variants"][THIEF]["steal"].clone();
-    rejects(conflict, "mutually exclusive")?;
-
-    let mut burst = technique();
-    burst["track"]["launches"][0]["offset"] = json!([0, 2, 0]);
-    rejects(burst, "execution.track.launches[0].offset")?;
-
-    let mut theft = technique();
-    theft["variants"][THIEF]["steal"]["success_events"][0][1] =
-        json!({"voice_choice":{"options":[]}});
-    rejects(
-        theft,
-        "execution.variants[battle/profiles/thief].steal.success_events[0]",
-    )?;
-
-    let mut conflicting = technique();
-    conflicting["track"]["events"][1][1]["projectile"]["member"] =
-        json!("battle/projectiles/rebound");
-    rejects(conflicting, "set hit and feedback on the named projectile")?;
-
-    for (path, expected) in [
-        ("/track/events/1/1", "execution.track.events[1]"),
-        (
-            "/alternates/2/events/0/1",
-            "execution.alternates[2].events[0]",
-        ),
-    ] {
-        let mut missing_hit = technique();
-        *missing_hit.pointer_mut(path).unwrap() = json!({"projectile":{"member":3}});
-        rejects(
-            missing_hit,
-            &format!("{expected}: resident projectile requires a hit"),
-        )?;
+    native_contacts_keep_main_lucky_and_theft_tracks_and_explicit_overrides {
+        // Contacts have explicit zero power. Projectiles retain normal power.
+        assert_round_trip(source)?;
     }
-    Ok(())
+
+    secondary_track_changes_remain_local_without_equal_recipe_aliases {
+        let mut edited = source;
+        // Main and successful theft contacts must both stay at radius 30.
+        edited["variants"][THIEF]["events"][0][1]["contact"]["radius"] = json!(31.0);
+        edited["alternates"]["2"]["events"][0][1] =
+            json!({"projectile":{"member":"battle/projectiles/rebound"}});
+        assert_round_trip(edited)?;
+    }
+
+    technique_branches_are_exclusive_and_require_their_events_and_alternates {
+        let rebound = json!("battle/projectiles/rebound");
+        let empty = json!({"voice_choice":{"options":[]}});
+        let lucky = source["track"]["lucky_alternate"].clone();
+        let steal = source["variants"][THIEF]["steal"].clone();
+        let validate = |(path, value)| {
+            action(changed(&source, path, value))
+                .expect("decode edited action")
+                .validate()
+        };
+        cases! { validate;
+            ("/alternates",json!({})) => ["missing lucky alternate 2"];
+            ("/alternates/2/lucky_alternate",lucky) => ["alternate tracks cannot use lucky_alternate"];
+            ("/track/steal",steal) => ["mutually exclusive"];
+            ("/track/launches/0/offset",json!([0,2,0])) => ["execution.track.launches[0].offset"];
+            ("/variants/battle~1profiles~1thief/steal/success_events/0/1",empty) =>
+                ["execution.variants[battle/profiles/thief].steal.success_events[0]"];
+            ("/track/events/1/1/projectile/member",rebound) =>
+                ["set hit and feedback on the named projectile"];
+        }
+        for (path, expected) in [
+            ("/track/events/1/1", "execution.track.events[1]"),
+            (
+                "/alternates/2/events/0/1",
+                "execution.alternates[2].events[0]",
+            ),
+        ] {
+            let missing = changed(&source, path, json!({"projectile":{"member":3}}));
+            rejects(
+                missing,
+                &format!("{expected}: resident projectile requires a hit"),
+            )?;
+        }
+    }
 }
 
 fn hammer_volley() -> Value {
@@ -171,24 +164,19 @@ fn launch_fields_follow_the_selected_projectile_pattern() -> Result<()> {
         ("offset", json!([0, 2, 0])),
         ("secondary", json!(true)),
     ] {
-        let mut hammer = original.clone();
-        hammer["track"]["launches"][1][field] = value.clone();
-        rejects(hammer, &format!("execution.track.launches[1].{field}"))?;
-
-        let mut sweep = original.clone();
-        sweep["variants"][THIEF]["launches"][0][field] = value.clone();
-        rejects(
-            sweep,
-            &format!("execution.variants[{THIEF}].launches[0].{field}"),
-        )?;
-
-        if field != "secondary" {
-            let mut rain = original.clone();
-            rain["alternates"]["2"]["launches"][0][field] = value;
-            rejects(
-                rain,
-                &format!("execution.alternates[2].launches[0].{field}"),
-            )?;
+        for (path, branch) in [
+            ("/track/launches/1", "track.launches[1]"),
+            (
+                "/variants/battle~1profiles~1thief/launches/0",
+                "variants[battle/profiles/thief].launches[0]",
+            ),
+            ("/alternates/2/launches/0", "alternates[2].launches[0]"),
+        ] {
+            if field == "secondary" && branch.starts_with("alternates") {
+                continue;
+            }
+            let edited = changed(&original, &format!("{path}/{field}"), value.clone());
+            rejects(edited, &format!("execution.{branch}.{field}"))?;
         }
     }
     Ok(())

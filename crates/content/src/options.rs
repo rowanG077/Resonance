@@ -65,16 +65,7 @@ pub const BACKGROUNDS: [&str; 6] = [
     "small-stones",
     "window-fill",
 ];
-pub const BUTTONS: [&str; StandardAction::BATTLE.len()] = ["a", "b", "x", "y", "l", "r", "z"];
-pub const ACTIONS: [&str; StandardAction::BATTLE.len()] = [
-    "attack",
-    "techniques",
-    "defend",
-    "menu",
-    "delay_spell",
-    "target_change",
-    "unison_attack",
-];
+pub use crate::input::{ACTIONS, BUTTONS};
 pub const COLOR_GROUPS: [&str; WindowColors::LABELS.len()] = WindowColors::LABELS;
 pub const VOLUME_CHANNELS: [&str; Volumes::LABELS.len()] = Volumes::LABELS;
 pub const CONFIRMATIONS: [&str; 3] = [
@@ -242,10 +233,9 @@ impl Prepared {
 impl Document {
     pub fn validated_defaults(&self) -> Result<CustomizeSettings> {
         for (key, text) in &self.confirmations {
-            ensure!(
-                (key == "display" || CONFIRMATIONS.contains(&key.as_str()))
-                    && !text.trim().is_empty(),
-                "invalid option confirmation {key}"
+            requirements!("invalid option confirmation {key}" =>
+                (key == "display" || CONFIRMATIONS.contains(&key.as_str())),
+                !text.trim().is_empty()
             );
         }
         require_names(&self.options, OPTIONS)?;

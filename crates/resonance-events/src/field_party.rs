@@ -1,4 +1,5 @@
 //! Switching the playable character preserves the field position and follow view.
+use crate::ScriptResult;
 use crate::{Actor, GameWorld, ResourceLibrary, animation::slot};
 use anyhow::{Context, Result};
 
@@ -31,12 +32,8 @@ impl GameWorld {
             .as_ref()
             .and_then(|party| party.member(owner))
             .context("selected character is not initialized")?;
-        let model = resources
-            .costume_model(&member.costume)
-            .map_err(anyhow::Error::msg)?;
-        let id = self
-            .party_actor_slot(resources, owner)
-            .map_err(anyhow::Error::msg)?;
+        let model = resources.costume_model(&member.costume).runtime()?;
+        let id = self.party_actor_slot(resources, owner).runtime()?;
         self.replace_controlled_model(resources, id, model)?;
         let actor = self
             .actors
@@ -57,8 +54,7 @@ impl GameWorld {
             .model(resource)
             .context("controlled actor model is not cooked")?;
         let idle = model
-            .clips
-            .get(&slot::IDLE)
+            .local_animation(resource, &[slot::IDLE], self.tick)
             .context("party member idle animation is not cooked")?;
         let previous = self
             .actors
@@ -72,9 +68,7 @@ impl GameWorld {
         actor.autonomy = Some(crate::Autonomy::new(crate::Behavior::Player, 0., [0.; 3]));
         // Model initialization evaluates its default clip before the first
         // activity selection; a later idle handler may choose the event pose.
-        actor.animation = Some(crate::Animation {
-            ..crate::Animation::new(resource, slot::IDLE, idle.duration_ticks, self.tick)
-        });
+        actor.animation = Some(idle);
         actor.face(previous.heading);
         actor.target_heading = previous.target_heading;
         actor

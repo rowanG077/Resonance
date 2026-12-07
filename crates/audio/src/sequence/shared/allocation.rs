@@ -1,16 +1,19 @@
 //! Shared slots with separate music/effect budgets and authored per-source limits.
 //! Startup protects equal-priority layers until their first macro pass. Child allocation
 //! also protects its parent. External sample-stream reservations are separate.
-use crate::{
-    data::{ScoreOrigin, VoiceSource},
-    sequence::{MUSIC_VOICE_BUDGET, SOUND_EFFECT_VOICE_BUDGET, VOICE_BUDGET},
-};
+use crate::{data::VoiceSource, sequence::VOICE_BUDGET};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Lease {
     pub slot: usize,
+    pub handle: u32,
     generation: u64,
+}
+
+pub(in crate::sequence) enum Origin {
+    Source(VoiceSource),
+    Child(Lease),
 }
 
 struct Occupant {
@@ -19,7 +22,6 @@ struct Occupant {
     priority: u16,
     age: u32,
     initialized: bool,
-    handle: u32,
     group_handle: Option<u32>,
 }
 
@@ -55,28 +57,11 @@ impl Pool {
         self.get(lease).is_some()
     }
 
-    pub fn allocate(
-        &mut self,
-        source: VoiceSource,
-        priority: u16,
-        max_voices: u8,
-    ) -> Option<Lease> {
-        self.allocate_excluding(source, priority, max_voices, None)
-    }
-
-    pub fn child(&mut self, parent: Lease, priority: u16, max_voices: u8) -> Option<Lease> {
-        self.allocate_excluding(self.get(parent)?.source, priority, max_voices, Some(parent))
-    }
-
-    pub fn handle(&self, lease: Lease) -> u32 {
-        self.get(lease).map_or(u32::MAX, |v| v.handle)
-    }
-
     pub fn resolve(&self, handle: u32) -> Option<Lease> {
         self.slots
             .iter()
             .flatten()
-            .find(|v| v.handle == handle || v.group_handle == Some(handle))
+            .find(|v| v.lease.handle == handle || v.group_handle == Some(handle))
             .map(|v| v.lease)
     }
 
@@ -99,17 +84,12 @@ impl Pool {
         }
     }
 
-    fn allocate_excluding(
-        &mut self,
-        source: VoiceSource,
-        priority: u16,
-        max_voices: u8,
-        blocked: Option<Lease>,
-    ) -> Option<Lease> {
-        let limit = match source.origin() {
-            ScoreOrigin::Sequence => MUSIC_VOICE_BUDGET,
-            ScoreOrigin::SoundEffect => SOUND_EFFECT_VOICE_BUDGET,
+    pub fn allocate(&mut self, origin: Origin, priority: u16, max_voices: u8) -> Option<Lease> {
+        let (source, blocked) = match origin {
+            Origin::Source(source) => (source, None),
+            Origin::Child(parent) => (self.get(parent)?.source, Some(parent)),
         };
+        let limit = source.origin().voice_budget();
         let occupants = || self.slots.iter().flatten();
         let own_class = occupants()
             .filter(|voice| voice.source.origin() == source.origin())
@@ -135,14 +115,14 @@ impl Pool {
         if self.slots[candidate].is_some() {
             self.unlink(candidate);
         }
-        let lease = Lease {
-            slot: candidate,
-            generation: self.order,
-        };
         while self.next_handle == u32::MAX || self.resolve(self.next_handle).is_some() {
             self.next_handle = self.next_handle.wrapping_add(1);
         }
-        let handle = self.next_handle;
+        let lease = Lease {
+            slot: candidate,
+            generation: self.order,
+            handle: self.next_handle,
+        };
         self.next_handle = self.next_handle.wrapping_add(1);
         let index = blocked.map_or(self.families.len(), |parent| self.position(parent.slot) + 1);
         self.families.insert(index, candidate);
@@ -152,8 +132,7 @@ impl Pool {
             priority,
             age: 0,
             initialized: false,
-            handle,
-            group_handle: blocked.is_none().then_some(handle),
+            group_handle: blocked.is_none().then_some(lease.handle),
         });
         Some(lease)
     }
@@ -182,12 +161,10 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sequence::{MUSIC_VOICE_BUDGET, SOUND_EFFECT_VOICE_BUDGET};
+    use Origin::{Child, Source};
 
-    const SEQUENCE: VoiceSource = VoiceSource::Sequence {
-        group: 7,
-        program: 1,
-        drums: false,
-    };
+    const SEQUENCE: VoiceSource = crate::fixtures::channel(7, 1);
     const SOUND: VoiceSource = VoiceSource::SoundEffect { id: 7 };
 
     #[test]
@@ -196,11 +173,10 @@ mod tests {
             next_handle: 0xffff_fffe,
             ..Default::default()
         };
-        let root = pool.allocate(SOUND, 8, 255).unwrap();
-        let first = pool.child(root, 8, 255).unwrap();
-        let second = pool.child(root, 8, 255).unwrap();
-        let (root_key, first_key, second_key) =
-            (pool.handle(root), pool.handle(first), pool.handle(second));
+        let root = pool.allocate(Source(SOUND), 8, 255).unwrap();
+        let first = pool.allocate(Child(root), 8, 255).unwrap();
+        let second = pool.allocate(Child(root), 8, 255).unwrap();
+        let (root_key, first_key, second_key) = (root.handle, first.handle, second.handle);
         assert_eq!((root_key, first_key, second_key), (0xffff_fffe, 0, 1));
         pool.free(first);
         assert_eq!(pool.resolve(first_key), None);
@@ -208,16 +184,16 @@ mod tests {
         assert_eq!(pool.resolve(root_key), Some(second));
         assert_eq!(pool.resolve(second_key), Some(second));
         pool.update(second, (8, 0), true);
-        let replacement = pool.allocate(SOUND, 8, 1).unwrap();
+        let replacement = pool.allocate(Source(SOUND), 8, 1).unwrap();
         assert_eq!(replacement.slot, second.slot);
         assert_eq!(pool.resolve(root_key), None);
         assert_eq!(pool.resolve(second_key), None);
-        assert_eq!(pool.resolve(pool.handle(replacement)), Some(replacement));
+        assert_eq!(pool.resolve(replacement.handle), Some(replacement));
         pool.free(second);
         assert!(pool.owns(replacement));
-        let child = pool.child(replacement, 8, 255).unwrap();
-        let grandchild = pool.child(child, 8, 255).unwrap();
-        let key = pool.handle(replacement);
+        let child = pool.allocate(Child(replacement), 8, 255).unwrap();
+        let grandchild = pool.allocate(Child(child), 8, 255).unwrap();
+        let key = replacement.handle;
         pool.free(replacement);
         assert_eq!(pool.resolve(key), Some(child));
         pool.free(child);
@@ -229,21 +205,21 @@ mod tests {
     #[test]
     fn source_limits_protect_startup_and_stale_owners_cannot_release_replacements() {
         let mut pool = Pool::default();
-        let first = pool.allocate(SOUND, 8, 1).unwrap();
-        assert!(pool.allocate(SOUND, 8, 1).is_none());
+        let first = pool.allocate(Source(SOUND), 8, 1).unwrap();
+        assert!(pool.allocate(Source(SOUND), 8, 1).is_none());
         pool.update(first, (8, 100), true);
-        assert!(pool.child(first, 256, 1).is_none());
-        assert!(pool.allocate(SOUND, 7, 1).is_none());
-        let replacement = pool.allocate(SOUND, 8, 1).unwrap();
+        assert!(pool.allocate(Child(first), 256, 1).is_none());
+        assert!(pool.allocate(Source(SOUND), 7, 1).is_none());
+        let replacement = pool.allocate(Source(SOUND), 8, 1).unwrap();
         assert_eq!(replacement.slot, first.slot);
         assert_ne!(replacement, first);
         pool.free(first);
         pool.update(first, (0, 0), true);
         assert!(pool.owns(replacement));
-        assert!(pool.allocate(SOUND, 8, 1).is_none());
-        let important = pool.allocate(SOUND, 256, 1).unwrap();
+        assert!(pool.allocate(Source(SOUND), 8, 1).is_none());
+        let important = pool.allocate(Source(SOUND), 256, 1).unwrap();
         assert!(!pool.owns(replacement));
-        assert!(pool.child(important, u16::MAX, 1).is_none());
+        assert!(pool.allocate(Child(important), u16::MAX, 1).is_none());
         // Program/drum identity is independent of the shared macro number.
         for source in [
             SEQUENCE,
@@ -253,7 +229,7 @@ mod tests {
                 drums: true,
             },
         ] {
-            assert!(pool.allocate(source, 8, 1).is_some());
+            assert!(pool.allocate(Source(source), 8, 1).is_some());
         }
     }
 
@@ -261,29 +237,29 @@ mod tests {
     fn music_and_sounds_keep_their_budgets_and_replace_by_priority_then_age() {
         let mut pool = Pool::default();
         let sounds: Vec<_> = (0..SOUND_EFFECT_VOICE_BUDGET)
-            .map(|_| pool.allocate(SOUND, 9, u8::MAX).unwrap())
+            .map(|_| pool.allocate(Source(SOUND), 9, u8::MAX).unwrap())
             .collect();
         let music: Vec<_> = (0..MUSIC_VOICE_BUDGET)
-            .map(|_| pool.allocate(SEQUENCE, 1, u8::MAX).unwrap())
+            .map(|_| pool.allocate(Source(SEQUENCE), 1, u8::MAX).unwrap())
             .collect();
         assert!(
-            pool.allocate(SOUND, 9, u8::MAX).is_none(),
+            pool.allocate(Source(SOUND), 9, u8::MAX).is_none(),
             "equal-priority starting layers are protected until initialized"
         );
         for (age, &lease) in sounds.iter().enumerate() {
             pool.update(lease, (9, age as u32), true);
         }
-        assert!(pool.allocate(SOUND, 8, u8::MAX).is_none());
-        let replacement = pool.allocate(SOUND, 10, u8::MAX).unwrap();
+        assert!(pool.allocate(Source(SOUND), 8, u8::MAX).is_none());
+        let replacement = pool.allocate(Source(SOUND), 10, u8::MAX).unwrap();
         assert_eq!(replacement.slot, sounds[0].slot);
         assert!(!pool.owns(sounds[0]));
         assert!(pool.owns(replacement));
         assert!(music.iter().all(|&lease| pool.owns(lease)));
-        let instrument = pool.allocate(SEQUENCE, 2, u8::MAX).unwrap();
+        let instrument = pool.allocate(Source(SEQUENCE), 2, u8::MAX).unwrap();
         assert_eq!(instrument.slot, music[0].slot);
         assert!(sounds[1..].iter().all(|&lease| pool.owns(lease)));
         pool.free(replacement);
-        let reused = pool.allocate(SOUND, 0, u8::MAX).unwrap();
+        let reused = pool.allocate(Source(SOUND), 0, u8::MAX).unwrap();
         assert_eq!(reused.slot, replacement.slot);
     }
 }

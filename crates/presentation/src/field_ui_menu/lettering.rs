@@ -26,7 +26,7 @@ impl Drawing<'_> {
     }
 
     pub(super) fn wrap_notice(&self, text: &str, cell: f32, maximum: f32) -> Result<Vec<String>> {
-        wrap_lines(self.font, text, cell, maximum)
+        wrap_lines(&self.skin.font, text, cell, maximum)
     }
 }
 
@@ -74,28 +74,10 @@ fn wrap_lines(font: &BitmapFont, text: &str, cell: f32, maximum: f32) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::font::Glyph;
 
     #[test]
     fn wrapping_preserves_paragraphs_and_breaks_oversized_words_on_glyphs() -> Result<()> {
-        let font = BitmapFont {
-            texture: String::new(),
-            width: 24,
-            height: 24,
-            line_height: 24,
-            glyphs: [('A', 11), ('界', 3)]
-                .into_iter()
-                .map(|(c, advance)| {
-                    (
-                        c,
-                        Glyph {
-                            rect: [0, 0, 24, 24],
-                            advance,
-                        },
-                    )
-                })
-                .collect(),
-        };
+        let font = crate::field_ui::fixture::font(24, [0, 0, 24, 24], [('A', 11), ('界', 3)]);
         // Two Latin advances (8 each), a space (9), and a trailing cell (18)
         // fill 43 pixels. A full-width character takes 18 pixels on its own.
         assert_eq!(

@@ -61,17 +61,16 @@ impl Definition {
     pub fn validate(&self) -> Result<()> {
         crate::library::validate_path(&self.cues)?;
         if let Some(id) = self.alternate_opening {
-            ensure!(
-                id > 0 && i32::try_from(id).is_ok(),
-                "invalid alternate opening selector {id}"
+            requirements!("invalid alternate opening selector {id}" =>
+                id > 0, i32::try_from(id).is_ok()
             );
         }
         for artwork in &self.artwork {
-            ensure!(artwork.top.is_finite(), "invalid title image position");
-            ensure!(
-                artwork.selected_image.is_none() || artwork.choice.is_some(),
-                "a selected title image needs a menu choice"
-            );
+            requirements! {
+                "invalid title image position" => artwork.top.is_finite();
+                "a selected title image needs a menu choice" =>
+                    artwork.selected_image.is_none() || artwork.choice.is_some();
+            }
             artwork.image.validate()?;
             if let Some(image) = &artwork.selected_image {
                 image.validate()?;
@@ -98,16 +97,12 @@ impl Definition {
 
 /// Cue names are the menu controller's interface; these are direct paths to
 /// editable programs, not another ID catalogue or a dependency inventory.
-#[symphonia_script::asset(strict)]
+#[symphonia_script::asset(strict, omit_none)]
 pub struct Cues<Entry = crate::sound::Key> {
     pub version: u32,
     /// Override the common field/menu acoustics from audio/mix.json.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "crate::field_audio::reverb::optional"
-    )]
-    pub reverbs: Option<[[f32; 5]; 2]>,
+    pub reverbs: Option<crate::field_audio::reverb::Presets>,
+    #[asset_schema(as = "BTreeMap<String, crate::sound::EffectKey<Entry>>")]
     pub cues: BTreeMap<String, Entry>,
 }
 

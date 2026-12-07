@@ -29,20 +29,23 @@ enum Behavior {
     Avoid,
 }
 
+resonance_events::scene_state! {
 #[derive(Debug, Clone)]
 pub struct Symbol {
-    pub position: Position,
-    pub variant: u8,
-    pub heading: f32,
-    display_heading: f32,
+    pub position: Position = position,
+    pub variant: u8 = variant,
+    pub heading: f32 = heading,
+    display_heading: f32 = heading,
     pub speed: f32,
     pub animation: u16,
-    home: Position,
-    target: Position,
-    behavior: Behavior,
+    home: Position = position,
+    target: Position = position,
+    behavior: Behavior = behavior,
     pause: u8,
     returning: bool,
     blocked: u8,
+}
+fn spawn(position: Position, variant: u8, heading: f32, behavior: Behavior) -> Self;
 }
 
 #[derive(Debug, Clone, Default)]
@@ -180,20 +183,8 @@ impl Symbols {
             }
             let behavior = [Patrol, Guard, Wander, Watch, Avoid][draw as usize];
             let heading = heading(position, c.position);
-            self.slots[slot] = Some(Symbol {
-                position,
-                variant,
-                heading,
-                display_heading: heading,
-                speed: 0.,
-                animation: 0,
-                home: position,
-                target: position,
-                behavior: modified(behavior, c.modifier),
-                pause: 0,
-                returning: false,
-                blocked: 0,
-            });
+            let behavior = modified(behavior, c.modifier);
+            self.slots[slot] = Some(Symbol::spawn(position, variant, heading, behavior));
         }
         Ok(())
     }
@@ -381,65 +372,49 @@ mod tests {
     }
 
     fn symbol(position: Position, behavior: Behavior) -> Symbol {
-        Symbol {
-            position,
-            variant: 0,
-            heading: 0.,
-            display_heading: 0.,
-            speed: 0.,
-            animation: 0,
-            home: position,
-            target: position,
-            behavior,
-            pause: 0,
-            returning: false,
-            blocked: 0,
-        }
+        Symbol::spawn(position, 0, 0., behavior)
     }
 
-    #[test]
-    fn pursuit_turns_the_model_without_delaying_movement_or_run_animation() -> Result<()> {
-        let c = context();
-        let mut enemy = symbol(c.position.translated([-200., 0., 0.])?, Behavior::Patrol);
-        let start = enemy.position;
-        let mut random = Random(7);
-        enemy.advance(&c, &mut random)?;
-        assert!(enemy.position.distance_to(c.position) < start.distance_to(c.position));
-        assert_eq!(enemy.speed, 0.75);
-        assert_eq!(enemy.animation, 2);
-        assert!((enemy.heading.to_degrees() - 90.).abs() < 0.001);
-        assert!((enemy.display_heading().to_degrees() - 22.).abs() < 0.001);
-        for _ in 0..4 {
+    resonance_content::scenarios! {
+        setup { let c = context(); }
+        pursuit_turns_the_model_without_delaying_movement_or_run_animation {
+            let mut enemy = symbol(c.position.translated([-200., 0., 0.])?, Behavior::Patrol);
+            let start = enemy.position;
+            let mut random = Random(7);
             enemy.advance(&c, &mut random)?;
+            assert!(enemy.position.distance_to(c.position) < start.distance_to(c.position));
+            assert_eq!(enemy.speed, 0.75);
+            assert_eq!(enemy.animation, 2);
+            assert!((enemy.heading.to_degrees() - 90.).abs() < 0.001);
+            assert!((enemy.display_heading().to_degrees() - 22.).abs() < 0.001);
+            for _ in 0..4 {
+                enemy.advance(&c, &mut random)?;
+            }
+            assert!((enemy.display_heading() - enemy.heading).abs() < 0.001);
         }
-        assert!((enemy.display_heading() - enemy.heading).abs() < 0.001);
-        Ok(())
-    }
 
-    #[test]
-    fn wandering_retargets_after_steering_and_patrol_resumes_on_pause_completion() -> Result<()> {
-        let c = context();
-        let mut enemy = symbol(c.position.translated([600., 0., 0.])?, Behavior::Wander);
-        let start = enemy.position;
-        let mut random = Random(7);
-        enemy.advance(&c, &mut random)?;
-        assert_eq!(enemy.position, start);
-        assert_ne!(enemy.target, start);
-        assert_eq!(enemy.animation, 0);
-        enemy.target = start.translated([3., 0., 0.])?;
-        enemy.advance(&c, &mut random)?;
-        assert!((start.displacement_to(enemy.position)[0] - ROAM_SPEED).abs() < 0.01);
-        assert!(start.displacement_to(enemy.position)[1].abs() < 0.01);
+        wandering_retargets_after_steering_and_patrol_resumes_on_pause_completion {
+            let mut enemy = symbol(c.position.translated([600., 0., 0.])?, Behavior::Wander);
+            let start = enemy.position;
+            let mut random = Random(7);
+            enemy.advance(&c, &mut random)?;
+            assert_eq!(enemy.position, start);
+            assert_ne!(enemy.target, start);
+            assert_eq!(enemy.animation, 0);
+            enemy.target = start.translated([3., 0., 0.])?;
+            enemy.advance(&c, &mut random)?;
+            assert!((start.displacement_to(enemy.position)[0] - ROAM_SPEED).abs() < 0.01);
+            assert!(start.displacement_to(enemy.position)[1].abs() < 0.01);
 
-        enemy.behavior = Behavior::Patrol;
-        enemy.pause = 1;
-        enemy.target = enemy.position.translated([100., 0., 0.])?;
-        let start = enemy.position;
-        enemy.advance(&c, &mut random)?;
-        assert_eq!(enemy.pause, 0);
-        assert!(enemy.position.map()[0] > start.map()[0]);
-        assert_eq!(enemy.animation, 1);
-        Ok(())
+            enemy.behavior = Behavior::Patrol;
+            enemy.pause = 1;
+            enemy.target = enemy.position.translated([100., 0., 0.])?;
+            let start = enemy.position;
+            enemy.advance(&c, &mut random)?;
+            assert_eq!(enemy.pause, 0);
+            assert!(enemy.position.map()[0] > start.map()[0]);
+            assert_eq!(enemy.animation, 1);
+        }
     }
 
     #[test]
@@ -514,87 +489,81 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn combined_neighbors_use_player_radius_across_the_world_seam() -> Result<()> {
-        let mut symbols = Symbols::default();
-        let player = Position::from_map([0., 100., 0.])?;
-        let positions = [50., -500., 501.].map(|x| Position::from_map([x, 100., 0.]).unwrap());
-        for (slot, position) in positions.into_iter().enumerate() {
-            symbols.slots[slot] = Some(Symbol {
-                variant: (slot % 2) as u8,
-                ..symbol(position, Behavior::Guard)
-            });
-        }
-        assert_eq!(
-            symbols.neighbors(player, positions[0], 0),
-            [(positions[1], 1)]
-        );
-        let player = Position::from_map([1., 100., 0.])?;
-        assert_eq!(
-            symbols.neighbors(player, positions[0], 0),
-            [(positions[2], 0)]
-        );
-        let player = Position::from_map([0., 100., 1000.])?;
-        for height in [-200., -151., -150., -100., 0., 100., 150., 151., 200.] {
-            let position = Position::from_map([-500., 100., 1000. + height])?;
-            symbols.slots[1].as_mut().unwrap().position = position;
-            let neighbors = symbols.neighbors(player, positions[0], 0);
+    resonance_content::scenarios! {
+        setup { let mut symbols = Symbols::default(); }
+        combined_neighbors_use_player_radius_across_the_world_seam {
+            let player = Position::from_map([0., 100., 0.])?;
+            let positions = [50., -500., 501.].map(|x| Position::from_map([x, 100., 0.]).unwrap());
+            for (slot, position) in positions.into_iter().enumerate() {
+                symbols.slots[slot] = Some(Symbol::spawn(position, (slot % 2) as u8, 0., Guard));
+            }
             assert_eq!(
-                neighbors.contains(&(position, 1)),
-                height.abs() <= 150.,
-                "enemy height relative to player: {height}"
+                symbols.neighbors(player, positions[0], 0),
+                [(positions[1], 1)]
             );
+            let player = Position::from_map([1., 100., 0.])?;
+            assert_eq!(
+                symbols.neighbors(player, positions[0], 0),
+                [(positions[2], 0)]
+            );
+            let player = Position::from_map([0., 100., 1000.])?;
+            for height in [-200., -151., -150., -100., 0., 100., 150., 151., 200.] {
+                let position = Position::from_map([-500., 100., 1000. + height])?;
+                symbols.slots[1].as_mut().unwrap().position = position;
+                let neighbors = symbols.neighbors(player, positions[0], 0);
+                assert_eq!(
+                    neighbors.contains(&(position, 1)),
+                    height.abs() <= 150.,
+                    "enemy height relative to player: {height}"
+                );
+            }
         }
-        Ok(())
-    }
 
-    #[test]
-    fn spawn_grace_resident_limit_ground_and_rng_replay() -> Result<()> {
-        let mut symbols = Symbols::default();
-        let mut seed = 1234;
-        for _ in 0..60 {
+        spawn_grace_resident_limit_ground_and_rng_replay {
+            let mut seed = 1234;
+            for _ in 0..60 {
+                symbols.step(context(), &mut seed)?;
+            }
+            assert_eq!(seed, 1234);
+            assert_eq!(symbols.iter().count(), 0);
             symbols.step(context(), &mut seed)?;
+            assert_eq!(symbols.iter().count(), SLOTS);
+            for symbol in symbols.iter() {
+                let distance = symbol.position.distance_to(context().position);
+                assert!((distance - SPAWN_RADIUS).abs() < 3.);
+                assert_eq!(symbol.position.map()[2], 80.);
+                assert!(matches!(
+                    symbol.behavior,
+                    Behavior::Wander | Behavior::Watch | Behavior::Avoid
+                ));
+            }
+            let mut replay = symbols.clone();
+            let mut replay_seed = seed;
+            for _ in 0..120 {
+                symbols.step(context(), &mut seed)?;
+                replay.step(context(), &mut replay_seed)?;
+                let snapshot = |symbols: &Symbols| {
+                    symbols
+                        .iter()
+                        .map(|s| (s.position, s.animation))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(snapshot(&symbols), snapshot(&replay));
+            }
+            assert_eq!(seed, replay_seed);
+            let sea = terrain_at_height(TerrainSurface::Water, 80.);
+            symbols.clear();
+            for _ in 0..65 {
+                symbols.step(
+                    Context {
+                        terrain: &sea,
+                        ..context()
+                    },
+                    &mut seed,
+                )?;
+            }
+            assert_eq!(symbols.iter().count(), 0);
         }
-        assert_eq!(seed, 1234);
-        assert_eq!(symbols.iter().count(), 0);
-        symbols.step(context(), &mut seed)?;
-        assert_eq!(symbols.iter().count(), SLOTS);
-        for symbol in symbols.iter() {
-            let distance = symbol.position.distance_to(context().position);
-            assert!((distance - SPAWN_RADIUS).abs() < 3.);
-            assert_eq!(symbol.position.map()[2], 80.);
-            assert!(matches!(
-                symbol.behavior,
-                Behavior::Wander | Behavior::Watch | Behavior::Avoid
-            ));
-        }
-        let mut replay = symbols.clone();
-        let mut replay_seed = seed;
-        for _ in 0..120 {
-            symbols.step(context(), &mut seed)?;
-            replay.step(context(), &mut replay_seed)?;
-            let snapshot = |symbols: &Symbols| {
-                symbols
-                    .iter()
-                    .map(|s| (s.position, s.animation))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(snapshot(&symbols), snapshot(&replay));
-        }
-        assert_eq!(seed, replay_seed);
-        let sea = terrain_at_height(TerrainSurface::Water, 80.);
-        symbols.clear();
-        for _ in 0..65 {
-            symbols.step(
-                Context {
-                    terrain: &sea,
-                    ..context()
-                },
-                &mut seed,
-            )?;
-        }
-        assert_eq!(symbols.iter().count(), 0);
-        Ok(())
     }
 
     #[test]
@@ -656,8 +625,7 @@ mod tests {
             symbols.step(context(), &mut seed)?;
             assert_eq!(symbols.iter().count(), SLOTS);
             symbols.step(Context { mount, ..context() }, &mut seed)?;
-            assert_eq!(symbols.iter().count(), 0);
-            assert_eq!(symbols.grace, 0);
+            resonance_content::observe!(symbols.iter().count() => 0, symbols.grace => 0);
         }
         Ok(())
     }
@@ -685,22 +653,15 @@ mod tests {
         c.modifier = 0;
         c.mount = Mount::Noishe;
         symbol.advance(&c, &mut random)?;
-        assert_eq!(symbol.position, before);
-        assert_eq!(symbol.speed, 0.);
+        resonance_content::observe!(symbol.position => before, symbol.speed => 0.);
         c.mount = Mount::Foot;
         symbol.advance(&c, &mut random)?;
         assert!(symbol.position.distance_to(c.position) < 200.);
         symbol.position = Position::from_map([76790., 10., 80.])?;
         symbols.slots = [Some(symbol), None, None];
-        assert!(
-            symbols
-                .contact(Position::from_map([10., 57590., 80.])?)
-                .is_some()
-        );
-        assert!(
-            symbols
-                .contact(Position::from_map([110., 10., 80.])?)
-                .is_none()
+        observe!("symbol contact radii";
+            symbols.contact(Position::from_map([10., 57590., 80.])?).is_some();
+            symbols.contact(Position::from_map([110., 10., 80.])?).is_none();
         );
         Ok(())
     }

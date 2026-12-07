@@ -98,10 +98,8 @@ pub(super) fn apply(
     profile
         .finishers
         .retain(|rule| form.hidden.contains(&rule.output));
-    rules
-        .techniques
-        .set_repertoire(owner.clone(), &form.artes)?;
-    if let Some(settings) = rules.unison.members.get_mut(owner) {
+    Arc::make_mut(&mut rules.techniques).set_repertoire(owner.clone(), &form.artes)?;
+    if let Some(settings) = Arc::make_mut(&mut rules.unison).members.get_mut(owner) {
         settings.opener = profile
             .normal_attacks
             .get(&Role::Neutral)
@@ -110,7 +108,9 @@ pub(super) fn apply(
             .clone();
         settings.voice = None;
     }
-    rules.party.members.insert(owner.clone(), profile);
+    Arc::make_mut(&mut rules.party)
+        .members
+        .insert(owner.clone(), profile);
     member.techniques = form
         .artes
         .iter()

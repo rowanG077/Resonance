@@ -5,6 +5,7 @@
 //! rendering style or replace the shared GameCube material contract.
 use super::{source::Source, texture};
 use crate::prelude::*;
+use resonance_content::battle_effect::Palette;
 use resonance_content::{
     battle_effect::{EffectImage, EffectTexture, declaration::Declaration, document::Definition},
     font::UiTexture,
@@ -80,14 +81,13 @@ pub(crate) fn residents(source: &Source, image: &PeImage) -> Result<BTreeMap<u8,
     let package = source.package(image.text(0x870970)?)?;
     let directory = package.nested(4, "missing resident textures")?;
     ensure!(directory.len() == 5, "resident texture directory changed");
-    [10, 0, 11, 21, 1]
-        .into_iter()
-        .enumerate()
-        .map(|(member, slot)| {
+    read_table(
+        [10, 0, 11, 21, 1].into_iter().enumerate(),
+        |(member, slot)| {
             let name = directory.name(member, "missing resident texture")?;
             Ok((slot, name.to_owned()))
-        })
-        .collect()
+        },
+    )
 }
 
 /// Repack one layer using the bank's shared frame layout. Until all layers
@@ -112,7 +112,10 @@ pub(crate) fn cook(
         },
         // Non-particle artwork (weapon trails and wing sparkles) uses set zero
         // in the shared renderer. Each repacked particle selects another set.
-        palette_sets: vec![vec![fixed_page; 256]],
+        palette_sets: vec![match fixed_page {
+            Some(page) => Palette::Constant(page),
+            None => Palette::Choices(Vec::new()),
+        }],
     };
     // A dual-stage draw identifies a bank with separate color and coverage.
     // Steam packs the mask into A even for draws that request color alone.
@@ -126,13 +129,13 @@ pub(crate) fn cook(
         sheet,
         "btlusual_pic001" | "btlusual_pic004" | "elem07_pic002" | "elem08_pic002" | "be15_pic001"
     ) || plans.iter().any(|plan| {
-        bank.templates[plan.member]
+        bank.actors[plan.member]
             .particle_visual()
             .is_ok_and(|v| v.texture.dual())
     });
     for plan in plans {
         let member = plan.member;
-        let Declaration::Particle { template, visual } = &mut bank.templates[member] else {
+        let Declaration::Particle { template, visual } = &mut bank.actors[member] else {
             unreachable!()
         };
         let color_only = separate_mask && !visual.texture.dual() && visual.scene_sample.is_none();
@@ -226,7 +229,7 @@ pub(crate) fn cook(
             }
             choices
         };
-        texture.palette_sets.push(choices);
+        texture.palette_sets.push(Palette::choices(choices));
     }
     ensure!(
         !texture.images.is_empty(),
@@ -286,25 +289,20 @@ impl Directory {
                 (0x594cf5, &[0xc1, 0xe8, 4, 0x68, 0x98, 2, 0xb2, 0]),
             ],
         )?;
-        ensure!(
-            f64::from_le_bytes(image.slice(0x882be8, 8)?.try_into()?) == f64::from(0.0001f32),
-            "Steam atlas rectangle tolerance changed"
+        requirements!("Steam atlas rectangle tolerance changed" =>
+            f64::from_le_bytes(image.slice(0x882be8, 8)?.try_into()?) == f64::from(0.0001f32)
         );
         let mut directory = BTreeMap::new();
         for (index, address) in (START..END).step_by(20).enumerate() {
             instruction!(image, address, "Steam atlas initializer changed at {address:#x}";
                 [0x68] => table: u32, [0xb9] => name: u32,
                 [0xbf] => slot: u32, [0xe8] => offset: u32);
-            ensure!(
-                slot == 0x1d912f0 + index as u32 * 8
-                    && (address + 20).wrapping_add(offset) == 0x594560,
-                "Steam atlas initializer changed at {address:#x}"
+            requirements!("Steam atlas initializer changed at {address:#x}" =>
+                slot == 0x1d912f0 + index as u32 * 8,
+                (address + 20).wrapping_add(offset) == 0x594560
             );
-            let name = image.text(name)?;
-            ensure!(
-                name.ends_with(".TOTEXB_D"),
-                "unexpected atlas resource {name}"
-            );
+            native!(pe image; name: text @ name =>
+                name.ends_with(".TOTEXB_D"), "unexpected atlas resource {name}");
             let table = Table::read(image, table)?;
             declare!(directory, name.to_ascii_uppercase() => table,
                 "duplicate atlas resource {name}");

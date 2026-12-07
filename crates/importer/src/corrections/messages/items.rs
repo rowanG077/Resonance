@@ -41,9 +41,8 @@ pub(super) fn correct(id: u32, language: Language, slot: usize, body: &str) -> R
         }
         // These translations spell out the item inside a single text literal.
         (91, 218, French | Spanish) | (469, 3 | 6, French | Spanish) => {
-            ensure!(
-                parts.len() == 1 && body.starts_with("u\"") && body.ends_with("\\0\""),
-                "expected one item literal"
+            requirements!("expected one item literal" =>
+                parts.len() == 1, body.starts_with("u\""), body.ends_with("\\0\"")
             );
             let (words, item) = match (id, language) {
                 (91, French) => (2, ItemId::MetalSphere),
@@ -69,10 +68,9 @@ pub(super) fn correct(id: u32, language: Language, slot: usize, body: &str) -> R
             let [_, color, label, ..] = &parts[..] else {
                 bail!("missing reward highlight")
             };
-            ensure!(
-                color == "message_control(scenario::MessageControl::Color, 5)"
-                    && label.ends_with("\\x1F\""),
-                "unexpected reward label"
+            requirements!("unexpected reward label" =>
+                color == "message_control(scenario::MessageControl::Color, 5)",
+                label.ends_with("\\x1F\"")
             );
             parts.splice(2..3, [name(ItemId::MetalSphere), "u\"\\x1F\"".to_owned()]);
         }

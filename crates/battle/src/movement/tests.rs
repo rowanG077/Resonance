@@ -1,14 +1,13 @@
 use super::*;
 use crate::conditions::{Condition, ConditionSet};
 use crate::{
-    ActorId,
-    AttackEvent::{self, Braking, FaceTarget, Gravity, Move},
-    Battle, Cue, PreparedAttack, Side,
+    ActorId, AttackEvent, Battle, Cue, PreparedAttack, Side,
     tests::{
         actor, assert_close, prepared_action,
-        scenario::Step::{self, Start, Tick, Wait},
+        scenario::Step::{self, Pause, Start, Tick, Wait},
     },
 };
+use resonance_content::battle_action::Command::{Braking, FaceTarget, Gravity, Move};
 
 #[test]
 fn movement_bonuses_and_heavy_condition_scale_walk_run_and_animation() {
@@ -35,6 +34,7 @@ fn stride(speed: f32) -> AttackEvent {
         forward: Some(speed),
         vertical: None,
     }
+    .into()
 }
 
 fn battle(attack: PreparedAttack) -> Battle {
@@ -117,11 +117,11 @@ fn local_hit_stop_holds_actor_commands_and_motion_but_ticks_common_timers() {
     for target_direction in [-1., 1.] {
         let mut battle = battle(PreparedAttack {
             events: vec![
-                (0, Braking(0.)),
+                (0, Braking(0.).into()),
                 (0, stride(3.)),
-                (1, Braking(0.5)),
+                (1, Braking(0.5).into()),
                 (1, stride(6.)),
-                (1, FaceTarget),
+                (1, FaceTarget.into()),
             ],
             ..crate::tests::attack(1)
         });
@@ -169,89 +169,91 @@ fn local_hit_stop_holds_actor_commands_and_motion_but_ticks_common_timers() {
     }
 }
 
-#[test]
-fn recovery_pauses_under_hit_stop_and_completes_once() {
-    let mut battle = battle(PreparedAttack {
-        events: vec![(0, Braking(0.)), (0, stride(3.))],
-        recovery: 2,
-        ..crate::tests::attack(2)
-    });
-    let id = battle.play(LAUNCH).unwrap().actions[0].0;
-    battle.play(Wait(2)).unwrap();
-    assert_eq!(battle.activity(ActorId(0)), Activity::Recovering);
-    let remaining = battle.action_recovery_remaining(id);
-    battle.actors[0].hit_stop = 4;
-    let held = std::iter::repeat_n((Tick, remaining), 4);
-    battle
-        .trace(held, |b, _| b.action_recovery_remaining(id))
-        .unwrap();
-    let mut completions = 0;
-    for _ in 0..32 {
-        let position = battle.actors[0].position;
-        let frame = battle.idle().unwrap();
-        let completed = frame.count_cues(|c| matches!(c, Cue::Completed { .. }));
-        if completed != 0 {
-            assert_eq!(frame.actors[0].position, position);
-        }
-        completions += completed;
-    }
-    assert_eq!(completions, 1);
-    assert!(battle.sequences().next().is_none());
-    assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
-    assert_eq!(battle.actors[0].movement.forward, 0.);
-}
-
-#[test]
-fn airborne_recovery_waits_for_the_floor_and_menu_pause_preserves_the_countdown() {
-    let mut battle = battle(PreparedAttack {
-        events: vec![(0, Gravity(-0.25))],
-        recovery: 2,
-        ..crate::tests::attack(0)
-    });
-    battle.actors[0].position[1] = 2.;
-    battle.actors[0].movement.vertical = 2.;
-    let started = battle.play(LAUNCH).unwrap();
-    assert_eq!(started.actors[0].position[1], 4.);
-    let action = started.actions[0].0;
-    let before = battle.actors[0].clone();
-    let remaining = battle.action_recovery_remaining(action);
-    assert_eq!(remaining, Some(2));
-    let paused = battle.step_paused().unwrap();
-    assert_eq!(paused.actors[0].state, before);
-    assert_eq!(battle.action_recovery_remaining(action), remaining);
-    // Recovery gravity already affected the velocity on its entry update.
-    let resumed = battle.idle().unwrap();
-    assert_eq!(resumed.actors[0].position[1], 5.);
-    let mut completions = 0;
-    battle
-        .idle_until(12, |battle, frame| {
-            if frame.cues.contains(&Cue::Completed { action }) {
-                assert_eq!(frame.actors[0].position[1], 0.);
-                completions += 1;
-            }
-            let ready = battle.actor_command_ready(ActorId(0));
-            if !ready {
-                assert_eq!(frame.actors[0].activity, Activity::Recovering);
-            }
-            ready
+crate::tests::scenario::commands! {
+    recovery_pauses_under_hit_stop_and_completes_once(
+        b[ActorId(0)] = battle(PreparedAttack {
+            events: vec![(0, Braking(0.).into()), (0, stride(3.))],
+            recovery: 2,
+            ..crate::tests::attack(2)
         })
-        .unwrap();
-    assert_eq!(completions, 1);
-}
+    ) {
+        { let id = b.play(LAUNCH)?.actions[0].0; } Wait(2) => [
+            b.activity(ActorId(0)) => Activity::Recovering,
+        ];
+        {
+            let remaining = b.action_recovery_remaining(id);
+            b.actors[0].hit_stop = 4;
+            b.trace(std::iter::repeat_n((Tick, remaining), 4), |b, _| {
+                b.action_recovery_remaining(id)
+            })?;
+            let mut completions = 0;
+            for _ in 0..32 {
+                let position = b.actors[0].position;
+                let frame = b.idle()?;
+                let count = frame.count_cues(|c| matches!(c, Cue::Completed { .. }));
+                if count != 0 {
+                    assert_eq!(frame.actors[0].position, position);
+                }
+                completions += count;
+            }
+        } [owner] => [
+            completions => 1, b.sequences().next().is_none(),
+            b.activity(ActorId(0)) => Activity::Idle, owner.movement.forward => 0.,
+        ];
+    }
 
-#[test]
-fn floating_actors_finish_recovery_without_landing() {
-    for (flying, hover_height, fixed_height, completes) in [
-        (true, 0., false, true),
-        (false, 20., false, false),
-        (false, 0., true, true),
-    ] {
-        let mut battle = battle(crate::tests::attack(0));
-        battle.actors[0].position[1] = 20.;
-        battle.actors[0].movement.flying = flying;
-        battle.actors[0].movement.hover_height = hover_height;
-        battle.actors[0].movement.fixed_height = fixed_height;
-        battle.play(LAUNCH).unwrap();
-        assert_eq!(battle.idle().unwrap().actions.is_empty(), completes);
+    airborne_recovery_waits_for_the_floor_and_menu_pause_preserves_the_countdown(
+        b[ActorId(0)] = battle(PreparedAttack {
+            events: vec![(0, Gravity(-0.25).into())],
+            recovery: 2,
+            ..crate::tests::attack(0)
+        })
+    ) {
+        {
+            b.actors[0].position[1] = 2.;
+            b.actors[0].movement.vertical = 2.;
+        } LAUNCH -> start[owner] => [owner.position[1] => 4.];
+        {
+            let action = start.actions[0].0;
+            let before = b.actors[0].clone();
+            let remaining = b.action_recovery_remaining(action);
+        } => [remaining => Some(2)];
+        Pause -> _held[owner] => [
+            owner.state => before, b.action_recovery_remaining(action) => remaining,
+        ];
+        // Gravity already affected the velocity on the entry update.
+        Tick -> _resumed[owner] => [owner.position[1] => 5.];
+        {
+            let mut completions = 0;
+            b.idle_until(12, |battle, frame| {
+                if frame.cues.contains(&Cue::Completed { action }) {
+                    assert_eq!(frame.actors[0].position[1], 0.);
+                    completions += 1;
+                }
+                let ready = battle.actor_command_ready(ActorId(0));
+                if !ready {
+                    assert_eq!(frame.actors[0].activity, Activity::Recovering);
+                }
+                ready
+            })?;
+        } => [completions => 1];
+    }
+
+    floating_actors_finish_recovery_without_landing(
+        b = battle(crate::tests::attack(0));
+        (flying, hover_height, fixed_height, completes) in [
+            (true, 0., false, true),
+            (false, 20., false, false),
+            (false, 0., true, true),
+        ]
+    ) {
+        {
+            b.actors[0].position[1] = 20.;
+            let motion = &mut b.actors[0].movement;
+            motion.flying = flying;
+            motion.hover_height = hover_height;
+            motion.fixed_height = fixed_height;
+            b.play(LAUNCH)?;
+        } Tick -> next => [next.actions.is_empty() => completes];
     }
 }

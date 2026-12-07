@@ -1,9 +1,9 @@
 //! Live controller, command and item support for menu replay cases.
 use super::*;
 use resonance_battle::{
-    ActionDefinition, ActionDefinitions, ActionExecution, ActionKey, ActionRequest, Activity,
-    ActorSetup, CompanionDefinition, ControlDefinition, ControllerPort, NormalAttack,
-    NormalControl, PreparedAttack, PreparedBattle, PreparedTechnique, TechniqueTarget, item,
+    ActionDefinition, ActionDefinitions, ActionExecution, ActionKey, Activity, ActorSetup,
+    CompanionDefinition, ControlDefinition, ControllerPort, NormalAttack, NormalControl,
+    PreparedAttack, PreparedTechnique, TechniqueTarget, item,
 };
 use resonance_content::battle_profile::{CompanionNormalSelection, CompanionPositioning};
 
@@ -57,67 +57,50 @@ pub(in crate::battle::results) fn fixture_with_effect(
     prepare: impl FnOnce(&mut ActorSetup, &mut ActionDefinitions) -> Result<()>,
 ) -> Result<Scenario> {
     let lens_id = native_item_id(native_session(), 37)?;
-    let mut f = native_fixture(
-        &[1, 2],
-        |party, session, menus| {
-            party.settings.battle_controls = [0; 4];
-            stock_items(party, session, menus, &[(37, 2)])
+    let mut native = Native::encounter(&[1, 2], 2)?;
+    native.party.settings.battle_controls = [0; 4];
+    native.stock(&[(37, 2)])?;
+    // Live control and companion policies let Tech and Strategy commit normally.
+    let control = fixture_control(&mut native.actions);
+    for actor in &mut native.bindings[..2] {
+        actor.item_user = Some(item::User {
+            motion: None,
+            quick: false,
+        });
+        actor.control = Some(control.clone());
+        actor.companion = Some(CompanionDefinition {
+            tactics: Default::default(),
+            initial_policy: [0; 3],
+            defaults: [1; 3],
+            target_strategies: resonance_battle::TargetPolicy::PARTY,
+            limits: Default::default(),
+            positioning: CompanionPositioning {
+                idle_arrival_distance: 1.,
+                formation_radius: 2.,
+                formation_occupancy_unit: 1.,
+                approach_timeout_ticks: 1,
+            },
+            normal_selection: CompanionNormalSelection {
+                airborne_target_height: 1.,
+            },
+        });
+    }
+    prepare(&mut native.bindings[0], &mut native.actions)?;
+    native.policies.insert(
+        lens_id,
+        item::Policy {
+            effect,
+            records_gel_use: false,
+            records_potion_use: false,
         },
-        |mut actors, setup| {
-            setup.story = crate::menu::unison::UNLOCK_STORY as u32;
-            actors[1].control_slot = ControllerPort::Two;
-            actors[2].position = [100., 0., 0.];
-            duplicate_enemy(&mut actors, setup)?;
-            actors[3].position = [200., 0., 0.];
-
-            // Live control and companion policies let Tech and Strategy commit normally.
-            let mut actions = ActionDefinitions::default();
-            let control = fixture_control(&mut actions);
-            let mut setups = vec![ActorSetup::default(); actors.len()];
-            for actor in &mut setups[..2] {
-                actor.control = Some(control.clone());
-                actor.companion = Some(CompanionDefinition {
-                    tactics: Default::default(),
-                    initial_policy: [0; 3],
-                    defaults: [1; 3],
-                    target_strategies: resonance_battle::TargetPolicy::PARTY,
-                    limits: Default::default(),
-                    positioning: CompanionPositioning {
-                        idle_arrival_distance: 1.,
-                        formation_radius: 2.,
-                        formation_occupancy_unit: 1.,
-                        approach_timeout_ticks: 1,
-                    },
-                    normal_selection: CompanionNormalSelection {
-                        airborne_target_height: 1.,
-                    },
-                });
-            }
-            prepare(&mut setups[0], &mut actions)?;
-            let user = Some(item::ActorDefinition {
-                motion: None,
-                quick: false,
-            });
-            PreparedBattle::new(actors.into_iter().zip(setups).collect(), actions, 1)?
-                .with_items(item::Definition {
-                    policies: Arc::new(
-                        [(
-                            lens_id,
-                            item::Policy {
-                                effect,
-                                records_gel_use: false,
-                                records_potion_use: false,
-                            },
-                        )]
-                        .into(),
-                    ),
-                    actors: vec![user, user, None, None],
-                    targets: vec![Default::default(); 4],
-                })?
-                .finish()
-        },
-    )?;
-    f.enable_commands(enabled)?;
+    );
+    let mut f = native.stage(|actors, setup| {
+        setup.story = crate::menu::unison::UNLOCK_STORY as u32;
+        actors[1].control_slot = ControllerPort::Two;
+        actors[2].position = [100., 0., 0.];
+        actors[3].position = [200., 0., 0.];
+    })?;
+    f.enable_commands(enabled);
     f.enter()?;
     Ok(f)
 }
@@ -139,26 +122,11 @@ impl Scenario {
     pub(in crate::battle::results) fn reserve_item(&mut self, casting: bool) -> Result<ActorId> {
         let user = self.leader();
         if casting {
-            let target = self
-                .battle
-                .target(user)
-                .context("missing Fire Ball target")?;
             let fire_ball = technique(&self.candidate.session, 66)?;
-            let action = self
-                .battle
-                .prepared_technique(user, fire_ball)
-                .unwrap()
-                .action;
-            self.candidate.world_update(
-                &mut self.battle,
-                BattleInput::from(ActionRequest {
-                    actor: user,
-                    action,
-                    target,
-                }),
-            )?;
+            let request = self.cast_request(user, fire_ball)?;
+            self.candidate.world_update(&mut self.battle, request)?;
             for _ in 0..4 {
-                step(&mut self.candidate, &mut self.battle)?;
+                self.step()?;
             }
             assert!(matches!(
                 self.battle.activity(user),
@@ -168,7 +136,7 @@ impl Scenario {
         let item = native_item_id(&self.candidate.session, 1)?;
         self.battle.queue_item(use_on_self(user, item))?;
         if !casting {
-            step(&mut self.candidate, &mut self.battle)?;
+            self.step()?;
             assert_eq!(self.battle.activity(user), Activity::Item);
         }
 
@@ -176,7 +144,7 @@ impl Scenario {
     }
 
     pub(in crate::battle::results) fn check_release(&mut self, user: ActorId) -> Result<ItemKey> {
-        finish_release(&mut self.candidate, &mut self.battle, 600)?;
+        self.finish_release(600)?;
         assert!(self.battle.pending_item().is_none());
 
         let item: ItemKey = native_key(&self.candidate.session, 1)?;

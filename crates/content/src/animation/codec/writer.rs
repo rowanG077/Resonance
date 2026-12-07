@@ -70,10 +70,9 @@ impl Rig {
     fn build<'a>(motion: &'a Motion, skeleton: &Skeleton) -> Result<(Self, Targets<'a>)> {
         let tracks = motion.indexed(skeleton.bones.len())?;
         skeleton.validate()?;
-        let names: BTreeSet<_> = skeleton.bones.iter().map(|bone| &bone.name).collect();
-        ensure!(
-            names.len() == skeleton.bones.len(),
-            "animation rig has duplicate joint names"
+        let names: BTreeSet<_> = skeleton.names().collect();
+        requirements!("animation rig has duplicate joint names" =>
+            names.len() == skeleton.bones.len()
         );
         let mut targets = Vec::new();
         let mut roots = Vec::new();
@@ -160,9 +159,8 @@ struct Writer {
 }
 impl Writer {
     fn clip(&mut self, name: &str, motion: &Motion, rig: &Rig, targets: Targets<'_>) -> Result<()> {
-        ensure!(
-            !self.animations.iter().any(|clip| clip["name"] == name),
-            "duplicate animation name {name}"
+        requirements!("duplicate animation name {name}" =>
+            !self.animations.iter().any(|clip| clip["name"] == name)
         );
         // Sampler indices are local to this animation. Accessors are file-wide.
         self.constant_samplers.clear();
@@ -211,18 +209,13 @@ impl Writer {
         resonance_formats::gltf::pack_glb(&document, &self.binary)
     }
 
-    fn accessor<const N: usize>(&mut self, values: &[[f32; N]], kind: &str) -> usize {
-        let offset = self.binary.len();
-        self.binary
-            .extend(values.iter().flatten().flat_map(|v| v.to_le_bytes()));
-        let view = self.views.len();
-        self.views
-            .push(json!({"buffer":0, "byteOffset":offset, "byteLength":self.binary.len()-offset}));
-        let accessor = self.accessors.len();
-        self.accessors.push(
-            json!({"bufferView":view, "componentType":5126, "count":values.len(), "type":kind}),
-        );
-        accessor
+    fn accessor<const N: usize>(&mut self, values: &[[f32; N]]) -> usize {
+        resonance_formats::gltf::float_accessor(
+            &mut self.binary,
+            &mut self.views,
+            &mut self.accessors,
+            values,
+        )
     }
     fn channel<const N: usize>(
         &mut self,
@@ -239,7 +232,7 @@ impl Writer {
         {
             *accessor
         } else {
-            let input = self.accessor(curve.times.as_chunks::<1>().0, "SCALAR");
+            let input = self.accessor(curve.times.as_chunks::<1>().0);
             self.accessors[input]["min"] = json!([curve.times[0]]);
             self.accessors[input]["max"] = json!([curve.times.last().unwrap()]);
             self.timelines.push((curve.times.clone(), input));
@@ -262,7 +255,7 @@ impl Writer {
         if let Some(&sampler) = key.and_then(|key| self.constant_samplers.get(&key)) {
             return sampler;
         }
-        let output = self.accessor(&curve.values, if N == 3 { "VEC3" } else { "VEC4" });
+        let output = self.accessor(&curve.values);
         let sampler = self.samplers.len();
         self.samplers.push(json!({"input":input, "output":output, "interpolation": match curve.interpolation {
             Interpolation::Step => "STEP", Interpolation::Linear => "LINEAR", Interpolation::CubicSpline => "CUBICSPLINE"

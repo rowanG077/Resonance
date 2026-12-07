@@ -7,6 +7,22 @@ pub const PARTY_CAPACITY: usize = 4;
 macro_rules! state_record {
     (
         $(#[$attr:meta])* $vis:vis struct $name:ident {
+            fn default() -> Self { $($setup:tt)* }
+            $($fields:tt)*
+        }
+    ) => {
+        state_record! {
+            $(#[$attr])* $vis struct $name {
+                fn default_state() -> Self { $($setup)* }
+                $($fields)*
+            }
+        }
+        impl Default for $name {
+            fn default() -> Self { Self::default_state() }
+        }
+    };
+    (
+        $(#[$attr:meta])* $vis:vis struct $name:ident {
             $(#[$doc:meta])* $ctor_vis:vis fn $ctor:ident($($params:tt)*) -> $out:ident $(<$ty:ty>)? {
                 $($setup:tt)*
             }
@@ -33,6 +49,25 @@ macro_rules! state_record {
     (@value $value:expr) => { $value };
     (@return Result $state:ident) => { Ok($state) };
     (@return Self $state:ident) => { $state };
+}
+
+// Each trait declares the equipped or compound EX effects that enable it.
+// Equipment-specific values are supplied by the actor's loadout.
+macro_rules! ex_traits {
+    ($(#[$meta:meta])* pub struct $name:ident {
+        $($(#[doc = $note:literal])* pub $field:ident: $ty:ty $(= $first:ident $(| $other:ident)*)?,)*
+    }) => {
+        state_record! {
+            $(#[$meta])*
+            #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+            pub struct $name {
+                pub fn from_skills(has: impl Fn(resonance_content::menu_data::ExEffect) -> bool) -> Self {
+                    use resonance_content::menu_data::ex_effect as ex;
+                }
+                $($(#[doc = $note])* pub $field: $ty $(= has(ex::$first) $(|| has(ex::$other))*)?,)*
+            }
+        }
+    };
 }
 
 mod action_scene;
@@ -84,7 +119,7 @@ mod effect;
 mod enemy_decision;
 mod enemy_policy;
 mod enemy_transformation;
-pub use enemy_policy::EnemyBehavior;
+pub use enemy_policy::{EnemyBehavior, EnemyWeapons};
 mod enemy_conversation;
 mod enemy_presentation;
 pub use enemy_conversation::{EnemyConversation, EnemyConversationLine};
@@ -120,7 +155,6 @@ pub use attack::{
 mod movement;
 mod outcome;
 mod overlimit;
-mod victory;
 pub use overlimit::OverLimit;
 mod particle;
 #[cfg(feature = "test-support")]
@@ -130,9 +164,9 @@ mod prepare;
 mod projectile;
 mod release;
 pub use release::{
-    PreparedSpell, RecoveryBenefit, RecoveryEffectPlacement, RecoveryTargets, SpellBenefit,
-    SpellCamera, SpellCutin, SpellEffect, SpellEffectPath, SpellEffectPlacement, SpellLaunch,
-    SpellLift, SpellOrigin, SpellPolicy, SpellProjectile, SpellRecovery, SpellStartup, StageTint,
+    PreparedSpell, RecoveryBenefit, RecoveryEffectPlacement, RecoveryTargets, SpellCamera,
+    SpellCutin, SpellEffect, SpellEffectPath, SpellEffectPlacement, SpellLaunch, SpellLift,
+    SpellOrigin, SpellPolicy, SpellProjectile, SpellRecovery, SpellStartup, StageTint,
 };
 mod action;
 #[cfg(any(test, feature = "test-support"))]
@@ -156,7 +190,7 @@ mod unison;
 pub use unison::{
     UnisonArte, UnisonArteEdit, UnisonCombination, UnisonCombinationFrame, UnisonCompletion,
     UnisonDefinition, UnisonFeedback, UnisonFrame, UnisonInput, UnisonMember, UnisonPhase,
-    UnisonPlacement, UnisonPrelude, UnisonRecipe, UnisonRecipeId, UnisonRole,
+    UnisonPlacement, UnisonRecipe, UnisonRecipeId, UnisonRole,
 };
 mod tp;
 pub use taunt::MAX_UNISON_GAUGE;
@@ -180,25 +214,25 @@ pub use damage::{
     HitCondition, HitElement, HitResult, HitRule, Power,
 };
 pub use death::ActorAvailability;
-pub use decision::{DecisionDefinition, EntryChoice};
-pub use defense_system::{DefenseArm, DefenseSystemDefinition};
+pub use decision::DecisionDefinition;
+pub use defense_system::{DefenseArm, DefenseParts, DefenseSystemDefinition};
 #[cfg(feature = "test-support")]
 pub use enemy_decision::FixtureEnemyChainInput;
 pub use enemy_decision::{
     EnemyChoice, EnemyChoiceId, EnemyDecisionDefinition, EnemyId, EnemyRequirements,
 };
 pub use geometry::{Body, Collider, HitShape};
-pub use guard::{Activity, Control, Guard, GuardKind, GuardResult, GuardRule};
+pub use guard::{Activity, Control, Guard, GuardKind, GuardResult};
 pub use knockdown::{HitProtection, Protection, ProtectionMode, Stagger};
 pub use ledger::{Ledger, TitleMilestone};
 pub use melee::{MeleeAnchor, MeleeDefinition, MeleeVolume};
 pub use model::{
     ActorShadowFrame, BodySphere, CommonPose, DefeatAppearance, EffectModelAttachment,
-    EffectModelDefinition, EffectModelFrame, EffectModelParent, GroundedHost,
-    MainMotionObservation, ModelDefinition, ModelFrame, ModelMaterial, ModelRequest, ModelSample,
-    ModelSampler, Models, MotionBinding, Playback, Pose, PoseAttraction, PreparedEffectModel,
-    ReactionMotions, ShadowDefinition, WeaponAttachment, WeaponDefinition, WeaponFrame,
-    WeaponLayerDefinition, WeaponPlayback, WeaponSlot, WeaponTextureAnimation, WeaponTextureFrame,
+    EffectModelDefinition, EffectModelFrame, EffectModelParent, GroundedHost, ModelDefinition,
+    ModelFrame, ModelMaterial, ModelRequest, ModelSample, ModelSampler, Models, MotionBinding,
+    MotionClock, Playback, Pose, PreparedEffectModel, ReactionMotions, ShadowDefinition,
+    WeaponAttachment, WeaponDefinition, WeaponFrame, WeaponLayerDefinition, WeaponPlayback,
+    WeaponSlot, WeaponTextureAnimation, WeaponTextureFrame,
 };
 #[cfg(feature = "test-support")]
 pub use movement::FixtureMotion;
@@ -218,7 +252,7 @@ pub use projectile::{
     ProjectileMotion, ProjectileOrigin, ProjectileResponse, ProjectileShadow,
     ProjectileShadowFrame, ProjectileSteering, ProjectileVelocityReset,
 };
-pub use reaction::{Armor, ContactTraits, Reaction, ReactionRule, RecoilDirection};
+pub use reaction::{Armor, ContactTraits, Reaction, RecoilDirection};
 pub use recoil::{Recoil, RecoilKind, RecoilProfile, RecoilRule, VerticalRecoil};
 pub use state::*;
 pub use steering::{ArenaContact, RecoveryReturnDefinition, Steering};

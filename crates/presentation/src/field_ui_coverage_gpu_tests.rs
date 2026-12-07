@@ -1,15 +1,15 @@
 //! UI slices must join without holes or neighboring atlas pixels in every AA mode.
 use super::super::{Surface, UiInterpolation};
 use super::*;
-use crate::anti_aliasing::{AntiAliasingCapabilities, AntiAliasingPlugin, AntiAliasingSettings};
+use crate::anti_aliasing::{AntiAliasingPlugin, AntiAliasingSettings};
 use crate::native::MeshMaterial2d;
+use crate::test_support::TestApp;
 use crate::test_support::gpu;
 use anyhow::Result;
 use bevy::{
-    camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
-    image::{ImageSampler, ToExtents},
+    camera::{ScalingMode, visibility::RenderLayers},
+    image::ImageSampler,
     prelude::*,
-    render::render_resource::{TextureDimension, TextureFormat},
 };
 use resonance_content::menu_data::AntiAliasing;
 
@@ -23,61 +23,36 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
     crate::gpu_prepare::install(&mut app);
     crate::test_support::finish_app(&mut app)?;
     app.update();
-    let modes = app
-        .world()
-        .resource::<AntiAliasingCapabilities>()
-        .available_modes()
-        .to_vec();
+    let modes = gpu::modes(&app);
     anyhow::ensure!(
         modes.contains(&AntiAliasing::SmaaUltra),
         "SMAA must be covered"
     );
-    let white = gpu::rgba(&mut app, 1, 1, vec![255; 4]);
-    let mut pattern = Image::new(
-        UVec2::splat(2).to_extents(),
-        TextureDimension::D2,
-        vec![
-            255, 255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255,
-        ],
-        TextureFormat::Rgba8Unorm,
-        default(),
-    );
-    pattern.sampler = ImageSampler::nearest();
-    let pattern = app.world_mut().resource_mut::<Assets<Image>>().add(pattern);
+    let white = gpu::white(&mut app);
+    let texels = [255, 0, 0, 255]
+        .into_iter()
+        .flat_map(|alpha| [255, 255, 255, alpha]);
+    let pattern = gpu::rgba(&mut app, 2, 2, texels.collect());
+    app.edit_asset(&pattern).sampler = ImageSampler::nearest();
     // Use the production scene -> SMAA -> UI order. SMAA deliberately does
     // not filter the UI; its one-sample atlas joins still have to be seamless.
-    let scene = app
-        .world_mut()
-        .spawn((
-            Camera3d::default(),
-            RenderTarget::Image(target.clone().into()),
-            RenderLayers::layer(1),
-            Camera {
-                clear_color: Color::BLACK.into(),
-                ..default()
+    let scene = app.spawn_node((
+        Camera3d::default(),
+        gpu::view(&target, 0, Color::BLACK.into()),
+        RenderLayers::layer(1),
+    ));
+    let ui = app.spawn_node((
+        Camera2d,
+        Msaa::Off,
+        gpu::view(&target, 1, ClearColorConfig::None),
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::Fixed {
+                width: 64.,
+                height: 48.,
             },
-        ))
-        .id();
-    let ui = app
-        .world_mut()
-        .spawn((
-            Camera2d,
-            Msaa::Off,
-            RenderTarget::Image(target.clone().into()),
-            Camera {
-                order: 1,
-                clear_color: ClearColorConfig::None,
-                ..default()
-            },
-            Projection::Orthographic(OrthographicProjection {
-                scaling_mode: ScalingMode::Fixed {
-                    width: 64.,
-                    height: 48.,
-                },
-                ..OrthographicProjection::default_2d()
-            }),
-        ))
-        .id();
+            ..OrthographicProjection::default_2d()
+        }),
+    ));
     // Both slices are white, so their interior union must stay white. A dark
     // horizontal seam means the fill was discarded where no border sample drew.
     let seam = [292., 220., 348., 224.75];
@@ -92,107 +67,53 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
             })
             .into(),
     };
+    use UiInterpolation::{Center, Sample};
     let mut layers = Vec::new();
-    for (rect, coverage, source, size, interpolation) in [
-        (
-            [292., 220., 348., 260.],
-            mask,
-            white.clone(),
-            [1, 1],
-            UiInterpolation::Sample,
-        ),
-        (
-            seam,
-            Coverage::default(),
-            white.clone(),
-            [1, 1],
-            UiInterpolation::Sample,
-        ),
-        (
-            textured,
-            Coverage::default(),
-            pattern.clone(),
-            [2, 2],
-            UiInterpolation::Sample,
-        ),
-        (
-            [292., 260., 348., 264.],
-            Coverage::default(),
-            pattern.clone(),
-            [2, 2],
-            UiInterpolation::Center,
-        ),
-    ] {
-        let mut batch = Batch::default();
-        batch.quad(rect, [0., 0., size[0] as f32, size[1] as f32], [1.; 4]);
+    let mut slice = |rect, source: &Handle<Image>, size: [u32; 2], coverage, interpolation| {
+        let [w, h] = size.map(|n| n as f32);
+        let batch = Batch::single(rect, [0., 0., w, h], [1.; 4]);
         let geometry = batch.geometry(size);
-        let material = app
-            .world_mut()
-            .resource_mut::<Assets<Surface>>()
-            .add(Surface {
-                frame_mask: pattern.clone(),
-                color_mask: white.clone(),
-                coverage,
-                interpolation,
-                ..Surface::plain(source)
-            });
+        let material = app.add_asset(Surface {
+            frame_mask: pattern.clone(),
+            color_mask: white.clone(),
+            coverage,
+            interpolation,
+            ..Surface::plain(source.clone())
+        });
         layers.push((batch, geometry, size, material));
-    }
+    };
+    slice([292., 220., 348., 260.], &white, [1; 2], mask, Sample);
+    slice(seam, &white, [1; 2], default(), Sample);
+    slice(textured, &pattern, [2; 2], default(), Sample);
+    slice(
+        [292., 260., 348., 264.],
+        &pattern,
+        [2; 2],
+        default(),
+        Center,
+    );
     // Nearest-filtered tiles must not read colored or transparent neighbors
     // when a subpixel join puts the pixel center outside the covered primitive.
     // Linear-filtered cells must also stay isolated when magnification places
     // a pixel center less than half a texel from a cell boundary. Native-scale
     // testing alone misses this: single-sample UI has an exact texel-center hit.
-    for (coordinates, physical, sampler, [top, bottom], edges, clipped) in [
-        (
-            [3, 1],
-            [3, 1],
-            ImageSampler::nearest(),
-            [217., 219.],
-            [292., 320.25, 348.],
-            false,
-        ),
-        (
-            [26, 1],
-            [26, 1],
-            ImageSampler::linear(),
-            [219., 220.],
-            [292., 316., 340.],
-            false,
-        ),
-        (
-            [26, 4],
-            [13, 2],
-            ImageSampler::linear(),
-            [254., 256.],
-            [292., 314., 336.],
-            false,
-        ),
-        (
-            [26, 4],
-            [52, 8],
-            ImageSampler::linear(),
-            [256., 258.],
-            [292., 314., 336.],
-            false,
-        ),
-        // The second strip is clipped; the first keeps the same source UVs.
-        (
-            [1, 4],
-            [1, 4],
-            ImageSampler::linear(),
-            [257., 261.],
-            [288., 290., 292.],
-            true,
-        ),
+    use Tile::*;
+    enum Tile {
+        Point,
+        Linear,
+        Clip,
+    }
+    let edges = [292., 314., 336.];
+    // Logical and physical extents need not agree. Only Clip restricts
+    // the second strip while keeping the first as its reference.
+    for (mode, coordinates, physical, [top, bottom], edges) in [
+        (Point, [3, 1], [3, 1], [217., 219.], [292., 320.25, 348.]),
+        (Linear, [26, 1], [26, 1], [219., 220.], [292., 316., 340.]),
+        (Linear, [26, 4], [13, 2], [254., 256.], edges),
+        (Linear, [26, 4], [52, 8], [256., 258.], edges),
+        (Clip, [1, 4], [1, 4], [257., 261.], [288., 290., 292.]),
     ] {
-        let mut tile = Image::new_fill(
-            UVec2::from_array(physical).to_extents(),
-            TextureDimension::D2,
-            &[255; 4],
-            TextureFormat::Rgba8Unorm,
-            default(),
-        );
+        let clipped = matches!(mode, Clip);
         let replacement = coordinates != physical;
         let left = if clipped {
             0.
@@ -204,28 +125,27 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         let right = coordinates[0] as f32 - left;
         let first = (left * physical[0] as f32 / coordinates[0] as f32) as u32;
         let end = (right * physical[0] as f32 / coordinates[0] as f32) as u32;
-        let pixels = tile.data.as_mut().unwrap();
-        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let x = i as u32 % physical[0];
-            if clipped {
-                pixel[..3].fill(if i < 2 { 0 } else { 255 });
+        let [width, height] = physical;
+        let pixels = (0..width * height).flat_map(|i| {
+            let x = i % width;
+            // Keep the first/last physical texels of a doubled replacement.
+            if clipped && i < 2 || width > coordinates[0] && (x == first || x == end - 1) {
+                [0, 0, 0, 255]
             } else if x < first {
-                pixel.copy_from_slice(&[255, 0, 255, 255]);
+                [255, 0, 255, 255]
             } else if x >= end {
-                pixel[3] = 0;
-            } else if physical[0] > coordinates[0] && (x == first || x == end - 1) {
-                // A doubled replacement must retain its first/last physical
-                // texel, rather than flattening an entire coordinate texel.
-                pixel.copy_from_slice(&[0, 0, 0, 255]);
+                [255, 255, 255, 0]
+            } else {
+                [255; 4]
             }
-        }
-        tile.sampler = sampler;
-        let tile = app.world_mut().resource_mut::<Assets<Image>>().add(tile);
+        });
+        let tile = gpu::rgba(&mut app, width, height, pixels.collect());
+        app.edit_asset(&tile).sampler = match mode {
+            Point => ImageSampler::nearest(),
+            Linear | Clip => ImageSampler::linear(),
+        };
         let surface = super::super::battle_ui::test_tiled_surface(tile, coordinates);
-        let material = app
-            .world_mut()
-            .resource_mut::<Assets<Surface>>()
-            .add(surface);
+        let material = app.add_asset(surface);
         let mut tiled = Batch::default();
         for (index, edge) in edges.windows(2).enumerate() {
             let [u0, u1] = if replacement && index == 1 {
@@ -233,72 +153,59 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
             } else {
                 [left, right]
             };
-            tiled.quad(
+            let cell = tiled.quad(
                 [edge[0], top, edge[1], bottom],
                 [u0, 0., u1, coordinates[1] as f32],
                 [1.; 4],
             );
-        }
-        if clipped {
-            tiled.clip_vertical(4, 240. - (top + 1.25), 240. - bottom);
+            if clipped && index > 0 {
+                cell.clip_axis::<1>(240. - (top + 1.25), 240. - bottom);
+            }
         }
         let geometry = tiled.geometry(coordinates);
         layers.push((tiled, geometry, coordinates, material));
     }
     // UI preparation has no Mesh asset. Warm every recipe before any draw
     // entity exists, then verify the pipelines selected by its actual draws.
-    let preparation = crate::gpu_prepare::Shared::new(app.world());
-    {
-        let surfaces = app.world().resource::<Assets<Surface>>();
-        let mut report = preparation.0.lock().unwrap();
+    let preparation = gpu::requests(&app, |report| {
         for (_, _, _, material) in &layers {
             for mode in &modes {
-                report.prepare(
-                    crate::gpu_prepare::View::Field,
-                    None,
-                    surfaces.get(material).unwrap(),
-                    true,
-                    Some(mode.samples()),
-                );
+                report.ui(app.asset(material), mode.samples());
             }
         }
-        report.armed = true;
-    }
+    });
     let warmed = gpu::warm(&mut app, &preparation, "UI recipes did not prewarm")?;
     let entities: Vec<_> = layers
         .iter()
         .enumerate()
         .map(|(index, (_, geometry, _, material))| {
-            app.world_mut()
-                .spawn((
-                    geometry.clone(),
-                    MeshMaterial2d(material.clone()),
-                    Transform::from_xyz(0., 0., index as f32),
-                ))
-                .id()
+            app.spawn_node((
+                geometry.clone(),
+                MeshMaterial2d(material.clone()),
+                Transform::from_xyz(0., 0., index as f32),
+            ))
         })
         .collect();
     for size in [UVec2::new(64, 48), UVec2::new(96, 72), UVec2::new(160, 120)] {
         gpu::resize(&mut app, &target, size);
         for opacity in [1.0f32, 0.5] {
             for (batch, geometry, size, material) in &mut layers {
-                for color in &mut batch.colors {
+                for color in batch.iter_mut().flat_map(|q| &mut q.colors) {
                     color[3] = opacity;
                 }
                 geometry.replace(batch.vertices(*size));
-                let mut materials = app.world_mut().resource_mut::<Assets<Surface>>();
-                let coverage = &mut materials.get_mut(material.id()).unwrap().coverage;
+                let coverage = &mut app.edit_asset(material).coverage;
                 for quad in &mut Arc::make_mut(&mut coverage.quads)[..coverage.count] {
                     quad.properties[1] = opacity;
                 }
             }
             let mut baseline = None;
             for &mode in &modes {
-                app.world_mut().resource_mut::<AntiAliasingSettings>().0 = mode;
+                app.edit_resource::<AntiAliasingSettings>().0 = mode;
                 gpu::wait_for_draws(&mut app, &entities, Some(&warmed), &format!("{mode:?} UI"))?;
                 for camera in [scene, ui] {
                     anyhow::ensure!(
-                        app.world().get::<Msaa>(camera).unwrap().samples() == mode.samples(),
+                        app.component::<Msaa>(camera).samples() == mode.samples(),
                         "{mode:?}: camera did not use the requested sample count"
                     );
                 }

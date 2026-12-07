@@ -1,28 +1,13 @@
-use crate::state::ActorTask;
+use crate::{Activity, Actor, ActorId, Battle, Control, HitRule, Recoil, RecoilKind, Side};
 use crate::{
-    Activity, Actor, ActorId, Battle, Control, Recoil, RecoilKind, Side, mobility::Mobility,
+    Cue,
+    GuardResult::{Blocked, Broken},
+    ModelRequest, MotionBinding, Pose, ReactionMotions,
+    state::ActorTask,
 };
 use anyhow::{Result, ensure};
 
 pub use resonance_content::battle_projectile::RecoilDirection;
-
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct ReactionRule {
-    /// Attach a successfully hurt victim to this melee contact's body bone.
-    pub capture: bool,
-    /// Deal damage without ordinary guard or hit reactions.
-    pub suppress: bool,
-    /// Override ordinary reaction defenses after resolving damage and conditions.
-    pub force: bool,
-    pub recoil: crate::RecoilRule,
-    pub direction: RecoilDirection,
-    pub hitstun: u8,
-    pub alternate_motion: bool,
-    pub armor_damage: u8,
-    pub stun_chance: u8,
-    pub stagger: u8,
-    pub hits_down: bool,
-}
 
 /// Hits received while below the current threshold still deal damage, but do
 /// not interrupt the actor. Crossing the threshold exposes the *next* contact.
@@ -40,37 +25,31 @@ impl Armor {
     }
 }
 
-impl ReactionRule {
-    pub(crate) fn validate(&self) -> Result<()> {
-        self.recoil.validate()?;
-        Ok(())
-    }
-
-    pub(crate) fn direction(
-        &self,
-        owner: [f32; 3],
-        target: [f32; 3],
-        contact: [f32; 3],
-        travel: [f32; 3],
-    ) -> [f32; 3] {
-        let (a, b) = match self.direction {
-            RecoilDirection::Travel => (travel, [0.; 3]),
-            RecoilDirection::AwayFromOwner => (target, owner),
-            RecoilDirection::AwayFromContact => (target, contact),
-            RecoilDirection::TowardContact => (contact, target),
-            RecoilDirection::None => return [0.; 3],
-        };
-        crate::distance::planar_direction(a, b, [0.; 3])
-    }
+pub(crate) fn direction(
+    direction: RecoilDirection,
+    owner: [f32; 3],
+    target: [f32; 3],
+    contact: [f32; 3],
+    travel: [f32; 3],
+) -> [f32; 3] {
+    let (a, b) = match direction {
+        RecoilDirection::Travel => (travel, [0.; 3]),
+        RecoilDirection::AwayFromOwner => (target, owner),
+        RecoilDirection::AwayFromContact => (target, contact),
+        RecoilDirection::TowardContact => (contact, target),
+        RecoilDirection::None => return [0.; 3],
+    };
+    crate::distance::planar_direction(a, b, [0.; 3])
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ContactTraits {
-    pub technique_balance: i8,
-    pub endure: bool,
-    pub hard_hit: bool,
-    pub air_brake: bool,
-    pub prolong: bool,
+ex_traits! {
+    pub struct ContactTraits {
+        pub technique_balance: i8,
+        pub endure: bool = ENDURE,
+        pub hard_hit: bool = HARD_HIT,
+        pub air_brake: bool = AIR_BRAKE,
+        pub prolong: bool = PROLONG,
+    }
 }
 
 /// These clocks and impulses outlive the interrupted action.
@@ -119,8 +98,8 @@ impl Reaction {
     pub(crate) fn start_hit_shake(&mut self, guard: crate::GuardResult) {
         if !self.hit_shake_disabled {
             self.hit_shake_ticks = match guard {
-                crate::GuardResult::Broken => 14,
-                crate::GuardResult::Blocked { .. } => 6,
+                Broken => 14,
+                Blocked { .. } => 6,
                 crate::GuardResult::None => 10,
             };
         }
@@ -166,18 +145,14 @@ impl Battle {
         target: ActorId,
         suppression_distance: f32,
     ) -> bool {
-        if self.unison.staged()
-            || self.actors[target.index()].reaction.recoil.kind != RecoilKind::Normal
-        {
+        if self.unison.staged() || self.actors[target].reaction.recoil.kind != RecoilKind::Normal {
             return false;
         }
-        let Some(leader) = self
-            .preferred_party_leader()
-            .filter(|id| self.actors[id.index()].control != Control::Auto)
-        else {
+        let Some(leader) = self.preferred_party_leader() else {
             return false;
         };
-        if !self.actors[leader.index()].available() {
+        let actor = &self.actors[leader];
+        if actor.control == Control::Auto || !actor.available() {
             return false;
         }
         let selected = self.target(leader);
@@ -188,9 +163,8 @@ impl Battle {
         } else {
             return false;
         };
-        let a = self.actors[leader.index()].position;
-        let b = self.actors[other.index()].position;
-        crate::distance::length([a[0] - b[0], 0., a[2] - b[2]]) < suppression_distance
+        crate::distance::planar_gap(actor.position, self.actors[other].position)
+            < suppression_distance
     }
 }
 
@@ -198,7 +172,7 @@ impl Battle {
 pub(crate) fn respond(
     owner: &Actor,
     target: &mut Actor,
-    rule: ReactionRule,
+    rule: HitRule,
     hit: crate::HitResult,
     direction: [f32; 3],
     suppressed: bool,
@@ -212,7 +186,7 @@ pub(crate) fn respond(
     if target.time_stop == 0
         && target.reaction.recoil.start(
             &mut target.movement,
-            rule.recoil,
+            rule,
             target.reaction.profile,
             guarded,
             suppressed,
@@ -220,10 +194,9 @@ pub(crate) fn respond(
     {
         target.reaction.direction = direction;
     }
-    let remaining = if hit.guard == crate::GuardResult::Broken {
-        GUARD_BREAK_TICKS
-    } else {
-        hitstun(owner, target, rule.hitstun)
+    let remaining = match hit.guard {
+        Broken => GUARD_BREAK_TICKS,
+        _ => hitstun(owner, target, rule.hitstun),
     };
     if !guarded {
         target.reaction.combo_hits = target.reaction.combo_hits.saturating_add(1);
@@ -239,44 +212,37 @@ pub(crate) fn respond(
         target.hp <= 0 && !matches!(mode, crate::damage::ContactMode::Unison { held: true, .. });
     if defeat_ends_reaction
         || target.time_stop != 0
-        || matches!(hit.guard, crate::GuardResult::Blocked { special: true, .. })
+        || matches!(hit.guard, Blocked { special: true, .. })
     {
         return None;
     }
-    if matches!(hit.guard, crate::GuardResult::Blocked { .. }) {
+    if hit.blocked() {
         target.guard.auto_chance = 100;
         target.guard.recovery = crate::guard::BLOCK_RECOVERY_TICKS;
         target.movement.braking = 0.55;
         return Some(ContactReaction::Guard);
     }
     Some(ContactReaction::Hurt {
-        alternate: hit.guard == crate::GuardResult::Broken || rule.alternate_motion,
+        alternate: hit.guard == Broken || rule.alternate_motion,
         remaining,
     })
 }
 
 fn hitstun(owner: &Actor, target: &Actor, base: u8) -> u32 {
-    let mut duration = i64::from(base);
-    if target
+    let traits = owner.equipment.contact;
+    let extended = if owner.movement.airborne_action {
+        traits.air_brake
+    } else {
+        traits.hard_hit
+    };
+    let slow = target
         .conditions
         .effective()
-        .contains(crate::conditions::Condition::RecoveryDown)
-    {
-        duration += 10;
-    }
-    if owner.side == Side::Party && owner.equipment.contact.technique_balance <= -100 {
-        duration += 4;
-    }
-    if target.equipment.contact.endure {
-        duration -= 5;
-    }
-    if if owner.movement.airborne_action {
-        owner.equipment.contact.air_brake
-    } else {
-        owner.equipment.contact.hard_hit
-    } {
-        duration += 10;
-    }
+        .contains(crate::conditions::Condition::RecoveryDown);
+    let technical = owner.side == Side::Party && traits.technique_balance <= -100;
+    let duration = i64::from(base) + 10 * i64::from(slow) + 4 * i64::from(technical)
+        - 5 * i64::from(target.equipment.contact.endure)
+        + 10 * i64::from(extended);
     let reduction = i64::from(base) * i64::from(target.reaction.combo_hits.max(0) / 2) / 100;
     (duration - reduction).max(2) as u32
 }
@@ -317,23 +283,14 @@ impl ActorTask {
                     after_hit: true,
                     ..
                 }
-                | Self::Mobility(
-                    Mobility::Breakfall
-                        | Mobility::Landing {
-                            breakfall: true,
-                            ..
-                        }
-                )
-        )
+        ) || matches!(self, Self::Mobility(motion) if motion.breakfall())
     }
 }
 
 impl Actor {
     /// Integrate the impulse before resolving contact with the floor.
     pub(crate) fn advance_recoil(&mut self, activity: Activity) -> bool {
-        self.movement
-            .integrate_along(&mut self.position, self.reaction.direction);
-        self.movement.brake(self.position[1], activity);
+        self.recoil_step(activity);
         let landed = !self.airborne() && self.movement.vertical <= 0.;
         crate::movement::floor(self);
         landed
@@ -341,25 +298,38 @@ impl Actor {
 }
 
 impl Battle {
-    pub(crate) fn begin_hurt(
-        &mut self,
-        actor: ActorId,
-        remaining: u32,
-        cues: &mut Vec<crate::Cue>,
-    ) {
+    /// Release control now but let the outgoing motion finish this publication.
+    pub(crate) fn hold_pose(&mut self, id: ActorId) {
+        if let Some(models) = &mut self.models {
+            models.preserve_pose_through(id, self.update + 1);
+        }
+    }
+
+    pub(crate) fn begin_hurt(&mut self, actor: ActorId, remaining: u32, cues: &mut Vec<Cue>) {
         self.interrupt_actor(actor, cues);
         self.clear_technique_command(actor);
-        enter_hurt(&mut self.actors[actor.index()]);
+        enter_hurt(&mut self.actors[actor]);
         self.set_task(actor.index(), ActorTask::Hurt { remaining });
-        self.runtime[actor.index()].enemy_behavior.hurt_pending = true;
+        self.runtime[actor].enemy_behavior.hurt_pending = true;
+    }
+
+    pub(crate) fn hurt_with_pose(
+        &mut self,
+        actor: ActorId,
+        ticks: u32,
+        alternate: bool,
+        cues: &mut Vec<Cue>,
+    ) {
+        self.begin_hurt(actor, ticks, cues);
+        self.model_requests
+            .push(ModelRequest::Hurt { actor, alternate });
     }
 
     /// A failed paralysis check stalls this command without paying its cost.
-    pub(crate) fn begin_paralysis(&mut self, actor: ActorId, cues: &mut Vec<crate::Cue>) -> u8 {
+    pub(crate) fn begin_paralysis(&mut self, actor: ActorId, cues: &mut Vec<Cue>) -> u8 {
         let remaining = 60;
-        let index = actor.index();
         self.interrupt_actor(actor, cues);
-        let owner = &mut self.actors[index];
+        let owner = &mut self.actors[actor];
         owner.reaction.recoil = Default::default();
         owner.guard.active = false;
         owner.reaction.direction = owner.facing_direction.map(|v| -v);
@@ -367,14 +337,10 @@ impl Battle {
         owner.movement.forward = 3.;
         owner.movement.braking = 0.275;
         owner.movement.acceleration = 0.;
-        owner.movement.gravity = if owner.movement.flying {
-            0.
-        } else {
-            crate::movement::GRAVITY
-        };
-        self.set_task(index, ActorTask::Paralysis { remaining });
-        cues.push(crate::Cue::Paralyzed { actor });
-        self.model_requests.push(crate::ModelRequest::Hurt {
+        owner.movement.restore_gravity();
+        self.set_task(actor.index(), ActorTask::Paralysis { remaining });
+        cues.push(Cue::Paralyzed { actor });
+        self.model_requests.push(ModelRequest::Hurt {
             actor,
             alternate: true,
         });
@@ -382,22 +348,43 @@ impl Battle {
     }
 
     pub(crate) fn advance_paralysis(&mut self, actor: ActorId, remaining: u8) -> bool {
-        let index = actor.index();
-        if self.actors[index].hit_stop > 0 {
+        if self.actors[actor].hit_stop > 0 {
             return true;
         }
-        self.actors[index].advance_recoil(Activity::Hurt);
+        self.actors[actor].advance_recoil(Activity::Hurt);
         let next = if let Some(remaining) = remaining.checked_sub(1) {
             ActorTask::Paralysis { remaining }
         } else {
-            self.model_requests.push(crate::ModelRequest::Common {
-                actor,
-                pose: crate::CommonPose::Idle,
-            });
+            self.request_common(actor, crate::CommonPose::Idle);
             ActorTask::AFTER_HIT
         };
-        self.set_task(index, next);
+        self.set_task(actor.index(), next);
         true
+    }
+
+    /// Reuse the current body when blending between airborne and grounded hits.
+    pub(crate) fn blend_reaction(
+        &mut self,
+        id: ActorId,
+        select: impl FnOnce(ReactionMotions) -> (Option<u16>, u8),
+    ) {
+        let Some(model) = self.models.as_ref().and_then(|m| m.definition(id)) else {
+            return;
+        };
+        let (clip, blend) = select(model.reactions);
+        let motion = clip.map(|clip| MotionBinding {
+            model: model.resource,
+            clip,
+        });
+        self.request_pose(
+            id,
+            motion,
+            Pose {
+                blend,
+                restart: false,
+                ..Default::default()
+            },
+        );
     }
 
     pub(crate) fn advance_hurt(
@@ -406,57 +393,39 @@ impl Battle {
         remaining: u32,
         input: &[crate::ControlInput],
         contacts: &crate::contact::Contacts,
-        cues: &mut Vec<crate::Cue>,
+        cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        let index = id.index();
         self.try_spell_revenge(id, input, cues)?;
-        let actor = &mut self.actors[index];
+        let actor = &mut self.actors[id];
         actor.reaction.recoil.advance_delay(&mut actor.movement);
         let next = ActorTask::Hurt {
             remaining: remaining.saturating_sub(1),
         };
         if actor.hit_stop > 0 || actor.reaction.recoil.delay > 0 {
-            self.set_task(index, next);
+            self.set_task(id.index(), next);
             return Ok(true);
         }
         let kind = actor.reaction.recoil.kind;
         let vertical = actor.movement.vertical;
         // A completed grounded hit pose can transition directly into knockdown.
-        let down_pose_ready = kind == RecoilKind::Down
-            && !actor.airborne()
-            && vertical <= 0.
-            && self
-                .models
-                .as_ref()
-                .is_some_and(|models| models.motion_finished_this_update(id, false));
-        if (kind == RecoilKind::Down || kind.launching() && vertical != 0.)
-            && !down_pose_ready
-            && let Some(model) = self
-                .models
-                .as_ref()
-                .and_then(|models| models.definition(id))
-        {
-            let (clip, blend) = if kind == RecoilKind::Down {
-                const KNOCKDOWN_HURT_BLEND: u8 = 8;
-                (model.reactions.hurt[1], KNOCKDOWN_HURT_BLEND)
-            } else if vertical > 0. {
-                (model.reactions.rising, model.reactions.rising_blend)
-            } else {
-                (model.reactions.falling, model.reactions.falling_blend)
-            };
-            let motion = clip.map(|clip| crate::MotionBinding {
-                model: model.resource,
-                clip,
+        if kind == RecoilKind::Down {
+            let finished = !actor.airborne()
+                && vertical <= 0.
+                && self
+                    .models
+                    .as_ref()
+                    .is_some_and(|models| models.motion_finished_this_update(id, false));
+            if !finished {
+                self.blend_reaction(id, |r| (r.hurt[1], 8));
+            }
+        } else if kind.launching() && vertical != 0. {
+            self.blend_reaction(id, |r| {
+                if vertical > 0. {
+                    (r.rising, r.rising_blend)
+                } else {
+                    (r.falling, r.falling_blend)
+                }
             });
-            self.request_pose(
-                id,
-                motion,
-                crate::Pose {
-                    blend,
-                    restart: false,
-                    ..Default::default()
-                },
-            );
         }
         // Keep integrating recoil normally. Only defer the transition that
         // would end the combo, including a breakfall between strikes.
@@ -465,7 +434,7 @@ impl Battle {
         if !hold_combo && self.begin_contact_recovery(id, true, cues) {
             return Ok(true);
         }
-        let actor = &mut self.actors[index];
+        let actor = &mut self.actors[id];
         let landed = actor.advance_recoil(Activity::Hurt);
         let standing = landed && !kind.contact();
         let timer_finished = remaining <= u32::from(!standing);
@@ -475,33 +444,23 @@ impl Battle {
         {
             self.finish_combo_recovery(id, cues);
             if kind.contact() {
-                self.actors[index].reaction.recoil.kind.land();
-                self.enter_knockdown(id, cues);
-                // Landing consumes one tick of the newly started down timer.
-                if let ActorTask::Knockdown(crate::knockdown::Recovery::Down { remaining }) =
-                    self.runtime[index].task()
-                {
-                    let remaining = remaining.saturating_sub(1);
-                    self.set_task(
-                        index,
-                        ActorTask::Knockdown(crate::knockdown::Recovery::Down { remaining }),
-                    );
-                }
-                self.initialize_knockdown_window(index, cues);
+                self.actors[id].reaction.recoil.kind.land();
+                self.start_knockdown(id, true, cues);
+                self.initialize_knockdown_window(id, cues);
             } else if standing {
-                self.set_task(index, ActorTask::AFTER_HIT);
+                self.set_task(id.index(), ActorTask::AFTER_HIT);
             } else {
                 self.enter_idle(id);
             }
         } else {
-            self.set_task(index, next);
+            self.set_task(id.index(), next);
         }
         Ok(true)
     }
 
     pub(crate) fn enter_idle(&mut self, id: ActorId) {
         self.reset_idle_state(id);
-        let reaction = &mut self.actors[id.index()].reaction;
+        let reaction = &mut self.actors[id].reaction;
         self.ledger.record_combo_damage(reaction.combo_damage);
         reaction.contributor_hits.fill(0);
         reaction.combo_hits = 0;
@@ -511,19 +470,16 @@ impl Battle {
 
     /// Reset activity without ending the received combo, for a staged attack.
     pub(crate) fn reset_idle_state(&mut self, id: ActorId) {
-        let index = id.index();
         // Releasing guard clears protection now; the resting pose starts next update.
-        if self.activity(id) == Activity::Guarding
-            && let Some(models) = &mut self.models
-        {
-            models.preserve_pose_through(id, self.update + 1);
+        if self.activity(id) == Activity::Guarding {
+            self.hold_pose(id);
         }
-        let actor = &self.actors[index];
-        let after_hit = self.runtime[index].task().recovering_from_hit();
+        let actor = &self.actors[id];
+        let after_hit = self.runtime[id].task().recovering_from_hit();
         let delay = if self.pending_technique(id).is_some() {
             crate::decision::QUEUED_COMMAND_DELAY
         } else if matches!(actor.control, Control::Auto | Control::Enemy)
-            && let Some(definition) = self.prepared.actor_setup[index].decision
+            && let Some(definition) = self.prepared.actor_setup[id].decision
         {
             let roll = if definition.idle_variation == 0 {
                 0
@@ -534,7 +490,7 @@ impl Battle {
         } else {
             0
         };
-        let actor = &mut self.actors[index];
+        let actor = &mut self.actors[id];
         if !actor.movement.turning_disabled && actor.movement.hover_ready() {
             actor.facing_direction = crate::control::direction_from_heading(actor.heading);
         }
@@ -556,22 +512,18 @@ impl Battle {
         actor.movement.forward = 0.;
         actor.movement.vertical = 0.;
         actor.movement.acceleration = 0.;
-        actor.movement.gravity = if actor.movement.flying {
-            0.
-        } else {
-            crate::movement::GRAVITY
-        };
+        actor.movement.restore_gravity();
         actor.movement.braking = 0.55;
         actor.movement.locomotion = crate::Locomotion::Idle;
-        let runtime = &mut self.runtime[index];
+        let runtime = &mut self.runtime[id];
         runtime.combo = Default::default();
         runtime.idle_timer = delay;
         runtime.special_guard_pending = None;
         if let Some(control) = &mut runtime.control {
             control.resume_ground_input();
         }
-        self.set_task(index, ActorTask::None);
-        self.remember_idle_home(index);
+        self.set_task(id.index(), ActorTask::None);
+        self.remember_idle_home(id.index());
     }
 }
 

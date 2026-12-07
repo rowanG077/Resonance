@@ -4,16 +4,10 @@ use crate::{
     RecoveryTargets::{Caster, LivingAllies, OpponentTarget, SceneTarget, Target},
     SpellOrigin,
 };
+use resonance_content::observe;
 
-fn cast_traits(prepared: &mut PreparedBattle, actor: ActorId) -> &mut crate::TechniqueCapabilities {
-    &mut prepared
-        .resources
-        .technique_mut(actor.index(), CAST)
-        .capabilities
-}
-
-fn fall(battle: &mut Battle, target: ActorId) {
-    battle.actors[target.index()].hp = 0;
+pub(super) fn fall(battle: &mut Battle, target: ActorId) {
+    battle.actors[target].hp = 0;
     battle.enter_death(target, &mut Vec::new());
 }
 
@@ -24,7 +18,7 @@ fn shift(battle: &mut Battle, caster: ActorId, step: i8) -> Result<BattleFrame> 
 }
 
 fn selected(battle: &Battle, caster: ActorId) -> Option<CastTarget> {
-    battle.snapshot().actors[caster.index()].cast_target
+    battle.snapshot().actors[caster].cast_target
 }
 
 fn portrait(actor: ActorId, eligible: bool) -> Option<CastTarget> {
@@ -32,14 +26,8 @@ fn portrait(actor: ActorId, eligible: bool) -> Option<CastTarget> {
 }
 
 fn released(frame: &BattleFrame, actor: ActorId) -> Option<ActionId> {
-    frame.cues.iter().find_map(|cue| match cue {
-        Cue::Released {
-            action,
-            actor: owner,
-            ..
-        } if *owner == actor => Some(*action),
-        _ => None,
-    })
+    cue_values!(frame.cues, Cue::Released {action, actor: owner, ..} if *owner == actor => *action)
+        .next()
 }
 
 fn support_cast() -> Result<PreparedBattle> {
@@ -58,14 +46,8 @@ fn support_cast() -> Result<PreparedBattle> {
     prepared.actors[0].control_slot = crate::ControllerPort::Two;
     prepared.actors[2].control_slot = crate::ControllerPort::Three;
     prepared.actors[2].hp = 0;
-    let mut actors: Vec<_> = prepared
-        .actors
-        .into_iter()
-        .zip(prepared.resources.actor_setup)
-        .collect();
-    actors.push((tests::actor(Side::Party), actors[2].1.clone()));
-    actors.swap(0, 3);
-    PreparedBattle::new(actors, prepared.resources.actions, 1)
+    let partner = prepared.resources.actor_setup[2].clone();
+    extend_roster(prepared, Side::Party, partner, Some(0))
 }
 
 #[test]
@@ -80,7 +62,7 @@ fn support_cursor_rebinds_on_input_and_resolves_the_heal_at_impact() -> Result<(
     input.assigned_arte = None;
     input.technique.held = true;
     // The fifth update advances the cast twice, but moves the cursor only once.
-    battle.actors[caster.index()].haste = ActionRate::new(20, 5);
+    battle.actors[caster].haste = ActionRate::new(20, 5);
     let mut lines = Vec::new();
     for (step, expected, eligible) in [
         (0, caster, true),
@@ -92,28 +74,21 @@ fn support_cursor_rebinds_on_input_and_resolves_the_heal_at_impact() -> Result<(
         input.cast_target_step = step;
         let frame = battle.step(input.into())?;
         lines.extend(incantations(&frame).map(|phase| (expected, phase)));
-        let target = frame.actors[caster.index()].cast_target;
+        let target = frame.actors[caster].cast_target;
         assert_eq!(target, portrait(expected, eligible));
     }
     // The initial self chant plays once on its own clock, even after retargeting.
     assert_eq!(lines, [(ally, CastPhase::SelfIncantation)]);
     let check_heal = |mut battle: Battle, recipient: ActorId| -> Result<()> {
         let hp = battle.actor(recipient)?.hp;
-        let mut responses = Vec::new();
-        for _ in 0..10 {
-            for cue in battle.idle()?.cues {
-                if let Cue::AidReceived { actor } = cue {
-                    responses.push(actor);
-                }
-            }
-        }
-        assert_eq!(
-            responses,
-            (recipient != caster).then_some(recipient).as_slice()
+        let cues = battle.record([Wait(10)])?;
+        let responses: Vec<_> = cue_values!(cues, Cue::AidReceived { actor } => *actor).collect();
+        observe!(
+            responses => (recipient != caster).then_some(recipient).as_slice(),
+            battle.actor(recipient)?.hp => hp + 30,
+            battle.snapshot().actors[caster].cast_target => None,
+            battle.target(caster) => Some(TARGET),
         );
-        assert_eq!(battle.actor(recipient)?.hp, hp + 30);
-        assert_eq!(battle.snapshot().actors[caster.index()].cast_target, None);
-        assert_eq!(battle.target(caster), Some(TARGET));
         Ok(())
     };
     // Selecting the fallen ally chose the caster. Revival updates the marker,
@@ -144,7 +119,7 @@ fn support_cursor_rebinds_on_input_and_resolves_the_heal_at_impact() -> Result<(
         check_heal(battle.clone(), fallback)?;
         // The recipient can recover after dispatch but before the heal lands.
         assert!(released(&battle.idle()?, caster).is_some());
-        step_idle(&mut battle, 2)?;
+        battle.play(Wait(2))?;
         tests::revive(&mut battle, ally, 1, &mut Vec::new())?;
         check_heal(battle, ally)?;
     }
@@ -156,7 +131,7 @@ fn hidden_cast_replacement_can_target_an_ally_without_becoming_a_command() -> Re
     let caster = ActorId(3);
     let ally = ActorId(0);
     let mut prepared = support_cast()?;
-    let setup = &mut prepared.resources.actor_setup[caster.index()];
+    let setup = &mut prepared.resources.actor_setup[caster];
     setup.techniques[0].capabilities.family = Some(crate::ArteFamily::Finisher);
     setup.cast_replacements.push(CastReplacement {
         input: ALTERNATE,
@@ -168,11 +143,11 @@ fn hidden_cast_replacement_can_target_an_ally_without_becoming_a_command() -> Re
         .trained(caster, &[65], &[(65, 50), (66, 0)])?
         .finish()?;
     assert!(!battle.queue_technique_target(caster, CAST, ally)?);
-    battle.step(action_input(caster, ALTERNATE, TARGET))?;
+    battle.step(caster.request(ALTERNATE, TARGET).into())?;
     let frame = shift(&mut battle, caster, -1)?;
-    let target = frame.actors[caster.index()].cast_target;
+    let target = frame.actors[caster].cast_target;
     assert_eq!(target, portrait(ally, true));
-    step_idle(&mut battle, 10)?;
+    battle.play(Wait(10))?;
     assert_eq!(battle.actor(ally)?.hp, 80);
     assert_eq!(battle.actor(caster)?.hp, 50);
     assert!(!battle.technique_target_eligible(caster, CAST, ally));
@@ -200,8 +175,8 @@ fn group_recovery_keeps_the_selected_ally_for_the_next_pulse() -> Result<()> {
         ];
         let mut battle = prepared.finish()?;
         assert!(battle.technique_target_eligible(caster, CAST, selected));
-        battle.step(action_input(caster, CAST, selected))?;
-        step_idle(&mut battle, 12)?;
+        battle.step(caster.request(CAST, selected).into())?;
+        battle.play(Wait(12))?;
         assert_eq!(battle.actor(fallen)?.hp, 25);
         assert!(battle.actor(selected)?.haste.remaining() > 0);
         assert_eq!(battle.actor(other)?.haste.remaining(), 0);
@@ -225,18 +200,17 @@ fn resurrection_keeps_the_fallen_ally_chosen_when_its_scene_opens() -> Result<()
     spell.recovery.push(recovery(5, SceneTarget, revive));
     let mut battle = prepared.finish()?;
     battle.enter_petrified(selected, &mut Vec::new());
-    battle.step(action_input(caster, CAST, fallen))?;
+    battle.step(caster.request(CAST, fallen).into())?;
     let frame = shift(&mut battle, caster, 1)?;
     assert_eq!(incantations(&frame).next(), Some(CastPhase::Incantation));
-    let target = frame.actors[caster.index()].cast_target;
+    let target = frame.actors[caster].cast_target;
     assert_eq!(target, portrait(selected, true));
-    step_idle(&mut battle, 7)?;
+    battle.play(Wait(7))?;
     let volley = battle.volleys.values().next().unwrap();
-    assert_eq!(volley.recovery_target, selected);
-    assert_eq!(volley.target, fallen);
+    observe!(volley.recovery_target => selected, volley.target => fallen);
     // The selected ally falls after the scene has found a different body.
     fall(&mut battle, selected);
-    step_idle(&mut battle, 5)?;
+    battle.play(Wait(5))?;
     assert_eq!(battle.actor(fallen)?.hp, 30);
     assert_eq!(battle.actor(selected)?.hp, 0);
     assert_eq!(battle.actor(caster)?.hp, 80);
@@ -272,8 +246,8 @@ fn only_recovery_aimed_at_the_selected_actor_can_enable_a_fallen_target() -> Res
         spell.recovery[0] = recovery(5, pulse, RecoveryBenefit::Revive { fallen_hp: 30 });
         let mut battle = prepared.finish()?;
         let target = if aim == Enemy { TARGET } else { ActorId(0) };
-        battle.actors[caster.index()].position = [0.; 3];
-        battle.actors[target.index()].position = [100., 0., 0.];
+        battle.actors[caster].position = [0.; 3];
+        battle.actors[target].position = [100., 0., 0.];
         assert!(battle.technique_target_eligible(caster, CAST, target));
         fall(&mut battle, target);
         assert_eq!(
@@ -289,14 +263,11 @@ fn only_recovery_aimed_at_the_selected_actor_can_enable_a_fallen_target() -> Res
 fn explicit_opponent_revival_survives_selection_and_approach() -> Result<()> {
     let (issuer, fallen, caster) = (ActorId(0), TARGET, ActorId(3));
     let mut prepared = support_cast()?;
-    prepared.actors[caster.index()].control = Auto;
+    prepared.actors[caster].control = Auto;
     cast_traits(&mut prepared, caster).target = TechniqueTarget::Enemy;
     let cast = casting_definition(&mut prepared);
     // Pay for the cast and clear its queue before the actual release.
-    cast.release_pose = CastReleasePose::Anticipated {
-        release: None,
-        release_loop_start: 0.,
-    };
+    cast.release_pose = CastReleasePose::Anticipated(None);
     Arc::make_mut(&mut cast.release).recovery[0] =
         recovery(5, OpponentTarget, RecoveryBenefit::Revive { fallen_hp: 30 });
     let mut battle = with_extra_enemy(prepared)?;
@@ -304,14 +275,12 @@ fn explicit_opponent_revival_survives_selection_and_approach() -> Result<()> {
     let live = battle.select_target_step(issuer, None, 0);
     assert_eq!(live, Some(ActorId(4)));
     let target = battle.select_command_target(issuer, caster, BASE_TECHNIQUE, live, 1)?;
-    assert_eq!(target, Some(fallen));
-    assert_eq!(battle.snapshot().targets[issuer.index()], Some(fallen));
+    observe!(target => Some(fallen), battle.snapshot().targets[issuer.index()] => Some(fallen));
     battle.clear_command_target();
     assert!(battle.queue_technique_target_from(caster, CAST, fallen, issuer)?);
     assert!(battle.request_queued_technique(caster, &mut Vec::new())?);
-    step_idle(&mut battle, 20)?;
-    assert_eq!(battle.pending_technique(caster), None);
-    assert_eq!(battle.actor(fallen)?.hp, 30);
+    battle.play(Wait(20))?;
+    observe!(battle.pending_technique(caster) => None, battle.actor(fallen)?.hp => 30);
     Ok(())
 }
 
@@ -322,18 +291,19 @@ fn a_later_cure_keeps_a_petrified_ally_selected_through_release() -> Result<()> 
     let mut prepared = support_cast()?;
     let spell = release_definition(&mut prepared);
     spell.origin = SpellOrigin::GroundAtRelease { toward_caster: 0. };
-    spell
-        .recovery
-        .push(recovery(8, Target, RecoveryBenefit::Cleanse));
+    spell.recovery.push(recovery(
+        8,
+        Target,
+        crate::conditions::Cure::Ailments.into(),
+    ));
     let mut battle = prepared.finish()?;
     battle.enter_petrified(ally, &mut Vec::new());
     assert!(battle.technique_target_eligible(caster, CAST, ally));
-    battle.step(action_input(caster, CAST, ally))?;
-    step_idle(&mut battle, 14)?;
+    battle.step(caster.request(CAST, ally).into())?;
+    battle.play(Wait(14))?;
     assert_eq!(battle.volleys.values().next().unwrap().target, ally);
     // The first heal still finds a living recipient before the cure lands.
-    assert_eq!(battle.actor(caster)?.hp, 80);
-    assert!(battle.actor(ally)?.available());
+    observe!(battle.actor(caster)?.hp => 80, battle.actor(ally)?.available());
     Ok(())
 }
 
@@ -345,8 +315,8 @@ fn caster_recovery_does_not_redirect_the_arte() -> Result<()> {
     let ally = ActorId(2);
     for (aim, target) in [(Enemy, enemy), (Ally, ally), (SelfTarget, caster)] {
         let mut prepared = delay::controlled_prepared(Manual, 1, CASTER_TP);
-        prepared.actors[enemy.index()].position[0] = 50.;
-        prepared.actors[ally.index()].position[0] = -50.;
+        prepared.actors[enemy].position[0] = 50.;
+        prepared.actors[ally].position[0] = -50.;
         let caps = cast_traits(&mut prepared, caster);
         caps.target = aim;
         caps.offensive = aim == Enemy;
@@ -354,8 +324,8 @@ fn caster_recovery_does_not_redirect_the_arte() -> Result<()> {
         spell.origin = SpellOrigin::GroundAtRelease { toward_caster: 0. };
         spell.recovery.push(recovery(1, Caster, heal(20)));
         let mut battle = prepared.finish()?;
-        battle.step(action_input(caster, CAST, target))?;
-        step_idle(&mut battle, 3)?;
+        battle.step(caster.request(CAST, target).into())?;
+        battle.play(Wait(3))?;
         let volley = battle.volleys.values().next().unwrap();
         assert_eq!(volley.target, target, "{aim:?}");
         assert_eq!(volley.origin, Some(battle.actor(target)?.position));
@@ -368,33 +338,34 @@ fn caster_recovery_does_not_redirect_the_arte() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying() -> Result<()> {
-    for (stored, support) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut prepared = spell_charge::charged_prepared(Manual, 0);
+resonance_content::scenarios! {
+    setup { let mut prepared = spell_charge::charged_prepared(Manual, 0); }
+
+    ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying(
+        (stored, support) in [(false, false), (true, false), (false, true), (true, true)]
+    ) {
         if support {
             let release = release_definition(&mut prepared);
             release.projectiles.clear();
             release.policy = crate::SpellPolicy::TransferRecovery {
-                appearance: crate::EffectAppearance {
-                    resource: crate::ResourceId(0),
-                    member: 1,
-                },
+                appearance: crate::EffectAppearance::fixture(0, 1),
                 apex: 120.,
                 speed: 40.,
-                benefit: RecoveryBenefit::Tp { amount: 15 }.into(),
+                benefit: RecoveryBenefit::Tp { amount: 15 },
             };
             prepared.actors[2].tp = 0;
             cast_traits(&mut prepared, CASTER).target = TechniqueTarget::Ally;
         }
-        let mut battle = prepared.finish().unwrap();
+        let mut battle = prepared.finish()?;
         let initial_tp = battle.actors[0].tp;
         let cost = battle.prepared.actions.entries[0].tp_cost;
         if stored {
             spell_charge::store(&mut battle);
         } else {
             // The admission target deliberately differs from the current opponent.
-            battle.step(action_input(CASTER, CAST, ActorId(2))).unwrap();
+            battle
+                .step(CASTER.request(CAST, ActorId(2)).into())
+                .unwrap();
             if support {
                 let ally = ActorId(2);
                 assert_eq!(battle.runtime[0].support_target, ally);
@@ -421,7 +392,7 @@ fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying(
                 .unwrap();
             released(&frame, CASTER).unwrap()
         });
-        assert_cast_use(&battle, initial_tp - cost, 50);
+        assert_eq!(battle.spell_account(), (initial_tp - cost, 50));
         let expected = if support { ActorId(2) } else { TARGET };
         assert_eq!(
             battle.volleys[&resident].target, expected,
@@ -445,88 +416,79 @@ fn ordinary_and_stored_casts_keep_support_and_opponent_targets_without_repaying(
             assert_eq!(battle.actors[2].tp, 15);
         }
     }
-    Ok(())
-}
 
-#[test]
-fn special_guard_can_cancel_the_retargeted_partys_unfinished_cast() -> Result<()> {
-    let mut prepared = spell_charge::charged_prepared(Manual, 0);
-    casting_definition(&mut prepared).duration_override = Some(30);
-    casting_definition(&mut prepared).threat = Some(crate::CastingThreat {
-        offensive: true,
-        element: Some(crate::Element::Water),
-    });
-    prepared.actors[2].side = Side::Enemy;
-    prepared.actors[2].control = Control::Enemy;
-    let mut enemy_cast = prepared.resources.actions[CAST].as_ref().clone();
-    cast_mut(&mut enemy_cast).duration_override = Some(1);
-    assert_eq!(prepared.resources.actions.insert(enemy_cast), LEARNED);
-    prepared.resources.actor_setup[2] = Default::default();
-    assign_action(&mut prepared, 2, LEARNED);
-    prepared.resources.actor_setup[0].spell_charge = None;
-    prepared.targets[0] = ActorId(2);
+    special_guard_can_cancel_the_retargeted_partys_unfinished_cast {
+        casting_definition(&mut prepared).duration_override = Some(30);
+        casting_definition(&mut prepared).threat = Some(crate::CastingThreat {
+            offensive: true,
+            element: Some(crate::Element::Water),
+        });
+        prepared.actors[2].side = Side::Enemy;
+        prepared.actors[2].control = Control::Enemy;
+        let mut enemy_cast = prepared.resources.actions[CAST].as_ref().clone();
+        cast_mut(&mut enemy_cast).duration_override = Some(1);
+        prepared.resources.actor_setup[2] = Default::default();
+        assert_eq!(prepared.bind_action(ActorId(2), enemy_cast), LEARNED);
+        prepared.resources.actor_setup[0].spell_charge = None;
+        prepared.targets[0] = ActorId(2);
 
-    let mut guard = tests::action(0);
-    tests::attack_mut(&mut guard).events = vec![(0, crate::AttackEvent::SpecialGuard)];
-    let guard = prepared.resources.actions.insert(guard);
-    let mut members = vec![];
-    for actor in [ActorId(0), TARGET] {
-        let owner = &mut prepared.actors[actor.index()];
-        owner.side = Side::Party;
-        owner.control = Auto;
-        let setup = &mut prepared.resources.actor_setup[actor.index()];
-        setup.special_guard = Some(guard);
-        let mut technique = tests::technique(guard, 34);
-        technique.player_range = [0.; 2];
-        technique.ai_range = [0.; 2];
-        technique.capabilities.target = TechniqueTarget::SelfTarget;
-        setup.techniques.push(technique);
-        members.push(counted_techniques(actor, &[34, 66], &[]));
-    }
-    prepared.actors[1].tp = 47;
-    prepared.actors[1].equipment.max_tp = 100;
-    prepared.resources.actor_setup[1]
-        .techniques
-        .push(casting_technique(CAST, 66));
-    let mut battle = prepared
-        .with_technique_learning_members(members)?
-        .finish()?;
-    let tp = battle.actors[2].tp;
-    let cost = battle.prepared.actions.entries[0].tp_cost;
-    battle.step(BattleInput {
-        actions: vec![action_request(2, LEARNED, 0), action_request(1, CAST, 2)],
-        ..Default::default()
-    })?;
-    battle.runtime[2].target = TARGET;
-    let mut resident = None;
-    let mut threatened = false;
-    for _ in 0..80 {
-        let frame = battle.idle().unwrap();
-        if let Some(action) = released(&frame, ActorId(2)) {
-            assert_eq!(battle.volleys[&action].target, TARGET);
-            assert!(resident.replace(action).is_none());
-            // Retargeting the caster leaves the released spell's target intact.
-            battle.runtime[2].target = ActorId(0);
+        let guard = crate::ActionDefinition::timeline(0, 0, [(0, crate::AttackEvent::SpecialGuard)]);
+        let guard = prepared.resources.actions.insert(guard);
+        let mut members = vec![];
+        for actor in [ActorId(0), TARGET] {
+            let owner = &mut prepared.actors[actor];
+            owner.side = Side::Party;
+            owner.control = Auto;
+            let setup = &mut prepared.resources.actor_setup[actor];
+            setup.special_guard = Some(guard);
+            let mut technique = tests::technique(guard, 34);
+            technique.player_range = [0.; 2];
+            technique.ai_range = [0.; 2];
+            technique.capabilities.target = TechniqueTarget::SelfTarget;
+            setup.techniques.push(technique);
+            members.push(counted_techniques(actor, &[34, 66], &[]));
         }
-        assert_eq!(battle.runtime[0].special_guard_pending, None);
-        if battle.runtime[1].special_guard_pending == Some(TechniqueId(34)) {
-            threatened = true;
-            break;
+        prepared.actors[1].tp = 47;
+        prepared.actors[1].equipment.max_tp = 100;
+        prepared.resources.actor_setup[1]
+            .techniques
+            .push(casting_technique(CAST, 66));
+        let mut battle = prepared
+            .with_technique_learning_members(members)?
+            .finish()?;
+        let tp = battle.actors[2].tp;
+        let cost = battle.prepared.actions.entries[0].tp_cost;
+        battle.step(BattleInput {
+            actions: vec![action_request(2, LEARNED, 0), action_request(1, CAST, 2)],
+            ..Default::default()
+        })?;
+        battle.runtime[2].target = TARGET;
+        let mut resident = None;
+        let mut threatened = false;
+        for _ in 0..80 {
+            let frame = battle.idle()?;
+            if let Some(action) = released(&frame, ActorId(2)) {
+                observe!(battle.volleys[&action].target => TARGET, resident.replace(action).is_none());
+                // Retargeting the caster leaves the released spell's target intact.
+                battle.runtime[2].target = ActorId(0);
+            }
+            assert_eq!(battle.runtime[0].special_guard_pending, None);
+            if battle.runtime[1].special_guard_pending == Some(TechniqueId(34)) {
+                threatened = true;
+                break;
+            }
         }
-    }
-    assert!(
-        resident.is_some() && threatened,
-        "resident={resident:?}, threatened={threatened}"
-    );
-    assert_eq!(battle.actors[2].tp, tp - cost);
-    assert!(
-        battle
-            .casting_remaining(TARGET)
-            .is_some_and(|left| left > 0)
-    );
-    battle.idle()?;
-    assert_eq!(battle.casting_remaining(TARGET), None);
-    assert_eq!(battle.actors[1].tp, 47);
-    assert_eq!(battle.activity(TARGET), Recovering);
-    Ok(())
+        assert!(
+            resident.is_some() && threatened,
+            "resident={resident:?}, threatened={threatened}"
+        );
+        observe!(
+            battle.actors[2].tp => tp - cost,
+            battle.casting_remaining(TARGET).is_some_and(|left| left > 0),
+        );
+        battle.idle()?;
+    } => [
+        battle.casting_remaining(TARGET) => None, battle.actors[1].tp => 47,
+        battle.activity(TARGET) => Recovering,
+    ];
 }

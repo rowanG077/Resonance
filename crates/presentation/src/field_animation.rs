@@ -5,8 +5,11 @@ mod camera_tests;
 mod continuity_tests;
 mod frame;
 mod prediction;
-use super::field_view::{ActorPart, Art, Part, State};
 use super::sparse_animation::affine::{Locals, Pose};
+use super::{
+    field_audit::{Applied, Request},
+    field_view::{ActorPart, Part, State},
+};
 use bevy::prelude::*;
 use frame::Frame;
 pub(super) use prediction::{prepare as prepare_prediction, present};
@@ -17,7 +20,6 @@ type ClipKey = (resonance_events::animation::AnimationSource, u32, u16, u32);
 
 #[derive(Component)]
 pub(super) struct Rig {
-    binding_key: std::sync::Arc<()>,
     /// At least one animated pose has been evaluated.
     pub(super) sampled: bool,
     bones: Vec<(Entity, Transform)>,
@@ -60,7 +62,7 @@ pub(super) fn bind(
             tick: start.tick,
             effect_tick: start.effect_tick,
         };
-        let weight = sample.wing_weight(start.animation.as_ref()).unwrap_or(1.);
+        let weight = sample.blend_weight(start.animation.as_ref(), false);
         let echo = sample
             .wings
             .and_then(|w| w.layer(part.pass, sample.effect_tick).echo);
@@ -81,58 +83,7 @@ struct SampledClip<'a> {
     animation: &'a resonance_events::Animation,
     motion: &'a resonance_content::animation::Motion,
     time: f32,
-    roots: &'a [String],
     echo_weight: Option<f32>,
-}
-
-/// Predictions retain the current echo when its slot changes in the next tick.
-/// All other clip timing and entrance rules are shared with committed sampling.
-fn sample_clips<'a>(
-    model: &'a crate::field_view::Part,
-    actor: &'a resonance_events::Actor,
-    part: &'a ActorPart,
-    world: &'a resonance_events::GameWorld,
-    echo: Option<&'a resonance_events::WingEcho>,
-) -> impl Iterator<Item = SampledClip<'a>> + 'a {
-    let sample = ActorSample {
-        part,
-        wings: actor.wings.as_ref(),
-        tick: world.tick,
-        effect_tick: world.effect_tick,
-    };
-    actor
-        .field_model_animation()
-        .into_iter()
-        .chain(actor.scenery_animations.values())
-        .filter_map(move |animation| sample.clip(model, animation, echo))
-}
-
-/// Use the same clip clock as the skeletal sampler. Visibility is discrete
-/// even while transforms blend between poses.
-pub(super) fn hidden_joints(
-    model: &Part,
-    actor: &resonance_events::Actor,
-    part: &ActorPart,
-    world: &resonance_events::GameWorld,
-) -> Vec<usize> {
-    let echo = actor
-        .wings
-        .as_ref()
-        .and_then(|w| w.layer(part.pass, world.effect_tick).echo);
-    let mut hidden = Vec::new();
-    for clip in sample_clips(model, actor, part, world, echo) {
-        for track in &clip.motion.tracks {
-            if track.hidden(clip.time) {
-                hidden.push(usize::from(track.bone));
-            } else if model.spec.reset_pose
-                && !hidden.is_empty()
-                && track.nodes.iter().any(|node| node.visibility.is_some())
-            {
-                hidden.retain(|&bone| bone != usize::from(track.bone));
-            }
-        }
-    }
-    hidden
 }
 
 #[derive(Clone, Copy)]
@@ -144,13 +95,18 @@ struct ActorSample<'a> {
 }
 
 impl<'a> ActorSample<'a> {
-    fn wing_weight(self, animation: Option<&Animation>) -> Option<f32> {
-        self.wings?
-            .entrance(
-                self.part.pass,
-                self.tick.saturating_sub(animation?.start_tick),
-            )
-            .map(|entrance| entrance.weight)
+    fn blend_weight(self, animation: Option<&Animation>, sampled: bool) -> f32 {
+        let Some(a) = animation else { return 1. };
+        if let Some(start) = self
+            .wings
+            .and_then(|w| w.entrance(self.part.pass, self.tick.saturating_sub(a.start_tick)))
+        {
+            start.weight
+        } else if sampled {
+            a.blend_weight(self.tick)
+        } else {
+            1.
+        }
     }
 
     fn clip(
@@ -198,7 +154,6 @@ impl<'a> ActorSample<'a> {
             } else {
                 time * resonance_content::animation::FRAME_HZ / resonance_content::ANIMATION_HZ
             },
-            roots: &spec.pose_chains,
             echo_weight,
         })
     }
@@ -210,26 +165,46 @@ pub(super) struct Sample {
     animated: bool,
 }
 
-/// Evaluate and blend in reusable storage, then publish each authored bone once.
-pub(super) fn sample(
-    state: State,
-    art: Res<Art>,
-    mut rigs: Query<(&ActorPart, &mut Rig)>,
-    mut nodes: Query<&mut Transform>,
-    mut affine: ResMut<Locals>,
-    mut applied: ResMut<super::field_audit::Applied>,
-    mut output: Local<Sample>,
-) {
-    let world = &state.get().events.world;
-    for (part, mut rig) in &mut rigs {
-        let actor = world.field_model_actor(part.actor).unwrap();
-        let model = &art.models[&part.resource][part.part];
-        let echo = actor
-            .wings
-            .as_ref()
-            .and_then(|w| w.layer(part.pass, world.effect_tick).echo);
-        let key = rig.sample_pose(part, model, actor, world, echo, &mut output, |clip| {
-            applied.ack(super::field_audit::Request::Animation {
+/// Evaluate each authored clip once for both the skeletal pose and the visible
+/// geometry of this pass. Scratch buffers are shared across the actor traversal.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct Sampling<'w, 's> {
+    rigs: Query<'w, 's, &'static mut Rig>,
+    nodes: Query<'w, 's, &'static mut Transform, Without<ActorPart>>,
+    affine: ResMut<'w, Locals>,
+    output: Local<'s, Sample>,
+    hidden: Local<'s, Vec<usize>>,
+    names: Query<'w, 's, &'static Name>,
+    pub(super) applied: ResMut<'w, Applied>,
+}
+impl Sampling<'_, '_> {
+    pub(super) fn commit(
+        &mut self,
+        (root, part): (Entity, &ActorPart),
+        model: &Part,
+        actor: &resonance_events::Actor,
+        world: &resonance_events::GameWorld,
+        echo: Option<&resonance_events::WingEcho>,
+        camera: Option<Quat>,
+    ) -> &[usize] {
+        let Ok(mut rig) = self.rigs.get_mut(root) else {
+            return &[];
+        };
+        self.hidden.clear();
+        let key = rig.sample_pose(part, model, actor, world, echo, &mut self.output, |clip| {
+            // Visibility is discrete even while transforms blend between poses.
+            for track in &clip.motion.tracks {
+                let index = usize::from(track.bone);
+                if track.hidden(clip.time) {
+                    self.hidden.push(index);
+                } else if model.spec.reset_pose
+                    && !self.hidden.is_empty()
+                    && track.nodes.iter().any(|node| node.visibility.is_some())
+                {
+                    self.hidden.retain(|&bone| bone != index);
+                }
+            }
+            self.applied.ack(Request::Animation {
                 actor: part.actor,
                 part: part.part,
                 resource: clip.animation.resource,
@@ -240,38 +215,81 @@ pub(super) fn sample(
             rig.start_blend();
             rig.clip = key;
         }
-        rig.presented.clone_from(&output.poses);
+        rig.presented.clone_from(&self.output.poses);
         // The first visible sample has no earlier pose to blend from.
         if !rig.sampled {
-            rig.from.clone_from(&output.poses);
+            rig.from.clone_from(&self.output.poses);
         }
-        rig.sampled |= output.animated;
-        for (&(entity, rest), pose) in rig.bones.iter().zip(&output.poses) {
+        rig.sampled |= self.output.animated;
+        // Apply the camera orientation before authored corrections. Camera-facing
+        // nodes can exist even on models without a bound animation skeleton.
+        rig.write_pose(&self.output, camera, &mut self.nodes, &mut self.affine);
+        if part.prepared && super::field_pose::has_relative_translation(actor) {
+            for &(entity, _) in &rig.bones {
+                self.affine.translation_boundary(entity);
+            }
+        }
+        for (&slot, adjustment) in &actor.appearance.bone_adjustments {
+            let request = Request::Bone(part.actor, part.part, slot);
+            if !part.prepared {
+                self.applied.loading(request);
+                continue;
+            }
+            let bone = match &adjustment.bone {
+                resonance_events::BoneTarget::Index(index) => rig.bone_at(*index),
+                resonance_events::BoneTarget::Name(name) => {
+                    rig.bone(name, &self.names).ok().flatten()
+                }
+            };
+            if let Some(bone) = bone
+                && let Ok(mut transform) = self.nodes.get_mut(bone)
+            {
+                let scale = rig.bind_scale(bone).expect("resolved rig bone");
+                super::field_pose::adjust_bone(
+                    bone,
+                    &mut transform,
+                    &mut self.affine,
+                    adjustment,
+                    scale,
+                    world.tick,
+                );
+                self.applied.ack(request);
+            }
+        }
+        &self.hidden
+    }
+}
+
+impl Rig {
+    fn write_pose(
+        &self,
+        sample: &Sample,
+        camera: Option<Quat>,
+        nodes: &mut Query<&mut Transform, Without<ActorPart>>,
+        affine: &mut Locals,
+    ) {
+        for (&(entity, rest), pose) in self.bones.iter().zip(&sample.poses) {
             if let Ok(mut transform) = nodes.get_mut(entity) {
-                // Affine keys retain the authored TRS fallback for absolute
-                // script setters; a previous rendered pose must not supply it.
+                // Absolute script setters require the authored TRS fallback,
+                // independent of the previous rendered pose.
                 let mut local = rest;
                 affine.set(entity, &mut local, pose.pose);
                 transform.set_if_neq(local);
             }
         }
+        if let Some(rotation) = camera {
+            for &entity in &self.camera_facing {
+                if let Ok(mut transform) = nodes.get_mut(entity) {
+                    affine.face_camera(entity, &mut transform, rotation);
+                }
+            }
+        }
     }
-}
 
-impl Rig {
     fn from_scene(model: &crate::model_asset::Instance, count: usize) -> anyhow::Result<Self> {
         let mut rig = Self::new(model.binding(count)?.0);
         rig.camera_facing = model.facing();
         Ok(rig)
-    }
-
-    /// Identity of the skeleton binding, independent of sampled animation.
-    pub(super) fn binding_key(&self) -> &std::sync::Arc<()> {
-        &self.binding_key
-    }
-
-    pub(super) fn bones(&self) -> &[(Entity, Transform)] {
-        &self.bones
     }
 
     pub(super) fn bind_scale(&self, entity: Entity) -> Option<Vec3> {
@@ -293,7 +311,6 @@ impl Rig {
             .map(|&(_, transform)| Frame::sample(transform.into(), 0))
             .collect();
         Self {
-            binding_key: Default::default(),
             sampled: false,
             bones,
             camera_facing: Vec::new(),
@@ -324,7 +341,7 @@ impl Rig {
     fn sample_pose(
         &self,
         part: &ActorPart,
-        model: &crate::field_view::Part,
+        model: &Part,
         actor: &resonance_events::Actor,
         world: &resonance_events::GameWorld,
         echo: Option<&resonance_events::WingEcho>,
@@ -339,8 +356,20 @@ impl Rig {
         } else {
             &self.presented
         };
-        let weight = self.blend_weight(actor, part.pass, world.tick);
-        let clips = sample_clips(model, actor, part, world, echo).inspect(sampled);
+        let sample = ActorSample {
+            part,
+            wings: actor.wings.as_ref(),
+            tick: world.tick,
+            effect_tick: world.effect_tick,
+        };
+        let primary = actor.field_model_animation();
+        let weight = sample.blend_weight(primary, self.sampled);
+        // Predictions retain the current echo when the slot shifts.
+        let clips = primary
+            .into_iter()
+            .chain(actor.scenery_animations.values())
+            .filter_map(|animation| sample.clip(model, animation, echo))
+            .inspect(sampled);
         self.sample_layers(clips, model.spec.reset_pose, source, weight, output);
         key
     }
@@ -416,42 +445,6 @@ impl Rig {
             pose
         }
     }
-
-    fn blend_weight(&self, actor: &resonance_events::Actor, pass: u8, tick: u32) -> f32 {
-        let Some(animation) = actor.field_model_animation() else {
-            return 1.;
-        };
-        if let Some(entrance) = actor
-            .wings
-            .as_ref()
-            .and_then(|w| w.entrance(pass, tick.saturating_sub(animation.start_tick)))
-        {
-            entrance.weight
-        } else if self.sampled {
-            animation.blend_weight(tick)
-        } else {
-            1.
-        }
-    }
-}
-
-pub(super) fn face_camera(
-    state: State,
-    rigs: Query<&Rig>,
-    mut nodes: Query<&mut Transform>,
-    mut affine: ResMut<Locals>,
-) {
-    let Some(camera) = &state.get().events.world.field_camera else {
-        return;
-    };
-    let rotation = super::field_view::camera_transform(camera).rotation;
-    for rig in &rigs {
-        for &entity in &rig.camera_facing {
-            if let Ok(mut transform) = nodes.get_mut(entity) {
-                affine.face_camera(entity, &mut transform, rotation);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -486,9 +479,22 @@ mod tests {
         let mut animation = resonance_events::Animation::new(1, 0, 60, 10);
         animation.blend_ticks = 9;
         actor.animation = Some(animation);
-        assert_eq!(rig.blend_weight(&actor, 0, 10), 1.);
+        let part = ActorPart::new(0, &actor, 0, 0, vec![]);
+        let sample = ActorSample {
+            part: &part,
+            wings: None,
+            tick: 10,
+            effect_tick: 0,
+        };
+        assert_eq!(
+            sample.blend_weight(actor.field_model_animation(), rig.sampled),
+            1.
+        );
         rig.sampled = true;
-        assert_eq!(rig.blend_weight(&actor, 0, 10), 0.);
+        assert_eq!(
+            sample.blend_weight(actor.field_model_animation(), rig.sampled),
+            0.
+        );
     }
 
     #[test]

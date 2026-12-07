@@ -34,15 +34,19 @@ fn crimson_devastation_prepares_the_current_axe_and_inventory_variants() -> Resu
                 .core
                 .models()
                 .context("missing prepared party models")?
-                .equipment_for_items(owner, [Some(fixture.menus.item_ui_handle(item)?), None]);
+                .equipment_for_items(
+                    owner,
+                    [Some(fixture.session.rules.item_ui_handle(item)?), None],
+                );
             assert!(!weapons.is_empty(), "axe {item} was not prepared");
         }
         assert!(
             prepared
-                .effect_banks
+                .programs
+                .banks
                 .iter()
                 .any(|bank| bank.member(1).is_some_and(|member| member
-                    .particles
+                    .particles()
                     .values()
                     .filter(|particle| particle.model.is_some_and(|binding| binding.slot == 14))
                     .count()

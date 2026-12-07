@@ -10,8 +10,8 @@ use bevy::{
     prelude::*,
 };
 use resonance_battle::{
-    Activity, Actor, ActorFrame, ActorId, BattleFrame, Cue, EffectAppearance, EffectRequest,
-    Effects, EquipmentAttributes, Side,
+    Actor, ActorId, BattleFrame, Cue, EffectAppearance, EffectRequest, Effects,
+    EquipmentAttributes, Side,
 };
 use resonance_content::{
     action::{Effect, EffectRef},
@@ -87,11 +87,13 @@ impl Source {
             effects::Effects::load_with(vec![render], None, diagnostics, |page| image(&page.path))?;
         let toon = if lit { image(TOON_RAMP)? } else { default() };
         for model in templates {
-            let RenderInstances::Particles(offsets) = model.instances else {
-                anyhow::bail!("effect preview requires particle models");
-            };
-            let mut parts = Vec::new();
-            for spec in model.parts {
+            if let RenderInstances::Particles(offsets) = &model.instances {
+                ensure!(
+                    model.parts.len() == offsets.len(),
+                    "particle layer bone mappings differ"
+                );
+            }
+            draws.models.load(model, |spec| {
                 let path = format!("{}/{}", self.revision, spec.scene.mesh);
                 self.meshes
                     .root
@@ -101,17 +103,13 @@ impl Source {
                     .scene
                     .textures
                     .iter()
-                    .map(|p| image(p))
+                    .map(|p| image(p).map(Some))
                     .collect::<Result<_>>()?;
-                parts.push(PartSource {
+                Ok(Some(PartSource {
                     spec: spec.into(),
-                    gltf,
-                    textures,
-                });
-            }
-            draws
-                .models
-                .load(model.resource, parts, offsets, model.suppressed_nodes)?;
+                    files: crate::model_asset::Source { gltf, textures },
+                }))
+            })?;
         }
         let state = Actor::new(
             Side::Party,
@@ -120,17 +118,7 @@ impl Source {
         );
         let actor = ActorId::from_index(0)?;
         let frame = BattleFrame {
-            actors: vec![ActorFrame {
-                effect_center: state.effect_origin(),
-                state,
-                activity: Activity::Idle,
-                paralysis_recoil: false,
-                normal_landing_attack: false,
-                cast_releasing: false,
-                cast_target: None,
-                stun_remaining: 0,
-                stun_struggling: false,
-            }],
+            actors: vec![crate::battle::idle_actor(state)],
             ..default()
         };
         Ok(Stage {

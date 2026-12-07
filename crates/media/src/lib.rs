@@ -14,12 +14,11 @@ use resonance_content::{
     movie,
 };
 use std::{
-    collections::VecDeque,
     fs::File,
     io::Seek,
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
@@ -84,12 +83,8 @@ impl Format {
 
 // Both tracks deliver prepared frames first, then drain the bounded worker
 // queue. Only the worker completion event retires a queue.
-struct Pending<T> {
-    prepared: VecDeque<T>,
-    receiver: Option<Receiver<DecodeResult<T>>>,
-}
 struct Track<T> {
-    pending: Mutex<Pending<T>>,
+    receiver: Mutex<Option<Receiver<DecodeResult<T>>>>,
     cancelled: Arc<AtomicBool>,
 }
 impl<T: Send + Sync + 'static> Track<T> {
@@ -108,10 +103,7 @@ impl<T: Send + Sync + 'static> Track<T> {
             }
         })?;
         Ok(Self {
-            pending: Mutex::new(Pending {
-                prepared: VecDeque::new(),
-                receiver: Some(receiver),
-            }),
+            receiver: Mutex::new(Some(receiver)),
             cancelled,
         })
     }
@@ -134,24 +126,21 @@ impl<T: Send + Sync + 'static> Track<T> {
         })
     }
 
-    fn queue(&self) -> MutexGuard<'_, Pending<T>> {
-        self.pending.lock().expect("movie receiver poisoned")
-    }
     fn complete(&self) -> bool {
-        self.queue().receiver.is_none()
+        self.receiver
+            .lock()
+            .expect("movie receiver poisoned")
+            .is_none()
     }
     fn try_next(&self) -> Result<Option<T>> {
-        let mut pending = self.queue();
-        if let Some(frame) = pending.prepared.pop_front() {
-            return Ok(Some(frame));
-        }
-        let Some(queue) = &pending.receiver else {
+        let mut pending = self.receiver.lock().expect("movie receiver poisoned");
+        let Some(queue) = &*pending else {
             return Ok(None);
         };
         match queue.try_recv() {
             Ok(Ok(Some(frame))) => Ok(Some(frame)),
             Ok(Ok(None)) => {
-                pending.receiver.take();
+                pending.take();
                 Ok(None)
             }
             Ok(Err(error)) => Err(anyhow::Error::msg(error)),
@@ -172,7 +161,7 @@ impl<T> Drop for Track<T> {
 /// Independent local-file workers with bounded queues keep video backpressure
 /// from holding up audio. Dropping a track cancels it without waiting for I/O.
 pub struct MovieDecoder {
-    video: VideoStream,
+    pub video: VideoStream,
     audio: Track<AudioChunk>,
     format: Format,
     source: StreamReader,
@@ -241,14 +230,8 @@ impl MovieDecoder {
         decoder::timestamps(self.source.clone(), self.format.frame_rate)
     }
 
-    pub fn try_video(&self) -> Result<Option<VideoFrame>> {
-        self.video.track.try_next()
-    }
     pub fn try_audio(&self) -> Result<Option<AudioChunk>> {
         self.audio.try_next()
-    }
-    pub fn video_complete(&self) -> bool {
-        self.video.video_complete()
     }
     pub fn audio_complete(&self) -> bool {
         self.audio.complete()
@@ -256,13 +239,13 @@ impl MovieDecoder {
     /// Drain either track for file-only inspection. Track order is preserved;
     /// the independent workers do not impose cross-track timestamp ordering.
     pub fn try_next(&self) -> Result<Option<MovieEvent>> {
-        if let Some(frame) = self.try_video()? {
+        if let Some(frame) = self.video.try_video()? {
             return Ok(Some(MovieEvent::Video(frame)));
         }
         if let Some(chunk) = self.try_audio()? {
             return Ok(Some(MovieEvent::Audio(chunk)));
         }
-        Ok((self.video_complete() && self.audio_complete()).then_some(MovieEvent::End))
+        Ok((self.video.video_complete() && self.audio_complete()).then_some(MovieEvent::End))
     }
 }
 

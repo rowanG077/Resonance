@@ -92,37 +92,30 @@ impl FieldEnvironment {
         }
         if let Some(wind) = &self.wind {
             wind.gate.validate()?;
-            ensure!(
-                wind.count > 0 && wind.first.iter().chain(&wind.step).all(|v| v.is_finite()),
-                "invalid field wind"
+            requirements!("invalid field wind" =>
+                wind.count > 0, wind.first.iter().chain(&wind.step).all(|v| v.is_finite())
             );
         }
         if let Some(haze) = &self.heat_haze {
             haze.gate.validate()?;
             haze.sprite.validate()?;
-            ensure!(
-                haze.scroll_per_tick.is_finite()
-                    && haze.rotation_degrees.is_finite()
-                    && haze.scale.is_finite()
-                    && haze.scale > 0.,
-                "invalid field heat haze"
+            requirements!("invalid field heat haze" =>
+                haze.scroll_per_tick.is_finite(), haze.rotation_degrees.is_finite(),
+                haze.scale.is_finite(), haze.scale > 0.
             );
         }
         if let Some(lights) = &self.lights {
             lights.gate.validate()?;
             lights.target.validate()?;
-            ensure!(
-                !lights.lights.is_empty()
-                    && lights.lights.len() <= 2
-                    && lights.attenuation.iter().all(|v| v.is_finite() && *v >= 0.)
-                    && lights.attenuation.iter().any(|v| *v > 0.),
-                "invalid scenery lighting"
+            requirements!("invalid scenery lighting" =>
+                !lights.lights.is_empty(), lights.lights.len() <= 2,
+                lights.attenuation.iter().all(|v| v.is_finite() && *v >= 0.),
+                lights.attenuation.iter().any(|v| *v > 0.)
             );
             for light in &lights.lights {
                 light.actor.validate()?;
-                ensure!(
-                    light.height.is_finite() && light.intensity.is_finite() && light.intensity > 0.,
-                    "invalid scenery light"
+                requirements!("invalid scenery light" =>
+                    light.height.is_finite(), light.intensity.is_finite(), light.intensity > 0.
                 );
             }
         }

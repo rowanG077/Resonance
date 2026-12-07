@@ -39,94 +39,39 @@ pub const NUMBER_COLORS: &[&str] = &[
 ];
 pub const BARS: &[&str] = &["hp", "tp", "shadow"];
 
-pub fn roles(group: Sprite) -> Vec<String> {
-    let names = match group {
-        Sprite::Buttons => &crate::input_prompts::BUTTON_SPRITES,
-        Sprite::Portraits | Sprite::PetrifiedPortraits | Sprite::StrategyCharacters => {
-            ui_art::characters::NAMES
+impl Sprite {
+    /// Cell order is the same in the authored atlas, the renderer and menu scripts.
+    /// Items and recipes supply their own rectangles through their catalogues.
+    pub fn cell_count(self) -> usize {
+        match self {
+            Self::Buttons => crate::input_prompts::FIELD_GLYPHS,
+            Self::Portraits | Self::PetrifiedPortraits | Self::StrategyCharacters => {
+                crate::characters::NATIVE_PARTY_NAMES.len()
+            }
+            Self::Elements | Self::EquipmentMarkers => 8,
+            Self::ItemTabs | Self::CasinoLabels => 9,
+            Self::TechRanks | Self::CookingStars => 2,
+            Self::ConditionIcons => 14,
+            Self::Technique => 13,
+            Self::WorldHud => 7,
+            Self::Items => 49,
+            Self::Leader | Self::Numbers => 1,
+            Self::ItemImages | Self::Recipes => 0,
+            Self::Blackjack => casino::RANK + 13,
+            Self::Slots => casino::BUTTON_WELL + 1,
+            Self::CasinoPortraits => casino::FEATHER + 2,
         }
-        Sprite::Elements => &ui_art::scan::NAMES[1..9],
-        Sprite::ItemTabs => &[
-            "all",
-            "consumables",
-            "weapons",
-            "body",
-            "head",
-            "arms",
-            "accessories",
-            "ingredients",
-            "key_items",
-        ],
-        Sprite::TechRanks => &["intermediate", "advanced"],
-        Sprite::CookingStars => &["earned", "available"],
-        Sprite::ConditionIcons => &[
-            "poison_1",
-            "poison_2",
-            "poison_3",
-            "poison_4",
-            "unassigned_4",
-            "unassigned_5",
-            "unassigned_6",
-            "unassigned_7",
-            "paralysis_left_1",
-            "paralysis_right_1",
-            "paralysis_left_2",
-            "paralysis_right_2",
-            "curse",
-            "curse_glow",
-        ],
-        Sprite::EquipmentMarkers => &[
-            "improvement_1",
-            "improvement_2",
-            "improvement_3",
-            "reduction_1",
-            "reduction_2",
-            "reduction_3",
-            "unchanged",
-            "equipped",
-        ],
-        Sprite::Technique => &[
-            "center",
-            "right_active",
-            "left_inactive",
-            "right_inactive",
-            "left_active",
-            "right_low",
-            "right_medium",
-            "right_high",
-            "right_empty",
-            "left_low",
-            "left_medium",
-            "left_high",
-            "left_empty",
-        ],
-        Sprite::WorldHud => &[
-            "map_frame",
-            "compass_center",
-            "compass_direction",
-            "north",
-            "east",
-            "west",
-            "south",
-        ],
-        Sprite::Items => {
-            return (1u8..=49)
-                .map(|id| {
-                    if id == 49 {
-                        return "greens".into();
-                    }
-                    crate::items::Category::try_from(id)
-                        .map(String::from)
-                        .unwrap_or_else(|_| format!("unassigned_{id}"))
-                })
-                .collect();
-        }
-        Sprite::Leader | Sprite::Numbers | Sprite::ItemImages | Sprite::Recipes => &[],
-        Sprite::Blackjack | Sprite::Slots | Sprite::CasinoPortraits | Sprite::CasinoLabels => {
-            return casino::roles(group);
-        }
-    };
-    names.iter().map(|name| (*name).into()).collect()
+    }
+
+    pub fn check_cells(self, cells: &[[u32; 4]]) -> Result<()> {
+        ensure!(
+            cells.len() == self.cell_count(),
+            "sprite group {self:?} needs {} cells, got {}",
+            self.cell_count(),
+            cells.len()
+        );
+        Ok(())
+    }
 }
 
 #[symphonia_script::asset]
@@ -161,18 +106,10 @@ struct Source {
     names: Value,
 }
 
-/// One atlas rectangle or a set of named sprites whose slots depend on the group.
-#[symphonia_script::asset]
-#[serde(untagged)]
-pub enum Rectangles {
-    Single([u32; 4]),
-    Named(BTreeMap<String, [u32; 4]>),
-}
-
 #[symphonia_script::asset(sparse(item_category_size, bar_colors, names), Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct SpriteDocument {
-    pub rects: BTreeMap<Sprite, Rectangles>,
+    pub rects: BTreeMap<Sprite, Vec<[u32; 4]>>,
     pub item_category_size: Option<[u32; 2]>,
     pub number_colors: BTreeMap<String, Gradient>,
     pub bar_colors: BTreeMap<String, [[u8; 4]; 4]>,
@@ -181,17 +118,13 @@ pub struct SpriteDocument {
 
 impl SpriteDocument {
     pub(super) fn tolerant(value: Value, diagnostics: &Diagnostics) -> Result<Self> {
-        let source: Source = decode_art_group(value, diagnostics, "menu sprite groups")?;
+        let source: Source = diagnostics.section("menu sprite groups", value)?;
         Ok(Self {
-            rects: decode_art_rows(source.rects, diagnostics, "menu sprites")?,
+            rects: diagnostics.art_rows("menu sprites", source.rects)?,
             item_category_size: source.item_category_size,
-            number_colors: decode_art_rows(
-                source.number_colors,
-                diagnostics,
-                "menu number colors",
-            )?,
-            bar_colors: decode_art_group(source.bar_colors, diagnostics, "menu bar colors")?,
-            names: decode_art_group(source.names, diagnostics, "menu party names")?,
+            number_colors: diagnostics.art_rows("menu number colors", source.number_colors)?,
+            bar_colors: diagnostics.section("menu bar colors", source.bar_colors)?,
+            names: diagnostics.section("menu party names", source.names)?,
         })
     }
 
@@ -202,32 +135,17 @@ impl SpriteDocument {
     ) -> Result<MenuSprites> {
         let mut result = MenuSprites::default();
         if let Some(size) = self.item_category_size {
-            ensure!(
-                size.iter().all(|n| (1..=4096).contains(n)),
-                "invalid item category icon size"
+            requirements!("invalid item category icon size" =>
+                size.iter().all(|n| (1..=4096).contains(n))
             );
             result.item_category_size = Some(size);
         }
-        for (group, rows) in self.rects {
-            let decoded = (|| -> Result<_> {
-                if matches!(group, Sprite::Leader | Sprite::Numbers) {
-                    let Rectangles::Single(rect) = rows else {
-                        anyhow::bail!("expected one menu sprite rectangle");
-                    };
-                    return Ok(vec![rect]);
-                }
-                let Rectangles::Named(mut rows) = rows else {
-                    anyhow::bail!("expected named menu sprite roles");
-                };
-                let values = roles(group)
-                    .into_iter()
-                    .map(|role| rows.remove(&role).unwrap_or_default())
-                    .collect();
-                ensure!(rows.is_empty(), "unknown menu sprite role");
-                Ok(values)
-            })();
-            if let Some(values) = diagnostics.attempt("menu sprite group", decoded)? {
-                result.rects.insert(group, values);
+        for (group, cells) in self.rects {
+            if diagnostics
+                .attempt("menu sprite group", group.check_cells(&cells))?
+                .is_some()
+            {
+                result.rects.insert(group, cells);
             }
         }
         result.number_colors = palette.iter().map(|color| [*color; 2]).collect();
@@ -251,12 +169,11 @@ impl SpriteDocument {
                 .unwrap_or_default();
         }
         result.name_overrides = self.names;
-        ensure!(
+        requirements!("unknown menu character name" =>
             result
                 .name_overrides
                 .keys()
-                .all(|name| crate::characters::Key::new(name).is_ok()),
-            "unknown menu character name"
+                .all(|name| crate::characters::Key::new(name).is_ok())
         );
         Ok(result)
     }

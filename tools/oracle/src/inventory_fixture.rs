@@ -1,5 +1,6 @@
 //! Controlled menu-test inventory, separate from unmodified story fixtures.
 use super::*;
+use resonance_content::requirements;
 use resonance_content::{
     arte::document::Entry as Technique,
     characters::Entry as Character,
@@ -49,12 +50,46 @@ pub(super) fn conditions(member: &Member) -> u32 {
         | (u32::from(ailments.curse) * 0x200)
         | (u32::from(member.hp == 0) * 0x8000_0000)
 }
+
+// The frame observer and the checkpoint editor both decode the same source
+// record. Let each provide its own independently pinned key resolver.
+pub(super) fn recipes<K: Ord>(
+    bits: u32,
+    active: u8,
+    resolve: impl Fn(u32) -> Result<K>,
+) -> Result<(BTreeSet<K>, Option<K>)> {
+    let knows = |id: u32| id < 32 && bits & (1 << id) != 0;
+    let selected = knows(active.into())
+        .then(|| resolve(active.into()))
+        .transpose()?;
+    let known = (0..32)
+        .filter(|&id| knows(id))
+        .map(resolve)
+        .collect::<Result<_>>()?;
+    Ok((known, selected))
+}
+
+pub(super) fn learning(record: &[u8]) -> Result<&[u8]> {
+    let count = usize::from(record[0]);
+    ensure!(count <= 40, "invalid original learning count");
+    Ok(&record[1..=count])
+}
+
+pub(super) fn learned<K: Ord>(
+    ids: &[u8],
+    mask: u64,
+    resolve: impl Fn(u32) -> Result<K>,
+) -> Result<BTreeSet<K>> {
+    ids.iter()
+        .enumerate()
+        .filter(|(slot, _)| mask & (1 << slot) != 0)
+        .map(|(_, &id)| resolve(id.into()))
+        .collect()
+}
+
 fn set_conditions(member: &mut Member, bits: u32) -> Result<()> {
     use resonance_events::party::{Ailments, Poison};
-    ensure!(
-        bits & !0x8000_03e0 == 0,
-        "unsupported original persistent condition bits"
-    );
+    requirements!("unsupported original persistent condition bits" => bits & !0x8000_03e0 == 0);
     member.ailments = Ailments {
         poison: match (bits & 0x20 != 0, bits & 0x40 != 0) {
             (false, false) => Poison::None,
@@ -197,18 +232,14 @@ impl Changes {
         let preferences = &mut party.settings.preferences;
         if let Some(volume) = self.voice_volume {
             let saved = &mut ram[0x194];
-            ensure!(
-                preferences.volumes.voice == *saved,
-                "starting voice volumes differ"
-            );
+            requirements!("starting voice volumes differ" => preferences.volumes.voice == *saved);
             *saved = volume;
             preferences.volumes.voice = volume;
         }
         if self.window_style.is_some() || self.window_background.is_some() {
             let style = &mut ram[0x197];
-            ensure!(
-                (*style >> 4) & 3 == preferences.window && *style & 15 == preferences.background,
-                "starting window preferences differ"
+            requirements!("starting window preferences differ" =>
+                (*style >> 4) & 3 == preferences.window, *style & 15 == preferences.background
             );
             preferences.window = self.window_style.unwrap_or(preferences.window);
             preferences.background = self.window_background.unwrap_or(preferences.background);
@@ -217,37 +248,21 @@ impl Changes {
         if self.learn_recipe.is_empty() {
             return Ok(());
         }
-        let recipes = library.document::<NativeBindings<Recipe>>("bindings/recipes.jsonc")?;
+        let bindings = library.document::<NativeBindings<Recipe>>("bindings/recipes.jsonc")?;
         let mut bits = word(ram, 0x1e18)?;
-        let known = (0..32u8)
-            .filter(|id| bits & (1 << id) != 0)
-            .map(|id| recipes.target(id.into()).cloned())
-            .collect::<Result<BTreeSet<_>>>()?;
-        let selected = |bits: u32| -> Result<_> {
-            let id = ram[0x1e1d];
-            if id < 32 && bits & (1 << id) != 0 {
-                Ok(Some(recipes.target(id.into())?.clone()))
-            } else {
-                Ok(None)
-            }
-        };
-        ensure!(
-            party.cooking.known == known
-                && party.cooking.recipe == selected(bits)?
-                && party.cooking.chef
-                    == library.native_key::<Character>(u32::from(ram[0x1e1e]) + 1)?
-                && party.cooking.full == (ram[0x1e1c] != 0),
-            "starting cooking progress differs"
+        let progress = |bits| recipes(bits, ram[0x1e1d], |id| bindings.target(id).cloned());
+        let (known, selected) = progress(bits)?;
+        requirements!("starting cooking progress differs" =>
+            party.cooking.known == known, party.cooking.recipe == selected,
+            party.cooking.chef
+                == library.native_key::<Character>(u32::from(ram[0x1e1e]) + 1)?,
+            party.cooking.full == (ram[0x1e1c] != 0)
         );
         for &id in &self.learn_recipe {
             ensure!(id < 32, "invalid original recipe selector");
-            party
-                .cooking
-                .known
-                .insert(recipes.target(id.into())?.clone());
             bits |= 1 << id;
         }
-        party.cooking.recipe = selected(bits)?;
+        (party.cooking.known, party.cooking.recipe) = progress(bits)?;
         ram[0x1e18..0x1e1c].copy_from_slice(&bits.to_be_bytes());
         Ok(())
     }
@@ -266,16 +281,13 @@ impl Changes {
 
             let half =
                 |offset| u32::from(u16::from_be_bytes([ram[at + offset], ram[at + offset + 1]]));
-            ensure!(
-                u32::from(member.hp) == half(0x12)
-                    && u32::from(member.tp) == half(0x14)
-                    && conditions(member) == word(ram, at + 0x1c)?,
-                "starting member vitals differ"
-            );
-            ensure!(
-                hp <= half(0x36) && tp <= half(0x38) && (hp == 0) == (bits & 0x8000_0000 != 0),
-                "invalid fixture vitals"
-            );
+            requirements! {
+                "starting member vitals differ" =>
+                    u32::from(member.hp) == half(0x12), u32::from(member.tp) == half(0x14),
+                    conditions(member) == word(ram, at + 0x1c)?;
+                "invalid fixture vitals" =>
+                    hp <= half(0x36), tp <= half(0x38), (hp == 0) == (bits & 0x8000_0000 != 0);
+            }
             set_conditions(member, bits)?;
             member.hp = hp as u16;
             member.tp = tp as u16;
@@ -299,15 +311,14 @@ impl Changes {
                     library.native_key::<Character>(id.into())
                 })
                 .collect::<Result<Vec<_>>>()?;
-            ensure!(
-                old == party.formation
-                    && next.len() <= source_order.len()
-                    && next.iter().collect::<BTreeSet<_>>().len() == next.len()
-                    && party
-                        .field_leader
-                        .as_ref()
-                        .is_some_and(|leader| next.contains(leader)),
-                "starting formation differs or fixture omits leader"
+            requirements!("starting formation differs or fixture omits leader" =>
+                old == party.formation,
+                next.len() <= source_order.len(),
+                next.iter().collect::<BTreeSet<_>>().len() == next.len(),
+                party
+                    .field_leader
+                    .as_ref()
+                    .is_some_and(|leader| next.contains(leader))
             );
             source_order.fill(0);
             source_order[..self.formation.len()].copy_from_slice(&self.formation);
@@ -342,13 +353,11 @@ impl Changes {
             ensure!(character < 9, "invalid original character");
             let member = member(library, party, character)?;
             let source = &ram[0x202dc8 + character * 0x29..0x202dc8 + (character + 1) * 0x29];
-            ensure!(
-                usize::from(source[0]) <= 40,
-                "invalid original learning table"
-            );
-            let allowed = source[1..=usize::from(source[0])]
+            let ids = learning(source)?;
+            let key = |id| bindings.target(id).cloned();
+            let allowed = ids
                 .iter()
-                .map(|&id| Ok((u16::from(id), bindings.target(id.into())?.clone())))
+                .map(|&id| key(id.into()))
                 .collect::<Result<Vec<_>>>()?;
             let current = session_rules
                 .characters
@@ -360,40 +369,32 @@ impl Changes {
                     bindings
                         .iter()
                         .any(|(id, target)| (1..253).contains(&id) && target == *key)
-                })
-                .collect::<Vec<_>>();
-            ensure!(
-                current == allowed.iter().map(|(_, key)| key).collect::<Vec<_>>(),
-                "current learning order differs from original table"
+                });
+            requirements!("current learning order differs from original table" =>
+                current.eq(&allowed)
             );
-            let slot = allowed
+            let slot = ids
                 .iter()
-                .position(|(id, _)| *id == technique)
+                .position(|&id| u16::from(id) == technique)
                 .context("technique has no original learned slot for character")?;
             let at = session + 0x2b8 + character * 0x118 + 0x70;
             let bits = u64::from_be_bytes(ram[at..at + 8].try_into()?);
             let enabled = u64::from_be_bytes(ram[at + 8..at + 16].try_into()?);
 
-            let observed = allowed
-                .iter()
-                .enumerate()
-                .filter(|(slot, _)| bits & (1 << slot) != 0)
-                .map(|(_, (_, key))| key.clone())
-                .collect::<BTreeSet<_>>();
-            ensure!(
-                observed == member.techniques
-                    && allowed.iter().enumerate().all(|(slot, (_, key))| !member
-                        .techniques
-                        .contains(key)
-                        || (enabled & (1 << slot) == 0)
-                            == member.disabled_techniques.contains(key)),
-                "starting learned techniques or AI flags differ"
+            let observed = learned(ids, bits, key)?;
+            requirements!("starting learned techniques or AI flags differ" =>
+                observed == member.techniques,
+                allowed.iter().enumerate().all(|(slot, key)| !member
+                    .techniques
+                    .contains(key)
+                    || (enabled & (1 << slot) == 0)
+                        == member.disabled_techniques.contains(key))
             );
             ram[at..at + 8].copy_from_slice(&(bits | (1 << slot)).to_be_bytes());
-            if !member.disabled_techniques.contains(&allowed[slot].1) {
+            if !member.disabled_techniques.contains(&allowed[slot]) {
                 ram[at + 8..at + 16].copy_from_slice(&(enabled | (1 << slot)).to_be_bytes());
             }
-            member.techniques.insert(allowed[slot].1.clone());
+            member.techniques.insert(allowed[slot].clone());
         }
         Ok(())
     }
@@ -405,16 +406,12 @@ impl Changes {
         library: &Library,
         session_rules: &SessionData,
     ) -> Result<()> {
-        let menu_rules = session_rules
-            .rules
-            .as_ref()
-            .context("missing session menu rules")?;
+        let menu_rules = &session_rules.rules;
         let item_bindings = library.document::<NativeBindings<Item>>("bindings/items.jsonc")?;
-        ensure!(
+        requirements!("invalid original granted item" =>
             self.grant_item
                 .iter()
-                .all(|id| (1..528).contains(id) && item_bindings.find(u32::from(*id)).is_some()),
-            "invalid original granted item"
+                .all(|id| (1..528).contains(id) && item_bindings.find(u32::from(*id)).is_some())
         );
         let item_key = |id: u16| item_bindings.target(u32::from(id)).cloned();
         let source_inventory = (1..528u16)
@@ -439,18 +436,16 @@ impl Changes {
             .copied()
             .map(item_key)
             .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            source_inventory == party.items
-                && source_found == party.found_items
-                && source_recent == party.recent_items,
-            "starting inventories/discoveries/recent items differ"
+        requirements!("starting inventories/discoveries/recent items differ" =>
+            source_inventory == party.items,
+            source_found == party.found_items,
+            source_recent == party.recent_items
         );
         let mut changed = BTreeSet::new();
         let counts = self.item_count.iter().map(|tag| {
             let (id, count): (u16, u8) = pair(tag, "expected ID:COUNT")?;
-            ensure!(
-                (1..528).contains(&id) && changed.insert(id),
-                "invalid or duplicate original item selector"
+            requirements!("invalid or duplicate original item selector" =>
+                (1..528).contains(&id), changed.insert(id)
             );
             Ok((id, Some(count)))
         });
@@ -462,9 +457,8 @@ impl Changes {
             let quantity = match count {
                 None => previous.unwrap_or(1),
                 Some(count) => {
-                    ensure!(
-                        count <= session_rules.items[&key].stack_limit,
-                        "item quantity exceeds current stack limit"
+                    requirements!("item quantity exceeds current stack limit" =>
+                        count <= menu_rules.items[&key].stack_limit()
                     );
                     count
                 }
@@ -536,11 +530,10 @@ impl Changes {
         } else {
             Some(locations.target(raw_location.into())?.clone())
         };
-        ensure!(
-            party.travel.current_location == current_location
-                && party.travel.visited_locations == observed_locations
-                && party.travel.visited_shops == observed_shops,
-            "starting travel histories differ"
+        requirements!("starting travel histories differ" =>
+            party.travel.current_location == current_location,
+            party.travel.visited_locations == observed_locations,
+            party.travel.visited_shops == observed_shops
         );
         let observed_travel = json!({"current_location":current_location,"visited_locations":observed_locations,"visited_shops":observed_shops});
         for &id in &self.visit_location {
@@ -548,9 +541,8 @@ impl Changes {
             let location = library.catalogue::<Landmark>()?.get(key)?;
             let physical = if matches!(id, 43 | 44) { 7 } else { id }; // Original native visit-bit alias.
             let selected = location.visit_alias.as_ref().unwrap_or(key);
-            ensure!(
-                selected == locations.target(physical.into())?,
-                "location alias has no matching original visit bit"
+            requirements!("location alias has no matching original visit bit" =>
+                selected == locations.target(physical.into())?
             );
             party.travel.visited_locations.insert(selected.clone());
             mark(
@@ -564,9 +556,8 @@ impl Changes {
             let shop = library.catalogue::<Shop>()?.get(key)?;
             for physical in shop_slots(id) {
                 let target = shops.target(u32::from(physical))?;
-                ensure!(
-                    target == key || shop.visits.contains(target),
-                    "shop alias differs from original native visit bits"
+                requirements!("shop alias differs from original native visit bits" =>
+                    target == key || shop.visits.contains(target)
                 );
                 party.travel.visited_shops.insert(target.clone());
                 mark(&mut ram[0x1de8..], physical.into())?;
@@ -586,13 +577,12 @@ impl Changes {
                 knowledge.insert(monsters.target(id.into())?, (flags, variant(ram, id)));
             }
         }
-        ensure!(
-            knowledge.len() == party.monsters.len()
-                && party
-                    .monsters
-                    .iter()
-                    .all(|(key, m)| knowledge.get(key) == Some(&(m.script_flags(), m.variant))),
-            "starting monster knowledge differs"
+        requirements!("starting monster knowledge differs" =>
+            knowledge.len() == party.monsters.len(),
+            party
+                .monsters
+                .iter()
+                .all(|(key, m)| knowledge.get(key) == Some(&(m.script_flags(), m.variant)))
         );
         let observed_monsters = serde_json::to_value(&party.monsters)?;
         for (ids, flags) in [(&self.encounter_monster, 1), (&self.catalogue_monster, 63)] {
@@ -616,9 +606,8 @@ impl Changes {
             let (id, variant): (u8, u8) = pair(tag, "expected ID:VARIANT")?;
             let key = monsters.target(id.into())?;
             let record = library.catalogue::<Monster>()?.get(key)?;
-            ensure!(
-                variant > 0 && usize::from(variant) < record.statistics.len(),
-                "monster has no selected variant"
+            requirements!("monster has no selected variant" =>
+                variant > 0, usize::from(variant) < record.statistics.len()
             );
             party
                 .monsters
@@ -717,9 +706,8 @@ impl Changes {
                 "expected ID:VALUE:LEVEL:UNIX_SECONDS",
                 str::parse::<u64>,
             )?;
-            ensure!(
-                id < 200 && value <= 3 && (1..=250).contains(&level),
-                "invalid synopsis record"
+            requirements!("invalid synopsis record" =>
+                id < 200, value <= 3, (1..=250).contains(&level)
             );
             let ticks = seconds
                 .checked_sub(SYNOPSIS_EPOCH)
@@ -728,7 +716,7 @@ impl Changes {
             let at = 0x1168 + id as usize * 16;
             let old = records.get(&(id as u8));
             let source_ticks = u64::from(word(ram, at + 8)?) << 32 | u64::from(word(ram, at + 12)?);
-            ensure!(
+            requirements!("starting synopsis record differs: {id}" =>
                 if let Some(old) = old {
                     old.value == ram[at]
                         && old.extra == ram[at + 1]
@@ -737,8 +725,7 @@ impl Changes {
                             == Some(i64::try_from(SYNOPSIS_EPOCH + source_ticks / frequency)?)
                 } else {
                     ram[at] == 0
-                },
-                "starting synopsis record differs: {id}"
+                }
             );
             ram[at] = value as u8;
             ram[at + 2] = level as u8;
@@ -762,10 +749,7 @@ fn edit_state<T>(
     data: &[u8],
     edit: impl FnOnce(&mut [u8], usize) -> Result<T>,
 ) -> Result<(Vec<u8>, T)> {
-    ensure!(
-        data.get(..6) == Some(b"GQSEAF") && data.len() >= 48,
-        "expected a GQSEAF state"
-    );
+    requirements!("expected a GQSEAF state" => data.get(..6) == Some(b"GQSEAF"), data.len() >= 48);
     let le32 = |at| -> Result<u32> {
         Ok(u32::from_le_bytes(
             data.get(at..at + 4)
@@ -773,9 +757,8 @@ fn edit_state<T>(
                 .try_into()?,
         ))
     };
-    ensure!(
-        matches!(le32(24)?, value if value == 0xbaad_babe + 191 || value == 0xbaad_babe + 192),
-        "expected Dolphin 2606/2609a state version"
+    requirements!("expected Dolphin 2606/2609a state version" =>
+        matches!(le32(24)?, value if value == 0xbaad_babe + 191 || value == 0xbaad_babe + 192)
     );
     let version_length = le32(28)? as usize;
     ensure!(
@@ -783,9 +766,8 @@ fn edit_state<T>(
         "invalid Dolphin version length"
     );
     let header = 32 + version_length;
-    ensure!(
-        le32(header)? == 0x0001_0001 && le32(header + 4)? == 0,
-        "expected single-block LZ4 state"
+    requirements!("expected single-block LZ4 state" =>
+        le32(header)? == 0x0001_0001, le32(header + 4)? == 0
     );
     let size = u64::from_le_bytes(
         data.get(header + 8..header + 16)
@@ -798,9 +780,8 @@ fn edit_state<T>(
     );
     let compressed_at = header + 20;
     let compressed_size = le32(header + 16)? as usize;
-    ensure!(
-        compressed_at + compressed_size == data.len(),
-        "truncated or multi-block state"
+    requirements!("truncated or multi-block state" =>
+        compressed_at + compressed_size == data.len()
     );
     // This development tool uses the Nix shell's codec; no player dependency.
     let codec = unsafe {
@@ -840,9 +821,8 @@ fn edit_state<T>(
     let session = word(ram, 0x35a768)?
         .checked_sub(0x8000_0000)
         .context("invalid session pointer")? as usize;
-    ensure!(
-        session + 0x1f60 <= ram.len() && session.is_multiple_of(4),
-        "invalid session extent"
+    requirements!("invalid session extent" =>
+        session + 0x1f60 <= ram.len(), session.is_multiple_of(4)
     );
     let report = edit(ram, session)?;
     let mut encoded = vec![0; raw.len() + raw.len() / 255 + 16];
@@ -862,11 +842,11 @@ pub(super) fn run(
     changes: &Changes,
     cooked: &Path,
 ) -> Result<()> {
-    ensure!(!output.exists(), "fixture output already exists");
-    ensure!(
-        changes != &Changes::default(),
-        "fixture needs a story, inventory, knowledge or audio setting change"
-    );
+    requirements! {
+        "fixture output already exists" => !output.exists();
+        "fixture needs a story, inventory, knowledge or audio setting change" =>
+            changes != &Changes::default();
+    }
     let data = fs::read(source)?;
     let original_native = fs::read(native)?;
     let mut save: resonance_formats::save::Save<resonance_game::Checkpoint> =
@@ -888,9 +868,8 @@ pub(super) fn run(
                 .context("invalid script globals pointer")? as usize;
             ensure!(globals.is_multiple_of(4), "unaligned script globals");
             let old = word(ram, globals + 0x40)? as i32;
-            ensure!(
-                checkpoint.progress.script_globals.get(16) == Some(&old),
-                "starting story progress differs"
+            requirements!("starting story progress differs" =>
+                checkpoint.progress.script_globals.get(16) == Some(&old)
             );
             ram[globals + 0x40..globals + 0x44].copy_from_slice(&story.to_be_bytes());
             story_change = json!({"from":old,"to":story});
@@ -911,9 +890,8 @@ pub(super) fn run(
         Ok((story_change, travel, monsters))
     })?;
     let prefix = fs::read(PathBuf::from(format!("{}.dtm", source.display())))?;
-    ensure!(
-        super::content::inputs(cooked)? == metadata_inputs,
-        "fixture metadata generation changed"
+    requirements!("fixture metadata generation changed" =>
+        super::content::inputs(cooked)? == metadata_inputs
     );
     save.state.validate(&session_rules)?;
     let native_bytes = resonance_formats::save::encode(&save.header, &save.state)?;

@@ -1,5 +1,5 @@
 //! Read initialized PE32 image data without loading or executing the program.
-use crate::prelude::lookup;
+use crate::prelude::{lookup, native, terminated};
 use anyhow::{Context, Result, ensure};
 use std::ops::Range;
 
@@ -35,12 +35,11 @@ pub(crate) use instruction;
 
 pub(crate) fn string(bytes: &[u8], at: usize) -> Result<&str> {
     let bytes = lookup!(bytes[at..] => "string starts outside resource")?;
-    let end = bytes
-        .iter()
-        .take(4097)
-        .position(|&b| b == 0)
-        .context("unterminated resource string")?;
-    Ok(std::str::from_utf8(&bytes[..end])?)
+    let field = bytes.get(..4097).unwrap_or(bytes);
+    Ok(std::str::from_utf8(terminated(
+        field,
+        "unterminated resource string",
+    )?)?)
 }
 
 struct Section {
@@ -58,62 +57,43 @@ impl Image {
     pub fn parse(bytes: Vec<u8>) -> Result<Self> {
         ensure!(bytes.get(..2) == Some(b"MZ"), "invalid DOS header");
         let pe = word(&bytes, 0x3c)? as usize;
-        let header = lookup!(bytes[pe..] => "PE header offset outside file")?;
-        ensure!(
+        native!(header = lookup!(bytes[pe..] => "PE header offset outside file")? =>
             header.get(..4) == Some(b"PE\0\0") && half(header, 4)? == 0x14c,
-            "expected an x86 PE image"
-        );
-        let count = usize::from(half(header, 6)?);
-        let optional_size = usize::from(half(header, 20)?);
-        ensure!(
-            (1..=96).contains(&count) && optional_size >= 96,
-            "invalid PE header dimensions"
-        );
+            "expected an x86 PE image");
+        native! { le header;
+            index { count: 6, optional_size: 20 };
+            check (1..=96).contains(&count) && optional_size >= 96, "invalid PE header dimensions";
+        }
         let optional = lookup!(header[24..24 + optional_size] => "truncated PE optional header")?;
         ensure!(half(optional, 0)? == 0x10b, "expected PE32 optional header");
-        let base = word(optional, 28)?;
-        let image_size = word(optional, 56)?;
-        ensure!(
-            base.checked_add(image_size).is_some(),
-            "PE image address overflow"
-        );
-        let headers_size = word(optional, 60)? as usize;
-        let table = 24 + optional_size;
-        ensure!(
+        native! { le optional;
+            u32 { base: 28, image_size: 56 };
+            check base.checked_add(image_size).is_some(), "PE image address overflow";
+            headers_size: offset @ 60;
+        }
+        native!(table = 24 + optional_size =>
             headers_size <= bytes.len() && pe + table + count * 40 <= headers_size,
-            "PE sections exceed headers"
-        );
+            "PE sections exceed headers");
         let mut sections = Vec::<Section>::with_capacity(count);
         for row in header[table..].as_chunks::<40>().0.iter().take(count) {
-            let virtual_size = word(row, 8)?;
-            let rva = word(row, 12)?;
-            let raw_size = word(row, 16)?;
-            let raw_start = word(row, 20)? as usize;
-            let raw_end = raw_start
-                .checked_add(raw_size as usize)
-                .context("PE file range overflow")?;
-            let memory_end = rva
-                .checked_add(virtual_size.max(raw_size))
-                .context("PE section range overflow")?;
-            ensure!(
-                memory_end <= image_size && raw_end <= bytes.len(),
-                "PE section exceeds image or file"
-            );
-            ensure!(
-                raw_size == 0 || raw_start >= headers_size,
-                "PE section overlaps headers"
-            );
+            native! { le row;
+                u32 { virtual_size: 8, rva: 12, raw_size: 16 };
+                raw_start: offset @ 20;
+                let raw_end = raw_start.checked_add(raw_size as usize)
+                    .context("PE file range overflow")?;
+                let memory_end = rva.checked_add(virtual_size.max(raw_size))
+                    .context("PE section range overflow")?;
+                check memory_end <= image_size && raw_end <= bytes.len(),
+                    "PE section exceeds image or file";
+                check raw_size == 0 || raw_start >= headers_size, "PE section overlaps headers";
+            }
             let memory = rva..memory_end;
             let raw = raw_start..raw_end;
             for previous in &sections {
-                ensure!(
-                    !overlap(&memory, &previous.memory),
-                    "overlapping PE virtual sections"
-                );
-                ensure!(
-                    !overlap(&raw, &previous.raw),
-                    "overlapping PE file sections"
-                );
+                native! {
+                    check !overlap(&memory, &previous.memory), "overlapping PE virtual sections";
+                    check !overlap(&raw, &previous.raw), "overlapping PE file sections";
+                }
             }
             sections.push(Section { memory, raw });
         }
@@ -133,11 +113,8 @@ impl Image {
             .iter()
             .find(|s| s.memory.contains(&rva))
             .with_context(|| format!("PE address {address:#x} is outside sections"))?;
-        let offset = (rva - section.memory.start) as usize;
-        ensure!(
-            offset < section.raw.len(),
-            "PE address {address:#x} has no initialized file data"
-        );
+        native!(offset = (rva - section.memory.start) as usize =>
+            offset < section.raw.len(), "PE address {address:#x} has no initialized file data");
         Ok(&self.bytes[section.raw.start + offset..section.raw.end])
     }
 
@@ -187,6 +164,14 @@ impl Image {
 
     pub fn byte(&self, address: u32) -> Result<u8> {
         Ok(self.bytes::<1>(address)?[0])
+    }
+
+    pub fn small(&self, at: u32) -> Result<u16> {
+        self.byte(at).map(u16::from)
+    }
+
+    pub fn narrow(&self, at: u32) -> Result<u16> {
+        Ok(self.word(at)?.try_into()?)
     }
 
     pub fn half(&self, address: u32) -> Result<u16> {
@@ -239,13 +224,9 @@ impl Image {
 
     pub fn text(&self, address: u32) -> Result<&str> {
         let bytes = self.tail(address)?;
-        let end = bytes
-            .iter()
-            .take(4096)
-            .position(|&b| b == 0)
-            .context("unterminated PE string")?;
-        ensure!(bytes[..end].is_ascii(), "non-ASCII PE resource name");
-        Ok(std::str::from_utf8(&bytes[..end])?)
+        let bytes = terminated(bytes.get(..4096).unwrap_or(bytes), "unterminated PE string")?;
+        ensure!(bytes.is_ascii(), "non-ASCII PE resource name");
+        Ok(std::str::from_utf8(bytes)?)
     }
 }
 
@@ -258,24 +239,13 @@ mod tests {
     use super::*;
 
     fn fixture() -> Vec<u8> {
-        let mut b = vec![0; 0x240];
+        let mut b = crate::battle_fixtures::native_row!(0x240;
+            0x3c => 0x80u32, 0x84 => 0x14cu16, 0x86 => 1u16, 0x94 => 96u16, 0x98 => 0x10bu16,
+            0xb4 => 0x400000u32, 0xd0 => 0x2000u32, 0xd4 => 0x200u32,
+            0x100 => 0x100u32, 0x104 => 0x1000u32, 0x108 => 0x40u32, 0x10c => 0x200u32)
+        .to_vec();
         b[..2].copy_from_slice(b"MZ");
         b[0x80..0x84].copy_from_slice(b"PE\0\0");
-        for (at, v) in [
-            (0x3c, 0x80u32),
-            (0xb4, 0x400000),
-            (0xd0, 0x2000),
-            (0xd4, 0x200),
-            (0x100, 0x100),
-            (0x104, 0x1000),
-            (0x108, 0x40),
-            (0x10c, 0x200),
-        ] {
-            b[at..at + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        for (at, v) in [(0x84, 0x14cu16), (0x86, 1), (0x94, 96), (0x98, 0x10b)] {
-            b[at..at + 2].copy_from_slice(&v.to_le_bytes());
-        }
         b[0x200..0x209].copy_from_slice(b"BGM.AWB\0\xff");
         b
     }

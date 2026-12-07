@@ -2,24 +2,31 @@
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
 use resonance_battle::{AttackEvent, AttackOrigin, SealDefinition};
-use resonance_content::battle_martial::{Launch, Seal};
+use resonance_content::battle_martial::{Callbacks, Seal};
 use std::sync::Arc;
 
 impl Resources<'_> {
     pub(in crate::battle) fn seal_events(
         &mut self,
-        launches: &[Launch],
-        hits: &std::collections::BTreeMap<u8, resonance_content::battle_action::ActionHit>,
-        seal: Seal,
+        source: &Callbacks,
         events: &mut Vec<(u16, AttackEvent)>,
     ) -> Result<()> {
-        let release = |index: usize| -> Result<u16> {
-            let launch = launches.get(index).context("missing seal release")?;
-            Ok(launch.at)
+        let Some(seal) = source.seal else {
+            return Ok(());
+        };
+        let hits = &source.callback_hits;
+        let release = |index: usize| {
+            source
+                .launches
+                .get(index)
+                .map(|launch| launch.at)
+                .context("missing seal release")
         };
         let tint = || -> Result<[u8; 3]> {
             let [r, g, b, _] = self
+                .feedback
                 .tints
+                .as_ref()
                 .context("missing seal feedback colors")?
                 .actors
                 .debuff;

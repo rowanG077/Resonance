@@ -54,13 +54,12 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Pixels>> {
         };
         (128, format, false)
     };
-    type Decoder = fn(&[u8], &mut [u8], usize);
-    let codec: Option<(usize, Decoder)> = match format {
+    let codec = match format {
         28 | 29 | 87 | 91 => None,
-        71 | 72 => Some((8, bcdec_rs::bc1)),
-        74 | 75 => Some((16, bcdec_rs::bc2)),
-        77 | 78 => Some((16, bcdec_rs::bc3)),
-        98 | 99 => Some((16, bcdec_rs::bc7)),
+        71 | 72 => Some(Codec(8, bcdec_rs::bc1)),
+        74 | 75 => Some(Codec(16, bcdec_rs::bc2)),
+        77 | 78 => Some(Codec(16, bcdec_rs::bc3)),
+        98 | 99 => Some(Codec::BC7),
         _ => anyhow::bail!("unsupported DDS format {format}"),
     };
     if codec.is_none() {
@@ -74,32 +73,24 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Pixels>> {
     for index in 0..count as usize {
         let [w, h] = mip(width, height, index);
         let size = byte_count(w, h)?;
-        let length = codec.map_or(size, |(block, _)| {
-            (w.div_ceil(4) * h.div_ceil(4)) as usize * block
-        });
+        let length = codec.map_or(size, |c| c.size(w, h));
         let payload = bytes.get(at..at + length).context("truncated DDS mip")?;
         at += length;
         total += size;
         ensure!(total <= MAX_BYTES, "DDS mip chain exceeds decoded budget");
-        let mut rgba = match codec {
-            Some((block, decode)) => decode_blocks(w, h, payload, block, decode)?,
-            None => payload.to_vec(),
-        };
-        if matches!(format, 87 | 91) {
-            for pixel in rgba.chunks_exact_mut(4) {
-                pixel.swap(0, 2);
+        let mut level = decode_level(w, h, Cow::Borrowed(payload), codec)?;
+        let bgra = matches!(format, 87 | 91);
+        if opaque || bgra {
+            for pixel in level.rgba.as_chunks_mut::<4>().0 {
+                if bgra {
+                    pixel.swap(0, 2);
+                }
+                if opaque {
+                    pixel[3] = 255;
+                }
             }
         }
-        if opaque {
-            for pixel in rgba.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
-        }
-        levels.push(Pixels {
-            width: w,
-            height: h,
-            rgba,
-        });
+        levels.push(level);
     }
     ensure!(at == bytes.len(), "unexpected trailing DDS bytes");
     validate_levels(&levels)?;

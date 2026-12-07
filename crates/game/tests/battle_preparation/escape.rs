@@ -13,7 +13,7 @@ fn all_party_escape_voices_are_prepared() -> Result<()> {
         member.compound_ex_skills.clear();
         member.recent_compound_ex_skills.clear();
     }
-    let owners = native_members(&fixture.files, &[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
+    let owners = source::formation_keys(&fixture.session, &[1, 2, 3, 4, 5, 6, 7, 8, 9])?;
 
     let profiles: battle_profile::Table = resonance_content::battle_rules::party(&fixture.files)?;
     let prepared = stage([actor()])?;
@@ -23,9 +23,9 @@ fn all_party_escape_voices_are_prepared() -> Result<()> {
     let prepare = |party: &Party, owner, allowed, level| {
         battle::escape::prepare(
             &resolver,
-            std::iter::once((actor_id, ModelSource::Party(owner))),
+            std::iter::once((actor_id, &ModelSource::Party(owner))),
             party,
-            &fixture.menus,
+            &fixture.session.rules,
             allowed,
             level,
             resolve,

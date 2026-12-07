@@ -18,14 +18,12 @@ fn tab_index(menu: &Menu, tab: i32) -> Reply<usize> {
 }
 
 menu_reads! {
-    collection::category(category) => |h| {
-        let menu = h.page(Page::Collection)?;
+    collection::category(category) => |menu = page(Page::Collection)| {
         let (count, total) = menu.collection_counts(tab_index(menu, category)?);
     } -> Category {
         count = count as i32, total = total as i32,
     };
-    collection::item(category, row: usize) => |h| {
-        let (menu, cache) = h.cached(Page::Collection)?;
+    collection::item(category, row: usize) => |(menu, cache) = cached(Page::Collection)| {
         let tab = tab_index(menu, category)?;
         let items = cache.collection.entry(tab).or_insert_with(|| menu.collection_items(tab).0);
         let id = *items.get(row).ok_or("invalid collection index")?;
@@ -44,10 +42,11 @@ mod tests {
 
     #[test]
     fn a_replacement_cannot_read_past_the_discovered_items() -> anyhow::Result<()> {
-        let (session, mut data, mut party) = fixture();
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         data.items[&item(1)].category = symphonia_constants::ItemCategory::Gel;
         party.found_items.insert(item(1));
-        let mut menu = field_menu(Page::Collection, (session, data, party), None);
+        let mut menu = field_menu(Page::Collection, (session, party), None);
         menu.install_scripts(Arc::new(test_controller(
             "collection",
             "collection::item(c.category, c.row)",

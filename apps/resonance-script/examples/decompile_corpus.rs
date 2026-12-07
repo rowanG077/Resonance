@@ -28,6 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .join("scripts")
             .join(module.replace("::", "/"))
             .with_extension("sym");
+        support::regular(&path)?;
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, source)?;
     }
@@ -35,10 +36,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for path in &binaries {
         let relative = path.strip_prefix(&input)?;
         let original = fs::read(path)?;
-        let result = scenario::decompile_with_context(
+        let result = scenario::decompile(
             &original,
             &definitions,
             Context::from_path(relative),
+            symphonia_script::message::TextEncoding::ShiftJis,
         )?;
         let target = output.join(relative).with_extension("sym");
         support::regular(&target)?;

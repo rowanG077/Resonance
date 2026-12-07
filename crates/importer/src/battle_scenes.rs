@@ -1,7 +1,7 @@
 //! Stored Steam spell, skill and combination packages into shared scene owners.
 use crate::{
     battle_audio::Audio,
-    battle_effect_media::effect_model,
+    battle_effect_media::{effect_model, intern},
     battle_effects::{self, AtlasBank, Atlases},
     battle_projectiles::{scene_hit, scene_record},
     battle_trails::Palette,
@@ -38,9 +38,8 @@ fn projectiles(
     let size = rows.len();
     let (rows, padding) = rows.as_chunks::<400>();
     let length = size - padding.len();
-    ensure!(
-        !rows.is_empty() && (padding.is_empty() || length.next_multiple_of(32) == size),
-        "misaligned scene projectile member"
+    requirements!("misaligned scene projectile member" =>
+        !rows.is_empty(), (padding.is_empty() || length.next_multiple_of(32) == size)
     );
     let reset = image.double_as_float(0x882b38)?;
     // A hit rule's damage kind and recoil come from each projectile. Decode
@@ -74,7 +73,7 @@ fn projectiles(
         let mut hits = hits.clone();
         for hit in hits.iter_mut().flatten() {
             hit.kind = kind;
-            hit.recoil = row[19];
+            hit.recoil.0 = row[19];
         }
         // Spell callbacks that replace the primary hit carry that
         // selection in their individual contact records.
@@ -91,9 +90,8 @@ fn projectiles(
                     .checked_add(1)
                     .context("invalid Grand Fall bank")?
         {
-            ensure!(
-                selected == 1 && hits.len() == 1,
-                "Grand Fall projectile contacts changed"
+            requirements!("Grand Fall projectile contacts changed" =>
+                selected == 1, hits.len() == 1
             );
             let actions = source.battle()?.data(8, "missing martial directory")?;
             let offset = word(actions, 4 + 51 * 4)? as usize;
@@ -113,22 +111,19 @@ fn crimson_equipped_axe(image: &PeImage, bank: &[u8]) -> Result<()> {
     // Native skill 254 (shared catalogue 261) loads Presea's current primary
     // weapon into common model 14. Encounter preparation supplies that dynamic
     // dependency through the same equipped-weapon binding as Colette's chakram.
-    ensure!(
-        image.word(0x8d84b0 + 254 * 96 + 0x58)? + 1 == 5
-            && image.slice(0x444786, 2)? == [0xb1, 0x07]
-            && image.slice(0x4447c5, 6)? == [0x8d, 0xb2, 0xb0, 0x27, 0x01, 0x00]
-            && image.slice(0x4447cb, 5)? == [0xe8, 0xb0, 0x88, 0x03, 0x00]
-            && image.slice(0x47d0c9, 3)? == [0x80, 0xf9, 0x07],
-        "Crimson Devastation current-axe callback changed"
+    requirements!("Crimson Devastation current-axe callback changed" =>
+        image.word(0x8d84b0 + 254 * 96 + 0x58)? + 1 == 5, image.matches(0x444786, &[0xb1, 0x07])?,
+        image.matches(0x4447c5, &[0x8d, 0xb2, 0xb0, 0x27, 0x01, 0x00])?,
+        image.matches(0x4447cb, &[0xe8, 0xb0, 0x88, 0x03, 0x00])?,
+        image.matches(0x47d0c9, &[0x80, 0xf9, 0x07])?
     );
     let actors = word(bank, 8)? as usize;
     for index in [41, 42] {
         let row = bank
             .get(actors + index * 360..actors + (index + 1) * 360)
             .context("missing Crimson Devastation axe particle")?;
-        ensure!(
-            row[0] == 3 && row[2] == 0 && row[220] == 14,
-            "Crimson Devastation current-axe particle changed"
+        requirements!("Crimson Devastation current-axe particle changed" =>
+            row[0] == 3, row[2] == 0, row[220] == 14
         );
     }
     Ok(())
@@ -170,14 +165,11 @@ impl Portraits {
                 pixels.height(),
                 Sha256::digest(pixels.as_raw()).into(),
             );
-            let image = match self.0.entry(key) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let (_, slug) = owner.rsplit_once('/').context("missing scene name")?;
-                    let path = format!("battle/cutins/{slug}-{}.ktx2", images.len());
-                    entry.insert(ui_images::write(library, &path, &pixels)?)
-                }
-            };
+            let image = intern(&mut self.0, key, |_| {
+                let (_, slug) = owner.rsplit_once('/').context("missing scene name")?;
+                let path = format!("battle/cutins/{slug}-{}.ktx2", images.len());
+                ui_images::write(library, &path, &pixels)
+            })?;
             images.push(image.clone());
         }
         Ok(Some(battle_scene::Texture {
@@ -200,8 +192,7 @@ fn cook_one(
     let pointer = image.word(0x8e98a8 + u32::from(id) * 4)?;
     let bytes = source.require(image.text(pointer)?)?;
     let bank = member(&bytes, 4)?.context("stored scene has no effects")?;
-    let mut effects =
-        battle_effects::decode_including(bank, &[], &[], battle_effects::bind_stride)?;
+    let mut effects = battle_effects::decode(bank, &[], &[])?;
     let mut models = BTreeMap::new();
     for slot in 0..16 {
         let Some(body) = reference(&bytes, 12 + slot * 4)? else {
@@ -210,13 +201,12 @@ fn cook_one(
         let motions =
             preview_model::motions(4, |motion| reference(&bytes, 0x8c + slot * 16 + motion * 4))?;
         let label = format!("{owner}/models/model-{slot}");
-        let (scene, mut native) =
-            preview_model::part(source, library, body, &label, "body", &motions)?;
+        let writer = source.model(library, &label);
+        let (scene, mut native, _) = writer.part(body, "body", &motions)?;
         battle_effects::normalize_model_color(library, &scene, &mut native)?;
         let mut layers = vec![scene];
         if let Some(outline) = reference(&bytes, 0x4c + slot * 4)? {
-            let (mut scene, _) =
-                preview_model::part(source, library, outline, &label, "outline", &motions)?;
+            let (mut scene, _, _) = writer.part(outline, "outline", &motions)?;
             crate::actor_model::style_outline(&mut scene, resonance_content::CullFace::Front);
             layers.push(scene);
         }
@@ -230,7 +220,7 @@ fn cook_one(
         );
     }
     let textures = atlases.textures(owner, &mut effects, AtlasBank::Scene(&bytes))?;
-    effects.artwork = Some(Artwork { textures, models });
+    effects.art = Some(Artwork { textures, models });
     battle_effects::bind_scene_opacity(&mut effects)?;
     let path = format!("{owner}/effects.jsonc");
     library.save(&path, &effects)?;
@@ -422,9 +412,8 @@ mod tests {
                 );
             }
             if id == 301 {
-                ensure!(
-                    scene.weapon.is_some() && !scene.actions.is_empty(),
-                    "combination scene lost weapon or participant tracks"
+                requirements!("combination scene lost weapon or participant tracks" =>
+                    scene.weapon.is_some(), !scene.actions.is_empty()
                 );
             }
         }

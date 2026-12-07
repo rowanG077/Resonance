@@ -3,7 +3,6 @@ use super::{Cache, Control};
 use crate::audio_output::{self, Sink};
 use anyhow::{Context, Result};
 use bevy::prelude::{App, Resource};
-use resonance_audio::playback::Decodable;
 use resonance_events::AudioCommand;
 
 pub(crate) fn install(app: &mut App, silent: bool) -> Result<()> {
@@ -57,7 +56,7 @@ impl Player {
         }
         if self.session.is_none() && !commands.is_empty() {
             let (source, control) = assets.clone().session();
-            let handle = mixer.play(paused, move || Ok(Box::new(source.decoder())))?;
+            let handle = mixer.attach(paused, source)?;
             self.session = Some((control, Sink(handle)));
         }
         if let Some((control, sink)) = &self.session {

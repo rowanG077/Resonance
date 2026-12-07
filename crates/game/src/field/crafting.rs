@@ -37,7 +37,8 @@ impl Crafting {
         scaling_unlocked: bool,
     ) -> Result<Self> {
         let recipes = resources
-            .data
+            .session
+            .rules
             .crafting
             .vendors
             .get(&vendor)
@@ -65,7 +66,7 @@ impl Crafting {
     pub fn recipe(&self, row: usize) -> Option<&Recipe> {
         self.recipes()
             .get(row)
-            .and_then(|key| self.resources.data.crafting.recipes.get(key))
+            .and_then(|key| self.resources.session.rules.crafting.recipes.get(key))
     }
 
     // Commit only after the VM yields a complete frame. Party::craft

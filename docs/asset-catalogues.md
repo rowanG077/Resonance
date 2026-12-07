@@ -3,7 +3,12 @@
 The importer groups files to reduce the cost of opening them, especially on
 Windows. Mods still replace one definition, clip, sprite or recording at a
 time. For examples, see the [modding guide](../apps/website/modding/src/resources.md).
-Format 160 requires a [fresh Steam import](installation.md#import-from-steam).
+Format 161 requires a [fresh Steam import](installation.md#import-from-steam).
+The game now reads the same ordered cells, action timelines, model bindings
+and equipment rules that the importer writes. Use the newly imported
+documents as templates when updating mods. In particular, keep the slots
+in a [menu sprite sheet](../apps/website/modding/src/interface.md#sprite-slots)
+in script order, including empty cells.
 
 ## What identifies an asset?
 

@@ -3,6 +3,7 @@ use crate::Actor;
 use std::collections::BTreeMap;
 pub mod motion;
 mod playback;
+pub use playback::CameraTrack;
 mod shake;
 pub mod stage;
 use motion::{FovTween, MotionCamera, Tween};
@@ -79,51 +80,45 @@ impl crate::GameWorld {
 pub fn anchor() -> Actor {
     let position = [1., 0., 0.];
     Actor {
-        visible: false,
         interaction_anchor: true,
-        grounded: false,
-        collidable: false,
-        contact: crate::ActorContact::None,
-        casts_shadow: false,
         autonomy: Some(crate::Autonomy::new(
             crate::Behavior::Stationary,
             0.,
             position,
         )),
-        ..Actor::empty(position)
+        ..Actor::marker(position)
     }
 }
 
-/// Persistent orbit settings; eye/target positions and easing history are rebuilt.
+scene_state! {
+/// Orbit and follow parameters shared by a live template and checkpoint data.
+/// A save retains only the locked axes of the current eye position.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CameraSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fog: Option<Fog>,
-    pub axes: [bool; 3],
-    pub fixed_position: [f32; 3],
+    pub axes: [bool; 3] = [true; 3],
+    #[serde(rename = "fixed_position")]
+    pub position: [f32; 3],
     pub angles: [f32; 3],
     pub offset: [f32; 3],
-    pub distance: f32,
-    pub fov_degrees: f32,
-    pub position_bounds: [[f32; 2]; 3],
-    pub target_bounds: [[f32; 2]; 3],
-    pub position_rate: f32,
-    pub target_rate: f32,
+    pub distance: f32 = 1000.,
+    pub fov_degrees: f32 = 27.,
+    pub position_bounds: [[f32; 2]; 3] = [[-100000., 100000.]; 3],
+    pub target_bounds: [[f32; 2]; 3] = [[-100000., 100000.]; 3],
+    pub position_rate: f32 = 1.,
+    pub target_rate: f32 = 1.,
+}
 }
 impl CameraSettings {
     pub fn validate(&self) -> Result<(), String> {
-        if !self.fixed_position.iter().all(|v| v.is_finite())
+        let vectors = [self.position, self.angles, self.offset];
+        if !vectors.into_iter().flatten().all(f32::is_finite)
             || self
                 .fog
                 .as_ref()
                 .is_some_and(|fog| !fog.start.is_finite() || !fog.end.is_finite())
-            || !self
-                .angles
-                .iter()
-                .chain(&self.offset)
-                .all(|v| v.is_finite())
-            || !self.distance.is_finite()
             || !(1. ..=100_000.).contains(&self.distance)
             || !(1. ..179.).contains(&self.fov_degrees)
             || ![self.position_rate, self.target_rate]
@@ -140,170 +135,109 @@ impl CameraSettings {
         Ok(())
     }
 
-    pub fn entry(self, actor: i32) -> Result<EntryCamera, String> {
+    pub fn entry(self, actor: i32) -> Result<FieldCamera, String> {
         self.validate()?;
-        Ok(EntryCamera {
-            camera: FieldCamera {
-                fog: self.fog,
-                actor,
-                axes: self.axes,
-                position: self.fixed_position,
-                follow: true,
-                anchor_to_actor: true,
-                angles: self.angles,
-                offset: self.offset,
-                distance: self.distance,
-                fov_degrees: self.fov_degrees,
-                position_bounds: self.position_bounds,
-                target_bounds: self.target_bounds,
-                ..Default::default()
-            },
-            position_rate: self.position_rate,
-            target_rate: self.target_rate,
-        })
+        Ok(FieldCamera::tracking(actor, self))
     }
 }
 
+scene_state! {
+/// Staged and live cameras have identical controls. The rig owns the active
+/// rates and interpolated view, which may lag behind the selected template.
 #[derive(Debug, Clone)]
 pub struct FieldCamera {
-    pub fog: Option<Fog>,
-    pub actor: i32,
-    pub offset: [f32; 3],
+    settings: CameraSettings,
+    pub actor: i32 = 1,
     pub follow: bool,
     pub anchor_to_actor: bool,
-    pub axes: [bool; 3],
-    pub angles: [f32; 3],
-    pub distance: f32,
-    pub fov_degrees: f32,
-    pub position_bounds: [[f32; 2]; 3],
-    pub target_bounds: [[f32; 2]; 3],
-    pub position: [f32; 3],
     pub target: [f32; 3],
     anchor: [f32; 3],
-    look_offset: [f32; 3],
+    look_offset: [f32; 3] = [0., 1000., 0.],
 }
-impl Default for FieldCamera {
-    fn default() -> Self {
-        Self {
-            fog: None,
-            actor: 1,
-            offset: [0.; 3],
-            follow: false,
-            anchor_to_actor: false,
-            axes: [true; 3],
-            angles: [0.; 3],
-            distance: 1000.,
-            fov_degrees: 27.,
-            position_bounds: [[-100000., 100000.]; 3],
-            target_bounds: [[-100000., 100000.]; 3],
-            position: [0.; 3],
-            target: [0.; 3],
-            anchor: [0.; 3],
-            look_offset: [0., 1000., 0.],
-        }
+}
+impl std::ops::Deref for FieldCamera {
+    type Target = CameraSettings;
+    fn deref(&self) -> &CameraSettings {
+        &self.settings
     }
 }
-
-#[derive(Debug, Clone)]
-pub struct EntryCamera {
-    pub camera: FieldCamera,
-    pub position_rate: f32,
-    pub target_rate: f32,
+impl std::ops::DerefMut for FieldCamera {
+    fn deref_mut(&mut self) -> &mut CameraSettings {
+        &mut self.settings
+    }
 }
-impl EntryCamera {
-    pub fn following(actor: i32) -> Self {
+impl FieldCamera {
+    fn tracking(actor: i32, settings: CameraSettings) -> Self {
         Self {
-            camera: FieldCamera {
-                actor,
-                follow: true,
-                anchor_to_actor: true,
+            settings,
+            actor,
+            follow: true,
+            anchor_to_actor: true,
+            ..Default::default()
+        }
+    }
+    pub fn following(actor: i32) -> Self {
+        Self::tracking(
+            actor,
+            CameraSettings {
                 angles: [322., 0., 42.],
                 distance: 1890.,
                 offset: [0., 0., 87.],
                 position_bounds: [[-10000., 10000.]; 3],
                 target_bounds: [[-10000., 10000.]; 3],
+                position_rate: 8.,
+                target_rate: 8.,
                 ..Default::default()
             },
-            position_rate: 8.,
-            target_rate: 8.,
-        }
+        )
     }
 }
-
+scene_state! {
 #[derive(Debug, Clone)]
 pub struct CameraRig {
     pub shake: Shake,
     /// Presentation supplies its actual horizontal framing; scripts read the authored camera.
-    pub view_aspect_ratio: f32,
+    pub view_aspect_ratio: f32 = 4. / 3.,
     /// Some is an active path, preserving the existing camera state contract.
     pub motion: Option<MotionCamera>,
     /// Native path parameters survive deactivation but cannot drive the view.
     pub dormant_motion: Option<MotionCamera>,
     /// Native selector -1 edits the next field's entry camera, leaving this
     /// field's view live. This transient handoff is not part of a saved game.
-    pub entry: Option<EntryCamera>,
+    pub entry: Option<FieldCamera>,
     pub selected: usize,
     pub cameras: [FieldCamera; TEMPLATE_COUNT],
     pub position: [f32; 3],
     pub target: [f32; 3],
-    pub up: [f32; 3],
+    pub up: [f32; 3] = [0., 0., 1.],
     pub orientation: Option<[f32; 4]>,
-    pub position_rate: f32,
-    pub target_rate: f32,
+    pub position_rate: f32 = 1.,
+    pub target_rate: f32 = 1.,
     pub angles: [f32; 3],
-    pub distance: f32,
+    pub distance: f32 = 1000.,
     pub(crate) position_settled: bool,
     pub(crate) target_settled: bool,
 }
-impl Default for CameraRig {
-    fn default() -> Self {
-        Self {
-            shake: Shake::default(),
-            view_aspect_ratio: 4. / 3.,
-            motion: None,
-            dormant_motion: None,
-            entry: None,
-            selected: 0,
-            cameras: std::array::from_fn(|_| FieldCamera::default()),
-            position: [0.; 3],
-            target: [0.; 3],
-            up: [0., 0., 1.],
-            orientation: None,
-            position_rate: 1.,
-            target_rate: 1.,
-            angles: [0.; 3],
-            distance: 1000.,
-            position_settled: false,
-            target_settled: false,
-        }
-    }
 }
 impl CameraRig {
     pub fn following(actor: i32) -> Self {
-        let entry = EntryCamera::following(actor);
-        Self {
-            cameras: std::array::from_fn(|_| entry.camera.clone()),
-            angles: entry.camera.angles,
-            distance: entry.camera.distance,
-            position_rate: entry.position_rate,
-            target_rate: entry.target_rate,
-            ..Default::default()
-        }
+        Self::for_field_entry(actor, None)
     }
 
     /// Build the destination view, resolving the script's player selector against its leader.
-    pub fn for_field_entry(controlled_actor: i32, entry: Option<EntryCamera>) -> Self {
-        let mut rig = Self::following(controlled_actor);
-        if let Some(mut entry) = entry {
-            if entry.camera.actor == crate::CONTROLLED_ACTOR {
-                entry.camera.actor = controlled_actor;
-            }
-            rig.angles = entry.camera.angles;
-            rig.distance = entry.camera.distance;
-            rig.position_rate = entry.position_rate;
-            rig.target_rate = entry.target_rate;
-            *rig.current_mut() = entry.camera;
+    pub fn for_field_entry(controlled_actor: i32, entry: Option<FieldCamera>) -> Self {
+        let mut rig = Self::default();
+        let fallback = FieldCamera::following(controlled_actor);
+        rig.cameras.fill(fallback.clone());
+        let mut entry = entry.unwrap_or(fallback);
+        if entry.actor == crate::CONTROLLED_ACTOR {
+            entry.actor = controlled_actor;
         }
+        rig.angles = entry.angles;
+        rig.distance = entry.distance;
+        rig.position_rate = entry.position_rate;
+        rig.target_rate = entry.target_rate;
+        *rig.current_mut() = entry;
         rig
     }
 
@@ -328,25 +262,14 @@ impl CameraRig {
         {
             return Err("checkpoint requires the ordinary player-follow camera".into());
         }
-        let settings = CameraSettings {
-            fog: camera.fog.clone(),
-            axes: camera.axes,
-            fixed_position: std::array::from_fn(|i| {
-                if camera.axes[i] {
-                    0.
-                } else {
-                    camera.position[i]
-                }
-            }),
-            angles: camera.angles,
-            offset: camera.offset,
-            distance: camera.distance,
-            fov_degrees: camera.fov_degrees,
-            position_bounds: camera.position_bounds,
-            target_bounds: camera.target_bounds,
-            position_rate: self.position_rate,
-            target_rate: self.target_rate,
-        };
+        let mut settings = camera.settings.clone();
+        for (axis, follows) in settings.position.iter_mut().zip(settings.axes) {
+            if follows {
+                *axis = 0.;
+            }
+        }
+        settings.position_rate = self.position_rate;
+        settings.target_rate = self.target_rate;
         // A scripted orbit can be valid for playback but impossible to restore.
         settings.validate()?;
         Ok(settings)
@@ -358,10 +281,9 @@ impl CameraRig {
         &mut self.cameras[self.selected]
     }
     pub fn command_camera(&mut self) -> &mut FieldCamera {
-        if let Some(entry) = &mut self.entry {
-            &mut entry.camera
-        } else {
-            &mut self.cameras[self.selected]
+        match &mut self.entry {
+            Some(entry) => entry,
+            None => &mut self.cameras[self.selected],
         }
     }
     /// Set (mode 0) or translate (mode 1) the eye and rebuild a following orbit.
@@ -412,6 +334,9 @@ impl CameraRig {
                 self.distance = distance;
             }
         }
+        self.restart_tracking();
+    }
+    pub(crate) fn restart_tracking(&mut self) {
         self.position_settled = false;
         self.target_settled = false;
     }
@@ -530,25 +455,25 @@ impl CameraRig {
         if !(0.2..=1.).contains(&z) {
             return false;
         }
-        let extra_width = self.horizontal_padding();
         if z > 0.85 {
+            let extra_width = self.horizontal_padding();
             (-64. - extra_width..=704. + extra_width).contains(&x) && (-32. ..=640.).contains(&y)
         } else {
-            (-640. - extra_width..=1280. + extra_width).contains(&x)
-                && (-640. ..=1280.).contains(&y)
+            self.in_outer_frame(x, y)
         }
     }
 
     pub(crate) fn enemy_active(&self, position: [f32; 3]) -> bool {
-        let Some([x, y, _]) = self.project(position) else {
-            return true;
-        };
+        self.project(position)
+            .is_none_or(|[x, y, _]| self.in_outer_frame(x, y))
+    }
+
+    fn in_outer_frame(&self, x: f32, y: f32) -> bool {
         let margin = resonance_content::WIDTH as f32;
         let extra_width = self.horizontal_padding();
         (-margin - extra_width..=2. * margin + extra_width).contains(&x)
             && (-margin..=2. * margin).contains(&y)
     }
-
     fn horizontal_padding(&self) -> f32 {
         use resonance_content::{HEIGHT, WIDTH};
         (HEIGHT as f32 * self.view_aspect_ratio - WIDTH as f32).max(0.) * 0.5
@@ -644,8 +569,7 @@ mod tests {
 
     #[test]
     fn padded_view_keeps_edge_animations_and_rejects_clipped_depths() {
-        let rig = CameraRig {
-            position: [0.; 3],
+        let mut rig = CameraRig {
             target: [0., 1000., 0.],
             ..Default::default()
         };
@@ -655,18 +579,12 @@ mod tests {
         assert!(!rig.animates([0., -1000., 0.]));
         assert!(!rig.animates([0., 100., 0.]));
         assert!(!rig.animates([0., 50000., 0.]));
-        let wide = CameraRig {
-            view_aspect_ratio: 16. / 9.,
-            ..rig
-        };
-        assert!(wide.animates([400., 1000., 0.]));
-        assert!(!wide.animates([600., 1000., 0.]));
-        let authored = CameraRig {
-            orientation: Some([0., 0., 0., 1.]),
-            ..wide
-        };
-        assert!(authored.animates([0., 0., -1000.]));
-        assert!(!authored.animates([0., 0., 1000.]));
+        rig.view_aspect_ratio = 16. / 9.;
+        assert!(rig.animates([400., 1000., 0.]));
+        assert!(!rig.animates([600., 1000., 0.]));
+        rig.orientation = Some([0., 0., 0., 1.]);
+        assert!(rig.animates([0., 0., -1000.]));
+        assert!(!rig.animates([0., 0., 1000.]));
     }
 
     #[test]
@@ -674,8 +592,7 @@ mod tests {
         let actor = 2;
         let mut actors = [(actor, Actor::new(2, [1000., 2000., 300.]))].into();
         let mut rig = CameraRig::following(actor);
-        assert_eq!(rig.cameras.len(), 8);
-        assert!(anchor().resource.is_none());
+        resonance_content::observe!(rig.cameras.len() => 8, anchor().resource.is_none());
         for slot in 0..rig.cameras.len() {
             rig.selected = slot;
             rig.snap_follow_view(&actors);
@@ -698,7 +615,7 @@ mod tests {
             (crate::CONTROLLED_ACTOR, [100., 200., 387.]),
             (20, [400., 500., 687.]),
         ] {
-            let mut rig = CameraRig::for_field_entry(2, Some(EntryCamera::following(selector)));
+            let mut rig = CameraRig::for_field_entry(2, Some(FieldCamera::following(selector)));
             rig.snap_follow_view(&actors);
             assert_eq!(rig.target, target);
         }
@@ -711,17 +628,16 @@ mod tests {
         rig.current_mut().follow = true;
         rig.current_mut().anchor_to_actor = true;
         rig.set_eye(0, [100., -800., 300.], &actors, 1);
-        assert_eq!(rig.angles, [0.; 3]);
-        assert_eq!(rig.distance, 1000.);
+        resonance_content::observe!(rig.angles => [0.; 3], rig.distance => 1000.);
         rig.step(&actors);
         assert_eq!(rig.position, [100., -800., 300.]);
         assert_eq!(rig.target, [100., 200., 300.]);
         rig.set_eye(1, [0., 0., 1000.], &actors, 1);
         assert!((rig.angles[0] - 315.).abs() < 0.0001);
         let live = (rig.position, rig.angles, rig.distance);
-        rig.entry = Some(EntryCamera::following(crate::CONTROLLED_ACTOR));
+        rig.entry = Some(FieldCamera::following(crate::CONTROLLED_ACTOR));
         rig.set_eye(0, [100., -800., 387.], &actors, 1);
-        let entry = &rig.entry.as_ref().unwrap().camera;
+        let entry = rig.entry.as_ref().unwrap();
         assert_eq!(entry.actor, crate::CONTROLLED_ACTOR);
         assert_eq!(entry.position, [100., -800., 387.]);
         assert_eq!(entry.angles, [0.; 3]);
@@ -732,40 +648,23 @@ mod tests {
     #[test]
     fn checkpoint_rebuilds_follow_view_with_locked_axes() {
         let player = Actor::new(1, [1100., 567., 0.]);
-        let mut camera = FieldCamera {
-            follow: true,
-            anchor_to_actor: true,
-            axes: [true, true, false],
-            position: [999., 888., 186.],
-            angles: [354., 0., 359.],
-            offset: [0., 0., 87.],
-            distance: 954.,
-            ..Default::default()
-        };
-        camera.target_bounds[1] = [-329.; 2];
-        let mut original = CameraRig {
-            angles: camera.angles,
-            distance: camera.distance,
-            position_rate: 8.,
-            target_rate: 8.,
-            ..Default::default()
-        };
-        *original.current_mut() = camera;
+        let mut entry = FieldCamera::following(1);
+        entry.axes = [true, true, false];
+        entry.position = [999., 888., 186.];
+        entry.angles = [354., 0., 359.];
+        entry.distance = 954.;
+        entry.position_bounds = FieldCamera::default().position_bounds;
+        entry.target_bounds = FieldCamera::default().target_bounds;
+        entry.target_bounds[1] = [-329.; 2];
+        let mut original = CameraRig::for_field_entry(1, Some(entry));
         let actors = [(1, player)].into();
         for _ in 0..240 {
             original.step(&actors);
         }
         let settings = original.settings(1).unwrap();
-        assert_eq!(settings.fixed_position, [0., 0., 186.]);
+        assert_eq!(settings.position, [0., 0., 186.]);
         let entry = settings.clone().entry(1).unwrap();
-        let mut restored = CameraRig {
-            angles: entry.camera.angles,
-            distance: entry.camera.distance,
-            position_rate: entry.position_rate,
-            target_rate: entry.target_rate,
-            ..Default::default()
-        };
-        *restored.current_mut() = entry.camera;
+        let mut restored = CameraRig::for_field_entry(1, Some(entry));
         assert_ne!(restored.position, original.position);
         restored.snap_follow_view(&actors);
         assert_eq!(restored.position, original.position);

@@ -1,7 +1,7 @@
 //! Short-lived lights, release patterns and their native phase transitions.
 use super::*;
 use crate::{
-    effect::{Blend, ORB_SPRITE, STAR_SPRITE, WORLD_GLOW_SPRITE},
+    effect::{BillboardController, Blend, ORB_SPRITE, STAR_SPRITE, WORLD_GLOW_SPRITE},
     world::random,
 };
 
@@ -52,7 +52,7 @@ parameters! {
     }
 }
 
-pub(super) fn flash(visit: Visit<'_>, sparks: bool, lifetime: u32) {
+pub(super) fn flash(visit: Visit<'_, '_>, sparks: bool, lifetime: u32) {
     let mut flash = visit.src.particle(33, lifetime);
     flash.field_fog = false;
     flash.size = [100.; 2];
@@ -84,7 +84,7 @@ impl Source {
 }
 
 impl Glow {
-    pub fn emit(&mut self, Visit { src, rng, out }: Visit<'_>) {
+    pub fn emit(&mut self, Visit { src, rng, out }: Visit<'_, '_>) {
         out.push(src.glow(self.palette, 2, self.size as f32, 200, 0.));
         let (sin, cos) = (src.age as f32 * 5.).to_radians().sin_cos();
         let (a, b) = self.angle.to_radians().sin_cos();
@@ -94,12 +94,12 @@ impl Glow {
             p.owner = self.retire_with_emitter.then_some(src.owner);
             out.push(p);
         }
-        self.angle += (random(rng) % 2) as f32;
+        self.angle += rng.sample(2);
     }
 }
 
 impl TwinGlow {
-    pub fn emit(&mut self, visit: Visit<'_>, phase: u8) {
+    pub fn emit(&mut self, visit: Visit<'_, '_>, phase: u8) {
         let Visit { src, rng, out } = visit;
         let mut publish = |mut p: BillboardEffect| {
             p.owner = Some(src.owner);
@@ -121,16 +121,16 @@ impl TwinGlow {
             publish(src.satellite(color, diameter, self.size / 5, radial));
         }
         self.angles[0] += 5.;
-        self.angles[1] += (random(rng) % 2) as f32;
+        self.angles[1] += rng.sample(2);
     }
 }
 
 impl Portal {
-    pub fn emit(&self, visit: Visit<'_>, actor: &Actor) {
+    pub fn emit(&self, visit: Visit<'_, '_>, actor: &Actor) {
         let Visit { src, rng, out } = visit;
         let mut emit = |recipe, diameter, alpha, rotation| {
             let color = match self.palette {
-                105..=108 => palette(self.palette, rng),
+                105..=108 => rng.palette(self.palette),
                 color => color as u16,
             };
             let mut p = src.glow(color, 2, diameter, alpha, 0.);
@@ -159,7 +159,7 @@ impl Portal {
 }
 
 impl Cardinal {
-    pub fn emit(&mut self, visit: Visit<'_>, heading: f32, phase: u8) {
+    pub fn emit(&mut self, visit: Visit<'_, '_>, heading: f32, phase: u8) {
         let Visit { src, rng, out } = visit;
         let center = src.center;
         const TURN_PER_BATCH: f32 = 30.;
@@ -195,7 +195,7 @@ impl Cardinal {
 }
 
 impl Inward {
-    pub fn emit(&self, visit: Visit<'_>, phase: &mut u8) -> Result<(), String> {
+    pub fn emit(&self, visit: Visit<'_, '_>, phase: &mut u8) -> Result<(), String> {
         let Visit { src, rng, out } = visit;
         let (center, owner, speed) = (src.center, src.owner, src.speed);
         const CONVERGE: u8 = 0;
@@ -214,7 +214,7 @@ impl Inward {
             };
             let axis = normalized(src.camera);
             for index in 0..self.count {
-                let mut mote = src.particle(palette(self.palette, rng), duration + 1);
+                let mut mote = src.particle(rng.palette(self.palette), duration + 1);
                 // The leading orb stays upright; its afterimages spin independently.
                 random(rng);
                 mote.owner = Some(owner);
@@ -243,7 +243,7 @@ impl Inward {
         }
         Ok(())
     }
-    fn release(&self, Visit { src, rng, out }: Visit<'_>) {
+    fn release(&self, Visit { src, rng, out }: Visit<'_, '_>) {
         let color = self.palette;
         let blend = (self.blend == 1).then_some(Blend::Alpha);
         const SPARKS: usize = 250;
@@ -259,7 +259,7 @@ impl Inward {
             owner: Some(src.owner),
             orientation: SpriteOrientation::Camera,
             growth: 25.,
-            ..RefractionPulse::ripple(src.center, src.born, LIFETIME)
+            ..RefractionPulse::ripple(src.center, out.tick, LIFETIME)
         });
         let mut glow = src.particle(if color < 105 { color as u16 } else { 33 }, LIFETIME);
         glow.owner = Some(src.owner);
@@ -268,13 +268,13 @@ impl Inward {
         out.push(glow);
         for _ in 0..SPARKS {
             let recipe = SPRITES[random(rng) as usize % SPRITES.len()];
-            let mut spark = src.particle(palette(color, rng), LIFETIME);
+            let mut spark = src.particle(rng.palette(color), LIFETIME);
             spark.owner = Some(src.owner);
             spark.field_fog = false;
             spark.blend = blend;
             spark.recipe = recipe;
-            spark.angular_velocity[2] = signed(rng, 3.);
-            let direction = random_rotation([1.; 3], rng);
+            spark.angular_velocity[2] = rng.signed(3.);
+            let direction = rng.tumble([1.; 3]);
             spark.velocity = normalized(direction).map(|v| v * SPEED);
             spark.size = [SPARK_SIZE; 2];
             out.push(spark);
@@ -282,9 +282,9 @@ impl Inward {
     }
 }
 
-pub(super) fn quake(visit: Visit<'_>, phase: &mut u8) {
+pub(super) fn quake(visit: Visit<'_, '_>, phase: &mut u8) {
     let Visit { src, out, .. } = visit;
-    let (tick, born, center) = (src.age, src.born, src.center);
+    let (tick, born, center) = (src.age, out.tick, src.center);
     const COLUMN: u8 = 1;
     const SHAKE: u8 = 2;
     const DONE: u8 = 3;
@@ -294,7 +294,7 @@ pub(super) fn quake(visit: Visit<'_>, phase: &mut u8) {
         out.shake = Some((COLUMN_TICKS + SHAKE_TICKS - tick - 1) as f32 / 10.);
     }
     if tick < COLUMN_TICKS {
-        let mut p = particle(center, born, 30, 21);
+        let mut p = particle(center, 30, 21);
         p.recipe = crate::effect::RING_SPRITE;
         p.orientation = SpriteOrientation::World;
         p.position[2] += (COLUMN_TICKS - tick) as f32 * 6.;

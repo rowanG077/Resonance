@@ -34,16 +34,15 @@ impl Key {
     }
 
     pub fn native_id(&self, library: &Library) -> Result<u16> {
-        let owner = &library.catalogue::<Entry>()?.get(self)?.character;
+        let owner = &library.entry(self)?.character;
         let local = owner
             .bindings::<Entry>(library)?
             .context("character has no native title selectors")?
             .original(self)?;
         let character = library
             .original_asset(&library.asset_reference(characters::Entry::FAMILY, owner.as_str())?)?;
-        ensure!(
-            (1..=256).contains(&character) && local <= 255,
-            "native title selector exceeds packed16 layout"
+        requirements!("native title selector exceeds packed16 layout" =>
+            (1..=256).contains(&character), local <= 255
         );
         Ok((((character - 1) << 8) | local) as u16)
     }
@@ -156,67 +155,19 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
             ))
         })
         .collect::<Result<_>>()?;
-    let mut result = Prepared {
-        rules,
-        awards: Default::default(),
-        entries: catalogue.clone(),
-    };
+    let mut awards = Vec::new();
     for (title, entry) in catalogue.iter() {
-        if let Some(priority) = entry.battle_priority {
-            result.awards.priorities.insert(title.clone(), priority);
-        }
+        awards.extend(entry.awards.values().map(|award| menu_data::TitleAward {
+            character: entry.character.clone(),
+            title: title.clone(),
+            priority: entry.battle_priority,
+            award: award.clone(),
+        }));
     }
-    let mut awards: Vec<_> = catalogue
-        .iter()
-        .flat_map(|(title, entry)| {
-            entry
-                .awards
-                .iter()
-                .map(move |(key, award)| (title, entry, key, award))
-        })
-        .collect();
-    awards.sort_by_key(|(title, _, key, award)| (award.order, *title, *key));
-    for (key, entry, _, award) in awards {
-        let owner = entry.character.clone();
-        match &award.condition {
-            Condition::Level { minimum } => result.awards.levels.push(menu_data::LevelTitleAward {
-                character: owner,
-                title: key.clone(),
-                minimum: *minimum,
-            }),
-            Condition::Combo { minimum } => result.awards.combos.push(menu_data::ComboTitleAward {
-                character: owner,
-                title: key.clone(),
-                minimum: *minimum,
-            }),
-            Condition::Battle {
-                manual,
-                at_entry,
-                formation,
-                check,
-            } => result.awards.battle.push(menu_data::BattleTitleAward {
-                character: owner,
-                title: key.clone(),
-                order: award.order,
-                manual: *manual,
-                at_entry: *at_entry,
-                formation: formation.clone(),
-                check: check.clone(),
-            }),
-            Condition::Equipment {
-                check_leader,
-                requirements,
-            } => result
-                .awards
-                .equipment
-                .push(menu_data::EquipmentTitleAward {
-                    character: owner,
-                    title: key.clone(),
-                    order: award.order,
-                    check_leader: *check_leader,
-                    requirements: requirements.clone(),
-                }),
-        }
-    }
-    Ok(result)
+    awards.sort_by_key(menu_data::TitleAward::notice_order);
+    Ok(Prepared {
+        rules,
+        awards,
+        entries: catalogue.clone(),
+    })
 }

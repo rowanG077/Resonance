@@ -1,9 +1,10 @@
 use super::*;
-use crate::battle::results::{
-    Results,
-    test_support::{Scenario, defeat, native_battle, native_fixture},
+use crate::battle::{
+    fixtures::{Native, Scenario, defeat},
+    results::Results,
 };
-use resonance_battle::{BattleOutcome, PreparedBattle, Side};
+use resonance_battle::{BattleOutcome, Side};
+use resonance_events::Fork;
 
 // Prepare terminal combat state; the lifecycle owns recognition and every result transition.
 fn fixture(defeated: Option<Side>) -> Result<Scenario> {
@@ -11,28 +12,22 @@ fn fixture(defeated: Option<Side>) -> Result<Scenario> {
 }
 
 fn fixture_with_performance(defeated: Option<Side>, perform: bool) -> Result<Scenario> {
-    native_fixture(
-        &[1],
-        |party, _, _| {
-            party.members[0].base_stats[1] = 40;
-            party.members[0].tp = 9;
-            Ok(())
-        },
-        |mut actors, setup| {
-            if let Some(side) = defeated {
-                defeat(&mut actors, side);
-            }
-            setup.style.play_music = true;
-            setup.style.celebrate = true;
-            setup.style.victory_performance = perform;
-            setup.victory_voices.insert(
-                setup.actors[0].1.clone(),
-                vec![[Some(resonance_battle::Sound::Stream(29)); 2]; 5],
-            );
-            setup.enemies[0].reward.gald = 50;
-            native_battle(actors)
-        },
-    )
+    let mut native = Native::new(&[1])?;
+    native.party.members[0].base_stats[1] = 40;
+    native.party.members[0].tp = 9;
+    native.stage(|actors, setup| {
+        if let Some(side) = defeated {
+            defeat(actors, side);
+        }
+        setup.style.play_music = true;
+        setup.style.celebrate = true;
+        setup.style.victory_performance = perform;
+        setup.victory_voices.insert(
+            setup.actors[0].1.clone(),
+            vec![[Some(resonance_battle::Sound::Stream(29)); 2]; 5],
+        );
+        setup.enemies[0].reward.gald = 50;
+    })
 }
 
 #[derive(Default)]
@@ -117,92 +112,42 @@ fn check_entry_fade(color: [u8; 3]) -> Result<()> {
 #[test]
 fn enemy_retreat_returns_after_departure_without_rewards_or_escape_history() -> Result<()> {
     use resonance_battle::{
-        ActionDefinition, ActionExecution, ActionKey, ActorSetup, EnemyBehavior, EnemyChoice,
-        EnemyDecisionDefinition, PreparedAttack, TargetPolicy,
+        ActionDefinition, EnemyBehavior, EnemyChoice, EnemyDecisionDefinition, EnemyId,
+        PreparedAttack,
     };
-    let mut fixture = native_fixture(
-        &[1],
-        |_, _, _| Ok(()),
-        |mut actors, setup| {
-            setup.enemies[0].reward.gald = 50;
-            setup.enemies[0].reward.experience = 100;
-            let enemy = actors.last_mut().unwrap();
-            enemy.hp = 1;
-            enemy.equipment.max_hp = 2;
-            let decision = EnemyDecisionDefinition {
-                enemy_id: resonance_battle::EnemyId(0),
-                engagement: resonance_content::battle_action::Engagement {
-                    nearby: 300.,
-                    small_party_limit: 2,
-                    normal_capacity: 3,
-                    unrestricted_difficulty: 2,
-                    unrestricted_capacity: 8,
-                    back_row_roll: 100.try_into().unwrap(),
-                },
-                disabled_choices: Vec::new(),
-                strategy: TargetPolicy::Nearest,
-                difficulty: resonance_battle::Difficulty::Normal,
-                choices: vec![EnemyChoice {
-                    action: ActionKey(0),
-                    physical_arte: false,
-                    weight: 0,
-                    chain_group: 0,
-                    followup_chance: 0,
-                    requirements: Default::default(),
-                    target_policy: None,
-                    target_allies: false,
-                    return_to_formation: false,
-                    returning: None,
-                    return_speed: None,
-                    guard_chance: 0,
-                    range: [0, 1],
-                    tp: 0,
-                    approach_minimum: 0.,
-                    approach_range: 1.,
-                    approach: None,
-                }],
-                back_row: vec![],
-                walk_speed: 1.,
-                walk_override: None,
-                cast_override: None,
-                behavior: Some(EnemyBehavior::Retreat {
-                    hp_percent: 50,
-                    after_ticks: 3600,
-                }),
-                walk_motion: None,
-                run_motion: None,
-                turn_ticks: 1,
-            };
-            PreparedBattle::new(
-                actors
-                    .into_iter()
-                    .map(|actor| {
-                        let setup = ActorSetup {
-                            enemy_decision: (actor.side == Side::Enemy).then(|| decision.clone()),
-                            ..Default::default()
-                        };
-                        (actor, setup)
-                    })
-                    .collect(),
-                vec![ActionDefinition {
-                    normal: None,
-                    tp_cost: 0,
-                    execution: ActionExecution::Attack(PreparedAttack::new(0)),
-                }]
-                .into(),
-                1,
-            )?
-            .finish()
-        },
-    )?;
+    let mut native = Native::new(&[1])?;
+    let action = native
+        .actions
+        .insert(ActionDefinition::attack(PreparedAttack::new(0), 0));
+    let choice = EnemyChoice {
+        weight: 0,
+        range: [0, 1],
+        approach_range: 1.,
+        ..EnemyChoice::new(action)
+    };
+    native.bindings[1].enemy_decision = Some(EnemyDecisionDefinition {
+        walk_speed: 1.,
+        turn_ticks: 1,
+        behavior: Some(EnemyBehavior::Retreat {
+            hp_percent: 50,
+            after_ticks: 3600,
+        }),
+        ..EnemyDecisionDefinition::new(EnemyId(0), vec![choice])
+    });
+    let mut fixture = native.stage(|actors, setup| {
+        setup.enemies[0].reward.gald = 50;
+        setup.enemies[0].reward.experience = 100;
+        let enemy = actors.last_mut().unwrap();
+        enemy.hp = 1;
+        enemy.equipment.max_hp = 2;
+    })?;
     let mut display = Display::default();
     let outcome = display.until_result(&mut fixture, 66, Input::default, |visit, f, _, _| {
         let transition = f.battle.transition().unwrap();
-        assert_eq!(transition.color, [0; 3]);
-        assert_eq!(transition.alpha, (visit * 4).min(255) as u8);
-        assert_eq!(
-            transition.wipe.as_ref().unwrap().progress,
-            visit.min(65) * 16,
+        observe!(format_args!("enemy retreat at visit {visit}");
+            transition.color => [0; 3];
+            transition.alpha => (visit * 4).min(255) as u8;
+            transition.wipe.as_ref().unwrap().progress => visit.min(65) * 16;
         );
     })?;
     assert_eq!(outcome.result, BattleResult::Escaped);
@@ -212,16 +157,12 @@ fn enemy_retreat_returns_after_departure_without_rewards_or_escape_history() -> 
     assert!(fixture.candidate.pending_results().is_none());
     assert!(display.requests.is_empty());
     let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
-    assert_eq!(
-        completed.party.battles.escaped,
-        fixture.field.battles.escaped
+    observe!("retreat settlement";
+        completed.party.battles.escaped => fixture.field.battles.escaped;
+        completed.party.battles.ordinary_escape_used => fixture.field.battles.ordinary_escape_used;
+        completed.party.items => fixture.field.items;
+        completed.party.gald => fixture.field.gald;
     );
-    assert_eq!(
-        completed.party.battles.ordinary_escape_used,
-        fixture.field.battles.ordinary_escape_used
-    );
-    assert_eq!(completed.party.items, fixture.field.items);
-    assert_eq!(completed.party.gald, fixture.field.gald);
     let vitals = |party: &resonance_events::party::Party| {
         party
             .members
@@ -266,7 +207,7 @@ fn menus_hold_feedback_and_presentation_failure_invalidates_the_encounter() -> R
     display.fail_present = true;
     assert!(fixture.visit(Input::default(), &mut display).is_err());
     assert_eq!(fixture.battle.phase(), BattlePhase::Finished);
-    assert!(fixture.lifecycle.command_frame().is_none());
+    assert!(fixture.lifecycle.commands().frame().is_none());
     assert!(fixture.lifecycle.take_command_events().is_empty());
     assert!(fixture.battle.finish_result().is_err());
     assert!(fixture.visit(Input::default(), &mut display).is_err());
@@ -303,11 +244,9 @@ fn defeat_plays_music_once_and_finishes_without_constructing_rewards() -> Result
             }
         },
     )?;
-    assert_eq!(outcome.result, BattleResult::Defeat);
-    assert!(fixture.candidate.pending_results().is_none());
+    observe!(outcome.result => BattleResult::Defeat, fixture.candidate.pending_results().is_none());
     let completed = fixture.candidate.finish(&fixture.battle, &outcome)?;
-    assert_eq!(completed.party.gald, 0);
-    assert_eq!(completed.party.members[0].hp, 0);
+    observe!(completed.party.gald => 0, completed.party.members[0].hp => 0);
     Ok(())
 }
 
@@ -455,9 +394,8 @@ fn battle_events_pause_combat_and_release_the_boss_hold_on_its_own_timer() -> Re
         let words: [u16; 12] = [
             4, 0, 0, 0, 0, 0x3000, 0x4000, delay, 0x3000, 0x4000, 0x2064, 0x20ff,
         ];
-        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
         Ok(Prepared::new(
-            Arc::new(symphonia_script::Program::decode(&bytes)?),
+            crate::common::decode_program(words)?,
             Arc::new(resonance_events::ResourceLibrary::default()),
         ))
     };
@@ -465,7 +403,7 @@ fn battle_events_pause_combat_and_release_the_boss_hold_on_its_own_timer() -> Re
     let boss = f
         .battle
         .actor_ids()
-        .find(|id| f.battle.actors()[id.index()].side == Side::Enemy)
+        .find(|id| f.battle.actors()[id].side == Side::Enemy)
         .unwrap();
     // A mod can release the boss before the rescue script interrupts the fight.
     let rescue_ticks = 48;
@@ -502,7 +440,7 @@ fn battle_events_pause_combat_and_release_the_boss_hold_on_its_own_timer() -> Re
         );
         assert_eq!(frame.event_dissolve, if tick == 19 { 255 } else { 0 });
         assert_eq!(f.battle.ledger().combat_ticks, 0);
-        assert_eq!(f.battle.actors()[boss.index()].hp, 60);
+        assert_eq!(f.battle.actors()[boss].hp, 60);
     }
     for tick in 1..=rescue_ticks {
         if tick == hold.hold_ticks + 1 {
@@ -513,23 +451,18 @@ fn battle_events_pause_combat_and_release_the_boss_hold_on_its_own_timer() -> Re
             assert_eq!(frame.event_dissolve, 255_u32.saturating_sub(tick * 8) as u8);
         }
         if tick > hold.hold_ticks {
-            assert_eq!(f.battle.actors()[boss.index()].hp, 20);
+            assert_eq!(f.battle.actors()[boss].hp, 20);
         }
     }
-    assert!(f.lifecycle.event().is_none());
-    assert_eq!(ticks(&f.battle), (rescue_ticks, rescue_ticks));
+    observe!(f.lifecycle.event().is_none(), ticks(&f.battle) => (rescue_ticks, rescue_ticks));
     let frame = f.visit(Input::default(), &mut display)?;
     assert!(!frame.cues.contains(&resonance_battle::Cue::ClearEffects));
     assert_eq!(ticks(&f.battle), (rescue_ticks, rescue_ticks + 1));
-    assert_eq!(f.battle.actors()[boss.index()].hp, 20);
+    assert_eq!(f.battle.actors()[boss].hp, 20);
     for tick in 0..6 {
         let frame = f.visit(Input::default(), &mut display)?;
         assert_eq!(
-            frame
-                .cues
-                .iter()
-                .filter(|cue| matches!(cue, resonance_battle::Cue::ClearEffects))
-                .count(),
+            resonance_content::count_matches!(frame.cues, resonance_battle::Cue::ClearEffects),
             usize::from(tick == 1),
             "only rescue entry disposes pre-event effects"
         );
@@ -538,11 +471,9 @@ fn battle_events_pause_combat_and_release_the_boss_hold_on_its_own_timer() -> Re
         assert_eq!(ticks(&f.battle), (rescue_ticks, rescue_ticks + 2));
     }
     let frame = f.visit(Input::default(), &mut display)?;
-    assert_eq!(frame.event_dissolve, 247);
-    assert!(f.lifecycle.event().is_none());
+    observe!(frame.event_dissolve => 247, f.lifecycle.event().is_none());
     let frame = f.visit(Input::with_pause(true), &mut display)?;
-    assert_eq!(frame.event_dissolve, 247);
-    assert_eq!(ticks(&f.battle), (rescue_ticks + 1, rescue_ticks + 3));
+    observe!(frame.event_dissolve => 247, ticks(&f.battle) => (rescue_ticks + 1, rescue_ticks + 3));
     Ok(())
 }
 
@@ -563,7 +494,7 @@ fn speculative_lifecycle_matches_real_visits_without_publishing_state() -> Resul
             let party = serde_json::to_value(live.candidate.persistent_party())?;
             let random = live.battle.random_state();
             let mut fork = resonance_events::OperationFork::default();
-            let mut lifecycle = live.lifecycle.fork_for_prediction(&mut fork);
+            let mut lifecycle = live.lifecycle.fork(&mut fork);
             let mut battle = live.battle.clone();
             let mut candidate = live.candidate.clone();
             let input = || Input::with_pause(tick % 7 == 0);
@@ -573,13 +504,12 @@ fn speculative_lifecycle_matches_real_visits_without_publishing_state() -> Resul
                 &mut candidate,
                 &mut Display::default(),
             )?;
-            assert_eq!(live.battle.snapshot(), before);
-            assert_eq!(live.battle.random_state(), random);
-            assert_eq!(
-                serde_json::to_value(live.candidate.persistent_party())?,
-                party
+            observe!("prediction isolation";
+                live.battle.snapshot() => before;
+                live.battle.random_state() => random;
+                serde_json::to_value(live.candidate.persistent_party())? => party;
+                fork.sources_unchanged();
             );
-            assert!(fork.sources_unchanged());
             let committed = live.visit(input(), &mut display)?;
             assert_eq!(predicted, committed);
             assert_eq!(battle.ledger(), live.battle.ledger());

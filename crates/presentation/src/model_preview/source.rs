@@ -62,9 +62,7 @@ impl Source {
     ) -> Result<super::Pending> {
         let key = key.clone();
         super::Pending::spawn(format!("model preview {key}"), move |cancelled| {
-            capture(&library, &key, || {
-                cancelled.load(std::sync::atomic::Ordering::Relaxed)
-            })
+            capture(&library, &key, cancelled)
         })
     }
 }
@@ -135,14 +133,10 @@ mod tests {
 
     #[test]
     fn named_preview_captures_model_edits_mod_assets_and_current_motion_timing() -> Result<()> {
-        use resonance_content::{
-            animation::{BankWriter, Motion, Skeleton},
-            library::{Library, Mod},
-        };
-        use std::fs;
-        let work = tempfile::tempdir()?;
-        let root = work.path().join("base");
-        let modification = work.path().join("mod");
+        use crate::test_support::Overlay;
+        use resonance_content::animation::{BankWriter, Motion, Skeleton};
+        let root = Overlay::base()?;
+        let modification = Overlay::empty()?;
         let owner = "models/previews/torent";
         let descriptor = format!("{owner}/model.jsonc");
         let key = resonance_content::model_preview::Key::new(owner)?;
@@ -151,17 +145,7 @@ mod tests {
         let bank = format!("{owner}/motions");
         let motion = format!("media/{bank}/idle.glb");
         let packed = "_packed/animations.glb";
-        fs::create_dir_all(root.join(owner))?;
-        fs::create_dir_all(root.join("_packed"))?;
-        fs::create_dir_all(modification.join(owner))?;
-        fs::create_dir_all(modification.join(format!("media/{bank}")))?;
-        fs::write(
-            root.join(resonance_content::library::DESCRIPTOR),
-            &serde_json::to_vec(&resonance_content::library::Descriptor {
-                version: resonance_content::library::VERSION,
-                game: resonance_content::library::GAME.into(),
-            })?,
-        )?;
+
         let mut definition = serde_json::json!({
              "scale": 1, "elevation": 4, "hidden_geometry": [], "behavior": null,
             "parts": [{"animation": 4, "attached_to": null, "additive": false,
@@ -169,12 +153,12 @@ mod tests {
                     "materials": [], "translation": [0,0,0], "autoplay": false,
                     "texture_animations": [],
                     "clips": [
-                        {"motion": format!("{bank}#idle"), "slots":[4], "duration_seconds": 99},
-                        {"motion": format!("{bank}#run"), "slots":[5]}
+                        {"motion": format!("{bank}#idle"), "resource_slot":4, "duration_seconds": 99},
+                        {"motion": format!("{bank}#run"), "resource_slot":5}
                     ]}
             ]
         });
-        fs::write(root.join(&descriptor), serde_json::to_vec(&definition)?)?;
+        root.save(&descriptor, &definition)?;
         let mesh_bytes = resonance_formats::gltf::pack_glb(
             &serde_json::json!({
                 "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
@@ -182,8 +166,8 @@ mod tests {
             }),
             &[],
         )?;
-        fs::write(root.join(&mesh), &mesh_bytes)?;
-        fs::write(root.join(&texture), b"original texture")?;
+        root.write(&mesh, &mesh_bytes)?;
+        root.write(&texture, b"original texture")?;
         let skeleton = Skeleton::single("root");
         let hold = |duration_frames| Motion {
             duration_frames,
@@ -192,15 +176,15 @@ mod tests {
         let mut writer = BankWriter::default();
         writer.push("run", &hold(60.), &skeleton)?;
         writer.push("Rest", &hold(30.), &skeleton)?;
-        fs::write(root.join(packed), &writer.finish()?[0])?;
-        fs::write(
-            root.join("motions.collection.jsonc"),
-            serde_json::to_vec(&serde_json::json!({
+        root.write(packed, &writer.finish()?[0])?;
+        root.save(
+            "motions.collection.jsonc",
+            serde_json::json!({
                 (format!("{bank}#idle")): {"source": packed, "clip": "Rest"},
                 (format!("{bank}#run")): {"source": packed, "clip": "run"}
-            }))?,
+            }),
         )?;
-        let base = Library::open(&root, &[])?;
+        let base = root.library()?;
         let first = capture(&base, &key, || false)?;
         assert_eq!(first.key, key);
         assert!(first.files.contains_key(&descriptor));
@@ -211,26 +195,16 @@ mod tests {
 
         definition["scale"] = 2.into();
         definition["behavior"] = serde_json::json!({"module":"appearance", "function":"apply"});
-        let script = modification.join("scripts/appearance.sym");
-        fs::create_dir_all(script.parent().unwrap())?;
+        let script = "scripts/appearance.sym";
         let source =
             "script model; use model; pub fn apply() { model::set_translation(0.0, 0.0, 2.0); }";
-        fs::write(&script, source)?;
-        fs::write(
-            modification.join(&descriptor),
-            serde_json::to_vec(&definition)?,
-        )?;
-        fs::write(modification.join(&texture), b"mod texture")?;
-        fs::write(modification.join(&motion), hold(90.).encode(&skeleton)?)?;
-        let library = Library::open(
-            &root,
-            &[Mod {
-                name: "model".into(),
-                root: modification.clone(),
-            }],
-        )?;
+        modification.write(script, source)?;
+        modification.save(&descriptor, &definition)?;
+        modification.write(&texture, b"mod texture")?;
+        modification.write(&motion, hold(90.).encode(&skeleton)?)?;
+        let library = root.modded("model", &modification)?;
         let second = capture(&library, &key, || false)?;
-        fs::write(&script, source.replace("2.0", "3.0"))?;
+        modification.write(script, source.replace("2.0", "3.0"))?;
         let edited = capture(&library, &key, || false)?;
         for (prepared, height) in [(&second, 2.), (&edited, 3.)] {
             let pose = prepared.behavior.as_ref().unwrap().evaluate(|_| false)?;
@@ -277,7 +251,7 @@ mod tests {
             .is_err()
         );
 
-        fs::write(modification.join(&motion), b"invalid edited motion")?;
+        modification.write(&motion, b"invalid edited motion")?;
         let error = match capture(&library, &key, || false) {
             Ok(_) => anyhow::bail!("invalid motion reused old preview"),
             Err(error) => format!("{error:#}"),

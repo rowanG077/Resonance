@@ -1,6 +1,6 @@
 //! World prompts and skits share the field bitmap font and portrait renderer.
 use super::*;
-use resonance_game::overworld::{Prompt, Session, World as Region};
+use resonance_game::overworld::Session;
 #[path = "field_ui_world_map.rs"]
 mod map;
 
@@ -22,14 +22,7 @@ impl Artwork {
         images: &mut Assets<Image>,
         resident: &Resident,
     ) -> Result<Self> {
-        let mut common = super::Artwork::load_shared(
-            files,
-            &BTreeMap::new(),
-            server,
-            materials,
-            images,
-            resident,
-        )?;
+        let mut common = super::Artwork::load_shared(files, server, materials, images, resident)?;
         common.prepare(commands, materials);
         common
             .dialogue
@@ -37,11 +30,7 @@ impl Artwork {
             .extend(common.menu.prepare_world_maps()?);
         let graphics = match resident.0.lock().unwrap().world.clone() {
             Some(graphics) => graphics,
-            None => Graphics::prepare(
-                &common.menu,
-                &common.dialogue.surfaces[FONT_ATLAS],
-                commands,
-            )?,
+            None => Graphics::prepare(&common.menu, &common.dialogue.font, commands)?,
         };
         Ok(Self {
             common,
@@ -73,7 +62,7 @@ impl Artwork {
     ) -> Result<()> {
         let mut batch = Batch::default();
         let menu = &self.common.menu;
-        let font = self.common.font.as_ref();
+        let font = self.common.font().as_ref();
         let tick = session.events.tick();
         let camera_mode = session.travel.state().alternate_perspective;
         if self
@@ -128,7 +117,7 @@ impl Artwork {
                         .get(&line.speaker)
                         .map(|name| name.as_str().into())
                 });
-            let spec = &self.common.spec;
+            let spec = &menu.skin().dialogue;
             let wide = spec.layout.widescreen.then_some(&spec.glyph_widths);
             subtitle(
                 &mut batch,
@@ -140,39 +129,7 @@ impl Artwork {
                 alpha,
             )?;
         }
-        let prompt = match session.prompt() {
-            Some(Prompt::ChangeWorld { destination }) => Some(
-                if *destination == Region::Sylvarant {
-                    menu.world_label("world_to_sylvarant", "Go to Sylvarant?")
-                } else {
-                    menu.world_label("world_to_tethe_alla", "Go to Tethe'alla?")
-                }
-                .into(),
-            ),
-            Some(Prompt::Enter { name, .. }) => Some(name.clone()),
-            Some(Prompt::Guidepost { name }) => Some(
-                menu.world_label(
-                    "world_guidepost",
-                    "Long-range Mode is now available in\n%s.",
-                )
-                .replace("%s", name),
-            ),
-            Some(Prompt::Item { item, received }) => {
-                let template = if *received {
-                    menu.world_label("world_item", "Obtained %s.")
-                } else {
-                    menu.world_label(
-                        "world_item_full",
-                        "Found %s,\nbut you cannot carry any more.",
-                    )
-                };
-                Some(template.replace(
-                    "%s",
-                    text.items.get(item).context("world item name missing")?,
-                ))
-            }
-            None => None,
-        };
+        let prompt = menu.world_prompt(session, text)?;
         let source = Source::World(session, prompt.as_deref());
         self.graphics
             .layer

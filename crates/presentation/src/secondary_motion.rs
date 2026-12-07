@@ -2,33 +2,36 @@
 //! The inverted outline hull consumes the primary skeleton's result.
 use super::field_audit::Request::SecondaryMotion;
 use super::field_view::{ActorPart, Art, State};
-use super::sparse_animation::affine::{Helper as TransformHelper, Locals, Pose, rotation};
+use super::sparse_animation::affine::{
+    Helper as TransformHelper, Locals, Pose, ProjectedPose, rotation,
+};
 use bevy::prelude::*;
-use resonance_content::secondary_motion::Chain;
-use std::collections::{BTreeMap, BTreeSet};
+use resonance_content::secondary_motion::{Chain, Forces};
+type Simulation = resonance_content::secondary_motion::Simulation<Vec3>;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 const SETTLE_UPDATES: u32 = 300;
 
 #[derive(Component, Clone)]
 pub(super) struct Rig {
     root: Entity,
-    bones: BTreeMap<u16, Bone>,
-    authored_nodes: Vec<u16>,
-    chains: Vec<DrivenChain>,
+    binding: Arc<Binding>,
+    simulations: Vec<Simulation>,
     tick: Option<u32>,
     pub(super) pose: BTreeMap<u16, GlobalTransform>,
     impulses: BTreeMap<u32, Vec3>,
     disabled: bool,
 }
-#[derive(Clone)]
-struct DrivenChain {
-    name: String,
-    pose_attraction: f32,
-    chain: Chain,
-    simulation: Simulation,
+/// Predictions copy only evolving state. The live pose and every speculative
+/// branch refer to the same validated joint map and chain definitions.
+struct Binding {
+    bones: BTreeMap<u16, Bone>,
+    authored_nodes: Vec<u16>,
+    chains: Vec<Chain>,
 }
-
-#[derive(Clone)]
 struct Bone {
     entity: Entity,
     parent: Entity,
@@ -67,42 +70,53 @@ pub(super) fn publish(
     }
 }
 
-/// Cache shared ancestors while solving the disposable skeleton.
-pub(super) fn predicted<'a>(
-    helper: &'a TransformHelper,
-    locals: &'a BTreeMap<Entity, Pose>,
-    adjustments: &'a Locals,
-) -> impl FnMut(Entity) -> Option<(GlobalTransform, bool)> + 'a {
-    let mut cache = bevy::ecs::entity::EntityHashMap::default();
-    move |e| {
-        let world = helper
-            .predicted_global(e, locals, adjustments, &BTreeMap::new(), Some(&mut cache))
-            .ok()?;
-        Some((world, helper.predicted_has_affine(e, locals)))
-    }
-}
-
-/// A solver works in bone indices. Each rendered copy binds those indices to
-/// its own entities, just as the committed preview and its outline do.
-pub(super) struct PredictedPose {
-    worlds: BTreeMap<u16, GlobalTransform>,
-    pins: BTreeMap<u16, u16>,
-}
-
-impl PredictedPose {
-    pub(super) fn bind(
+impl ProjectedPose {
+    /// Solve from the authored hierarchy before overlaying the projected joints.
+    pub fn predict(
         &self,
+        helper: &TransformHelper,
         rig: &Rig,
-        worlds: &mut BTreeMap<Entity, GlobalTransform>,
-        pins: &mut BTreeMap<Entity, Entity>,
-    ) {
-        for (node, &world) in &self.worlds {
-            let Some(bone) = rig.bones.get(node) else {
+        tick: u32,
+        field: Option<(&resonance_events::Actor, &resonance_events::GameWorld)>,
+        carrier: Option<GlobalTransform>,
+        chains: &[String],
+    ) -> Option<Rig> {
+        rig.tick?;
+        let Pose::Trs(mut root) = self.locals[&rig.root] else {
+            return None;
+        };
+        let mut branch = rig.clone();
+        if let Some((actor, world)) = field {
+            branch.controls(actor, world);
+            root.rotation = model_rotation(actor);
+        }
+        let mut cache = default();
+        branch.solve(root, carrier, tick, false, chains, |e| {
+            let world = helper.predicted_global(e, self, Some(&mut cache)).ok()?;
+            Some((world, helper.predicted_has_affine(e, &self.locals)))
+        })?;
+        Some(branch)
+    }
+
+    /// The primary and its outline bind the same joint indices to their own entities.
+    pub fn bind(&mut self, rig: &Rig, solved: &Rig) {
+        let joint = |node: &u16| rig.binding.bones.get(node).map(|bone| bone.entity);
+        for (node, &world) in &solved.pose {
+            if let Some(entity) = joint(node) {
+                self.dynamics.insert(entity, world);
+            }
+        }
+        for chain in &solved.binding.chains {
+            let joints = &chain.joints;
+            let Some(pin) = joint(&joints[0].node) else {
                 continue;
             };
-            worlds.insert(bone.entity, world);
-            if let Some(pin) = self.pins.get(node).and_then(|root| rig.bones.get(root)) {
-                pins.insert(bone.entity, pin.entity);
+            for target in &joints[..joints.len() - 1] {
+                if solved.pose.contains_key(&target.node)
+                    && let Some(entity) = joint(&target.node)
+                {
+                    self.driven.insert(entity, pin);
+                }
             }
         }
     }
@@ -128,41 +142,6 @@ impl Rig {
         }
     }
 
-    pub(super) fn predict(
-        &self,
-        actor: &resonance_events::Actor,
-        world: &resonance_events::GameWorld,
-        scale: Vec3,
-        carrier: Option<GlobalTransform>,
-        pose_chains: &[String],
-        authored_pose: impl FnMut(Entity) -> Option<(GlobalTransform, bool)>,
-    ) -> Option<PredictedPose> {
-        self.tick?;
-        let authored = self.authored(authored_pose)?;
-        let mut branch = self.clone();
-        branch.controls(actor, world);
-        let forces = branch.forces(world.tick, false);
-        let model_rotation = model_rotation(actor);
-        let worlds = branch.evaluate(
-            authored,
-            scale,
-            model_rotation,
-            carrier,
-            pose_chains,
-            &forces,
-        );
-        let pins = self
-            .chains
-            .iter()
-            .flat_map(|driven| {
-                let joints = &driven.chain.joints;
-                joints[..joints.len() - 1]
-                    .iter()
-                    .map(|joint| (joint.node, joints[0].node))
-            })
-            .collect();
-        Some(PredictedPose { worlds, pins })
-    }
     pub(super) fn new(
         root: Entity,
         spec: &resonance_content::ScenePart,
@@ -190,6 +169,10 @@ impl Rig {
                 Some((index as u16, Bone { entity, parent }))
             })
             .collect();
+        Self::assembled(root, bones, chains)
+    }
+
+    fn assembled(root: Entity, bones: BTreeMap<u16, Bone>, chains: Vec<Chain>) -> Option<Self> {
         // Only chain joints and collision-plane anchors need authored world
         // transforms. Validate that same set before allocating the simulation.
         let mut active = BTreeSet::new();
@@ -202,22 +185,14 @@ impl Rig {
         if !active.iter().all(|node| bones.contains_key(node)) {
             return None;
         }
-        let authored_nodes = active.into_iter().collect();
         Some(Self {
             root,
-            bones,
-            authored_nodes,
-            chains: spec
-                .secondary_motion
-                .active()
-                .zip(chains)
-                .map(|(definition, chain)| DrivenChain {
-                    name: definition.name.clone(),
-                    pose_attraction: definition.pose_attraction,
-                    chain,
-                    simulation: Simulation::default(),
-                })
-                .collect(),
+            simulations: vec![Simulation::default(); chains.len()],
+            binding: Arc::new(Binding {
+                bones,
+                authored_nodes: active.into_iter().collect(),
+                chains,
+            }),
             tick: None,
             pose: BTreeMap::new(),
             impulses: BTreeMap::new(),
@@ -237,23 +212,19 @@ impl Rig {
         let Pose::Trs(actor) = helper.local(self.root).ok()? else {
             panic!("secondary-motion actor root must expose its scale")
         };
-        let authored = self.authored(|entity| {
-            Some((
-                helper.compute_global_transform(entity).ok()?,
-                helper.has_affine(entity),
-            ))
-        })?;
-        let forces = self.forces(tick, settle);
-        self.pose = self.evaluate(
-            authored,
-            actor.scale,
-            model_rotation,
+        self.solve(
+            actor.with_rotation(model_rotation),
             carrier,
+            tick,
+            settle,
             pose_chains,
-            &forces,
-        );
-        self.tick = Some(tick);
-        Some(())
+            |entity| {
+                Some((
+                    helper.compute_global_transform(entity).ok()?,
+                    helper.has_affine(entity),
+                ))
+            },
+        )
     }
 
     /// Sample a complete animation endpoint without publishing it to the live hierarchy.
@@ -266,24 +237,13 @@ impl Rig {
         mut locals: BTreeMap<Entity, Pose>,
     ) -> Option<()> {
         locals.insert(self.root, root.into());
-        let mut cache = bevy::ecs::entity::EntityHashMap::default();
-        let authored = self.authored(|entity| {
+        let mut cache = default();
+        self.solve(root, None, tick, true, pose_chains, |entity| {
             Some((
                 helper.global_with(entity, &locals, Some(&mut cache)).ok()?,
                 helper.predicted_has_affine(entity, &locals),
             ))
-        })?;
-        let forces = self.forces(tick, true);
-        self.pose = self.evaluate(
-            authored,
-            root.scale,
-            root.rotation,
-            None,
-            pose_chains,
-            &forces,
-        );
-        self.tick = Some(tick);
-        Some(())
+        })
     }
 
     /// A change of render origin moves all stored points equally, never velocity.
@@ -292,8 +252,7 @@ impl Rig {
         if offset.is_none() {
             self.tick = None;
         }
-        for driven in &mut self.chains {
-            let simulation = &mut driven.simulation;
+        for simulation in &mut self.simulations {
             let Some(delta) = offset else {
                 *simulation = Simulation::default();
                 continue;
@@ -301,7 +260,6 @@ impl Rig {
             for point in simulation
                 .positions
                 .iter_mut()
-                .chain(&mut simulation.previous)
                 .chain(&mut simulation.targets)
             {
                 *point += delta;
@@ -336,18 +294,20 @@ impl Rig {
     ) -> Vec<(u16, crate::sparse_animation::affine::PoseEndpoint)> {
         use crate::sparse_animation::affine::{PoseEndpoint, PosePair, PoseSpace};
         let mut endpoints = BTreeMap::new();
-        for (from, to) in self.chains.iter().zip(&future.chains) {
-            let joints = &from.chain.joints;
+        for ((chain, from), to) in self
+            .binding
+            .chains
+            .iter()
+            .zip(&self.simulations)
+            .zip(&future.simulations)
+        {
+            let joints = &chain.joints;
             let pin = joints[0].node;
             let guide = joints.last().unwrap().node;
-            let targets = from
-                .simulation
-                .targets
-                .first()
-                .zip(to.simulation.targets.first());
+            let targets = from.targets.first().zip(to.targets.first());
             for joint in joints {
                 let node = joint.node;
-                let entity = self.bones[&node].entity;
+                let entity = self.binding.bones[&node].entity;
                 let Some((a, b)) = self.pose.get(&node).zip(future.pose.get(&node)) else {
                     continue;
                 };
@@ -361,7 +321,7 @@ impl Rig {
                 {
                     PoseSpace::Pinned([a, b])
                 } else {
-                    PoseSpace::Dynamic(self.bones[&pin].entity)
+                    PoseSpace::Dynamic(self.binding.bones[&pin].entity)
                 };
                 endpoints.insert(
                     node,
@@ -384,7 +344,7 @@ impl Rig {
         endpoints
             .iter()
             .filter_map(|&(node, mut endpoint)| {
-                let entity = self.bones.get(&node)?.entity;
+                let entity = self.binding.bones.get(&node)?.entity;
                 if entity != endpoint.entity && matches!(endpoint.space, PoseSpace::Pinned(_)) {
                     endpoint.space = PoseSpace::Dynamic(endpoint.entity);
                 }
@@ -394,17 +354,37 @@ impl Rig {
             .collect()
     }
 
-    fn authored(
-        &self,
+    /// Committed, predicted and world-map samples differ only in which
+    /// hierarchy supplies authored joints and how the actor is placed.
+    fn solve(
+        &mut self,
+        root: Transform,
+        carrier: Option<GlobalTransform>,
+        tick: u32,
+        settle: bool,
+        chains: &[String],
         mut sample: impl FnMut(Entity) -> Option<(GlobalTransform, bool)>,
-    ) -> Option<BTreeMap<u16, Authored>> {
-        self.authored_nodes
+    ) -> Option<()> {
+        let authored = self
+            .binding
+            .authored_nodes
             .iter()
             .map(|&node| {
-                let (world, affine) = sample(self.bones[&node].entity)?;
+                let (world, affine) = sample(self.binding.bones[&node].entity)?;
                 Some((node, Authored { world, affine }))
             })
-            .collect()
+            .collect::<Option<_>>()?;
+        let forces = self.forces(tick, settle);
+        self.pose = self.evaluate(
+            authored,
+            root.scale,
+            root.rotation,
+            carrier,
+            chains,
+            &forces,
+        );
+        self.tick = Some(tick);
+        Some(())
     }
 
     fn evaluate(
@@ -424,9 +404,7 @@ impl Rig {
             }
         }
         let mut output = BTreeMap::new();
-        for driven in &mut self.chains {
-            let chain = &driven.chain;
-            let simulation = &mut driven.simulation;
+        for (chain, simulation) in self.binding.chains.iter().zip(&mut self.simulations) {
             let targets: Vec<_> = chain
                 .joints
                 .iter()
@@ -434,14 +412,7 @@ impl Rig {
                 .collect();
             if self.disabled {
                 // Pin disabled joints to the animated pose.
-                if simulation.positions.len() != targets.len() {
-                    simulation.reset(&targets);
-                }
-                simulation.positions[1..].copy_from_slice(&targets[1..]);
-                simulation.previous[1..].copy_from_slice(&targets[1..]);
-                simulation.rotations.fill(Default::default());
-                simulation.targets = targets;
-                simulation.heading = Some(model_rotation);
+                simulation.pin(targets, model_rotation);
                 continue;
             }
             let plane = chain.collision_plane.as_ref().map(|p| {
@@ -455,12 +426,18 @@ impl Rig {
                     p.strength,
                 )
             });
-            let attraction = if pose_chains.contains(&driven.name) {
-                driven.pose_attraction
+            let attraction = if pose_chains.contains(&chain.name) {
+                chain.pose_attraction
             } else {
                 chain.attraction
             };
-            simulation.advance(chain, &targets, plane, attraction, forces, model_rotation);
+            simulation.advance(
+                chain,
+                &targets,
+                plane,
+                attraction,
+                Forces::Field(forces, model_rotation.to_array()),
+            );
             // Keep the terminal guide at its animated world pose.
             let tip = chain.joints.last().unwrap().node;
             output.entry(tip).or_insert(authored[&tip].world);
@@ -510,12 +487,12 @@ impl Rig {
         let mut cache = bevy::ecs::entity::EntityHashMap::default();
         let empty = BTreeMap::new();
         for (&node, &world) in pose {
-            if let Some(bone) = self.bones.get(&node) {
+            if let Some(bone) = self.binding.bones.get(&node) {
                 helper.cache_world(&mut cache, bone.entity, world);
             }
         }
         for (&node, world) in pose {
-            let Some(bone) = self.bones.get(&node) else {
+            let Some(bone) = self.binding.bones.get(&node) else {
                 continue;
             };
             if let Ok(parent) = helper.global_with(bone.parent, &empty, Some(&mut cache)) {
@@ -625,10 +602,8 @@ pub(super) fn diagnostic(world: &mut World) -> serde_json::Value {
     let mut query = world.query::<(&ActorPart, &Rig)>();
     serde_json::json!(query.iter(world).filter(|(part, _)| part.part == 0).map(|(part, rig)| {
         serde_json::json!({"actor":part.actor,"tick":rig.tick,
-            "nodes":rig.bones.iter().filter_map(|(node,bone)|world.get::<GlobalTransform>(bone.entity).map(|pose|serde_json::json!({"node":node,"world":pose.to_matrix().to_cols_array()}))).collect::<Vec<_>>(),
-            "chains":rig.chains.iter().map(|driven| {
-            let chain = &driven.chain;
-            let simulation = &driven.simulation;
+            "nodes":rig.binding.bones.iter().filter_map(|(node,bone)|world.get::<GlobalTransform>(bone.entity).map(|pose|serde_json::json!({"node":node,"world":pose.to_matrix().to_cols_array()}))).collect::<Vec<_>>(),
+            "chains":rig.binding.chains.iter().zip(&rig.simulations).map(|(chain,simulation)| {
             serde_json::json!({"root":chain.joints[0].node,"positions":simulation.positions.iter().map(|p|p.to_array()).collect::<Vec<_>>(),
                 "targets":simulation.targets.iter().map(|p|p.to_array()).collect::<Vec<_>>(),
                 "velocity":simulation.velocity.iter().map(|p|p.to_array()).collect::<Vec<_>>()})
@@ -639,6 +614,7 @@ pub(super) fn diagnostic(world: &mut World) -> serde_json::Value {
 #[allow(clippy::type_complexity)] // Snapshot authored world poses before writing local bones.
 pub(super) fn apply(
     state: State,
+    capture: Option<Res<crate::field_view::Checkpoint>>,
     art: Res<Art>,
     mut rigs: Query<(&ActorPart, &mut Rig)>,
     parts: Query<&ActorPart>,
@@ -646,10 +622,10 @@ pub(super) fn apply(
     mut transforms: ParamSet<(TransformHelper, (Query<&mut Transform>, ResMut<Locals>))>,
     mut applied: ResMut<super::field_audit::Applied>,
 ) {
-    let events = &state.get().events;
+    let events = &state.events;
     let world = &events.world;
     let tick = events.tick();
-    let settle = state.checkpoint.is_some();
+    let settle = capture.is_some();
     let mut primary = BTreeMap::new();
     let helper = transforms.p0();
     let mut frames = None;
@@ -710,100 +686,42 @@ pub(super) fn apply(
     publish(locals, transforms.p1(), true);
 }
 
-#[derive(Default, Clone)]
-struct Simulation {
-    positions: Vec<Vec3>,
-    previous: Vec<Vec3>,
-    rotations: Vec<resonance_content::secondary_motion::SegmentRotation>,
-    velocity: Vec<Vec3>,
-    targets: Vec<Vec3>,
-    heading: Option<Quat>,
-}
-impl Simulation {
-    fn reset(&mut self, targets: &[Vec3]) {
-        self.positions = targets.to_vec();
-        self.previous = targets.to_vec();
-        self.rotations = vec![Default::default(); targets.len()];
-        self.velocity = vec![Vec3::ZERO; targets.len()];
-        self.targets = targets.to_vec();
-    }
-    fn advance(
-        &mut self,
-        chain: &Chain,
-        targets: &[Vec3],
-        plane: Option<(Vec3, f32, f32)>,
-        attraction: f32,
-        forces: &[Vec3],
-        heading: Quat,
-    ) {
-        if self.positions.len() != targets.len() {
-            self.reset(targets);
-        }
-        let previous_targets = std::mem::take(&mut self.targets);
-        let previous_heading = self.heading.unwrap_or(heading);
-        for (step, force) in forces.iter().enumerate() {
-            // Catch-up ticks consume interpolated authored targets; rendering
-            // additional frames without a field tick does not advance physics.
-            let t = (step + 1) as f32 / forces.len() as f32;
-            let targets: Vec<_> = previous_targets
-                .iter()
-                .zip(targets)
-                .map(|(a, b)| a.lerp(*b, t))
-                .collect();
-            for (index, joint) in chain.joints.iter().enumerate() {
-                let position = self.positions[index];
-                self.positions[index] += (targets[index] - position) * attraction
-                    + Vec3::new(0., 0., -0.98 * joint.gravity);
-            }
-            // Attraction can pull a large displacement within the chain's
-            // recovery radius. Test afterwards, before applying momentum.
-            if self.positions[0].distance(targets[0]) > 100. {
-                self.reset(&targets);
-            } else {
-                for (position, velocity) in self.positions.iter_mut().zip(&mut self.velocity) {
-                    *velocity += *force;
-                    *position += *velocity;
-                }
-            }
-            // The field pin measures velocity against this tick's target.
-            self.previous[0] = targets[0];
-            resonance_content::secondary_motion::Environment {
-                relaxed_constraints: true,
-                ..Default::default()
-            }
-            .constrain(&mut self.positions, &targets, plane);
-            for (index, joint) in chain.joints.iter().enumerate() {
-                self.velocity[index] =
-                    (self.positions[index] - self.previous[index]) * joint.damping;
-                self.previous[index] = self.positions[index];
-            }
-            if !chain.preserve_rotation && chain.rotation_locks == [false; 2] {
-                // Transport the basis through every simulated direction, including catch-up ticks.
-                let inverse = previous_heading.slerp(heading, t).inverse();
-                for ((rotation, rest), solved) in self
-                    .rotations
-                    .iter_mut()
-                    .zip(targets.windows(2))
-                    .zip(self.positions.windows(2))
-                {
-                    rotation.update(
-                        chain,
-                        (inverse * (rest[1] - rest[0])).to_array().into(),
-                        (inverse * (solved[1] - solved[0])).to_array().into(),
-                    );
-                }
-            }
-        }
-        self.heading = Some(heading);
-        self.targets = targets.to_vec();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        sparse_animation::affine::PoseFixture,
+        test_support::{TestApp, observe},
+    };
     use bevy::math::Affine3A;
-    use resonance_content::secondary_motion::Joint;
+
+    pub(super) fn impulses(forces: &[Vec3]) -> Forces<'_, Vec3> {
+        Forces::Field(forces, Quat::IDENTITY.to_array())
+    }
+
+    /// Evaluate the specified world-space targets directly, bypassing carrier transforms.
+    pub(super) fn driven(
+        rig: &mut Rig,
+        targets: impl IntoIterator<Item = GlobalTransform>,
+        selected: &[String],
+        forces: &[Vec3],
+    ) -> BTreeMap<u16, GlobalTransform> {
+        let authored = rig.binding.chains[0]
+            .joints
+            .iter()
+            .zip(targets)
+            .map(|(joint, world)| {
+                (
+                    joint.node,
+                    Authored {
+                        world,
+                        affine: false,
+                    },
+                )
+            })
+            .collect();
+        rig.evaluate(authored, Vec3::ONE, Quat::IDENTITY, None, selected, forces)
+    }
 
     pub(super) fn chain(
         nodes: impl IntoIterator<Item = u16>,
@@ -813,18 +731,9 @@ mod tests {
         preserve_rotation: bool,
     ) -> Chain {
         Chain {
-            joints: nodes
-                .into_iter()
-                .map(|node| Joint {
-                    node,
-                    gravity,
-                    damping,
-                })
-                .collect(),
             attraction,
             preserve_rotation,
-            rotation_locks: [false; 2],
-            collision_plane: None,
+            ..Chain::uniform(nodes, gravity, damping)
         }
     }
 
@@ -835,25 +744,18 @@ mod tests {
         chain: Chain,
         pose_attraction: f32,
     ) -> Rig {
-        Rig {
-            root,
-            bones: bones
-                .iter()
-                .enumerate()
-                .map(|(i, &(entity, parent))| (i as u16, Bone { entity, parent }))
-                .collect(),
-            authored_nodes: (0..bones.len() as u16).collect(),
-            chains: vec![DrivenChain {
-                name: name.into(),
-                pose_attraction,
-                chain,
-                simulation: default(),
-            }],
-            tick: None,
-            pose: default(),
-            impulses: default(),
-            disabled: false,
-        }
+        let bones = chain
+            .joints
+            .iter()
+            .zip(bones)
+            .map(|(joint, &(entity, parent))| (joint.node, Bone { entity, parent }))
+            .collect();
+        let chain = Chain {
+            name: name.into(),
+            pose_attraction,
+            ..chain
+        };
+        Rig::assembled(root, bones, vec![chain]).unwrap()
     }
     #[test]
     fn speculative_physics_matches_a_real_step_without_mutation_or_heap_calls() {
@@ -868,81 +770,57 @@ mod tests {
             &targets,
             None,
             chain.attraction,
-            &[Vec3::ZERO; 30],
-            Quat::IDENTITY,
+            impulses(&[Vec3::ZERO; 30]),
         );
         let mut rig = rig(root, &entities.map(|e| (e, root)), "test", chain, 0.2);
-        rig.chains[0].simulation = simulation;
+        rig.simulations[0] = simulation;
         rig.tick = Some(30);
         let actor = resonance_events::Actor::new(1, [0.; 3]);
-        let authored: BTreeMap<_, _> = targets
-            .iter()
-            .enumerate()
-            .map(|(i, &p)| {
-                (
-                    i as u16,
-                    Authored {
-                        world: Transform::from_translation(p + Vec3::X * 2.).into(),
-                        affine: false,
-                    },
-                )
-            })
-            .collect();
+        let targets_now = targets.map(|p| Transform::from_translation(p + Vec3::X * 2.));
+        let mut frame = ProjectedPose::default();
+        frame.locals.insert(root, Transform::IDENTITY.into());
+        frame
+            .locals
+            .extend(entities.into_iter().zip(targets_now.map(Pose::from)));
+        let mut helpers = bevy::ecs::system::SystemState::<TransformHelper>::new(&mut world);
+        let helper = helpers.get(&world).unwrap();
         // The carried rig returns poses relative to its carrier, while the
         // reference advances the same joints directly in field coordinates.
         let carrier = GlobalTransform::from(
             Transform::from_xyz(5., -3., 7.).with_rotation(Quat::from_rotation_x(0.75)),
         );
-        let field_targets = authored
-            .iter()
-            .map(|(&node, bone)| {
-                (
-                    node,
-                    Authored {
-                        world: carrier * bone.world,
-                        affine: bone.affine,
-                    },
-                )
-            })
-            .collect();
         let mut real = rig.clone();
-        let expected = real.evaluate(
-            field_targets,
-            Vec3::ONE,
-            Quat::IDENTITY,
-            None,
-            &[],
-            &[Vec3::ZERO],
-        );
+        let field_targets = targets_now.map(|transform| carrier * GlobalTransform::from(transform));
+        let expected = driven(&mut real, field_targets, &[], &[Vec3::ZERO]);
         let mut next_world = resonance_events::GameWorld::default();
         next_world.tick = 31;
         let mut storage = resonance_game::field::PredictionBuffer::new().unwrap();
+        let predict = || {
+            frame
+                .predict(
+                    &helper,
+                    &rig,
+                    next_world.tick,
+                    Some((&actor, &next_world)),
+                    Some(carrier),
+                    &[],
+                )
+                .unwrap()
+        };
         let counts = resonance_game::simulation_memory::system_calls();
         for _ in 0..120 {
-            let pose = storage
-                .execute(|| {
-                    rig.predict(&actor, &next_world, Vec3::ONE, Some(carrier), &[], |e| {
-                        let i = entities.iter().position(|&n| n == e)?;
-                        Some((authored[&(i as u16)].world, false))
-                    })
-                    .unwrap()
-                })
-                .unwrap();
+            let pose = storage.execute(&predict).unwrap();
             for (node, target) in &expected {
-                assert!(
-                    (carrier * pose.worlds[node])
-                        .affine()
-                        .abs_diff_eq(target.affine(), 1e-5)
-                );
+                let solved = (carrier * pose.pose[node]).affine();
+                assert!(solved.abs_diff_eq(target.affine(), 1e-5), "node {node}");
             }
         }
-        assert_eq!(counts, resonance_game::simulation_memory::system_calls());
-        assert_eq!(rig.tick, Some(30));
-        assert_ne!(
-            rig.chains[0].simulation.positions,
-            real.chains[0].simulation.positions
-        );
-        assert_eq!(rig.chains[0].simulation.targets, targets);
+        observe! {"field prediction";
+            resonance_game::simulation_memory::system_calls()=>counts;
+            rig.tick=>Some(30);
+            rig.simulations[0].positions!=real.simulations[0].positions;
+        }
+        assert_eq!(rig.simulations[0].targets, targets);
     }
 
     #[test]
@@ -957,16 +835,11 @@ mod tests {
 
     #[test]
     fn terminal_joint_follows_the_models_moving_attachment() {
-        use bevy::ecs::system::SystemState;
         let mut world = World::new();
         world.init_resource::<Locals>();
-        let root = world.spawn(Transform::IDENTITY).id();
-        let parent = world
-            .spawn((Transform::from_xyz(0., 0., 10.), ChildOf(root)))
-            .id();
-        let tip = world
-            .spawn((Transform::from_xyz(0., 0., 5.), ChildOf(parent)))
-            .id();
+        let root = world.spawn_node(Transform::IDENTITY);
+        let [parent, tip] =
+            world.hierarchy(root, [10., 5.].map(|z| Transform::from_xyz(0., 0., z)));
         let rig = rig(
             root,
             &[(parent, root), (tip, parent)],
@@ -979,32 +852,15 @@ mod tests {
             (1, GlobalTransform::from_xyz(0., 0., 15.)),
         ]
         .into();
-        let mut helper = SystemState::<TransformHelper>::new(&mut world);
-        let deformations = rig.locals(&helper.get(&world).unwrap(), &poses);
-        world.resource_scope(|world, mut locals: Mut<Locals>| {
-            for (entity, deformation) in deformations {
-                deformation.apply(
-                    entity,
-                    &mut world.get_mut::<Transform>(entity).unwrap(),
-                    &mut locals,
-                );
-            }
+        let mut solved = world.run_once(move |helper: TransformHelper| rig.locals(&helper, &poses));
+        world.run_once(move |transforms: (Query<&mut Transform>, ResMut<Locals>)| {
+            publish(std::mem::take(&mut solved), transforms, false)
         });
         for x in [100., 150., 240.] {
             let attachment =
                 Transform::from_xyz(x, 30., 50.).with_rotation(Quat::from_rotation_z(0.7));
-            world.resource_scope(|world, mut locals: Mut<Locals>| {
-                locals.set(
-                    root,
-                    &mut world.get_mut::<Transform>(root).unwrap(),
-                    Pose::Affine(attachment.compute_affine()),
-                );
-            });
-            let tip_world = helper
-                .get(&world)
-                .unwrap()
-                .compute_global_transform(tip)
-                .unwrap();
+            world.set_local_matrix(root, attachment.compute_affine());
+            let tip_world = world.sampled_globals([tip])[0];
             assert!(
                 tip_world
                     .translation()
@@ -1013,6 +869,33 @@ mod tests {
         }
     }
 
+    fn displace(
+        parent: GlobalTransform,
+        authored: GlobalTransform,
+        scale: Vec3,
+        turn: Quat,
+        affine: bool,
+        tolerance: f32,
+    ) -> (GlobalTransform, Transform) {
+        let mut driven = driven_pose(authored, scale, affine);
+        assert_eq!(driven.scale, scale);
+        if affine {
+            assert_eq!(driven.translation, authored.translation());
+        }
+        driven.translation += Vec3::new(1., -2., 3.);
+        driven.rotation *= turn;
+        let local = local_pose(driven.into(), parent, affine, scale);
+        if affine {
+            assert!(matches!(local, Pose::Affine(_)));
+        }
+        let restored = parent * local.global();
+        assert!(
+            restored
+                .affine()
+                .abs_diff_eq(driven.compute_affine(), tolerance)
+        );
+        (restored, driven)
+    }
     #[test]
     fn stretched_actor_keeps_secondary_bone_scale_and_world_pose() {
         let actor_scale = Vec3::new(0.4, 0.4, 2.2);
@@ -1024,15 +907,13 @@ mod tests {
         let authored = parent.mul_transform(
             Transform::from_xyz(4., 5., 120.).with_rotation(Quat::from_rotation_x(0.6)),
         );
-        let mut driven = driven_pose(authored, actor_scale, false);
-        assert_eq!(driven.scale, actor_scale);
-        driven.translation += Vec3::new(1., -2., 3.);
-        driven.rotation *= Quat::from_rotation_y(0.2);
-        let local = local_pose(driven.into(), parent, false, actor_scale);
-        assert!(
-            (parent * local.global())
-                .affine()
-                .abs_diff_eq(driven.compute_affine(), 0.0001)
+        displace(
+            parent,
+            authored,
+            actor_scale,
+            Quat::from_rotation_y(0.2),
+            false,
+            0.0001,
         );
     }
 
@@ -1046,29 +927,19 @@ mod tests {
         ));
         let authored = parent.mul_transform(Transform::from_xyz(4., 5., 6.));
         let actor_scale = Vec3::splat(2.);
-        let mut driven = driven_pose(authored, actor_scale, true);
-        assert_eq!(driven.scale, actor_scale);
-        assert_eq!(driven.translation, authored.translation());
-        driven.translation += Vec3::new(1., -2., 3.);
-        driven.rotation *= Quat::from_rotation_x(0.4);
-        let local = local_pose(driven.into(), parent, true, actor_scale);
-        assert!(matches!(local, Pose::Affine(_)));
-        let restored = parent * local.global();
-        assert!(
-            restored
-                .affine()
-                .abs_diff_eq(driven.compute_affine(), 0.00001)
-        );
-        assert!(
-            plane_normal(parent, Vec3::Z, true)
-                .abs_diff_eq(Vec3::new(3., 0.5, -6.).normalize(), 0.00001)
+        let (restored, driven) = displace(
+            parent,
+            authored,
+            actor_scale,
+            Quat::from_rotation_x(0.4),
+            true,
+            1e-5,
         );
         let attachment = Vec3::new(2., 3., 4.);
-        assert!(
-            restored
-                .transform_point(attachment)
-                .abs_diff_eq(driven.transform_point(attachment), 0.00001)
-        );
+        observe! {"affine dynamics";
+            plane_normal(parent, Vec3::Z, true).abs_diff_eq(Vec3::new(3.,0.5,-6.).normalize(),1e-5);
+            restored.transform_point(attachment).abs_diff_eq(driven.transform_point(attachment),1e-5);
+        }
     }
 
     #[test]
@@ -1079,9 +950,9 @@ mod tests {
         let mut per_tick = Simulation::default();
         let mut caught_up = Simulation::default();
         for force in forces {
-            per_tick.advance(&chain, &targets, None, 0., &[force], Quat::IDENTITY);
+            per_tick.advance(&chain, &targets, None, 0., impulses(&[force]));
         }
-        caught_up.advance(&chain, &targets, None, 0., &forces, Quat::IDENTITY);
+        caught_up.advance(&chain, &targets, None, 0., impulses(&forces));
         assert_eq!(caught_up.positions, per_tick.positions);
         let expected = per_tick.rotations[0].orientation();
         assert_eq!(caught_up.rotations[0].orientation(), expected);
@@ -1100,50 +971,33 @@ mod tests {
     #[test]
     fn chain_settles_without_render_rate_drift_and_resets_after_teleport() {
         let chain = chain(0..4, 0.333, 0.766, 0.03, false);
-        let targets: Vec<_> = (0..4).map(|n| Vec3::new(n as f32 * 8., 0., 40.)).collect();
+        let targets = [0., 8., 16., 24.].map(|x| Vec3::new(x, 0., 40.));
         let mut simulation = Simulation::default();
-        simulation.advance(
-            &chain,
-            &targets,
-            Some((Vec3::NEG_Y, 0., 1.)),
-            chain.attraction,
-            &[Vec3::ZERO; 300],
-            Quat::IDENTITY,
-        );
-        assert!(simulation.positions[3].z < targets[3].z - 5.);
-        assert!(
-            simulation
-                .positions
-                .iter()
-                .all(|p| p.is_finite() && p.y <= 0.0001)
-        );
+        let settle = |simulation: &mut Simulation, ticks: &[_]| {
+            let plane = Some((Vec3::NEG_Y, 0., 1.));
+            simulation.advance(&chain, &targets, plane, chain.attraction, impulses(ticks));
+        };
+        settle(&mut simulation, &[Vec3::ZERO; 300]);
         let saved = simulation.positions.clone();
+        observe! {"settled chain";
+            saved[3].z < targets[3].z-5.;
+            saved.iter().all(|p|p.is_finite()&&p.y<=0.0001);
+        }
         for _ in 0..100 {
-            simulation.advance(
-                &chain,
-                &targets,
-                Some((Vec3::NEG_Y, 0., 1.)),
-                chain.attraction,
-                &[],
-                Quat::IDENTITY,
-            );
+            settle(&mut simulation, &[]);
         }
         assert_eq!(simulation.positions, saved);
-        let pulled: Vec<_> = targets.iter().map(|p| *p + Vec3::X * 150.).collect();
         simulation.reset(&targets);
-        simulation.advance(&chain, &pulled, None, 0.5, &[Vec3::ZERO], Quat::IDENTITY);
+        let tick = impulses(&[Vec3::ZERO]);
+        let pulled = targets.map(|p| p + Vec3::X * 150.);
+        simulation.advance(&chain, &pulled, None, 0.5, tick);
         assert!(simulation.positions[3].distance(pulled[3]) > 1.);
-        let moved: Vec<_> = targets.iter().map(|p| *p + Vec3::X * 1000.).collect();
-        simulation.advance(
-            &chain,
-            &moved,
-            None,
-            chain.attraction,
-            &[Vec3::ZERO],
-            Quat::IDENTITY,
-        );
-        assert_eq!(simulation.positions, moved);
-        assert!(simulation.velocity.iter().all(|v| *v == Vec3::ZERO));
+        let moved = targets.map(|p| p + Vec3::X * 1000.);
+        simulation.advance(&chain, &moved, None, chain.attraction, tick);
+        observe! {"teleport";
+            simulation.positions=>moved;
+            simulation.velocity.iter().all(|v|*v==Vec3::ZERO);
+        }
     }
 }
 
@@ -1158,26 +1012,16 @@ fn named_pose_selection_uses_the_chain_setting_without_changing_the_solver() {
     let forces = [Vec3::X; 30];
     let mut results = Vec::new();
     for selected in [vec![], vec!["cape-left".into()]] {
-        let mut rig = tests::rig(Entity::PLACEHOLDER, &[], "cape-left", chain.clone(), 0.7);
-        let authored = chain
-            .joints
-            .iter()
-            .zip(targets)
-            .map(|(joint, p)| {
-                (
-                    joint.node,
-                    Authored {
-                        world: GlobalTransform::from_translation(p),
-                        affine: false,
-                    },
-                )
-            })
-            .collect();
-        rig.evaluate(
-            authored,
-            Vec3::ONE,
-            Quat::IDENTITY,
-            None,
+        let mut rig = tests::rig(
+            Entity::PLACEHOLDER,
+            &[(Entity::PLACEHOLDER, Entity::PLACEHOLDER); 3],
+            "cape-left",
+            chain.clone(),
+            0.7,
+        );
+        tests::driven(
+            &mut rig,
+            targets.map(GlobalTransform::from_translation),
             &selected,
             &forces,
         );
@@ -1187,11 +1031,10 @@ fn named_pose_selection_uses_the_chain_setting_without_changing_the_solver() {
             &targets,
             None,
             if selected.is_empty() { 0.03 } else { 0.7 },
-            &forces,
-            Quat::IDENTITY,
+            tests::impulses(&forces),
         );
-        assert_eq!(rig.chains[0].simulation.positions, direct.positions);
-        assert_eq!(rig.chains[0].simulation.velocity, direct.velocity);
+        assert_eq!(rig.simulations[0].positions, direct.positions);
+        assert_eq!(rig.simulations[0].velocity, direct.velocity);
         results.push(direct.positions);
     }
     assert_ne!(results[0], results[1]);

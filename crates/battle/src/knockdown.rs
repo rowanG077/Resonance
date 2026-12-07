@@ -1,8 +1,7 @@
 //! Stagger buildup and knockdown recovery.
 use crate::state::ActorTask;
 use crate::{
-    Activity, Actor, ActorId, Battle, CommonPose, Cue, MotionBinding, Pose, RecoilKind, Side,
-    mobility::Mobility,
+    Activity, Actor, ActorId, Battle, CommonPose, Cue, RecoilKind, Side, mobility::Mobility,
 };
 use Recovery::{Down, Rising};
 use anyhow::Result;
@@ -44,28 +43,18 @@ pub enum HitProtection {
     Avoided,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Stagger {
-    pub threshold: u8,
-    pub received: u8,
-    pub duration: u8,
-    /// Counts down independently after the first grounded down visit.
-    pub window: u8,
-    pub(crate) initialized: bool,
-    /// Only the action delaying get-up can hit down beyond the ordinary window.
-    pub(crate) get_up_held_by: Option<crate::ActionId>,
-}
-
-impl Default for Stagger {
-    fn default() -> Self {
-        Self {
-            threshold: u8::MAX,
-            received: 0,
-            duration: 0,
-            window: 0,
-            initialized: false,
-            get_up_held_by: None,
-        }
+state_record! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Stagger {
+        fn default() -> Self {}
+        pub threshold: u8 = u8::MAX,
+        pub received: u8,
+        pub duration: u8,
+        /// Counts down independently after the first grounded down visit.
+        pub window: u8,
+        pub(crate) initialized: bool,
+        /// Only the action delaying get-up can hit down beyond the ordinary window.
+        pub(crate) get_up_held_by: Option<crate::ActionId>,
     }
 }
 
@@ -174,21 +163,21 @@ impl Battle {
         self.set_task(id.index(), ActorTask::Knockdown(state));
     }
     pub(crate) fn enter_knockdown(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
+        self.start_knockdown(id, false, cues);
+    }
+    pub(crate) fn start_knockdown(&mut self, id: ActorId, landed: bool, cues: &mut Vec<Cue>) {
         self.interrupt_actor(id, cues);
-        let reaction = &mut self.actors[id.index()].reaction;
+        let reaction = &mut self.actors[id].reaction;
         reaction.protection.mode = ProtectionMode::Down;
         reaction.stagger.get_up_held_by = None;
-        let remaining = u32::from(reaction.stagger.duration);
+        // Landing consumes one tick of the newly started down timer.
+        let remaining = u32::from(reaction.stagger.duration).saturating_sub(u32::from(landed));
         self.recovery(id, Down { remaining });
     }
 
     pub(crate) fn enter_get_up(&mut self, id: ActorId) {
-        self.recovery(
-            id,
-            Rising {
-                remaining: GET_UP_DURATION,
-            },
-        );
+        let remaining = GET_UP_DURATION;
+        self.recovery(id, Rising { remaining });
     }
 
     pub(crate) fn advance_knockdown(
@@ -199,8 +188,7 @@ impl Battle {
         contacts: &crate::contact::Contacts,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        let i = id.index();
-        let contact = self.actors[i].reaction.recoil.kind.contact();
+        let contact = self.actors[id].reaction.recoil.kind.contact();
         let models = self.models.as_ref();
         let model = models.and_then(|m| m.definition(id));
         match recovery {
@@ -214,50 +202,32 @@ impl Battle {
                         .is_none_or(|m| m.finished)
                 };
                 if remaining <= 1 && finished() {
-                    self.actors[i].reaction.protection.recover();
+                    self.actors[id].reaction.protection.recover();
                     self.enter_idle(id);
                     // Control recovers now. The next visit selects the idle pose.
-                    if let Some(models) = &mut self.models {
-                        models.preserve_pose_through(id, self.update + 1);
-                    }
+                    self.hold_pose(id);
                 } else {
                     let remaining = remaining.saturating_sub(1);
                     self.recovery(id, Rising { remaining });
                 }
             }
-            Down { remaining } if !self.actors[i].airborne() => {
-                if !contact
-                    && let Some(model) = model
-                    && let Some(clip) = model.reactions.stagger_down
-                {
-                    let motion = MotionBinding {
-                        model: model.resource,
-                        clip,
-                    };
-                    let pose = Pose {
-                        blend: 12,
-                        restart: false,
-                        ..Default::default()
-                    };
-                    self.request_pose(id, Some(motion), pose);
+            Down { remaining } if !self.actors[id].airborne() => {
+                if !contact {
+                    self.blend_reaction(id, |r| (r.stagger_down, 12));
                 }
-                self.initialize_knockdown_window(i, cues);
+                self.initialize_knockdown_window(id, cues);
                 self.apply_knockdown_impact(id, cues);
                 // Stagger can bypass Hurt. Keep the countdown but defer breakfall
                 // and get-up while the same combo continues.
                 let hold = self.pending_mystic_combo(id, contacts);
                 if remaining == 0 {
-                    self.actors[i].reaction.stagger.get_up_held_by = hold;
+                    self.actors[id].reaction.stagger.get_up_held_by = hold;
                     if hold.is_none() {
                         self.enter_get_up(id);
                     }
                 } else if outgoing_finished {
-                    self.recovery(
-                        id,
-                        Down {
-                            remaining: remaining - 1,
-                        },
-                    );
+                    let remaining = remaining - 1;
+                    self.recovery(id, Down { remaining });
                 }
                 if hold.is_none() {
                     self.begin_contact_recovery(id, false, cues);
@@ -266,7 +236,7 @@ impl Battle {
             Down { .. } => {}
         }
         let activity = self.activity(id);
-        let actor = &mut self.actors[i];
+        let actor = &mut self.actors[id];
         actor.recoil_step(activity);
         crate::movement::floor(actor);
         Ok(true)
@@ -284,8 +254,7 @@ impl Battle {
         from_hurt: bool,
         cues: &mut Vec<Cue>,
     ) -> bool {
-        let i = id.index();
-        let actor = &mut self.actors[i];
+        let actor = &mut self.actors[id];
         let reaction = &mut actor.reaction;
         let recoil = reaction.recoil.kind;
         let ready = if from_hurt {
@@ -295,7 +264,7 @@ impl Battle {
         };
         if !reaction.contact_recovery_command
             || !ready
-            || !self.prepared.actor_setup[i].contact_recovery
+            || !self.prepared.actor_setup[id].contact_recovery
         {
             return false;
         }
@@ -313,14 +282,13 @@ impl Battle {
         m.forward = 5.5;
         m.direction = reaction.direction;
         cues.push(Cue::Breakfall { actor: id });
-        self.set_task(i, ActorTask::Mobility(Mobility::Breakfall));
+        self.set_task(id.index(), ActorTask::Mobility(Mobility::Breakfall));
         self.request_common(id, CommonPose::Breakfall);
         true
     }
     /// Run after impact and before get-up, countdown, and recovery.
     pub(crate) fn apply_knockdown_impact(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
-        let i = id.index();
-        let actor = &mut self.actors[i];
+        let actor = &mut self.actors[id];
         if actor.airborne()
             || !actor.reaction.recoil.kind.launching()
             || self.models.as_ref().is_some_and(|m| !m.down_pose_ready(id))
@@ -328,17 +296,16 @@ impl Battle {
             return;
         }
         actor.reaction.recoil.kind.finish_impact();
-        let count = &mut self.ledger.achievements[i].knockdowns;
+        let count = &mut self.ledger.achievements[id].knockdowns;
         *count = count.saturating_add(1);
-        let recovery = &mut self.runtime[i].recovery;
+        let recovery = &mut self.runtime[id].recovery;
         let mut amount = (i64::from(recovery.last_hit_damage) * 25 / 100) as i32;
         if actor.equipment.control_ex.roll {
             amount >>= 1;
         }
         if amount != 0 {
             actor.hp = actor.hp.saturating_sub(amount.max(0));
-            recovery.last_hit_damage = amount;
-            recovery.last_hit_recovery = amount >> 1;
+            recovery.record_hit(amount);
             cues.push(Cue::IncidentalDamage { actor: id, amount });
         }
         // Apply the recovery finish flag even when the nominal amount is zero.

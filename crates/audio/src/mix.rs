@@ -3,14 +3,14 @@ use anyhow::{Result, ensure};
 
 pub const CENTER_PAN: u8 = 64;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, omit_none)]
 pub struct Spatial {
     pub pan_scale: f32,
     #[serde(with = "crate::package::array")]
     pub left_delay: [u8; 128],
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, symphonia_script::AssetSchema)]
+#[symphonia_script::asset(PartialEq, omit_none)]
 pub struct Tables {
     #[serde(with = "crate::package::array")]
     pub volume: [f32; 129],
@@ -20,7 +20,6 @@ pub struct Tables {
     pub volume_16_scale: f32,
     pub controller_14_scale: f32,
     pub pan_16_scale: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spatial: Option<Spatial>,
 }
 
@@ -39,6 +38,23 @@ pub struct Parameters {
     pub interaural_delay: bool,
 }
 
+impl Parameters {
+    pub(crate) fn stereo(volume: u32, controller: u16, pan: u32, post: [u16; 2]) -> Self {
+        Self {
+            volume,
+            controller,
+            pan,
+            post,
+            pre: [0; 2],
+            scale: 1.,
+            group_volume: 1.,
+            aux_a: 127,
+            alternate: false,
+            interaural_delay: false,
+        }
+    }
+}
+
 impl Tables {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -46,7 +62,8 @@ impl Tables {
                 .iter()
                 .chain(&self.alternate_volume)
                 .chain(&self.pan)
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+                .copied()
+                .all(crate::volume::normalized),
             "invalid audio lookup table"
         );
         ensure!(
@@ -56,13 +73,12 @@ impl Tables {
                 self.pan_16_scale
             ]
             .into_iter()
-            .all(|v| v.is_finite() && v > 0.0 && v <= 1.0),
+            .all(|v| v > 0.0 && v <= 1.0),
             "invalid audio normalization"
         );
         if let Some(spatial) = &self.spatial {
             ensure!(
-                spatial.pan_scale.is_finite()
-                    && (0.0..=1.0).contains(&spatial.pan_scale)
+                crate::volume::normalized(spatial.pan_scale)
                     && spatial.left_delay.iter().all(|&delay| delay <= 32),
                 "invalid spatial audio table"
             );
@@ -71,69 +87,45 @@ impl Tables {
     }
 
     pub fn gains(&self, volume: u32, controller: u16, pan: u8, post: [u16; 2]) -> [[u16; 2]; 3] {
-        self.gains_for(Parameters {
+        self.gains_for(Parameters::stereo(
             volume,
             controller,
-            pan: u32::from(pan) << 16,
-            pre: [0; 2],
+            u32::from(pan) << 16,
             post,
-            scale: 1.0,
-            group_volume: 1.0,
-            aux_a: 127,
-            alternate: false,
-            interaural_delay: false,
+        ))
+    }
+
+    pub fn gains_for(&self, p: Parameters) -> [[u16; 2]; 3] {
+        let volume = self.volume_16_scale * p.volume as f32 * p.scale;
+        let send =
+            |level: f32, gain: u16| self.controller_14_scale * (level * f32::from(gain.min(16383)));
+        let direct = send(volume * p.group_volume, p.controller);
+        let post = |bus: usize| send(direct, p.post[bus]);
+        let pre = |bus: usize| send(volume, p.pre[bus]);
+        // The extra auxiliary A gain is applied after the controller, preserving rounding.
+        let buses = [
+            direct,
+            (1.0_f32 / 127.) * (f32::from(p.aux_a) * post(0)) + pre(0),
+            post(1) + pre(1),
+        ];
+        let mut pan = self.pan_16_scale * p.pan.min(127 << 16).saturating_sub(65536) as f32;
+        if p.interaural_delay {
+            pan = 1.0 + self.spatial().pan_scale * (pan - 1.0);
+        }
+        let sides = [2. - pan, pan].map(|v| interpolate(&self.pan, v));
+        let curve = if p.alternate {
+            &self.alternate_volume
+        } else {
+            &self.volume
+        };
+        buses.map(|v| {
+            let weight = interpolate(curve, 127.0 * v);
+            sides.map(|pan| (32767.0 * (weight * pan)) as u16)
         })
     }
 
-    pub fn gains_for(&self, parameters: Parameters) -> [[u16; 2]; 3] {
-        let Parameters {
-            volume,
-            controller,
-            pan,
-            pre,
-            post,
-            scale,
-            group_volume,
-            aux_a,
-            alternate,
-            interaural_delay,
-        } = parameters;
-        let volume = self.volume_16_scale * volume as f32;
-        let volume = volume * scale;
-        let direct =
-            self.controller_14_scale * (volume * group_volume * f32::from(controller.min(16383)));
-        let mut pan = self.pan_16_scale * pan.min(127 << 16).saturating_sub(65536) as f32;
-        if interaural_delay {
-            pan = 1.0
-                + self
-                    .spatial
-                    .as_ref()
-                    .expect("validated spatial audio")
-                    .pan_scale
-                    * (pan - 1.0);
-        }
-        let sides = [
-            interpolate(&self.pan, 2.0 - pan),
-            interpolate(&self.pan, pan),
-        ];
-        [
-            direct,
-            (1.0_f32 / 127.0)
-                * (f32::from(aux_a)
-                    * (self.controller_14_scale * (direct * f32::from(post[0].min(16383)))))
-                + self.controller_14_scale * (volume * f32::from(pre[0].min(16383))),
-            self.controller_14_scale * (direct * f32::from(post[1].min(16383)))
-                + self.controller_14_scale * (volume * f32::from(pre[1].min(16383))),
-        ]
-        .map(|volume| {
-            let curve = if alternate {
-                &self.alternate_volume
-            } else {
-                &self.volume
-            };
-            let weight = interpolate(curve, 127.0 * volume);
-            sides.map(|pan| (32767.0 * (weight * pan)) as u16)
-        })
+    pub(crate) fn spatial(&self) -> &Spatial {
+        self.spatial.as_ref().expect("validated spatial audio")
     }
 }
 

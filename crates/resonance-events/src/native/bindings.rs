@@ -149,8 +149,7 @@ mod tests {
         let calls = symphonia_script::NativeCall::ALL
             .iter()
             .filter(|call| bindings.get(**call as u8).is_some());
-        assert_eq!(calls.count(), 211);
-        assert!(bindings.get(Native17 as u8).is_none());
+        resonance_content::observe!(calls.count() => 211, bindings.get(Native17 as u8).is_none());
         for (opcode, arguments, returns_value) in [
             (0x40, 5, false), // change_field
             (0x5a, 2, true),  // set_character_costume

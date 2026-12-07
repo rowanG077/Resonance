@@ -1,8 +1,9 @@
 //! Scene events sample the prepared battle artwork without changing combat playback.
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use resonance_battle::{Actor, ActorId, BattleFrame, ModelDefinition, ModelSample, ModelSampler};
+use resonance_content::requirements;
 use resonance_content::{battle_event::Model, model_preview::PreviewPart, prepared::Files};
-use resonance_events::{Face, animation::AnimationSource, effect::NEUTRAL_TINT};
+use resonance_events::{Face, animation::AnimationSource};
 use resonance_game::battle::{
     encounter::{Prepared, RenderInstances, RenderModel},
     event::Playback,
@@ -62,9 +63,8 @@ impl State {
                     .flat_map(|scene| &scene.party_actors)
                     .filter_map(|(alias, key)| (key == owner).then_some(*alias))
                     .collect::<BTreeSet<_>>();
-                ensure!(
-                    aliases.len() == 1,
-                    "battle event owner {owner} requires one explicit actor alias"
+                requirements!("battle event owner {owner} requires one explicit actor alias" =>
+                    aliases.len() == 1
                 );
                 Ok(*aliases.first().unwrap())
             })
@@ -136,9 +136,8 @@ impl State {
             )?
             .effects
             .mouth_cycle;
-        ensure!(
-            !mouth_cycle.is_empty() && mouth_cycle.iter().all(|&frame| frame < 8),
-            "invalid event mouth cycle"
+        requirements!("invalid event mouth cycle" =>
+            !mouth_cycle.is_empty(), mouth_cycle.iter().all(|&frame| frame < 8)
         );
         Ok(Self {
             mouth_cycle,
@@ -185,25 +184,16 @@ impl State {
         frame.targets.truncate(self.combat_count);
         for actor in &mut self.actors {
             if actor.id.index() >= self.combat_count {
-                frame.actors.push(resonance_battle::ActorFrame {
-                    effect_center: actor.template.effect_origin(),
-                    state: (*actor.template).clone(),
-                    activity: resonance_battle::Activity::Idle,
-                    paralysis_recoil: false,
-                    normal_landing_attack: false,
-                    cast_releasing: false,
-                    cast_target: None,
-                    stun_remaining: 0,
-                    stun_struggling: false,
-                });
+                frame
+                    .actors
+                    .push(super::idle_actor((*actor.template).clone()));
                 frame.targets.push(None);
             }
             let Some(source) = events.world.actors.get(&actor.alias) else {
                 continue;
             };
-            ensure!(
-                source.resource == Some(actor.resource),
-                "battle event actor changed resource"
+            requirements!("battle event actor changed resource" =>
+                source.resource == Some(actor.resource)
             );
             let pose = &mut frame.actors[actor.id.index()];
             pose.position = resonance_events::battle_event::actor_position(source);
@@ -211,9 +201,8 @@ impl State {
                 source.appearance.fixed_heading.unwrap_or(source.heading),
             );
             let scale = source.model_scale();
-            ensure!(
-                scale[0] == scale[1] && scale[1] == scale[2],
-                "nonuniform battle event actor scale"
+            requirements!("nonuniform battle event actor scale" =>
+                scale[0] == scale[1], scale[1] == scale[2]
             );
             pose.body.scale = actor.template.body.scale * scale[0];
             pose.effect_center = pose.effect_origin();
@@ -350,28 +339,8 @@ fn temporary_body(
         resource
     };
     Ok(ModelDefinition {
-        tint: [NEUTRAL_TINT, NEUTRAL_TINT, NEUTRAL_TINT, u8::MAX],
-        defeat_appearance: resonance_battle::DefeatAppearance::Retain,
-        resource,
-        skeleton: source.skeleton.clone(),
-        body_spheres: vec![],
-        sole_points: None,
-        reception_spheres: None,
-        motions: BTreeMap::new(),
         secondary_motion: body.secondary_motion.prepare(&body.bone_names)?,
-        pose_attractions: ModelDefinition::prepare_pose_attractions(&body.secondary_motion),
-        initial: IDLE,
-        reactions: Default::default(),
-        idle_motions: [None; 2],
-        idle_expression: [0; 4],
-        active_expression: [0; 4],
-        forced_eye_frame: None,
-        blinks: vec![],
-        weapon_motion_slots: Default::default(),
-        weapon_fallbacks: Default::default(),
-        weapons: vec![],
-        shadow: None,
-        suppress_root_translation: [false; 3],
+        ..ModelDefinition::new(resource, source.skeleton.clone(), IDLE)
     })
 }
 
@@ -388,12 +357,11 @@ fn bind_clips<'a>(
             if !external {
                 let bones = &source.skeleton.bones;
                 let expected = &definition.skeleton.bones;
-                ensure!(
-                    bones.len() == expected.len()
-                        && bones.iter().zip(expected).all(|(a, b)| a.name == b.name
-                            && a.parent == b.parent
-                            && a.bind == b.bind),
-                    "event skeleton differs from combat body"
+                requirements!("event skeleton differs from combat body" =>
+                    bones.len() == expected.len(),
+                    bones.iter().zip(expected).all(|(a, b)| a.name == b.name
+                        && a.parent == b.parent
+                        && a.bind == b.bind)
                 );
             }
             let body = source

@@ -1,8 +1,10 @@
 use super::*;
-use crate::new_game::tests::scenarios::{observe, write_layer};
-use crate::test_support::{asset_root, image_app};
+use crate::{
+    field_ui::MenuDraws,
+    test_support::{Overlay, TestApp, asset_root, image_app, observe},
+};
 use resonance_content::{diagnostics::Diagnostics, font::DialogueArt, preparation::ASSET_LIMIT};
-use std::{fs, path::Path, time::Duration};
+use std::{fs, path::Path};
 
 fn load_app(root: &Path, diagnostics: &Diagnostics) -> App {
     let mut app = image_app(root);
@@ -111,24 +113,14 @@ fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<
         // Admit only the Load drawing, and require a submitted draw too.
         let mut images = world.resource_mut::<Assets<Image>>();
         assert!(!overlay.ready(&images));
-        for image in overlay.drawn_images() {
-            images.insert(image.id(), Image::default())?;
-        }
+        overlay.upload(&mut images)?;
         assert!(!overlay.ready(&images));
-        let completed = world
-            .resource::<crate::field_ui::MenuDraws>()
-            .0
-            .lock()
-            .unwrap()
-            .completed
-            .clone();
-        completed.store(true, std::sync::atomic::Ordering::Release);
+        world.resource::<MenuDraws>().complete();
         let images = world.resource::<Assets<Image>>();
         assert!(overlay.ready(images));
         assert!(overlay.images().any(|image| !images.contains(image.id())));
         app.insert_resource(overlay);
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
+        app.edit_resource::<ButtonInput<KeyCode>>()
             .press(KeyCode::ArrowRight);
         app.update();
         assert!(
@@ -136,50 +128,44 @@ fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<
                 |entry| entry.scope == "title cue request" && entry.message.contains("stopped")
             )
         );
-        assert_eq!(
-            app.world().resource::<Messages<AppExit>>().is_empty(),
-            !paranoid
+        observe!(
+            app.read_resource::<Messages<AppExit>>().is_empty() => !paranoid,
+            app.world().contains_resource::<TitleMenu>(),
         );
-        assert!(app.world().contains_resource::<TitleMenu>());
         if paranoid {
             continue;
         }
-        let menu = &app.world().resource::<TitleMenu>().0;
-        assert_eq!(menu.ui.get("menu::slots_state::row", 0), 6);
-        assert_eq!(menu.ui.get("menu::slots_state::first", 0), 6);
+        let menu = &app.read_resource::<TitleMenu>().0;
+        observe!(menu.ui.get("menu::slots_state::row", 0) => 6, menu.ui.get("menu::slots_state::first", 0) => 6);
         hold_accept(app.world_mut());
-        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        let mut keys = app.edit_resource::<ButtonInput<KeyCode>>();
         keys.reset_all();
         keys.press(KeyCode::Escape);
         // Cancel is pressed and released while the new page awaits its preview.
-        completed.store(false, std::sync::atomic::Ordering::Release);
+        app.read_resource::<MenuDraws>().set_complete(false);
         app.update();
         assert!(app.world().contains_resource::<TitleMenu>());
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .reset_all();
-        completed.store(true, std::sync::atomic::Ordering::Release);
+        app.edit_resource::<ButtonInput<KeyCode>>().reset_all();
+        app.read_resource::<MenuDraws>().complete();
         app.update();
         assert!(!app.world().contains_resource::<TitleMenu>());
-        let memory = app.world().resource::<crate::battle::MenuMemory>();
-        let selector = app.world().resource::<Selector>();
+        let memory = app.read_resource::<crate::battle::MenuMemory>();
+        let selector = app.read_resource::<Selector>();
         for key in ["menu::slots_state::row", "menu::slots_state::first"] {
             assert_eq!(memory.ui.get(key, 0), 6);
             assert_eq!(selector.ui().get(key, 0), 6);
         }
         assert!(app.world().contains_resource::<crate::TitleActive>());
         verify_cancel(app.world());
-        assert!(app.world().resource::<Messages<AppExit>>().is_empty());
+        assert!(app.read_resource::<Messages<AppExit>>().is_empty());
 
         // Return to the title and open a modded Customize menu. Tolerant
         // diagnostics allow advance() to continue after the failed layout.
-        let output = tempfile::tempdir()?;
-        resonance_content::library::init_mod(output.path())?;
+        let output = Overlay::new()?;
         let config = output.path().join("config.toml");
         let preferences = Preferences::load(config.clone())?;
         let original = preferences.settings.clone();
-        write_layer(
-            output.path(),
+        output.write(
             "scripts/menu/customize.sym",
             r#"script menu;
                use game::page;
@@ -203,7 +189,7 @@ fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<
                    }
                }"#,
         )?;
-        let library = Library::open_paths(&root, &[output.path().to_owned()])?;
+        let library = output.open(&root)?;
         let title = crate::title_field::prepare(&library, false, diagnostics.clone())?;
         let mut menu = TitleMenu::customize(&original, &library)?;
         menu.0.install_scripts(title.menu_scripts)?;
@@ -215,7 +201,7 @@ fn stopped_audio_preserves_tolerant_load_menu_navigation_and_cancel() -> Result<
             entry.scope == "title menu script" && entry.message.contains("menu dimensions")
         }));
         assert!(!app.world().contains_resource::<TitleMenu>());
-        assert_eq!(app.world().resource::<Preferences>().settings, original);
+        assert_eq!(app.read_resource::<Preferences>().settings, original);
         assert!(!config.exists());
     }
     Ok(())
@@ -228,19 +214,17 @@ fn missing_and_corrupt_menu_images_retire_load_menu_and_honor_policy() -> Result
     let library = Library::open(&root, &[])?;
     let view = std::cell::RefCell::new(library.snapshot());
     let (dialogue, font) = DialogueArt::select(&library, |_| Ok(()))?;
-    let temp = tempfile::tempdir()?;
-    let directory = temp.path();
+    let temp = Overlay::empty()?;
+    let directory = &temp.path();
     // Keep the cursor, prompt and font healthy alongside the faulty window.
     for path in [
         dialogue.cursor.path.as_str(),
         &font.texture,
         resonance_content::input_prompts::IMAGE_PATH,
     ] {
-        let dest = directory.join(path);
-        fs::create_dir_all(dest.parent().unwrap())?;
-        fs::copy(root.join(path), dest)?;
+        temp.write(path, fs::read(root.join(path))?)?;
     }
-    fs::write(directory.join("broken.ktx2"), b"not a KTX2 texture")?;
+    temp.write("broken.ktx2", b"not a KTX2 texture")?;
     for paranoid in [false, true] {
         for image_path in ["missing.ktx2", "broken.ktx2"] {
             let diagnostics = Diagnostics::new(paranoid);
@@ -251,7 +235,7 @@ fn missing_and_corrupt_menu_images_retire_load_menu_and_honor_policy() -> Result
                 .init_resource::<crate::Clock>()
                 .init_resource::<crate::input_icons::DeviceTracker>()
                 .add_systems(Update, render);
-            app.world_mut().resource_mut::<TitleMenu>().0.prime_page()?;
+            app.edit_resource::<TitleMenu>().0.prime_page()?;
             let overlay = overlay(&mut app, &library, |path| {
                 if path == image_path {
                     return Ok(fs::read(directory.join(path))?);
@@ -263,39 +247,34 @@ fn missing_and_corrupt_menu_images_retire_load_menu_and_honor_policy() -> Result
                 let mut menu: resonance_content::menu::document::Definition =
                     serde_json::from_slice(&bytes)?;
                 for image in &mut menu.patterns {
-                    image.image = image_path.into();
+                    image.path = image_path.into();
                 }
                 for window in menu.windows.values_mut() {
-                    window.fill.image = image_path.into();
+                    window.fill.path = image_path.into();
                     for image in window.patterns.iter_mut().flatten() {
-                        image.image = image_path.into();
+                        image.path = image_path.into();
                     }
                 }
                 Ok(serde_json::to_vec(&menu)?)
             })?;
             let healthy = app
-                .world()
-                .resource::<AssetServer>()
+                .read_resource::<AssetServer>()
                 .load::<Image>(font.texture.clone());
             app.insert_resource(overlay);
-            let began = Instant::now();
             let mut exit_requested = false;
-            while !diagnostics.has_errors()
-                || !app
-                    .world()
-                    .resource::<Assets<Image>>()
-                    .contains(healthy.id())
-            {
-                ensure!(
-                    began.elapsed() < Duration::from_secs(5),
-                    "menu image failure was not observed"
-                );
-                app.update();
-                // The request is a message, which later updates discard
-                // while the healthy image is still loading.
-                exit_requested |= !app.world().resource::<Messages<AppExit>>().is_empty();
-                std::thread::sleep(Duration::from_millis(1));
-            }
+            app.wait(
+                5,
+                "menu image failure was not observed",
+                |app| {
+                    diagnostics.has_errors()
+                        && app.read_resource::<Assets<Image>>().contains(healthy.id())
+                },
+                |app| {
+                    app.update();
+                    // Later updates may discard the request while the healthy image loads.
+                    exit_requested |= !app.read_resource::<Messages<AppExit>>().is_empty();
+                },
+            );
             let entries = diagnostics.entries();
             // The bad image may be rejected before the loader requests it.
             observe!(

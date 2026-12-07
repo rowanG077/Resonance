@@ -2,7 +2,7 @@
 use super::{lifecycle::victory_selection::ColetteState, model::ModelSource, party::Character};
 use anyhow::{Context, Result};
 use resonance_content::{arte, battle_profile, battle_voice, prepared::Files, sound::Role};
-use std::collections::BTreeMap;
+use std::{borrow::Borrow, collections::BTreeMap};
 
 pub use resonance_content::battle_voice::Sound;
 
@@ -45,30 +45,26 @@ pub struct CastingLines {
 }
 
 pub struct Resolver<'a> {
-    transformed: std::collections::BTreeSet<resonance_content::characters::Key>,
+    members: &'a [resonance_events::party::Member],
     party: &'a battle_profile::Table,
     enemies: BTreeMap<u8, &'a Profile>,
-    sounds: resonance_content::resources::Catalogue<resonance_content::sound::Definition>,
-    characters: resonance_content::resources::Catalogue<resonance_content::characters::Entry>,
+    sounds: &'a resonance_content::resources::Catalogue<resonance_content::sound::Definition>,
+    characters: &'a resonance_content::resources::Catalogue<resonance_content::characters::Entry>,
     colette: ColetteState,
 }
 impl<'a> Resolver<'a> {
     pub fn new(
-        files: &Files,
+        files: &'a Files,
         party: &'a battle_profile::Table,
         enemies: impl IntoIterator<Item = (u8, &'a Profile)>,
     ) -> Result<Self> {
         Ok(Self {
             party,
-            transformed: Default::default(),
+            members: &[],
             colette: ColetteState::Normal,
             enemies: enemies.into_iter().collect(),
-            sounds: files
-                .catalogue::<resonance_content::sound::Definition>()?
-                .clone(),
-            characters: files
-                .catalogue::<resonance_content::characters::Entry>()?
-                .clone(),
+            sounds: files.catalogue()?,
+            characters: files.catalogue()?,
         })
     }
 
@@ -77,42 +73,29 @@ impl<'a> Resolver<'a> {
         self
     }
 
-    pub(super) fn with_battle_forms(mut self, members: &[resonance_events::party::Member]) -> Self {
-        self.transformed = members
-            .iter()
-            .filter(|m| m.battle_form().is_some())
-            .map(|m| m.character.clone())
-            .collect();
+    pub(super) fn with_battle_forms(
+        mut self,
+        members: &'a [resonance_events::party::Member],
+    ) -> Self {
+        self.members = members;
         self
     }
 
+    /// Transformed speakers use their own authored cues. Fixed character
+    /// lines such as an item discovery belong to the original cast.
     pub(super) fn transformed(&self, actor: &ModelSource) -> bool {
-        matches!(actor, ModelSource::Party(id) if self.transformed.contains(id))
-    }
-
-    /// Only the original cast can speak fixed character lines. A form's own
-    /// profile and authored attack cues are already bound to the new speaker.
-    pub(super) fn select_original(
-        &self,
-        actor: ModelSource,
-        select: impl FnOnce(&battle_voice::Voices<Key>) -> Option<Key>,
-        resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
-    ) -> Result<Option<Sound>> {
-        if self.transformed(&actor) {
-            return Ok(None);
-        }
-        self.select(actor, select, resolve)
+        matches!(actor, ModelSource::Party(id) if self.members.iter().any(|m| &m.character == id && m.battle_form().is_some()))
     }
 
     pub fn party_table(&self) -> &battle_profile::Table {
         self.party
     }
-    pub fn profile(&self, actor: ModelSource) -> Result<&Profile> {
-        match actor {
-            ModelSource::Party(owner) => Ok(&self.party.member(&owner)?.profile),
+    pub fn profile(&self, actor: impl Borrow<ModelSource>) -> Result<&Profile> {
+        match actor.borrow() {
+            ModelSource::Party(owner) => Ok(&self.party.member(owner)?.profile),
             ModelSource::Enemy(slot) => self
                 .enemies
-                .get(&slot)
+                .get(slot)
                 .copied()
                 .context("missing enemy voice profile"),
             _ => anyhow::bail!("voice binding requires actor profile"),
@@ -125,7 +108,7 @@ impl<'a> Resolver<'a> {
         if self.original_role(actor)? == Some(Character::Colette) && !self.colette.can_speak() {
             return Ok(None);
         }
-        Ok(self.profile(actor.clone())?.voices.as_ref())
+        Ok(self.profile(actor)?.voices.as_ref())
     }
 
     pub fn original_role(&self, actor: &ModelSource) -> Result<Option<super::party::Character>> {
@@ -143,39 +126,46 @@ impl<'a> Resolver<'a> {
     /// source still suppresses these requests; authored selections use actual keys.
     pub fn absolute(
         &self,
-        actor: ModelSource,
+        actor: impl Borrow<ModelSource>,
         line: Option<Sound>,
         mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
     ) -> Result<Option<Sound>> {
-        if self.available_voices(&actor)?.is_none() {
+        if self.available_voices(actor.borrow())?.is_none() {
             return Ok(None);
         }
         line.map(&mut resolve).transpose().map(Option::flatten)
     }
-    pub fn absolute_keyed(
+    /// A keyed line is only resolved after admitting the speaker. This keeps
+    /// silent profiles from introducing dependencies on unused sound files.
+    pub(super) fn line(
         &self,
-        actor: ModelSource,
-        line: Option<&Key>,
+        key: Option<&Key>,
         mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
     ) -> Result<Option<Sound>> {
-        if self.available_voices(&actor)?.is_none() {
-            return Ok(None);
-        }
-        match line {
+        match key {
             Some(key) => resolve(self.sound(key, Role::ActionVoice)?),
             None => Ok(None),
         }
+    }
+
+    pub fn absolute_keyed(
+        &self,
+        actor: impl Borrow<ModelSource>,
+        line: Option<&Key>,
+        resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
+    ) -> Result<Option<Sound>> {
+        self.line(self.available_voices(actor.borrow())?.and(line), resolve)
     }
     pub fn select(
         &self,
         actor: ModelSource,
         select: impl FnOnce(&battle_voice::Voices<Key>) -> Option<Key>,
-        mut resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
+        resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
     ) -> Result<Option<Sound>> {
-        match self.available_voices(&actor)?.and_then(select) {
-            Some(key) => resolve(self.sound(&key, Role::ActionVoice)?),
-            None => Ok(None),
-        }
+        self.line(
+            self.available_voices(&actor)?.and_then(select).as_ref(),
+            resolve,
+        )
     }
 
     /// Select one sequence for all casting lines. Enemy actions supply their own voices.

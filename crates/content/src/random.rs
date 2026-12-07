@@ -51,7 +51,6 @@ mod tests {
             assert_eq!(restored.next_u32(), draw);
             draws.push(draw);
         }
-        assert!(draws.windows(2).any(|pair| pair[0] != pair[1]));
-        assert_eq!(gameplay, restored);
+        crate::observe!(draws.windows(2).any(|pair| pair[0] != pair[1]), gameplay => restored);
     }
 }

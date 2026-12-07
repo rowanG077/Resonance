@@ -4,6 +4,7 @@ use crate::battle_rules::PoolKey;
 use crate::battle_stage::document::Key as ArenaKey;
 use anyhow::{Context, bail};
 use std::{collections::BTreeMap, sync::Arc};
+use symphonia_constants::StoryFlagBase;
 
 #[cfg(test)]
 mod tests;
@@ -120,6 +121,15 @@ impl RegionGroups {
     }
 }
 
+/// The battle owner resolves this group through its weighted formation table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Encounter {
+    pub group: PoolKey,
+    pub arena: ArenaKey,
+    pub terrain: Terrain,
+    pub area: u8,
+}
+
 /// The validated document retains authored aliases. Grid IDs index its named regions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "Definition")]
@@ -139,6 +149,98 @@ struct PreparedRegion {
 }
 
 impl EncounterTables {
+    pub fn area(&self, world: World, position: Position) -> u8 {
+        let [column, row] = position.area_cell();
+        self.definition.continent(world).grid[row][column]
+    }
+
+    /// Guidepost flags unlock Noishe independently for each travel region.
+    pub fn noishe_available(
+        &self,
+        world: World,
+        position: Position,
+        event_flags: &std::collections::BTreeSet<u16>,
+    ) -> bool {
+        let base = match world {
+            World::Sylvarant => StoryFlagBase::LongRangeSylvarantBank,
+            World::TetheAlla => StoryFlagBase::LongRangeTetheallaBank,
+        };
+        event_flags.contains(&(base.raw() + u16::from(self.area(world, position))))
+    }
+
+    /// Rheaird landing requires a ground surface with a mapped terrain. The
+    /// caller must also resolve any landmark contact before starting descent.
+    pub fn can_land(&self, world: World, surface: Option<TerrainSurface>) -> bool {
+        surface.is_some_and(|s| self.terrain(world, s).is_some())
+    }
+
+    /// Embarking requires a pier. The native search chooses the
+    /// last nearby endpoint, retaining pair zero if no other pier pair matches.
+    pub fn embark_destination(
+        &self,
+        position: Position,
+        surface: Option<TerrainSurface>,
+    ) -> Option<Position> {
+        if surface != Some(TerrainSurface::Pier) {
+            return None;
+        }
+        let dock = self
+            .last_dock(position, 2000, |dock| &dock.land)
+            .or_else(|| self.definition.docks.first())?;
+        Self::endpoint(&dock.sea)
+    }
+
+    /// Sailing cannot disembark along an arbitrary coast: only an authored sea
+    /// endpoint within the strict 200-unit box offers the paired land position.
+    pub fn disembark_destination(&self, position: Position) -> Option<Position> {
+        Self::endpoint(&self.last_dock(position, 200, |dock| &dock.sea)?.land)
+    }
+
+    fn last_dock(
+        &self,
+        position: Position,
+        radius: i32,
+        endpoint: impl Fn(&Dock) -> &Endpoint,
+    ) -> Option<&Dock> {
+        let [x, z, _] = position.map();
+        self.definition.docks.iter().rfind(|dock| {
+            let [dx, dz] = endpoint(dock).position;
+            (dx - x as i32).abs() < radius && (dz - z as i32).abs() < radius
+        })
+    }
+
+    fn endpoint(point: &Endpoint) -> Option<Position> {
+        let [x, z] = point.position;
+        Position::from_map([x as f32, z as f32, point.height]).ok()
+    }
+
+    /// The player's named collision surface selects battle terrain. The enemy symbol
+    /// supplies its variant and location. Neither lookup consumes gameplay RNG.
+    pub fn lookup(
+        &self,
+        world: World,
+        position: Position,
+        surface: Option<TerrainSurface>,
+        symbol_variant: u8,
+        story: i32,
+    ) -> Option<Encounter> {
+        if symbol_variant > 1 {
+            return None;
+        }
+        let terrain = self.terrain(world, surface?)?;
+        let area = self.area(world, position);
+        let definition = &self.definition;
+        let later = world == World::TetheAlla && story >= definition.later_story;
+        let groups = self.groups(world, later, area, terrain)?;
+        Some(Encounter {
+            group: groups.pair()[usize::from(symbol_variant)].clone(),
+            // The later encounter set does not replace the world's arena table.
+            arena: definition.continent(world).arenas[&terrain].clone(),
+            terrain,
+            area,
+        })
+    }
+
     pub fn definition(&self) -> &Definition {
         &self.definition
     }
@@ -186,15 +288,13 @@ impl TryFrom<Definition> for EncounterTables {
             by_id.resize(size, None);
             for (name, region) in &continent.regions {
                 let slot = &mut by_id[usize::from(region.id)];
-                ensure!(
-                    !name.is_empty() && slot.is_none(),
-                    "empty region name or duplicate region ID"
+                requirements!("empty region name or duplicate region ID" =>
+                    !name.is_empty(), slot.is_none()
                 );
                 let early = region.groups.resolve(continent, name, false)?;
                 let late = if let Some(groups) = &region.later {
-                    ensure!(
-                        world == World::TetheAlla,
-                        "later encounters apply only to Tethe'alla"
+                    requirements!("later encounters apply only to Tethe'alla" =>
+                        world == World::TetheAlla
                     );
                     groups.resolve(continent, name, true)?
                 } else {
@@ -202,25 +302,20 @@ impl TryFrom<Definition> for EncounterTables {
                 };
                 *slot = Some(PreparedRegion { early, late });
             }
-            ensure!(
-                continent.grid.len() == AREA_ROWS,
-                "invalid world region grids"
-            );
-            ensure!(
-                continent
-                    .grid
-                    .iter()
-                    .flatten()
-                    .all(|&id| by_id.get(usize::from(id)).is_some_and(Option::is_some)),
-                "world region references an absent encounter area"
-            );
-            ensure!(
-                surfaces[world.index()]
-                    .iter()
-                    .flatten()
-                    .all(|terrain| continent.arenas.contains_key(terrain)),
-                "enabled encounter terrain has no arena"
-            );
+            requirements! {
+                "invalid world region grids" => continent.grid.len() == AREA_ROWS;
+                "world region references an absent encounter area" =>
+                    continent
+                        .grid
+                        .iter()
+                        .flatten()
+                        .all(|&id| by_id.get(usize::from(id)).is_some_and(Option::is_some));
+                "enabled encounter terrain has no arena" =>
+                    surfaces[world.index()]
+                        .iter()
+                        .flatten()
+                        .all(|terrain| continent.arenas.contains_key(terrain));
+            }
         }
         for endpoint in definition
             .docks
@@ -228,11 +323,10 @@ impl TryFrom<Definition> for EncounterTables {
             .flat_map(|dock| [&dock.land, &dock.sea])
         {
             let [x, z] = endpoint.position;
-            ensure!(
-                (0..WORLD_WIDTH as i32).contains(&x)
-                    && (0..WORLD_DEPTH as i32).contains(&z)
-                    && endpoint.height.is_finite(),
-                "invalid world travel endpoint"
+            requirements!("invalid world travel endpoint" =>
+                (0..WORLD_WIDTH as i32).contains(&x),
+                (0..WORLD_DEPTH as i32).contains(&z),
+                endpoint.height.is_finite()
             );
         }
         Ok(Self {

@@ -3,7 +3,7 @@ use super::*;
 
 pub(super) struct WorldEntry {
     pub(super) session: resonance_game::overworld::Session,
-    pub(super) package: Arc<overworld::Package>,
+    pub(super) package: overworld::Package,
     pub(super) source: Option<resonance_events::Operation>,
 }
 impl WorldEntry {
@@ -13,23 +13,14 @@ impl WorldEntry {
         cache: &mut Cache,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
-        let assets = self.session.events.persistent_assets()?;
         let world = &self.package.world;
-        if let Some(models) =
-            overworld::Package::entry_model_request(world, &self.session, &assets)?
-        {
-            self.package = Arc::new(overworld::Package::capture_for(
-                world.files.library().context("world namespace missing")?,
+        if let Some(selection) = overworld::Selection::entry(world, &self.session)? {
+            self.package = selection.capture(
+                world.namespace()?,
                 cache,
-                self.session
-                    .cinematic
-                    .as_ref()
-                    .map(|playback| &playback.key),
-                &assets,
-                &models,
                 &cancelled,
-                world.files.diagnostics().clone(),
-            )?);
+                world.menu.files.diagnostics().clone(),
+            )?;
             self.session.install_prepared_sources(&self.package.world)?;
         }
         ensure!(
@@ -92,7 +83,6 @@ impl PreparedSkit {
         let resources = resonance_events::ResourceLibrary {
             library: Some(library.clone()),
             text: Arc::new(data.game_text(files.diagnostics())?),
-            menu_data: data.rules.clone(),
             session_data: Some(data),
             ..Default::default()
         };
@@ -195,7 +185,7 @@ impl Session {
     /// outstanding loads and newly queued commands need preparation.
     pub(crate) fn needs_media_poll(&self) -> bool {
         self.media_capturing()
-            || !self.events().world.audio_commands.is_empty()
+            || !self.events.world.audio_commands.is_empty()
             || self.pending_skit().is_some()
     }
 
@@ -221,7 +211,7 @@ impl Session {
         match result {
             Ok(ready) => ready && self.audio.is_none(),
             Err((scope, error)) => {
-                self.events_mut().cancel();
+                self.events.cancel();
                 report(scope, error);
                 false
             }
@@ -240,12 +230,12 @@ impl Session {
             };
             self.pending_audio = None;
             let bank = result?;
-            bank.install_voice_clocks(&mut self.events_mut().world);
+            bank.install_voice_clocks(&mut self.events.world);
             self.select_audio(bank);
         }
         let missing = self
             .audio_bank
-            .missing_commands(&self.events().world.audio_commands);
+            .missing_commands(&self.events.world.audio_commands);
         if missing.is_empty() {
             return Ok(true);
         }
@@ -263,7 +253,7 @@ impl Session {
         Ok(false)
     }
     fn prepare_world_models(&mut self, resident: &Resident) -> Result<bool> {
-        let Scene::World(scene, package) = &mut self.scene else {
+        let Scene::World(scene, audio) = &mut self.scene else {
             self.pending_models = None;
             return Ok(true);
         };
@@ -278,29 +268,19 @@ impl Session {
                 return Ok(false);
             };
             self.pending_models = None;
-            let next = Arc::new(result?);
-            scene.install_prepared(next.world.clone())?;
-            *resident.files.write().unwrap() = Some(next.world.files.clone());
-            *package = next;
+            let next = result?;
+            scene.install_prepared(next.world)?;
+            resident.files.install(scene.package.menu.files.clone());
+            *audio = next.audio;
             return Ok(true);
         }
-        let files = &scene.package.files;
+        let files = &scene.package.menu.files;
         let library = files.library().context("world model namespace missing")?;
-        let assets = scene.session.events.persistent_assets()?;
-        let models = scene.required_models(&assets)?;
-        if models
-            .iter()
-            .all(|key| scene.package.definition.visuals.models.contains_key(key))
-        {
+        let selection = overworld::Selection::active(scene, [])?;
+        if selection.ready(&scene.package) {
             return Ok(true);
         }
-        self.pending_models = Some(crate::loading::WorldPending::overworld(
-            library.clone(),
-            resident,
-            None,
-            assets,
-            models,
-        )?);
+        self.pending_models = Some(selection.pending(library, resident)?);
         Ok(false)
     }
 
@@ -316,13 +296,11 @@ impl Session {
             id,
             |s| {
                 let files = s.files();
-                let parent = s.events().resources().clone();
-                let references = s.events().skit_assets()?;
+                let parent = s.events.resources().clone();
+                let references = s.events.skit_assets()?;
                 let audio = s.audio_bank.clone();
                 Task::spawn(format!("skit {key}"), move |stop| {
-                    PreparedSkit::capture(files, parent, key, audio, references, || {
-                        stop.load(std::sync::atomic::Ordering::Relaxed)
-                    })
+                    PreparedSkit::capture(files, parent, key, audio, references, stop)
                 })
             },
         )?;
@@ -334,10 +312,7 @@ impl Session {
             base_audio: self.audio_bank.clone(),
             _loads: resident.scope(selected.files),
         };
-        match &mut self.scene {
-            Scene::Field(field) => field.session.activate_skit(selected.prepared)?,
-            Scene::World(world, _) => world.session.activate_skit(selected.prepared)?,
-        }
+        self.activate_skit(selected.prepared)?;
         self.skit_media = Some(scope);
         self.select_audio(selected.audio);
         Ok(true)
@@ -346,7 +321,7 @@ impl Session {
     /// Outgoing commands are already in the mixer FIFO; source players retain their own bytes.
     pub(crate) fn retire_skit_media(&mut self) {
         if !self.skit_active()
-            && self.events().world.audio_commands.is_empty()
+            && self.events.world.audio_commands.is_empty()
             && let Some(scope) = self.skit_media.take()
         {
             self.select_audio(scope.base_audio);

@@ -27,6 +27,12 @@ mod read {
         Ok(slice(data, at, N)?.try_into()?)
     }
 
+    /// Consecutive big-endian words, e.g. a directory row or instruction pair.
+    pub fn words<const N: usize>(data: &[u8], at: usize) -> Result<[u32; N]> {
+        let words = slice(data, at, N * 4)?.as_chunks::<4>().0;
+        Ok(std::array::from_fn(|i| u32::from_be_bytes(words[i])))
+    }
+
     /// Big-endian records list the source offsets next to their public fields.
     /// Field order in the editable representation need not match physical order.
     macro_rules! records {

@@ -224,16 +224,9 @@ pub struct Vm {
 }
 impl Vm {
     pub fn new(program: Arc<Program>, entry: u32) -> Result<Self, VmError> {
-        Self::with_arguments(program, entry, &[])
+        Self::with_values(program, entry, &[])
     }
     /// Start an authored function with flattened parameters. Scenario entries take none.
-    pub fn with_arguments(
-        program: Arc<Program>,
-        entry: u32,
-        arguments: &[i32],
-    ) -> Result<Self, VmError> {
-        Self::with_values(program, entry, &scalar_values(arguments))
-    }
     pub fn with_values(
         program: Arc<Program>,
         entry: u32,
@@ -266,26 +259,7 @@ impl Vm {
         function: Option<usize>,
         arguments: impl Iterator<Item = Value>,
     ) -> Result<Self, VmError> {
-        let mut locals = Vec::new();
-        let mut frames = Vec::new();
-        if let Some(index) = function {
-            let count = usize::from(program.authored().unwrap().functions[index].locals);
-            locals.reserve(count);
-            locals.extend(arguments);
-            locals.resize_with(count, || Value::scalar(0));
-            frames.push(Frame {
-                function: u16::try_from(index).map_err(|_| VmError {
-                    pc: entry,
-                    fault: Fault::AuthoredLimit,
-                })?,
-                local_base: 0,
-                value_base: 0,
-                argument_base: 0,
-                return_pc: None,
-                call_pc: entry,
-            });
-        }
-        Ok(Self {
+        let mut vm = Self {
             program,
             pc: entry,
             status: Status::Running,
@@ -294,14 +268,22 @@ impl Vm {
             native_arguments: Vec::new(),
             texts: TextStore::default(),
             calls: Vec::with_capacity(16),
-            locals,
-            frames,
+            locals: vec![],
+            frames: vec![],
             entry_assets: Vec::new(),
             expression: None,
             native_left_stack_unchanged: false,
             trace_limit: 0,
             trace: VecDeque::new(),
-        })
+        };
+        if let Some(index) = function {
+            let error = |fault| VmError { pc: entry, fault };
+            let size = vm.program.authored().unwrap().functions[index].locals;
+            let index = u16::try_from(index).map_err(|_| error(Fault::AuthoredLimit))?;
+            vm.arguments.extend(arguments);
+            vm.enter_frame(index, size, entry, None, 0).map_err(error)?;
+        }
+        Ok(vm)
     }
     pub fn scenario_return_stack(&self) -> Option<&[u32]> {
         self.program.authored().is_none().then_some(&self.calls)
@@ -530,21 +512,12 @@ impl Vm {
         Err(VmError { pc: self.pc, fault })
     }
     /// Supply an owned child's flattened result exactly once after a pending join.
-    pub fn complete_task(&mut self, results: &[i32]) -> Result<(), VmError> {
-        self.complete_task_result(results.iter().copied().map(NativeValue::from))
-    }
     pub fn complete_task_values(&mut self, results: &[NativeValue]) -> Result<(), VmError> {
-        self.complete_task_result(results.iter().cloned())
-    }
-    fn complete_task_result(
-        &mut self,
-        results: impl ExactSizeIterator<Item = NativeValue>,
-    ) -> Result<(), VmError> {
         self.finish_pending(Fault::TaskCompletion, |vm, completion| {
             let Completion::Task(count) = completion else {
                 return None;
             };
-            Some(vm.task_values(results, count))
+            Some(vm.task_values(results.iter().cloned(), count))
         })
     }
     fn task_values(
@@ -864,35 +837,8 @@ impl Vm {
                     RunEvent::Suspended { opcode },
                 );
             }
-            Op::LoadState(index) => self.state_slot(host, index, None)?,
-            Op::StoreState(index) => {
-                let value = self.pop()?.into_native()?;
-                self.state_slot(host, index, Some(value))?;
-            }
-            Op::LoadStateIndexed { base, len } => {
-                let index = self.indexed_slot(base, len)?;
-                self.state_slot(host, index, None)?;
-            }
-            Op::StoreStateIndexed { base, len } => {
-                let value = self.pop()?.into_native()?;
-                let index = self.indexed_slot(base, len)?;
-                self.state_slot(host, index, Some(value))?;
-            }
-            Op::LoadLocal(index) => self.push(self.locals[self.local(index)?].clone())?,
-            Op::StoreLocal(index) => {
-                let index = self.local(index)?;
-                self.locals[index] = self.pop()?;
-            }
-            Op::LoadLocalIndexed { base, len } => {
-                let slot = self.indexed_slot(base, len)?;
-                self.push(self.locals[self.local(slot)?].clone())?;
-            }
-            Op::StoreLocalIndexed { base, len } => {
-                let value = self.pop()?;
-                let slot = self.indexed_slot(base, len)?;
-                let index = self.local(slot)?;
-                self.locals[index] = value;
-            }
+            Op::Read(place, base) => self.access(host, place, base, false)?,
+            Op::Write(place, base) => self.access(host, place, base, true)?,
             Op::Pop => {
                 self.pop()?;
             }

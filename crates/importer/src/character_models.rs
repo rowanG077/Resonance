@@ -4,13 +4,13 @@ use crate::{
     actor_model,
     animation::{ActorRig, Animation, Clips},
 };
-use crate::{character_dynamics, world_gpl};
+use crate::{character_dynamics, field_models::Models, world_gpl};
 use resonance_content::{
     appearance::costume_resource,
     field::{
         COLETTE_WINGS_RESOURCE, FIELD_SERVICE_MOTION_RESOURCE_BASE, ServiceMotion,
         ServiceMotionBinding,
-        document::{self, Actor, Model, ModelGroup, ModelKey, ModelMappings},
+        document::{self, Actor, Model, ModelKey},
     },
 };
 use serde::Deserialize;
@@ -19,10 +19,7 @@ use symphonia_constants::PartyCharacterId;
 
 /// The field costume table is also the source of battle body aliases.
 pub(crate) fn field_package(image: &PeImage, character: u32, costume: u8) -> Result<&str> {
-    ensure!(
-        (1..=9).contains(&character) && costume < 7,
-        "invalid party costume"
-    );
+    requirements!("invalid party costume" => (1..=9).contains(&character), costume < 7);
     let index = (character - 1) * 7 + u32::from(costume);
     image.pointer(0x8cfe80 + index * 4)
 }
@@ -51,90 +48,63 @@ pub(crate) fn source_start_idle() -> Result<ServiceMotionBinding> {
     })
 }
 
-pub(crate) fn cook(source: &Source, library: &Path) -> Result<ModelMappings> {
+pub(crate) fn cook<'a>(source: &'a Source, library: &'a Path) -> Result<Models<'a>> {
     let image = source.executable.as_ref();
-    let mut mappings = Vec::new();
-    let mut models = Vec::new();
-    let mut keys = BTreeSet::new();
+    let mut roster = Vec::new();
+    let mut models = Models::new(source, library)?;
     for character in PartyCharacterId::ALL {
         let id = character.raw();
         let motions = bank(source, image.text(0x870990 + u32::from(id - 1) * 12)?)?;
         let services = bank(source, image.text(0x870df8 + u32::from(id - 1) * 16)?)?;
-        let mut owners = BTreeMap::<String, ModelKey>::new();
         for variant in 0..7u8 {
             let selector = costume_resource(u32::from(id), variant);
             let target = source_key(id, variant)?;
             ensure!(
-                keys.insert(target.clone()),
+                !models.targets.contains_key(&target),
                 "duplicate party model {target}"
             );
             let package = field_package(image, u32::from(id), variant)?;
-            let package_id = package.to_ascii_lowercase();
+
             // Each selector has its own editable model entry. Identical packages
             // share the first entry's media and service clip paths.
-            let mut document = library.shared_entry(&mut owners, package_id, &target, || {
+            models.publish(package, selector, &target, |writer| {
                 eprintln!("  Party model: {target}");
-                cook_body(
-                    source, library, package, &target, character, &motions, &services,
-                )
+                cook_body(writer, package, character, &motions, &services)
             })?;
-            document.character = Some(authoring::source_key(character)?);
-            document.native_resource = Some(selector);
-            library.publish(&target, &document)?;
-            mappings.push((selector, target.clone()));
-            models.push(Actor {
-                model: target,
-                hidden_geometry: None,
-            });
+            models.party.insert(selector, target.clone());
+            models.mappings.bind(selector, target.clone())?;
+            roster.push(Actor::mapped(selector, target));
         }
+        models.owners.clear();
     }
     // The resident wings belong to the party roster but have no costume or motion bank.
-    let wings = resident_wings(source, library)?;
-    mappings.push((COLETTE_WINGS_RESOURCE, wings.clone()));
-    models.push(Actor {
-        model: wings,
-        hidden_geometry: None,
-    });
-    let native_models = ModelMappings::new(mappings)?;
-    library.save(
-        document::MODEL_GROUPS,
-        &BTreeMap::from([(
-            "party",
-            ModelGroup {
-                models,
-                native_models: native_models.clone(),
-            },
-        )]),
-    )?;
-    Ok(native_models)
+    let wings = resident_wings(&mut models)?;
+    models
+        .mappings
+        .bind(COLETTE_WINGS_RESOURCE, wings.clone())?;
+    roster.push(Actor::mapped(COLETTE_WINGS_RESOURCE, wings));
+    library.save(document::MODEL_GROUPS, &BTreeMap::from([("party", roster)]))?;
+    Ok(models)
 }
 
 fn cook_body(
-    source: &Source,
-    library: &Path,
+    writer: crate::model::Writer<'_>,
     package: &str,
-    target: &ModelKey,
     character: PartyCharacterId,
     motions: &BTreeMap<u16, Animation>,
     services: &BTreeMap<u16, Animation>,
-) -> Result<Model> {
-    let (mut document, native, skeleton) = actor_model::cook(
-        source,
-        library,
-        package,
-        target.as_str(),
-        actor_model::Origin::Party,
-    )?;
+) -> Result<actor_model::Actor> {
+    let (library, target) = (writer.library, writer.owner);
+    let mut cooked = writer.actor(package, actor_model::Origin::Party)?;
+    let document = &mut cooked.document;
+    document.character = Some(authoring::source_key(character)?);
     let id = character.raw();
     let (body, layers) = document
         .parts
         .split_first_mut()
         .context("party model lacks a body")?;
-    let actor = ActorRig {
-        rig: &native.rig,
-        skeleton: &skeleton,
-        dynamics: &body.secondary_motion,
-    };
+    let (_, native, skeleton) = &cooked.body;
+    let actor = ActorRig::new(&native.rig, skeleton, &body.secondary_motion);
     let ordinary = motions.iter().map(|(&slot, motion)| (slot, None, motion));
     let service = ServiceMotion::ALL.into_iter().filter_map(|role| {
         let slot = role as u16;
@@ -157,11 +127,10 @@ fn cook_body(
         body.clips.push(clip);
     }
     clips.write(library)?;
-    if character == PartyCharacterId::Lloyd && target == &source_key(id, 0)? {
+    if character == PartyCharacterId::Lloyd && target == source_key(id, 0)?.as_str() {
         let initial = source_start_idle()?;
-        ensure!(
-            body.clips.iter().any(|clip| initial.matches(clip)),
-            "native initial party pose is absent"
+        requirements!("native initial party pose is absent" =>
+            body.clips.iter().any(|clip| initial.matches(clip))
         );
     }
     for part in layers {
@@ -175,43 +144,32 @@ fn cook_body(
             }
         }
     }
-    Ok(document)
+    Ok(cooked)
 }
 
 fn bank(source: &Source, name: &str) -> Result<BTreeMap<u16, Animation>> {
     let package = source.package(name)?;
-    package
-        .motions()
-        .map(|row| {
-            let (slot, name) = row?;
-            let clip = Animation::read(&source.require(name)?)
-                .with_context(|| format!("party motion {name}"))?;
-            Ok((slot, clip))
-        })
-        .collect()
+    read_table(package.motions(), |row| {
+        let (slot, name) = row?;
+        let clip = Animation::read(&source.require(name)?)
+            .with_context(|| format!("party motion {name}"))?;
+        Ok((slot, clip))
+    })
 }
 
-fn resident_wings(source: &Source, library: &Path) -> Result<ModelKey> {
+fn resident_wings(models: &mut Models) -> Result<ModelKey> {
+    let (source, library) = (models.source, models.library);
     let image = source.executable.as_ref();
     instruction!(image, 0x4c3104, "resident field wing package load changed"; [0x68] => file: u32);
     let package = source.package(image.text(file)?)?;
     ensure!(package.len() == 31, "resident field wing directory changed");
-    let motions = package.motions().collect::<Result<Vec<_>>>()?;
-    ensure!(
-        motions.iter().any(|(slot, _)| *slot == 12),
-        "resident field wings have no idle motion"
-    );
-    let owner = crate::mesh_mappings::source_bindings()?
-        .target(COLETTE_WINGS_RESOURCE)?
-        .clone();
-    let (mut scene, _) = crate::preview_model::part(
-        source,
-        library,
-        package.name(0, "resident field wings have no body")?,
-        owner.as_str(),
-        "body",
-        &motions,
-    )?;
+    native!(motions = package.motions().collect::<Result<Vec<_>>>()? =>
+        motions.iter().any(|(slot, _)| *slot == 12), "resident field wings have no idle motion");
+    let owner = models.names.target(COLETTE_WINGS_RESOURCE)?.clone();
+    let descriptor = package.name(0, "resident field wings have no body")?;
+    let (mut scene, native, skeleton) = source
+        .model(library, owner.as_str())
+        .part(descriptor, "body", &motions)?;
     scene.autoplay = true;
     let model = Model {
         native_resource: Some(COLETTE_WINGS_RESOURCE),
@@ -221,7 +179,15 @@ fn resident_wings(source: &Source, library: &Path) -> Result<ModelKey> {
         collision: None,
         hidden_geometry: Vec::new(),
     };
-    library.publish(&owner, &model)?;
+    models.install(
+        COLETTE_WINGS_RESOURCE,
+        &owner,
+        actor_model::Actor {
+            document: model,
+            body: (descriptor.to_owned(), native, skeleton),
+            outline: None,
+        },
+    )?;
     Ok(owner)
 }
 
@@ -258,10 +224,7 @@ pub(crate) fn dynamics(
     bindings: &[(u16, String)],
     bones: &[String],
 ) -> Result<resonance_content::secondary_motion::Definition> {
-    let names = bindings
-        .iter()
-        .map(|(_, name)| name.clone())
-        .collect::<Vec<_>>();
+    let names = map_rows(bindings, |(_, name)| name.clone());
     character_dynamics::bind(&world_gpl::glb_json(mesh)?, &names, bones)
 }
 
@@ -288,52 +251,6 @@ pub fn motion_name(slot: u16, service: bool) -> String {
         (52, true) => "field-service-cast-ring".into(),
         _ => format!("motion-{slot}"),
     }
-}
-
-pub fn pose_chains(
-    native: &[u8],
-    bindings: &[(u16, String)],
-    friendly: &[String],
-    dynamics: &resonance_content::secondary_motion::Definition,
-) -> Result<Vec<String>> {
-    let count = usize::from(dol::u16(native, 12)?);
-    // Pose labels use the original Shift JIS spelling. A malformed nominal
-    // table does not invalidate the track IDs.
-    let names = crate::world_motion::track_names(native, |raw| {
-        let (label, invalid) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(raw);
-        ensure!(!invalid, "invalid native motion joint name");
-        Ok(label.into_owned())
-    })
-    .unwrap_or_default();
-    let use_names = names
-        .iter()
-        .any(|name| bindings.iter().any(|(_, joint)| joint == name));
-    let animated = (0..count)
-        .filter(|&track| dol::u16(native, 36 + track * 16 + 8).is_ok_and(|keys| keys > 2))
-        .filter_map(|track| {
-            if use_names {
-                let name = names.get(track)?;
-                bindings.iter().position(|(_, joint)| joint == name)
-            } else {
-                let id = dol::u16(native, 36 + track * 16 + 10).ok()?;
-                bindings.iter().position(|(binding, _)| *binding == id)
-            }
-        })
-        .filter_map(|index| friendly.get(index).map(String::as_str))
-        .collect::<BTreeSet<_>>();
-    let mut selected = dynamics
-        .chains
-        .iter()
-        .filter(|chain| {
-            chain
-                .joints
-                .first()
-                .is_some_and(|root| animated.contains(root.as_str()))
-        })
-        .map(|chain| chain.name.clone())
-        .collect::<Vec<_>>();
-    selected.sort();
-    Ok(selected)
 }
 
 /// Reserve native names before suffixing duplicates in either model format.

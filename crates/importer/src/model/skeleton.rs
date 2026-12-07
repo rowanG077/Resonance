@@ -16,6 +16,23 @@ pub struct Node {
     pub inverse_bind: [f32; 16],
 }
 
+#[cfg(test)]
+impl Node {
+    pub(crate) fn root(binding: u32, name: impl Into<String>) -> Self {
+        Self {
+            binding,
+            name: name.into(),
+            flags: 0x100,
+            parent: None,
+            rest: Transform::default(),
+            visible: true,
+            camera_facing: false,
+            global: glam::Mat4::IDENTITY.to_cols_array(),
+            inverse_bind: glam::Mat4::IDENTITY.to_cols_array(),
+        }
+    }
+}
+
 // Apply motion deltas to the original pose in section 11. Decomposing
 // bind matrices can lose zero scales or change the orientation of
 // mirrored axes, so preserve the original translation, rotation and scale.
@@ -24,20 +41,25 @@ pub(super) fn read(
     section: usize,
     pose: &bindings::Pose,
 ) -> Result<Vec<Node>> {
-    let ids = source.table(section + 24, 4)?;
-    let parents = source.table(section + 32, 4)?;
-    let hierarchy = source.table(section + 40, 8)?;
-    let names = source.table(section + 48, 4)?;
-    let global = source.table(section + 64, 64)?;
-    let inverse = source.table(section + 72, 64)?;
-    let visibility_parents = source.table(section + 80, 2)?;
-    let constraints = source.table(section + 88, 4)?;
+    let rows = source.parallel(
+        section,
+        [
+            (24, 4),
+            (32, 4),
+            (40, 8),
+            (48, 4),
+            (64, 64),
+            (72, 64),
+            (80, 2),
+        ],
+        "inconsistent Steam skeleton tables",
+    )?;
+    let count = rows.len();
     let mut camera_facing = BTreeSet::new();
-    for i in 0..constraints.count {
-        let at = constraints.at(i);
+    for at in source.table(section + 88, 4)? {
         if source.half(at)? == 0x13 {
             let node = usize::from(source.half(at + 2)?);
-            ensure!(node < ids.count, "camera-facing node exceeds skeleton");
+            ensure!(node < count, "camera-facing node exceeds skeleton");
             camera_facing.insert(node);
         }
     }
@@ -45,53 +67,42 @@ pub(super) fn read(
     // Check that its channel maps to the correct scalar slot.
     let visibility_start =
         source.word(section + 4)? as usize + usize::from(source.half(section + 12)?);
-    let tables = [
-        &parents,
-        &hierarchy,
-        &names,
-        &global,
-        &inverse,
-        &visibility_parents,
-    ];
-    ensure!(
-        ids.count < u16::MAX as usize
-            && ids.count == pose.rest.len()
-            && ids.count == pose.visible.len()
-            && tables.iter().all(|table| table.count == ids.count),
-        "inconsistent Steam skeleton tables"
+    requirements!("inconsistent Steam skeleton tables" =>
+        count < u16::MAX as usize, count == pose.rest.len(), count == pose.visible.len()
     );
     let mut seen = BTreeSet::new();
-    let mut nodes = Vec::new();
-    for i in 0..ids.count {
-        let row = hierarchy.at(i);
-        let binding = source.word(ids.at(i))?;
+    let nodes = read_rows(rows.enumerate(), |(i, columns)| {
+        let [
+            id,
+            _parent_id,
+            row,
+            name,
+            global,
+            inverse,
+            visibility_parent,
+        ] = columns;
+        let binding = source.word(id)?;
         let &(offset, visible) = pose
             .visible
             .get(&binding)
             .context("missing model rest visibility")?;
-        ensure!(
-            offset == visibility_start + i,
-            "Steam visibility channel differs from its skeleton pose slot"
-        );
-        ensure!(
-            seen.insert(binding),
-            "duplicate Steam node binding {binding}"
-        );
-        ensure!(
-            source.half(row)? & 0x100 != 0
-                && source.half(row + 2)? as usize == i
-                && source.half(row + 6)? as usize == i,
-            "unsupported Steam skeleton pose remapping"
-        );
+        requirements! {
+            "Steam visibility channel differs from its skeleton pose slot" =>
+                offset == visibility_start + i;
+            "duplicate Steam node binding {binding}" => seen.insert(binding);
+            "unsupported Steam skeleton pose remapping" =>
+                source.half(row)? & 0x100 != 0, source.half(row + 2)? as usize == i,
+                source.half(row + 6)? as usize == i;
+        }
         let parent = source.signed(row + 4)?;
         // Visibility can have its own parent. Here it follows the transform
         // hierarchy, which glTF can preserve directly.
         ensure!(
-            source.signed(visibility_parents.at(i))? == parent,
+            source.signed(visibility_parent)? == parent,
             "Steam visibility hierarchy differs from transform hierarchy"
         );
         ensure!(
-            parent == -1 || (parent >= 0 && (parent as usize) < ids.count && parent as usize != i),
+            parent == -1 || (parent >= 0 && (parent as usize) < count && parent as usize != i),
             "invalid Steam node parent"
         );
         let parent = (parent >= 0).then_some(parent as u16);
@@ -99,18 +110,16 @@ pub(super) fn read(
             .rest
             .get(&binding)
             .context("model transform channels differ from skeleton")?;
-        let global = source.floats::<16>(global.at(i))?;
-        let inverse_bind = source.floats::<16>(inverse.at(i))?;
+        let global = source.floats::<16>(global)?;
+        let inverse_bind = source.floats::<16>(inverse)?;
         for values in [&global, &inverse_bind] {
-            ensure!(
-                [3, 7, 11].iter().all(|&j| values[j].abs() < 1e-6)
-                    && (values[15] - 1.).abs() < 1e-6,
-                "non-affine Steam bind matrix"
+            requirements!("non-affine Steam bind matrix" =>
+                [3, 7, 11].iter().all(|&j| values[j].abs() < 1e-6), (values[15] - 1.).abs() < 1e-6
             );
         }
-        nodes.push(Node {
+        Ok(Node {
             binding,
-            name: source.name(names.at(i))?,
+            name: source.name(name)?,
             flags: source.half(row)?,
             camera_facing: camera_facing.contains(&i),
             parent,
@@ -118,16 +127,13 @@ pub(super) fn read(
             visible,
             global,
             inverse_bind,
-        });
-    }
+        })
+    })?;
     for i in 0..nodes.len() {
         let mut parent = nodes[i].parent;
         let mut depth = 0;
         while let Some(index) = parent {
-            ensure!(
-                usize::from(index) != i && depth < nodes.len(),
-                "cyclic Steam skeleton"
-            );
+            requirements!("cyclic Steam skeleton" => usize::from(index) != i, depth < nodes.len());
             parent = nodes[usize::from(index)].parent;
             depth += 1;
         }
@@ -145,8 +151,7 @@ mod tests {
         content: impl IntoIterator<Item = [u8; N]>,
     ) -> usize {
         let start = bytes.len();
-        bytes[pointer..pointer + 4].copy_from_slice(&((start - pointer) as u32).to_le_bytes());
-        bytes[pointer + 4..pointer + 8].copy_from_slice(&2u32.to_le_bytes());
+        native_row!(mut bytes; pointer => (start - pointer) as u32, pointer + 4 => 2u32);
         bytes.extend(content.into_iter().flatten());
         start
     }
@@ -166,7 +171,7 @@ mod tests {
             let pointer = names + i * 4;
             let start = bytes.len();
             bytes.extend(name);
-            bytes[pointer..pointer + 4].copy_from_slice(&((start - pointer) as u32).to_le_bytes());
+            native_row!(mut bytes; pointer => (start - pointer) as u32);
         }
         let global = [
             glam::Mat4::from_translation(glam::Vec3::new(10., 0., 0.)),
@@ -190,28 +195,21 @@ mod tests {
             rest: [(70000, rest), (90000, rest)].into(),
             visible: [(70000, (0, false)), (90000, (1, true))].into(),
         };
-        let nodes = read(&Reader(&bytes), 0, &pose)?;
-        assert_eq!(
-            nodes.iter().map(|n| n.binding).collect::<Vec<_>>(),
-            [70000, 90000]
+        let parse = |bytes: &[u8]| read(&Reader(bytes), 0, &pose);
+        let nodes = parse(&bytes)?;
+        observe!("native skeleton";
+            map_rows(&nodes, |node| node.binding) => [70000,90000];
+            nodes[1].rest.translation[0] => 10.;
+            nodes[1].name => "child";
+            nodes[1].parent => Some(0);
+            !nodes[0].visible && nodes[1].visible;
+            !nodes[0].camera_facing && nodes[1].camera_facing;
         );
-        assert_eq!(nodes[1].rest.translation[0], 10.);
-        assert_eq!(nodes[1].name, "child");
-        assert_eq!(nodes[1].parent, Some(0));
-        assert!(!nodes[0].visible && nodes[1].visible);
-        assert!(!nodes[0].camera_facing && nodes[1].camera_facing);
-        let rejects = |at: usize, replacement: &[u8]| {
-            let mut bad = bytes.clone();
-            bad[at..at + replacement.len()].copy_from_slice(replacement);
-            assert!(read(&Reader(&bad), 0, &pose).is_err(), "offset {at}");
-        };
-        rejects(constraints + 2, &2u16.to_le_bytes());
-        rejects(hierarchy + 4, &1u16.to_le_bytes());
-        rejects(100, &70000u32.to_le_bytes());
-        rejects(visibility_parents + 2, &(-1i16).to_le_bytes());
-        rejects(12, &1u16.to_le_bytes());
-        rejects(28, &u32::MAX.to_le_bytes());
-        assert!(read(&Reader(&bytes[..bytes.len() - 1]), 0, &pose).is_err());
+        crate::tests::rejects_native!(bytes, parse, [bytes.len()-1];
+            constraints + 2 => 2u16, hierarchy + 4 => 1u16,
+            100 => 70000u32, visibility_parents + 2 => -1i16,
+            12 => 1u16, 28 => u32::MAX,
+        );
         let mut missing = pose.clone();
         let removed = missing.rest.remove(&90000).unwrap();
         missing.rest.insert(90001, removed);

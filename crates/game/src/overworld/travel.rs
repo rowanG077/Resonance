@@ -1,9 +1,9 @@
 //! Player travel and mount lifetime, independent of scene and audio ownership.
-use super::{Position, Rules, collision};
+use super::{Position, collision};
 use anyhow::{Result, ensure};
 use collision::Mode;
+use resonance_content::overworld::{EncounterTables, MovementParameters, TerrainSurface};
 pub use resonance_content::overworld::{Mount, TravelState as State};
-use resonance_content::overworld::{MovementParameters, TerrainSurface};
 use std::{
     collections::BTreeSet,
     f32::consts::{FRAC_PI_2, PI, TAU},
@@ -107,7 +107,7 @@ impl Context<'_> {
                 .contains(&StoryFlag::RheairdsAvailable.raw())
     }
 
-    fn can_ride(&self, state: &State, rules: &Rules) -> bool {
+    fn can_ride(&self, state: &State, rules: &EncounterTables) -> bool {
         rules.noishe_available(state.world, state.position, self.event_flags)
     }
 }
@@ -147,26 +147,29 @@ enum Phase {
     Ship(Position, u8),
 }
 
+resonance_events::scene_state! {
 /// All clocks advance on the ordinary simulation cadence. Menus/battle suspend
 /// this owner; rendering observes it without moving the player or ending waits.
 #[derive(Clone)]
 pub struct Travel {
-    state: State,
-    parameters: Arc<MovementParameters>,
+    map_opacity: [u8; 2] = state.map_display.opacity(),
+    camera_distance: f32 = parameters.camera_distances.for_view(state.alternate_perspective)[range],
+    enemy_radius: f32 = ENEMY_RADII[range],
+    state: State = state,
+    parameters: Arc<MovementParameters> = parameters,
     transition: Option<(Mount, Phase)>,
-    next_animation: u64,
-    camera_distance: f32,
-    enemy_radius: f32,
+    next_animation: u64 = 1,
     camera_turn_input: f32,
     recentering: bool,
     shoulders_locked: bool,
-    map_opacity: [u8; 2],
     speed: f32,
     vehicle_speed: f32,
     turn: f32,
     pitch: f32,
     surface: Option<TerrainSurface>,
     slope: [f32; 3],
+}
+fn configured(state: State, parameters: Arc<MovementParameters>, range: usize) -> Self;
 }
 // Read-only motion values stay on the controller; rendering never owns
 // another copy that must be synchronized after a collision or mount change.
@@ -180,27 +183,7 @@ impl Travel {
         parameters.validate()?;
         state.validate_shape()?;
         let range = usize::from(uses_long_range(state.mount));
-        let camera_distance = parameters
-            .camera_distances
-            .for_view(state.alternate_perspective)[range];
-        Ok(Self {
-            map_opacity: state.map_display.opacity(),
-            enemy_radius: ENEMY_RADII[range],
-            state,
-            parameters,
-            transition: None,
-            next_animation: 1,
-            camera_distance,
-            camera_turn_input: 0.,
-            recentering: false,
-            shoulders_locked: false,
-            speed: 0.,
-            vehicle_speed: 0.,
-            turn: 0.,
-            pitch: 0.,
-            surface: None,
-            slope: [0.; 3],
-        })
+        Ok(Self::configured(state, parameters, range))
     }
     pub fn state(&self) -> &State {
         &self.state
@@ -245,7 +228,7 @@ impl Travel {
     pub fn ship_action(
         &self,
         context: &Context<'_>,
-        rules: &Rules,
+        rules: &EncounterTables,
     ) -> Option<(ShipAction, Position)> {
         if !self.player_has_control()
             || !context
@@ -335,7 +318,7 @@ impl Travel {
         input: Input,
         context: &Context<'_>,
         terrain: &collision::Terrain,
-        rules: &Rules,
+        rules: &EncounterTables,
     ) -> Result<Vec<Cue>> {
         input.validate()?;
         let query = terrain.query(self.state.position, self.parameters.collision.radius)?;
@@ -350,7 +333,7 @@ impl Travel {
         input: Input,
         context: &Context<'_>,
         query: &collision::Query<'_>,
-        rules: &Rules,
+        rules: &EncounterTables,
     ) -> Result<Vec<Cue>> {
         let mut cues = Vec::new();
         let mode = ground_mode(self.state.mount);
@@ -457,7 +440,7 @@ impl Travel {
     fn vehicle_action(
         &mut self,
         context: &Context<'_>,
-        rules: &Rules,
+        rules: &EncounterTables,
         query: &collision::Query<'_>,
         cues: &mut Vec<Cue>,
     ) -> Result<()> {

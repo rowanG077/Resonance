@@ -4,13 +4,18 @@ use super::*;
 #[test]
 #[ignore = "requires locally cooked Iselia scenes; no devices"]
 fn iselia_scenes_keep_one_lloyd_and_visible_speakers() -> Result<()> {
+    let install = Install::new()?;
     for (map, story, end) in [
         (195, 20_303_000, 20_305_000),
         (197, 20_305_000, 20_307_000),
         (193, 20_307_000, 20_308_000),
     ] {
-        let mut field = ISELIA_RANCH.story(story).enter(map)?;
-        let lloyd = native::<resonance_content::characters::Entry>(1)?;
+        let mut field = ISELIA_RANCH
+            .story(story)
+            .prepared(&install.field(map)?, |_| Ok(()))?;
+        let lloyd = field
+            .namespace()?
+            .native_key::<resonance_content::characters::Entry>(1)?;
         let mut heard_kratos = false;
         let mut full_party = false;
         let battles = field.replay(|f| {
@@ -54,7 +59,7 @@ scenarios! {
     ) {
         { f.replay_to_exit()?; } => [
             f.story_progress()? => 504_000,
-            f.target_field() => Some(&native_field(375)?),
+            f.target_field() => Some(&f.namespace()?.native_key(375)?),
             f.world().movie.is_none(),
         ];
     }
@@ -63,6 +68,6 @@ scenarios! {
         {
             f.trigger(3004, true)?;
             f.replay_to_exit()?;
-        } => [f.story_progress()? => 306_000, f.target_field() => Some(&native_field(192)?)];
+        } => [f.story_progress()? => 306_000, f.target_field() => Some(&f.namespace()?.native_key(192)?)];
     }
 }

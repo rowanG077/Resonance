@@ -1,8 +1,27 @@
 use crate::*;
+use symphonia_script::message::{self, Expression, Token};
+
+fn literal(text: &str) -> Token {
+    Token::Text { text: text.into() }
+}
+fn control(opcode: u8, value: i32) -> Token {
+    Token::Control {
+        opcode,
+        expression: Expression::Constant(value),
+    }
+}
+
+fn reject_source(source: &str, expected: &str) {
+    assert_diagnostic(
+        scenario::compile("invalid", source, definitions()),
+        expected,
+    )
+}
+
+const HEADER: &[u8] = &[0, 4, 0, 0, 0, 5, 0, 0, 0x20, 0xff];
 
 #[test]
 fn message_controls_name_substitutions_and_preserve_expression_widths_and_side_effects() {
-    use symphonia_script::message::{self, Expression, Token};
     let text = "script scenario; use std::scenario; use std::items; use std::characters; use std::techniques;
         code_base = 4; data { word(4); pc(entry); offset(auxiliary); word(0); }
         task entry() { end; }
@@ -25,7 +44,7 @@ fn message_controls_name_substitutions_and_preserve_expression_widths_and_side_e
             message_control(scenario::MessageControl::Voice, -1);
             byte(0);
         }";
-    let bytes = scenario::compile("controls", text, definitions()).unwrap();
+    let bytes = assemble("controls", text);
     let result = render(Unspecified, &bytes).shows(&[
         "u16(characters::CharacterId::Lloyd)",
         "s32(items::ItemId::AppleGel)",
@@ -40,38 +59,21 @@ fn message_controls_name_substitutions_and_preserve_expression_widths_and_side_e
     ]);
     assert_eq!(result.message_controls, 14);
     assert_eq!(result.promoted_message_controls, 14);
-    assert!(result.identities.is_empty());
-    assert_eq!(result.message_identities.len(), 9);
-    assert_eq!(
-        result
-            .message_identities
-            .iter()
-            .filter(|id| !id.symbolic)
-            .count(),
-        1
-    );
-    assert!(
-        result
-            .message_identities
-            .iter()
-            .any(|id| !id.byte_offset.is_multiple_of(2))
-    );
-    let edited = scenario::compile(
+    result.total(0);
+    let ids = &result.message_identities;
+    assert_eq!(ids.len(), 9);
+    assert_eq!(ids.iter().filter(|id| !id.identity.symbolic).count(), 1);
+    assert!(ids.iter().any(|id| !id.byte_offset.is_multiple_of(2)));
+    let edited = assemble(
         "edited",
         &result.formatted.replace(
             "s32(items::ItemId::AppleGel)",
             "s32(items::ItemId::MemoryGem)",
         ),
-        definitions(),
-    )
-    .unwrap();
+    );
     let auxiliary = binary::analyze(&bytes).unwrap().header.auxiliary_offset();
-    let originals = message::parse(&bytes[auxiliary..]).unwrap();
-    let mut expected = originals.clone();
-    expected[0].tokens[2] = Token::Control {
-        opcode: 4,
-        expression: Expression::Constant(491),
-    };
+    let mut expected = message::parse(&bytes[auxiliary..]).unwrap();
+    expected[0].tokens[2] = control(4, 491);
     assert_eq!(message::parse(&edited[auxiliary..]).unwrap(), expected);
     assert_eq!(edited[..auxiliary], bytes[..auxiliary]);
 }
@@ -91,31 +93,19 @@ fn message_control_errors_and_supplied_names_are_checked_without_losing_unknown_
             "message controls cannot reference named assets",
         ),
     ] {
-        let result = scenario::compile(
-            "invalid",
-            &format!("{prefix}{body} byte(0); }}"),
-            definitions(),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(result.contains(error), "{result}");
+        reject_source(&format!("{prefix}{body} byte(0); }}"), error);
     }
     let text = format!("{prefix}message_control(4, u16(1)); byte(0); }}");
-    let bytes = scenario::compile("controls", &text, definitions()).unwrap();
+    let bytes = assemble("controls", &text);
     let mut sources = ModuleEdits::default();
-    let items = sources.edit("std::items");
-    *items = items.replace("AppleGel = 1,", "ModdedGel = 1,");
-    let custom = sources.definitions();
+    let custom = sources.replace_members("std::items", &[("AppleGel = 1,", "ModdedGel = 1,")]);
     render_with(Unspecified, &bytes, &custom).shows(&["u16(items::ItemId::ModdedGel)"]);
 
     sources.remove("std::items");
     let missing = sources.definitions();
-    assert!(
-        scenario::decompile(&bytes, &missing)
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("missing std::items::ItemId definitions")
+    assert_diagnostic(
+        scenario::decompile(&bytes, &missing, Unspecified, ShiftJis),
+        "missing std::items::ItemId definitions",
     );
 }
 
@@ -135,15 +125,12 @@ fn named_lines_resolve_forward_references_and_preserve_push_widths_and_padding()
             greeting = j"Hello, \"World\"!\nあ\0";
         }
         data { j"\xFE\xFF\0"; zeros(63); }"#;
-    let bytes = scenario::compile("lines", text, definitions()).unwrap();
+    let bytes = assemble("lines", text);
     let numeric = text
         .replace("u16(speaker), s32(greeting)", "u16(0), s32(1)")
         .replace("-1, greeting", "-1, 1")
         .replace("1, speaker", "1, 0");
-    assert_eq!(
-        scenario::compile("numeric", &numeric, definitions()).unwrap(),
-        bytes
-    );
+    assert_eq!(assemble("numeric", &numeric), bytes);
     render(Unspecified, &bytes)
         .shows(&[
             "primary_message: u16(line_0000)",
@@ -160,22 +147,13 @@ fn named_lines_resolve_forward_references_and_preserve_push_widths_and_padding()
 
 #[test]
 fn auxiliary_text_edits_relocate_both_table_widths_aliases_and_odd_byte_targets() {
-    use symphonia_script::message::{self, Token};
     for width in [2, 4] {
         let first = width * 3;
-        let mut auxiliary = Vec::new();
+        let mut bytes = HEADER.to_vec();
         for offset in [first, first, first + 7] {
-            if width == 4 {
-                auxiliary.extend((offset as u32).to_be_bytes());
-            } else {
-                auxiliary.extend((offset as u16).to_be_bytes());
-            }
+            bytes.extend_from_slice(&(offset as u32).to_be_bytes()[4 - width..]);
         }
-        auxiliary.extend(b"Hello!\0");
-        auxiliary.extend([0x82, 0xa0]); // あ
-        auxiliary.extend(b"\"\\\nNext\0");
-        let mut bytes = vec![0, 4, 0, 0, 0, 5, 0, 0, 0x20, 0xff];
-        bytes.extend(&auxiliary);
+        bytes.extend(b"Hello!\0\x82\xa0\"\\\nNext\0"); // Shift-JIS あ
         let result = render(Unspecified, &bytes)
             .shows(&[
                 &format!("messages{} {{", width * 8),
@@ -183,90 +161,57 @@ fn auxiliary_text_edits_relocate_both_table_widths_aliases_and_odd_byte_targets(
                 r#"line_0002 = j"あ\"\\\nNext\0";"#,
             ])
             .omits(&["sjis(", "relative", "hex("]);
-        let edited = scenario::compile(
+        let edited = assemble(
             "edited",
             &result
                 .formatted
                 .replace("Hello!", "A much longer greeting!"),
-            definitions(),
-        )
-        .unwrap();
+        );
         let messages = message::parse(&edited[10..]).unwrap();
-        assert_eq!(
-            messages[0].tokens,
-            [Token::Text {
-                text: "A much longer greeting!".into()
-            }]
-        );
-        assert_eq!(messages[0], messages[1]);
-        assert_eq!(
-            messages[2].tokens,
-            [Token::Text {
-                text: "あ\"\\\nNext".into()
-            }]
-        );
         let table = message::offset_table(&edited[10..]).unwrap().unwrap();
-        assert_eq!(table.entry_bytes, width);
-        assert_eq!(
-            table.offsets,
-            [first, first, first + "A much longer greeting!".len() + 1]
-        );
-        assert_eq!(edited[..10], bytes[..10]);
-        assert_eq!(
-            Program::decode(&edited).unwrap().string(2).unwrap(),
-            "あ\"\\\nNext"
+        let greeting = "A much longer greeting!";
+        let next = "あ\"\\\nNext";
+        symphonia_script::observe!(format_args!("{width}-byte message offsets");
+            messages[0].tokens => [literal(greeting)];
+            messages[0] => messages[1];
+            messages[2].tokens => [literal(next)];
+            table.entry_bytes => width;
+            table.offsets => [first, first, first + greeting.len() + 1];
+            edited[..10] => bytes[..10];
+            Program::decode(&edited).unwrap().string(2).unwrap() => next;
         );
     }
 }
 
 #[test]
 fn auxiliary_text_preserves_controls_expressions_formatting_and_invalid_bytes() {
-    use symphonia_script::message::{self, Expression, Token};
-    let mut auxiliary = vec![0, 0, 0, 4];
-    auxiliary.extend(b"Hello ");
-    let control = [0x1f, 1, 0, 7, 0x30, 0, 0x20, 0xff];
-    auxiliary.extend(control);
-    auxiliary.extend(b" item!\x0cNext page\0");
-    let mut bytes = vec![0, 4, 0, 0, 0, 5, 0, 0, 0x20, 0xff];
-    bytes.extend(auxiliary);
+    let mut bytes = HEADER.to_vec();
+    bytes.extend(b"\0\0\0\x04Hello ");
+    let control_bytes = [0x1f, 1, 0, 7, 0x30, 0, 0x20, 0xff];
+    bytes.extend(control_bytes);
+    bytes.extend(b" item!\x0cNext page\0");
     let result = render(Unspecified, &bytes)
         .shows(&[
             r#"line_0000 = j"Hello \x1F" + message_control("#,
             r#"+ j" item!\fNext page\0";"#,
         ])
         .omits(&["sjis(", "hex("]);
-    let edited = scenario::compile(
-        "edited",
-        &result.source.replace("Hello ", "Greetings "),
-        definitions(),
-    )
-    .unwrap();
-    assert!(
-        edited
-            .windows(control.len())
-            .any(|window| window == control)
-    );
-    assert_eq!(
-        message::parse(&edited[10..]).unwrap()[0].tokens,
-        [
-            Token::Text {
-                text: "Greetings ".into()
-            },
-            Token::Control {
-                opcode: 1,
-                expression: Expression::Constant(7)
-            },
-            Token::Text {
-                text: " item!\u{c}Next page".into()
-            },
-        ]
+    let edited = assemble("edited", &result.source.replace("Hello ", "Greetings "));
+    let tokens = [
+        literal("Greetings "),
+        control(1, 7),
+        literal(" item!\u{c}Next page"),
+    ];
+    symphonia_script::observe!("edited auxiliary text";
+        edited.windows(control_bytes.len()).any(|window| window == control_bytes);
+        message::parse(&edited[10..]).unwrap()[0].tokens => tokens;
     );
     // Keep invalid Shift-JIS raw. EEEF also stays raw because FA40 spells the same character.
     for (first_body, second_offset, expected) in [
         (&[0x81, 0][..], 10, r#"j"\x81\0""#),
         (&[0xee, 0xef, 0][..], 11, r#"j"\xEE\xEF\0""#),
     ] {
-        let mut original = vec![0, 4, 0, 0, 0, 5, 0, 0, 0x20, 0xff];
+        let mut original = HEADER.to_vec();
         original.extend([0, 0, 0, 8, 0, 0, 0, second_offset]);
         original.extend(first_body);
         original.extend(b"Good\0");
@@ -302,28 +247,14 @@ fn auxiliary_data_diagnoses_unrepresentable_text_and_invalid_relative_references
             "precedes base 'later'",
         ),
     ] {
-        let error = scenario::compile("invalid", &format!("{prefix}{suffix}"), definitions())
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains(expected), "{error}");
+        reject_source(&format!("{prefix}{suffix}"), expected);
     }
     let payload = "A".repeat(65536);
     let text =
         format!("{prefix} base: data {{ relative16(target, base); j\"{payload}\"; }} target:");
-    assert!(
-        scenario::compile("overflow", &text, definitions())
-            .unwrap_err()
-            .to_string()
-            .contains("relative byte offset exceeds u16")
-    );
-    assert!(
-        scenario::compile(
-            "wide",
-            &text.replace("relative16", "relative32"),
-            definitions()
-        )
-        .is_ok()
-    );
+    let failed = scenario::compile("overflow", &text, definitions());
+    assert_diagnostic(failed, "relative byte offset exceeds u16");
+    assemble("wide", &text.replace("relative16", "relative32"));
 }
 
 #[test]
@@ -332,7 +263,7 @@ fn interpreter_depth_alias_is_a_readable_argument_without_changing_instructions(
         "native::configure_actor_attachment(2, 2,
         native::find_actor_body_part(2, 2), stack_depth(), 0, 0, 40);",
     );
-    let bytes = scenario::compile("alias", &text, definitions()).unwrap();
+    let bytes = assemble("alias", &text);
     let result = render(Field, &bytes).shows(&["stack_depth()", "scenario::BodyPartId::Spine1"]);
     assert_eq!(result.intrinsic_instructions, 0);
 }
@@ -348,39 +279,28 @@ fn edits_relocate_branch_registry_default_and_auxiliary_offsets() {
         task entry() { if (1) { result = 2; } call event; end; }
         task event() { result = 9; return; }
         auxiliary: data { hex(\"1234AB\"); }";
-    let original = scenario::compile("test", text, definitions()).unwrap();
-    let edited = scenario::compile(
+    let original = assemble("test", text);
+    let edited = assemble(
         "test",
         &text.replace("result = 2;", "result = 200000; result = 4;"),
-        definitions(),
-    )
-    .unwrap();
+    );
     let before = binary::analyze(&original).unwrap();
     let after = binary::analyze(&edited).unwrap();
-    assert_eq!(before.header.code_base_words, 10);
-    assert_eq!(before.header.registry_count, 1);
-    assert_eq!(
-        after.header.auxiliary_offset(),
-        before.header.auxiliary_offset() + 8
+    symphonia_script::observe!("relocated event";
+        before.header.code_base_words => 10;
+        before.header.registry_count => 1;
+        after.header.auxiliary_offset() => before.header.auxiliary_offset() + 8;
+        after.records[0].pc => before.records[0].pc + 4;
+        Program::decode(&edited).unwrap().event(2, 123) => Some(after.records[0].pc);
+        &edited[after.header.auxiliary_offset()..] => &[0x12, 0x34, 0xab];
     );
-    assert_eq!(after.records[0].pc, before.records[0].pc + 4);
-    assert_eq!(
-        Program::decode(&edited).unwrap().event(2, 123),
-        Some(after.records[0].pc)
-    );
-    assert_eq!(
-        &edited[after.header.auxiliary_offset()..],
-        &[0x12, 0x34, 0xab]
-    );
-    let extra = scenario::compile(
+    let extra = assemble(
         "extra-event",
         &text.replace(
             "on scenario::EventKind::Spawned(123) => event;",
             "on scenario::EventKind::Spawned(123) => event; on 1(2000) => entry;",
         ),
-        definitions(),
-    )
-    .unwrap();
+    );
     let extra_header = binary::parse_header(&extra).unwrap();
     assert_eq!(extra_header.code_base_words, 16);
     assert_eq!(extra_header.registry_count, 2);
@@ -395,13 +315,10 @@ fn edits_relocate_branch_registry_default_and_auxiliary_offsets() {
         "events { entry entry; on 1(4294967296) => entry; }",
         "events { entry missing; } task entry() { end; }",
     ] {
+        let text = format!("script scenario; {invalid}");
         assert!(
-            scenario::compile(
-                "invalid",
-                &format!("script scenario; {invalid}"),
-                definitions()
-            )
-            .is_err()
+            scenario::compile("invalid", &text, definitions()).is_err(),
+            "{invalid}"
         );
     }
 }
@@ -432,7 +349,7 @@ fn structured_loops_story_globals_dead_code_and_duplicate_registry_keys_match() 
         }
     }",
     );
-    let bytes = scenario::compile("test", &text, definitions()).unwrap();
+    let bytes = assemble("test", &text);
     render(Unspecified, &bytes).shows(&[
         "while (",
         "if (",
@@ -461,33 +378,11 @@ fn cli_decompiles_and_recompiles_editable_sym_atomically() -> Result<(), Box<dyn
     let sym = work.path().join("source.sym");
     let bytes = scenario::compile("test", &source("result = 7;"), definitions())?;
     fs::write(&input, &bytes)?;
-    for (operation, input, output) in [("decompile", &input, &sym), ("compile", &sym, &target)] {
-        resonance_script::run(
-            [
-                "scenario".into(),
-                operation.into(),
-                input.display().to_string(),
-                output.display().to_string(),
-            ],
-            &[],
-            &mut Vec::new(),
-        )?;
-    }
+    scenario_command("decompile", &input, &sym, None)?;
+    scenario_command("compile", &sym, &target, None)?;
     assert_eq!(fs::read(&target)?, bytes);
     fs::write(&sym, "script scenario; invalid")?;
-    assert!(
-        resonance_script::run(
-            [
-                "scenario".into(),
-                "compile".into(),
-                sym.display().to_string(),
-                target.display().to_string()
-            ],
-            &[],
-            &mut Vec::new()
-        )
-        .is_err()
-    );
+    assert!(scenario_command("compile", &sym, &target, None).is_err());
     assert_eq!(fs::read(&target)?, bytes);
     // The known library root wins over parent names and equivalent path spellings.
     let assets = work.path().join("fields");
@@ -511,18 +406,8 @@ fn cli_decompiles_and_recompiles_editable_sym_atomically() -> Result<(), Box<dyn
         )?,
     )?;
     fs::create_dir_all(work.path().join("alias"))?;
-    resonance_script::run(
-        [
-            "scenario".into(),
-            "decompile".into(),
-            input.display().to_string(),
-            sym.display().to_string(),
-            "--assets".into(),
-            work.path().join("alias/../fields").display().to_string(),
-        ],
-        &[],
-        &mut Vec::new(),
-    )?;
+    let alias = work.path().join("alias/../fields");
+    scenario_command("decompile", &input, &sym, Some(&alias))?;
     let output = fs::read_to_string(&sym)?;
     assert!(output.contains("value: skits::PortraitId::LloydNeutral"));
     assert!(output.contains("resource_id: skits::PortraitId::PreseaSad"));
@@ -544,7 +429,7 @@ fn message_voice_controls_name_archives_and_sentinels_without_typing_stream_poin
             message_control(9,voice_archive(0x80000000,66));
             message_control(5,655400); byte(0);
         }";
-    let bytes = scenario::compile("message-voice", source, definitions()).unwrap();
+    let bytes = assemble("message-voice", source);
     let result = render(Unspecified, &bytes).shows(&[
             "voice_archive(resources::VoiceArchiveReference::EventScenes001Through009, 40)",
             "encoded(voice_archive(resources::VoiceArchiveReference::EventScenes001Through009, 41), 655360 + 41)",
@@ -555,20 +440,9 @@ fn message_voice_controls_name_archives_and_sentinels_without_typing_stream_poin
             "scenario::MessageControl::Voice, -2147483582",
             "scenario::MessageControl::Number, 655400",
         ]);
-    assert!(result.identities.is_empty());
-    assert_eq!(result.message_identities.len(), 5);
-    assert_eq!(
-        result
-            .message_identities
-            .iter()
-            .filter(|id| !id.symbolic)
-            .count(),
-        1
-    );
-    assert!(
-        !result
-            .message_identities
-            .iter()
-            .any(|id| id.value == -2147483582)
-    );
+    result.total(0);
+    let ids = &result.message_identities;
+    assert_eq!(ids.len(), 5);
+    assert_eq!(ids.iter().filter(|id| !id.identity.symbolic).count(), 1);
+    assert!(!ids.iter().any(|id| id.identity.value == -2147483582));
 }

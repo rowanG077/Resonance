@@ -10,25 +10,22 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
     let mut prepared = shared_prepared(mode);
 
     let command = prepared.resources.technique_mut(0, ActionKey(8));
-    command.capabilities = crate::TechniqueCapabilities {
-        family: Some(crate::ArteFamily::Basic),
+    command.capabilities = TechniqueCapabilities {
+        family: Some(Basic),
         spell: true,
         offensive: true,
-        target: crate::TechniqueTarget::Enemy,
+        target: Enemy,
         ..Default::default()
     };
     command.catalogue = SPELL;
     prepared = prepared
         .trained(PLAYER, &[1, 213, 34, 4], &[(1, 49), (213, 49), (34, 49)])
         .unwrap();
-    let cast = Arc::make_mut(&mut prepared.resources.actions.entries[8]);
+    let cast = prepared.action_mut(8);
     cast.tp_cost = 7;
     cast.execution = crate::ActionExecution::Casting(Arc::new(crate::CastingDefinition {
         release_voice: Some(crate::Sound::Cue(0)),
-        ..crate::CastingDefinition::new(
-            crate::TechniqueTarget::Enemy,
-            Arc::new(crate::tests::volley()),
-        )
+        ..crate::CastingDefinition::new(Enemy, Arc::new(crate::tests::volley()))
     }));
     prepared.resources.actor_setup[0].spell_charge = None;
     prepared.resources.actor_setup[0].aerial_spells = enabled;
@@ -44,160 +41,145 @@ fn aerial_normal(battle: &mut Battle) -> Result<ActionId> {
     battle.actors[0].position[1] = 200.;
     battle.actors[0].movement.vertical = 0.;
     battle.actors[0].movement.gravity = 0.;
-    martial(battle, ActionKey(5))
-}
-
-fn pending_spell(mode: Control, enabled: bool) -> Result<(Battle, ActionId)> {
-    let mut battle = fixture(mode, enabled);
-    let parent = aerial_normal(&mut battle)?;
-    queue_spell(&mut battle)?;
-    Ok((battle, parent))
+    battle.martial(ActionKey(5))
 }
 
 fn spell_input(pressed: bool) -> BattleInput {
     player_arte(pressed.then_some(SPELL), [0, 80])
 }
 
-fn queue_spell(battle: &mut Battle) -> Result<()> {
-    battle.step(spell_input(true))?;
-
-    until_age(battle, 15)
+fn touchdown(b: &mut Battle) {
+    b.actors[0].position[1] = 1.;
+    b.actors[0].movement.vertical = -2.;
 }
 
-#[test]
-fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result<()> {
-    for (mode, pending) in [(Manual, false), (SemiAuto, true)] {
-        let (mut battle, parent) = pending_spell(mode, true)?;
-        let before_tp = battle.actors[0].tp;
-        battle.runtime[0].free_arte_pending = pending;
-        battle.actors[0].equipment.free_arte_chance = 100;
-
-        battle.actors[0].attack_power = 70;
-        if mode == SemiAuto {
-            battle.actors[0].casting_state.power_percent = 150;
-        }
-        battle.actors[0].stored_spell = Some(ActionKey(8));
-        let frame = battle.idle()?;
-        assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(50));
-        assert_eq!(battle.actors[0].tp, before_tp - if pending { 0 } else { 7 });
-        assert_eq!(battle.free_arte_pending(PLAYER), !pending);
-        assert_eq!(battle.actors[0].attack_power, 100);
-        assert_eq!(battle.actors[0].casting_state.power_percent, 100);
-        assert_eq!(battle.actors[0].stored_spell, Some(ActionKey(8)));
-        assert_eq!(actor_sequence(&battle).0, parent);
-
-        assert_cue!(frame.cues, Cue::Released { parent: Some(owner), slot: Secondary, .. } if *owner == parent);
-        assert_cue!(frame.cues, Cue::Voice { action: Some(owner), sound: crate::Sound::Cue(0), .. } if *owner == parent);
-        assert_cue!(not frame.cues, Cue::Completed { action } if *action == parent);
-        assert!(!battle.spell_active(PLAYER, Primary));
-        assert!(battle.spell_active(PLAYER, Secondary));
+fn at_link(mut battle: Battle, buffered: bool) -> Result<(Battle, ActionId)> {
+    let parent = aerial_normal(&mut battle)?;
+    if buffered {
+        battle.step(spell_input(true))?;
     }
-    Ok(())
+    battle.until_age(15)?;
+    Ok((battle, parent))
 }
 
-#[test]
-fn aerial_spell_checks_activation_at_the_link_before_payment() -> Result<()> {
-    let actor = PLAYER;
-    for (hp, active, released) in [(49, false, false), (50, true, false), (49, true, true)] {
-        let mut battle = fixture(Manual, true);
-        let spell = battle.prepared.actor_setup[0]
-            .techniques
-            .iter_mut()
-            .find(|row| row.catalogue == SPELL)
-            .unwrap();
-        spell.capabilities.requires_overlimit = true;
-        spell.capabilities.hp_below_percent = Some(50);
-        aerial_normal(&mut battle)?;
-        queue_spell(&mut battle)?;
-        let tp = battle.actors[0].tp;
-        battle.actors[0].hp = hp;
-        if active {
-            battle.actors[0].overlimit = crate::OverLimit::active(100)?;
-        }
-        battle.idle()?;
-        assert_eq!(battle.spell_active(actor, Secondary), released);
-        assert_eq!(battle.actors[0].tp, tp - if released { 7 } else { 0 });
-        assert_eq!(
-            battle.technique_uses(actor, SPELL),
-            Some(if released { 50 } else { 49 })
-        );
-        assert_eq!(battle.actors[0].overlimit.is_active(), active && !released);
-    }
-    Ok(())
+fn gated_link() -> Result<Battle> {
+    let mut battle = fixture(Manual, true);
+    let spell = battle.prepared.technique_mut(0, ActionKey(8));
+    spell.capabilities.requires_overlimit = true;
+    spell.capabilities.hp_below_percent = Some(50);
+    Ok(at_link(battle, true)?.0)
 }
 
-#[test]
-fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Result<()> {
-    for buffered in [true, false] {
-        let mut battle = fixture(Manual, true);
-        let parent = aerial_normal(&mut battle)?;
-        if buffered {
-            queue_spell(&mut battle)?;
-        } else {
-            until_age(&mut battle, 15)?;
-        }
-        let tp = battle.actors[0].tp;
-        battle.actors[0].position[1] = 1.;
-        battle.actors[0].movement.vertical = -2.;
-        let frame = battle.step(spell_input(!buffered))?;
-        assert_eq!(frame.actors[0].activity, Activity::Recovering);
-        assert_cue!(frame.cues, Cue::Released { parent: Some(owner), slot: Secondary, .. } if *owner == parent);
-        assert_eq!(battle.actors[0].tp, tp - 7);
-    }
-    Ok(())
+fn payment(b: &Battle) -> (u16, Option<u16>) {
+    (b.actors[0].tp, b.technique_uses(PLAYER, SPELL))
 }
 
-#[test]
-fn secondary_busy_rejects_without_payment_while_primary_remains_independent() -> Result<()> {
-    for slot in [Primary, Secondary] {
-        let (mut battle, parent) = pending_spell(Manual, true)?;
-        battle.release_volley(
-            Arc::new(crate::tests::volley()),
-            PLAYER,
-            ActorId(1),
-            slot,
-            Some(parent),
-            &mut vec![],
-        )?;
-        let before_tp = battle.actors[0].tp;
-        let frame = battle.idle()?;
-        let released = slot == Primary;
-        assert_eq!(
-            battle.actors[0].tp,
-            before_tp - if released { 7 } else { 0 }
-        );
-        assert_eq!(
-            battle.technique_uses(PLAYER, SPELL),
-            Some(if released { 50 } else { 49 })
-        );
-        assert_eq!(actor_sequence(&battle).0, parent);
-        assert_eq!(
-            frame.count_cues(|cue| matches!(
-                cue,
-                Cue::Released {
-                    slot: Secondary,
-                    ..
-                }
-            )),
-            usize::from(slot == Primary)
-        );
+scenarios! {
+    secondary_release_keeps_aerial_parent_and_counts_without_learning(
+        (b, parent) = at_link(fixture(mode, true), true)?;
+        (mode, pending) in [(Manual, false), (SemiAuto, true)]
+    ) {
+        {
+            b.runtime[0].free_arte_pending = pending;
+            let player = &mut b.actors[0];
+            let tp = player.tp;
+            player.equipment.free_arte_chance = 100;
+            player.attack_power = 70;
+            if mode == SemiAuto {
+                player.casting_state.power_percent = 150;
+            }
+            player.stored_spell = Some(ActionKey(8));
+            let frame = b.idle()?;
+            let player = &b.actors[0];
+        } => [
+            payment(b) => (tp - if pending { 0 } else { 7 }, Some(50)),
+            b.free_arte_pending(PLAYER) => !pending, player.attack_power => 100,
+            player.casting_state.power_percent => 100, player.stored_spell => Some(ActionKey(8)),
+            b.swing().0 => *parent,
+        ];
+        {
+            assert_cue!(frame.cues, Cue::Released { parent: Some(owner), slot: Secondary, .. }
+                if *owner == *parent);
+            assert_cue!(frame.cues,
+                Cue::Voice { action: Some(owner), sound: crate::Sound::Cue(0), .. }
+                if *owner == *parent);
+            assert_cue!(not frame.cues, Cue::Completed { action } if *action == *parent);
+        } => [!b.spell_active(PLAYER, Primary), b.spell_active(PLAYER, Secondary)];
     }
-    Ok(())
-}
 
-#[test]
-fn quote_rejection_disabled_ex_and_holds_preserve_count_payment_and_dispatch() -> Result<()> {
-    for (enabled, tp, hit_stop) in [(false, Some(40), 0), (true, Some(6), 0), (true, None, 3)] {
-        let (mut battle, _) = pending_spell(Manual, enabled)?;
-        let tp = tp.unwrap_or(battle.actors[0].tp);
-        battle.actors[0].tp = tp;
-        battle.actors[0].hit_stop = hit_stop;
-        battle.idle()?;
-        assert_eq!(battle.actors[0].tp, tp);
-        assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(49));
-        assert!(!battle.spell_active(PLAYER, Secondary));
+    aerial_spell_checks_activation_at_the_link_before_payment(
+        b = gated_link()?;
+        (hp, active, released) in [(49, false, false), (50, true, false), (49, true, true)]
+    ) {
+        {
+            let tp = b.actors[0].tp;
+            b.actors[0].hp = hp;
+            if active {
+                b.actors[0].overlimit = crate::OverLimit::active(100)?;
+            }
+            b.idle()?;
+        } => [
+            b.spell_active(PLAYER, Secondary) => released,
+            payment(b) => if released { (tp - 7, Some(50)) } else { (tp, Some(49)) },
+            b.actors[0].overlimit.is_active() => active && !released,
+        ];
     }
-    Ok(())
+
+    touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link(
+        (b, parent) = at_link(fixture(Manual, true), buffered)?;
+        buffered in [true, false]
+    ) {
+        {
+            let tp = b.actors[0].tp;
+            touchdown(b);
+            let frame = b.step(spell_input(!buffered))?;
+            assert_cue!(frame.cues, Cue::Released { parent: Some(owner), slot: Secondary, .. }
+                if *owner == *parent);
+        } => [frame.actors[0].activity => Activity::Recovering, b.actors[0].tp => tp - 7];
+    }
+
+    secondary_busy_rejects_without_payment_while_primary_remains_independent(
+        (b, parent) = at_link(fixture(Manual, true), true)?;
+        slot in [Primary, Secondary]
+    ) {
+        {
+            let volley = Arc::new(crate::tests::volley());
+            b.release_volley(volley, PLAYER, FIRST, slot, Some(*parent), &mut vec![])?;
+            let tp = b.actors[0].tp;
+            let frame = b.idle()?;
+            let secondary = |c: &Cue| matches!(c, Cue::Released { slot: Secondary, .. });
+        } => [
+            payment(b) => if slot == Primary { (tp - 7, Some(50)) } else { (tp, Some(49)) },
+            b.swing().0 => *parent, frame.count_cues(secondary) => usize::from(slot == Primary),
+        ];
+    }
+
+    quote_rejection_disabled_ex_and_holds_preserve_count_payment_and_dispatch(
+        (b, _) = at_link(fixture(Manual, enabled), true)?;
+        (enabled, tp, hit_stop) in [(false, Some(40), 0), (true, Some(6), 0), (true, None, 3)]
+    ) {
+        {
+            let tp = tp.unwrap_or(b.actors[0].tp);
+            b.actors[0].tp = tp;
+            b.actors[0].hit_stop = hit_stop;
+            b.idle()?;
+        } => [payment(b) => (tp, Some(49)), !b.spell_active(PLAYER, Secondary)];
+    }
+
+    menu_holds_release_and_interrupting_the_parent_preserves_its_resident(
+        (b, parent) = at_link(fixture(Manual, true), true)?
+    ) {
+        {
+            let tp = b.actors[0].tp;
+            let age = b.swing().1.age;
+            b.play(Pause)?;
+        } => [payment(b) => (tp, Some(49)), b.swing().1.age => age, !b.spell_active(PLAYER, Secondary)];
+        { b.idle()?; } => [b.spell_active(PLAYER, Secondary)];
+        { b.play(Interrupt(*parent))?; } => [
+            b.runtime[PLAYER].sequence(*parent).is_none(), b.spell_active(PLAYER, Secondary),
+            b.technique_uses(PLAYER, SPELL) => Some(50),
+        ];
+    }
 }
 
 #[test]
@@ -226,25 +208,6 @@ fn preparation_and_secondary_release_require_eligible_spells_and_casters() -> Re
         assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(49));
         assert!(cues.is_empty());
     }
-    Ok(())
-}
-
-#[test]
-fn menu_holds_release_and_interrupting_the_parent_preserves_its_resident() -> Result<()> {
-    let (mut battle, parent) = pending_spell(Manual, true)?;
-    let before_tp = battle.actors[0].tp;
-    let before_age = actor_sequence(&battle).1.age;
-    battle.step_paused()?;
-    assert_eq!(battle.actors[0].tp, before_tp);
-    assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(49));
-    assert_eq!(actor_sequence(&battle).1.age, before_age);
-    assert!(!battle.spell_active(PLAYER, Secondary));
-    battle.idle()?;
-    assert!(battle.spell_active(PLAYER, Secondary));
-    battle.step_interrupt(parent)?;
-    assert!(battle.sequence(&parent).is_none());
-    assert!(battle.spell_active(PLAYER, Secondary));
-    assert_eq!(battle.technique_uses(PLAYER, SPELL), Some(50));
     Ok(())
 }
 
@@ -285,8 +248,7 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
             battle.action_recovery_remaining(parent).is_some(),
             finishes_airborne
         );
-        battle.actors[0].position[1] = 1.;
-        battle.actors[0].movement.vertical = -2.;
+        touchdown(&mut battle);
         let mut frame = battle.step(spell_input(input_at == 0))?;
         battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
         assert_eq!(frame.actors[0].activity, Activity::Recovering);
@@ -306,7 +268,7 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
         } else {
             assert_eq!(battle.activity(PLAYER), Activity::Idle);
         }
-        assert!(battle.sequence(&parent).is_none());
+        assert!(battle.runtime[PLAYER].sequence(parent).is_none());
     }
     Ok(())
 }
@@ -319,9 +281,8 @@ fn auto_companion_gets_one_landing_combo_checkpoint() -> Result<()> {
         let owner = PLAYER;
         battle.actors[0].equipment.combo_traits.jump_combo = true;
         let parent = aerial_normal(&mut battle)?;
-        battle.actors[0].position[1] = 1.;
-        battle.actors[0].movement.vertical = -2.;
-        let target = ActorId(1);
+        touchdown(&mut battle);
+        let target = FIRST;
         for visit in 0..=contact_visit {
             if visit + 1 == contact_visit {
                 battle.emit(
@@ -329,7 +290,7 @@ fn auto_companion_gets_one_landing_combo_checkpoint() -> Result<()> {
                     parent,
                     owner,
                     target,
-                    battle.actors[target.index()].position,
+                    battle.actors[target].position,
                 )?;
             }
             let frame = battle.idle()?;
@@ -338,7 +299,7 @@ fn auto_companion_gets_one_landing_combo_checkpoint() -> Result<()> {
                 visit == contact_visit
             );
             assert_eq!(
-                battle.sequence(&parent).is_none(),
+                battle.runtime[PLAYER].sequence(parent).is_none(),
                 contact_visit == 1 && visit == contact_visit
             );
         }

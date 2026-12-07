@@ -168,12 +168,13 @@ fn pixels(monitor: &Monitor, speed: resonance_audio::playback::Speed) -> Image {
 mod tests {
     use super::*;
     use crate::performance::{PerformanceOptions, install, stats::Sample};
+    use crate::test_support::TestApp;
 
     #[test]
     fn panel_can_render_before_samples_and_with_long_frame_times() {
         let mut app = App::new();
         install(&mut app, PerformanceOptions::default(), true).unwrap();
-        let mut monitor = app.world_mut().resource_mut::<Monitor>();
+        let mut monitor = app.edit_resource::<Monitor>();
         assert_eq!(
             pixels(&monitor, Default::default()).data.unwrap().len(),
             WIDTH * HEIGHT * 4

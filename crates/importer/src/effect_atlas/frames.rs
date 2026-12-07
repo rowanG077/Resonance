@@ -3,11 +3,11 @@
 //! palette sets and GameCube geometry. There is no runtime atlas remapper.
 use crate::prelude::*;
 use resonance_content::battle_effect::{
-    BirthField, EffectOperation, ParticleBirth, ParticleTemplate, UvAnimation, UvChange, UvFrame,
+    EffectOperation, Parameter, ParticleBirth, ParticleTemplate, UvAnimation, UvChange, UvFrame,
     ValueRange,
     declaration::Declaration,
     document::Definition,
-    visual::{ParticleShape, ParticleVisual, UvLayout},
+    visual::{ParticleShape, ParticleVisual},
 };
 
 mod pixels;
@@ -28,7 +28,7 @@ pub(crate) struct Plan {
 /// random birth ranges must use exactly the same origin mapping, even in
 /// banks whose sprites are split over several textures.
 pub(crate) fn plans(bank: &mut Definition) -> Result<BTreeMap<u8, Vec<Plan>>> {
-    let mut births: Vec<Vec<_>> = bank.templates.iter().map(|_| Vec::new()).collect();
+    let mut births: Vec<Vec<_>> = bank.actors.iter().map(|_| Vec::new()).collect();
     for event in bank.programs.iter_mut().flatten() {
         if let EffectOperation::Spawn {
             particle, birth, ..
@@ -39,7 +39,7 @@ pub(crate) fn plans(bank: &mut Definition) -> Result<BTreeMap<u8, Vec<Plan>>> {
         }
     }
     let mut slots = BTreeMap::<u8, Vec<Plan>>::new();
-    for (member, (actor, births)) in bank.templates.iter_mut().zip(births).enumerate() {
+    for (member, (actor, births)) in bank.actors.iter_mut().zip(births).enumerate() {
         if let Declaration::Particle { template, visual } = actor
             && let Some(slot) = visual.texture.slot()
         {
@@ -71,24 +71,17 @@ impl Plan {
         }
         let mut counts = BTreeSet::from([template.state.geometry_count]);
         for birth in &births {
-            ensure!(
-                !scroll_expanded
-                    || (birth.uv.iter().all(Option::is_none)
-                        && !birth
-                            .sums
-                            .iter()
-                            .any(|sum| matches!(sum.field, BirthField::Uv(_)))),
-                "scroll origin depends on sprite birth"
+            requirements!("scroll origin depends on sprite birth" =>
+                !scroll_expanded || birth.uv.iter().all(Option::is_none)
             );
             let values = read_rows(0..4, |axis| {
                 birth_choices(birth, axis, template.state.uv[axis])
             })?;
-            ensure!(
+            requirements!("too many sprite birth UV states" =>
                 values
                     .iter()
                     .try_fold(1usize, |count, values| count.checked_mul(values.len()))
-                    .is_some_and(|count| count <= 4096),
-                "too many sprite birth UV states"
+                    .is_some_and(|count| count <= 4096)
             );
             for &x in &values[0] {
                 for &y in &values[1] {
@@ -200,12 +193,8 @@ impl Plan {
                     .map(|v| origins.get(v).copied())
                     .collect::<Option<Vec<_>>>()
             };
-            if let Some(sum) = birth
-                .sums
-                .iter_mut()
-                .find(|sum| sum.field == BirthField::Uv(axis as u8))
-            {
-                let source = sum_choices(&sum.terms)?;
+            if let Some(Parameter::Sum(terms)) = &mut birth.uv[axis] {
+                let source = sum_choices(terms)?;
                 let mapped = remap(&source).context("sprite UV sum origin was not enumerated")?;
                 let scale = if source.len() > 1 {
                     (f64::from(*mapped.last().unwrap()) - f64::from(mapped[0]))
@@ -214,17 +203,16 @@ impl Plan {
                     1.
                 };
                 let offset = f64::from(mapped[0]) - f64::from(source[0]) * scale;
-                ensure!(
+                requirements!("sprite UV sum choices cannot use one affine image layout" =>
                     source
-                        .iter()
-                        .zip(&mapped)
-                        .all(
-                            |(&a, &b)| (f64::from(a) * scale + offset - f64::from(b)).abs()
-                                < 0.000001
-                        ),
-                    "sprite UV sum choices cannot use one affine image layout"
+                    .iter()
+                    .zip(&mapped)
+                    .all(
+                        |(&a, &b)| (f64::from(a) * scale + offset - f64::from(b)).abs()
+                            < 0.000001
+                    )
                 );
-                for (index, term) in sum.terms.iter_mut().enumerate() {
+                for (index, term) in terms.iter_mut().enumerate() {
                     let translation = if index == 0 { offset } else { 0. };
                     term.min = (f64::from(term.min) * scale + translation) as f32;
                     term.max = (f64::from(term.max) * scale + translation) as f32;
@@ -233,7 +221,7 @@ impl Plan {
                 }
                 continue;
             }
-            let Some(range) = &mut birth.uv[axis] else {
+            let Some(Parameter::Value(range)) = &mut birth.uv[axis] else {
                 continue;
             };
             let mapped =
@@ -243,12 +231,11 @@ impl Plan {
             } else {
                 0
             };
-            ensure!(
+            requirements!("sprite birth choices cannot use one shared range" =>
                 mapped
                     .iter()
                     .enumerate()
-                    .all(|(i, &v)| i32::from(v) == i32::from(mapped[0]) + i as i32 * step),
-                "sprite birth choices cannot use one shared range"
+                    .all(|(i, &v)| i32::from(v) == i32::from(mapped[0]) + i as i32 * step)
             );
             range.min = f32::from(mapped[0]);
             range.max = f32::from(*mapped.last().unwrap());
@@ -284,49 +271,34 @@ fn sum_choices(terms: &[ValueRange]) -> Result<Vec<i16>> {
         }
         values = next;
     }
-    values
-        .into_iter()
-        .map(|value| Ok(value.try_into()?))
-        .collect()
+    read_rows(values, |value| Ok(value.try_into()?))
 }
 
 fn birth_choices(birth: &ParticleBirth, axis: usize, default: i16) -> Result<Vec<i16>> {
-    if let Some(sum) = birth
-        .sums
-        .iter()
-        .find(|sum| sum.field == BirthField::Uv(axis as u8))
-    {
-        sum_choices(&sum.terms)
-    } else {
-        birth.uv[axis].map_or_else(|| Ok(vec![default]), choices)
+    match &birth.uv[axis] {
+        Some(Parameter::Value(value)) => choices(*value),
+        Some(Parameter::Sum(terms)) => sum_choices(terms),
+        None => Ok(vec![default]),
     }
 }
 
 fn choices(range: ValueRange) -> Result<Vec<i16>> {
     range.validate()?;
-    ensure!(
-        range.min.fract() == 0.
-            && range.max.fract() == 0.
-            && range.min >= f32::from(i16::MIN)
-            && range.max <= f32::from(i16::MAX),
-        "noninteger sprite choice"
+    requirements!("noninteger sprite choice" =>
+        range.min.fract() == 0., range.max.fract() == 0., range.min >= f32::from(i16::MIN),
+        range.max <= f32::from(i16::MAX)
     );
     if range.min == range.max {
         return Ok(vec![range.min as i16]);
     }
-    ensure!(
-        range.step >= 1. && range.step.fract() == 0.,
-        "continuous sprite choice"
+    requirements!("continuous sprite choice" => range.step >= 1., range.step.fract() == 0.);
+    native!(count = range.choice_count() as usize => count <= 4096, "too many sprite choices");
+    requirements!("sprite choice endpoints do not share one integer lattice" =>
+        range.min + (count - 1) as f32 * range.step == range.max
     );
-    let count = range.choice_count() as usize;
-    ensure!(count <= 4096, "too many sprite choices");
-    ensure!(
-        range.min + (count - 1) as f32 * range.step == range.max,
-        "sprite choice endpoints do not share one integer lattice"
-    );
-    Ok((0..count)
-        .map(|i| (range.min + i as f32 * range.step) as i16)
-        .collect())
+    Ok(map_rows(0..count, |i| {
+        (range.min + i as f32 * range.step) as i16
+    }))
 }
 
 fn expand_scroll(template: &mut ParticleTemplate) -> Result<bool> {
@@ -338,11 +310,8 @@ fn expand_scroll(template: &mut ParticleTemplate) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let base = template.state.uv;
-    ensure!(
-        base[2] > 0 && base[3] > 0 && interval > 0,
-        "invalid sprite scroll"
-    );
+    native!(base = template.state.uv =>
+        base[2] > 0 && base[3] > 0 && interval > 0, "invalid sprite scroll");
     let frame = |rect| UvFrame {
         duration: interval,
         change: UvChange::Rectangle { rect },
@@ -350,10 +319,7 @@ fn expand_scroll(template: &mut ParticleTemplate) -> Result<bool> {
     let mut frames = vec![frame(base)];
     let mut phase = [0i32; 2];
     loop {
-        ensure!(
-            frames.len() <= 4096,
-            "sprite scroll period exceeds frame limits"
-        );
+        requirements!("sprite scroll period exceeds frame limits" => frames.len() <= 4096);
         let mut rect = base;
         for axis in 0..2 {
             phase[axis] =
@@ -387,23 +353,15 @@ fn panels(shape: &ParticleShape, rect: Rect, count: u8) -> Result<Vec<[i32; 4]>>
             uv_layout,
             ..
         } => (segments, uv_layout),
-        ParticleShape::Spiral { uv_layout, .. } => (count, uv_layout),
-        ParticleShape::RadialQuads { advance_u, .. } => {
-            let layout = if advance_u {
-                UvLayout::Advance
-            } else {
-                UvLayout::Repeat
-            };
-            (count, layout)
+        ParticleShape::Spiral { uv_layout, .. } | ParticleShape::RadialQuads { uv_layout, .. } => {
+            (count, uv_layout)
         }
         ParticleShape::Ribbon { .. } => {
-            return Ok((0..count)
-                .map(|i| {
-                    let mut q = rect;
-                    q[1] += q[3] * (i32::from(i > 0) + i32::from(i == count - 1));
-                    q
-                })
-                .collect());
+            return Ok(map_rows(0..count, |i| {
+                let mut q = rect;
+                q[1] += q[3] * (i32::from(i > 0) + i32::from(i == count - 1));
+                q
+            }));
         }
         ParticleShape::Quad
         | ParticleShape::Disc { .. }
@@ -416,28 +374,10 @@ fn panels(shape: &ParticleShape, rect: Rect, count: u8) -> Result<Vec<[i32; 4]>>
         | ParticleShape::SquareBand => return Ok(vec![rect]),
         _ => bail!("sprite geometry needs frame normalization"),
     };
-    (0..u16::from(segments))
-        .map(|index| {
-            let mut q = rect;
-            let column = match layout {
-                UvLayout::Repeat => 0,
-                UvLayout::Advance => index,
-                UvLayout::Cycle if count == 0 => index,
-                UvLayout::Cycle => index % u16::from(count),
-                UvLayout::HalfWidthCycle => {
-                    q[2] >>= 1;
-                    index % (u16::from(count.max(1)) * 2)
-                }
-                UvLayout::AlternatingHalves { panels_per_half } => {
-                    ensure!(panels_per_half > 0, "zero UV panels per half");
-                    q[2] >>= 1;
-                    (index / u16::from(panels_per_half)) % 2
-                }
-            };
-            q[0] += i32::from(column) * q[2];
-            Ok(q)
-        })
-        .collect()
+    layout.validate()?;
+    Ok(map_rows(0..u16::from(segments), |index| {
+        layout.panel(rect, index, count)
+    }))
 }
 
 #[cfg(test)]

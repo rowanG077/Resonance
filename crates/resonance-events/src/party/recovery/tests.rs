@@ -1,8 +1,7 @@
 use super::*;
 use crate::SavedProgress;
-use crate::party::tests::{
-    cast, data, equipment, key, keys, roster, snapshot, table, technique_menu,
-};
+use crate::party::tests::{cast, data, key, keys, roster, snapshot, table};
+use resonance_content::observe;
 use resonance_content::{
     arte::document::Entry as ArteEntry,
     characters::Entry as CharacterEntry,
@@ -38,12 +37,21 @@ fn binding_party() -> (SessionData, Party) {
     (data, party)
 }
 
-fn binding(technique: u16, input: PhysicalInput) -> ArteBinding {
+fn saved_binding(
+    technique: ArteKey,
+    chord: InputChord,
+    caster: Option<CharacterKey>,
+) -> ArteBinding {
     ArteBinding {
-        caster: None,
-        technique: key(technique),
-        chord: InputChord(vec![PhysicalInput::Button("East".into()), input]),
+        technique,
+        chord,
+        caster,
     }
+}
+
+fn binding(technique: u16, input: PhysicalInput) -> ArteBinding {
+    let chord = InputChord(vec![PhysicalInput::Button("East".into()), input]);
+    saved_binding(key(technique), chord, None)
 }
 
 #[test]
@@ -63,8 +71,7 @@ fn horizontal_assignments_conflict_only_on_the_same_character() -> anyhow::Resul
                     .push(binding(arte, input.clone()));
             }
             assert_eq!(party.validate(&data).is_err(), other_member == 0);
-            let value = serde_json::to_value(SavedProgress::new(party))?;
-            assert_eq!(load(value, &data).is_err(), other_member == 0);
+            assert_eq!(round_trip(party, &data).is_err(), other_member == 0);
         }
     }
     Ok(())
@@ -77,8 +84,19 @@ fn invalid_saved_arte_assignments_are_rejected() -> anyhow::Result<()> {
         let (data, mut party) = binding_party();
         party.members[0].arte_bindings =
             vec![binding(10, Axis(LeftLeft)), binding(technique, Axis(axis))];
-        let value = serde_json::to_value(SavedProgress::new(party))?;
-        assert!(load(value, &data).is_err());
+        let saved: Party = super::super::tests::round_trip(&party);
+        assert!(saved.validate(&data).is_err(), "arte {technique}");
+        let recovered = round_trip(saved, &data);
+        if technique == 999 {
+            // An absent mod's assignment is invalid live but survives in the save.
+            let recovered = recovered?;
+            observe!(
+                recovered.members[0].arte_bindings => party.members[0].arte_bindings[..1],
+                !recovered.inactive.is_empty(),
+            );
+        } else {
+            assert!(recovered.is_err(), "arte {technique}");
+        }
     }
     Ok(())
 }
@@ -90,58 +108,54 @@ fn combined_stick_assignments_are_rejected_on_load() -> anyhow::Result<()> {
     combined.chord.0.push(PhysicalInput::Axis(LeftUp));
     party.members[0].arte_bindings = vec![combined];
     assert!(party.validate(&data).is_err());
-    let value = serde_json::to_value(SavedProgress::new(party))?;
-    assert!(load(value, &data).is_err());
+    assert!(round_trip(party, &data).is_err());
     Ok(())
 }
 
-#[test]
-fn integer_amounts_beyond_64_bits_recover_without_float_rounding() -> anyhow::Result<()> {
-    let data = data();
-    let original = serde_json::to_string(&saved(&data))?;
-    for (amount, expected) in [
-        (99_999_999_999_999_999_999_i128, 99_999_999),
-        (-99_999_999_999_999_999_999_i128, 0),
-        (i128::MAX, 99_999_999),
-        (i128::MIN, 0),
-    ] {
-        // Encode the integer directly: serde_json::Value would first narrow it
-        // to a float, losing the original integer token before save decoding.
-        let edited = original.replace("\"gald\":0", &format!("\"gald\":{amount}"));
-        let progress: SavedProgress = serde_json::from_str(&edited)?;
-        let party = progress.into_state(&data)?.party.unwrap();
-        assert_eq!(party.gald, expected);
+resonance_content::scenarios! {
+    setup { let data = data(); }
+    integer_amounts_beyond_64_bits_recover_without_float_rounding {
+        let original = serde_json::to_string(&saved(&data))?;
+        for (amount, expected) in [
+            (99_999_999_999_999_999_999_i128, 99_999_999),
+            (-99_999_999_999_999_999_999_i128, 0),
+            (i128::MAX, 99_999_999),
+            (i128::MIN, 0),
+        ] {
+            // Encode the integer directly: serde_json::Value would first narrow it
+            // to a float, losing the original integer token before save decoding.
+            let edited = original.replace("\"gald\":0", &format!("\"gald\":{amount}"));
+            let progress: SavedProgress = serde_json::from_str(&edited)?;
+            let party = progress.into_state(&data)?.party.unwrap();
+            assert_eq!(party.gald, expected);
+        }
     }
-    Ok(())
-}
 
-#[test]
-fn experience_recovers_to_its_gameplay_cap_and_stays_stable_on_gain() -> anyhow::Result<()> {
-    let data = data();
-    for (edited, expected) in [
-        (-1_i128, 0),
-        (0, 0),
-        (123_456, 123_456),
-        (9_999_999, 9_999_999),
-        (10_000_000, 9_999_999),
-        (9_999_999_999, 9_999_999),
-        (i128::from(u64::MAX), 9_999_999),
-    ] {
-        let mut value = saved(&data);
-        // Include a reserve character as well as the field leader.
-        for index in [0, 8] {
-            value["party"]["members"][index]["experience"] = json!(edited);
+    experience_recovers_to_its_gameplay_cap_and_stays_stable_on_gain {
+        for (edited, expected) in [
+            (-1_i128, 0),
+            (0, 0),
+            (123_456, 123_456),
+            (9_999_999, 9_999_999),
+            (10_000_000, 9_999_999),
+            (9_999_999_999, 9_999_999),
+            (i128::from(u64::MAX), 9_999_999),
+        ] {
+            let mut value = saved(&data);
+            // Include a reserve character as well as the field leader.
+            for index in [0, 8] {
+                value["party"]["members"][index]["experience"] = json!(edited);
+            }
+            let mut party = load(value, &data)?;
+            for index in [0, 8] {
+                assert_eq!(party.members[index].experience, expected);
+            }
+            party
+                .gain_experience(&data, 0, 0, [0; 7], |_| Ok(true), || 0)
+                .map_err(anyhow::Error::msg)?;
+            assert_eq!(party.members[0].experience, expected);
         }
-        let mut party = load(value, &data)?;
-        for index in [0, 8] {
-            assert_eq!(party.members[index].experience, expected);
-        }
-        party
-            .gain_experience(&data, 0, 0, [0; 7], |_| Ok(true), || 0)
-            .map_err(anyhow::Error::msg)?;
-        assert_eq!(party.members[0].experience, expected);
     }
-    Ok(())
 }
 
 /// Edit the same save before admission so cross-field limits use the repaired
@@ -164,55 +178,52 @@ fn check_edits(data: &SessionData, edits: &[(&str, Value, Value)]) -> anyhow::Re
     Ok(party)
 }
 
+// A single admission may depend on several other edited fields. Keep the
+// input and expected wire value on the same row, including missing options.
+macro_rules! edits {
+    ($session:expr; $($path:literal: $input:expr => $expected:expr;)+) => {
+        check_edits($session, &[$(($path, snapshot(&$input), snapshot(&$expected)),)+])
+    };
+}
+
+fn inventory(stacks: &[(u16, i32)]) -> Value {
+    snapshot(
+        &stacks
+            .iter()
+            .map(|&(id, count)| (key::<ItemEntry>(id), count))
+            .collect::<BTreeMap<_, _>>(),
+    )
+}
+
 #[test]
 fn edited_amounts_recover_through_normal_save_admission() -> anyhow::Result<()> {
     let data = data();
     let recipes = 0..resonance_content::menu_data::RECIPE_COUNT as u16;
     let cooking = |amount| snapshot(&table::<Recipe, _>(recipes.clone(), |_| amount));
     let deaths = |amount| snapshot(&table::<CharacterEntry, _>(0..9, |_| amount));
-    let item = key::<ItemEntry>;
     let mastery = |amount| json!({(key::<ArteEntry>(10).as_str()):amount});
     let duration = |remaining| json!({"rate":1,"remaining":remaining});
-    let mut party = check_edits(
-        &data,
-        &[
-            ("/gald", json!(u64::MAX), json!(99_999_999)),
-            ("/grade_hundredths", json!(1_000_000_000), json!(99_999_999)),
-            ("/game_clears", json!(1000), json!(100)),
-            ("/unison_gauge", json!(999), json!(200)),
-            ("/members/0/hp", json!(99999), json!(100)),
-            ("/members/0/tp", json!(99999), json!(20)),
-            ("/members/0/level", json!(999), json!(4)),
-            ("/members/0/overlimit", json!(999), json!(100)),
-            ("/members/0/technique_balance", json!(-1000), json!(-100)),
-            ("/members/0/cooking", cooking(999), cooking(8)),
-            (
-                "/members/0/technique_uses",
-                mastery(999999),
-                mastery(i32::from(resonance_content::arte::MAX_USES)),
-            ),
-            (
-                "/members/1/base_stats",
-                json!(([999999; 7])),
-                json!([9999, 999, 32767, 32767, 32767, 32767, 32767]),
-            ),
-            ("/battles/total", json!(999999), json!(9999)),
-            ("/battles/hunting_streak", json!(999), json!(u8::MAX)),
-            ("/battles/deaths", deaths(999), deaths(250)),
-            ("/battles/grade", json!(i64::MIN), json!(i32::MIN)),
-            ("/encounter_modifier", duration(99999), duration(3600)),
-            (
-                "/items",
-                json!({(item(1).as_str()):99999,(item(2).as_str()):0,(item(3).as_str()):999}),
-                json!({(item(1).as_str()):20,(item(3).as_str()):1}),
-            ),
-            (
-                "/recent_items",
-                json!(vec![item(1); 40]),
-                json!(vec![item(1); 32]),
-            ),
-        ],
-    )?;
+    let mut party = edits! { &data;
+        "/gald": u64::MAX => 99_999_999;
+        "/grade_hundredths": 1_000_000_000 => 99_999_999;
+        "/game_clears": 1000 => 100;
+        "/unison_gauge": 999 => 200;
+        "/members/0/hp": 99999 => 100;
+        "/members/0/tp": 99999 => 20;
+        "/members/0/level": 999 => 4;
+        "/members/0/overlimit": 999 => 100;
+        "/members/0/technique_balance": -1000 => -100;
+        "/members/0/cooking": cooking(999) => cooking(8);
+        "/members/0/technique_uses": mastery(999999) => mastery(i32::from(MAX_USES));
+        "/members/1/base_stats": [999999; 7] => [9999, 999, 32767, 32767, 32767, 32767, 32767];
+        "/battles/total": 999999 => 9999;
+        "/battles/hunting_streak": 999 => u8::MAX;
+        "/battles/deaths": deaths(999) => deaths(250);
+        "/battles/grade": i64::MIN => i32::MIN;
+        "/encounter_modifier": duration(99999) => duration(3600);
+        "/items": inventory(&[(1, 99999), (2, 0), (3, 999)]) => inventory(&[(1, 20), (3, 1)]);
+        "/recent_items": vec![key::<ItemEntry>(1); 40] => vec![key::<ItemEntry>(1); 32];
+    }?;
     // Repeating admission cannot change an already repaired save.
     let repaired = snapshot(&party);
     party.recover(&data)?;
@@ -222,40 +233,24 @@ fn edited_amounts_recover_through_normal_save_admission() -> anyhow::Result<()> 
 
 #[test]
 fn zero_and_negative_amounts_do_not_revive_or_invent_items() -> anyhow::Result<()> {
-    let party = check_edits(
-        &data(),
-        &[
-            ("/gald", json!(-10), json!(0)),
-            (
-                "/items",
-                json!({(key::<ItemEntry>(1).as_str()):-10}),
-                json!({}),
-            ),
-            ("/members/0/hp", json!(0), json!(0)),
-            ("/members/0/tp", json!(-10), json!(0)),
-            ("/members/0/level", json!(0), json!(1)),
-            (
-                "/encounter_modifier",
-                json!({"rate":1,"remaining":0}),
-                Value::Null,
-            ),
-        ],
-    )?;
+    let party = edits! { &data();
+        "/gald": -10 => 0;
+        "/items": inventory(&[(1, -10)]) => inventory(&[]);
+        "/members/0/hp": 0 => 0;
+        "/members/0/tp": -10 => 0;
+        "/members/0/level": 0 => 1;
+        "/encounter_modifier": json!({"rate":1,"remaining":0}) => Value::Null;
+    }?;
     assert!(party.encounter_modifier.is_none());
     Ok(())
 }
 
 #[test]
 fn item_recovery_honors_new_game_plus_and_unique_items() -> anyhow::Result<()> {
-    let items = |stack, unique| json!({(key::<ItemEntry>(1).as_str()):stack,(key::<ItemEntry>(3).as_str()):unique});
-    let benefits = json!(["thirty_items"]);
-    check_edits(
-        &data(),
-        &[
-            ("/new_game_plus/benefits", benefits.clone(), benefits),
-            ("/items", items(999, 999), items(30, 1)),
-        ],
-    )?;
+    edits! { &data();
+        "/new_game_plus/benefits": ["thirty_items"] => ["thirty_items"];
+        "/items": inventory(&[(1, 999), (3, 999)]) => inventory(&[(1, 30), (3, 1)]);
+    }?;
     Ok(())
 }
 
@@ -263,7 +258,7 @@ fn item_recovery_honors_new_game_plus_and_unique_items() -> anyhow::Result<()> {
 fn recovery_uses_equipment_and_ex_skill_vital_bonuses() -> anyhow::Result<()> {
     use resonance_content::menu_data::{ExStat, ExStatBonus};
     let mut data = data();
-    let mut menu = technique_menu();
+    let menu = Arc::make_mut(&mut data.rules);
     let bonuses = |percent| {
         [ExStat::MaxHp, ExStat::MaxTp]
             .map(|stat| ExStatBonus { stat, percent })
@@ -274,15 +269,9 @@ fn recovery_uses_equipment_and_ex_skill_vital_bonuses() -> anyhow::Result<()> {
         .get_mut(&key(31))
         .unwrap()
         .stat_bonuses = bonuses(50);
-    let mut item = equipment();
-    item.properties.stat_bonuses = bonuses(25);
-    menu.items = data
-        .items
-        .keys()
-        .cloned()
-        .map(|key| (key, item.clone()))
-        .collect();
-    data.rules = Some(Arc::new(menu));
+    for item in menu.items.values_mut() {
+        item.properties.stat_bonuses = bonuses(25);
+    }
     let mut value = saved(&data);
     let member = &mut value["party"]["members"][0];
     member["ex_gems"][0] = json!(1);
@@ -293,7 +282,7 @@ fn recovery_uses_equipment_and_ex_skill_vital_bonuses() -> anyhow::Result<()> {
     let party = load(value, &data)?;
     assert_eq!((party.members[0].hp, party.members[0].tp), (175, 35));
     let mut without = data.clone();
-    let rules = Arc::make_mut(without.rules.as_mut().unwrap());
+    let rules = Arc::make_mut(&mut without.rules);
     rules.ex_skills.characters.remove(&key(0));
     let parked = round_trip(party, &without)?;
     assert_eq!(parked.members[0].ex_gems, [0; 4]);
@@ -311,16 +300,13 @@ fn shortcut(technique: ArteKey) -> TechniqueShortcut {
 }
 
 fn doll_session() -> anyhow::Result<SessionData> {
-    use resonance_content::session::NARIKIRI_KIND;
-
     let mut data = data();
-    let mut menu = technique_menu();
+    let menu = Arc::make_mut(&mut data.rules);
     let doll = key::<ItemEntry>(3);
     let [base, variant, hidden, reward] = [0, 1, 2, 3].map(key::<ArteEntry>);
     // The first wearer can also learn the finisher's key outside the doll.
     let wearer = data.characters.get_mut(&key(0)).unwrap();
     wearer.allowed_techniques.push(hidden.clone());
-    data.items.get_mut(&doll).unwrap().equipment_kind = Some(NARIKIRI_KIND);
     data.initial.items.insert(doll.clone(), 1);
     data.initial.formation.push(key(1));
     menu.techniques.get_mut(&variant).unwrap().elemental = true;
@@ -328,11 +314,10 @@ fn doll_session() -> anyhow::Result<SessionData> {
     menu.items.insert(
         doll.clone(),
         serde_json::from_value(json!({
-            "category": symphonia_constants::ItemCategory::Doll.raw(),
-            "battle_usable": false, "equipment_stats": [0,0,0,0,0,0,0], "price": 0,
+            "category": symphonia_constants::ItemCategory::Doll, "stack_limit":1, "characters":"all",
             "properties": {"battle_form": {
                 "model": "battle/party/test", "profile": "battle/profiles/test",
-                "overlimit_links": [{"after": [base], "finisher": hidden, "hold_attack": true}],
+                "overlimit_links": [{"trigger":{"follow_up":{"after":[base], "hold_attack":true}}, "finisher": hidden}],
                 "artes": [base, variant, hidden, reward], "guard": base, "normal_combo_limit": 3,
                 "shortcuts": [base, null, null, null],
                 "ex_skills": {
@@ -345,7 +330,6 @@ fn doll_session() -> anyhow::Result<SessionData> {
     let form = menu.items[&doll].properties.battle_form.as_mut().unwrap();
     form.hidden.insert(hidden);
     form.learnable.extend([variant, reward]);
-    data.rules = Some(Arc::new(menu));
     Ok(data)
 }
 
@@ -356,7 +340,7 @@ fn doll_field_casts_and_spell_costs_follow_the_active_wearer() -> anyhow::Result
     let mut data = doll_session()?;
     let doll = key::<ItemEntry>(3);
     let [first_aid, spell, attack, personal_heal] = [4, 5, 6, 7].map(key::<ArteEntry>);
-    let menu = Arc::make_mut(data.rules.as_mut().unwrap());
+    let menu = Arc::make_mut(&mut data.rules);
     let form = menu.items[&doll].properties.battle_form.as_mut().unwrap();
     form.artes
         .extend([first_aid.clone(), spell.clone(), attack.clone()]);
@@ -369,15 +353,18 @@ fn doll_field_casts_and_spell_costs_follow_the_active_wearer() -> anyhow::Result
     skill
         .effects
         .extend([ex::PHYSICAL_ARTE_BOOST, ex::TP_COST_REDUCTION]);
-    let mut item = equipment();
-    item.properties.tp_discount = resonance_content::menu_data::TpDiscount::Third;
-    menu.items.insert(key(1), item);
-    data.characters.get_mut(&key(1)).unwrap().equipment[0] = Some(key(1));
+    menu.items[&key(1)].properties.tp_discount = resonance_content::menu_data::TpDiscount::Third;
+    data.characters
+        .get_mut(&key(1))
+        .unwrap()
+        .initial
+        .equipment
+        .insert(resonance_content::titles::Slot::Weapon, key(1));
     let caster = data.characters.get_mut(&key(0)).unwrap();
     caster.allowed_techniques.push(personal_heal.clone());
-    caster.techniques.insert(personal_heal.clone());
+    caster.initial.techniques.push(personal_heal.clone());
     let mut party = roster(&data);
-    let menu = data.rules.as_ref().unwrap();
+    let menu = &data.rules;
     party.members[0].hp = 1;
     assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
     assert_eq!(party.members[0].technique_cost(menu, &first_aid, true), 1);
@@ -396,145 +383,152 @@ fn doll_field_casts_and_spell_costs_follow_the_active_wearer() -> anyhow::Result
     assert_eq!(party.members[1].technique_cost(menu, &attack, false), 10);
     party.members[1].tp = 7;
     cast(&mut party, menu, 1, 0, 4, false, Some(Recovery));
-    assert_eq!((party.members[0].hp, party.members[0].tp), (61, 13));
-    assert_eq!(party.members[1].tp, 0);
+    observe!((party.members[0].hp, party.members[0].tp) => (61, 13), party.members[1].tp => 0);
     party.validate(&data)
 }
 
-#[test]
-fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<()> {
-    let data = doll_session()?;
-    let doll = key::<ItemEntry>(3);
-    let [base, variant, hidden, reward] = [0, 1, 2, 3].map(key::<ArteEntry>);
-    let mut party = roster(&data);
-    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
-    assert_eq!(party.members[0].active_shortcuts()[0], Some(base.clone()));
-    for id in [&variant, &hidden, &reward] {
-        assert!(!party.members[0].active_arte(id), "{id}");
+resonance_content::scenarios! {
+    setup {
+        let data = doll_session()?;
+        let doll = key::<ItemEntry>(3);
+        let mut party = roster(&data);
     }
-    let command = shortcut(variant.clone());
-    let chord = keys(["F11"]);
-    assert!(
-        party
-            .record_arte_binding(1, command.clone(), chord.clone(), None)
-            .is_err()
-    );
-    let progress = party.members[0].doll_progress.as_mut().unwrap();
-    progress.learned.extend([variant.clone(), reward.clone()]);
-    progress.uses.insert(base.clone(), 42);
-    progress.skills[0] = Some(key(32));
-    party.members[0].set_active_shortcuts([
-        Some(variant.clone()),
-        Some(reward.clone()),
-        None,
-        None,
-    ]);
-    party
-        .record_arte_binding(1, command.clone(), chord, None)
-        .map_err(anyhow::Error::msg)?;
-    let available = |party: &Party| {
-        let owner = &party.members[1];
-        let binding = owner
-            .recorded_binding(&command.character, &command.technique)
-            .unwrap();
-        party.active_binding_caster(owner, binding).is_some()
-    };
-    assert!(available(&party));
-    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
-    assert!(!available(&party));
-    assert!(!party.members[0].active_arte(&variant));
-    assert!(party.members[0].technique_uses.is_empty());
 
-    let mut party = round_trip(party, &data)?;
-    assert!(party.equip_slot(&data, 1, NARIKIRI_SLOT, Some(&doll))?);
-    let wearer = &party.members[1];
-    assert!(wearer.active_arte(&variant));
-    assert_eq!(wearer.active_shortcuts()[0], Some(variant.clone()));
-    assert_eq!(wearer.active_skills()[0], Some(key(32)));
-    assert_eq!(wearer.doll_progress.as_ref().unwrap().uses[&base], 42);
-    assert!(wearer.techniques.is_empty());
-    // The command still addresses the original caster, even when its owner wears the doll.
-    assert!(!available(&party));
-    party.validate(&data)?;
-    // Progress from an uninstalled mod stays dormant until that mod returns.
-    let absent = key::<ItemEntry>(97);
-    let unknown = key::<ArteEntry>(999);
-    party
-        .stored_dolls
-        .entry(absent.clone())
-        .or_default()
-        .learned
-        .insert(unknown.clone());
-    party.forget_elemental_artes();
-    assert!(party.members[1].recorded_bindings().next().is_none());
-    assert!(party.stored_dolls[&absent].learned.contains(&unknown));
-    let wearer = &party.members[1];
-    assert!(!wearer.active_arte(&variant));
-    assert!(!wearer.active_arte(&hidden));
-    assert!(wearer.active_arte(&reward));
-    assert_eq!(wearer.active_shortcuts(), [None, Some(reward), None, None]);
-    party.validate(&data)
-}
-
-#[test]
-fn linked_finishers_keep_usage_but_lose_old_assignments_on_load() -> anyhow::Result<()> {
-    let data = doll_session()?;
-    let doll = key::<ItemEntry>(3);
-    let mut party = roster(&data);
-    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
-    let base = key::<ArteEntry>(0);
-    let finisher = key::<ArteEntry>(2);
-    assert!(!party.members[0].active_arte(&finisher));
-    for (member, slot) in [(0, 1), (1, 4)] {
+    doll_progress_follows_the_item_through_save_and_transfer {
+        let [base, variant, hidden, reward] = [0, 1, 2, 3].map(key::<ArteEntry>);
+        assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+        assert_eq!(party.members[0].active_shortcuts()[0], Some(base.clone()));
+        for id in [&variant, &hidden, &reward] {
+            assert!(!party.members[0].active_arte(id), "{id}");
+        }
+        let command = shortcut(variant.clone());
+        let chord = keys(["F11"]);
         assert!(
             party
-                .assign_technique(member, slot, Some(shortcut(finisher.clone())))
+                .record_arte_binding(1, command.clone(), chord.clone(), None)
                 .is_err()
         );
+        let progress = party.members[0].doll_progress.as_mut().unwrap();
+        progress.learned.extend([variant.clone(), reward.clone()]);
+        progress.uses.insert(base.clone(), 42);
+        progress.skills[0] = Some(key(32));
+        party.members[0].set_active_shortcuts([
+            Some(variant.clone()),
+            Some(reward.clone()),
+            None,
+            None,
+        ]);
+        party
+            .record_arte_binding(1, command.clone(), chord, None)
+            .map_err(anyhow::Error::msg)?;
+        let available = |party: &Party| {
+            let owner = &party.members[1];
+            let binding = owner
+                .recorded_binding(&command.character, &command.technique)
+                .unwrap();
+            party.active_binding_caster(owner, binding).is_some()
+        };
+        assert!(available(&party));
+        assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
+        assert!(!available(&party));
+        assert!(!party.members[0].active_arte(&variant));
+        assert!(party.members[0].technique_uses.is_empty());
+
+        let mut party = round_trip(party, &data)?;
+        assert!(party.equip_slot(&data, 1, NARIKIRI_SLOT, Some(&doll))?);
+        let wearer = &party.members[1];
+        assert!(wearer.active_arte(&variant));
+        assert_eq!(wearer.active_shortcuts()[0], Some(variant.clone()));
+        assert_eq!(wearer.active_skills()[0], Some(key(32)));
+        assert_eq!(wearer.doll_progress.as_ref().unwrap().uses[&base], 42);
+        assert!(wearer.techniques.is_empty());
+        // The command still addresses the original caster, even when its owner wears the doll.
+        assert!(!available(&party));
+        party.validate(&data)?;
+        // Progress from an uninstalled mod stays dormant until that mod returns.
+        let absent = key::<ItemEntry>(97);
+        let unknown = key::<ArteEntry>(999);
+        party
+            .stored_dolls
+            .entry(absent.clone())
+            .or_default()
+            .learned
+            .insert(unknown.clone());
+        party.forget_elemental_artes();
+        assert!(party.members[1].recorded_bindings().next().is_none());
+        assert!(party.stored_dolls[&absent].learned.contains(&unknown));
+        let wearer = &party.members[1];
+        assert!(!wearer.active_arte(&variant));
+        assert!(!wearer.active_arte(&hidden));
+        assert!(wearer.active_arte(&reward));
+        assert_eq!(wearer.active_shortcuts(), [None, Some(reward), None, None]);
+        party.validate(&data)?;
     }
 
-    // Simulate a save made when both artes could be assigned directly.
-    let wearer = &mut party.members[0];
-    let progress = wearer.doll_progress.as_mut().unwrap();
-    progress.arte_bindings.push(ArteBinding {
-        chord: InputChord::shortcut(1).unwrap(),
-        technique: finisher.clone(),
-        caster: None,
-    });
-    progress.uses.insert(finisher.clone(), 42);
-    for (technique, button) in [(&base, "F10"), (&finisher, "F11")] {
-        wearer.disabled_techniques.insert(technique.clone());
-        wearer.arte_bindings.push(ArteBinding {
-            caster: None,
-            technique: technique.clone(),
-            chord: keys([button]),
-        });
-    }
-    for (slot, technique) in [(4, finisher.clone()), (5, base.clone())] {
-        party.members[1].arte_bindings.push(ArteBinding {
-            chord: InputChord::shortcut(slot).unwrap(),
-            technique,
-            caster: Some(key(0)),
-        });
-    }
-    let mut party = round_trip(party, &data)?;
-    let wearer = &party.members[0];
-    assert_eq!(
-        wearer.active_shortcuts(),
-        [Some(base.clone()), None, None, None]
-    );
-    assert_eq!(wearer.doll_progress.as_ref().unwrap().uses[&finisher], 42);
-    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
-    let party = round_trip(party, &data)?;
-    let owner = &party.members[0];
-    assert_eq!(owner.disabled_techniques, [base.clone()].into());
-    assert_eq!(owner.arte_bindings.len(), 1);
-    assert_eq!(owner.arte_bindings[0].technique, base);
-    assert_eq!(
-        party.members[1].assist_shortcuts(),
-        [None, Some(shortcut(base))]
-    );
-    Ok(())
+    linked_finishers_keep_usage_but_lose_old_assignments_on_load {
+        assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+        let base = key::<ArteEntry>(0);
+        let finisher = key::<ArteEntry>(2);
+        assert!(!party.members[0].active_arte(&finisher));
+        for (member, slot) in [(0, 1), (1, 4)] {
+            assert!(
+                party
+                    .assign_technique(member, slot, Some(shortcut(finisher.clone())))
+                    .is_err()
+            );
+        }
+
+        // Simulate a save made when both artes could be assigned directly.
+        let wearer = &mut party.members[0];
+        let progress = wearer.doll_progress.as_mut().unwrap();
+        let chord = |slot| InputChord::shortcut(slot).unwrap();
+        progress
+            .arte_bindings
+            .push(saved_binding(finisher.clone(), chord(1), None));
+        progress.uses.insert(finisher.clone(), 42);
+        for (technique, button) in [(&base, "F10"), (&finisher, "F11")] {
+            wearer.disabled_techniques.insert(technique.clone());
+            wearer
+                .arte_bindings
+                .push(saved_binding(technique.clone(), keys([button]), None));
+        }
+        for (slot, technique) in [(4, finisher.clone()), (5, base.clone())] {
+            let binding = saved_binding(technique, chord(slot), Some(key(0)));
+            party.members[1].arte_bindings.push(binding);
+        }
+        let mut party = round_trip(party, &data)?;
+        let wearer = &party.members[0];
+        observe!(
+            wearer.active_shortcuts() => [Some(base.clone()), None, None, None],
+            wearer.doll_progress.as_ref().unwrap().uses[&finisher] => 42,
+            party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?,
+        );
+        let party = round_trip(party, &data)?;
+        let owner = &party.members[0];
+    } => [
+        owner.disabled_techniques => [base.clone()].into(),
+        owner.arte_bindings.len() => 1,
+        owner.arte_bindings[0].technique => base,
+        party.members[1].assist_shortcuts() => [None, Some(shortcut(base))],
+    ];
+
+    a_naturally_learned_finisher_keeps_its_dormant_assignments {
+        let finisher = key::<ArteEntry>(2);
+        party.members[0].techniques.insert(finisher.clone());
+        party.members[0]
+            .disabled_techniques
+            .insert(finisher.clone());
+        let assist = shortcut(finisher.clone());
+        assert_eq!(party.assign_technique(1, 4, Some(assist.clone())), Ok(true));
+        assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+        let mut party = round_trip(party, &data)?;
+    } => [
+        !party.members[0].active_arte(&finisher),
+        party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?,
+        party.members[0].active_arte(&finisher),
+        party.members[0].disabled_techniques.contains(&finisher),
+        party.members[1].assist_shortcuts()[0] => Some(assist),
+    ];
 }
 
 #[test]
@@ -543,10 +537,8 @@ fn shared_arte_assignments_wait_for_a_bindable_doll_to_return() -> anyhow::Resul
     let linked = key::<ItemEntry>(3);
     let ordinary = key::<ItemEntry>(4);
     let shared = key::<ArteEntry>(2);
-    data.items
-        .insert(ordinary.clone(), data.items[&linked].clone());
     data.initial.items.insert(ordinary.clone(), 1);
-    let rules = Arc::make_mut(data.rules.as_mut().unwrap());
+    let rules = Arc::make_mut(&mut data.rules);
     let mut item = rules.items[&linked].clone();
     let form = item.properties.battle_form.as_mut().unwrap();
     form.overlimit_links.clear();
@@ -557,21 +549,17 @@ fn shared_arte_assignments_wait_for_a_bindable_doll_to_return() -> anyhow::Resul
     assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&ordinary))?);
     let chord = keys(["F11"]);
     let assist = shortcut(shared.clone());
-    assert_eq!(
-        party.assign_arte_binding(0, shared.clone(), chord.clone()),
-        Ok(true)
+    observe!(
+        party.assign_arte_binding(0, shared.clone(), chord.clone()) => Ok(true),
+        party.assign_technique(1, 4, Some(assist.clone())) => Ok(true),
     );
-    assert_eq!(party.assign_technique(1, 4, Some(assist.clone())), Ok(true));
     party.members[0].disabled_techniques.insert(shared.clone());
     party.validate(&data)?;
 
     let mut reduced = data.clone();
     for doll in [ordinary, linked] {
-        reduced.items.remove(&doll);
         reduced.initial.items.remove(&doll);
-        Arc::make_mut(reduced.rules.as_mut().unwrap())
-            .items
-            .shift_remove(&doll);
+        Arc::make_mut(&mut reduced.rules).items.shift_remove(&doll);
         party = round_trip(party, &reduced)?;
         assert!(party.members[0].arte_bindings.is_empty());
         assert!(!party.members[0].disabled_techniques.contains(&shared));
@@ -580,28 +568,6 @@ fn shared_arte_assignments_wait_for_a_bindable_doll_to_return() -> anyhow::Resul
     let party = round_trip(party, &data)?;
     assert_eq!(party.arte_binding_target(0, &chord), Some(assist.clone()));
     assert!(party.members[0].disabled_techniques.contains(&shared));
-    assert_eq!(party.members[1].assist_shortcuts()[0], Some(assist));
-    Ok(())
-}
-
-#[test]
-fn a_naturally_learned_finisher_keeps_its_dormant_assignments() -> anyhow::Result<()> {
-    let data = doll_session()?;
-    let doll = key::<ItemEntry>(3);
-    let finisher = key::<ArteEntry>(2);
-    let mut party = roster(&data);
-    party.members[0].techniques.insert(finisher.clone());
-    party.members[0]
-        .disabled_techniques
-        .insert(finisher.clone());
-    let assist = shortcut(finisher.clone());
-    assert_eq!(party.assign_technique(1, 4, Some(assist.clone())), Ok(true));
-    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
-    let mut party = round_trip(party, &data)?;
-    assert!(!party.members[0].active_arte(&finisher));
-    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
-    assert!(party.members[0].active_arte(&finisher));
-    assert!(party.members[0].disabled_techniques.contains(&finisher));
     assert_eq!(party.members[1].assist_shortcuts()[0], Some(assist));
     Ok(())
 }
@@ -683,7 +649,7 @@ fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow:
     party.validate(&data)?;
     let mut base = data.clone();
     base.characters.remove(&key(1));
-    base.items.remove(&key(1));
+    Arc::make_mut(&mut base.rules).items.shift_remove(&key(1));
     let definition = base.characters.get_mut(&key(0)).unwrap();
     definition.allowed_techniques.pop();
     let mut party = round_trip(party, &base)?;
@@ -718,8 +684,7 @@ fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow:
         chord,
     });
     let party = round_trip(round_trip(party, &base)?, &data)?;
-    assert!(party.formation.contains(&key(1)));
-    assert_eq!(party.items[&key(1)], 4);
+    observe!(party.formation.contains(&key(1)), party.items[&key(1)] => 4);
     let member = &party.members[0];
     assert_eq!(member.equipment[0], Some(key(2)));
     assert_eq!(member.active_shortcuts()[0], Some(key(10)));
@@ -739,10 +704,13 @@ fn inactive_bindings_restore_in_order_when_the_arte_returns() -> anyhow::Result<
     let base = data();
     let mut data = base.clone();
     let owner = key::<CharacterEntry>(0);
-    let initial = data.characters.get_mut(&owner).unwrap();
-    initial.allowed_techniques.push(key(11));
-    initial.techniques.extend([key(10), key(11)]);
-    initial.shortcuts[1] = Some(key(11));
+    let character = data.characters.get_mut(&owner).unwrap();
+    character.allowed_techniques.push(key(11));
+    character.initial.techniques.extend([key(10), key(11)]);
+    character
+        .initial
+        .shortcuts
+        .insert(resonance_content::characters::Direction::Up, key(11));
     let mut party = roster(&data);
     assert_eq!(party.members[0].active_shortcuts()[1], Some(key(11)));
     for (id, button) in [(11, "F12"), (10, "F11")] {
@@ -771,13 +739,12 @@ fn inactive_bindings_restore_in_order_when_the_arte_returns() -> anyhow::Result<
         json!([null, assist]);
     assert!(load(invalid, &base).is_err());
     let restored = load(saved, &data)?;
-    assert!(restored.inactive.is_empty());
-    assert_eq!(restored.members[0].arte_bindings, original);
-    assert_eq!(
-        restored.arte_binding_target(2, &chord),
-        Some(assist.clone())
+    observe!(
+        restored.inactive.is_empty(),
+        restored.members[0].arte_bindings => original,
+        restored.arte_binding_target(2, &chord) => Some(assist.clone()),
+        restored.members[2].assist_shortcuts()[1] => Some(assist),
     );
-    assert_eq!(restored.members[2].assist_shortcuts()[1], Some(assist));
     Ok(())
 }
 

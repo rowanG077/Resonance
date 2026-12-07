@@ -5,12 +5,14 @@ use crate::sparse_animation::affine::{Helper as TransformHelper, Locals};
 
 #[allow(clippy::type_complexity)] // Snapshot authored world poses before writing local bones.
 pub(super) fn apply(
-    state: State,
+    state: Option<Res<crate::new_game::Session>>,
     viewer: Res<Viewer>,
     mut rigs: Query<&mut Rig>,
     mut transforms: ParamSet<(TransformHelper, (Query<&mut Transform>, ResMut<Locals>))>,
 ) {
-    let Some(menu) = state.menu() else { return };
+    let Some(menu) = state.as_deref().and_then(|s| s.menu()) else {
+        return;
+    };
     let Some(preview) = menu.preview() else {
         return;
     };
@@ -35,10 +37,8 @@ pub(super) fn apply(
     };
     let pose = &rigs.get(root).unwrap().pose;
     let mut locals = Vec::new();
-    for part in viewer.parts.iter().filter(|p| p.attached_to.is_none()) {
-        if let Some(root) = part.root
-            && let Ok(rig) = rigs.get(root)
-        {
+    for root in viewer.roots() {
+        if let Ok(rig) = rigs.get(root) {
             locals.extend(rig.locals(&helper, pose));
         }
     }

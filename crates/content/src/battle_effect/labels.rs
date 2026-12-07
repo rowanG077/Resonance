@@ -1,66 +1,6 @@
-//! Readable authoring names for established draw modes and artwork scopes.
-//! Runtime request numbers remain local to the existing effect preparation.
+//! Readable authoring names for artwork scopes.
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
-
-pub mod blend {
-    use super::*;
-    #[derive(Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
-    #[serde(rename_all = "snake_case")]
-    pub(crate) enum Mode {
-        Alpha,
-        Additive,
-        Subtractive,
-    }
-    pub(crate) type Wire = Mode;
-    impl TryFrom<u8> for Mode {
-        type Error = &'static str;
-        fn try_from(value: u8) -> Result<Self, Self::Error> {
-            match value {
-                0 => Ok(Self::Alpha),
-                1 => Ok(Self::Additive),
-                2 => Ok(Self::Subtractive),
-                _ => Err("unsupported particle blend"),
-            }
-        }
-    }
-    impl From<Mode> for u8 {
-        fn from(value: Mode) -> Self {
-            match value {
-                Mode::Alpha => 0,
-                Mode::Additive => 1,
-                Mode::Subtractive => 2,
-            }
-        }
-    }
-    pub fn serialize<S: Serializer>(value: &u8, serializer: S) -> Result<S::Ok, S::Error> {
-        Mode::try_from(*value)
-            .map_err(serde::ser::Error::custom)?
-            .serialize(serializer)
-    }
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
-        Ok(Wire::deserialize(deserializer)?.into())
-    }
-    pub mod optional {
-        use super::*;
-        pub(crate) type Wire = Option<Mode>;
-        pub fn serialize<S: Serializer>(
-            value: &Option<u8>,
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
-            value
-                .map(Mode::try_from)
-                .transpose()
-                .map_err(serde::ser::Error::custom)?
-                .serialize(serializer)
-        }
-        pub fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Option<u8>, D::Error> {
-            Ok(Wire::deserialize(deserializer)?.map(Into::into))
-        }
-    }
-}
 
 pub mod atlas {
     use super::*;

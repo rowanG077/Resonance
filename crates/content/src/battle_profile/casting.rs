@@ -1,5 +1,8 @@
 //! Ordinary casting gestures with only actor-specific differences in JSON.
-use crate::battle_action::ActionPose;
+use crate::{
+    battle_action::{ActionPose, POSE_BLEND, POSE_RATE},
+    battle_motion::MotionRole,
+};
 
 #[symphonia_script::asset(overrides, strict, Copy, PartialEq)]
 pub struct Casting {
@@ -9,66 +12,29 @@ pub struct Casting {
     pub chant_loop_start: f32,
     #[serde(with = "crate::battle_motion::optional_byte")]
     pub recovery_motion: Option<u8>,
-    #[serde(with = "crate::battle_motion")]
-    pub opening_clip: u16,
-    pub opening_start: f32,
-    pub opening_end: Option<f32>,
-    pub opening_rate: f32,
-    pub opening_blend: u8,
-    pub opening_repeat: bool,
-    #[serde(with = "crate::battle_motion")]
-    pub release_clip: u16,
-    pub release_start: f32,
-    pub release_end: Option<f32>,
-    pub release_rate: f32,
-    pub release_blend: u8,
-    pub release_repeat: bool,
+    pub opening: ActionPose,
+    pub release: ActionPose,
     pub release_loop_start: f32,
 }
 
 impl Default for Casting {
     fn default() -> Self {
+        let gesture = |role: MotionRole, start| ActionPose {
+            clip: role.id(),
+            start,
+            end: None,
+            rate: POSE_RATE,
+            blend: POSE_BLEND,
+            repeat: false,
+        };
         Self {
             base_ticks: 120,
             chant_once: false,
             chant_loop_start: 0.,
             recovery_motion: None,
-            opening_clip: 13,
-            opening_start: 0.,
-            opening_end: None,
-            opening_rate: 0.5,
-            opening_blend: 4,
-            opening_repeat: false,
-            release_clip: 12,
-            release_start: 1.,
-            release_end: None,
-            release_rate: 0.5,
-            release_blend: 4,
-            release_repeat: false,
+            opening: gesture(MotionRole::CastOpening, 0.),
+            release: gesture(MotionRole::Cast, 1.),
             release_loop_start: 0.,
-        }
-    }
-}
-
-impl Casting {
-    pub fn opening(self) -> ActionPose {
-        ActionPose {
-            clip: self.opening_clip,
-            start: self.opening_start,
-            end: self.opening_end,
-            rate: self.opening_rate,
-            blend: self.opening_blend,
-            repeat: self.opening_repeat,
-        }
-    }
-    pub fn release(self) -> ActionPose {
-        ActionPose {
-            clip: self.release_clip,
-            start: self.release_start,
-            end: self.release_end,
-            rate: self.release_rate,
-            blend: self.release_blend,
-            repeat: self.release_repeat,
         }
     }
 }
@@ -81,51 +47,40 @@ mod tests {
     fn sparse_casting_keeps_release_zero_distinct_from_the_default() -> anyhow::Result<()> {
         let defaults: Casting = serde_json::from_str("{}")?;
         assert_eq!(serde_json::to_string(&defaults)?, "{}");
-        let edited: Casting =
-            serde_json::from_str(r#"{"release_start":0.0,"opening_repeat":true}"#)?;
-        assert_eq!(edited.release().start, 0.);
-        assert_eq!(defaults.release().start, 1.);
-        assert_eq!(edited.release().clip, defaults.release().clip);
-        assert!(edited.opening().repeat);
+        let edited: Casting = serde_json::from_str(
+            r#"{"release":{"clip":"cast","start":0.0},"opening":{"clip":"cast-opening","repeat":true}}"#,
+        )?;
+        assert_eq!(edited.release.start, 0.);
+        assert_eq!(defaults.release.start, 1.);
+        assert_eq!(edited.release.clip, defaults.release.clip);
+        assert!(edited.opening.repeat);
         let document = serde_json::to_value(edited)?;
-        assert_eq!(document.as_object().unwrap().len(), 2);
-        assert_eq!(document["release_start"], 0.0);
-        assert!(serde_json::from_str::<Casting>(r#"{"opening":{"clip":"cast-opening"}}"#).is_err());
+        crate::observe!("casting field names";
+            document.as_object().unwrap().len() => 2;
+            serde_json::from_value::<Casting>(document)?.release.start => 0.0;
+            serde_json::from_str::<Casting>(r#"{"opening_clip":"cast-opening"}"#).is_err();
+        );
         Ok(())
     }
 
     #[test]
     fn custom_casting_keeps_motion_ranges_rates_and_recovery_editable() -> anyhow::Result<()> {
         let text = r#"{"base_ticks":0,"recovery_motion":"slot-39","chant_once":true,"chant_loop_start":6.5,
-            "opening_clip":"slot-55","opening_start":3.0,"opening_end":19.0,"opening_rate":1.0,"opening_blend":0,
-            "release_clip":"slot-68","release_start":2.0,"release_end":18.0,"release_rate":2.0,"release_blend":0,
-            "release_repeat":true,"release_loop_start":7.0}"#;
+            "opening":{"clip":"slot-55","start":3.0,"end":19.0,"rate":1.0,"blend":0},
+            "release":{"clip":"slot-68","start":2.0,"end":18.0,"rate":2.0,"blend":0,"repeat":true},"release_loop_start":7.0}"#;
         let authored: Casting = serde_json::from_str(text)?;
         let restored: Casting = serde_json::from_slice(&serde_json::to_vec(&authored)?)?;
         assert_eq!(authored, restored);
-        let opening = restored.opening();
-        let release = restored.release();
-        assert_eq!(
-            (
-                opening.clip,
-                opening.start,
-                opening.end,
-                opening.rate,
-                opening.blend
-            ),
-            (55, 3., Some(19.), 1., 0)
-        );
-        assert_eq!(
-            (
-                release.clip,
-                release.start,
-                release.end,
-                release.rate,
-                release.blend,
-                release.repeat
-            ),
-            (68, 2., Some(18.), 2., 0, true)
-        );
+        let clip = |clip, start, end, rate, repeat| ActionPose {
+            clip,
+            start,
+            end: Some(end),
+            rate,
+            blend: 0,
+            repeat,
+        };
+        assert_eq!(restored.opening, clip(55, 3., 19., 1., false));
+        assert_eq!(restored.release, clip(68, 2., 18., 2., true));
         assert_eq!(restored.base_ticks, 0);
         assert_eq!(restored.recovery_motion, Some(39));
         Ok(())

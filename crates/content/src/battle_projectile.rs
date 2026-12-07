@@ -38,27 +38,25 @@ pub struct ResidentSpell {
 
 impl ResidentSpell {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            matches!(self.sound, None | Some(crate::battle_voice::Sound::Cue(_))),
-            "resident spell launch sound must be an effect cue"
+        requirements!("resident spell launch sound must be an effect cue" =>
+            matches!(self.sound, None | Some(crate::battle_voice::Sound::Cue(_)))
         );
         let delayed_origin = self.origin.waits_for_scene() || self.origin.waits_for_target();
         let ready = |tick| tick <= self.duration && (tick > 0 || !delayed_origin);
-        ensure!(
-            self.duration > 0
-                && (!self.contacts.is_empty()
-                    || self.startup.is_some()
-                    || !self.effects.is_empty())
-                && self.startup.is_none_or(|event| ready(event.tick))
-                && self
-                    .effects
-                    .iter()
-                    .all(|effect| effect.tick.is_some_and(ready))
-                && self
-                    .contacts
-                    .windows(2)
-                    .all(|pair| pair[0].tick <= pair[1].tick),
-            "invalid resident spell timeline"
+        requirements!("invalid resident spell timeline" =>
+            self.duration > 0,
+            (!self.contacts.is_empty()
+                || self.startup.is_some()
+                || !self.effects.is_empty()),
+            self.startup.is_none_or(|event| ready(event.tick)),
+            self
+                .effects
+                .iter()
+                .all(|effect| effect.tick.is_some_and(ready)),
+            self
+                .contacts
+                .windows(2)
+                .all(|pair| pair[0].tick <= pair[1].tick)
         );
         for contact in &self.contacts {
             contact.validate_aim()?;
@@ -134,19 +132,23 @@ pub struct Effect {
     pub member: u8,
 }
 
-#[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
+#[symphonia_script::asset(snake_case, Default, Copy, PartialEq, Eq)]
 pub enum DamageKind {
+    #[default]
     Slash,
     Thrust,
     Magic,
 }
 
-#[symphonia_script::asset(kind, Copy, PartialEq)]
+#[symphonia_script::asset(kind, Default, Copy, PartialEq)]
 pub enum HitShape {
     Box,
     Cylinder,
     GroundCircle,
-    Ring { width: f32 },
+    Ring {
+        width: f32,
+    },
+    #[default]
     Sphere,
 }
 
@@ -259,11 +261,10 @@ pub struct ProjectileMotion {
 
 impl ProjectileMotion {
     pub fn validate_velocity_jitter(&self) -> Result<()> {
-        ensure!(
+        requirements!("invalid projectile velocity jitter" =>
             self.velocity_jitter
                 .iter()
-                .all(|amplitude| amplitude.is_finite()),
-            "invalid projectile velocity jitter"
+                .all(|amplitude| amplitude.is_finite())
         );
         Ok(())
     }
@@ -276,25 +277,32 @@ pub struct ProjectileShadow {
     pub radius: f32,
 }
 
-#[symphonia_script::asset(sparse, PartialEq)]
-pub struct Contact {
+/// Source and prepared contacts share a volume, growth and repeat policy.
+/// Binding replaces the declared recoil direction with a complete hit rule.
+#[symphonia_script::asset(sparse, Copy, Default, PartialEq, symphonia_script::TryMap)]
+pub struct Contact<H = RecoilDirection> {
     pub bypass_guard: bool,
+    /// Maximum successful hits per target. Zero allows unlimited repeats.
     pub repeat_limit: u8,
     #[required]
     pub shape: HitShape,
     #[required]
-    pub recoil_direction: RecoilDirection,
+    #[serde(rename = "recoil_direction")]
+    pub hit: H,
     #[required]
     pub radius: f32,
     #[required]
     pub height: f32,
+    /// Radius and height growth apply after submission, before contact resolution.
     pub growth: [f32; 2],
     pub offset: [f32; 3],
     pub survives_contact: bool,
+    /// Colliding with an opposing attack disarms this projectile.
     pub clashes: bool,
 }
 
 #[symphonia_script::asset(sparse(acceleration, clamp_ground), strict, PartialEq)]
+#[derive(symphonia_script::TryMap)]
 pub struct Projectile<B = NativeBindings> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifetime: Option<u32>,

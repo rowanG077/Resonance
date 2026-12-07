@@ -1,19 +1,19 @@
-use super::stats::{Projection, equipped_stats};
-use super::techniques::Context as Roster;
+use super::{Roster, stats::equipped_stats};
 use anyhow::{Context, Result, ensure};
-use resonance_battle::{Actor, ActorId, Battle};
-use resonance_content::characters::Key as CharacterKey;
+use resonance_battle::Actor;
 use resonance_content::items::Key as ItemKey;
 use resonance_content::menu_data::{self, MenuData};
-use resonance_content::session::{NARIKIRI_KIND, NARIKIRI_SLOT, SessionData};
+use resonance_content::session::{NARIKIRI_SLOT, SessionData};
+use resonance_events::ScriptResult;
 use resonance_events::party::{Member, Party, Stats};
 use symphonia_constants::EquipmentSlot;
 
 pub fn has_battle_forms(session: &SessionData) -> bool {
     session
+        .rules
         .items
         .values()
-        .any(|item| item.equipment_kind == Some(NARIKIRI_KIND))
+        .any(|item| item.properties.battle_form.is_some())
 }
 
 pub fn has_distinct_thrust(item: &menu_data::Item) -> bool {
@@ -24,9 +24,7 @@ pub fn has_distinct_thrust(item: &menu_data::Item) -> bool {
 /// The two optimization choices only apply to the dual-sword role. A mod
 /// can replace the character's key while keeping the original role.
 pub fn offers_thrust(session: &SessionData, member: &Member) -> Result<bool> {
-    let Some(library) = &session.namespace else {
-        return Ok(false);
-    };
+    let library = &session.namespace;
     let role = library
         .catalogue::<resonance_content::characters::Entry>()?
         .get(&member.character)?
@@ -53,96 +51,29 @@ pub(super) fn selected_member(party: &Party, character: usize) -> Result<usize> 
         .formation
         .get(character)
         .context("equipment page character is absent")?;
-    party.member_index(owner).map_err(anyhow::Error::msg)
+    party.member_index(owner).runtime()
 }
 
-/// One immutable sample of the field party or the encounter's equipment draft.
-#[derive(Clone)]
-pub struct Page<'a> {
-    pub party: &'a Party,
-    pub session: &'a SessionData,
-    pub data: &'a MenuData,
-    pub character: usize,
-    pub stats: Projection<'a>,
-    pub battle: Option<BattleStats<'a>>,
-}
-
-#[derive(Clone, Copy)]
-pub struct BattleStats<'a> {
-    pub battle: &'a Battle,
-    pub actors: &'a [(ActorId, CharacterKey)],
-    /// Equipment and full formation before this menu's draft edits.
-    pub committed: &'a Party,
-}
-
-impl<'a> BattleStats<'a> {
-    fn actor(&self, member: &Member) -> Option<&'a Actor> {
-        let owner = &member.character;
-        let (id, _) = self.actors.iter().find(|(_, key)| key == owner)?;
-        self.battle.actors().get(id.index())
-    }
-}
-
-impl<'a> Page<'a> {
-    pub fn for_menu(menu: &'a super::Menu, combat: Option<Roster<'a>>) -> Result<Self> {
-        menu.resources.as_ref().context("missing equipment data")?;
-        ensure!(menu.has_party(), "missing equipment party");
-        Ok(Self::for_roster(menu, menu.tech_page_for(combat)))
-    }
-
-    /// A painter borrows the same roster after the controller returns its draft.
-    pub fn for_roster(menu: &super::Menu, roster: super::techniques::Page<'a>) -> Self {
-        let (stats, battle) = match roster.context {
-            Roster::Battle {
-                battle,
-                actors,
-                committed,
-                stats,
-                ..
-            } => {
-                let snapshot = BattleStats {
-                    battle,
-                    actors,
-                    committed,
-                };
-                (stats, Some(snapshot))
-            }
-            _ => {
-                let unlocked = menu
-                    .progress()
-                    .is_some_and(|p| Projection::scaling_unlocked(&p.event_flags));
-                (Projection::new(unlocked, &roster.party.battles.kills), None)
-            }
-        };
-        Self {
-            party: roster.party,
-            session: roster.session,
-            data: roster.data,
-            character: menu.character,
-            stats,
-            battle,
-        }
+impl<'a> Roster<'a> {
+    fn equipped_actor(self, member: &Member) -> Option<(&'a Party, &'a Actor)> {
+        let combat = self.combat?;
+        let actor = combat.actor(&member.character)?;
+        Some((combat.committed, combat.battle.actors().get(actor.index())?))
     }
 
     pub fn member(&self) -> Result<&'a Member> {
-        Ok(&self.party.members[self.member_index()?])
+        Ok(&self.party.members[self.equipment_member_index()?])
     }
 
     pub(super) fn eligible(&self) -> Result<bool> {
         let member = self.member()?;
-        Ok(!member.knocked_out()
-            && self
-                .battle
-                .is_none_or(|battle| battle.actor(member).is_some()))
+        Ok(!member.knocked_out() && (!self.battle() || self.equipped_actor(member).is_some()))
     }
 
     pub fn current_member(&self) -> Result<&'a Member> {
         let member = self.member()?;
-        if let Some(battle) = self.battle
-            && battle.actor(member).is_some()
-        {
-            return battle
-                .committed
+        if let Some((committed, _)) = self.equipped_actor(member) {
+            return committed
                 .member(&member.character)
                 .context("missing committed equipment owner");
         }
@@ -151,9 +82,9 @@ impl<'a> Page<'a> {
 
     pub fn current_stats(&self) -> Result<Stats> {
         let member = self.current_member()?;
-        Ok(match self.battle.and_then(|battle| battle.actor(member)) {
-            Some(actor) => equipped_stats(self.data, member, &actor.equipment),
-            None => self.stats.member(self.data, member),
+        Ok(match self.equipped_actor(member) {
+            Some((_, actor)) => equipped_stats(self.data(), member, &actor.equipment),
+            None => self.stats().member(self.data(), member),
         })
     }
 
@@ -161,7 +92,7 @@ impl<'a> Page<'a> {
         let item = match item {
             0 => None,
             id => {
-                let key = self.data.item_ui_key(id);
+                let key = self.data().item_ui_key(id);
                 Some(key.context("selected equipment is unavailable")?)
             }
         };
@@ -169,37 +100,35 @@ impl<'a> Page<'a> {
     }
 
     pub(super) fn preview_item(&self, slot: usize, item: Option<&ItemKey>) -> Result<Stats> {
-        check_slot(self.session, self.battle.is_some(), slot)?;
-        let preview = self.party.preview_loadout(self.member_index()?, slot, item);
+        check_slot(self.session, self.battle(), slot)?;
+        let preview = self
+            .party
+            .preview_loadout(self.equipment_member_index()?, slot, item);
         self.projected_stats(&preview)
     }
 
     pub(super) fn projected_stats(&self, member: &Member) -> Result<Stats> {
-        match self.battle {
-            Some(battle) if battle.actor(member).is_some() => {
-                let loadout = self.stats.battle_loadout(
-                    self.session,
-                    self.data,
-                    member,
-                    &battle.committed.formation,
-                )?;
-                Ok(equipped_stats(self.data, member, &loadout.attributes))
+        match self.equipped_actor(member) {
+            Some((committed, _)) => {
+                let loadout =
+                    self.stats()
+                        .battle_loadout(self.session, member, &committed.formation)?;
+                Ok(equipped_stats(self.data(), member, &loadout.attributes))
             }
-            _ => Ok(self.stats.member(self.data, member)),
+            _ => Ok(self.stats().member(self.data(), member)),
         }
     }
 
-    pub fn member_index(&self) -> Result<usize> {
+    pub fn equipment_member_index(&self) -> Result<usize> {
         selected_member(self.party, self.character)
     }
 
     pub fn items(&self, slot: usize, by_parameter: bool) -> Result<Vec<u16>> {
-        check_slot(self.session, self.battle.is_some(), slot)?;
-        let member = self.member_index()?;
+        check_slot(self.session, self.battle(), slot)?;
+        let member = self.equipment_member_index()?;
         Ok(equipment_items_for(
             self.party,
-            self.session,
-            self.data,
+            self.data(),
             member,
             slot,
             by_parameter,
@@ -209,7 +138,6 @@ impl<'a> Page<'a> {
 
 pub fn equipment_items_for(
     party: &Party,
-    session: &SessionData,
     data: &MenuData,
     member: usize,
     slot: usize,
@@ -222,7 +150,7 @@ pub fn equipment_items_for(
     let candidates = party.items.keys().chain(dolls);
     let mut items: Vec<_> = candidates
         .filter_map(|key| {
-            let rule = session.items.get(key)?;
+            let rule = data.items.get(key)?;
             rule.fits_slot(&wearer.character, slot)
                 .then(|| data.item_ui_handle(key).ok())?
         })

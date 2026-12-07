@@ -24,7 +24,7 @@ pub(super) fn install(source: &mut super::Disc, assets: &Path, output: &Path) ->
     }
 
     let archive = compression::cabinet(&source.read("FIELD/enemy.d")?)?;
-    for (slot, actor) in world_actors::OWNERS {
+    for (slot, actor) in world_actors::owners() {
         use WorldActorId::*;
         if !matches!(
             actor,
@@ -88,13 +88,14 @@ fn install_barrier(archive: &[u8], assets: &Path, output: &Path) -> Result<()> {
     let key = document::ModelKey::new("world/models/cinematics/journey-to-derris-kharlan/barrier")?;
     let mut model: document::Model = assets.entry(&key)?;
     let part = model.parts.first_mut().context("missing barrier part")?;
-    let (mesh, mut native) =
+    let model_data =
         world_gpl::static_model(body, std::mem::take(&mut part.textures), vec![true; 3])?;
+    let mut native = model_data.scene;
     for (material, steam) in native.materials.iter_mut().zip(&part.materials) {
         material.depth_write = steam.depth_write;
     }
     native.mesh = format!("{key}/meshes/body.glb");
-    output.save_bytes(&native.mesh, &mesh)?;
+    output.save_bytes(&native.mesh, &model_data.glb)?;
     *part = native;
     output.publish(&key, &model)
 }

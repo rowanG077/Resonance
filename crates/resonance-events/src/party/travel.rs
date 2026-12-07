@@ -67,9 +67,7 @@ impl Travel {
             state.validate_shape()?;
         }
         anyhow::ensure!(
-            self.saved_formation.len() <= MAX_FORMATION_SIZE
-                && self.saved_formation.iter().collect::<BTreeSet<_>>().len()
-                    == self.saved_formation.len(),
+            super::valid_formation(&self.saved_formation),
             "invalid saved formation"
         );
         Ok(())

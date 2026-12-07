@@ -3,11 +3,10 @@ use crate::{
     animation::{ActorRig, Animation, Clips},
     battle_party_mappings, model,
     prelude::*,
-    preview_model,
 };
 use resonance_content::{
     animation::Skeleton,
-    battle_model::document::{PartyDefinition, take_part_animations},
+    battle_model::document::PartyDefinition,
     battle_victory::document::Selection,
     field::{COLETTE_WINGS_RESOURCE, document::Model},
 };
@@ -31,21 +30,16 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
             .resource_name()
             .context("unnamed party")?;
         for costume in 0..7u8 {
-            let variant = battle_party_mappings::costume_name(image, character, costume)?;
-            let owner = battle_party_mappings::source_key(image, character, costume)?;
-            let filename = battle_party_mappings::source_name(image, character, costume)?;
+            let (filename, variant) = battle_party_mappings::costume(image, character, costume)?;
+            let owner = battle_party_mappings::party_key(name, &variant)?;
             let weapon_prop = props.get(&(character, costume));
             if let Some((previous, previous_prop)) =
                 owners.insert(owner.clone(), (filename, weapon_prop))
             {
-                ensure!(
-                    previous_prop == weapon_prop,
-                    "aliased costume prop policy differs"
-                );
-                ensure!(
-                    previous.eq_ignore_ascii_case(filename),
-                    "conflicting battle costume {owner}"
-                );
+                requirements! {
+                    "aliased costume prop policy differs" => previous_prop == weapon_prop;
+                    "conflicting battle costume {owner}" => previous.eq_ignore_ascii_case(filename);
+                }
                 continue;
             }
             eprintln!("  Battle party model: {name}/{variant}");
@@ -75,13 +69,9 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
                     inputs,
                 )
             } else {
-                let (mut preview, native) = preview_model::cook(
-                    source,
-                    library,
-                    [descriptor, package.reference(1)?.unwrap_or("")],
-                    owner.as_str(),
-                    &[],
-                )?;
+                let bodies = [descriptor, package.reference(1)?.unwrap_or("")];
+                let (mut preview, native) =
+                    source.model(library, owner.as_str()).preview(bodies, &[])?;
                 preview.parts[0].scene.appearance =
                     Some(model::party_appearance(&native.materials)?);
                 (
@@ -95,16 +85,14 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
             let skeleton = Skeleton::from_glb(&mesh)?;
             let dynamics = parts[0].secondary_motion.clone();
             parts[1].secondary_motion = dynamics.clone();
-            let attachment_nodes = skeleton
+            let attachments = skeleton
                 .bones
                 .iter()
-                .filter_map(|bone| {
-                    bone.name
-                        .to_ascii_lowercase()
-                        .strip_prefix("kk")
-                        .map(|suffix| Ok((u8::from_str_radix(suffix, 16)?, bone.name.clone())))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()?;
+                .map(|bone| &bone.name)
+                .filter(|name| name.get(..2).is_some_and(|s| s.eq_ignore_ascii_case("kk")));
+            let attachment_nodes: BTreeMap<_, _> = read_table(attachments, |name| {
+                Ok((u8::from_str_radix(&name[2..], 16)?, name.clone()))
+            })?;
             ensure!(
                 !attachment_nodes.is_empty(),
                 "missing battle weapon targets"
@@ -123,34 +111,27 @@ pub(crate) fn cook(source: &Source, inputs: &Path, library: &Path) -> Result<()>
                 declare!(selected, 100 => duel, "duel motion slot collision");
                 null_motions.remove(&100);
             }
-            let actor = ActorRig {
-                rig: &rig,
-                skeleton: &skeleton,
-                dynamics: &dynamics,
-            };
+            let actor = ActorRig::new(&rig, &skeleton, &dynamics);
             let mut bank = Clips::new(format!("{owner}/motions"));
-            let mut clips = Vec::with_capacity(selected.len());
-            for (slot, name) in selected {
+            let clips = read_rows(selected, |(slot, name)| {
                 ensure!(
                     name.to_ascii_lowercase().ends_with(".toanmb"),
                     "unknown battle motion {name}"
                 );
                 let animation = Animation::read(&source.require(name)?)?;
                 let member = resonance_content::battle_motion::name(slot);
-                clips.push(actor.animation(&mut bank, &member, slot, &animation)?);
-            }
+                actor.animation(&mut bank, &member, slot, &animation)
+            })?;
             bank.write(library)?;
             for part in &mut parts {
                 part.autoplay = false;
-                part.clips = clips.clone();
+                part.clips.clone_from(&clips);
             }
-            let animations = take_part_animations(&mut parts);
             library.publish(
                 &owner,
                 &PartyDefinition {
-                    attachment_nodes,
+                    body: attachment_nodes,
                     parts,
-                    animations,
                     null_motions,
                     wings: (character == 2).then(|| wings_key.clone()),
                     weapon_prop: weapon_prop.cloned(),

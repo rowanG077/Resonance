@@ -1,6 +1,11 @@
 //! Attachment matrices and their root placements publish in separate phases.
-use super::{Observation, Trace};
+use super::{
+    Observation, Trace, Witness,
+    observation::{model_world, row_major},
+};
 use anyhow::{Context as ContextExt, Result, ensure};
+use bevy::math::{DMat3, DMat4, DVec3};
+use resonance_content::requirements;
 use serde_json::Value;
 
 /// Compare attachments in the current root frame. Source roots use the fixed
@@ -26,12 +31,11 @@ pub(super) fn canonicalize(
         let Some(previous) = source.setup.get("pre_admission_actors") else {
             return Ok(());
         };
-        ensure!(
+        requirements!("attachment admission root is not the preceding observation" =>
             previous["presentation_tick"]
                 .as_u64()
                 .and_then(|tick| tick.checked_add(1))
-                == Some(current_observation.uint("presentation_tick")?),
-            "attachment admission root is not the preceding observation"
+                == Some(current_observation.uint("presentation_tick")?)
         );
         previous
     } else {
@@ -42,36 +46,24 @@ pub(super) fn canonicalize(
         let parent = observation
             .actor(actor)
             .context("bone attachment actor was not observed")?;
-        let position: [f64; 3] = serde_json::from_value(parent["position"].clone())?;
+        let position = parent.vector("position")?;
         let heading = parent.number("heading")?;
-        ensure!(
-            position.iter().all(|value| value.is_finite()) && heading.is_finite(),
-            "invalid attachment actor placement"
-        );
+        ensure!(heading.is_finite(), "invalid attachment actor heading");
         Ok((position, heading))
     };
     let (previous, previous_heading) = root(previous_observation)?;
     let (current, current_heading) = root(current_observation)?;
-    let mut world: [f64; 12] = serde_json::from_value(model["model"]["world"].clone())?;
-    ensure!(
-        world.iter().all(|value| value.is_finite()),
-        "invalid attached model matrix"
-    );
-    let (sine, cosine) = (current_heading - previous_heading).to_radians().sin_cos();
-    world[3] -= previous[0];
-    world[11] -= previous[2];
-    for column in 0..4 {
-        let x = world[column];
-        let z = world[8 + column];
-        world[column] = cosine * x + sine * z;
-        world[8 + column] = cosine * z - sine * x;
-    }
-    world[3] += current[0];
-    world[11] += current[2];
-    world[7] += current[1] - previous[1];
-    model["model"]["world"] = serde_json::to_value(world)?;
+    let mut world = model_world(model)?;
+    ensure!(world.is_finite(), "invalid attached model matrix");
+    let rotation = DMat3::from_rotation_y((current_heading - previous_heading).to_radians());
+    world.matrix3 = rotation * world.matrix3;
+    world.translation =
+        rotation * (world.translation - DVec3::from_array(previous)) + DVec3::from_array(current);
+    model["model"]["world"] = serde_json::to_value(row_major(world))?;
     Ok(())
 }
+
+const MODEL_KEY: &[&str] = &["owner", "bank", "member", "ordinal"];
 
 /// A retained model joint has the current animation and preceding parent root.
 /// Only translation is qualified here; changing parent bases remain strict.
@@ -81,38 +73,24 @@ fn retained_parent(
     source_side: bool,
     model: &mut Value,
 ) -> Result<()> {
-    let Some(relations) = source.setup.get("effect_model_parents") else {
-        return Ok(());
-    };
-    let key_matches = |key: &Value, value: &Value| {
-        ["owner", "bank", "member", "ordinal"]
-            .into_iter()
-            .all(|field| key[field] == value[field])
-    };
-    let mut relations = relations
-        .as_array()
-        .context("invalid retained model relations")?
+    let Some(relation) = source
+        .setup
+        .optional_rows("effect_model_parents")?
         .iter()
-        .filter(|relation| key_matches(&relation["child"], model));
-    let Some(relation) = relations.next() else {
+        .filter(|relation| relation["child"].agrees(model, MODEL_KEY))
+        .unique()
+        .context("ambiguous retained model parent")?
+    else {
         return Ok(());
     };
-    ensure!(
-        relations.next().is_none(),
-        "ambiguous retained model parent"
-    );
-    ensure!(relation["joint"].is_u64(), "missing retained model joint");
-    let parent = |index: usize| -> Result<Option<&Value>> {
-        let mut matches = source.frames[index]
+    relation.uint("joint")?;
+    let parent = |index: usize| {
+        source.frames[index]
             .rows("effect_models")?
             .iter()
-            .filter(|value| key_matches(&relation["parent"], value));
-        let first = matches.next();
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous retained model observation"
-        );
-        Ok(first)
+            .filter(|value| relation["parent"].agrees(value, MODEL_KEY))
+            .unique()
+            .context("ambiguous retained model observation")
     };
     let current = parent(frame)?.context("retained model parent was not observed")?;
     let previous = frame.checked_sub(1).map(parent).transpose()?.flatten();
@@ -128,38 +106,17 @@ fn retained_parent(
     let Some(previous) = previous.filter(|_| source_side) else {
         return Ok(());
     };
-    let current_model = &current["model"];
-    let current: [f64; 12] = serde_json::from_value(current_model["world"].clone())?;
-    let previous_model = &previous["model"];
-    let previous: [f64; 12] = serde_json::from_value(previous_model["world"].clone())?;
-    let mut world: [f64; 12] = serde_json::from_value(model["model"]["world"].clone())?;
-    ensure!(
-        current
-            .iter()
-            .chain(&previous)
-            .chain(&world)
-            .all(|value| value.is_finite()),
-        "invalid retained model matrix"
+    let mut world = model_world(model)?;
+    let pose = model_world(current)?;
+    let past = model_world(previous)?;
+    requirements!("invalid retained model matrix" =>
+        pose.is_finite(),past.is_finite(),world.is_finite()
     );
-    if (0..12)
-        .filter(|index| index % 4 != 3)
-        .any(|index| current[index] != previous[index])
-    {
+    if pose.matrix3 != past.matrix3 {
         return Ok(());
     }
-    for index in [3, 7, 11] {
-        world[index] += current[index] - previous[index];
-    }
-    if let Some(updated) = transitioned_joint(
-        source,
-        frame,
-        relation,
-        current_model,
-        previous_model,
-        &world,
-    )? {
-        world = updated;
-    }
+    world.translation += pose.translation - past.translation;
+    let world = transitioned_joint(source, frame, relation, current, previous, row_major(world))?;
     model["model"]["world"] = serde_json::to_value(world)?;
     Ok(())
 }
@@ -172,127 +129,79 @@ fn transitioned_joint(
     relation: &Value,
     current: &Value,
     previous: &Value,
-    world: &[f64; 12],
-) -> Result<Option<[f64; 12]>> {
+    world: [f64; 12],
+) -> Result<[f64; 12]> {
     use super::content_evidence::Evidence;
     use resonance_content::animation::multiply;
-    let Some(transitions) = source.frames[frame].get("model_parent_transitions") else {
-        return Ok(None);
+    let transitions = source.frames[frame].optional_rows("model_parent_transitions")?;
+    let Some(entry) = select!(transitions, child = relation["child"])
+        .unique()
+        .context("ambiguous joint publication transition")?
+    else {
+        return Ok(world);
     };
-    let mut entries = transitions
-        .as_array()
-        .context("invalid joint publication transitions")?
-        .iter()
-        .filter(|entry| entry["child"] == relation["child"]);
-    let Some(entry) = entries.next() else {
-        return Ok(None);
-    };
-    ensure!(
-        entries.next().is_none(),
-        "ambiguous joint publication transition"
-    );
-    ensure!(
-        current["clip"] != previous["clip"] && entry["outgoing"]["clip"] == previous["clip"],
-        "joint publication lacks its outgoing controller transition"
+    let root = DMat4::from(model_world(current)?)
+        .as_mat4()
+        .to_cols_array_2d();
+    let current = &current["model"];
+    let previous = &previous["model"];
+    requirements!("joint publication lacks its outgoing controller transition" =>
+        current["clip"]!=previous["clip"],entry["outgoing"]["clip"]==previous["clip"]
     );
     let plans = source.setup["observer"].rows("model_joints")?;
-    let mut plans = select!(plans, bank = relation["child"]["bank"]);
-    let plan = plans.next().context("missing bound joint scene")?;
-    ensure!(plans.next().is_none(), "ambiguous bound joint scene");
+    let plan = select!(plans, bank = relation["child"]["bank"])
+        .witness("missing unique bound joint scene")?;
     let scene_evidence = Evidence::parse(&plan["scene"])?;
     let effects_evidence = Evidence::parse(&plan["effects"])?;
-    scene_evidence.includes(&effects_evidence)?;
-    scene_evidence.contains_source(
-        &effects_evidence,
-        serde_json::from_value(plan["effects_range"].clone())?,
-    )?;
-    let (scene, effects) = scene_evidence.scene()?;
-    ensure!(
-        scene.effects.as_deref() == Some(effects_evidence.entry.as_str())
-            && plan["bank"] == effects_evidence.source_digest()?,
-        "joint observation has inconsistent scene and effect evidence"
+    let (_, effects) = scene_evidence.scene_bank(&effects_evidence, plan.read("effects_range")?)?;
+    let bank = effects_evidence.source_digest()?;
+    requirements!("joint controller effect bank changed" =>
+        plan["bank"]==bank,relation["parent"]["bank"]==bank
     );
-    let model = entry["model"]
-        .as_u64()
-        .and_then(|value| u8::try_from(value).ok())
-        .context("invalid joint model slot")?;
+    let model: u8 = entry.read("model")?;
     let definition = effects
         .art
         .as_ref()
         .and_then(|art| art.models.get(&model))
         .context("missing joint model slot")?;
-    let mut joints = select!(
-        plan.rows("joints")?,
-        model = model,
-        joint = relation["joint"]
-    );
-    let bone = joints.next().context("missing bound joint")?["bone"]
-        .as_u64()
-        .and_then(|value| u16::try_from(value).ok())
-        .context("invalid bound joint")?;
-    ensure!(joints.next().is_none(), "ambiguous bound joint");
-    let root: [f32; 12] = serde_json::from_value(current["world"].clone())?;
-    let root = std::array::from_fn(|column| {
-        std::array::from_fn(|row| {
-            if row < 3 {
-                root[row * 4 + column]
-            } else {
-                if column == 3 { 1. } else { 0. }
-            }
-        })
-    });
+    let bone = select!(plan.rows("joints")?, model, joint = relation["joint"])
+        .witness("missing unique bound joint")?
+        .read("bone")?;
+    let clips = &definition
+        .layers
+        .first()
+        .context("missing joint controller model")?
+        .scene
+        .clips;
+    let skeleton = &definition.rig.skeleton;
     let pose = |controller: &Value| -> Result<[f64; 12]> {
         let clip = controller.uint("clip")?;
         // Gameplay attachments consume the primary contact rig. Outline clips
         // may use a different GLB to bind their differently named joints.
-        let clip = definition
-            .layers
-            .first()
-            .context("missing joint controller model")?
-            .scene
-            .clips
+        let clip = clips
             .iter()
             .find(|candidate| u64::from(candidate.resource_slot) == clip)
             .context("missing joint controller motion")?;
-        let motion = clip.read_for_skeleton(&scene_evidence, &definition.rig.skeleton)?;
+        let motion = clip.read_for_skeleton(&scene_evidence, skeleton)?;
         let frame = controller.number("frame")? as f32;
-        let matrix = multiply(
-            root,
-            definition
-                .rig
-                .skeleton
-                .sample_matrix(&motion, frame, bone)?,
-        );
+        let matrix = multiply(root, skeleton.sample_matrix(&motion, frame, bone)?);
         Ok(super::affine(matrix).map(f64::from))
     };
     let outgoing = pose(&entry["outgoing"])?;
-    super::compare::equal(
-        &serde_json::to_value(world)?,
-        &serde_json::to_value(outgoing)?,
-        "outgoing retained joint pose",
-    )?;
+    super::compare::axes(world, outgoing, "outgoing retained joint pose")?;
     // A blend starts at the outgoing pose. Both observations already contain
     // that pose, so replacing it with the incoming clip would introduce a jump.
-    ensure!(
-        relation["parent"]["bank"] == effects_evidence.source_digest()?,
-        "joint controller effect bank changed"
-    );
-    let parent_age = source.frames[frame]
-        .rows("particles")?
-        .iter()
-        .find(|particle| particle["id"] == relation["parent_particle"])
-        .and_then(|particle| particle["age"].as_u64())
-        .context("missing joint parent age")?;
+    let parent_age = select!(
+        source.frames[frame].rows("particles")?,
+        id = relation["parent_particle"]
+    )
+    .next()
+    .context("missing joint parent")?
+    .uint("age")?;
     use resonance_content::battle_effect::EffectOperation;
     let mut blended = Vec::new();
     for program in &effects.programs {
-        let births = program
-            .iter()
-            .filter_map(|event| match event.operation {
-                EffectOperation::Spawn { particle, .. } => Some((event.at, particle)),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let births: Vec<_> = super::content_evidence::spawns(program).collect();
         for event in program {
             let EffectOperation::SetMotion { spawn, motion } = &event.operation else {
                 continue;
@@ -306,7 +215,7 @@ fn transitioned_joint(
             {
                 continue;
             }
-            let &(born, particle) = births
+            let &(born, particle, _) = births
                 .get(*spawn)
                 .context("missing retained motion birth")?;
             if relation["parent"]["member"] == u64::from(particle)
@@ -317,13 +226,12 @@ fn transitioned_joint(
         }
     }
     if let Some(animation) = blended.first() {
-        ensure!(
-            blended.len() == 1 && current["frame"] == f64::from(animation.frame),
-            "ambiguous or advanced retained model blend"
+        requirements!("ambiguous or advanced retained model blend" =>
+            blended.len() == 1, current["frame"] == f64::from(animation.frame)
         );
-        return Ok(None);
+        return Ok(world);
     }
-    Ok(Some(pose(current)?))
+    pose(current)
 }
 
 fn unpublished_birth(source: &Trace, frame: usize, relation: &Value) -> Result<bool> {
@@ -343,19 +251,9 @@ fn unpublished_birth(source: &Trace, frame: usize, relation: &Value) -> Result<b
         (child_id, &relation["child"]),
         (parent_id, &relation["parent"]),
     ] {
-        let mut matches = select!(particles, id);
-        let particle = matches
-            .next()
-            .context("retained birth particle was not observed")?;
-        ensure!(
-            matches.next().is_none(),
-            "ambiguous retained birth particle"
-        );
-        ensure!(
-            ["owner", "bank", "member"]
-                .into_iter()
-                .all(|field| particle[field] == key[field]),
-            "retained birth particle identity changed"
+        let particle = select!(particles, id).witness("missing unique retained birth particle")?;
+        requirements!("retained birth particle identity changed" =>
+            particle.agrees(key,&["owner","bank","member"])
         );
         if particle["age"] != 1 || particle["initialized"] != true {
             return Ok(false);
@@ -372,15 +270,10 @@ fn unpublished_birth(source: &Trace, frame: usize, relation: &Value) -> Result<b
             let child = observation
                 .rows("effect_models")?
                 .iter()
-                .find(|child| {
-                    ["owner", "bank", "member", "ordinal"]
-                        .into_iter()
-                        .all(|field| child[field] == key[field])
-                })
+                .find(|child| child.agrees(key, MODEL_KEY))
                 .context("retained child was not observed")?;
-            ensure!(
-                child["model"] == particle["model"],
-                "retained birth cache observations disagree"
+            requirements!("retained birth cache observations disagree" =>
+                child["model"] == particle["model"]
             );
             child_world = Some(&particle["model"]["world"]);
         }
@@ -397,15 +290,11 @@ mod tests {
 
     fn observations() -> Trace {
         Trace {
-            case: String::new(),
-            setup: Value::Null,
             frames: vec![
                 json!({"actors":[{"actor":2,"position":[10.,2.,20.],"heading":0.}]}),
                 json!({"actors":[{"actor":2,"position":[30.,5.,40.],"heading":90.}]}),
             ],
-            events: vec![],
-            assessment: Value::Null,
-            incomplete_observations: vec![],
+            ..Trace::default()
         }
     }
 
@@ -452,92 +341,86 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn admission_accepts_only_an_immediately_preceding_root_observation() -> Result<()> {
-        let mut source = observations();
-        let mut previous = source.frames.remove(0);
-        previous["presentation_tick"] = json!(10);
-        source.frames[0]["presentation_tick"] = json!(11);
-        source.setup = json!({"pre_admission_actors":previous});
-        let mut actual = attachment();
-        canonicalize(&source, 0, true, &mut actual)?;
-        let mut expected = attachment();
-        canonicalize(&observations(), 1, true, &mut expected)?;
-        assert_eq!(actual, expected);
-        source.setup["pre_admission_actors"]["presentation_tick"] = json!(9);
-        assert!(canonicalize(&source, 0, true, &mut attachment()).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn retained_joint_rebases_only_observed_parent_translation() -> Result<()> {
-        let mut source = observations();
-        let key = json!({"owner":2,"bank":"bank","member":8,"ordinal":1});
-        let mut child = key.clone();
-        child["attachment"] = Value::Null;
-        child["model"] = json!({"clip":null,"frame":null,
-            "world":[2.,0.,0.,15.,0.,3.,0.,7.,0.,0.,4.,23.]});
-        let mut parent_key = key.clone();
-        parent_key["member"] = json!(7);
-        let mut parent = parent_key.clone();
-        parent["model"] = json!({"world":[1.,0.,0.,10.,0.,1.,0.,2.,0.,0.,1.,20.]});
-        source.setup =
-            json!({"effect_model_parents":[{"child":key,"parent":parent_key,"joint":0}]});
-        source.frames[0]["effect_models"] = json!([parent]);
-        parent["model"]["world"][3] = json!(30.);
-        parent["model"]["world"][7] = json!(5.);
-        source.frames[1]["effect_models"] = json!([parent]);
-        let mut actual = child.clone();
-        canonicalize(&source, 1, true, &mut actual)?;
-        let mut expected = child.clone();
-        expected["model"]["world"][3] = json!(35.);
-        expected["model"]["world"][7] = json!(10.);
-        assert_eq!(actual, expected);
-        child["model"]["world"][0] = json!(2.5);
-        canonicalize(&source, 1, true, &mut child)?;
-        assert_ne!(child, expected);
-        source.frames[1]["effect_models"] = json!([]);
-        assert!(canonicalize(&source, 1, true, &mut expected).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn only_verified_unpublished_birth_caches_are_excluded() -> Result<()> {
-        let mut source = observations();
-        let child_key = json!({"owner":2,"bank":"bank","member":8,"ordinal":1});
-        let parent_key = json!({"owner":2,"bank":"bank","member":7,"ordinal":1});
-        let identity = json!([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]);
-        let mut child = child_key.clone();
-        child["model"] = json!({"clip":null,"frame":null,"world":identity});
-        let mut parent = parent_key.clone();
-        parent["model"] =
-            json!({"clip":0,"frame":0.,"world":[1.,0.,0.,10.,0.,1.,0.,20.,0.,0.,1.,30.]});
-        let particle = |id: u64, value: &Value| {
-            let mut value = value.clone();
-            value["id"] = json!(id);
-            value["age"] = json!(1);
-            value["initialized"] = json!(true);
-            value
-        };
-        source.setup = json!({"effect_model_parents":[{"child":child_key,"parent":parent_key,
-            "joint":0,"child_particle":10,"parent_particle":11}]});
-        source.frames[0]["effect_models"] = json!([]);
-        source.frames[0]["particles"] = json!([]);
-        source.frames[1]["effect_models"] = json!([child, parent]);
-        source.frames[1]["particles"] = json!([particle(10, &child), particle(11, &parent)]);
-        for side in [true, false] {
-            let mut observed = child.clone();
-            canonicalize(&source, 1, side, &mut observed)?;
-            assert!(observed["model"].get("world").is_none());
-            assert_eq!(observed["member"], child["member"]);
+    resonance_content::scenarios! {
+        setup { let mut source = observations(); }
+        admission_accepts_only_an_immediately_preceding_root_observation {
+            let mut previous = source.frames.remove(0);
+            previous["presentation_tick"] = json!(10);
+            source.frames[0]["presentation_tick"] = json!(11);
+            source.setup = json!({"pre_admission_actors":previous});
+            let mut actual = attachment();
+            canonicalize(&source, 0, true, &mut actual)?;
+            let mut expected = attachment();
+            canonicalize(&observations(), 1, true, &mut expected)?;
+            assert_eq!(actual, expected);
+            source.setup["pre_admission_actors"]["presentation_tick"] = json!(9);
+            assert!(canonicalize(&source, 0, true, &mut attachment()).is_err());
         }
-        source.frames[1]["particles"][0]["age"] = json!(2);
-        let mut observed = child.clone();
-        canonicalize(&source, 1, true, &mut observed)?;
-        assert_eq!(observed, child);
-        source.frames[1]["particles"][0]["age"] = json!(1);
-        source.frames[1]["particles"][0]["model"]["world"][3] = json!(1.);
-        assert!(canonicalize(&source, 1, true, &mut child).is_err());
-        Ok(())
+
+        retained_joint_rebases_only_observed_parent_translation {
+            let key = json!({"owner":2,"bank":"bank","member":8,"ordinal":1});
+            let mut child = key.clone();
+            child["attachment"] = Value::Null;
+            child["model"] = json!({"clip":null,"frame":null,
+                "world":[2.,0.,0.,15.,0.,3.,0.,7.,0.,0.,4.,23.]});
+            let mut parent_key = key.clone();
+            parent_key["member"] = json!(7);
+            let mut parent = parent_key.clone();
+            parent["model"] = json!({"world":[1.,0.,0.,10.,0.,1.,0.,2.,0.,0.,1.,20.]});
+            source.setup =
+                json!({"effect_model_parents":[{"child":key,"parent":parent_key,"joint":0}]});
+            source.frames[0]["effect_models"] = json!([parent]);
+            parent["model"]["world"][3] = json!(30.);
+            parent["model"]["world"][7] = json!(5.);
+            source.frames[1]["effect_models"] = json!([parent]);
+            let mut actual = child.clone();
+            canonicalize(&source, 1, true, &mut actual)?;
+            let mut expected = child.clone();
+            expected["model"]["world"][3] = json!(35.);
+            expected["model"]["world"][7] = json!(10.);
+            assert_eq!(actual, expected);
+            child["model"]["world"][0] = json!(2.5);
+            canonicalize(&source, 1, true, &mut child)?;
+            assert_ne!(child, expected);
+            source.frames[1]["effect_models"] = json!([]);
+            assert!(canonicalize(&source, 1, true, &mut expected).is_err());
+        }
+
+        only_verified_unpublished_birth_caches_are_excluded {
+            let child_key = json!({"owner":2,"bank":"bank","member":8,"ordinal":1});
+            let parent_key = json!({"owner":2,"bank":"bank","member":7,"ordinal":1});
+            let identity = json!([1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0.]);
+            let mut child = child_key.clone();
+            child["model"] = json!({"clip":null,"frame":null,"world":identity});
+            let mut parent = parent_key.clone();
+            parent["model"] =
+                json!({"clip":0,"frame":0.,"world":[1.,0.,0.,10.,0.,1.,0.,20.,0.,0.,1.,30.]});
+            let particle = |id: u64, value: &Value| {
+                let mut value = value.clone();
+                value["id"] = json!(id);
+                value["age"] = json!(1);
+                value["initialized"] = json!(true);
+                value
+            };
+            source.setup = json!({"effect_model_parents":[{"child":child_key,"parent":parent_key,
+                "joint":0,"child_particle":10,"parent_particle":11}]});
+            source.frames[0]["effect_models"] = json!([]);
+            source.frames[0]["particles"] = json!([]);
+            source.frames[1]["effect_models"] = json!([child, parent]);
+            source.frames[1]["particles"] = json!([particle(10, &child), particle(11, &parent)]);
+            for side in [true, false] {
+                let mut observed = child.clone();
+                canonicalize(&source, 1, side, &mut observed)?;
+                assert!(observed["model"].get("world").is_none());
+                assert_eq!(observed["member"], child["member"]);
+            }
+            source.frames[1]["particles"][0]["age"] = json!(2);
+            let mut observed = child.clone();
+            canonicalize(&source, 1, true, &mut observed)?;
+            assert_eq!(observed, child);
+            source.frames[1]["particles"][0]["age"] = json!(1);
+            source.frames[1]["particles"][0]["model"]["world"][3] = json!(1.);
+            assert!(canonicalize(&source, 1, true, &mut child).is_err());
+        }
     }
 }

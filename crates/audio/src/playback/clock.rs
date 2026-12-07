@@ -1,5 +1,8 @@
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{
+        AtomicU64,
+        Ordering::{AcqRel, Acquire, Relaxed, Release},
+    },
     time::{Duration, Instant},
 };
 
@@ -15,7 +18,6 @@ pub struct Clock {
     rate: AtomicU64,
     base: AtomicU64,
     version: AtomicU64,
-    first: AtomicU64,
     end: AtomicU64,
     due_ns: AtomicU64,
     offline: AtomicU64,
@@ -29,7 +31,6 @@ impl Clock {
             rate: AtomicU64::new(u64::from(rate)),
             base: AtomicU64::new(0),
             version: AtomicU64::new(0),
-            first: AtomicU64::new(0),
             end: AtomicU64::new(0),
             due_ns: AtomicU64::new(0),
             offline: AtomicU64::new(u64::MAX),
@@ -37,20 +38,19 @@ impl Clock {
         }
     }
     pub fn rate(&self) -> u32 {
-        self.rate.load(Ordering::Acquire) as u32
+        self.rate.load(Acquire) as u32
     }
     pub fn now_ns(&self) -> u64 {
         self.origin.elapsed().as_nanos() as u64
     }
-    pub(crate) fn publish(&self, first: OutputFrame, end: OutputFrame, due_ns: u64) {
-        self.version.fetch_add(1, Ordering::AcqRel);
-        self.first.store(first.0, Ordering::Relaxed);
-        self.end.store(end.0, Ordering::Relaxed);
-        self.due_ns.store(due_ns, Ordering::Relaxed);
-        self.version.fetch_add(1, Ordering::Release);
+    pub(crate) fn publish(&self, end: OutputFrame, due_ns: u64) {
+        self.version.fetch_add(1, AcqRel);
+        self.end.store(end.0, Relaxed);
+        self.due_ns.store(due_ns, Relaxed);
+        self.version.fetch_add(1, Release);
     }
     pub(crate) fn manual(&self, frame: NativeFrame) {
-        self.offline.store(frame.0, Ordering::Release);
+        self.offline.store(frame.0, Release);
     }
     pub fn freeze(&self) -> NativeFrame {
         let frame = self.audible();
@@ -60,42 +60,40 @@ impl Clock {
     /// Reconfigure only while the old callback is stopped.
     pub fn rebase(&self, rate: u32, base: NativeFrame) {
         assert!(rate > 0);
-        self.version.fetch_add(1, Ordering::AcqRel);
-        self.rate.store(u64::from(rate), Ordering::Relaxed);
-        self.base.store(base.0, Ordering::Relaxed);
-        self.first.store(0, Ordering::Relaxed);
-        self.end.store(0, Ordering::Relaxed);
-        self.due_ns.store(self.now_ns(), Ordering::Relaxed);
-        self.last.store(base.0, Ordering::Relaxed);
-        self.offline.store(u64::MAX, Ordering::Release);
-        self.version.fetch_add(1, Ordering::Release);
+        self.version.fetch_add(1, AcqRel);
+        self.rate.store(u64::from(rate), Relaxed);
+        self.base.store(base.0, Relaxed);
+        self.end.store(0, Relaxed);
+        self.due_ns.store(self.now_ns(), Relaxed);
+        self.last.store(base.0, Relaxed);
+        self.offline.store(u64::MAX, Release);
+        self.version.fetch_add(1, Release);
     }
     pub fn audible(&self) -> NativeFrame {
-        let manual = self.offline.load(Ordering::Acquire);
+        let manual = self.offline.load(Acquire);
         if manual != u64::MAX {
             return NativeFrame(manual);
         }
         loop {
-            let version = self.version.load(Ordering::Acquire);
+            let version = self.version.load(Acquire);
             if !version.is_multiple_of(2) {
                 std::hint::spin_loop();
                 continue;
             }
-            let first = self.first.load(Ordering::Relaxed);
-            let end = self.end.load(Ordering::Relaxed);
-            let due = self.due_ns.load(Ordering::Relaxed);
-            let base = self.base.load(Ordering::Relaxed);
-            let rate = self.rate.load(Ordering::Relaxed);
-            if version != self.version.load(Ordering::Acquire) {
+            let end = self.end.load(Relaxed);
+            let due = self.due_ns.load(Relaxed);
+            let base = self.base.load(Relaxed);
+            let rate = self.rate.load(Relaxed);
+            if version != self.version.load(Acquire) {
                 continue;
             }
             let remaining = due.saturating_sub(self.now_ns());
             let ahead = (remaining as u128 * u128::from(rate) / 1_000_000_000) as u64;
-            let frame = end.saturating_sub(ahead).clamp(first.min(end), end);
+            let frame = end.saturating_sub(ahead);
             let native = base + frame * u64::from(super::SOURCE_RATE) / rate;
             // Backend timestamp estimates may jitter, but transport time must
             // never move backwards when a new callback anchor arrives.
-            return NativeFrame(self.last.fetch_max(native, Ordering::AcqRel).max(native));
+            return NativeFrame(self.last.fetch_max(native, AcqRel).max(native));
         }
     }
 }

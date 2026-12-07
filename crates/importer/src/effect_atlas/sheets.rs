@@ -172,11 +172,9 @@ mod tests {
                 let size = texture::sheet_dimensions(&bytes)?;
                 let data = &texture::ktx2(&bytes)?[0].rgba;
                 let rect = page.region().unwrap_or([0, 0, size[0], size[1]]);
-                assert_eq!((rect[2], rect[3]), (width, height));
-                assert!(
-                    texture::rgba_region(size, data, rect)?
-                        .iter()
-                        .all(|&b| b == color)
+                observe!(
+                    (rect[2], rect[3]) => (width, height),
+                    texture::rgba_region(size, data, rect)?.iter().all(|&b| b == color),
                 );
             }
             Ok(bank)

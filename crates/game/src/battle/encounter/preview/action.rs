@@ -4,8 +4,8 @@ use super::{Appearance, Arte, Common};
 use crate::battle::{
     self, EffectResource,
     encounter::{
-        assets::SelectedArtes,
-        preparation::{Artwork, PartyArt},
+        assets::{SceneBanks, SelectedArtes},
+        preparation::{Artwork, Fitting, PartyArt},
         render,
         resources::{Resources, weapon_bank},
     },
@@ -36,7 +36,7 @@ pub(super) fn prepare(
     appearance: &Appearance,
     arte: Arte<'_>,
     art: &PartyArt<'_>,
-    equipment: &[Attachment],
+    equipment: &[Arc<Attachment>],
     definition: &mut Arc<ModelDefinition>,
     output: &mut Artwork<'_>,
 ) -> Result<Option<PreparedAction>> {
@@ -66,67 +66,63 @@ pub(super) fn prepare(
         &art.source.null_motions,
         definition,
     )?;
-    let mut bank = |bank| EffectResource {
-        bank,
-        resource: output.resource(),
-        members: Vec::new(),
-        models: BTreeMap::new(),
-    };
     let mut arte_scenes = BTreeMap::new();
     for (id, scene_key) in selection.scenes {
         let scene = common
             .scenes
             .get(&scene_key)
             .with_context(|| format!("missing preview scene {scene_key} for {key}"))?;
-        let scene = scene.map_bank(|source| Ok(source.clone().map(|source| bank(Some(source)))))?;
-        arte_scenes.insert(id, scene);
+        arte_scenes.insert(id, scene.clone());
     }
-    let mut authored_effects = BTreeMap::new();
     // Named effects may also be reached through a projectile or rebound.
+    let mut authored = BTreeMap::new();
     for (key, _) in files.catalogue::<action::Effect>()?.iter() {
-        if let Some(source) = common.banks.get(&key.entry_path()) {
-            authored_effects.insert(key.clone(), bank(Some(source.clone())));
+        if let Some(bank) = common.banks.get(&key.entry_path()) {
+            authored.insert(key.clone(), bank.clone());
         }
     }
-    let common_effects = bank(common.banks.get(effects::COMMON).cloned());
-    let techniques = bank(common.banks.get(effects::TECHNIQUES).cloned());
+    let scenes = SceneBanks {
+        artes: arte_scenes,
+        authored,
+        unison: BTreeMap::new(),
+        entrances: BTreeMap::new(),
+    }
+    .try_map(|bank| -> Result<_> { Ok(Arc::new(output.reserve_bank(Some(&bank)))) })?;
+    let common_effects = output.reserve_bank(common.banks.get(effects::COMMON));
+    let techniques = output.reserve_bank(common.banks.get(effects::TECHNIQUES));
     let mut skill_weapons = BTreeMap::new();
-    for (&id, scene) in &arte_scenes {
+    for (&id, scene) in &scenes.artes {
         if let ArteScene::Skill(id) = id
             && let Some(weapon) = &scene.choreography.weapon
             && battle::authored::equips_skill_weapon(action, profile)
         {
-            let weapons = art.equipment(output, weapon, false)?;
+            let weapons = art.fit(output, weapon, Fitting::Weapon)?;
             skill_weapons.insert(id, weapons);
         }
     }
     let actions = files.catalogue()?.select([entry.action.clone()])?;
     let tints = battle::effect_program::load_tints(files)?;
-    let mut feedback = battle::feedback::Feedback::default();
     let mut audio = battle_audio::Selection::default();
     let mut sound = |id| common.audio.collect(&mut audio, files.diagnostics(), id);
     let voices = battle::voice::Resolver::new(files, &rules.party, [])?;
     let mut resources = Resources {
         files,
-        menus: None,
-        enemies: &[],
-        catalogue: &rules.techniques,
-        recoil: &battle::recoil::Parameters::from_table(rules.recoil.clone()),
-        projectiles: &rules.projectiles,
+        encounter: None,
+        rules,
         item_policies: Default::default(),
-        tints: tints.as_deref(),
         voices: &voices,
         common: common_effects,
-        techniques,
-        authored_effects,
+        techniques: Arc::new(techniques),
+        scenes,
         actions: &actions,
-        authored_motions: &motions,
-        unison_scenes: BTreeMap::new(),
-        enemy_effects: BTreeMap::new(),
-        arte_scenes,
+        authored_motions: motions,
+        enemy_effects: Vec::new(),
         definitions: Default::default(),
         prepared: Default::default(),
-        feedback: &mut feedback,
+        feedback: battle::feedback::Feedback {
+            tints,
+            ..Default::default()
+        },
         spells: BTreeMap::new(),
         sound: &mut sound,
     };
@@ -150,8 +146,8 @@ pub(super) fn prepare(
         .next()
         .and_then(|(skill, slot)| {
             let resource =
-                weapon_bank(&resources.arte_scenes, &resources.techniques, skill)?.resource;
-            let part = equipment.iter().find_map(|item| match item {
+                weapon_bank(&resources.scenes.artes, &resources.techniques, skill)?.resource;
+            let part = equipment.iter().find_map(|item| match item.as_ref() {
                 Attachment::Weapon(weapon) => weapon.parts.get(&0),
                 _ => None,
             })?;
@@ -172,7 +168,7 @@ pub(super) fn prepare(
             .elements
             .into_iter()
             .flatten()
-            .chain(contacts.actors[0].neutral)
+            .chain(contacts.neutral[0])
             .chain(weapon.copied())
         {
             (resources.sound)(id)?;
@@ -184,10 +180,14 @@ pub(super) fn prepare(
     Ok(Some(PreparedAction {
         execution: resources.definitions[id].execution.clone(),
         resources: resources.prepared,
-        cast: feedback.casting.remove(&id),
+        cast: resources
+            .feedback
+            .actions
+            .remove(&id)
+            .and_then(|action| action.cast.map(|cast| *cast)),
         contacts,
+        tints: resources.feedback.tints,
         audio,
-        tints,
     }))
 }
 

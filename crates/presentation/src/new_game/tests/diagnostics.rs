@@ -4,47 +4,48 @@ use super::*;
 #[ignore = "requires current opening field/menu assets; no output devices"]
 fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> Result<()> {
     use resonance_content::menu_data::{ItemUse, MenuData};
-    use resonance_game::menu::{Menu, Page, Resources};
+    use resonance_game::menu::{Menu, Page};
     let root = asset_root();
-    let package = iselia_package(&root)?;
+    let package = Install::at(root.clone())?.field(332)?;
     let field = package.assets.key.clone();
-    let healthy = package.files;
+    let healthy = package.menu.files.clone();
     let mut checkpoint = field_checkpoint(&healthy)?;
     let original = MenuData::load(&healthy)?;
     let item = original
         .items
         .iter()
         .find_map(|(key, item)| {
-            matches!(item.field_use, Some(ItemUse::EncounterRate { rate: 1 })).then(|| key.clone())
+            matches!(
+                item.field_use,
+                Some(ItemUse::EncounterRate {
+                    aura: resonance_content::items::EncounterAura::Holy
+                })
+            )
+            .then(|| key.clone())
         })
         .context("fixture has no Holy Bottle")?;
     checkpoint.progress.party.items = [(item.clone(), 1)].into();
     let item_ui = original.item_ui_handle(&item)?;
     let namespace = healthy.library().context("fixture namespace is missing")?;
-    let bad_title: resonance_content::titles::Key = native_key(namespace, 1)?;
-    let good_title: resonance_content::titles::Key = native_key(namespace, 2)?;
-    let shop: resonance_content::menu_data::world_map::ShopKey = native_key(namespace, 0)?;
-    let bad_recipe: resonance_content::cooking::Key = native_key(namespace, 0)?;
-    let good_recipe: resonance_content::cooking::Key = native_key(namespace, 1)?;
+    let bad_title: resonance_content::titles::Key = native_key(&package.resources, 1)?;
+    let good_title: resonance_content::titles::Key = native_key(&package.resources, 2)?;
+    let shop: resonance_content::menu_data::world_map::ShopKey = native_key(&package.resources, 0)?;
+    let bad_recipe: resonance_content::cooking::Key = native_key(&package.resources, 0)?;
+    let good_recipe: resonance_content::cooking::Key = native_key(&package.resources, 1)?;
     let mut source = namespace.snapshot();
-    let overrides = tempfile::tempdir()?;
-    init_mod(overrides.path())?;
+    let overrides = Overlay::new()?;
     // Change only presentation fields, retaining the underlying gameplay records.
     use resonance_content::menu_data::{PRESENTATION_PATH, WORLD_MAP_PATH};
     let mut edit = |path: &str, apply: fn(&mut serde_json::Value)| {
         let mut document = source.json(path, resonance_content::preparation::JSON_LIMIT)?;
         apply(&mut document);
-        write_layer(
-            overrides.path(),
-            path,
-            serde_json::to_vec_pretty(&document)?,
-        )
+        overrides.save(path, document)
     };
     edit(PRESENTATION_PATH, |d| {
         d["labels"]["holy_aura"] = serde_json::json!({"unexpected":"object"});
         d["status"]["technical_type"] = false.into();
     })?;
-    edit(WORLD_MAP_PATH, |d| d["names"]["sylvarant"] = false.into())?;
+    edit(WORLD_MAP_PATH, |d| d["names"][0] = false.into())?;
     for path in [bad_title.entry_path(), bad_recipe.entry_path()] {
         edit(&path, |d| d["text"]["description"] = false.into())?;
     }
@@ -52,9 +53,9 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
         d["labels"]["title"] = serde_json::json!({"unexpected":"object"})
     })?;
     edit(resonance_content::strategy::PATH, |d| {
-        d["keyboard"]["rows"] = serde_json::json!([1, 2])
+        d["keyboard"] = serde_json::json!([1, 2])
     })?;
-    let library = Library::open_paths(&root, &[overrides.path().to_owned()])?;
+    let library = overrides.open(&root)?;
     for paranoid in [false, true] {
         let diagnostics = Diagnostics::new(paranoid);
         let loaded = FieldPackage::capture(
@@ -64,9 +65,7 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
             || false,
             diagnostics.clone(),
         )
-        .and_then(|package| {
-            Session::load_prepared(Arc::new(package), Some(checkpoint.clone()), None)
-        });
+        .and_then(|package| Session::load_prepared(Arc::new(package), Some(&checkpoint), None));
         assert!(
             diagnostics
                 .entries()
@@ -104,12 +103,7 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
             Some(resonance_game::Checkpoint::Field(checkpoint.clone())),
             false,
         );
-        menu.resources = Some(Arc::new(Resources {
-            session: session.data().clone(),
-            data: data.clone(),
-            files: session.files(),
-            scripts: Some(session.field_package().menu_scripts.clone()),
-        }));
+        menu.resources = Some(session.menu_resources().clone());
         let category = original.items[&item].inventory_category().unwrap();
         menu.ui.set("menu::items_state::category", category as i32);
         let before = serde_json::to_vec(&menu.checkpoint.as_ref().unwrap().progress().party)?;
@@ -134,14 +128,9 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
         }
         assert_eq!(menu.page(), Page::Main);
 
-        let invalid_gameplay = tempfile::tempdir()?;
-        init_mod(invalid_gameplay.path())?;
-        write_layer(
-            invalid_gameplay.path(),
-            &item.entry_path(),
-            serde_json::to_vec(&"malformed gameplay record")?,
-        )?;
-        assert!(Library::open_paths(&root, &[invalid_gameplay.path().to_owned()]).is_err());
+        let invalid_gameplay = Overlay::new()?;
+        invalid_gameplay.save(item.entry_path(), "malformed gameplay record")?;
+        assert!(invalid_gameplay.open(&root).is_err());
     }
     Ok(())
 }

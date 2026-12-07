@@ -207,7 +207,7 @@ fn run(mut args: Args) -> anyhow::Result<()> {
         );
     }
     let capture_at = args.capture_target();
-    presentation::run_with_display(
+    presentation::run(
         RunOptions {
             saves: SaveOptions {
                 directory: args.save_directory,
@@ -240,64 +240,85 @@ fn run(mut args: Args) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs,
+        path::Path,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+
+    const CHILD_ROOT: &str = "RESONANCE_TEST_CHILD_TEMP";
+
+    pub(super) fn child_root() -> Option<PathBuf> {
+        std::env::var_os(CHILD_ROOT).map(PathBuf::from)
+    }
+
+    /// Isolate the global logger, panic hook and crash handler. Reap a hung
+    /// child before failing so a watchdog regression cannot block the suite.
+    pub(super) fn child(
+        name: &str,
+        directory: &Path,
+        env: &[(&str, &str)],
+        mut poll: impl FnMut(),
+        timeout: u64,
+        interval_ms: u64,
+    ) -> bool {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD_ROOT, directory)
+            .envs(env.iter().copied())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(directory.join("stderr")).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(timeout);
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                return status.success();
+            }
+            poll();
+            std::thread::sleep(Duration::from_millis(interval_ms));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("child timed out: {name} {env:?}");
+    }
+
+    fn parse(options: &str) -> Args {
+        Args::try_parse_from(std::iter::once("resonance").chain(options.split_ascii_whitespace()))
+            .unwrap()
+    }
+    fn check_capture(args: &Args) {
+        assert!(matches!(
+            args.capture_target(),
+            Some(CaptureAt::LoadedScene)
+        ));
+    }
 
     #[test]
     fn mods_keep_command_line_precedence_with_saves_and_captures() {
-        let args = Args::try_parse_from([
-            "resonance",
-            "--mod",
-            "mods/translation",
-            "--mod",
-            "mods/music",
-            "--load",
-            "save.json",
-            "--capture",
-            "field.png",
-        ])
-        .unwrap();
+        let args =
+            parse("--mod mods/translation --mod mods/music --load save.json --capture field.png");
         assert_eq!(
             args.mods,
-            [
-                PathBuf::from("mods/translation"),
-                PathBuf::from("mods/music")
-            ]
+            ["mods/translation", "mods/music"].map(PathBuf::from)
         );
-        assert!(matches!(
-            args.capture_target(),
-            Some(resonance_presentation::CaptureAt::LoadedScene)
-        ));
-        for mode in ["--record-music", "--test-overworld"] {
-            let mut arguments = vec!["resonance", "--mod", "mods/music", mode];
-            if mode == "--record-music" {
-                arguments.push("track.wav");
-            }
-            assert_eq!(
-                Args::try_parse_from(arguments).unwrap().mods,
-                [PathBuf::from("mods/music")]
-            );
+        check_capture(&args);
+        for mode in ["--record-music track.wav", "--test-overworld"] {
+            let args = parse(&format!("--mod mods/music {mode}"));
+            assert_eq!(args.mods, [PathBuf::from("mods/music")]);
         }
     }
 
     #[test]
     fn loaded_save_capture_uses_the_scene_runner_but_play_does_not() {
-        let capture =
-            Args::try_parse_from(["resonance", "--load", "save.json", "--capture", "field.png"])
-                .unwrap();
-        assert!(matches!(
-            capture.capture_target(),
-            Some(resonance_presentation::CaptureAt::LoadedScene)
-        ));
-        let play = Args::try_parse_from(["resonance", "--load", "save.json"]).unwrap();
-        assert!(play.capture_target().is_none());
+        check_capture(&parse("--load save.json --capture field.png"));
+        assert!(parse("--load save.json").capture_target().is_none());
     }
 
     #[test]
     fn diagnostics_are_tolerant_unless_paranoid_is_requested() {
-        assert!(!Args::try_parse_from(["resonance"]).unwrap().paranoid);
-        assert!(
-            Args::try_parse_from(["resonance", "--paranoid"])
-                .unwrap()
-                .paranoid
-        );
+        assert!(!parse("").paranoid);
+        assert!(parse("--paranoid").paranoid);
     }
 }

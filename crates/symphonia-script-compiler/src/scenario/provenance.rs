@@ -130,15 +130,8 @@ impl State {
                     result.fact = right.fact;
                     result.copied = right.copied;
                 } else {
-                    result.fact = result
-                        .immediate()
-                        .and_then(|a| {
-                            if spec.inputs == 1 {
-                                super::constant::unary(op, a)
-                            } else {
-                                super::constant::binary(op, a, right.immediate()?)
-                            }
-                        })
+                    result.fact = spec
+                        .fold(result.immediate(), right.immediate())
                         .map(literal);
                 }
                 if spec.writes_reference {
@@ -220,8 +213,7 @@ impl State {
 
 pub(super) fn analyze(
     analysis: &scenario::Analysis,
-    labels: &BTreeMap<usize, String>,
-    tasks: &BTreeSet<usize>,
+    labels: &super::Labels,
     globals: &BTreeMap<i32, &'static str>,
     roles: &BTreeMap<u32, &'static str>,
 ) -> (BTreeMap<u32, Origin>, Vec<CopyUse>) {
@@ -235,15 +227,20 @@ pub(super) fn analyze(
     });
     let blocks = analysis.basic_blocks_with_starts(starts);
     let incoming: BTreeSet<_> = blocks
-        .iter()
+        .values()
         .flat_map(|b| b.successors.iter().copied())
         .collect();
     let roots = blocks
-        .iter()
-        .map(|b| b.start_pc)
-        .filter(|pc| !incoming.contains(pc) || tasks.contains(&analysis.instructions[pc].offset))
+        .keys()
+        .copied()
+        .filter(|pc| {
+            !incoming.contains(pc)
+                || analysis.roots.contains(pc)
+                || labels
+                    .get(&analysis.instructions[pc].offset)
+                    .is_some_and(|label| label.task)
+        })
         .collect();
-    let blocks: BTreeMap<_, _> = blocks.iter().map(|b| (b.start_pc, b)).collect();
     let snapshots = Some(&Snapshots { globals, roles });
     let mut copies = Vec::new();
     let mut entries = scenario::BasicBlock::memory_entries(&blocks, &roots, |block, memory| {
@@ -251,8 +248,8 @@ pub(super) fn analyze(
             memory,
             ..State::default()
         };
-        for pc in &block.instruction_pcs {
-            state.step(&analysis.instructions[pc], snapshots, &mut copies);
+        for i in &block.instructions {
+            state.step(i, snapshots, &mut copies);
         }
         state.memory
     });
@@ -266,10 +263,9 @@ pub(super) fn analyze(
             ..State::default()
         };
         let mut literals = State::default();
-        for &pc in &block.instruction_pcs {
-            let instruction = &analysis.instructions[&pc];
+        for instruction in block.instructions {
             if let Some(origin) = state.step(instruction, snapshots, &mut copies) {
-                origins.insert(pc, origin);
+                origins.insert(instruction.pc, origin);
             }
             literals.step(instruction, None, &mut copies);
         }

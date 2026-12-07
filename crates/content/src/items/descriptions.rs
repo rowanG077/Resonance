@@ -1,5 +1,6 @@
 use super::*;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// Most descriptions are plain strings; only a description that suppresses
 /// another needs an object. Text stays independently diagnosable.

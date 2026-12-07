@@ -44,29 +44,15 @@ impl Assets {
                 continue;
             }
             group.validate()?;
-            let id = VictoryGroupId(group.id);
-            ensure!(
-                !groups
-                    .iter()
-                    .any(|row| row.selection.conflicts_with(&group.selection)),
-                "ambiguous victory group priority"
-            );
-            ensure!(
-                !groups.iter().any(|row| row.id == id),
-                "duplicate victory group identity"
-            );
+            resonance_content::requirements! {
+                "ambiguous victory group priority" =>
+                    !groups.iter().any(|row| row.selection.conflicts_with(&group.selection));
+                "duplicate victory group identity" => !groups.iter().any(|row| row.id == group.id);
+            }
             if let Some(voice) =
-                voices.absolute_keyed(sources[actor].clone(), group.voice.as_ref(), &mut sound)?
+                voices.absolute_keyed(&sources[actor], group.voice.as_ref(), &mut sound)?
             {
-                groups.push(PreparedGroup {
-                    id,
-                    leader: group.character.clone(),
-                    participants: group.participants.clone(),
-                    required_leader: group.required_leader.clone(),
-                    requirements: group.requirements.clone(),
-                    selection: group.selection.clone(),
-                    voice,
-                });
+                groups.push(group.clone().try_map(|_| Ok::<_, anyhow::Error>(voice))?);
             }
         }
 

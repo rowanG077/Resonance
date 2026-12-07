@@ -44,13 +44,13 @@ impl ActionRate {
 
 impl crate::Battle {
     pub(crate) fn set_haste(&mut self, actor: crate::ActorId, status: ActionRate) {
-        let old = self.actors[actor.index()].haste.multiplier();
-        self.actors[actor.index()].haste = status;
+        let old = self.actors[actor].haste.multiplier();
+        self.actors[actor].haste = status;
         self.refresh_haste_motion(actor, old);
     }
 
     pub(crate) fn refresh_haste_motion(&mut self, actor: crate::ActorId, previous: f32) {
-        let owner = &self.actors[actor.index()];
+        let owner = &self.actors[actor];
         let current = owner.haste.multiplier();
         use crate::{Activity::*, Locomotion, ModelRequest::*};
         if current == previous {

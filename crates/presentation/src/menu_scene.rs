@@ -6,23 +6,23 @@ use crate::{
     battle_audio::Preview,
     battle_view::menu_actor::{Actor, Renderer},
     choice_cursor::overlay_rect,
-    field_ui::{battle_script_scene_depth, script_scene_depth},
+    field_ui::DepthBand,
     field_view::{Failures, Prediction},
     gpu_prepare::{Report, Shared},
     loading::Task,
-    model_preview::material::{Composite, Transition},
-    native::{MeshMaterial2d, Offscreen},
+    menu_backdrop::linear_target,
+    model_preview::{
+        CompositeTargets,
+        material::{Composite, Transition},
+    },
     new_game::Session,
 };
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use bevy::{
-    camera::{
-        RenderTarget, ScalingMode,
-        visibility::{NoFrustumCulling, RenderLayers},
-    },
-    image::ImageSampler,
+    camera::{RenderTarget, ScalingMode, visibility::NoFrustumCulling},
+    image::ToExtents,
     prelude::*,
-    render::{render_resource::TextureFormat, sync_world::MainEntity},
+    render::sync_world::MainEntity,
 };
 use resonance_content::characters;
 use resonance_events::party::Party;
@@ -111,8 +111,7 @@ impl Member {
                     .context("missing preview cache")?;
                 let cache = resident.cache.clone();
                 let name = format!("menu actor {}", appearance.who);
-                self.state = State::Loading(Task::spawn(name, move |stop| {
-                    let cancelled = || stop.load(Ordering::Relaxed);
+                self.state = State::Loading(Task::spawn(name, move |cancelled| {
                     let Some(action) = arte else {
                         let actor = Prepared::load(&shared, &appearance, &cancelled)?;
                         return Ok((actor, Preview::default()));
@@ -149,6 +148,7 @@ impl Member {
 // has its own checkpoint. Both submit the same scene display list.
 struct Visit<'a> {
     menu: &'a Menu,
+    viewport: Option<script::SceneSelection<'a>>,
     party: &'a Party,
     story: Option<Story<'a>>,
     tick: u32,
@@ -156,7 +156,7 @@ struct Visit<'a> {
 fn visit<'a>(session: Option<&'a Session>, battle: Option<&'a Owner>) -> Option<Visit<'a>> {
     let (menu, party, story, tick) = if let Some(owner) = battle {
         let (menu, party, tick) = owner.menu_editor()?;
-        (menu, party, session.map(|s| Story::Live(s.events())), tick)
+        (menu, party, session.map(|s| Story::Live(&s.events)), tick)
     } else {
         let menu = session?.menu()?;
         let progress = menu.checkpoint.as_ref()?.progress();
@@ -168,6 +168,7 @@ fn visit<'a>(session: Option<&'a Session>, battle: Option<&'a Owner>) -> Option<
         )
     };
     Some(Visit {
+        viewport: menu.script_frame().and_then(script::Frame::viewport),
         menu,
         party,
         story,
@@ -184,13 +185,6 @@ struct Viewport {
 }
 
 impl Viewport {
-    fn target(pixels: UVec2) -> Image {
-        let mut target =
-            Image::new_target_texture(pixels.x, pixels.y, TextureFormat::Bgra8Unorm, None);
-        target.sampler = ImageSampler::linear();
-        target
-    }
-
     fn projection(size: Vec2) -> Projection {
         Projection::Orthographic(OrthographicProjection {
             near: 1.,
@@ -201,52 +195,6 @@ impl Viewport {
             },
             ..OrthographicProjection::default_3d()
         })
-    }
-
-    fn create(
-        size: Vec2,
-        pixels: UVec2,
-        commands: &mut Commands,
-        images: &mut Assets<Image>,
-        meshes: &mut Assets<Mesh>,
-        composites: &mut Assets<Composite>,
-    ) -> Self {
-        let image = images.add(Self::target(pixels));
-        let camera = commands
-            .spawn((
-                Camera3d::default(),
-                Msaa::Off,
-                Camera {
-                    order: -11,
-                    clear_color: ClearColorConfig::Custom(Color::NONE),
-                    ..default()
-                },
-                Offscreen,
-                RenderLayers::layer(LAYER),
-                RenderTarget::Image(image.clone().into()),
-                Self::projection(size),
-                Transform::from_xyz(0., 0., 10_000.),
-            ))
-            .id();
-        let composite = composites.add(Composite {
-            image,
-            opacity: 1.,
-            ..default()
-        });
-        let quad = commands
-            .spawn((
-                Mesh2d(meshes.add(Rectangle::new(1., 1.))),
-                MeshMaterial2d(composite.clone()),
-                NoFrustumCulling,
-            ))
-            .id();
-        Self {
-            camera,
-            quad,
-            composite,
-            size,
-            pixels,
-        }
     }
 
     fn present(
@@ -265,7 +213,7 @@ impl Viewport {
             if transition.dissolve == 0 {
                 composite.previous = None;
             } else if composite.transition.dissolve == 0 && had_frame {
-                let next = images.add(Self::target(self.pixels));
+                let next = images.add(linear_target(self.pixels));
                 composite.previous = Some(std::mem::replace(&mut composite.image, next.clone()));
                 commands
                     .entity(self.camera)
@@ -276,12 +224,10 @@ impl Viewport {
         // Mutably borrowing an unchanged image would replace the GPU texture.
         let target = &composites.get(&self.composite).unwrap().image;
         if images.get(target).unwrap().size() != self.pixels {
-            let extent = bevy::render::render_resource::Extent3d {
-                width: self.pixels.x,
-                height: self.pixels.y,
-                depth_or_array_layers: 1,
-            };
-            images.get_mut(target).unwrap().resize(extent);
+            images
+                .get_mut(target)
+                .unwrap()
+                .resize(self.pixels.to_extents());
         }
     }
 }
@@ -293,7 +239,6 @@ fn placement(rect: [f32; 4], offset: Vec2, depth: f32) -> Transform {
         .with_scale(Vec3::new(width, height, 1.))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout(
     mut commands: Commands,
     mut viewer: ResMut<Viewer>,
@@ -301,12 +246,14 @@ fn layout(
     battle: Option<Res<Owner>>,
     prediction: Res<Prediction>,
     display: Res<crate::display::Display>,
-    mut images: ResMut<Assets<Image>>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut composites: ResMut<Assets<Composite>>,
+    mut targets: CompositeTargets,
 ) {
-    let menu = visit(live.as_deref(), battle.as_deref()).map(|view| view.menu);
-    let Some((menu, current)) = menu.and_then(|m| Some((m, m.script_frame()?.viewport()?))) else {
+    let Some(Visit {
+        menu,
+        viewport: Some(current),
+        ..
+    }) = visit(live.as_deref(), battle.as_deref())
+    else {
         if let Some(surface) = viewer.viewport.take() {
             commands.entity(surface.camera).try_despawn();
             commands.entity(surface.quad).try_despawn();
@@ -332,15 +279,12 @@ fn layout(
         }
         opacity -= fade / 255.;
     }
-    let (depth, layer) = if battle.is_some() {
-        (
-            battle_script_scene_depth as fn(bool, usize) -> f32,
-            crate::battle_view::LAYER,
-        )
+    let band = if battle.is_some() {
+        DepthBand::Battle
     } else {
-        (script_scene_depth as fn(bool, usize) -> f32, 0)
+        DepthBand::Field
     };
-    let depth = depth(current.panel, current.command);
+    let depth = band.scene_depth(current.panel, current.command);
     let transform = placement(current.scene.rect, offset, depth);
     let size = transform.scale.truncate();
     let resolution = display.0;
@@ -350,15 +294,32 @@ fn layout(
     .max(Vec2::ONE)
     .as_uvec2();
     let surface = viewer.viewport.get_or_insert_with(|| {
-        Viewport::create(
+        let camera = Camera {
+            order: -11,
+            clear_color: Color::NONE.into(),
+            ..default()
+        };
+        let (camera, quad, composite) = targets.spawn(
+            &mut commands,
+            pixels,
+            LAYER,
+            (
+                camera,
+                Viewport::projection(size),
+                Transform::from_xyz(0., 0., 10_000.),
+            ),
+            Vec2::ONE,
+            NoFrustumCulling,
+        );
+        Viewport {
+            camera,
+            quad,
+            composite,
             size,
             pixels,
-            &mut commands,
-            &mut images,
-            &mut meshes,
-            &mut composites,
-        )
+        }
     });
+    let composites = &mut targets.composites;
     surface.pixels = pixels;
     if composites.get(&surface.composite).unwrap().opacity != opacity {
         composites.get_mut(&surface.composite).unwrap().opacity = opacity;
@@ -372,7 +333,7 @@ fn layout(
     commands
         .entity(surface.quad)
         .insert_if_neq(transform)
-        .insert_if_neq(RenderLayers::layer(layer));
+        .insert_if_neq(band.layers());
 }
 
 // Match the overlay's two coordinate grids. Model units are uniform, retaining
@@ -557,9 +518,7 @@ fn publish(
     mut failures: Failures,
 ) {
     let view = visit(live.as_deref(), battle.as_deref());
-    let scene = view
-        .as_ref()
-        .and_then(|v| Some(v.menu.script_frame()?.viewport()?.scene));
+    let scene = view.as_ref().and_then(|v| Some(v.viewport.as_ref()?.scene));
     if let Some(surface) = &viewer.viewport {
         let visibility = if scene.is_some() {
             Visibility::Inherited
@@ -615,15 +574,14 @@ pub(super) fn ready(world: &World) -> Result<bool> {
         }
     }
     let draws = viewer.draws.0.lock().unwrap();
-    ensure!(draws.error.is_none(), "menu viewport: {:?}", draws.error);
-    Ok(draws.armed && draws.completed.load(Ordering::Acquire))
+    Ok(draws.ready("menu viewport")? && draws.armed)
 }
 
 pub(super) fn diagnostic(world: &World) -> Option<serde_json::Value> {
     let viewer = world.get_resource::<Viewer>()?;
     let surface = viewer.viewport.as_ref()?;
     let view = visit(world.get_resource(), world.get_resource())?;
-    let scene = view.menu.script_frame()?.viewport()?.scene;
+    let scene = view.viewport?.scene;
     let draws = viewer.draws.0.lock().unwrap();
     Some(serde_json::json!({
         "name": scene.name, "rect": scene.rect, "size": surface.size.to_array(),
@@ -652,7 +610,7 @@ mod tests {
     #[test]
     fn viewport_follows_the_sliding_panel_and_preserves_depth_order() {
         let rect = [23., 92., 590., 186.];
-        let depth = crate::field_ui::script_scene_depth(true, 4);
+        let depth = DepthBand::Field.scene_depth(true, 4);
         let transform = placement(rect, Vec2::new(-83.25, 0.), depth);
         let top_left = transform.transform_point(Vec3::new(-0.5, 0.5, 0.));
         let bottom_right = transform.transform_point(Vec3::new(0.5, -0.5, 0.));
@@ -661,8 +619,8 @@ mod tests {
         assert!((top_left.y - (240. - overlay[1])).abs() < 0.001);
         assert!((bottom_right.x - (overlay[2] - 83.25 - 320.)).abs() < 0.001);
         assert!((bottom_right.y - (240. - overlay[3])).abs() < 0.001);
-        assert!(top_left.z > crate::field_ui::script_scene_depth(true, 3));
-        assert!(top_left.z < crate::field_ui::script_scene_depth(true, 5));
+        assert!(top_left.z > DepthBand::Field.scene_depth(true, 3));
+        assert!(top_left.z < DepthBand::Field.scene_depth(true, 5));
         assert_eq!(transform.scale, placement(rect, Vec2::ZERO, depth).scale);
     }
 
@@ -699,7 +657,7 @@ mod tests {
         let mut world = World::new();
         let mut images = Assets::<Image>::default();
         let mut composites = Assets::<Composite>::default();
-        let before = images.add(Viewport::target(UVec2::splat(8)));
+        let before = images.add(linear_target(UVec2::splat(8)));
         let viewport = Viewport {
             camera: world.spawn_empty().id(),
             quad: Entity::PLACEHOLDER,

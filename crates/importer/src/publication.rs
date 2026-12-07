@@ -85,9 +85,8 @@ pub fn cook_library(
             let descriptor: Descriptor = target
                 .load(DESCRIPTOR)
                 .context("refusing to replace a non-library directory")?;
-            ensure!(
-                descriptor.game == GAME && descriptor.version <= VERSION,
-                "refusing to replace an unknown library"
+            requirements!("refusing to replace an unknown library" =>
+                descriptor.game == GAME, descriptor.version <= VERSION
             );
         }
         cook(stage)?;
@@ -117,24 +116,20 @@ pub fn update_library(
     let stage = work.path().join("new");
     fs::create_dir(&stage)?;
     let removed = cook(target, &stage)?;
-    let retired = crate::collections::group(&stage, Some(target), removed)?
-        .into_iter()
-        .map(|path| {
+    let retired = read_rows(
+        crate::collections::group(&stage, Some(target), removed)?,
+        |path| {
             library::validate_path(&path)?;
             let current = target.join(&path);
-            ensure!(
-                !current.try_exists()? || current.is_file(),
-                "expected file to retire at {path}"
+            requirements!("expected file to retire at {path}" =>
+                !current.try_exists()? || current.is_file()
             );
             Ok(PathBuf::from(path))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let mut generated = Vec::new();
-    output::inspect_files(&stage, &mut |file| generated.push(file.to_owned()))?;
-    for file in &mut generated {
-        let relative = file.strip_prefix(&stage)?;
+        },
+    )?;
+    let generated = stage.files()?;
+    for relative in &generated {
         output::asset_path(relative)?;
-        *file = relative.to_owned();
     }
     install(work, target, &generated, &retired, || {
         // A bank can shrink or repack. Only retire its former sources once
@@ -218,11 +213,19 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::authoring::{optional_document, read_document};
+    use resonance_content::field::document::Definition as Field;
+    use serde_json::{Value, json};
+
+    #[track_caller]
+    fn rejected(update: Result<()>, expected: &str) {
+        let error = update.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+    }
 
     #[test]
     fn full_cook_replaces_only_recognized_libraries_after_admission() -> Result<()> {
-        let source = tempfile::tempdir()?;
-        let library = tempfile::tempdir()?;
+        let (source, library) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let root = library.path();
         let previous = root.join("obsolete.ktx2");
         output::write(&previous, b"original")?;
@@ -230,9 +233,9 @@ mod tests {
         assert_eq!(fs::read(&previous)?, b"original");
         crate::descriptor::cook(root)?;
         let invalid = cook_library(source.path(), root, |stage| {
-            output::write(&stage.join(DESCRIPTOR), b"{}")
+            stage.save_bytes(DESCRIPTOR, b"{}")
         });
-        assert!(invalid.unwrap_err().to_string().contains("admit completed"));
+        rejected(invalid, "admit completed");
         assert_eq!(fs::read(&previous)?, b"original");
         cook_library(source.path(), root, crate::descriptor::cook)?;
         Library::open(root, &[])?;
@@ -242,51 +245,42 @@ mod tests {
 
     #[test]
     fn update_retires_optional_owners_only_after_success() -> Result<()> {
-        let source = tempfile::tempdir()?;
-        let library = tempfile::tempdir()?;
+        let (source, library) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let root = library.path();
         let collision = "fields/example/collision.glb";
         let script = "fields/example/scenario.sym";
         let definition = "fields/example/field.jsonc";
         cook_library(source.path(), root, |root| {
             crate::descriptor::cook(root)?;
-            output::write(&root.join(script), b"// original")?;
-            output::write(&root.join(collision), b"mesh")?;
-            output::json(
-                &root.join("fields/example/scene.jsonc"),
-                &serde_json::json!({"parts": [], "settings": "fields/settings.jsonc"}),
+            root.save_bytes(script, b"// original")?;
+            root.save_bytes(collision, b"mesh")?;
+            root.save(
+                "fields/example/scene.jsonc",
+                &json!({"parts": [], "settings": "fields/settings.jsonc"}),
             )?;
-            output::json(
-                &root.join("fields/example/actors.jsonc"),
-                &serde_json::json!({}),
-            )?;
-            output::json(
-                &root.join(definition),
-                &serde_json::json!({
+            root.save("fields/example/actors.jsonc", &json!({}))?;
+            root.save(
+                definition,
+                &json!({
                     "script": script, "collision": collision,
                     "scene": "fields/example/scene.jsonc", "actors": "fields/example/actors.jsonc",
                 }),
             )
         })?;
         let failed = update_library(source.path(), root, |_, stage| {
-            output::write(&stage.join(script), b"broken")?;
+            stage.save_bytes(script, b"broken")?;
             anyhow::bail!("conversion failed")
         });
-        assert!(
-            failed
-                .unwrap_err()
-                .to_string()
-                .contains("conversion failed")
-        );
+        rejected(failed, "conversion failed");
         let invalid = update_library(source.path(), root, |_, stage| {
-            output::write(&stage.join(definition), b"{}")?;
-            output::write(&stage.join(script), b"// invalid")?;
+            stage.save_bytes(definition, b"{}")?;
+            stage.save_bytes(script, b"// invalid")?;
             Ok(vec![collision.into()])
         });
-        assert!(invalid.unwrap_err().to_string().contains("admit updated"));
+        rejected(invalid, "admit updated");
         // The metadata can still be valid on its own while the field loses its mesh.
         let dangling = update_library(source.path(), root, |_, stage| {
-            output::write(&stage.join(script), b"// missing mesh")?;
+            stage.save_bytes(script, b"// missing mesh")?;
             Ok(vec![collision.into()])
         });
         let error = dangling.unwrap_err();
@@ -294,17 +288,14 @@ mod tests {
         assert_eq!(fs::read(root.join(script))?, b"// original");
         assert_eq!(fs::read(root.join(collision))?, b"mesh");
         update_library(source.path(), root, |inputs, stage| {
-            let mut field: resonance_content::field::document::Definition =
-                crate::authoring::read_json(inputs, definition)?;
+            let mut field: Field = inputs.load(definition)?;
             field.collision = None;
-            output::json(&stage.join(definition), &field)?;
-            output::write(&stage.join(script), b"// new")?;
+            stage.save(definition, &field)?;
+            stage.save_bytes(script, b"// new")?;
             Ok(vec![collision.into()])
         })?;
-        let field: resonance_content::field::document::Definition =
-            crate::authoring::read_json(root, definition)?;
-        assert!(field.collision.is_none());
-        assert_eq!(field.scene, "fields/example/scene.jsonc");
+        let field: Field = root.load(definition)?;
+        observe!(field.collision.is_none(), field.scene => "fields/example/scene.jsonc");
         assert_eq!(fs::read(root.join(script))?, b"// new");
         assert!(!root.join(collision).exists());
         Ok(())
@@ -312,11 +303,7 @@ mod tests {
 
     #[test]
     fn focused_cook_preserves_other_members_and_rolls_back_invalid_collections() -> Result<()> {
-        use crate::authoring::read_json;
-        use serde_json::{Value, json};
-
-        let source = tempfile::tempdir()?;
-        let library = tempfile::tempdir()?;
+        let (source, library) = (tempfile::tempdir()?, tempfile::tempdir()?);
         let root = library.path();
         let item = |name| format!("items/{name}/item.jsonc");
         let french = |name| format!("localization/french/{}", item(name));
@@ -325,13 +312,13 @@ mod tests {
         cook_library(source.path(), root, |stage| {
             crate::descriptor::cook(stage)?;
             for name in ["apple", "pear", "orange"] {
-                output::json(
-                    &stage.join(item(name)),
+                stage.save(
+                    item(name),
                     &json!({
                         "category":"gel","price":100,"text":{"name":name}
                     }),
                 )?;
-                output::json(&stage.join(french(name)), &json!({"/text/name": name}))?;
+                stage.save(french(name), &json!({"/text/name": name}))?;
             }
             Ok(())
         })?;
@@ -339,7 +326,7 @@ mod tests {
         let original = fs::read(&collection)?;
         let localized = fs::read(&translations)?;
         let invalid = update_library(source.path(), root, |_, stage| {
-            output::json(&stage.join(item("apple")), &json!({}))?;
+            stage.save(item("apple"), &json!({}))?;
             Ok(vec![french("pear")])
         });
         assert!(invalid.is_err());
@@ -347,19 +334,18 @@ mod tests {
         assert_eq!(fs::read(&translations)?, localized);
 
         update_library(source.path(), root, |inputs, stage| {
-            let mut apple: Value = read_json(inputs, &item("apple"))?;
+            let mut apple: Value = inputs.load(&item("apple"))?;
             apple["price"] = 200.into();
-            output::json(&stage.join(item("apple")), &apple)?;
+            stage.save(item("apple"), &apple)?;
             Ok(vec![french("apple"), french("pear"), item("pear")])
         })?;
-        assert_eq!(read_json::<Value>(root, &item("apple"))?["price"], 200);
-        assert_eq!(read_json::<Value>(root, &item("orange"))?["price"], 100);
-        assert_eq!(
-            read_json::<Value>(root, &french("orange"))?["/text/name"],
-            "orange"
+        observe!(
+            root.load::<Value>(&item("apple"))?["price"] => 200,
+            root.load::<Value>(&item("orange"))?["price"] => 100,
+            root.load::<Value>(&french("orange"))?["/text/name"] => "orange",
+            optional_document(root, &french("apple"))?.is_none(),
+            optional_document(root, &item("pear"))?.is_none(),
         );
-        assert!(crate::authoring::optional_document(root, &french("apple"))?.is_none());
-        assert!(crate::authoring::optional_document(root, &item("pear"))?.is_none());
         update_library(source.path(), root, |_, _| Ok(vec![french("orange")]))?;
         assert!(!translations.exists());
         Ok(())
@@ -369,8 +355,8 @@ mod tests {
     fn focused_cook_replaces_a_media_bank_and_keeps_its_neighbours() -> Result<()> {
         use crate::media;
         use resonance_content::media::{Binding, Selector};
-        let source = tempfile::tempdir()?;
-        let root = tempfile::tempdir()?;
+        let (source, library) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = library.path();
         let poses = "battle/party/lloyd/default/motions";
         let victory = "battle/party/lloyd/default/victory";
         let shared = "_packed/lloyd.glb";
@@ -384,60 +370,49 @@ mod tests {
             };
             (name.to_owned(), entry)
         };
-        cook_library(source.path(), root.path(), |stage| {
+        cook_library(source.path(), root, |stage| {
             crate::descriptor::cook(stage)?;
             for file in [shared, obsolete, localized, unrelated] {
-                output::write(&stage.join(file), b"bank")?;
+                stage.save_bytes(file, b"bank")?;
             }
-            media::write(
-                stage,
-                poses,
-                &[
-                    clip("idle", shared),
-                    clip("run", obsolete),
-                    clip("jump", localized),
-                ]
-                .into(),
-            )?;
+            let initial = [
+                clip("idle", shared),
+                clip("run", obsolete),
+                clip("jump", localized),
+            ];
+            media::write(stage, poses, &initial.into())?;
             media::write(stage, victory, &[clip("cheer", shared)].into())?;
             assert_eq!(media::read_bank(stage, poses)?.len(), 3);
             Ok(())
         })?;
-        assert!(
-            root.path()
-                .join("battle/party/lloyd.collection.jsonc")
-                .is_file()
-        );
+        assert!(root.join("battle/party/lloyd.collection.jsonc").is_file());
         // A separate collection in an inactive language also shares a GLB.
         let french = format!("localization/french/{victory}#cheer");
-        output::json(
-            &root.path().join("french.collection.jsonc"),
-            &serde_json::json!({french: {"source": localized, "clip": "jump"}}),
+        root.save(
+            "french.collection.jsonc",
+            &json!({french: {"source": localized, "clip": "jump"}}),
         )?;
         let idle = "_packed/idle.glb";
-        let expected = std::collections::BTreeMap::from([clip("idle", idle)]);
-        let failed = update_library(source.path(), root.path(), |_, stage| {
+        let expected = BTreeMap::from([clip("idle", idle)]);
+        let failed = update_library(source.path(), root, |_, stage| {
             media::write(stage, poses, &expected)?;
             Ok(vec![])
         });
-        assert!(failed.unwrap_err().to_string().contains("admit updated"));
-        assert_eq!(fs::read(root.path().join(obsolete))?, b"bank");
-        update_library(source.path(), root.path(), |inputs, stage| {
+        rejected(failed, "admit updated");
+        assert_eq!(fs::read(root.join(obsolete))?, b"bank");
+        update_library(source.path(), root, |inputs, stage| {
             assert_eq!(media::read_bank(inputs, poses)?.len(), 3);
-            output::write(&stage.join(idle), b"repacked")?;
+            stage.save_bytes(idle, b"repacked")?;
             media::write(stage, poses, &expected)?;
             Ok(vec![])
         })?;
-        assert!(media::read(root.path(), &format!("{poses}#run")).is_err());
-        assert!(!root.path().join(obsolete).exists());
+        assert!(media::read(root, &format!("{poses}#run")).is_err());
+        assert!(!root.join(obsolete).exists());
         for file in [localized, unrelated] {
-            assert_eq!(fs::read(root.path().join(file))?, b"bank");
+            assert_eq!(fs::read(root.join(file))?, b"bank");
         }
-        assert_eq!(media::read_bank(root.path(), poses)?, expected);
-        assert_eq!(
-            crate::authoring::read_document(root.path(), &format!("{victory}#cheer"))?,
-            b"bank"
-        );
+        assert_eq!(media::read_bank(root, poses)?, expected);
+        assert_eq!(read_document(root, &format!("{victory}#cheer"))?, b"bank");
         Ok(())
     }
 }

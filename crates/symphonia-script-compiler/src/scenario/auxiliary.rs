@@ -41,14 +41,13 @@ fn append_text(parts: &mut Vec<String>, text: &[u8], encoding: message::TextEnco
 }
 
 pub(super) fn prepare(
-    bytes: &[u8],
-    auxiliary: usize,
     analysis: &Analysis,
-    labels: &BTreeMap<usize, String>,
+    labels: &super::Labels,
     data: &Data,
     source: (&Definitions, Context),
 ) -> Checked<Plan> {
-    let Some(region) = bytes.get(auxiliary..) else {
+    let auxiliary = analysis.header.auxiliary_offset();
+    let Some(region) = analysis.data.get(auxiliary..).filter(|_| auxiliary != 0) else {
         return Ok(Plan::default());
     };
     render(region, auxiliary, analysis.text_encoding, source, |end| {
@@ -164,12 +163,7 @@ fn render(
             .extend(expression.identities.iter().map(|id| MessageIdentityUse {
                 byte_offset: start + 1 + id.pc as usize * 2,
                 control: range.opcode,
-                native: id.native.clone(),
-                parameter: id.parameter.clone(),
-                domain: id.domain.clone(),
-                value: id.value,
-                symbolic: id.symbolic,
-                partial_mask: id.partial_mask,
+                identity: id.clone(),
             }));
     }
     plan.count = table.offsets.len();

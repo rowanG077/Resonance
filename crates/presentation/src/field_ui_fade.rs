@@ -79,11 +79,14 @@ mod tests {
         for (tick, alpha) in [(20440, 242_u8), (20441, 229), (20442, 216)] {
             world.tick = tick;
             let drawn = batch(&world, resolution, None);
-            assert_eq!(drawn.colors, vec![[0., 0., 0., f32::from(alpha) / 255.]; 4]);
+            assert_eq!(
+                drawn.only().colors,
+                [[0., 0., 0., f32::from(alpha) / 255.]; 4]
+            );
             // The circle's additive passes have already saturated in the scene
             // target. Applying this layer preserves neutral saturated white.
             let completed = [1.5_f32, 1.5, 3.];
-            let composed = completed.map(|v| v.min(1.) * (1. - drawn.colors[0][3]));
+            let composed = completed.map(|v| v.min(1.) * (1. - drawn.only().colors[0][3]));
             assert_eq!(composed, [1. - f32::from(alpha) / 255.; 3]);
         }
         world.tick = 20482;
@@ -93,17 +96,17 @@ mod tests {
         world.fade.as_mut().unwrap().white = true;
         world.tick = 20441;
         assert_eq!(
-            batch(&world, resolution, None).colors,
-            vec![[1., 1., 1., 229. / 255.]; 4]
+            batch(&world, resolution, None).only().colors,
+            [[1., 1., 1., 229. / 255.]; 4]
         );
         for (from, to) in [(&world, &transparent), (&transparent, &world)] {
             let draw = batch(from, resolution, Some((to, 0.5)));
-            assert_eq!(draw.colors, [[1., 1., 1., 229. / 510.]; 4]);
+            assert_eq!(draw.only().colors, [[1., 1., 1., 229. / 510.]; 4]);
         }
         world.fade = None;
         assert_eq!(
-            batch(&world, resolution, None).colors,
-            vec![[0., 0., 0., 1.]; 4]
+            batch(&world, resolution, None).only().colors,
+            [[0., 0., 0., 1.]; 4]
         );
         // Existing UI ownership: scene overlays precede the fade; dialogue follows.
         assert!((3.01..10.).contains(&DEPTH));

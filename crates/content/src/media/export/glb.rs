@@ -55,9 +55,8 @@ pub(crate) fn clip(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
             .and_then(|b| b.get(..len))
             .context("invalid animation buffer view")?;
         align4(&mut data);
-        ensure!(
-            data.len() + len <= crate::preparation::ASSET_LIMIT,
-            "animation data exceeds export limit"
+        requirements!("animation data exceeds export limit" =>
+            data.len() + len <= crate::preparation::ASSET_LIMIT
         );
         view["byteOffset"] = data.len().into();
         data.extend_from_slice(input);

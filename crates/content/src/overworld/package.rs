@@ -1,14 +1,15 @@
 //! Assembled world resources. Original archives and relocations stay in the importer.
 use super::*;
 use crate::{ScenePart, field::CollisionGroup};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Package {
     pub script: String,
-    pub movement: MovementParameters,
-    pub encounters: EncounterTables,
-    pub landmarks: Landmarks,
+    /// Read-only gameplay tables are shared with each bound world and its travel state.
+    pub movement: Arc<MovementParameters>,
+    pub encounters: Arc<EncounterTables>,
+    pub landmarks: Arc<Landmarks>,
     /// Row-major terrain, both variants prepared even before their story trigger.
     pub worlds: [Vec<TerrainTile>; 2],
     pub visuals: Visuals,
@@ -62,32 +63,35 @@ impl Cinematic {
     pub fn validate(&self, contains: impl Fn(&str) -> bool + Copy) -> Result<()> {
         self.presentation.validate(&self.actors)?;
         self.camera.validate()?;
-        ensure!(
-            self.camera.duration_frames() > 0. && self.camera.duration_frames() <= 18000.,
-            "invalid world cinematic duration"
-        );
-        ensure!(!self.actors.is_empty(), "empty world cinematic actors");
+        requirements! {
+            "invalid world cinematic duration" =>
+                self.camera.duration_frames() > 0., self.camera.duration_frames() <= 18000.;
+            "empty world cinematic actors" => !self.actors.is_empty();
+        }
         for (&index, parts) in &self.actors {
-            ensure!(
-                (1..=9).contains(&index) && !parts.is_empty(),
-                "invalid cinematic actor slot"
+            requirements!("invalid cinematic actor slot" =>
+                (1..=9).contains(&index), !parts.is_empty()
             );
             for part in parts {
                 part.validate(contains)?;
             }
         }
-        ensure!(
-            self.dialogue.windows(2).all(|p| p[0].tick < p[1].tick),
-            "unordered cinematic dialogue"
+        CinematicDialogue::validate_all(&self.dialogue, self.camera.duration_frames() * 2.)
+    }
+}
+
+impl CinematicDialogue {
+    /// Document admission uses the longest possible movie. After capture
+    /// the camera supplies the exact final tick.
+    pub(super) fn validate_all(dialogue: &[Self], last: f32) -> Result<()> {
+        requirements!("unordered cinematic dialogue" =>
+            dialogue.windows(2).all(|p| p[0].tick < p[1].tick)
         );
-        for line in &self.dialogue {
-            ensure!(
-                line.tick > 0
-                    && line.tick as f32 <= self.camera.duration_frames() * 2.
-                    && (1..=255).contains(&line.duration)
-                    && !line.text.is_empty()
-                    && line.text.len() <= 512,
-                "invalid cinematic dialogue"
+        for line in dialogue {
+            requirements!("invalid cinematic dialogue" =>
+                line.tick > 0, line.tick as f32 <= last,
+                (1..=255).contains(&line.duration),
+                !line.text.is_empty(), line.text.len() <= 512
             );
         }
         Ok(())
@@ -127,25 +131,19 @@ impl Package {
             .flatten()
             .filter_map(|l| l.flight_floor)
         {
-            ensure!(
-                floor.height + self.movement.flight_clearance <= self.movement.maximum_altitude,
-                "landmark flight floor exceeds the maximum altitude"
+            requirements!("landmark flight floor exceeds the maximum altitude" =>
+                floor.height + self.movement.flight_clearance <= self.movement.maximum_altitude
             );
         }
         for world in &self.worlds {
-            ensure!(
-                world.len() == TILE_COLUMNS * TILE_ROWS,
-                "incomplete world terrain"
-            );
+            requirements!("incomplete world terrain" => world.len() == TILE_COLUMNS * TILE_ROWS);
             for (index, tile) in world.iter().enumerate() {
-                ensure!(
-                    TileCoordinate::new(tile.column, tile.row)?.index() == index,
-                    "unordered world terrain"
+                requirements!("unordered world terrain" =>
+                    TileCoordinate::new(tile.column, tile.row)?.index() == index
                 );
                 for variant in std::iter::once(&tile.base).chain(&tile.alternate) {
-                    ensure!(
-                        !variant.ground.is_empty() && !variant.parts.is_empty(),
-                        "empty world terrain"
+                    requirements!("empty world terrain" =>
+                        !variant.ground.is_empty(), !variant.parts.is_empty()
                     );
                     for group in &variant.ground {
                         group.validate()?;
@@ -157,12 +155,11 @@ impl Package {
                 }
             }
         }
-        ensure!(
+        requirements!("world sky models are missing" =>
             self.visuals
                 .skies
                 .iter()
-                .all(|key| self.visuals.models.contains_key(key)),
-            "world sky models are missing"
+                .all(|key| self.visuals.models.contains_key(key))
         );
         for path in &self.visuals.dust {
             crate::validate_asset_path(path)?;

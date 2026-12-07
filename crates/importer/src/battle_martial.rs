@@ -1,6 +1,5 @@
 //! Read Steam martial action members and bind the party techniques that select them.
 use crate::{
-    audio_effects,
     battle_party_native::{HitRules, Streams},
     prelude::*,
     techniques,
@@ -8,8 +7,7 @@ use crate::{
 use resonance_content::{
     action::{Execution, TechniqueTrack, WeaponModel},
     arte::elemental,
-    battle_action::ActionHit,
-    battle_martial::{Attack, HammerPattern, LandingKind, Presentation},
+    battle_martial::{Attack, LandingKind, Presentation},
     battle_normal::Event,
     battle_voice::Sound,
 };
@@ -114,7 +112,9 @@ pub(crate) fn publish(
             .insert(0, (0, Presentation::Notice { text, duration: 90 }));
         alternates.insert(choice.alternate, attack);
     }
-    if let Some(LandingKind::Dive { airborne, .. }) = track.landing.map(|landing| landing.kind) {
+    if let Some(LandingKind::Dive { airborne, .. }) =
+        track.callbacks.landing.map(|landing| landing.kind)
+    {
         alternates.insert(airborne, alternate(airborne)?);
     }
     let weapon_model = match id {
@@ -142,7 +142,7 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
     let input = actions::Recipes {
         elemental: &variants,
         projectiles: package.data(7, "missing projectiles")?,
-        image,
+        source,
         reset_scale: image.double_as_float(0x882b38)?,
     };
     let mut prepared = BTreeMap::new();
@@ -160,10 +160,6 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
             continue;
         }
         let streams = Streams::read(bytes, true).with_context(|| format!("martial action {id}"))?;
-        let tracks = actions::Tracks {
-            member: id,
-            streams,
-        };
         let technique = if STEAM_ACTIONS.contains(&id) {
             None
         } else {
@@ -173,24 +169,30 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
                 .map(TechniqueId::try_from)
                 .transpose()?
         };
+        let tracks = actions::Tracks {
+            member: id,
+            streams,
+            technique,
+            recipes: &input,
+        };
         for (variant, row) in tracks.streams.variants.iter().enumerate() {
             if half(row, 0)? == 0 {
                 continue;
             }
-            let mut attack = actions::prepare(technique, variant, &tracks, &input)
+            let (attack, alternate) = tracks
+                .prepare(variant)
                 .with_context(|| format!("martial action {id} variant {variant}"))?;
-            crate::battle_callbacks::attach(source, id, bytes, input.projectiles, &mut attack)
-                .with_context(|| format!("martial callbacks {id} variant {variant}"))?;
             let binding = Binding::new(id, variant.try_into()?);
-            if id == MartialActionId::FierceDemonFang.raw() {
-                let alternate = actions::grave_blade(&mut attack, variant, &tracks, &input)?;
-                let grave = Binding {
-                    elemental: true,
-                    ..binding
-                };
-                prepared.insert(grave, bind_sounds(alternate)?);
+            if let Some(alternate) = alternate {
+                prepared.insert(
+                    Binding {
+                        elemental: true,
+                        ..binding
+                    },
+                    alternate,
+                );
             }
-            prepared.insert(binding, bind_sounds(attack)?);
+            prepared.insert(binding, attack);
         }
     }
     let selectors =
@@ -201,9 +203,7 @@ pub(crate) fn read(source: &Source) -> Result<Catalogue> {
     for list in techniques::learning_lists(image)? {
         let (owner, rows) = list?;
         for &native in rows {
-            let member = *selectors
-                .get(&u16::from(native))
-                .context("missing martial selector")?;
+            let member = *lookup!(selectors[&u16::from(native)] => "missing martial selector")?;
             // Some unused prototypes occur in the learning lists but have
             // no action data. Never suppress errors on a populated track.
             if member >= FIRST_SPELL_ACTION || directory.member(usize::from(member))?.is_none() {
@@ -250,10 +250,7 @@ pub(crate) fn enemy_rules<'a>(
     let bytes = directory.data(usize::from(member), "missing physical enemy arte")?;
     let tracks = Streams::read(bytes, true)?;
     let variant = usize::from(Binding::enemy(member).variant);
-    let row = tracks
-        .variants
-        .get(variant)
-        .context("missing physical enemy variant")?;
+    let row = lookup!(tracks.variants[variant] => "missing physical enemy variant")?;
     let recovery = u8::try_from(half(row, 2)?)?;
     Ok((tracks.rules, recovery))
 }
@@ -273,63 +270,4 @@ pub(crate) fn opening_blends(events: &[(u16, Event)]) -> impl Iterator<Item = u1
         Event::Pose(pose) if *at == 0 => Some(u16::from(pose.blend)),
         _ => None,
     })
-}
-
-fn hit_sound(hit: &mut ActionHit) -> Result<()> {
-    hit.sound = hit.sound.map(audio_effects::id).transpose()?;
-    Ok(())
-}
-
-pub(crate) fn track_sounds(events: &mut [(u16, Event)]) -> Result<()> {
-    for (_, event) in events {
-        match event {
-            Event::Sound { cue: sound, .. } => {
-                *sound = audio_effects::id(*sound)?;
-            }
-            Event::Contact(contact) => hit_sound(&mut contact.hit)?,
-            Event::Throw { hit, .. } => hit_sound(hit)?,
-            Event::EmitProjectile { hit, feedback, .. } => {
-                hit_sound(hit)?;
-                audio_effects::map_projectile_feedback(feedback)?;
-            }
-            Event::Projectile { hit, feedback, .. } => {
-                if let Some(hit) = hit {
-                    hit_sound(hit)?;
-                }
-                audio_effects::map_projectile_feedback(feedback)?;
-            }
-            _ => (),
-        }
-    }
-    Ok(())
-}
-
-fn bind_sounds(mut attack: Attack) -> Result<Attack> {
-    track_sounds(&mut attack.events)?;
-    for hit in attack.callback_hits.values_mut() {
-        hit_sound(hit)?;
-    }
-    for pulse in &mut attack.shockwaves {
-        hit_sound(&mut pulse.hit)?;
-    }
-    if let Some(burst) = &mut attack.contact_burst {
-        hit_sound(&mut burst.hit)?;
-    }
-    if let Some(hammer) = &mut attack.hammer {
-        hammer.impact_sound = audio_effects::id(hammer.impact_sound)?;
-        hit_sound(&mut hammer.fallback.hit)?;
-        for variant in &mut hammer.variants {
-            hit_sound(&mut variant.projectile.hit)?;
-        }
-        if let HammerPattern::Ring { opening_hit, .. } = &mut hammer.pattern {
-            hit_sound(opening_hit)?;
-        }
-    }
-    if let Some(steal) = &mut attack.steal {
-        track_sounds(&mut steal.success_events)?;
-        if let Some(bonus) = &mut steal.bonus {
-            hit_sound(&mut bonus.hit)?;
-        }
-    }
-    Ok(attack)
 }

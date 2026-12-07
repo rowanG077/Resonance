@@ -1,5 +1,5 @@
 //! Ordered, editable startup logos. Timing uses presentation updates.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 #[symphonia_script::asset(Default, PartialEq)]
 #[serde(transparent)]
@@ -24,18 +24,14 @@ impl Sequence {
         let mut total = 0u32;
         for logo in &self.0 {
             crate::library::validate_path(&logo.image)?;
-            ensure!(
-                logo.size.iter().all(|v| (1..=4096).contains(v)),
-                "invalid startup logo size"
-            );
-            ensure!(
-                logo.fade_ticks > 0 && logo.fade_out_at > logo.fade_ticks,
-                "startup fade_out_at must follow a positive fade_ticks interval"
-            );
+            requirements! {
+                "invalid startup logo size" => logo.size.iter().all(|v| (1..=4096).contains(v));
+                "startup fade_out_at must follow a positive fade_ticks interval" =>
+                    logo.fade_ticks > 0, logo.fade_out_at > logo.fade_ticks;
+            }
             if let Some(skip) = logo.skip_after {
-                ensure!(
-                    skip > logo.fade_ticks && skip <= logo.fade_out_at,
-                    "startup skip_after must follow fade-in and precede fade-out"
+                requirements!("startup skip_after must follow fade-in and precede fade-out" =>
+                    skip > logo.fade_ticks, skip <= logo.fade_out_at
                 );
             }
             total = total

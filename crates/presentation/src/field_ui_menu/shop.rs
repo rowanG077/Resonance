@@ -8,9 +8,9 @@ fn shop_paint_tracks_the_basket_member_preview_and_sell_tabs() -> Result<()> {
         input::Button::{self, *},
         menu::Target,
     };
-    use std::sync::Arc;
     use symphonia_constants::InventoryTab;
 
+    use test_support::walk;
     let mut fixture = test_support::Fixture::load()?;
     // Put the first member's weapon at the head of the merchant's stock so
     // real controller input exercises both the marker and stat comparison.
@@ -18,7 +18,7 @@ fn shop_paint_tracks_the_basket_member_preview_and_sell_tabs() -> Result<()> {
     let weapon = fixture.party.members[0].equipment[0]
         .clone()
         .context("missing weapon")?;
-    let data = Arc::make_mut(&mut fixture.data);
+    let data = fixture.rules_mut();
     let shop = data.world_map.shops.get_mut(&id).unwrap();
     shop.stock.insert(weapon, i32::MIN);
     // The second row exceeds the VM's signed range, even with a discount.
@@ -28,66 +28,52 @@ fn shop_paint_tracks_the_basket_member_preview_and_sell_tabs() -> Result<()> {
     let art = fixture.stage()?.art;
     let mut field = script_external::service(&fixture, Target::Shop(id))?;
     let paint = |field: &mut FieldSession, keys: &[Button], wait, anchor| -> Result<DrawBatches> {
-        for input in test_support::inputs(keys, wait) {
-            field.step(input)?;
-        }
+        walk(field, keys, wait)?;
         let batches = art.field_draw(field, 0)?;
-        let scripts = field.shop.as_ref().unwrap().scripts.as_ref().unwrap();
+        let scripts = field.service.as_ref().unwrap().scripts().unwrap();
         let fade = scripts
             .frame()
             .unwrap()
             .value("menu::shop_state::view.fade")
             .unwrap();
-        let mut expected = fixture.drawing(0);
-        expected.plane = 4;
-        expected.cursor_trail(anchor, 255 - u8::try_from(fade)?);
-        for (key, batch) in expected.batches {
-            assert!(batches.get(&key) == Some(&batch), "cursor at {anchor:?}");
-        }
+        let opacity = 255 - u8::try_from(fade)?;
+        fixture.expect_layers(&batches, 0, 4, |draw| draw.cursor_trail(anchor, opacity));
         Ok(batches)
     };
 
     // The merchant event has already advanced the slide once.
     paint(&mut field, &[], 0, [-294., 72.])?;
-    for input in test_support::inputs(&[], 9) {
-        field.step(input)?;
-    }
+    walk(&mut field, &[], 9)?;
     // The suspended shop must not override Equip's selected wearer.
-    let mut equip = field.fork_for_prediction(&mut Default::default());
-    for input in test_support::inputs(&[Right, Right, Accept], 24) {
-        equip.step(input)?;
-    }
+    let mut equip = resonance_events::Fork::fork(&field, &mut Default::default());
+    walk(&mut equip, &[Right, Right, Accept], 24)?;
     equip.step(test_support::tap(NextPage))?;
     assert_eq!(equip.menu.as_ref().unwrap().character, 1);
     let from_shop = art.field_draw(&equip, 0)?;
-    equip.shop.take().unwrap();
+    equip.service.take().unwrap();
     assert!(from_shop == art.field_draw(&equip, 0)?);
     // The merchant owns this return. Never mount or run a mod's Main.
     let child = equip.menu.as_mut().unwrap();
-    for input in test_support::inputs(&[Cancel, Cancel], 24) {
-        child.step(input);
-    }
-    assert!(child.take_failure().is_none());
+    test_support::press(child, &[Cancel, Cancel], 24)?;
     assert!(child.closed && child.page() == Page::Equip);
 
     let text = (1, DrawRole::Text, FONT);
     let detail = paint(&mut field, &[Accept, Right], 15, [32., 96.])?;
     let mut expected = fixture.drawing(0);
     expected.text("4,294,967,295", [0.; 2], 14., 9)?;
-    let price = &expected.batches[&text].uv;
+    let price = expected.batches[&text].uv();
     assert!(
         detail[&text]
-            .uv
+            .uv()
             .windows(price.len())
             .any(|uv| uv == price.as_slice())
     );
     let stats = paint(&mut field, &[Start], 0, [32., 96.])?;
     assert!(detail[&text] != stats[&text]);
     let scrolling = paint(&mut field, &[Down; 7], 0, [32., 264.])?;
-    assert!(!scrolling[&text].clipped_bounds.is_empty());
-    for input in test_support::inputs(&[], 4).chain(test_support::inputs(&[Up; 7], 4)) {
-        field.step(input)?;
-    }
+    assert!(scrolling[&text].iter().any(|q| q.source.is_some()));
+    walk(&mut field, &[], 4)?;
+    walk(&mut field, &[Up; 7], 4)?;
     for (keys, anchor) in [
         (&[Menu][..], [436., 110.]),
         (&[Accept], [500., 68.]),
@@ -96,9 +82,8 @@ fn shop_paint_tracks_the_basket_member_preview_and_sell_tabs() -> Result<()> {
     ] {
         let batches = paint(&mut field, keys, 0, anchor)?;
         assert!(
-            batches
-                .keys()
-                .any(|&(plane, role, _)| plane == 1 && role == DrawRole::Cursor)
+            test_support::cursor(&batches, 1).is_some(),
+            "missing shop cursor at {anchor:?}"
         );
     }
     let categories = paint(
@@ -111,38 +96,31 @@ fn shop_paint_tracks_the_basket_member_preview_and_sell_tabs() -> Result<()> {
     assert!(categories[&text] != empty[&text]);
 
     // A known recipe replaces the portraits when the selected item is food.
-    let (recipe, food) = fixture
-        .data
+    let data = fixture.rules();
+    let (recipe, food) = data
         .cooking
         .recipes
         .iter()
         .find_map(|(key, recipe)| {
-            recipe
-                .required
-                .iter()
-                .find_map(|ingredient| match ingredient {
-                    Ingredient::Item(id)
-                        if fixture.data.items[id].price > 0
-                            && fixture.data.items[id].category.inventory_tab()
-                                == Some(InventoryTab::Food) =>
-                    {
-                        Some((key, id))
-                    }
-                    _ => None,
-                })
+            recipe.required.iter().find_map(|ingredient| {
+                let Ingredient::Item(id) = ingredient else {
+                    return None;
+                };
+                let item = &data.items[id];
+                (item.price > 0 && item.category.inventory_tab() == Some(InventoryTab::Food))
+                    .then_some((key, id))
+            })
         })
         .context("missing food recipe")?;
     let party = field.events.world.party.as_mut().unwrap();
     party.items.insert(food.clone(), 1);
-    for key in [Cancel, Left, Left, Left, Accept] {
-        field.step(test_support::tap(key))?;
-    }
+    walk(&mut field, &[Cancel, Left, Left, Left, Accept], 0)?;
     let party = field.events.world.party.as_mut().unwrap();
     party.cooking.known.clear();
     let unknown = paint(&mut field, &[], 0, [32., 96.])?;
     let party = field.events.world.party.as_mut().unwrap();
     party.cooking.known.insert(recipe.clone());
     let known = paint(&mut field, &[], 0, [32., 96.])?;
-    assert!(known[&text].positions.len() > unknown[&text].positions.len());
+    assert!(known[&text].len() > unknown[&text].len());
     Ok(())
 }

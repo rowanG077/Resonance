@@ -7,7 +7,6 @@ use crate::{
 };
 use bevy::math::Affine3A;
 use resonance_content::ScenePart;
-use std::sync::Arc;
 
 /// Exact joints retain articulated props (notably Genis's ball). Other joints
 /// follow the corresponding body/outline draw, including independent effects.
@@ -70,103 +69,90 @@ fn draw_bone(source: &ScenePart, outline: bool) -> u16 {
         .unwrap_or_else(|| if outline { draw_bone(source, false) } else { 0 })
 }
 
-fn mesh_hidden(
+/// Skinned meshes can live beside the skeleton, outside indexed joints.
+/// Resolve visibility against the prop once, independently of skinning.
+fn material_bones(
     source: &ScenePart,
     target: &ScenePart,
-    material: usize,
     mapping: &[u16],
-    hidden: &BTreeSet<u16>,
     additive: bool,
-) -> bool {
-    let nodes = &target.material_nodes[material];
-    if nodes.is_empty() {
-        // Skinned meshes may live beside the skeleton, outside indexed joints.
-        let outline =
-            target.outline_color.is_some() || (!additive && target.materials[material].blend);
-        hidden.contains(&draw_bone(source, outline))
-    } else {
-        nodes
-            .iter()
-            .any(|&node| hidden.contains(&mapping[usize::from(node)]))
-    }
+) -> Vec<Vec<u16>> {
+    target
+        .material_nodes
+        .iter()
+        .enumerate()
+        .map(|(slot, nodes)| {
+            if nodes.is_empty() {
+                let outline =
+                    target.outline_color.is_some() || (!additive && target.materials[slot].blend);
+                vec![draw_bone(source, outline)]
+            } else {
+                nodes.iter().map(|&n| mapping[usize::from(n)]).collect()
+            }
+        })
+        .collect()
 }
 
-fn relative(
-    bone: Entity,
-    root: Entity,
-    parents: &Query<&ChildOf>,
-    helper: &Helper,
-    rest: &BTreeMap<Entity, Transform>,
-) -> Result<Affine3A> {
-    let mut pose = Affine3A::IDENTITY;
-    for node in std::iter::once(bone).chain(parents.iter_ancestors(bone)) {
-        if node == root {
-            return Ok(pose);
-        }
-        let local = if let Some(rest) = rest.get(&node) {
-            Pose::Trs(*rest)
-        } else {
-            helper.local(node)?
-        };
-        pose = local.global().affine() * pose;
-    }
-    anyhow::bail!("weapon bone is outside its scene")
+struct Source {
+    entity: Entity,
+    inverse: Option<Affine3A>,
+    delta: Affine3A,
+}
+struct Target {
+    path: Vec<Entity>,
+    parent: Option<usize>,
+    group: Affine3A,
+    source: u16,
+    ball_weight: Option<f32>,
+    pose: Affine3A,
 }
 
-/// Bind-time data. Rebuilt only when either scene receives a new skeleton.
+/// The actor and its equipment are instantiated together. Their cooked
+/// skeletons describe the ancestry, bind frames and wrapper transforms
+/// before deferred entity creation has even run.
 pub(super) struct Mapping {
-    source: Arc<()>,
-    pub(super) bones: Vec<u16>,
-    source_inverse: BTreeMap<u16, (Entity, Option<Affine3A>)>,
-    paths: Vec<Vec<Entity>>,
-    parents: Vec<(Option<usize>, Affine3A)>,
+    materials: Vec<Vec<u16>>,
+    pub(super) string: Option<Vec<u16>>,
+    sources: BTreeMap<u16, Source>,
+    targets: Vec<Target>,
     default: u16,
     ball: Option<u16>,
     shard: Option<Entity>,
     pub(super) broken: bool,
 }
+
 impl Mapping {
-    #[allow(clippy::too_many_arguments)]
-    fn bind(
-        root: Entity,
-        owner: Entity,
-        source: &ScenePart,
-        target: &ScenePart,
-        additive: bool,
+    pub(super) fn bind(
+        source: &Part,
+        layer: &equipment::Layer,
         grip: Option<Grip>,
-        binding: &Binding,
         rig: &crate::field_animation::Rig,
-        parents: &Query<&ChildOf>,
-        helper: &Helper,
+        live: &crate::model_asset::Instance,
     ) -> Result<Self> {
-        let indices: BTreeMap<_, _> = binding
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, &(e, _))| (e, i))
-            .collect();
-        let paths: Vec<Vec<_>> = binding
-            .0
-            .iter()
-            .map(|&(e, _)| {
-                std::iter::once(e)
-                    .chain(parents.iter_ancestors(e))
-                    .take_while(|&e| e != root)
-                    .collect()
-            })
-            .collect();
-        let mut links = Vec::new();
-        for path in &paths {
-            let mut group = Affine3A::IDENTITY;
-            let mut parent = None;
-            for &entity in path.iter().skip(1) {
-                if let Some(&index) = indices.get(&entity) {
-                    parent = Some(index);
-                    break;
-                }
-                group = helper.local(entity)?.global().affine() * group;
-            }
-            links.push((parent, group));
+        let target = &layer.art.spec;
+        let layout = &source
+            .plan
+            .as_ref()
+            .context("missing prop choreography layout")?
+            .layout;
+        let source = &source.spec;
+        let data = &live.data;
+        let mut targets = Vec::new();
+        for (&node, name) in data.bones.iter().zip(&target.bone_names) {
+            let ancestors = std::iter::successors(Some(node), |&i| data.nodes[i].parent);
+            let parent = data.nodes[node].parent.map(|i| &data.nodes[i]);
+            let segment = name
+                .strip_prefix("SP_himo")
+                .and_then(|n| n.parse::<u8>().ok())
+                .filter(|n| (1..=9).contains(n));
+            targets.push(Target {
+                path: ancestors.map(|i| live.nodes[i]).collect(),
+                parent: parent.and_then(|n| n.bone),
+                group: parent.map_or(Affine3A::IDENTITY, |n| Affine3A::from_mat4(n.suffix)),
+                source: 0,
+                ball_weight: segment.map(|n| f32::from(n) / 9.),
+                pose: Affine3A::IDENTITY,
+            });
         }
         // A staged rig animates the grip itself. Its bind translation is part
         // of the blocking, and its helper joints are not equipment joints.
@@ -186,13 +172,13 @@ impl Mapping {
             ),
         };
         let bones = if grip.is_some() {
-            vec![default; binding.0.len()]
+            vec![default; targets.len()]
         } else {
             bone_map(
                 source,
                 target,
-                &links.iter().map(|p| p.0).collect::<Vec<_>>(),
-                additive,
+                &targets.iter().map(|p| p.parent).collect::<Vec<_>>(),
+                layer.additive,
             )
         };
         let ball = source
@@ -200,10 +186,26 @@ impl Mapping {
             .iter()
             .position(|n| n == "obj_gen000_tama")
             .map(|i| i as u16);
-        let rest = rig.bones().iter().copied().collect();
-        let mut source_inverse = BTreeMap::new();
+        for (target, &source) in targets.iter_mut().zip(&bones) {
+            target.source = source;
+        }
+        let names = &target.bone_names;
+        let string = (target.outline_color.is_none() && names.iter().any(|n| n == "SP_himo01"))
+            .then(|| {
+                target
+                    .material_nodes
+                    .iter()
+                    .flatten()
+                    .filter_map(|&node| {
+                        let i = usize::from(node);
+                        (names[i].starts_with("SP_himo") || names[i] == "obj_gen000_tama")
+                            .then_some(bones[i])
+                    })
+                    .collect()
+            });
+        let mut sources = BTreeMap::new();
         for index in bones.iter().copied().chain([default]).chain(ball) {
-            if source_inverse.contains_key(&index) {
+            if sources.contains_key(&index) {
                 continue;
             }
             let entity = rig
@@ -212,17 +214,24 @@ impl Mapping {
             let inverse = if let Some(offset) = offset {
                 Some(offset)
             } else {
-                let authored = relative(entity, owner, parents, helper, &rest)?;
+                let node = &layout.nodes[layout.bones[usize::from(index)]];
+                let authored = Affine3A::from_mat4(node.global);
                 (authored.matrix3.determinant().abs() > 1e-8).then(|| authored.inverse())
             };
-            source_inverse.insert(index, (entity, inverse));
+            sources.insert(
+                index,
+                Source {
+                    entity,
+                    inverse,
+                    delta: Affine3A::IDENTITY,
+                },
+            );
         }
         Ok(Self {
-            source: rig.binding_key().clone(),
-            bones,
-            source_inverse,
-            paths,
-            parents: links,
+            materials: material_bones(source, target, &bones, layer.additive),
+            string,
+            sources,
+            targets,
             default,
             ball,
             shard,
@@ -234,11 +243,9 @@ impl Mapping {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn apply<const VISIT: u8>(
     state: State,
-    art: Res<Art>,
     cache: Res<EquipmentCache>,
-    actors: Query<(&ActorPart, &crate::field_animation::Rig)>,
+    actors: Query<&ActorPart>,
     attachments: crate::field_pose::AttachedActors,
-    parents: Query<&ChildOf>,
     mut roots: Query<(Entity, &mut Instance)>,
     mut visibility: Query<&mut Visibility, Without<Instance>>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
@@ -250,7 +257,7 @@ pub(crate) fn apply<const VISIT: u8>(
     {
         let helper = transforms.p0();
         let attached_roots = if VISIT != DRAW {
-            attachments.roots(&state.get().events.world, &helper, |_, _, _| {})
+            attachments.roots(&state.events.world, &helper, |_, _, _| {})
         } else {
             BTreeMap::new()
         };
@@ -260,7 +267,7 @@ pub(crate) fn apply<const VISIT: u8>(
                 continue;
             }
             let binding = &root.playback.binding;
-            let Ok((owner, rig)) = actors.get(root.owner) else {
+            let Ok(owner) = actors.get(root.owner) else {
                 continue;
             };
             if !owner.prepared {
@@ -271,27 +278,10 @@ pub(crate) fn apply<const VISIT: u8>(
                 continue;
             }
             let layer = &model.layers[root.layer];
-            let source = &art.models[&owner.resource][owner.part].spec;
+            let Some(map) = root.choreography.as_mut() else {
+                continue;
+            };
             let result = (|| -> Result<()> {
-                if root
-                    .choreography
-                    .as_ref()
-                    .is_none_or(|map| !Arc::ptr_eq(&map.source, rig.binding_key()))
-                {
-                    root.choreography = Some(Mapping::bind(
-                        entity,
-                        root.owner,
-                        source,
-                        &layer.art.spec,
-                        layer.additive,
-                        cache.props.grip(owner.resource),
-                        binding,
-                        rig,
-                        &parents,
-                        &helper,
-                    )?);
-                }
-                let map = root.choreography.as_mut().unwrap();
                 if VISIT == DRAW
                     && let Some(shard) = map.shard
                 {
@@ -302,7 +292,7 @@ pub(crate) fn apply<const VISIT: u8>(
                             helper.local(entity)?.global().affine(),
                         ))
                     };
-                    let base = map.source_inverse[&map.default].0;
+                    let base = map.sources[&map.default].entity;
                     map.broken =
                         rotation(base)?.angle_between(rotation(shard)?) > 1f32.to_radians();
                 }
@@ -311,45 +301,36 @@ pub(crate) fn apply<const VISIT: u8>(
                     .affine();
                 let translation =
                     Affine3A::from_translation(Vec3::from_array(layer.art.spec.translation));
-                let deltas: BTreeMap<_, _> = map
-                    .source_inverse
-                    .iter()
-                    .map(|(&index, &(bone, inverse))| {
-                        Ok((
-                            index,
-                            match inverse {
-                                Some(inverse) => {
-                                    helper.global_with(bone, &attached_roots, None)?.affine()
-                                        * inverse
-                                }
-                                None => owner_world,
-                            },
-                        ))
-                    })
-                    .collect::<Result<_>>()?;
-                let mut targets = Vec::with_capacity(binding.0.len());
-                for (index, path) in map.paths.iter().enumerate() {
-                    let local =
-                        path.iter()
-                            .try_fold(Affine3A::IDENTITY, |pose, &bone| -> Result<_> {
-                                Ok(helper.local(bone)?.global().affine() * pose)
-                            })?;
-                    let local = translation * local;
-                    let mut pose = deltas[&map.bones[index]] * local;
-                    // The generic prop moves the ball separately from its handle.
-                    if let Some(ball) = map.ball
-                        && let Some(segment) = layer.art.spec.bone_names[index]
-                            .strip_prefix("SP_himo")
-                            .and_then(|n| n.parse::<u8>().ok())
-                            .filter(|n| (1..=9).contains(n))
-                    {
-                        pose.translation = pose
-                            .translation
-                            .lerp((deltas[&ball] * local).translation, f32::from(segment) / 9.);
-                    }
-                    targets.push(pose);
+                for source in map.sources.values_mut() {
+                    source.delta = match source.inverse {
+                        Some(inverse) => {
+                            helper
+                                .global_with(source.entity, &attached_roots, None)?
+                                .affine()
+                                * inverse
+                        }
+                        None => owner_world,
+                    };
                 }
-                let world = deltas[&map.default] * translation;
+                let delta = |index| map.sources[&index].delta;
+                for target in &mut map.targets {
+                    let local = target.path.iter().try_fold(
+                        Affine3A::IDENTITY,
+                        |pose, &bone| -> Result<_> {
+                            Ok(helper.local(bone)?.global().affine() * pose)
+                        },
+                    )?;
+                    let local = translation * local;
+                    target.pose = delta(target.source) * local;
+                    // The generic prop moves the ball separately from its handle.
+                    if let (Some(ball), Some(weight)) = (map.ball, target.ball_weight) {
+                        target.pose.translation = target
+                            .pose
+                            .translation
+                            .lerp((delta(ball) * local).translation, weight);
+                    }
+                }
+                let world = delta(map.default) * translation;
                 if VISIT == DRAW {
                     root.winding.apply(
                         &mut surfaces,
@@ -369,10 +350,10 @@ pub(crate) fn apply<const VISIT: u8>(
                 }
                 root_scales.push((entity, scale));
                 poses.push((entity, Deformation::World(world.into())));
-                for (index, &(bone, _)) in binding.0.iter().enumerate() {
-                    let (parent, group) = map.parents[index];
-                    let parent = parent.map_or(world, |parent| targets[parent]) * group;
-                    let world = targets[index];
+                for (target, &(bone, _)) in map.targets.iter().zip(&binding.0) {
+                    let parent =
+                        target.parent.map_or(world, |p| map.targets[p].pose) * target.group;
+                    let world = target.pose;
                     poses.push((
                         bone,
                         if parent.matrix3.determinant().abs() > 1e-8 {
@@ -390,23 +371,14 @@ pub(crate) fn apply<const VISIT: u8>(
             }
             root.prepared = true;
             if VISIT == DRAW
-                && let Some(actor) = state.get().events.world.field_model_actor(root.actor)
+                && let Some(actor) = state.events.world.field_model_actor(root.actor)
             {
-                for &(material, mesh) in &root.geometry {
-                    let hidden = mesh_hidden(
-                        source,
-                        &layer.art.spec,
-                        material,
-                        &root.choreography.as_ref().unwrap().bones,
-                        &actor.appearance.hidden_nodes,
-                        layer.additive,
-                    );
-                    if let Ok(mut visible) = visibility.get_mut(mesh) {
-                        *visible = if hidden {
-                            Visibility::Hidden
-                        } else {
-                            Visibility::Inherited
-                        };
+                for draw in &root.geometry {
+                    let hidden = map.materials[draw.slot]
+                        .iter()
+                        .any(|bone| actor.appearance.hidden_nodes.contains(bone));
+                    if let Ok(mut visible) = visibility.get_mut(draw.entity) {
+                        *visible = crate::field_view::visibility(!hidden);
                     }
                 }
             }
@@ -431,7 +403,7 @@ mod tests {
     #[test]
     fn maps_articulated_joints_and_independent_effects() {
         let mut source: ScenePart = serde_json::from_value(
-            serde_json::json!({"mesh":"source", "materials":[{"meshes":[0]}, {"meshes":[1],"blend":true}]}),
+            serde_json::json!({"mesh":"source", "materials":[{"draw_order":0}, {"draw_order":1,"blend":true}]}),
         )
         .unwrap();
         source.bone_names = vec![
@@ -458,29 +430,9 @@ mod tests {
         target.material_nodes = vec![vec![], vec![0]];
         assert_eq!(bone_map(&source, &target, &[None], true), [0]);
         target.material_nodes = vec![vec![], vec![]];
-        assert!(mesh_hidden(
-            &source,
-            &target,
-            0,
-            &[],
-            &BTreeSet::from([0]),
-            false
-        ));
-        assert!(!mesh_hidden(
-            &source,
-            &target,
-            1,
-            &[],
-            &BTreeSet::from([0]),
-            false
-        ));
-        assert!(mesh_hidden(
-            &source,
-            &target,
-            1,
-            &[],
-            &BTreeSet::from([2]),
-            false
-        ));
+        let materials = material_bones(&source, &target, &[], false);
+        assert!(materials[0].contains(&0));
+        assert!(!materials[1].contains(&0));
+        assert!(materials[1].contains(&2));
     }
 }

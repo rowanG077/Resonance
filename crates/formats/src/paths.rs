@@ -37,8 +37,6 @@ pub fn validate_path(path: &str) -> Result<()> {
         !path.chars().any(char::is_control)
             && !path.contains(['<', '>', '"', '|', '?', '*'])
             && path.split('/').all(|part| !part.is_empty()
-                && part != "."
-                && part != ".."
                 && !part.ends_with([' ', '.'])
                 && !reserved_name(part)),
         "invalid content path {path:?}"
@@ -46,17 +44,19 @@ pub fn validate_path(path: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn valid_id(id: &str, limit: usize) -> bool {
+    (1..=limit).contains(&id.len())
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
 pub fn validate_media_name(name: &str) -> Result<()> {
     let (bank, member) = name.split_once('#').context("expected bank#member")?;
     validate_path(bank)?;
     validate_path(member)?;
     ensure!(
-        !bank.contains('.')
-            && !bank.starts_with("localization/")
-            && (1..=128).contains(&member.len())
-            && member
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+        !bank.contains('.') && !bank.starts_with("localization/") && valid_id(member, 128),
         "invalid media name {name}"
     );
     Ok(())
@@ -184,6 +184,13 @@ impl Declaration {
     }
 }
 
+/// A media member belongs to its bank, just as a file belongs to its folder.
+fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(path), |p| {
+        p.rsplit_once(['/', '#']).map(|(parent, _)| parent)
+    })
+}
+
 impl PackageInventory {
     pub fn insert(&mut self, path: &str, directory: bool) -> Result<PackageEntry> {
         let kind = validate_package_path(path, directory)?;
@@ -221,8 +228,7 @@ impl PackageInventory {
         replace: bool,
     ) -> Result<()> {
         use std::collections::hash_map::Entry;
-        let mut name = path;
-        loop {
+        for name in ancestors(path) {
             let folder = directory || name != path;
             match self.names.entry(name.to_lowercase()) {
                 Entry::Occupied(entry) => {
@@ -245,26 +251,19 @@ impl PackageInventory {
                     });
                 }
             }
-            let Some((parent, _)) = name.rsplit_once(['/', '#']) else {
-                return Ok(());
-            };
-            name = parent;
         }
+        Ok(())
     }
 
     /// Check a proposed export against both declarations and implicit directories.
     pub fn supplier(&self, path: &str) -> Result<Option<&str>> {
-        let mut name = path;
-        loop {
+        for name in ancestors(path) {
             if let Some(entry) = self.names.get(&name.to_lowercase()) {
                 entry.check(name, name != path)?;
                 return Ok((name == path).then(|| entry.source()));
             }
-            let Some((parent, _)) = name.rsplit_once(['/', '#']) else {
-                return Ok(None);
-            };
-            name = parent;
         }
+        Ok(None)
     }
 
     /// A full document replaces its translations too. A line diff in any

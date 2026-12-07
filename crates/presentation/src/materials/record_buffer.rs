@@ -185,8 +185,7 @@ mod tests {
                 .into_iter()
                 .flat_map(u32::to_le_bytes)
                 .collect();
-            assert_eq!(frame.bytes[..12], expected);
-            assert!(frame.records.is_empty());
+            resonance_content::observe!(frame.bytes[..12] => expected, frame.records.is_empty());
             frame.records.insert(2, 11);
             frame.encode(max_gap);
             assert_eq!(frame.ranges.as_slice(), std::slice::from_ref(&(8..12)));

@@ -19,12 +19,12 @@ pub fn read(
     ensure!(bytes.len() <= JSON_LIMIT, "battle UI exceeds size limit");
     let definition =
         Art::<String>::decode_fields(&bytes, diagnostics).with_context(|| PATH.to_owned())?;
-    crate::library::validate_path(&definition.font)?;
-    let bytes = read(&definition.font)?;
-    ensure!(bytes.len() <= JSON_LIMIT, "battle font exceeds size limit");
-    let font: BitmapFont =
-        serde_json::from_slice(&bytes).with_context(|| definition.font.clone())?;
-    let mut art = definition.with_font(font);
+    let mut art: Art = definition.try_map(|path| {
+        crate::library::validate_path(&path)?;
+        let bytes = read(&path)?;
+        ensure!(bytes.len() <= JSON_LIMIT, "battle font exceeds size limit");
+        serde_json::from_slice(&bytes).with_context(|| path)
+    })?;
     let mut seen = std::collections::BTreeSet::new();
     for image in art.required_images() {
         if seen.insert(&image.path) {
@@ -61,10 +61,7 @@ pub fn capture_notice_portrait(
     image: &UiTexture,
     index: usize,
 ) -> Result<HudImage> {
-    ensure!(
-        (image.width, image.height) == (40, 32),
-        "invalid notice portrait"
-    );
+    requirements!("invalid notice portrait" => (image.width, image.height) == (40, 32));
     crate::ui_art::prepare_image(image, |path| snapshot.read(path, ASSET_LIMIT))?;
     let [x, y, width, _] = HudRegions::notice_face(index);
     Ok(HudImage {

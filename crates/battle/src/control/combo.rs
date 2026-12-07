@@ -18,50 +18,40 @@ impl Actor {
 }
 
 impl Battle {
-    pub(crate) fn normal_entry_faces(&self, i: usize) -> bool {
-        let actor = &self.actors[i];
-        let state = &self.runtime[i];
-        let forward =
-            || distance::dot(actor.facing_direction, actor.movement.target_direction) >= 0.;
-        !actor.movement.turning_disabled
-            && !actor.airborne()
-            && state
-                .control
-                .as_ref()
-                .is_some_and(|c| state.target == c.attack_target)
-            && (actor.control != Manual || forward())
-    }
-
     pub(crate) fn initialize_normal(&mut self, sequence: &mut Sequence) {
-        let i = sequence.actor.index();
-        let Some(controls) = &self.prepared.actor_setup[i].control else {
+        let id = sequence.actor;
+        let (Some(controls), Some(attack)) = (
+            &self.prepared.actor_setup[id].control,
+            sequence.definition.normal,
+        ) else {
             return;
         };
-        let Some(attack) = sequence.definition.normal else {
-            return;
-        };
-        if self.normal_entry_faces(i) {
-            let actor = &mut self.actors[i];
-            let direction = actor.movement.target_direction;
+        let actor = &mut self.actors[id];
+        let state = &mut self.runtime[id];
+        let control = state.control.as_mut().unwrap();
+        let direction = actor.movement.target_direction;
+        if !actor.movement.turning_disabled
+            && !actor.airborne()
+            && state.target == control.attack_target
+            && (actor.control != Manual || distance::dot(actor.facing_direction, direction) >= 0.)
+        {
             actor.move_and_face(direction);
             face(actor, direction, controls.turn_step());
         }
         sequence.normal = Some(NormalState::Attack(attack));
-        self.actors[i].movement.airborne_action = attack.airborne();
-        let state = &mut self.runtime[i];
-        state.control.as_mut().unwrap().run_ticks = 0;
+        actor.movement.airborne_action = attack.airborne();
+        control.run_ticks = 0;
         state.combo.normal_kinds |= 1 << attack as u8;
     }
 
     pub(crate) fn start_control_normal(
         &mut self,
         actor: ActorId,
-        definition: &ControlDefinition,
         selection: NormalAttack,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        let action = definition.normals[selection as usize].action;
-        let target = self.runtime[actor.index()].target;
+        let action = self.controls_for(actor).normals[selection as usize].action;
+        let target = self.runtime[actor].target;
         self.start_actor_command(actor.request(action, target), cues)
     }
 
@@ -72,21 +62,20 @@ impl Battle {
         actor: ActorId,
         normal: NormalState,
     ) -> Option<NormalContinuation> {
-        let i = actor.index();
-        let equipment = &self.actors[i].equipment;
+        let equipment = &self.actors[actor].equipment;
         let traits = equipment.combo_traits;
-        let links = self.runtime[i].combo.normal_links;
+        let links = self.runtime[actor].combo.normal_links;
         if links >= equipment.normal_combo_limit.saturating_sub(1)
             || normal.airborne() && !traits.sky_combo
         {
             return None;
         }
-        Some(normal.continuations(self.controls_for(i), traits.jump_combo))
+        Some(normal.continuations(self.controls_for(actor), traits.jump_combo))
     }
 
     pub(crate) fn sample_action_combo(&mut self, s: &Sequence) {
         let id = s.actor;
-        let actor = &self.actors[id.index()];
+        let actor = &self.actors[id];
         if !matches!(actor.control, Manual | SemiAuto) || !s.accepts_combo_input() {
             return;
         }
@@ -94,7 +83,7 @@ impl Battle {
             return;
         };
         let input = control.combo_input;
-        let combo = self.runtime[id.index()].combo;
+        let combo = self.runtime[id].combo;
         // The outgoing attack commits the link. Discard attack and arte
         // edges on the actual first update of the successor's pose.
         if combo.normal_links != 0
@@ -120,7 +109,7 @@ impl Battle {
             None
         };
         if pending.is_some() {
-            self.runtime[id.index()].combo.buffered = pending;
+            self.runtime[id].combo.buffered = pending;
         }
     }
 
@@ -169,10 +158,9 @@ impl Battle {
         actor: ActorId,
         eligible: impl Fn(ActionKey) -> bool,
     ) -> Option<ActionKey> {
-        let index = actor.index();
-        let owner = &self.actors[index];
+        let owner = &self.actors[actor];
         if !owner.overlimit.is_active()
-            || !self.runtime[index].combo.confirmed_contact
+            || !self.runtime[actor].combo.confirmed_contact
             || self.martial_finisher_blocked()
         {
             return None;
@@ -182,7 +170,7 @@ impl Battle {
             || self
                 .controller(actor)
                 .is_some_and(|c| c.combo_input.attack.held);
-        for rule in &self.prepared.actor_setup[index].martial_finishers {
+        for rule in &self.prepared.actor_setup[actor].martial_finishers {
             if let crate::MartialTrigger::FollowUp { after, hold_attack } = &rule.trigger
                 && (!hold_attack || held)
                 && after.contains(&current)
@@ -208,12 +196,12 @@ impl Battle {
             s.running() && (age == window.opens_at.max(1) || window.retry_at == Some(age))
         };
         if !checkpoint && self.pending_technique(id).is_none()
-            || self.prepared.actor_setup[id.index()].companion.is_none()
+            || self.prepared.actor_setup[id].companion.is_none()
             || age > window.ends_at
         {
             return Ok(false);
         }
-        let contact = self.runtime[id.index()].combo.confirmed_contact;
+        let contact = self.runtime[id].combo.confirmed_contact;
         if !contact
             && !self
                 .combo_technique(id)
@@ -235,8 +223,7 @@ impl Battle {
             return Ok(false);
         };
         let actor = s.actor;
-        let i = actor.index();
-        let auto = self.actors[i].control == Auto;
+        let auto = self.actors[actor].control == Auto;
         let height_allows =
             |battle: &Battle, action| battle.player_arte_height_allows(actor, action, height);
         if auto {
@@ -244,19 +231,18 @@ impl Battle {
                 return Ok(false);
             }
         } else if let Some(action) = self.follow_up_if(actor, |a| height_allows(self, a)) {
-            self.runtime[i].combo.buffered = Some(Technique(action));
+            self.runtime[actor].combo.buffered = Some(Technique(action));
         }
-        match self.runtime[i].combo.buffered.take() {
+        match self.runtime[actor].combo.buffered.take() {
             None => return Ok(false),
             Some(Normal(next)) => {
-                if !self.runtime[i].combo.history.is_empty() {
+                if !self.runtime[actor].combo.history.is_empty() {
                     return Ok(false);
                 }
-                let definition = Arc::clone(self.prepared.actor_setup[i].control.as_ref().unwrap());
-                if !self.start_control_normal(actor, &definition, next, cues)? {
+                if !self.start_control_normal(actor, next, cues)? {
                     return Ok(false);
                 }
-                let owner = &mut self.actors[i];
+                let owner = &mut self.actors[actor];
                 owner.reduce_chain_power();
                 if owner.equipment.combo_traits.combo_force {
                     owner.attack_power = owner.attack_power.saturating_add(5);
@@ -267,10 +253,11 @@ impl Battle {
                 }
             }
             Some(Technique(action)) => {
-                let selection = (!auto && self.prepared.actor_setup[i].battle_form).then(|| {
-                    self.attack_finisher_at(actor, action, height)
-                        .unwrap_or(action)
-                });
+                let selection =
+                    (!auto && self.prepared.actor_setup[actor].battle_form).then(|| {
+                        self.attack_finisher_at(actor, action, height)
+                            .unwrap_or(action)
+                    });
                 let chain = (auto || height_allows(self, action))
                     && self.chain_technique_available(actor, action, selection);
                 if self.can_use_aerial_spell(actor, action, height)
@@ -284,7 +271,7 @@ impl Battle {
                 }
             }
         }
-        let owner = &mut self.actors[i];
+        let owner = &mut self.actors[actor];
         if owner.equipment.combo_traits.flash {
             owner.reaction.protection.armor(10);
         }
@@ -299,7 +286,6 @@ impl Battle {
         selection: Option<ActionKey>,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        let i = actor.index();
         let target = self
             .queued_technique(actor)
             .filter(|pending| pending.action == action)
@@ -309,14 +295,14 @@ impl Battle {
             return Ok(false);
         }
         // Starting the successor clears the outgoing contact flag.
-        let connected = self.runtime[i].combo.confirmed_contact;
-        let target = target.unwrap_or(self.runtime[i].target);
+        let connected = self.runtime[actor].combo.confirmed_contact;
+        let target = target.unwrap_or(self.runtime[actor].target);
         let request = actor.request(action, target);
         if !self.start_actor_command_with_selection(request, selection, cues)? {
             return Ok(false);
         }
         // A hidden finisher has its own admission flash and ring.
-        let combo = self.runtime[i].combo;
+        let combo = self.runtime[actor].combo;
         let finisher = |&key: &ActionKey| {
             self.used_finishers.contains(&(actor, key)) || self.is_form_finisher(actor, key)
         };
@@ -328,7 +314,7 @@ impl Battle {
         let count = ground.count_ones() as u8 + u8::from(aerial);
         if connected && count != 0 {
             let milestone = crate::TitleMilestone::NormalChain(count);
-            self.ledger.achievements[i].qualify(milestone, self.actors[i].control);
+            self.ledger.achievements[actor].qualify(milestone, self.actors[actor].control);
         }
         Ok(true)
     }
@@ -338,12 +324,12 @@ impl Battle {
         action: ActionKey,
         selection: Option<ActionKey>,
     ) -> bool {
-        self.chain_count_available(actor, self.runtime[actor.index()].combo.normal_links)
-            && self.chain_descriptor_available(actor, action, selection)
+        self.chain_count_available(actor, self.runtime[actor].combo.normal_links)
+            && self.chain_descriptor_available(actor, action, self.random, selection)
     }
 
     pub(crate) fn confirm_actor_contact(&mut self, owner: ActorId) {
-        self.runtime[owner.index()].combo.confirmed_contact = true;
+        self.runtime[owner].combo.confirmed_contact = true;
     }
 
     pub(crate) fn queue_companion_chain(
@@ -351,32 +337,19 @@ impl Battle {
         actor: ActorId,
         action: ActionKey,
     ) -> Result<bool> {
-        let index = actor.index();
         ensure!(
-            self.prepared.actor_setup[index].companion.is_some(),
+            self.prepared.actor_setup[actor].companion.is_some(),
             "chain needs a companion policy"
         );
-        let pending = if let Some(normal) = self.prepared.actions[action].normal {
-            if !self.runtime[index].combo.history.is_empty() {
-                return Ok(false);
-            }
-            Normal(normal)
-        } else {
-            if self.pending_technique(actor) != Some(action)
-                && !self.technique_enabled(actor, action)
-                || !self.chain_technique_available(actor, action, None)
-            {
-                return Ok(false);
-            }
-            Technique(action)
-        };
-        if self
-            .action_candidate(actor, action, self.selection_range(actor, action))
-            .is_err()
+        // Prepared Tech commands are disjoint from normal bindings. A live
+        // order bypasses the policy toggle, never the family's link rules.
+        if self.pending_technique(actor) != Some(action) && !self.technique_enabled(actor, action)
+            || !self.chain_technique_available(actor, action, None)
+            || self.action_admission(actor, action, false, None).is_err()
         {
             return Ok(false);
         }
-        self.runtime[index].combo.buffered = Some(pending);
+        self.runtime[actor].combo.buffered = Some(Technique(action));
         Ok(true)
     }
 
@@ -403,14 +376,15 @@ impl Battle {
         };
         // The landing clock includes its final chain visit, then authored recovery.
         let remaining = NORMAL_LANDING_TICKS + 1 + u32::from(attack.recovery);
-        if let Some(motions) = self.controls_for(index).motions {
+        let owner = ActorId(index as u8);
+        if let Some(motions) = self.controls_for(owner).motions {
             let pose = crate::Pose {
                 rate: 0.4,
                 blend: 6,
                 restart: false,
                 ..Default::default()
             };
-            self.request_pose(ActorId(index as u8), Some(motions.landing), pose);
+            self.request_pose(owner, Some(motions.landing), pose);
         }
         Some((id, remaining))
     }

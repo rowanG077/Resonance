@@ -1,7 +1,7 @@
 //! A snapshot of the admitted command visit. The scene keeps the live battle,
 //! actor state and result candidate outside the menu VM.
 use super::*;
-use crate::battle::command::{self, Command, ItemSelection, MenuOrder, Request, View};
+use crate::battle::command::{self, ItemSelection, MenuOrder, View};
 use resonance_battle::ActorId;
 
 // A page with a service is also a possible battle editor. Its command
@@ -31,15 +31,15 @@ macro_rules! battle_pages {
 
 battle_pages! {
     Strip => View::Strip,
-    User => View::User(_),
-    Inventory => View::Inventory(_),
+    User => View::User(..),
+    Inventory => View::Inventory(..),
     Tech(Tech) => View::Editor(Page::Tech),
     Strategy(Strategy) => View::Editor(Page::Strategy),
     Unison(Unison) => View::Editor(Page::Unison),
     Equipment(Equip) => View::Editor(Page::Equip),
-    Ally => View::Ally(_),
+    Ally => View::Ally(..),
     Enemy => View::Enemy { .. },
-    TechTarget => View::TechTarget { .. },
+    TechTarget => View::TechTarget(_),
 }
 
 #[derive(Clone)]
@@ -48,7 +48,6 @@ pub(super) struct State {
     enabled: u8,
     targets: Vec<ActorId>,
     input: Option<command::Input>,
-    pub(super) submission: Option<MenuOrder>,
 }
 
 impl State {
@@ -68,20 +67,23 @@ impl State {
         use Request::*;
         let invalid = "invalid battle item request";
         Ok(match (&self.view, request, choice) {
-            (View::User(_), Strip | Inventory, -1)
-            | (View::Inventory(_), Strip | User, -1)
-            | (View::Ally(_) | View::Enemy { .. }, Strip | Inventory | User, -1) => {
+            (View::User(..), Strip | Inventory, -1)
+            | (View::Inventory(..), Strip | User, -1)
+            | (View::Ally(..) | View::Enemy { .. }, Strip | Inventory | User, -1) => {
                 ItemSelection::Back
             }
-            (View::User(actors), Stay | Inventory | Target, _) => {
+            (View::User(actors, _), Stay | Inventory | Target, _) => {
                 ItemSelection::User(actors.get(choice as usize).ok_or(invalid)?.actor)
             }
-            (View::Inventory(list), User | Target, _) => {
+            (View::Inventory(list, _), User | Target, _) => {
                 let item = u16::try_from(choice).map_err(|_| invalid)?;
-                reject!(!list.supports(item), "unavailable inventory item");
+                reject!(
+                    !command::ItemRow::supports(list, item),
+                    "unavailable inventory item"
+                );
                 ItemSelection::Item(item)
             }
-            (View::Ally(actors), Stay | Commit, _) => {
+            (View::Ally(actors, _), Stay | Commit, _) => {
                 ItemSelection::Target(Some(actors.get(choice as usize).ok_or(invalid)?.actor))
             }
             (View::Enemy { .. }, Stay | Commit, _) => ItemSelection::Target(self.enemy(choice)?),
@@ -120,7 +122,6 @@ impl From<&command::Frame> for State {
             enabled: frame.enabled,
             targets: Vec::new(),
             input: None,
-            submission: None,
         }
     }
 }
@@ -132,7 +133,7 @@ impl External {
         ui: UiState,
         resources: Option<Arc<crate::menu::Resources>>,
     ) -> anyhow::Result<Self> {
-        Self::prepare(catalog, "menus/battle", ui, None, |menu| {
+        Self::prepare(catalog, "menus/battle", ui, Tick::default(), |menu| {
             menu.scripts.battle = Some(command.into());
             menu.resources = resources;
         })
@@ -168,35 +169,28 @@ impl External {
     /// Sample the admitted controller's independent edges, including any
     /// simultaneous presses that cannot be represented by one ui::Action.
     /// Only publish a decision after a complete, successful VM yield.
-    pub fn advance_battle(
-        &mut self,
-        input: command::Input,
-    ) -> anyhow::Result<(ExternalStep, Option<MenuOrder>)> {
-        let state = &mut self.0.scripts.battle;
-        state.as_mut().context("missing battle snapshot")?.input = Some(input);
-        let result = if self.0.page() == Page::Main {
-            self.advance_action(input.raw_menu, input.shared_menu)
-        } else {
-            self.0
-                .battle_command_input(input.raw_menu, input.shared_menu)
-        };
-        let order = self.0.scripts.battle.as_mut().and_then(|state| {
-            state.input = None;
-            state.submission.take()
-        });
-        Ok((result?, order))
+    pub fn advance_battle(&mut self, input: command::Input) -> anyhow::Result<Visit> {
+        let menu = &mut self.0;
+        menu.scripts
+            .battle
+            .as_mut()
+            .context("missing battle snapshot")?
+            .input = Some(input);
+        let mut tick = Tick::default();
+        tick.underlay = menu.page() != Page::Main;
+        let result = menu.external(input.raw_menu, Some(input.shared_menu), tick);
+        menu.scripts.battle.as_mut().unwrap().input = None;
+        result
     }
 }
 
-const COMMAND: Type = variants! {
-    "game::battle::Command",
-    Command, Tech, Unison, Strategy, Equipment, Items, Escape,
-};
-
-const REQUEST: Type = variants! {
-    "game::battle::Request",
-    Request, Stay, Open, User, Inventory, Target, Commit, Strip,
-};
+// The strip, command mask and script use one declaration order.
+menu_enum! { pub COMMAND = battle::Command as Command {
+    Tech, Unison, Strategy, Equipment, Items, Escape,
+} }
+menu_enum! { pub REQUEST = battle::Request as Request {
+    Stay, Open, User, Inventory, Target, Commit, Strip,
+} }
 
 const ORDER: Type = variants! {
     "game::battle::Order",
@@ -205,14 +199,6 @@ const ORDER: Type = variants! {
     Submenu(controls::ACTION) = 2,
     Items(REQUEST, I32) = 3,
 };
-
-fn request(tag: i32) -> Reply<Request> {
-    use Request::*;
-    [Stay, Open, User, Inventory, Target, Commit, Strip]
-        .get(tag as usize)
-        .copied()
-        .ok_or_else(|| "invalid battle request".into())
-}
 
 impl Host<'_> {
     fn command_state(&self) -> Reply<&State> {
@@ -225,8 +211,7 @@ impl Host<'_> {
 }
 
 menu_api! {
-    battle::sample() => |h| {
-        let state = h.command_state()?;
+    battle::sample() => |state = command_state()| {
         let input = state.input.unwrap_or_default();
     } -> Sample {
         step = input.step.signum(),
@@ -240,14 +225,11 @@ menu_api! {
         control_mode: Bool = input.control_mode,
         formation: Bool = input.formation,
         count = match &state.view {
-            View::Inventory(list) => list.rows.len() as i32,
-            View::User(actors) | View::Ally(actors) => actors.len() as i32,
+            View::Inventory(list, _) => list.len() as i32,
+            View::User(actors, _) | View::Ally(actors, _) => actors.len() as i32,
             _ => state.targets.len() as i32,
         },
-        target = match state.view {
-            View::Enemy { target } | View::TechTarget { target: Some(target) } => target.index() as i32,
-            _ => -1,
-        },
+        target = state.view.target().map_or(-1, |actor| actor.index() as i32),
         page: PAGE = state.view.page()? as i32,
         enabled = state.enabled,
     };
@@ -255,8 +237,8 @@ menu_api! {
         let state = h.command_state()?;
         let order = match (order[0], state.view.page()?) {
             (0, Active::Strip) => {
-                let selected = *Command::ALL.get(order[1] as usize).ok_or("invalid battle command")?;
-                let request = request(order[2])?;
+                let selected = Command::try_from(order[1]).map_err(|_| "invalid battle command")?;
+                let request = Request::try_from(order[2]).map_err(|_| "invalid battle request")?;
                 match (selected, request) {
                     (_, Request::Stay) | (Command::Items, Request::User | Request::Inventory) => {}
                     (Command::Items, _) => return Err("expected an initial item picker".into()),
@@ -274,17 +256,16 @@ menu_api! {
             (2, Active::Tech | Active::Strategy | Active::Unison | Active::Equipment) =>
                 MenuOrder::Submenu { action: controls::action(order[1]) },
             (3, _) => {
-                let request = request(order[1])?;
+                let request = Request::try_from(order[1]).map_err(|_| "invalid battle request")?;
                 MenuOrder::Items { request, selection: state.item_selection(request, order[2])? }
             }
             _ => return Err("battle order unavailable in the active phase".into()),
         };
-        h.require_writable()?;
+        h.writable()?;
         reject!(!h.root, "only the battle screen may submit a command");
-        let state = h.menu.scripts.battle.as_mut().filter(|s| s.input.is_some())
-            .ok_or("battle decision outside an input update")?;
-        reject!(state.submission.is_some(), "duplicate battle menu decision");
-        state.submission = Some(order);
+        reject!(h.command_state()?.input.is_none(), "battle decision outside an input update");
+        reject!(h.effects.battle.is_some(), "duplicate battle menu decision");
+        h.effects.battle = Some(order);
     };
     battle::enemy(row: usize) -> I32 => |h| {
         let id = h.command_state()?.targets.get(row).ok_or("invalid enemy row")?;

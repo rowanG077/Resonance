@@ -1,6 +1,7 @@
 //! Entry positions in formation order, grouped by each member's strategy row.
 use super::Spawn;
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{battle_enemy::EntryRow, menu_data::MenuData};
 use resonance_events::party::Party;
 
@@ -82,16 +83,13 @@ pub(super) fn party_positions(menus: &MenuData, party: &Party) -> Result<Vec<(us
             .member_index(character)
             .map_err(anyhow::Error::msg)
             .context("missing party member")?;
-        ensure!(
-            !members.contains(&index),
-            "duplicate battle character {character}"
-        );
-        ensure!(
-            menus.strategy.default_positions.contains_key(character),
-            "missing character battle position strategy"
-        );
         let strategy = party.members[index].strategy[2];
-        ensure!(strategy < 7, "invalid battle position strategy");
+        requirements! {
+            "duplicate battle character {character}" => !members.contains(&index);
+            "missing character battle position strategy" =>
+                menus.strategy.default_positions.contains_key(character);
+            "invalid battle position strategy" => strategy < 7;
+        }
         let lane = menus.strategy.lane(character, strategy);
         ensure!(lane < 3, "invalid party lane");
         members.push(index);
@@ -108,16 +106,14 @@ pub(super) fn enemy_positions(
     choices: &[EntryRow],
     mut roll: impl FnMut() -> u16,
 ) -> Result<Vec<[f32; 2]>> {
-    ensure!(
-        !spawns.is_empty() && spawns.len() == choices.len(),
-        "invalid enemy placement roster"
+    requirements!("invalid enemy placement roster" =>
+        !spawns.is_empty(), spawns.len() == choices.len()
     );
     let automatic = spawns[0].position.is_none();
-    ensure!(
+    requirements!("mixed automatic and explicit enemy placement" =>
         spawns
             .iter()
-            .all(|spawn| spawn.position.is_none() == automatic),
-        "mixed automatic and explicit enemy placement"
+            .all(|spawn| spawn.position.is_none() == automatic)
     );
     if !automatic {
         // Keep explicit entry positions; movement applies arena constraints.

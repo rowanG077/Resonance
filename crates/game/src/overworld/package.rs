@@ -3,22 +3,27 @@ use super::{
     Assets, TileCoordinate, World, collision,
     landmarks::{Locations, Progress},
 };
+use crate::menu::Resources;
 use anyhow::{Context, Result};
-use resonance_content::{
-    overworld::{Package, TileResources},
-    prepared::Files,
-};
-use resonance_events::{PersistentState, ResourceLibrary};
+use resonance_content::{overworld::Package, prepared::Files};
+use resonance_events::{PersistentState, ResourceLibrary, WorldTarget};
 use std::sync::Arc;
 use symphonia_script::Program;
 
+#[derive(Clone)]
 pub struct Prepared {
     pub definition: Arc<Package>,
-    pub files: Arc<Files>,
+    pub menu: Arc<Resources>,
     pub resources: Arc<ResourceLibrary>,
-    pub menu_scripts: Option<Arc<crate::menu::script::Catalog>>,
     pub(super) program: Arc<Program>,
     pub(super) story_rules: Arc<super::scripts::Rules>,
+}
+
+impl std::ops::Deref for Prepared {
+    type Target = Package;
+    fn deref(&self) -> &Package {
+        &self.definition
+    }
 }
 
 impl Prepared {
@@ -26,21 +31,20 @@ impl Prepared {
         definition: Package,
         files: Arc<Files>,
         skits: Arc<resonance_content::skit::SkitCatalog>,
-        available_fields: resonance_content::field::document::Catalogue,
         programs: super::scripts::Programs,
         menu_scripts: Arc<crate::menu::script::Catalog>,
     ) -> Result<Self> {
+        let fields = files.catalogue()?.clone();
         definition.validate_content(|path| files.contains_key(path))?;
         let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
         skits.validate()?;
         let text = Arc::new(data.game_text(files.diagnostics())?);
         let resources = Arc::new(ResourceLibrary {
             library: files.library().cloned(),
-            menu_data: data.rules.clone(),
             session_data: Some(data),
             text,
             skits: Some(skits),
-            fields: available_fields,
+            fields,
             ..Default::default()
         });
         Self::with_scripts(
@@ -71,18 +75,81 @@ impl Prepared {
         Ok(Self {
             story_rules: programs.rules,
             definition,
-            files,
+            menu: Resources::prepared(
+                files,
+                resources
+                    .session_data
+                    .clone()
+                    .context("world session definitions are missing")?,
+                Some(menu_scripts),
+            ),
             resources,
-            menu_scripts: Some(menu_scripts),
             program: Arc::new(programs.scenario),
         })
     }
 
-    fn locations(&self) -> Result<Locations> {
-        Locations::new(
-            Arc::new(self.definition.landmarks.clone()),
-            self.story_rules.clone(),
+    pub fn namespace(&self) -> Result<&resonance_content::library::Library> {
+        self.menu.files.library().context("world namespace missing")
+    }
+
+    pub fn resource_library(&self) -> Result<&resonance_content::library::Library> {
+        self.resources.namespace().map_err(anyhow::Error::msg)
+    }
+
+    /// Entry from a known position uses the same progress for tile selection and startup.
+    pub fn start(
+        &self,
+        state: super::travel::State,
+        progress: PersistentState,
+        play_time: crate::clock::PlayTime,
+    ) -> Result<super::Session> {
+        super::Session::enter(
+            self.assets(state.world, &progress)?,
+            state,
+            progress,
+            play_time,
         )
+    }
+
+    /// Build a destination without retiring the source's pending operation.
+    /// Field exits, scripted returns, save recovery and capture all resolve the
+    /// same prepared content before the new world acquires control.
+    pub fn enter(
+        &self,
+        target: &WorldTarget,
+        progress: PersistentState,
+        play_time: crate::clock::PlayTime,
+    ) -> Result<super::Session> {
+        let world = match target {
+            WorldTarget::Resume => {
+                progress
+                    .party
+                    .as_ref()
+                    .and_then(|party| party.travel.overworld.as_ref())
+                    .context("world resume has no return position")?
+                    .world
+            }
+            WorldTarget::Landmark { key, .. } => self.resource_library()?.entry(key)?.world,
+            WorldTarget::Cinematic {
+                key,
+                original,
+                following,
+            } => {
+                return super::Session::play_cinematic(
+                    self, key, *original, following, progress, play_time,
+                );
+            }
+        };
+        super::Session::return_to_target(
+            self.assets(world, &progress)?,
+            target,
+            progress,
+            play_time,
+        )
+    }
+
+    pub(super) fn locations(&self) -> Result<Locations> {
+        Locations::new(self.landmarks.clone(), self.story_rules.clone())
     }
 
     /// Validate the actual completion placement against its staged persistent state.
@@ -91,7 +158,7 @@ impl Prepared {
         destination: &resonance_events::SceneDestination,
         persistent: &PersistentState,
     ) -> Result<()> {
-        let library = self.files.library().context("world namespace missing")?;
+        let library = self.namespace()?;
         let party = persistent
             .party
             .as_ref()
@@ -121,7 +188,7 @@ impl Prepared {
                 locations.refresh(&Progress::saved(persistent, party, library))?;
                 super::entry::resolve(
                     &locations,
-                    &self.definition.movement,
+                    &self.movement,
                     party.travel.overworld.as_ref(),
                     key,
                     *direction,
@@ -136,20 +203,23 @@ impl Prepared {
 
     /// Both collision and presentation use this selection, including destroyed
     /// ranches and the late Tethe'alla terrain. Missing alternates fail preparation.
-    pub fn terrain<'a>(
-        &'a self,
+    pub fn terrain(
+        &self,
         world: World,
         persistent: &PersistentState,
-    ) -> Result<Vec<(TileCoordinate, &'a TileResources)>> {
+    ) -> Result<(
+        collision::Terrain,
+        std::collections::BTreeSet<TileCoordinate>,
+    )> {
         let mut locations = self.locations()?;
         let party = persistent.party.as_ref().context("world party missing")?;
-        let library = self.files.library().context("world namespace missing")?;
+        let library = self.namespace()?;
         let progress = Progress::saved(persistent, party, library);
         locations.refresh(&progress)?;
         let alternates = self
             .story_rules
             .terrain_variants(&locations, &progress, world)?;
-        self.definition.worlds[world.index()]
+        let meshes = self.worlds[world.index()]
             .iter()
             .map(|tile| {
                 let coordinate = TileCoordinate::new(tile.column, tile.row)?;
@@ -160,48 +230,39 @@ impl Prepared {
                 } else {
                     &tile.base
                 };
-                Ok((coordinate, resources))
-            })
-            .collect()
-    }
-
-    /// Build collision from the same selected tiles used to draw this world.
-    pub fn collision(
-        &self,
-        tiles: &[(TileCoordinate, &TileResources)],
-    ) -> Result<collision::Terrain> {
-        let meshes = tiles
-            .iter()
-            .map(|(coordinate, resources)| {
-                Ok((*coordinate, collision::Mesh::new(&resources.ground)?))
+                Ok((coordinate, collision::Mesh::new(&resources.ground)?))
             })
             .collect::<Result<Vec<_>>>()?;
-        collision::Terrain::new(meshes, self.definition.movement.collision)
+        let terrain = collision::Terrain::new(meshes, self.movement.collision)?;
+        Ok((terrain, alternates))
     }
 
     pub fn assets(&self, world: World, persistent: &PersistentState) -> Result<Arc<Assets>> {
-        let terrain = self.collision(&self.terrain(world, persistent)?)?;
-        Ok(Arc::new(Assets {
-            files: self.files.clone(),
+        let (terrain, _) = self.terrain(world, persistent)?;
+        Ok(self.bind(world, terrain))
+    }
+
+    /// The live world keeps the captured program, menu and namespace together.
+    /// Only the selected terrain and active simulation tables vary by entry.
+    pub(super) fn bind(&self, world: World, terrain: collision::Terrain) -> Arc<Assets> {
+        Arc::new(Assets {
+            prepared: self.clone(),
             world,
             terrain: Arc::new(terrain),
-            rules: Arc::new(super::Rules::new(self.definition.encounters.clone())?),
-            movement: Arc::new(self.definition.movement.clone()),
-            landmarks: Arc::new(self.definition.landmarks.clone()),
-            program: self.program.clone(),
-            story_rules: self.story_rules.clone(),
-            resources: self.resources.clone(),
-            menu_scripts: self.menu_scripts.clone(),
-            rheairds_item: self.definition.rheairds_item.clone(),
-        }))
+        })
     }
 }
 
-/// Reuse the scene's actual namespace and collision fixture for completion/lifecycle tests.
+/// Use the same assembled package for ordinary entry, completion and script replacement.
 #[cfg(test)]
-pub(super) fn test_prepared(assets: &Assets) -> Result<Prepared> {
+pub(super) fn test_package(
+    landmarks: resonance_content::overworld::Landmarks,
+    files: Arc<Files>,
+    resources: Arc<ResourceLibrary>,
+    program: Arc<Program>,
+) -> Result<Prepared> {
     use resonance_content::overworld::{
-        TILE_COLUMNS, TILE_ROWS, TerrainSurface, TerrainTile, Visuals,
+        TILE_COLUMNS, TILE_ROWS, TerrainSurface, TerrainTile, TileResources, Visuals,
     };
     let tiles = || {
         (0..TILE_ROWS)
@@ -230,9 +291,9 @@ pub(super) fn test_prepared(assets: &Assets) -> Result<Prepared> {
     Ok(Prepared {
         definition: Arc::new(Package {
             script: "world/scenario.sym".into(),
-            movement: (*assets.movement).clone(),
-            encounters: assets.rules.0.clone(),
-            landmarks: (*assets.landmarks).clone(),
+            movement: super::travel::tests::parameters(),
+            encounters: Arc::new(super::tests::tables().try_into()?),
+            landmarks: Arc::new(landmarks),
             worlds: [tiles(), tiles()],
             visuals: Visuals {
                 dust: Default::default(),
@@ -242,13 +303,16 @@ pub(super) fn test_prepared(assets: &Assets) -> Result<Prepared> {
                 sky_fog_colors: Default::default(),
                 cinematics: Default::default(),
             },
-            rheairds_item: assets.rheairds_item.clone(),
+            rheairds_item: None,
         }),
-        files: assets.files.clone(),
-        resources: assets.resources.clone(),
-        menu_scripts: assets.menu_scripts.clone(),
-        program: assets.program.clone(),
-        story_rules: assets.story_rules.clone(),
+        menu: Resources::prepared(
+            files,
+            resources.session_data.clone().unwrap(),
+            Some(crate::menu::script::Catalog::stock()?),
+        ),
+        resources,
+        program,
+        story_rules: super::scripts::fixture(),
     })
 }
 
@@ -278,13 +342,12 @@ mod tests {
                 .map(|tile| (tile.column(), tile.row()))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(selected(World::Sylvarant, 0, false, 19), [(10, 8)]);
-        assert_eq!(selected(World::Sylvarant, 0, false, 16), [(0, 6), (0, 7)]);
-        assert_eq!(selected(World::Sylvarant, 0, true, 0), [(9, 6)]);
-        assert!(selected(World::TetheAlla, 22_600_999, true, 19).is_empty());
-        assert_eq!(
-            selected(World::TetheAlla, 22_601_000, false, 0),
-            [(5, 5), (6, 5)]
+        resonance_content::observe!(
+            selected(World::Sylvarant, 0, false, 19) => [(10, 8)],
+            selected(World::Sylvarant, 0, false, 16) => [(0, 6), (0, 7)],
+            selected(World::Sylvarant, 0, true, 0) => [(9, 6)],
+            selected(World::TetheAlla, 22_600_999, true, 19).is_empty(),
+            selected(World::TetheAlla, 22_601_000, false, 0) => [(5, 5), (6, 5)],
         );
     }
 }

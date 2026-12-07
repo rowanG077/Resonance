@@ -4,24 +4,22 @@ use resonance_content::animation::{
     Bone, Channel, FRAME_HZ, Interpolation, Motion, NodeTrack, Skeleton, Track, Transform,
 };
 
+const MAGIC: u32 = 0x007b_7960;
+
 /// Native actor packages may store a motion directly or in a compressed entry.
 pub(crate) fn expand(native: &[u8]) -> Result<Vec<u8>> {
-    if dol::u32(native, 0)? == 0x007b_7960 {
+    if dol::u32(native, 0)? == MAGIC {
         Ok(native.to_vec())
     } else {
         crate::compression::decode(native)
     }
 }
 
-fn float(bytes: &[u8], at: usize) -> Result<f32> {
-    Ok(f32::from_bits(dol::u32(bytes, at)?))
-}
-
 fn values<const N: usize>(bytes: &[u8], at: usize, width: usize, scale: f32) -> Result<[f32; N]> {
     read_array(|index| {
         let offset = at + index * width;
         let value = if width == 4 {
-            float(bytes, offset)?
+            f32::from_bits(dol::u32(bytes, offset)?)
         } else {
             f32::from(dol::signed(bytes, offset)?)
         } * scale;
@@ -30,6 +28,7 @@ fn values<const N: usize>(bytes: &[u8], at: usize, width: usize, scale: f32) -> 
     })
 }
 
+#[derive(Default)]
 struct Curve<const N: usize> {
     value: Vec<[f32; N]>,
     incoming: Vec<[f32; N]>,
@@ -42,7 +41,7 @@ struct Curve<const N: usize> {
 // separate pointer to the controls. Absent channels take no space.
 struct TrackKeys<'a> {
     bytes: &'a [u8],
-    keys: &'a [usize],
+    keys: Vec<(usize, usize)>,
     value_offset: usize,
     tangent_offset: usize,
 }
@@ -65,17 +64,12 @@ impl TrackKeys<'_> {
             (mode >= 2, mode == 3)
         };
         let mut result = Curve {
-            value: Vec::new(),
-            incoming: Vec::new(),
-            outgoing: Vec::new(),
-            ease: Vec::new(),
             mode,
+            ..Default::default()
         };
         let bytes = self.bytes;
         let size = N * width;
-        for &key in self.keys {
-            let source = dol::u32(bytes, key + 4)? as usize;
-            let control_at = dol::u32(bytes, key + 8)? as usize;
+        for &(source, control_at) in &self.keys {
             ensure!(source != 0, "missing native motion key");
             result
                 .value
@@ -104,7 +98,6 @@ impl TrackKeys<'_> {
 
 struct SourceTrack {
     node: u16,
-    bone: Option<usize>,
     duration: f32,
     times: Vec<f32>,
     scale: Option<Curve<3>>,
@@ -113,69 +106,116 @@ struct SourceTrack {
 }
 
 /// Native curves and their source labels shared by the outputs for one motion.
-struct Decoded {
+pub(crate) struct Decoded {
     names: Vec<String>,
+    pose_names: Vec<String>,
     duration: f32,
     tracks: Vec<SourceTrack>,
 }
 
 impl Decoded {
-    fn read(bytes: &[u8], bindings: &[(u16, String)]) -> Result<Self> {
-        let track_count = usize::from(dol::u16(bytes, 12)?);
-        ensure!(
-            dol::u32(bytes, 0)? == 0x007b_7960
-                && dol::u32(bytes, 4)? == 24
-                && dol::u16(bytes, 10)? == 1
-                && (1..=512).contains(&track_count),
-            "unsupported animation header: magic={:#x}, header={}, kind={}, tracks={track_count}",
-            dol::u32(bytes, 0)?,
-            dol::u32(bytes, 4)?,
-            dol::u16(bytes, 10)?
-        );
-        ensure!(
-            dol::u32(bytes, 28)? == 36
-                && usize::from(dol::u16(bytes, 32)?) == track_count
-                && dol::u16(bytes, 34)? == 0,
-            "unsupported animation descriptor"
-        );
-        let rows = lookup!(bytes[36..36 + track_count * 16] => "truncated animation track table")?;
-        // Some banks advertise truncated or unrelated labels. In that case
-        // the receiver falls back to numeric IDs for the entire motion.
-        let mut names = source_names(bytes).unwrap_or_default();
-        if !names
-            .iter()
-            .any(|name| bindings.iter().any(|(_, model)| model == name))
-        {
-            names.clear();
+    // Retained Steam records reverse only the directories. All vertex values
+    // and tangents still use the original big-endian curve format.
+    pub fn retained(input: &[u8]) -> Result<Self> {
+        let unpacked;
+        let bytes =
+            if input.starts_with(&MAGIC.to_le_bytes()) || input.starts_with(&MAGIC.to_be_bytes()) {
+                input
+            } else {
+                unpacked = crate::compression::decode(input)?;
+                &unpacked
+            };
+        Self::decode(bytes, bytes.starts_with(&MAGIC.to_le_bytes()))
+    }
+
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        Self::decode(bytes, false)
+    }
+
+    fn decode(bytes: &[u8], retained: bool) -> Result<Self> {
+        let word = if retained { le::word } else { dol::u32 };
+        let half = if retained { le::half } else { dol::u16 };
+        let track_count = usize::from(half(bytes, 12)?);
+        let magic = word(bytes, 0)?;
+        let header = word(bytes, 4)?;
+        let kind = half(bytes, 10)?;
+        requirements! {
+            "unsupported animation header: magic={magic:#x}, header={header}, kind={kind}, tracks={track_count}" =>
+                magic == MAGIC, header == 24, kind == 1, (1..=512).contains(&track_count);
+            "unsupported animation descriptor" =>
+                word(bytes, 28)? == 36, usize::from(half(bytes, 32)?) == track_count, half(bytes, 34)? == 0;
         }
+        let first_key = 36 + track_count * 16;
+        let rows = lookup!(bytes[36..first_key] => "truncated animation track table")?;
+        let key_end = first_key + usize::from(half(bytes, 14)?) * 12;
+        if retained {
+            // Validate all key records, including unreferenced ones.
+            let table =
+                lookup!(bytes[first_key..key_end] => "retained motion tables exceed source")?;
+            for row in table.as_chunks::<12>().0 {
+                for at in [4, 8] {
+                    let pointer = word(row, at)? as usize;
+                    ensure!(
+                        pointer == 0 || (key_end..bytes.len()).contains(&pointer),
+                        "retained key overlaps tables or exceeds source"
+                    );
+                }
+            }
+        }
+
+        // Invalid name directories select numeric IDs for the entire clip.
+        // Curve matching uses the original escaped bytes. Pose labels are Shift JIS.
+        let mut at = word(bytes, 20)? as usize;
+        let mut labels = Vec::new();
+        if at != 0 && word(bytes, 16)? != 0 {
+            labels = read_rows(0..track_count, |_| {
+                let tail = lookup!(bytes[at..] => "animation name table exceeds source")?;
+                let name = terminated(tail, "unterminated animation joint name")?;
+                at += name.len() + 1;
+                Ok(name)
+            })
+            .unwrap_or_default();
+        }
+        let names = map_rows(&labels, |name| name.escape_ascii().to_string());
+        let pose_names = labels
+            .iter()
+            .map(|name| {
+                encoding_rs::SHIFT_JIS
+                    .decode_without_bom_handling_and_without_replacement(name)
+                    .map(|name| name.into_owned())
+            })
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+
         let mut tracks = Vec::with_capacity(track_count);
         let mut duration = 0_f32;
         for (index, row) in rows.as_chunks::<16>().0.iter().enumerate() {
-            let count = usize::from(dol::u16(row, 8)?);
-            let table = dol::u32(row, 4)? as usize;
-            let format = row[12];
-            let flags = row[13];
-            let period = float(row, 0)?;
+            let period = f32::from_bits(word(row, 0)?);
+            let table = word(row, 4)? as usize;
+            let count = usize::from(half(row, 8)?);
+            let node = half(row, 10)?;
+            let [format, flags, mode] = [row[12], row[13], row[14]];
+            if retained {
+                requirements!("retained track exceeds key table" =>
+                    table >= first_key, (table - first_key).is_multiple_of(12),
+                    table.checked_add(count * 12).is_some_and(|end| end <= key_end));
+            }
             duration = duration.max(period);
-            let mode = row[14];
             let has_rotation = flags & 8 != 0;
             let rotation_mode = mode >> 4;
             let scale_mode = (mode >> 2) & 3;
             let translation_mode = mode & 3;
-            ensure!(
-                period.is_finite()
-                    && period > 0.
-                    && count >= 1
-                    && (if has_rotation {
-                        matches!(rotation_mode, 0 | 4 | 5 | 6)
-                    } else {
-                        rotation_mode == 0
-                    })
-                    && row[15] == 1
-                    && flags & !0x0b == 0
-                    && flags & 0x0b != 0
-                    && matches!(format >> 4, 3 | 4),
-                "unsupported animation track {index}"
+            requirements!("unsupported animation track {index}" =>
+                period.is_finite(), period > 0.,
+                count >= 1,
+                (if has_rotation {
+                    matches!(rotation_mode, 0 | 4 | 5 | 6)
+                } else {
+                    rotation_mode == 0
+                }),
+                row[15] == 1,
+                flags & !0x0b == 0, flags & 0x0b != 0,
+                matches!(format >> 4, 3 | 4)
             );
             let width = if format >> 4 == 4 { 4 } else { 2 };
             let scale = if width == 4 {
@@ -183,30 +223,28 @@ impl Decoded {
             } else {
                 2_f32.powi(-i32::from(format & 15))
             };
-            let keys = (0..count).map(|key| table + key * 12).collect::<Vec<_>>();
-            let times = read_rows(&keys, |&key| float(bytes, key))?;
-            ensure!(
-                times.first() == Some(&0.)
-                    && times.last().is_some_and(|&last| last <= period)
-                    && times.windows(2).all(|pair| pair[0] <= pair[1]),
-                "invalid animation key times"
+            // All three channels share these pointers. Decode each key once,
+            // then advance the component offsets as channels are admitted.
+            let (times, keys): (Vec<_>, Vec<_>) = read_table(0..count, |i| {
+                let at = table + i * 12;
+                let time = f32::from_bits(word(bytes, at)?);
+                Ok((
+                    time,
+                    (word(bytes, at + 4)? as usize, word(bytes, at + 8)? as usize),
+                ))
+            })?;
+            requirements!("invalid animation key times" =>
+                times.first() == Some(&0.), times.last().is_some_and(|&last| last <= period),
+                times.windows(2).all(|pair| pair[0] <= pair[1])
             );
             let mut reader = TrackKeys {
                 bytes,
-                keys: &keys,
+                keys,
                 value_offset: 0,
                 tangent_offset: 0,
             };
-            let node = dol::u16(row, 10)?;
-            let bone = bindings
-                .iter()
-                .position(|(id, model)| match names.get(index) {
-                    Some(name) => model == name,
-                    None => *id == node,
-                });
             tracks.push(SourceTrack {
                 node,
-                bone,
                 duration: period,
                 times,
                 scale: reader.curve(flags & 2 != 0, scale_mode, width, scale)?,
@@ -216,9 +254,86 @@ impl Decoded {
         }
         Ok(Self {
             names,
+            pose_names,
             duration,
             tracks,
         })
+    }
+
+    fn targets<'a>(
+        &'a self,
+        bindings: &'a [(u16, String)],
+        labels: &'a [String],
+    ) -> impl Iterator<Item = (&'a SourceTrack, Option<usize>, Option<&'a String>)> {
+        // A bank can advertise unrelated labels. Use names only when the
+        // receiver recognizes one. Unmatched nodes remain editable in GLB.
+        let by_name = labels
+            .iter()
+            .any(|name| bindings.iter().any(|(_, joint)| joint == name));
+        self.tracks.iter().enumerate().map(move |(i, track)| {
+            let name = if by_name { labels.get(i) } else { None };
+            let target = bindings.iter().position(|(id, joint)| match name {
+                Some(name) => name == joint,
+                None => *id == track.node,
+            });
+            (track, target, name)
+        })
+    }
+
+    pub fn pose_chains(
+        &self,
+        bindings: &[(u16, String)],
+        friendly: &[String],
+        dynamics: &resonance_content::secondary_motion::Definition,
+    ) -> Vec<String> {
+        let animated = self
+            .targets(bindings, &self.pose_names)
+            .filter(|(track, _, _)| track.times.len() > 2)
+            .filter_map(|(_, index, _)| friendly.get(index?).map(String::as_str))
+            .collect();
+        let mut selected = dynamics.animated_chains(&animated);
+        selected.sort();
+        selected
+    }
+
+    pub fn first_target(&self) -> usize {
+        usize::from(self.tracks[0].node)
+    }
+
+    pub fn bind_retained(
+        &self,
+        skeleton: &mut Skeleton,
+        names: &[String],
+        dynamics: &resonance_content::secondary_motion::Definition,
+    ) -> Result<(Motion, Vec<String>)> {
+        // Steam uppercases the rig labels while retained motions keep their
+        // original case. A different skeleton order makes numeric fallback
+        // unsafe on named clips (e.g. a Desian Mage wrist would drive an ear).
+        // Restore only unambiguous spellings for both pose and curve binding.
+        let labels = &self.names;
+        let bindings = read_rows(names.iter().enumerate(), |(id, name)| {
+            let mut matches = labels
+                .iter()
+                .filter(|label| name.eq_ignore_ascii_case(label));
+            let source = match matches.next() {
+                Some(label)
+                    if matches.all(|other| other == label)
+                        && names
+                            .iter()
+                            .filter(|n| n.eq_ignore_ascii_case(name))
+                            .count()
+                            == 1 =>
+                {
+                    label
+                }
+                _ => name,
+            };
+            Ok((u16::try_from(id)?, source.clone()))
+        })?;
+
+        let friendly = map_rows(&skeleton.bones, |b| b.name.clone());
+        let chains = self.pose_chains(&bindings, &friendly, dynamics);
+        Ok((self.bind(skeleton, &bindings)?, chains))
     }
 }
 
@@ -251,13 +366,12 @@ fn vector(curve: &Curve<3>, a: usize, b: usize, t: f32) -> [f32; 3] {
     })
 }
 
+fn dot<const N: usize>(a: [f32; N], b: [f32; N]) -> f32 {
+    a.into_iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
 fn spherical(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
-    let dot = a
-        .iter()
-        .zip(b)
-        .map(|(a, b)| a * b)
-        .sum::<f32>()
-        .clamp(-1., 1.);
+    let dot = dot(a, b).clamp(-1., 1.);
     if 1. + dot <= 0.000001 {
         let other = [-b[1], b[0], -b[3], b[2]];
         let angle = std::f32::consts::FRAC_PI_2 * t;
@@ -331,14 +445,7 @@ type Key<const N: usize> = (f32, [f32; N]);
 fn error<const N: usize>((time, actual): Key<N>, (a, av): Key<N>, (b, bv): Key<N>) -> f32 {
     let mut predicted = interpolate(av, bv, (time - a) / (b - a));
     // Opposite signs describe the same rotation.
-    if N == 4
-        && actual
-            .iter()
-            .zip(predicted)
-            .map(|(x, y)| x * y)
-            .sum::<f32>()
-            < 0.
-    {
+    if N == 4 && dot(actual, predicted) < 0. {
         predicted = predicted.map(|value| -value);
     }
     let tolerance = if N == 4 { 0.00001 } else { 0.0005 };
@@ -429,9 +536,7 @@ fn bake<const N: usize>(
         return Ok(Channel {
             interpolation: Interpolation::Linear,
             times: times.to_vec(),
-            values: (0..times.len())
-                .map(|age| sample_frame(age as f32 * 0.5))
-                .collect(),
+            values: map_rows(0..times.len(), |age| sample_frame(age as f32 * 0.5)),
         });
     }
     let sample = |seconds: f32| sample_frame(seconds * FRAME_HZ);
@@ -440,11 +545,7 @@ fn bake<const N: usize>(
     // cannot store duplicate input times, so preserve both sides at adjacent
     // representable times instead of dropping either key.
     let end = source.duration / FRAME_HZ;
-    let mut boundaries = source
-        .times
-        .iter()
-        .map(|time| time / FRAME_HZ)
-        .collect::<Vec<_>>();
+    let mut boundaries = map_rows(&source.times, |time| time / FRAME_HZ);
     boundaries.push(end);
     for pair in source.times.windows(2).filter(|pair| pair[0] == pair[1]) {
         let at = pair[0] / FRAME_HZ;
@@ -509,38 +610,27 @@ pub(crate) fn sample_bound_points(
     bones: &[u16],
     lifetime: u32,
 ) -> Result<Vec<Vec<[f32; 3]>>> {
-    let motion = Decoded::read(bytes, bindings)?;
+    let motion = Decoded::read(bytes)?;
     let duration = motion.duration;
-    ensure!(
-        bindings.len() == skeleton.bones.len(),
-        "native motion rig differs from model"
-    );
+    requirements!("native motion rig differs from model" => bindings.len() == skeleton.bones.len());
     let final_age = lifetime.min((duration * 2.).ceil() as u32);
-    let times = (0..=final_age)
-        .map(|age| age as f32 * 0.5 / FRAME_HZ)
-        .collect::<Vec<_>>();
-    let tracks = motion
-        .tracks
-        .iter()
-        .filter_map(|track| {
-            track
-                .bone
-                .map(|bone| track.bake(skeleton, bone, Some(&times)))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let times = map_rows(0..=final_age, |age| age as f32 * 0.5 / FRAME_HZ);
+    let tracks = read_rows(
+        motion
+            .targets(bindings, &motion.names)
+            .filter_map(|(track, bone, _)| Some((track, bone?))),
+        |(track, bone)| track.bake(skeleton, bone, Some(&times)),
+    )?;
     let motion = Motion {
         duration_frames: duration,
         tracks,
     };
-    (0..=final_age)
-        .map(|age| {
-            let frame = (age as f32 * 0.5).min(duration);
-            bones
-                .iter()
-                .map(|&bone| skeleton.sample_point(&motion, frame, bone, [0.; 3]))
-                .collect()
+    read_rows(0..=final_age, |age| {
+        let frame = (age as f32 * 0.5).min(duration);
+        read_rows(bones, |&bone| {
+            skeleton.sample_point(&motion, frame, bone, [0.; 3])
         })
-        .collect()
+    })
 }
 
 fn unbound_bone(name: String) -> Bone {
@@ -553,94 +643,118 @@ fn unbound_bone(name: String) -> Bone {
     }
 }
 
-/// Original joint labels in track order, if the motion has a name table.
-pub fn source_names(bytes: &[u8]) -> Result<Vec<String>> {
-    track_names(bytes, |label| Ok(label.escape_ascii().to_string()))
-}
-
-pub(crate) fn track_names(
-    bytes: &[u8],
-    decode: impl Fn(&[u8]) -> Result<String>,
-) -> Result<Vec<String>> {
-    let count = usize::from(dol::u16(bytes, 12)?);
-    let mut names = Vec::new();
-    let mut cursor = dol::u32(bytes, 20)? as usize;
-    if cursor != 0 && dol::u32(bytes, 16)? != 0 {
-        for _ in 0..count {
-            let tail = lookup!(bytes[cursor..] => "animation name table exceeds source")?;
-            let end = tail
-                .iter()
-                .position(|&byte| byte == 0)
-                .context("unterminated animation joint name")?;
-            names.push(decode(&tail[..end])?);
-            cursor += end + 1;
-        }
-    }
-    Ok(names)
-}
-
 pub(crate) fn encode_bound(
     bytes: &[u8],
     model_glb: &[u8],
     bindings: &[(u16, String)],
 ) -> Result<Vec<u8>> {
     let mut skeleton = Skeleton::from_glb(model_glb)?;
-    bind(bytes, &mut skeleton, bindings)?.encode(&skeleton)
+    Decoded::read(bytes)?
+        .bind(&mut skeleton, bindings)?
+        .encode(&skeleton)
 }
 
-/// Bind every native track. Joints absent from this body become additional
-/// named GLB nodes, so only clips with the same resulting rig can share a bank.
-pub fn bind(bytes: &[u8], skeleton: &mut Skeleton, bindings: &[(u16, String)]) -> Result<Motion> {
-    ensure!(
-        bindings.len() == skeleton.bones.len(),
-        "native model and GLB bone counts differ"
-    );
-    let motion = Decoded::read(bytes, bindings)?;
-    let readable = crate::world_gpl::animation_target_bindings(
-        motion
-            .tracks
+impl Decoded {
+    /// Bind every native track. Joints absent from this body become additional
+    /// named GLB nodes, so only clips with the same resulting rig can share a bank.
+    pub fn bind(&self, skeleton: &mut Skeleton, bindings: &[(u16, String)]) -> Result<Motion> {
+        requirements!("native model and GLB bone counts differ" =>
+            bindings.len() == skeleton.bones.len()
+        );
+        let targets: Vec<_> = self.targets(bindings, &self.names).collect();
+        let readable = crate::world_gpl::animation_target_bindings(
+            targets
+                .iter()
+                .filter_map(|(track, _, name)| Some((track.node, name.cloned()?)))
+                .collect(),
+        );
+        let mut used = skeleton
+            .bones
             .iter()
-            .zip(motion.names)
-            .map(|(track, name)| (track.node, name))
-            .collect(),
-    );
-    let mut used = skeleton
-        .bones
-        .iter()
-        .map(|bone| bone.name.clone())
-        .collect::<BTreeSet<_>>();
-    let mut bound = BTreeSet::new();
-    let mut tracks = Vec::with_capacity(motion.tracks.len());
-    for (index, track) in motion.tracks.iter().enumerate() {
-        // The native receiver uses the first track for each actual target.
-        // Keep later tracks as separate editable nodes without replacing it.
-        if let Some(bone) = track.bone
-            && bound.insert(skeleton.bones[bone].name.clone())
-        {
-            tracks.push(track.bake(skeleton, bone, None)?);
-            continue;
-        }
-        let base = track
-            .bone
-            .map(|bone| skeleton.bones[bone].name.clone())
-            .or_else(|| readable.get(index).map(|(_, name)| name.clone()))
-            .unwrap_or_else(|| format!("joint-{}", track.node));
-        let mut name = base.clone();
-        if !used.insert(name.clone()) {
-            name = format!("{base}-source-{}", track.node);
-            for suffix in 2.. {
-                if used.insert(name.clone()) {
-                    break;
-                }
-                name = format!("{base}-source-{}-{suffix}", track.node);
+            .map(|bone| bone.name.clone())
+            .collect::<BTreeSet<_>>();
+        let mut bound = BTreeSet::new();
+        let mut tracks = Vec::with_capacity(targets.len());
+        for (index, (track, bone, _)) in targets.into_iter().enumerate() {
+            // The native receiver uses the first track for each actual target.
+            // Keep later tracks as separate editable nodes without replacing it.
+            if let Some(bone) = bone
+                && bound.insert(skeleton.bones[bone].name.clone())
+            {
+                tracks.push(track.bake(skeleton, bone, None)?);
+                continue;
             }
+            let base = bone
+                .map(|bone| skeleton.bones[bone].name.clone())
+                .or_else(|| readable.get(index).map(|(_, name)| name.clone()))
+                .unwrap_or_else(|| format!("joint-{}", track.node));
+            let mut name = base.clone();
+            if !used.insert(name.clone()) {
+                name = format!("{base}-source-{}", track.node);
+                for suffix in 2.. {
+                    if used.insert(name.clone()) {
+                        break;
+                    }
+                    name = format!("{base}-source-{}-{suffix}", track.node);
+                }
+            }
+            let bone = skeleton.bones.len();
+            skeleton.bones.push(unbound_bone(name));
+            tracks.push(track.bake(skeleton, bone, None)?);
         }
-        let bone = skeleton.bones.len();
-        skeleton.bones.push(unbound_bone(name));
-        tracks.push(track.bake(skeleton, bone, None)?);
+        Ok(Motion {
+            duration_frames: self.duration,
+            tracks,
+        })
     }
-    Ok(Motion {
-        duration_frames: motion.duration,
-        tracks,
-    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use resonance_content::animation::Transform;
+    use serde_json::json;
+    #[test]
+    fn mixed_records_keep_gc_values_and_bind_to_the_current_glb() -> Result<()> {
+        let mut bytes = native_row!(88; 0 => 0x007b7960u32, 4 => 24u32,
+            10 => 1u16, 12 => 1u16, 14 => 2u16, 28 => 36u32, 32 => 1u16,
+            36 => 10f32, 40 => 52u32, 44 => 2u16, 56 => 76u32, 64 => 10f32, 68 => 76u32);
+        bytes[48..52].copy_from_slice(&[0x40, 1, 1, 1]);
+        for (at, value) in [(76, 3f32), (80, 4.), (84, 5.)] {
+            bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        let mesh = resonance_formats::gltf::pack_glb(
+            &json!({"asset":{"version":"2.0"}, "nodes":[{"name":"root","extras":{"resonance_bone":0}}],"scene":0,"scenes":[{"nodes":[0]}]}),
+            &[],
+        )?;
+        // The two native record layouts must bake the same motion and
+        // share the big-endian payload unchanged.
+        let mut disc = bytes;
+        for at in [0, 4, 28, 36, 40, 56, 64, 68] {
+            disc[at..at + 4].reverse();
+        }
+        for at in [10, 12, 14, 32, 44] {
+            disc[at..at + 2].reverse();
+        }
+        let convert = |source: &[u8]| -> Result<Vec<u8>> {
+            let mut skeleton = Skeleton::from_glb(&mesh)?;
+            let (motion, _) = Decoded::retained(source)?.bind_retained(
+                &mut skeleton,
+                &["root".into()],
+                &Default::default(),
+            )?;
+            motion.encode(&skeleton)
+        };
+        let encoded = convert(&bytes)?;
+        observe!(&disc[76..] => &bytes[76..], convert(&disc)? => encoded);
+        let motion = Motion::decode_for_skeleton(&encoded, &Skeleton::from_glb(&mesh)?)?;
+        observe!(
+            motion.duration_frames => 10.,
+            motion.tracks[0].sample(5., Transform::default())?.translation => [3., 4., 5.],
+            Decoded::retained(&bytes[..60]).is_err(),
+        );
+        bytes[56..60].copy_from_slice(&4u32.to_le_bytes());
+        assert!(Decoded::retained(&bytes).is_err());
+        Ok(())
+    }
 }

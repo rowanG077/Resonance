@@ -1,4 +1,5 @@
 use super::*;
+use crate::tests::scenario::Step::Pause;
 use crate::{
     ActorAvailability, ActorId, Cue, Side,
     tests::{actor, prepare_actors},
@@ -62,8 +63,7 @@ fn poison_is_nonlethal_and_uses_full_hp_without_recovery_or_contact_modifiers() 
         owner.guard.active = true;
         let tp = owner.tp;
         owner.advance_condition_ticks(31);
-        assert_eq!(owner.hp, expected);
-        assert_eq!(owner.tp, tp);
+        assert_eq!(owner.vitals(), (expected, tp));
         assert!(owner.available());
     }
 }
@@ -88,24 +88,24 @@ fn cure_removes_poison_and_its_clock_without_removing_equipment_poison() {
         }
         assert!(owner.advance_conditions(true));
     }
+
+    let mut owner = poisoned(ConditionSet::EMPTY, ConditionSet::EMPTY);
+    owner.apply_rolled_ailment(PoisonMild, 0, true);
+    owner.conditions.cure(Cure::Physical);
+    assert_eq!(owner.conditions.periodic_effects().len(), 1);
+    owner.conditions.clear_base(false);
+    assert!(owner.conditions.periodic_effects().is_empty());
 }
 
 #[test]
 fn phase_and_unavailable_actors_hold_poison() {
     let mut owner = poisoned(PoisonMild.into(), ConditionSet::EMPTY);
     let before = owner.conditions.clone();
-    owner.advance_conditions(false);
-    for availability in [
+    owner.check_condition_hold([
         ActorAvailability::Dead,
         ActorAvailability::Absent,
         ActorAvailability::Petrified,
-    ] {
-        owner.availability = availability;
-        assert!(!owner.advance_conditions(true));
-        assert_eq!(owner.conditions, before);
-    }
-    owner.availability = ActorAvailability::Active;
-    owner.hit_stop = 10;
+    ]);
     owner.advance_conditions(true);
     assert_ne!(owner.conditions, before);
     assert_eq!(owner.hp, 300);
@@ -114,10 +114,10 @@ fn phase_and_unavailable_actors_hold_poison() {
 #[test]
 fn global_pauses_hold_a_due_poison_pulse_but_hit_stop_does_not() -> Result<()> {
     let owner = poisoned(PoisonMild.into(), ConditionSet::EMPTY);
-    let mut battle = prepare_actors(vec![owner, actor(Side::Enemy)], 17).finish()?;
+    let mut battle = prepare_actors([owner, actor(Side::Enemy)], 17).finish()?;
     battle.condition_visits(30);
     let before = battle.actors[0].conditions.clone();
-    battle.step_paused()?;
+    battle.play(Pause)?;
     assert_eq!(battle.actors[0].conditions, before);
     battle.actors[0].hit_stop = 9;
     let frame = battle.idle()?;

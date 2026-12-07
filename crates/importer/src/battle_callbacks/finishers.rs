@@ -1,6 +1,7 @@
 //! Stored finishers share an initializer for the camera, stage and protective
 //! timers. Their per-frame callbacks schedule projectiles and presentation.
 use super::*;
+use resonance_content::battle_action::Command as Op;
 use resonance_content::battle_action::WeaponSlot;
 
 impl Callback<'_> {
@@ -70,15 +71,13 @@ fn effect(code: &[u8], call: usize) -> Result<u16> {
 
 pub(super) fn attach(
     source: &Source,
-    image: &PeImage,
-    member: u16,
-    bytes: &[u8],
+    script: &Callback<'_>,
+    rules: HitRules<'_>,
     attack: &mut Attack,
 ) -> Result<()> {
-    let script = Callback::read(image, member)?;
-    let package = skill_package(source, image, member)?;
+    let image = script.image;
+    let package = skill_package(source, image, script.member)?;
     let projectiles = scene_member(&package, 0x18c)?.context("missing finisher projectiles")?;
-    let rules = le::section(bytes, 0, "missing finisher hits")?;
     for launch in script.launches()? {
         let row = crate::le::chunk::<400>(projectiles, launch.offset)
             .context("missing finisher projectile")?;
@@ -96,9 +95,9 @@ pub(super) fn attach(
         ));
     }
 
-    let mut track = script.initialize(image, attack)?;
-    script.weapons(image, &mut track, &mut attack.events)?;
-    script.cutins(image, &mut track, &mut attack.events)?;
+    let mut track = script.initialize(attack)?;
+    script.weapons(&mut track, &mut attack.events)?;
+    script.cutins(&mut track, &mut attack.events)?;
 
     let menu = source.menu()?;
     for (index, notice) in script.notices()?.iter().enumerate() {
@@ -116,7 +115,8 @@ pub(super) fn attach(
 }
 
 impl Callback<'_> {
-    fn initialize(&self, image: &PeImage, attack: &mut Attack) -> Result<Vec<(u16, Presentation)>> {
+    fn initialize(&self, attack: &mut Attack) -> Result<Vec<(u16, Presentation)>> {
+        let image = self.image;
         let init = self.initializer;
         let start = self.address - init.len() as u32;
         let initial_call = |target| {
@@ -144,9 +144,9 @@ impl Callback<'_> {
         attack.events.extend([
             (
                 0,
-                Event::TransitionProtection(word(tint, 0xbd)?.try_into()?),
+                Event::Command(Op::TransitionProtection(word(tint, 0xbd)?.try_into()?)),
             ),
-            (0, Event::ActionScene { party_protection }),
+            (0, Event::Command(Op::ActionScene { party_protection })),
         ]);
         let mut track = vec![
             (
@@ -170,8 +170,8 @@ impl Callback<'_> {
         // effects and sword attachments need the presentation track instead.
         let mut effects = self.calls(0x489700).peekable();
         if effects.peek().is_none() && self.calls(0x40cd10).next().is_none() {
-            attack.effect = Some(initial);
-            attack.skill_effects = true;
+            attack.callbacks.effect = Some(initial);
+            attack.callbacks.skill_effects = true;
         } else {
             track.push((
                 0,
@@ -196,10 +196,10 @@ impl Callback<'_> {
 
     fn weapons(
         &self,
-        image: &PeImage,
         track: &mut Vec<(u16, Presentation)>,
         events: &mut Vec<(u16, Event)>,
     ) -> Result<()> {
+        let image = self.image;
         let code = self.code;
         // Kratos and Lloyd equip a stored sword, then restore their equipment.
         let mut swaps = self.calls(0x43e600);
@@ -240,10 +240,10 @@ impl Callback<'_> {
             if op[0] == 0x75 && op[2..8] == [0xc6, 0x86, 0x60, 0x35, 1, 0] {
                 events.push((
                     self.age(i)?,
-                    Event::ActionWeaponVisibility {
-                        slot: WeaponSlot(0),
-                        visible: op[8] != 0,
-                    },
+                    Event::Command(Op::ActionWeaponVisibility(vec![(
+                        Some(WeaponSlot(0)),
+                        op[8] != 0,
+                    )])),
                 ));
             }
         }
@@ -253,10 +253,10 @@ impl Callback<'_> {
 
     fn cutins(
         &self,
-        image: &PeImage,
         track: &mut Vec<(u16, Presentation)>,
         events: &mut Vec<(u16, Event)>,
     ) -> Result<()> {
+        let image = self.image;
         let code = self.code;
         let (at, picture, line) = self.portrait(None)?;
         if let Some(line) = line {
@@ -271,7 +271,7 @@ impl Callback<'_> {
         // The style-5 HUD decrements alpha every two ticks after its hold.
         let fade = (image.byte(0x451187)? as i8).unsigned_abs();
         ensure!(fade != 0, "missing portrait fade");
-        let duration = u16::from(image.byte(0x451139)?) + 2 + 2 * 255u16.div_ceil(fade.into());
+        let duration = image.small(0x451139)? + 2 + 2 * 255u16.div_ceil(fade.into());
         let mut costume_images = std::collections::BTreeMap::new();
         if self.member == 148 {
             let costume = crate::titles::costume_key(
@@ -296,7 +296,7 @@ impl Callback<'_> {
                 Presentation::Cutin {
                     image: 1,
                     costume_images: Default::default(),
-                    duration: u16::from(image.byte(0x451583)?) + 2,
+                    duration: image.small(0x451583)? + 2,
                     hold_ticks: word(code, call - 4)?.try_into()?,
                 },
             ));

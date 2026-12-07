@@ -1,10 +1,11 @@
-use super::tests::{binding, model_scene, play_request, pose, swing, weapon_layer};
+use super::tests::{binding, model_scene, play_request, pose, swing};
 use super::*;
 use crate::BattleClock;
 use crate::{
     ActorAvailability, Battle, BattleFrame, BattleResult, EquipmentReplacement, ResourceId, Side,
     tests::{actor, model_definition, models, prepare_actors, scenario::Step::Tick},
 };
+use resonance_content::observe;
 
 impl Models {
     pub(super) fn hold(&mut self, frame: &mut BattleFrame) -> Result<()> {
@@ -16,7 +17,7 @@ impl Models {
 #[test]
 fn fixture_hidden_defeat_requires_death_and_ends_on_revival() -> Result<()> {
     let body = model_definition(7, [(0, 100.), (1, 100.)]);
-    let (mut models, mut frame) = model_scene(vec![actor(Side::Enemy)], body)?;
+    let (mut models, mut frame) = model_scene([Side::Enemy], body)?;
     let restore = ModelRequest::FixtureClock {
         actor: ActorId(0),
         loop_start: 0.,
@@ -34,11 +35,10 @@ fn fixture_hidden_defeat_requires_death_and_ends_on_revival() -> Result<()> {
         models.tick(&mut frame, false)?;
         assert!(!frame.models[0].visible);
         let model = models.subject();
-        assert!(matches!(
-            model.animation.sampled_clips,
-            super::SampledClips::Single(1)
-        ));
-        assert!(!model.in_results);
+        observe!("hidden defeat";
+            model.animation.local.iter().all(|joint| joint.clip == 1);
+            !model.in_results;
+        );
     }
     frame.actors[0].state.hp = 1;
     frame.actors[0].state.availability = ActorAvailability::Active;
@@ -47,109 +47,94 @@ fn fixture_hidden_defeat_requires_death_and_ends_on_revival() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn spell_release_animates_caster_attachments_without_advancing_textures_or_peers() -> Result<()> {
-    let mut definition = model_definition(7, [(0, 100.)]);
-    let initial = definition.initial;
-    for (slot, playback) in [
-        WeaponPlayback::Local(initial),
-        WeaponPlayback::Owner {
-            offset: 0,
-            fallback: 0,
-            initial,
-        },
-        WeaponPlayback::Body { offset: 0, initial },
-        WeaponPlayback::Rigid,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut layer = weapon_layer(&definition, slot as u8, playback);
-        layer.texture_animation = Some(WeaponTextureAnimation::Scroll {
-            texture: 0,
-            initial: [0, 0],
-            step: [1, 0],
-        });
-        definition.attach_layer(slot as u8, 0, layer)?;
-    }
-    let (mut models, mut frame) = model_scene(vec![actor(Side::Enemy); 2], definition)?;
-    models.hold(&mut frame)?;
-    let bodies = frame.models.clone();
-    let attachments = frame.weapons.clone();
-    for tick in 1..=3 {
-        frame.update += 1;
-        for _ in 0..2 {
-            models.advance_with_release(
-                &mut frame,
-                BattleClock::SpellTransition,
-                false,
-                Some(ActorId(0)),
-                &[],
-            )?;
-            assert_eq!(
-                frame.models[0].frame,
-                bodies[0].frame + tick as f32 * initial.rate
-            );
-            assert_eq!(frame.models[1].frame, bodies[1].frame);
-            for (weapon, before) in frame.weapons.iter().zip(&attachments) {
-                let expected = before.frame
-                    + if weapon.owner == ActorId(0) && weapon.slot.is_some_and(|slot| slot.0 < 3) {
+resonance_content::scenarios! {
+    setup { let mut definition = model_definition(7, [(0, 100.)]); }
+    spell_release_animates_caster_attachments_without_advancing_textures_or_peers {
+        let initial = definition.initial;
+        definition.attach_playbacks(
+            [
+                WeaponPlayback::Local(initial),
+                WeaponPlayback::Owner {
+                    offset: 0,
+                    fallback: 0,
+                    initial,
+                },
+                WeaponPlayback::Body { offset: 0, initial },
+                WeaponPlayback::Rigid,
+            ],
+            true,
+        )?;
+        let (mut models, mut frame) = model_scene([Side::Enemy; 2], definition)?;
+        models.hold(&mut frame)?;
+        let bodies = frame.models.clone();
+        let attachments = frame.weapons.clone();
+        for tick in 1..=3 {
+            frame.update += 1;
+            for _ in 0..2 {
+                models.advance_phase(
+                    &mut frame,
+                    BattleClock::SpellTransition,
+                    false,
+                    UpdatePhase::Complete(Some(ActorId(0))),
+                    &[],
+                    None,
+                )?;
+                observe!(format_args!("spell tick {tick}");
+                    frame.models[0].frame => bodies[0].frame + tick as f32 * initial.rate;
+                    frame.models[1].frame => bodies[1].frame;
+                );
+                for (weapon, before) in frame.weapons.iter().zip(&attachments) {
+                    let advances =
+                        weapon.owner == ActorId(0) && weapon.slot.is_some_and(|slot| slot.0 < 3);
+                    let delta = if advances {
                         tick as f32 * initial.rate
                     } else {
                         0.
                     };
-                assert_eq!(
-                    weapon.frame, expected,
-                    "attachment {:?} of {:?}",
-                    weapon.slot, weapon.owner
-                );
-                assert_eq!(weapon.texture, before.texture);
+                    assert_eq!(
+                        weapon.frame,
+                        before.frame + delta,
+                        "{:?} of {:?}",
+                        weapon.slot,
+                        weapon.owner
+                    );
+                    assert_eq!(weapon.texture, before.texture);
+                }
             }
         }
-    }
-    models.tick(&mut frame, false)?;
-    for (weapon, before) in frame.weapons.iter().zip(&attachments) {
-        let (texture, [u, v]) = before
-            .texture
-            .as_ref()
-            .map(|t| (t.texture, t.offset))
-            .unwrap();
-        assert_eq!(
-            weapon.texture.as_ref().map(|t| (t.texture, t.offset)),
-            Some((texture, [u + 0.001, v]))
-        );
-    }
-    Ok(())
-}
-
-#[test]
-fn action_tint_restores_stage_color_during_hit_stop_but_not_global_pause() -> Result<()> {
-    let mut battle = crate::tests::prepared(vec![actor(Side::Party)], 1).finish()?;
-    let mut definition = model_definition(7, [(0, 100.)]);
-    definition.tint = [61, 60, 58, 255];
-    let mut models = models(battle.actors(), [Some(Arc::new(definition))])?;
-    battle.model_requests.push(ModelRequest::Tint {
-        actor: ActorId(0),
-        color: [64, 0, 0],
-    });
-    let mut frame = battle.publish(Vec::new());
-    frame.paused_actors.push(ActorId(0));
-    models.hold(&mut frame)?;
-    assert_eq!(frame.models[0].tint, [64, 0, 0, 255]);
-    for tick in 1_u8..=60 {
         models.tick(&mut frame, false)?;
-        let expected = [(64 - tick).max(61), tick.min(60), tick.min(58), 255];
-        assert_eq!(frame.models[0].tint, expected);
-        models.advance(&mut frame, BattleClock::Running, false)?;
-        assert_eq!(frame.models[0].tint, expected);
+        for (weapon, before) in frame.weapons.iter().zip(&attachments) {
+            let from = before.texture.unwrap();
+            let to = weapon.texture.unwrap();
+            assert_eq!(to.texture, from.texture);
+            assert_eq!(to.offset, [from.offset[0] + 0.001, from.offset[1]]);
+        }
     }
-    assert!(models.subject().tint_flash.is_none());
-    Ok(())
+
+    action_tint_restores_stage_color_during_hit_stop_but_not_global_pause {
+        definition.tint = [61, 60, 58, 255];
+        let (mut models, mut frame) = model_scene([Side::Party], definition)?;
+        frame.model_requests.push(ModelRequest::Tint {
+            actor: ActorId(0),
+            color: [64, 0, 0],
+        });
+        frame.paused_actors.insert(ActorId(0));
+        models.hold(&mut frame)?;
+        assert_eq!(frame.models[0].tint, [64, 0, 0, 255]);
+        for tick in 1_u8..=60 {
+            models.tick(&mut frame, false)?;
+            let expected = [(64 - tick).max(61), tick.min(60), tick.min(58), 255];
+            assert_eq!(frame.models[0].tint, expected);
+            models.advance(&mut frame, BattleClock::Running, false)?;
+            assert_eq!(frame.models[0].tint, expected);
+        }
+        assert!(models.subject().tint_flash.is_none());
+    }
 }
 
 #[test]
 fn hit_stop_resumes_actor_before_model_playback() -> Result<()> {
-    let mut battle = prepare_actors(vec![actor(Side::Party), actor(Side::Enemy)], 1).finish()?;
+    let mut battle = prepare_actors([Side::Party, Side::Enemy], 1).finish()?;
     battle.show_owner(model_definition(7, [(0, 100.)]))?;
     battle.request_pose(ActorId(0), Some(binding(0)), pose(8.5, 0.5, 0));
     assert_eq!(battle.model_step(Tick, false)?.models[0].frame, 8.5);
@@ -162,9 +147,11 @@ fn hit_stop_resumes_actor_before_model_playback() -> Result<()> {
     // The shake uses the preceding placement, even on a held animation update.
     for (expected, offset) in [(9., 0.), (9., 36.), (9., 0.), (9.5, 28.)] {
         let mut frame = battle.model_step(Tick, false)?;
-        assert_eq!(frame.models[0].frame, expected);
-        assert_eq!(frame.models[0].world[3][0], origin[0] + offset);
-        assert_eq!(frame.actors[0].position, origin);
+        observe!(format_args!("hit stop offset {offset}");
+            frame.models[0].frame => expected;
+            frame.models[0].world[3][0] => origin[0] + offset;
+            frame.actors[0].position => origin;
+        );
         battle.advance_models(&mut frame, BattleClock::Running, false)?;
         assert_eq!(frame.models[0].frame, expected);
     }
@@ -173,6 +160,27 @@ fn hit_stop_resumes_actor_before_model_playback() -> Result<()> {
         assert_eq!(battle.model_step(Tick, false)?.models[0].frame, expected);
     }
     Ok(())
+}
+
+fn wardrobe(
+    body: ModelDefinition,
+    strict: bool,
+    parts: impl IntoIterator<Item = (u16, Arc<WeaponDefinition>)>,
+) -> Result<(Battle, Models)> {
+    let mut battle = prepare_actors([Side::Party], 1).finish()?;
+    let diagnostics = resonance_content::diagnostics::Diagnostics::new(strict);
+    battle.set_diagnostics(diagnostics.clone());
+    let by_slot = parts
+        .into_iter()
+        .map(|(item, part)| ((ActorId(0), item), vec![part]))
+        .collect();
+    let models = Models::new(
+        battle.actors(),
+        vec![Some(body.into())],
+        by_slot,
+        diagnostics,
+    )?;
+    Ok((battle, models))
 }
 
 fn equip(battle: &mut Battle, parts: [Option<u16>; 2], raise_defense: bool) -> Result<BattleFrame> {
@@ -196,7 +204,6 @@ fn equip(battle: &mut Battle, parts: [Option<u16>; 2], raise_defense: bool) -> R
 #[test]
 fn equipment_publication_composes_available_art_without_blocking_stats() -> anyhow::Result<()> {
     let owner = ActorId(0);
-    let prepared = prepare_actors(vec![actor(Side::Party)], 1);
     let mut model = model_definition(7, [(0, 100.)]);
     model.weapon_fallbacks.insert(0, 0);
     model.skeleton.bones[0].name = "at01_hand".into();
@@ -204,7 +211,8 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
     let mut anchors = model.contact_anchors(&Groups(vec![0, 1]))?;
     anchors.extend(model.contact_anchors(&BodyBone(0))?);
     let part = |slot, resource, offset| {
-        let mut skeleton = model.skeleton.clone();
+        let mut layer = model.rigid_layer(slot);
+        let skeleton = &mut layer.skeleton;
         skeleton.bones[0].name = "at0".into();
         skeleton.bones[0].bind.translation[0] = offset;
         if slot == 0 {
@@ -212,48 +220,30 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
             tip.bind.translation[0] += 10.;
             skeleton.bones.push(tip);
         }
-        let mut layer = model.rigid_layer(slot);
-        layer.resource = resource;
-        layer.skeleton = skeleton;
+        layer.resource = ResourceId(resource);
         Arc::new(WeaponDefinition::new(WeaponSlot(slot), 0, vec![layer], vec![]).unwrap())
     };
-    let weapon = part(0, ResourceId(10), 30.);
-    let shield = part(1, ResourceId(11), 20.);
-    let temporary = part(0, ResourceId(12), 60.);
-    let mut battle = prepared.finish()?;
-    let mut models = crate::Models::new(
-        battle.actors(),
-        vec![Some(Arc::new(model))],
-        BTreeMap::from([
-            ((owner, 0), vec![weapon.clone()]),
-            ((owner, 1), vec![weapon]),
-            ((owner, 2), vec![shield]),
-        ]),
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let mut probe = crate::tests::prepared(vec![actor(Side::Party)], 20);
+    let weapon = part(0, 10, 30.);
+    let temporary = part(0, 12, 60.);
+    let shield = part(1, 11, 20.);
+    let (mut battle, mut models) =
+        wardrobe(model, true, [(0, weapon.clone()), (1, weapon), (2, shield)])?;
     let contact = swing(anchors, 20, 1., 0., crate::tests::hit());
-    probe.attack_mut(0).events.push((0, contact));
-    let mut probe = probe.finish()?;
-    probe.start_admitted_action(
-        crate::tests::action_request(owner.0, crate::ActionKey(0), owner.0),
-        &mut Vec::new(),
-    )?;
+    let attack = crate::ActionDefinition::timeline(20, 0, [(0, contact)]);
+    let mut probe = crate::tests::prepared_action([Side::Party], attack).finish()?;
+    probe.start_admitted_action(owner.request(crate::ActionKey(0), owner), &mut Vec::new())?;
     let mut sampled = |models: &Models| -> Result<Vec<f32>> {
         probe.set_models(models.clone());
         probe.idle()?;
-        let (_, sequence) = probe.sequences().next().unwrap();
-        let window = sequence.melee.as_ref().unwrap();
-        Ok(window
-            .origins
-            .iter()
-            .map(|origin| {
-                let crate::contact::Origin::FrozenBone(point, _) = origin else {
-                    panic!()
-                };
-                point[0]
-            })
-            .collect())
+        let (_, sequence) = probe.actor_sequence(owner).unwrap();
+        let mut points = Vec::new();
+        for origin in &sequence.melee.as_ref().unwrap().origins {
+            let crate::contact::Origin::FrozenBone(point, _) = origin else {
+                panic!("equipment contact must retain its sampled point")
+            };
+            points.push(point[0]);
+        }
+        Ok(points)
     };
     // Slot 0 starts at the fallback hand. Slot 1 has a real body marker.
     // The final explicit body bone stays independent of either weapon.
@@ -273,12 +263,8 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
                 .weapon_visible(Some(WeaponSlot(0)), true)?;
         }
         assert_eq!(sampled(&models)?, positions);
-        let slots: Vec<_> = frame
-            .weapons
-            .iter()
-            .map(|part| part.slot.unwrap().0)
-            .collect();
-        assert_eq!(slots, expected, "weapon {weapon:?}, arm {arm:?}");
+        let slots = frame.weapons.iter().map(|part| part.slot.unwrap().0);
+        assert!(slots.eq(expected), "weapon {weapon:?}, arm {arm:?}");
     }
     let mut frame = equip(&mut battle, [Some(1), Some(2)], true)?;
     models.hold(&mut frame)?;
@@ -326,14 +312,8 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
     models.override_weapons(owner, &[temporary])?;
     let mut frame = equip(&mut battle, [None, Some(2)], false)?;
     models.hold(&mut frame)?;
-    assert_eq!(
-        frame
-            .weapons
-            .iter()
-            .map(|weapon| weapon.resource)
-            .collect::<Vec<_>>(),
-        [ResourceId(12), ResourceId(11)]
-    );
+    let resources = frame.weapons.iter().map(|weapon| weapon.resource.0);
+    assert_eq!(resources.collect::<Vec<_>>(), [12, 11]);
     models.end_unison_weapons();
     assert_eq!(sampled(&models)?, [0., 0., 20., 0.]);
     assert_eq!(models.subject().weapon_frames(), vec![ordinary[1].clone()]);
@@ -356,8 +336,7 @@ fn assert_weapon_placement_during_movement(
         direction: [1., 0., 0.],
     });
     models.hold(frame)?;
-    assert_eq!(frame.models[0].world[3][0], 20.);
-    assert_eq!(frame.weapons[0].world[3], [100., 40., 0., 1.]);
+    observe!(frame.models[0].world[3][0] => 20., frame.weapons[0].world[3] => [100., 40., 0., 1.]);
 
     // A movement visit publishes its new actor position while drawing its pose at the old one.
     frame.combat_active = true;
@@ -398,7 +377,7 @@ fn completed_frames_own_pose_requests_holds_flights_and_result_visibility() -> R
     let owner = ActorId(0);
     let mut stone = actor(Side::Enemy);
     stone.availability = ActorAvailability::Petrified;
-    let mut battle = prepare_actors(vec![actor(Side::Party), stone], 1).finish()?;
+    let mut battle = prepare_actors([actor(Side::Party), stone], 1).finish()?;
     let mut definition = model_definition(7, [(0, 100.), (1, 100.)]);
     definition.initial.rate = 0.5;
     definition.idle_motions[0] = Some(0);
@@ -408,11 +387,9 @@ fn completed_frames_own_pose_requests_holds_flights_and_result_visibility() -> R
     battle.request_pose(owner, Some(binding(1)), pose(2., 0.5, 0));
     assert!(battle.snapshot().model_requests.is_empty());
     let mut frame = battle.publish(Vec::new());
-    assert_eq!(frame.model_requests.len(), 1);
-    assert!(battle.publish(Vec::new()).model_requests.is_empty());
+    observe!(frame.model_requests.len() => 1, battle.publish(Vec::new()).model_requests.is_empty());
     models.hold(&mut frame)?;
-    assert!(frame.model_requests.is_empty());
-    assert_eq!(frame.models[0].frame, 2.);
+    observe!(frame.model_requests.is_empty(), frame.models[0].frame => 2.);
     let held = frame.models.clone();
     for _ in 0..3 {
         models.hold(&mut frame)?;
@@ -420,15 +397,14 @@ fn completed_frames_own_pose_requests_holds_flights_and_result_visibility() -> R
     }
     frame.update += 1;
     models.advance(&mut frame, BattleClock::Rescue(owner), false)?;
-    assert_eq!(frame.models[0].frame, 2.5);
-    assert_eq!(frame.models[1], held[1]);
+    observe!(frame.models[0].frame => 2.5, frame.models[1] => held[1]);
     frame.actors[1].availability = ActorAvailability::Active;
     models.tick(&mut frame, false)?;
     assert!(frame.models[1].frame > held[1].frame);
 
     assert_weapon_placement_during_movement(&mut models, &mut frame)?;
 
-    models.subject_mut().play(binding(1), 100., 0.5, false, 0)?;
+    models.subject_mut().play(binding(1), pose(100., 0.5, 0))?;
     frame.actors[0].activity = crate::Activity::Recovering;
     for _ in 0..3 {
         models.tick(&mut frame, true)?;
@@ -436,12 +412,10 @@ fn completed_frames_own_pose_requests_holds_flights_and_result_visibility() -> R
     }
     frame.actions.push((crate::ActionId(1), owner, 0));
     models.tick(&mut frame, true)?;
-    assert_eq!(
-        frame.models[0].clip, 0,
-        "authored action recovery can settle"
+    observe!("pose recovery";
+        frame.models[0].clip => 0, "authored action recovery can settle";
+        battle.recognize_result() => Some(BattleResult::Victory);
     );
-
-    assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
     battle.retire_combat()?;
     battle.reset_result_actor(owner)?;
     battle.hide_result_enemies()?;
@@ -449,44 +423,34 @@ fn completed_frames_own_pose_requests_holds_flights_and_result_visibility() -> R
     battle.play_victory_pose(owner, binding(1))?;
     let mut frame = battle.idle()?;
     models.advance(&mut frame, BattleClock::Running, false)?;
-    assert!(frame.models[0].visible);
-    assert_eq!(frame.models[0].tint, [64, 64, 64, 255]);
-    assert_eq!(frame.models[0].light, Some([150., 300., 200.]));
-    assert!(!frame.models[1].visible);
-    assert!(frame.weapons.iter().all(|weapon| !weapon.visible));
-    assert!(frame.actions.is_empty());
+    observe!("victory pose";
+        frame.models[0].visible;
+        frame.models[0].tint => [64, 64, 64, 255];
+        frame.models[0].light => Some([150., 300., 200.]);
+        !frame.models[1].visible;
+        frame.weapons.iter().all(|weapon| !weapon.visible);
+        frame.actions.is_empty();
+    );
     Ok(())
 }
 
 #[test]
 fn visual_faults_cannot_reject_committed_equipment() -> Result<()> {
     for strict in [false, true] {
-        let mut battle = prepare_actors(vec![actor(Side::Party)], 1).finish()?;
-        let definition = Arc::new(model_definition(7, [(0, 10.)]));
-        let broken = Arc::new(WeaponDefinition {
-            slot: Some(WeaponSlot(0)),
-            attachment: Some(99),
-            effect_interval: None,
-            initially_visible: true,
-            layers: vec![],
-            links: vec![],
-        });
-        let diagnostics = resonance_content::diagnostics::Diagnostics::new(strict);
-        battle.set_diagnostics(diagnostics.clone());
-        let mut models = Models::new(
-            battle.actors(),
-            vec![Some(definition)],
-            BTreeMap::from([((ActorId(0), 1), vec![broken])]),
-            diagnostics.clone(),
-        )?;
+        // A valid model can still fail when attached to a nonexistent joint.
+        let body = model_definition(7, [(0, 10.)]);
+        let broken = WeaponDefinition::new(WeaponSlot(0), 99, vec![body.rigid_layer(0)], vec![])?;
+        let (mut battle, mut models) = wardrobe(body, strict, [(1, broken.into())])?;
         let mut frame = equip(&mut battle, [Some(1), None], true)?;
         let attributes = battle.actors[0].equipment.clone();
-        assert_eq!(models.hold(&mut frame).is_err(), strict);
-        assert_eq!(battle.actors[0].equipment, attributes);
-        assert!(frame.weapons.is_empty());
-        assert!(!battle.is_diagnostic());
+        observe!(format_args!("strict visuals {strict}");
+            models.hold(&mut frame).is_err() => strict;
+            battle.actors[0].equipment => attributes;
+            frame.weapons.is_empty();
+            !battle.is_diagnostic();
+        );
         if !strict {
-            assert!(diagnostics.has_errors());
+            assert!(battle.diagnostics().has_errors());
         }
     }
     Ok(())
@@ -503,8 +467,7 @@ fn retained_enemy_finishes_its_defeat_motion_before_darkening() -> Result<()> {
     enemy.position[1] = 12.;
     enemy.movement.vertical = -1.;
     enemy.movement.gravity = 0.;
-    let mut battle =
-        prepare_actors(vec![enemy, actor(Side::Party), actor(Side::Enemy)], 1).finish()?;
+    let mut battle = prepare_actors([enemy, actor(Side::Party), actor(Side::Enemy)], 1).finish()?;
     let victim = ActorId(0);
     battle.show_owner(definition)?;
     battle.enter_contact_death(victim, &mut Vec::new());
@@ -543,52 +506,49 @@ fn appearance_follows_casting_defeat_holds_revival_and_results() -> Result<()> {
     definition.defeat_appearance = crate::DefeatAppearance::Fade;
     definition.reactions.defeated = Some(1);
     definition.reactions.stagger_get_up = Some(2);
-    let battle = prepare_actors(vec![actor(Side::Party)], 1).finish()?;
-    let mut models = models(battle.actors(), [Some(Arc::new(definition))])?;
-    let mut frame = battle.snapshot();
+    let (mut models, mut frame) = model_scene([Side::Party], definition)?;
     frame.actors[0].position = [10., 0., 20.];
     frame.actors[0].activity = crate::Activity::Casting { held: true };
     models.advance(&mut frame, BattleClock::Held, true)?;
-    assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
-    assert!(
+    observe!("casting";
+        frame.models[0].tint => [40, 50, 60, 173];
         frame.models[0].depth_write,
-        "authored translucency must still occlude the back-facing outline"
+            "authored translucency must still occlude the back-facing outline";
+        frame.models[0].light => Some([10., 0., 20.]);
     );
-    assert_eq!(frame.models[0].light, Some([10., 0., 20.]));
     frame.actors[0].activity = crate::Activity::Idle;
     models.tick(&mut frame, true)?;
     assert_eq!(frame.models[0].light, None);
     frame.actors[0].availability = ActorAvailability::Dead;
     frame.actors[0].activity = crate::Activity::Defeated;
     models.tick(&mut frame, false)?;
-    assert_eq!(
-        frame.models[0].clip, 1,
-        "death settles during the ending too"
+    observe!("defeated";
+        frame.models[0].clip => 1, "death settles during the ending too";
+        frame.models[0].tint => [0, 0, 0, 236];
+        !frame.models[0].depth_write, "defeat fading releases depth";
     );
-    assert_eq!(frame.models[0].tint, [0, 0, 0, 236]);
-    assert!(!frame.models[0].depth_write, "defeat fading releases depth");
     let held = frame.models[0].clone();
     for _ in 0..30 {
         models.hold(&mut frame)?;
         assert_eq!(frame.models[0], held);
     }
-    frame.paused_actors.push(ActorId(0));
+    frame.paused_actors.insert(ActorId(0));
     models.tick(&mut frame, false)?;
-    assert_eq!(frame.models[0].tint, [0, 0, 0, 224]);
-    assert_eq!(frame.models[0].frame, held.frame);
+    observe!(frame.models[0].tint => [0, 0, 0, 224], frame.models[0].frame => held.frame);
     frame.paused_actors.clear();
     for _ in 0..30 {
         models.tick(&mut frame, false)?;
     }
-    assert_eq!(frame.models[0].tint[3], 0);
-    assert!(!frame.models[0].visible);
+    observe!(frame.models[0].tint[3] => 0, !frame.models[0].visible);
     frame.actors[0].availability = ActorAvailability::Active;
     frame.actors[0].activity = crate::Activity::GettingUp;
     models.tick(&mut frame, true)?;
-    assert_eq!(frame.models[0].clip, 2);
-    assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
-    assert!(frame.models[0].visible);
-    assert!(frame.models[0].depth_write, "revival restores body depth");
+    observe!("revived";
+        frame.models[0].clip => 2;
+        frame.models[0].tint => [40, 50, 60, 173];
+        frame.models[0].visible;
+        frame.models[0].depth_write, "revival restores body depth";
+    );
     frame.model_requests.push(crate::ModelRequest::Result {
         actor: ActorId(0),
         visible: true,
@@ -596,9 +556,11 @@ fn appearance_follows_casting_defeat_holds_revival_and_results() -> Result<()> {
     frame.actors[0].availability = ActorAvailability::Dead;
     frame.actors[0].activity = crate::Activity::Defeated;
     models.advance(&mut frame, BattleClock::Running, false)?;
-    assert_eq!(frame.models[0].clip, 2, "result poses keep ownership");
-    assert_eq!(frame.models[0].tint, [64, 64, 64, 255]);
-    assert!(frame.models[0].depth_write);
-    assert_eq!(frame.models[0].light, Some([160., 300., 220.]));
+    observe!("results";
+        frame.models[0].clip => 2, "result poses keep ownership";
+        frame.models[0].tint => [64, 64, 64, 255];
+        frame.models[0].depth_write;
+        frame.models[0].light => Some([160., 300., 220.]);
+    );
     Ok(())
 }

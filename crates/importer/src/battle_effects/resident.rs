@@ -11,21 +11,13 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     let atlases = Atlases::read(source, library)?;
     let package = source.battle()?;
     let directory = package.nested(6, "missing resident effect models")?;
-    ensure!(
-        directory.len() == 13,
-        "resident effect model directory changed"
-    );
+    requirements!("resident effect model directory changed" => directory.len() == 13);
     let mut models = BTreeMap::new();
     for index in 0..directory.len() {
         let slot = u8::try_from(index + 1)?;
         let name = directory.name(index, "missing resident effect model")?;
-        let (mut scene, mut native, _) = model::cook(
-            source,
-            library,
-            name,
-            &format!("battle/effects/common/models/model-{slot}"),
-            "body",
-        )?;
+        let owner = format!("battle/effects/common/models/model-{slot}");
+        let (mut scene, mut native, _) = source.model(library, &owner).cook(name, "body")?;
         super::normalize_model_color(library, &scene, &mut native)?;
         scene.autoplay = false;
         models.insert(slot, effect_model([scene]));
@@ -33,7 +25,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
     for (member, name, document) in [(2, "common", COMMON), (3, "techniques", TECHNIQUES)] {
         let bank = package.data(member, "missing resident effect bank")?;
         let include: &[u8] = if member == 2 { &[19] } else { &[] };
-        let mut definition = decode_including(bank, &[], include, bind_stride)
+        let mut definition = decode(bank, &[], include)
             .with_context(|| format!("resident {name} effect programs"))?;
         if member == 2 {
             // The port kept selector 52 in its stun actor, but installed the
@@ -43,13 +35,11 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 .iter()
                 .position(|n| n == battle_effect::document::STUN_BIRD)
                 .context("missing stun bird")?;
-            let Declaration::Particle { template, visual } = &mut definition.templates[index]
-            else {
+            let Declaration::Particle { template, visual } = &mut definition.actors[index] else {
                 bail!("stun actor is not a particle")
             };
-            ensure!(
-                visual.texture.slot() == Some(0) && template.state.palettes[0] == 52,
-                "resident stun bird binding changed"
+            requirements!("resident stun bird binding changed" =>
+                visual.texture.slot() == Some(0), template.state.palettes[0] == 52
             );
             template.state.palettes[0] = 17;
             // Recycling the inset grayscale cell for the first update flashes
@@ -65,7 +55,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
                 }
             }
         }
-        for (name, declaration) in definition.template_names.iter().zip(&definition.templates) {
+        for (name, declaration) in definition.template_names.iter().zip(&definition.actors) {
             if let Declaration::Unsupported { reason } = declaration {
                 eprintln!("  Unavailable resident template {name}: {reason}");
             }
@@ -81,42 +71,38 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             .flatten()
             .map(|texture| texture.images.len())
             .sum::<usize>();
-        definition.artwork = Some(Artwork::from_models(textures, models.clone())?);
+        definition.art = Some(Artwork {
+            textures,
+            models: models.clone(),
+        });
         super::bind_scene_opacity(&mut definition)?;
         library.save(document, &definition)?;
         eprintln!(
             "  Resident {name} effects: {} programs, {} templates, {images} images",
             definition.programs.len(),
-            definition.templates.len()
+            definition.actors.len()
         );
     }
     let tints = feedback_tints(image)?;
     let common = package.data(2, "missing common effect bank")?;
-    ensure!(
+    requirements!("contact feedback selects an absent common program" =>
         tints
             .contact_effects
             .iter()
-            .all(|&member| member < common[4]),
-        "contact feedback selects an absent common program"
+            .all(|&member| member < common[4])
     );
     library.save(battle_effect::TINTS_PATH, &tints)?;
     Ok(())
 }
 
 fn feedback_tints(image: &PeImage) -> Result<Tints> {
-    let operand = |at, opcode: &[u8], size| {
-        image
-            .slice(at, opcode.len() + size)?
-            .strip_prefix(opcode)
-            .with_context(|| format!("battle tint instruction changed at {at:#x}"))
-    };
+    let code = crate::battle_callbacks::Instructions(image, "battle tint instruction");
     let stack_word = |at, slot: u8| -> Result<[u8; 4]> {
-        let bytes = if slot < 0x80 {
-            operand(at, &[0xc7, 0x44, 0x24, slot], 4)?
+        if slot < 0x80 {
+            code.operand(at, &[0xc7, 0x44, 0x24, slot])
         } else {
-            operand(at, &[0xc7, 0x84, 0x24, slot, 0, 0, 0], 4)?
-        };
-        Ok(bytes.try_into()?)
+            code.operand(at, &[0xc7, 0x84, 0x24, slot, 0, 0, 0])
+        }
     };
 
     // The element selects both a palette and a color. The last two
@@ -124,11 +110,8 @@ fn feedback_tints(image: &PeImage) -> Result<Tints> {
     let mut palettes = [0; 10];
     palettes[..4].copy_from_slice(&stack_word(0x4576a6, 0x98)?);
     palettes[4..8].copy_from_slice(&stack_word(0x4576b1, 0x9c)?);
-    palettes[8..].copy_from_slice(operand(
-        0x4576bc,
-        &[0x66, 0xc7, 0x84, 0x24, 0xa0, 0, 0, 0],
-        2,
-    )?);
+    let last = code.operand::<2>(0x4576bc, &[0x66, 0xc7, 0x84, 0x24, 0xa0, 0, 0, 0])?;
+    palettes[8..].copy_from_slice(&last);
     let mut colors = [[0; 4]; 10];
     let mut at = 0x4576c6;
     for (slot, color) in (0x70..0x98).step_by(4).zip(&mut colors) {
@@ -136,18 +119,17 @@ fn feedback_tints(image: &PeImage) -> Result<Tints> {
         at += if slot < 0x80 { 8 } else { 11 };
     }
 
-    let effects = word(operand(0x465647, &[0x8a, 0x82], 4)?, 0)?;
-    ensure!(
-        effects == word(operand(0x465748, &[0x8a, 0x80], 4)?, 0)?,
-        "contact feedback callbacks select different tables"
+    let effects = code.word(0x465647, &[0x8a, 0x82])?;
+    requirements!("contact feedback callbacks select different tables" =>
+        effects == code.word(0x465748, &[0x8a, 0x80])?
     );
-    let flashes = word(operand(0x4657ff, &[0x8b, 0x04, 0x95], 4)?, 0)?;
+    let flashes = code.word(0x4657ff, &[0x8b, 0x04, 0x95])?;
     // Technique admission writes only RGB to the actor. Keep the unused
     // alpha channel opaque in the editable document.
     let admission = |at| -> Result<_> {
-        let rg = operand(at, &[0x66, 0xc7, 0x87, 0xdc, 1, 0, 0], 2)?;
-        let b = operand(at + 9, &[0xc6, 0x87, 0xde, 1, 0, 0], 1)?;
-        Ok([rg[0], rg[1], b[0], 255])
+        let [r, g] = code.operand(at, &[0x66, 0xc7, 0x87, 0xdc, 1, 0, 0])?;
+        let b = code.byte(at + 9, &[0xc6, 0x87, 0xde, 1, 0, 0])?;
+        Ok([r, g, b, 255])
     };
     Ok(Tints {
         palettes,
@@ -159,7 +141,7 @@ fn feedback_tints(image: &PeImage) -> Result<Tints> {
             debuff: stack_word(0x40998e, 0x4c)?,   // Power Seal
         },
         contact_effects: *image.bytes::<10>(effects)?,
-        contact_colors: image.slice(flashes, 40)?.as_chunks::<4>().0.try_into()?,
+        contact_colors: image.rows::<4>(flashes, 10)?.try_into()?,
         admission_colors: AdmissionColors {
             basic: admission(0x43f873)?,
             advanced: admission(0x43f8c3)?,
@@ -173,100 +155,99 @@ mod tests {
     use super::*;
     use crate::authoring::{read_document, read_json};
 
-    #[test]
-    #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
-    fn martial_effect_members_match_steam_callbacks() -> Result<()> {
-        use crate::battle_martial::Binding;
-        use resonance_content::battle_martial::Seal;
-        use symphonia_constants::TechniqueEffect;
+    resonance_content::scenarios! {
+        "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy";
+        setup {}
+        martial_effect_members_match_steam_callbacks {
+            use crate::battle_martial::Binding;
+            use resonance_content::battle_martial::Seal;
+            use symphonia_constants::TechniqueEffect;
 
-        let source = crate::tests::english_source()?;
-        let package = source.battle()?;
-        let bank = package
-            .member(3)?
-            .context("missing technique effect bank")?;
-        let definition = decode(bank, &[], bind_stride)?;
-        // The GameCube indices also resolve to valid programs. Check the
-        // selector pushed by each Steam callback on both sides of the shift.
-        let image = source.executable.as_ref();
-        let martial = crate::battle_martial::read(source)?;
-        let seal = |member| {
-            martial
-                .variant(Binding::enemy(member))?
-                .seal
-                .context("missing seal")
-        };
-        let stat = |member| match seal(member)? {
-            Seal::Stat { effect, .. } => Ok(effect),
-            _ => anyhow::bail!("expected a stat seal"),
-        };
-        let Seal::Cyclone {
-            marker, effects, ..
-        } = seal(80)?
-        else {
-            anyhow::bail!("expected Cyclone Seal")
-        };
-        for (address, effect) in [
-            (0x40c0cc, TechniqueEffect::EagleLanding.raw()),
-            (0x407711, TechniqueEffect::ImpactBurst.raw()),
-            (0x40aef0, TechniqueEffect::ImpactBurst.raw()),
-            (0x40a8a1, marker),
-            (0x40a9d1, effects[0]),
-            (0x40aa49, effects[1]),
-            (0x409930, stat(63)?),
-            (0x409d10, stat(66)?),
-            (0x40a0f0, stat(69)?),
-        ] {
-            let member = match image.byte(address)? {
-                0x6a => u32::from(image.byte(address + 1)?),
-                0x68 => image.word(address + 1)?,
-                _ => anyhow::bail!("missing effect selector at {address:#x}"),
+            let source = crate::tests::english_source()?;
+            let package = source.battle()?;
+            let bank = package
+                .member(3)?
+                .context("missing technique effect bank")?;
+            let definition = decode(bank, &[], &[])?;
+            // The GameCube indices also resolve to valid programs. Check the
+            // selector pushed by each Steam callback on both sides of the shift.
+            let image = source.executable.as_ref();
+            let martial = crate::battle_martial::read(source)?;
+            let seal = |member| {
+                martial
+                    .variant(Binding::enemy(member))?
+                    .callbacks
+                    .seal
+                    .context("missing seal")
             };
-            assert_eq!(u32::from(effect), member, "{effect:?}");
-            assert!(
-                !definition.programs[member as usize].is_empty(),
-                "{effect:?}"
-            );
+            let stat = |member| match seal(member)? {
+                Seal::Stat { effect, .. } => Ok(effect),
+                _ => anyhow::bail!("expected a stat seal"),
+            };
+            let Seal::Cyclone {
+                marker, effects, ..
+            } = seal(80)?
+            else {
+                anyhow::bail!("expected Cyclone Seal")
+            };
+            for (address, effect) in [
+                (0x40c0cc, TechniqueEffect::EagleLanding.raw()),
+                (0x407711, TechniqueEffect::ImpactBurst.raw()),
+                (0x40aef0, TechniqueEffect::ImpactBurst.raw()),
+                (0x40a8a1, marker),
+                (0x40a9d1, effects[0]),
+                (0x40aa49, effects[1]),
+                (0x409930, stat(63)?),
+                (0x409d10, stat(66)?),
+                (0x40a0f0, stat(69)?),
+            ] {
+                let member = match image.byte(address)? {
+                    0x6a => u32::from(image.byte(address + 1)?),
+                    0x68 => image.word(address + 1)?,
+                    _ => anyhow::bail!("missing effect selector at {address:#x}"),
+                };
+                assert_eq!(u32::from(effect), member, "{effect:?}");
+                assert!(
+                    !definition.programs[member as usize].is_empty(),
+                    "{effect:?}"
+                );
+            }
         }
-        Ok(())
-    }
 
-    #[test]
-    #[ignore = "requires RESONANCE_TEST_STEAM pointing to an installed Steam copy"]
-    fn lightning_tiger_keeps_the_color_only_flare_and_masked_arc() -> Result<()> {
-        let source = crate::tests::english_source()?;
-        let output = tempfile::tempdir()?;
-        cook(source, output.path())?;
-        let bank: Definition = read_json(output.path(), TECHNIQUES)?;
-        let artwork = bank.artwork.as_ref().context("missing technique artwork")?;
-        for (name, opaque) in [("additive-ring-7", true), ("additive-ring-11", false)] {
-            let index = bank
-                .template_names
-                .iter()
-                .position(|n| n == name)
-                .context("missing sword arc")?;
-            let particle = &bank.templates[index];
-            let binding = &particle.particle_visual()?.texture;
-            let texture =
-                &artwork.textures[&binding.slot().context("missing arc texture slot")?][0];
-            let image = texture.palette_image(
-                binding.palette_set(),
-                particle.template()?.state.palettes[0],
-            )?;
-            let page = crate::media::read(output.path(), &texture.images[image].path)?;
-            let levels = resonance_formats::texture::ktx2(&read_document(
-                output.path(),
-                page.source.as_str(),
-            )?)?;
-            let p = &levels[0];
-            let rgba = resonance_formats::texture::rgba_region(
-                [p.width, p.height],
-                &p.rgba,
-                page.region().unwrap_or([0, 0, p.width, p.height]),
-            )?;
-            assert_eq!(rgba.chunks_exact(4).all(|p| p[3] == 255), opaque, "{name}");
-            assert!(rgba.chunks_exact(4).any(|p| p[3] > 128), "{name}");
+        lightning_tiger_keeps_the_color_only_flare_and_masked_arc {
+            let source = crate::tests::english_source()?;
+            let output = tempfile::tempdir()?;
+            cook(source, output.path())?;
+            let bank: Definition = read_json(output.path(), TECHNIQUES)?;
+            let artwork = bank.art.as_ref().context("missing technique artwork")?;
+            for (name, opaque) in [("additive-ring-7", true), ("additive-ring-11", false)] {
+                let index = bank
+                    .template_names
+                    .iter()
+                    .position(|n| n == name)
+                    .context("missing sword arc")?;
+                let particle = &bank.actors[index];
+                let binding = &particle.particle_visual()?.texture;
+                let texture =
+                    &artwork.textures[&binding.slot().context("missing arc texture slot")?][0];
+                let image = texture.palette_image(
+                    binding.palette_set(),
+                    particle.template()?.state.palettes[0],
+                )?;
+                let page = crate::media::read(output.path(), &texture.images[image].path)?;
+                let levels = resonance_formats::texture::ktx2(&read_document(
+                    output.path(),
+                    page.source.as_str(),
+                )?)?;
+                let p = &levels[0];
+                let rgba = resonance_formats::texture::rgba_region(
+                    [p.width, p.height],
+                    &p.rgba,
+                    page.region().unwrap_or([0, 0, p.width, p.height]),
+                )?;
+                assert_eq!(rgba.chunks_exact(4).all(|p| p[3] == 255), opaque, "{name}");
+                assert!(rgba.chunks_exact(4).any(|p| p[3] > 128), "{name}");
+            }
         }
-        Ok(())
     }
 }

@@ -3,10 +3,7 @@ use crate::menu_art::Atlas;
 use crate::prelude::*;
 use crate::text::decode;
 use resonance_content::{
-    items::{
-        self, Action, Category, Characters, Description, EncounterAura, Entry, GrowthStat,
-        Statistic,
-    },
+    items::{self, Action, Category, Characters, Description, EncounterAura, Entry, GrowthStat},
     menu::Sprite,
     menu_data::{EquipmentProperties, ItemAttention, ItemText, ItemView},
 };
@@ -67,18 +64,13 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
             mask &= !0x20;
         }
         let properties = properties(image, index as u32, row, &mut used_descriptions)?;
-        let stats = Statistic::ALL
-            .into_iter()
-            .enumerate()
-            .filter_map(|(index, stat)| {
-                let value = if index < 3 {
-                    i16::from_le_bytes([row[8 + index * 2], row[9 + index * 2]])
-                } else {
-                    i16::from(row[11 + index] as i8)
-                };
-                (value != 0).then_some((stat, value))
-            })
-            .collect();
+        let equipment_stats = std::array::from_fn(|index| {
+            if index < 3 {
+                i16::from_le_bytes([row[8 + index * 2], row[9 + index * 2]])
+            } else {
+                i16::from(row[11 + index] as i8)
+            }
+        });
         let transform = half(row, 0x18)?;
         let price = u32::try_from(word(row, 4)? as i32).context("negative item price")?;
         let entry = Entry {
@@ -88,7 +80,8 @@ pub(crate) fn cook(source: &Source, library: &Path, atlas: &Atlas) -> Result<()>
             field_usable: row[0x17] & 1 != 0,
             battle_usable: row[0x17] & 2 != 0,
             view: views.get(&index).copied(),
-            stats,
+            equipment_stats,
+            native_order: None,
             properties,
             price,
             transforms_to: (transform != 0)
@@ -123,8 +116,7 @@ fn descriptions(
         menu.image.slice(0x529429, 4)?,
         menu.image.slice(0x529431, 4)?,
     ];
-    let mut result = BTreeMap::new();
-    for &id in used {
+    read_table(used, |&id| {
         let mut targets = Vec::new();
         for pair in overrides.iter().flat_map(|bytes| bytes.as_chunks::<2>().0) {
             if pair[0] == id.raw() {
@@ -147,9 +139,8 @@ fn descriptions(
             authoring::source_key,
         )?;
         let description = Description::new(menu.caption(captions, id.into())?, suppresses);
-        result.insert(authoring::source_key(id)?, description);
-    }
-    Ok(result)
+        Ok((authoring::source_key(id)?, description))
+    })
 }
 
 // Cooking and battle title counters use six bytes per item check.
@@ -187,17 +178,17 @@ fn attention(image: &PeImage) -> Result<BTreeMap<usize, ItemAttention>> {
 // Six direct inventory actions and the rename action after choosing a member.
 fn views(image: &PeImage) -> Result<BTreeMap<usize, ItemView>> {
     use ItemView::*;
-    let mut result = BTreeMap::new();
-    for (at, view) in [
-        (0x5182d7, CollectorsBook),
-        (0x518307, MonsterList),
-        (0x518338, FigurineBook),
-        (0x518376, TetheallaMap),
-        (0x5183a6, SylvarantMap),
-        (0x5183d7, TrainingManual),
-    ] {
-        result.insert(usize::from(image.byte(at)?), view);
-    }
+    let mut result: BTreeMap<_, _> = read_table(
+        [
+            (0x5182d7, CollectorsBook),
+            (0x518307, MonsterList),
+            (0x518338, FigurineBook),
+            (0x518376, TetheallaMap),
+            (0x5183a6, SylvarantMap),
+            (0x5183d7, TrainingManual),
+        ],
+        |(at, view)| Ok((usize::from(image.byte(at)?), view)),
+    )?;
     result.insert(image.word(0x5187fd)? as usize, NameEditor);
     Ok(result)
 }
@@ -237,9 +228,8 @@ fn field_use(image: &PeImage, index: usize, flags: u8) -> Result<Option<Action>>
                 _ => bail!("unknown Steam field item handler {handler:#x}"),
             };
             let helper = |call: usize| -> Result<u32> {
-                ensure!(
-                    code[call] == 0xe8,
-                    "missing Steam field item call at {handler:#x}"
+                requirements!("missing Steam field item call at {handler:#x}" =>
+                    code[call] == 0xe8
                 );
                 Ok((handler + call as u32 + 5).wrapping_add(word(code, call + 1)?))
             };
@@ -271,19 +261,19 @@ fn field_use(image: &PeImage, index: usize, flags: u8) -> Result<Option<Action>>
 // mixed gels use one adjusted percentage for both HP and TP in battle.
 fn battle_use(image: &PeImage, index: usize) -> Result<Option<items::BattlePolicy>> {
     use items::BattleUse::*;
+    use resonance_content::battle_conditions::{Buff, Cure as Scope};
     use resonance_content::menu_data::Element;
     let Some(&case) = image.slice(0x466dd8, 51)?.get(index - 1) else {
         return Ok(None);
     };
     let handler = image.case(0x466d54, 33, usize::from(case))?;
     let percent = |at| -> Result<u8> {
-        let code = image.slice(at, 5)?;
-        ensure!(
-            code[0] == 0xbf,
-            "missing Steam battle item percentage at {at:#x}"
-        );
-        Ok(u8::try_from(word(code, 1)?)?)
+        instruction!(image, at, "missing Steam battle item percentage at {at:#x}";
+            [0xbf] => value: u32);
+        Ok(u8::try_from(value)?)
     };
+    let grant = |buff| Grant { buff };
+    let treat = |scope| Cure { scope };
     let recover = |hp, tp, party| Recover { hp, tp, party };
     let effect = match handler {
         0x466334 | 0x4663a2 => recover(percent(handler + 12)?, 0, false),
@@ -295,15 +285,15 @@ fn battle_use(image: &PeImage, index: usize) -> Result<Option<items::BattlePolic
         0x466443 => FullRecovery,
         0x4665f7 => recover(percent(0x466669)?, 0, true),
         0x4666f0 => recover(0, percent(0x466770)?, true),
-        0x4667f9 => Cure,
+        0x4667f9 => treat(Scope::Physical),
         0x466861 => Revive,
-        0x46683e => CureAll,
-        0x46681b => AntiMagic,
-        0x466a6e | 0x466b47 => Flare,
-        0x466a99 => Guard,
-        0x466ac4 => Acuity,
-        0x466aef | 0x466b72 => PhysicalAilmentGuard,
-        0x466b1b | 0x466b78 => MagicalAilmentGuard,
+        0x46683e => treat(Scope::All),
+        0x46681b => treat(Scope::AntiMagic),
+        0x466a6e | 0x466b47 => grant(Buff::Flare),
+        0x466a99 => grant(Buff::Guard),
+        0x466ac4 => grant(Buff::Acuity),
+        0x466aef | 0x466b72 => grant(Buff::PhysicalAilmentGuard),
+        0x466b1b | 0x466b78 => grant(Buff::MagicalAilmentGuard),
         0x466ba0 => Scan,
         0x466bcf => AllDivide,
         0x466bdd => Hourglass,
@@ -314,7 +304,7 @@ fn battle_use(image: &PeImage, index: usize) -> Result<Option<items::BattlePolic
                 .checked_sub(1)
                 .and_then(|index| Element::ALL.get(usize::from(index)))
                 .context("invalid Steam quartz element")?;
-            Quartz { element: *element }
+            grant(Buff::Quartz(*element))
         }
         0x466c05 => return Ok(None),
         _ => bail!("unknown Steam battle item handler {handler:#x}"),
@@ -334,10 +324,9 @@ fn properties(
 ) -> Result<EquipmentProperties> {
     use EquipmentEffectId as E;
     use resonance_content::{
+        battle_conditions::{Condition::*, ConditionSet, PHYSICAL_AILMENTS, POISON},
         battle_profile::Species,
-        menu_data::{
-            Element, EquipmentAilment as Ailment, EquipmentRescue, ExStat, ExStatBonus, TpDiscount,
-        },
+        menu_data::{Element, EquipmentRescue, ExStat, ExStatBonus, TpDiscount},
     };
     ensure!(row[0x13] <= 8, "invalid weapon element");
     let primary = E::try_from(row[0x14])?;
@@ -430,39 +419,39 @@ fn properties(
             | E::ExperienceBonus50Percent
             | E::ExperienceBonus100Percent => value.unsupported_modifier = true,
             _ if slot == 0 => continue,
-            E::PoisonImmunity => value.immunities.extend([Ailment::Poison]),
-            E::StunImmunity => value.immunities.extend([Ailment::Stun]),
-            E::ParalysisImmunity => value.immunities.extend([Ailment::Paralysis]),
-            E::WeaknessImmunity => value.immunities.extend([Ailment::Weak]),
-            E::PetrificationImmunity => value.immunities.extend([Ailment::Petrify]),
-            E::CurseImmunity => value.immunities.extend([Ailment::Curse]),
-            E::HeavyImmunity => value.immunities.extend([Ailment::Heavy]),
-            E::PhysicalAilmentImmunity => value.immunities.extend([Ailment::PhysicalAilments]),
-            E::PhysicalAilmentResistance => value.ailment_resistance = true,
-            E::ShorterStun => value.short_stun = true,
-            E::HeavyBoots => {
-                value.ailments.insert(Ailment::Heavy);
-            }
-            E::FasterCasting => value.faster_casting = true,
+            E::PoisonImmunity => value.immunities.insert(POISON),
+            E::StunImmunity => value.immunities.insert(Stun),
+            E::ParalysisImmunity => value.immunities.insert(Paralysis),
+            E::WeaknessImmunity => value.immunities.insert(Weak),
+            E::PetrificationImmunity => value.immunities.insert(Petrified),
+            E::CurseImmunity => value.immunities.insert(Curse),
+            E::HeavyImmunity => value.immunities.insert(Heavy),
+            E::PhysicalAilmentImmunity => value.immunities.insert(PHYSICAL_AILMENTS),
+            E::PhysicalAilmentResistance => value.intrinsic.insert(AilmentResistance),
+            E::ShorterStun => value.immunities.insert(ShortStun),
+            E::HeavyBoots => value.ailments.insert(Heavy),
+            E::FasterCasting => value.intrinsic.insert(CastingSpeed),
             E::ThirdTpCost => value.tp_discount = value.tp_discount.max(TpDiscount::Third),
             E::HalfTpCost => value.tp_discount = TpDiscount::Half,
             E::SmallHpRegeneration => value.hp_regeneration += 1,
             E::SmallTpRegeneration => value.tp_regeneration += 1,
             E::LargeHpRegeneration => value.hp_regeneration += 3,
             E::LargeTpRegeneration => value.tp_regeneration += 3,
-            E::HpOnDefeat => value.kill_hp_recovery = true,
-            E::TpOnDefeat => value.kill_tp_recovery = true,
+            E::HpOnDefeat => value.intrinsic.insert(KillHpRecovery),
+            E::TpOnDefeat => value.intrinsic.insert(KillTpRecovery),
             E::FasterMovement => value.movement_bonus += 1,
             E::SlowerMovement => value.movement_bonus -= 1,
             E::DarkSeal => {
-                value.ailments.insert(Ailment::Curse);
-                value.defense_halved = true;
+                value
+                    .ailments
+                    .insert(ConditionSet::of(&[Curse, DefenseHalved]));
                 value.experience_percent = value.experience_percent.max(50);
             }
             E::DemonsSeal => {
+                value.ailments.insert(POISON);
                 value
                     .ailments
-                    .extend([Ailment::Poison, Ailment::Curse, Ailment::PhysicalAilments]);
+                    .insert(ConditionSet::of(&[Curse, PhysicalAffliction]));
                 value.experience_percent = 100;
             }
             _ => {}

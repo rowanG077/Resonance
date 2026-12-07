@@ -1,7 +1,8 @@
 //! Bounded evidence recording through the actual field audio adapter.
 use super::{Assets, AudioCommand, RATE};
-use anyhow::{Context as ContextExt, Result, ensure};
+use anyhow::{Context as ContextExt, Result};
 use resonance_audio::playback::Decodable;
+use resonance_content::requirements;
 use std::path::Path;
 
 /// Schedule ordinary audio requests at PCM frame boundaries, without an audio
@@ -17,19 +18,12 @@ pub fn record_field_audio(
     stereo: bool,
     levels: [u8; 3],
 ) -> Result<()> {
-    ensure!(
-        (1..=u64::from(RATE) * 300).contains(&frames),
-        "audio recording exceeds 300 seconds"
-    );
-    ensure!(
-        events.windows(2).all(|pair| pair[0].0 <= pair[1].0),
-        "audio requests are out of order"
-    );
-    ensure!(
-        events.iter().all(|(frame, _)| *frame < frames),
-        "audio request is outside the recording"
-    );
-    ensure!(!output.exists(), "audio recording already exists");
+    requirements! {
+        "audio recording exceeds 300 seconds" => (1..=u64::from(RATE) * 300).contains(&frames);
+        "audio requests are out of order" => events.windows(2).all(|pair| pair[0].0 <= pair[1].0);
+        "audio request is outside the recording" => events.iter().all(|(frame, _)| *frame < frames);
+        "audio recording already exists" => !output.exists();
+    }
     let library = resonance_content::library::Library::open(root, &[])?;
     let (source, mut control) = Assets::for_native_field(&library, map)?.session();
     control.stereo(stereo)?;

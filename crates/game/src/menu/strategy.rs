@@ -1,17 +1,10 @@
 //! Strategy orders are resolved against the current formation, including a
 //! suspended battle's filtered roster. Presets and personal orders are distinct.
+use super::Roster;
 use anyhow::{Context, Result};
-use resonance_content::menu_data::{MenuData, StrategyPreset};
-use resonance_events::party::Party;
+use resonance_content::menu_data::StrategyPreset;
 
-#[derive(Clone, Copy)]
-pub struct Page<'a> {
-    pub party: &'a Party,
-    pub data: &'a MenuData,
-    pub draft_name: &'a str,
-}
-
-impl<'a> Page<'a> {
+impl<'a> Roster<'a> {
     fn character(self, slot: usize) -> Result<&'a resonance_content::characters::Key> {
         self.party
             .formation
@@ -28,7 +21,7 @@ impl<'a> Page<'a> {
                 .context("missing Strategy character")?;
             return Ok(member.strategy);
         };
-        let rules = &self.data.strategy;
+        let rules = &self.data().strategy;
         anyhow::ensure!(index < rules.presets.len(), "invalid Strategy preset");
         let orders = self.party.preset_orders(rules, index);
         orders
@@ -46,12 +39,12 @@ impl<'a> Page<'a> {
 
     pub fn options(self, slot: usize, group: usize) -> Result<impl Iterator<Item = usize> + 'a> {
         let character = self.character(slot)?;
-        let groups = &self.data.strategy.groups;
+        let groups = &self.data().strategy.groups;
         let choices = groups.get(group).context("invalid Strategy group")?;
         Ok(choices
             .iter()
             .enumerate()
-            .filter_map(move |(index, row)| row.characters.contains(character).then_some(index)))
+            .filter_map(move |(index, row)| row.contains(character).then_some(index)))
     }
 
     pub fn option_id(self, slot: usize, group: usize, row: usize) -> Result<u8> {
@@ -65,8 +58,14 @@ impl<'a> Page<'a> {
     pub fn presets(self) -> Result<[StrategyPreset; 3]> {
         let preset = |index| -> Result<_> {
             Ok(StrategyPreset {
-                name: self.party.preset_name(self.data, index, None)?.into_owned(),
-                members: self.party.preset_orders(&self.data.strategy, index).clone(),
+                name: self
+                    .party
+                    .preset_name(self.data(), index, None)?
+                    .into_owned(),
+                members: self
+                    .party
+                    .preset_orders(&self.data().strategy, index)
+                    .clone(),
             })
         };
         Ok([preset(0)?, preset(1)?, preset(2)?])
@@ -74,16 +73,8 @@ impl<'a> Page<'a> {
 }
 
 impl super::Menu {
-    pub fn strategy_page(&self) -> Page<'_> {
-        Page {
-            party: self.party(),
-            data: self.data(),
-            draft_name: &self.drafts().strategy_name,
-        }
-    }
-
     pub fn strategy_presets(&self) -> Result<[StrategyPreset; 3]> {
-        self.strategy_page().presets()
+        self.roster().presets()
     }
 }
 
@@ -131,7 +122,6 @@ mod tests {
         assert!(replace_cell(&mut name, 1, "é", 7));
         assert_eq!(name, "Eéonomi");
         name = "Economie".into();
-        assert!(replace_cell(&mut name, 2, "", 7));
-        assert_eq!(name, "Ecnomie");
+        resonance_content::observe!(replace_cell(&mut name, 2, "", 7), name => "Ecnomie");
     }
 }

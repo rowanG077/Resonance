@@ -1,6 +1,6 @@
 //! Load the title background using the host's local time.
 use super::camera;
-use bevy::prelude::{PerspectiveProjection, Projection, Resource};
+use bevy::prelude::{Projection, Resource};
 use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
 use std::sync::Arc;
 #[cfg(test)]
@@ -18,17 +18,12 @@ pub(super) fn vertical_fov(aspect_ratio: f32) -> f32 {
 }
 
 pub(super) fn projection(aspect_ratio: f32) -> Projection {
-    Projection::custom(camera::TitleProjection(PerspectiveProjection {
-        fov: vertical_fov(aspect_ratio),
-        aspect_ratio,
-        near: camera::FIELD_NEAR,
-        far: camera::FIELD_FAR,
-        ..Default::default()
-    }))
+    camera::field(vertical_fov(aspect_ratio), aspect_ratio)
 }
 
 #[derive(Resource)]
 pub(super) struct Scene {
+    pub art: resonance_content::TitleAssets,
     pub assets: resonance_content::field::FieldAssets,
     pub glow: resonance_content::effect::SpriteRecipe,
 }
@@ -36,7 +31,6 @@ pub(super) struct Scene {
 pub(super) struct Prepared {
     pub scene: Scene,
     pub events: resonance_events::EventRuntime,
-    pub art: resonance_content::TitleAssets,
     pub audio: super::audio::PlaybackAssets,
     pub boot: Option<resonance_content::BootAssets>,
     pub files: Arc<Files>,
@@ -134,9 +128,12 @@ fn capture(
     let menu_scripts = Arc::new(resonance_game::menu::script::Catalog::prepare(&files)?);
     ensure!(!cancelled(), "title preparation cancelled");
     Ok(Prepared {
-        scene: Scene { assets, glow },
+        scene: Scene {
+            assets,
+            glow,
+            art: definition.artwork,
+        },
         events,
-        art: definition.artwork,
         audio,
         boot,
         files,

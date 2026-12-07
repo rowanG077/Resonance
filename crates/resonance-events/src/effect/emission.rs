@@ -21,6 +21,60 @@ pub(crate) fn normalized(v: [f32; 3]) -> [f32; 3] {
     v.map(|v| if length == 0. { 0. } else { v / length })
 }
 
+/// Every random effect advances the field stream, even if its output
+/// won't fit in the draw pool. Sampling order is part of the scenario.
+pub(crate) trait ParticleRandom {
+    fn sample(&mut self, bound: u32) -> f32;
+    fn spread(&mut self, range: u32) -> u32;
+    fn palette(&mut self, color: i32) -> u16;
+    fn signed(&mut self, magnitude: f32) -> f32;
+    fn tumble(&mut self, direction: [f32; 3]) -> [f32; 3];
+}
+impl ParticleRandom for u32 {
+    fn sample(&mut self, bound: u32) -> f32 {
+        (crate::world::random(self) % bound) as f32
+    }
+    fn spread(&mut self, range: u32) -> u32 {
+        // Zero leaves the sample unbounded instead of suppressing its variation.
+        let sample = crate::world::random(self);
+        sample.checked_rem(range).unwrap_or(sample)
+    }
+    fn palette(&mut self, color: i32) -> u16 {
+        const COLORS: [u16; 7] = [101, 85, 73, 89, 77, 97, 93];
+        if color < 105 {
+            color as u16
+        } else {
+            COLORS[crate::world::random(self) as usize % COLORS.len()] + (color - 105) as u16
+        }
+    }
+    fn signed(&mut self, magnitude: f32) -> f32 {
+        if crate::world::random(self).is_multiple_of(2) {
+            -magnitude
+        } else {
+            magnitude
+        }
+    }
+    fn tumble(&mut self, mut direction: [f32; 3]) -> [f32; 3] {
+        for axis in [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]] {
+            direction = rotated(direction, axis, self.sample(360));
+        }
+        direction
+    }
+}
+pub(crate) fn rotated(v: [f32; 3], axis: [f32; 3], degrees: f32) -> [f32; 3] {
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let cross = [
+        axis[1] * v[2] - axis[2] * v[1],
+        axis[2] * v[0] - axis[0] * v[2],
+        axis[0] * v[1] - axis[1] * v[0],
+    ];
+    let dot = axis.iter().zip(v).map(|(a, b)| a * b).sum::<f32>();
+    std::array::from_fn(|i| v[i] * cos + cross[i] * sin + axis[i] * dot * (1. - cos))
+}
+
+pub(crate) fn spin(clock: u32) -> f32 {
+    if clock & 1 == 0 { -3. } else { 3. }
+}
 /// Charged emitters and the ring share an electric core, a halo and a
 /// flickering arc. Size is sampled before rotation on every visible layer.
 pub(crate) fn electric(
@@ -36,11 +90,11 @@ pub(crate) fn electric(
     } else {
         16
     };
-    let size = diameter + (crate::world::random(rng) % jitter) as f32;
+    let size = diameter + rng.sample(jitter);
     let mut p = sprite(recipe, size, life);
     p.rgba[3] = alpha;
     p.size_delta = -3.;
-    p.rotation[2] = (crate::world::random(rng) % 256) as f32;
+    p.rotation[2] = rng.sample(256);
     p.angular_velocity[2] = spin;
     p
 }

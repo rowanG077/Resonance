@@ -13,10 +13,10 @@ impl NativeHost<'_> {
                 .resources
                 .namespace()?
                 .native_asset_if_bound(characters::Entry::FAMILY, id as u32)
-                .map_err(|e| e.to_string())?
+                .script()?
                 .map(|asset| characters::Key::new(asset.key))
                 .transpose()
-                .map_err(|e| e.to_string())?;
+                .script()?;
         }
         let selector =
             ActorProperty::try_from(a[1]).map_err(|_| "actor property shim is not implemented")?;
@@ -151,17 +151,7 @@ impl NativeHost<'_> {
             ModelCollision => {
                 let previous = actor.model_collision.is_some();
                 if let Some(enabled) = flag {
-                    actor.model_bounds = None;
-                    actor.model_collision = if enabled {
-                        let model = self
-                            .resources
-                            .actor_model(actor)
-                            .ok_or("collision model is missing")?;
-                        actor.model_bounds = model.attachments.mesh_bounds;
-                        Some(model.collision.clone())
-                    } else {
-                        None
-                    };
+                    actor.model_collision(self.resources, enabled)?;
                 }
                 i32::from(previous)
             }
@@ -305,23 +295,22 @@ fn enemy_property(
         EnemyScriptFlag => i32::from(exchange(&mut enemy.script_flag, flag)),
         PauseOffscreen => i32::from(exchange(&mut enemy.pause_outside_view, flag)),
         EnemyReaction => {
-            let previous = reaction_mode(enemy.reaction);
-            if let Some(code) = byte {
-                use crate::effect::StunEffect;
-                let mode = SorcerersRingMode::try_from(i32::from(code)).ok();
+            use crate::effect::StunEffect::{
+                self, Darkness, Electric, Ice, Lightning, TetheallaElectric,
+            };
+            use symphonia_constants::SorcerersRingMode as Ring;
+            let previous = enemy.reaction;
+            if let Some(code) = byte.map(i32::from) {
                 require(
-                    !matches!(
-                        mode,
-                        Some(SorcerersRingMode::Mana | SorcerersRingMode::Radar)
-                    ),
+                    !matches!(Ring::try_from(code), Ok(Ring::Mana | Ring::Radar)),
                     "enemy pause effect is not implemented",
                 )?;
-                enemy.reaction = StunEffect::ALL
+                enemy.reaction = [Electric, Lightning, Ice, Darkness, TetheallaElectric]
                     .into_iter()
-                    .find(|&effect| Some(reaction_mode(effect)) == mode)
+                    .find(|&effect| effect as i32 == code)
                     .unwrap_or(StunEffect::None);
             }
-            previous.raw()
+            previous as i32
         }
         _ => unreachable!(),
     };

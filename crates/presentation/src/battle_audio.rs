@@ -1,6 +1,7 @@
 //! Battle cue adapter on the existing field mixer and audible-frame feedback.
 //! Owns voice priority, replacement, and completion independently of gameplay.
 use super::*;
+use resonance_content::requirements;
 #[path = "battle_audio/gains.rs"]
 mod gains;
 #[cfg(test)]
@@ -64,13 +65,11 @@ impl Assets {
         &self,
         prepared: &mut resonance_game::battle::encounter::Prepared,
     ) {
-        let Some(audio) = &prepared.feedback.contact_audio else {
-            return;
-        };
+        let actors = &prepared.feedback.actors;
         prepared.core.extend_enemy_defeat_holds(|actor| {
-            let line = audio.actors.get(actor.index())?.voices.defeat?;
+            let line = actors.get(actor.index())?.defeat?;
             let source = self.sound(line).ok()?;
-            let clip = source.clip().filter(|clip| !clip.pcm.is_empty())?;
+            let clip = source.clip().filter(|clip| !clip.page.pcm.is_empty())?;
             Some(clip.duration_ticks())
         });
     }
@@ -136,11 +135,10 @@ impl From<&CustomizeSettings> for Settings {
 }
 impl Settings {
     fn validate(self) -> Result<Self> {
-        ensure!(
+        requirements!("invalid battle volume setting" =>
             [self.music, self.effects, self.battle_effects, self.voice]
                 .iter()
-                .all(|&v| v < 128),
-            "invalid battle volume setting"
+                .all(|&v| v < 128)
         );
         Ok(self)
     }
@@ -190,9 +188,7 @@ impl Preview {
         {
             let (source, mut control) = assets.mixer.clone().session();
             let playback = Playback::begin(&mut control, assets.clone(), settings.into(), None)?;
-            let sink = mixer
-                .0
-                .play(false, move || Ok(Box::new(source.decoder())))?;
+            let sink = mixer.0.attach(false, source)?;
             self.playing = Some(Box::new((playback, crate::audio_output::Sink(sink))));
         }
         Ok(())
@@ -256,18 +252,21 @@ impl VoiceRequest {
 
 const ARTE_GRACE_FRAMES: u64 = RATE as u64 / 5; // 200 ms, about 12 battle ticks
 
+#[derive(Debug, Clone)]
 struct ArteCall {
     action: ActionId,
     delayed: bool,
     remaining: Arc<AtomicU64>,
 }
 
-struct PlayingVoice {
+/// Identity and progress shared by the admitting controller and the mixer.
+#[derive(Debug, Clone)]
+pub(super) struct PlayingVoice {
     actor: ActorId,
     playback: VoiceId,
     priority: VoicePriority,
     arte: Option<ArteCall>,
-    complete: Arc<AtomicBool>,
+    pub(super) complete: Arc<AtomicBool>,
 }
 
 impl PlayingVoice {
@@ -326,25 +325,18 @@ impl Playback {
     }
 
     pub(crate) fn busy_voices(&self) -> ActorSet {
-        let mut busy = ActorSet::default();
-        for voice in self.active_voices() {
-            if voice.priority >= VoicePriority::Announcement {
-                busy.insert(voice.actor);
-            }
-        }
-        busy
+        self.active_voices()
+            .filter(|voice| voice.priority >= VoicePriority::Announcement)
+            .map(|voice| voice.actor)
+            .collect()
     }
 
     /// Idle-only cast responses also wait for reactions, chants and queued speech.
     pub(crate) fn occupied_voices(&self) -> ActorSet {
-        let mut occupied = ActorSet::default();
-        for voice in self.active_voices() {
-            occupied.insert(voice.actor);
-        }
-        for voice in &self.pending_voices {
-            occupied.insert(voice.actor);
-        }
-        occupied
+        self.active_voices()
+            .map(|voice| voice.actor)
+            .chain(self.pending_voices.iter().map(|voice| voice.actor))
+            .collect()
     }
 }
 #[derive(Clone)]
@@ -470,10 +462,7 @@ impl Playback {
         Ok(false)
     }
     fn active(&self) -> Result<&Control> {
-        ensure!(
-            matches!(self.handoff, Handoff::Active),
-            "battle audio handoff is pending"
-        );
+        requirements!("battle audio handoff is pending" => matches!(self.handoff, Handoff::Active));
         Ok(&self.control)
     }
 
@@ -492,10 +481,7 @@ impl Playback {
         if self.assets.scene_mix.is_none() {
             return Ok(());
         }
-        let mut active = ActorSet::default();
-        for owner in owners {
-            active.insert(owner);
-        }
+        let active = owners.collect();
         if active != self.scene_owners
             && self.apply("battle scene mix", Command::SceneOwners(active))?
         {
@@ -562,7 +548,7 @@ impl Playback {
                         position: (!centered).then_some(position),
                         timing,
                     };
-                    self.request_voice(request, &mut screen_x)
+                    self.try_play_voice(request, false, &mut screen_x).map(drop)
                 }
                 Cue::StopVoice {
                     actor,
@@ -613,32 +599,9 @@ impl Playback {
         Ok(())
     }
 
-    fn request_voice(
-        &mut self,
-        voice: VoiceRequest,
-        screen_x: &mut impl FnMut([f32; 3]) -> Option<f32>,
-    ) -> Result<()> {
-        let actor = voice.actor;
-        if voice.timing == VoiceTiming::IfIdle
-            && (self.voices.iter().any(|v| v.actor == actor)
-                || self.pending_voices.iter().any(|v| v.actor == actor))
-        {
-            return Ok(());
-        }
-        if self.try_play_voice(voice, false, screen_x)? {
-            self.pending_voices.retain(|v| v.actor != actor);
-        } else if voice.priority == VoicePriority::AfterSpeech
-            || (voice.priority == VoicePriority::Action && voice.action.is_some())
-        {
-            // Keep the latest kill and the latest blocked arte in request order.
-            self.pending_voices
-                .retain(|v| v.actor != actor || v.priority != voice.priority);
-            self.pending_voices.push(voice);
-        }
-        Ok(())
-    }
-
-    /// Return false while earlier speech still owns the actor's channel.
+    /// Admit a new request or retry a queued callout. Deferral can queue a
+    /// request only once, and a retry may cancel older entries only after
+    /// successful admission. The caller retains its cursor during retries.
     fn try_play_voice(
         &mut self,
         voice: VoiceRequest,
@@ -651,6 +614,13 @@ impl Playback {
             timing,
             ..
         } = voice;
+        if !delayed
+            && timing == VoiceTiming::IfIdle
+            && (self.voices.iter().any(|v| v.actor == actor)
+                || self.pending_voices.iter().any(|v| v.actor == actor))
+        {
+            return Ok(false);
+        }
         let sound = match timing {
             VoiceTiming::ShortIfDelayed(short) if delayed => short,
             _ => voice.sound,
@@ -667,6 +637,14 @@ impl Playback {
                 .iter()
                 .any(|v| v.actor == actor && v.priority > priority)
         {
+            if !delayed
+                && (after_speech || priority == VoicePriority::Action && voice.action.is_some())
+            {
+                // Keep the latest kill and the latest blocked arte in request order.
+                self.pending_voices
+                    .retain(|v| v.actor != actor || v.priority != priority);
+                self.pending_voices.push(voice);
+            }
             return Ok(false);
         }
         let arte = match (&source, voice.action, priority, timing) {
@@ -686,24 +664,24 @@ impl Playback {
         let cue = Positioned::new(sound, source, x, self.assets.voice_spatial)?;
         let playback = VoiceId(self.next_voice);
         self.next_voice += 1;
-        let complete = Arc::new(AtomicBool::new(false));
-        self.enqueue(Command::Voice {
-            actor,
-            playback,
-            cue,
-            timing,
-            remaining: arte.as_ref().map(|call| call.remaining.clone()),
-            complete: complete.clone(),
-        })?;
-        self.started_lines.push((playback, sound));
-        self.voices.retain(|voice| voice.actor != actor);
-        self.voices.push(PlayingVoice {
+        let channel = PlayingVoice {
             actor,
             playback,
             priority: voice.playback_priority(),
             arte,
-            complete,
-        });
+            complete: Arc::new(AtomicBool::new(false)),
+        };
+        self.enqueue(Command::Voice {
+            channel: channel.clone(),
+            cue,
+            timing,
+        })?;
+        self.started_lines.push((playback, sound));
+        self.voices.retain(|voice| voice.actor != actor);
+        self.voices.push(channel);
+        if !delayed {
+            self.pending_voices.retain(|v| v.actor != actor);
+        }
         Ok(true)
     }
     pub(crate) fn music(&self, track: Option<music_resource::Key>, fade_ms: u16) -> Result<()> {
@@ -842,7 +820,6 @@ enum VoiceSource {
         gain: [[f32; 2]; 3],
         lead_in: usize,
         sampler: pcm::Sampler,
-        remaining: Option<Arc<AtomicU64>>,
         tail: Option<[[i16; 2]; 3]>,
     },
 }
@@ -868,7 +845,6 @@ impl VoiceSource {
         pan: u8,
         level: u8,
         timing: VoiceTiming,
-        remaining: Option<Arc<AtomicU64>>,
     ) -> Result<Self> {
         Ok(match source {
             // Spoken cues share the synth pool with combat effects.
@@ -894,30 +870,10 @@ impl VoiceSource {
                     gain: [[0.; 2]; 3],
                     lead_in: lead_in as usize,
                     sampler: pcm::Sampler::new(clip)?,
-                    remaining,
                     tail: None,
                 }
             }
         })
-    }
-
-    fn frame(&mut self, buses: &mut BusFrame) -> bool {
-        match self {
-            VoiceSource::Score(player) => player.mix(buses),
-            VoiceSource::Stream {
-                gain,
-                sampler,
-                tail,
-                ..
-            } => {
-                if let Some(source) = sampler.sample() {
-                    *tail = Some(gains::add(buses, source, *gain));
-                    true
-                } else {
-                    false
-                }
-            }
-        }
     }
 
     fn break_stream(&mut self, synth: &Synthesizer, queued_frames: u64) {
@@ -929,13 +885,11 @@ impl VoiceSource {
     }
 }
 struct Voice {
-    actor: ActorId,
+    channel: PlayingVoice,
     pan: u8,
     spatial_percent: u8,
-    playback: VoiceId,
     source: VoiceSource,
     submitted_until: u64,
-    complete: Arc<AtomicBool>,
 }
 impl Voice {
     fn submitted_until(&self) -> u64 {
@@ -973,7 +927,7 @@ impl State {
     /// A retired decoder cannot consume either active or submitted speech.
     pub(super) fn cancel_voices(self) {
         for voice in self.voices {
-            voice.complete.store(true, Ordering::Release);
+            voice.channel.complete.store(true, Ordering::Release);
         }
     }
     pub(super) fn event_audio_levels(&self) -> [u8; 2] {
@@ -1162,20 +1116,17 @@ mixer_commands! {
             "Battle sound command applied");
     };
 
-    Voice {
-        actor: ActorId, playback: VoiceId, cue: Positioned<Source>, timing: VoiceTiming,
-        remaining: Option<Arc<AtomicU64>>, complete: Arc<AtomicBool>
-    } => {
+    Voice {channel: PlayingVoice, cue: Positioned<Source>, timing: VoiceTiming} => {
+        let PlayingVoice {actor, playback, ..} = channel;
         let state = active?;
         let pan = cue.source.effect().map_or(cue.pan, |score| score.initial_pan(cue.pan));
         let level = cue.level(state.settings.voice);
-        let source = VoiceSource::prepare(cue.source, &self.synth, pan, level, timing, remaining)?;
-        if let Some(index) = state.voices.iter().position(|v| v.actor == actor) {
+        let source = VoiceSource::prepare(cue.source, &self.synth, pan, level, timing)?;
+        if let Some(index) = state.voices.iter().position(|v| v.channel.actor == actor) {
             state.stop_voice(index, &self.synth, source_frame, completions)?;
         }
         state.voices.push(Voice {
-            actor, pan, spatial_percent: cue.percent, playback, source,
-            submitted_until: 0, complete,
+            channel, pan, spatial_percent: cue.percent, source, submitted_until: 0,
         });
         state.mix_voices(Some(actor));
         debug!(source_frame, actor = actor.index(), ?playback, binding = ?cue.binding,
@@ -1210,7 +1161,7 @@ mixer_commands! {
 
     Stop(playback: VoiceId) => {
         let state = active?;
-        if let Some(index) = state.voices.iter().position(|v| v.playback == playback) {
+        if let Some(index) = state.voices.iter().position(|v| v.channel.playback == playback) {
             state.stop_voice(index, &self.synth, source_frame, completions)?;
             debug!(source_frame, ?playback, "Battle voice stop applied");
         } else {
@@ -1222,14 +1173,14 @@ mixer_commands! {
 impl State {
     fn mix_voices(&mut self, actor: Option<ActorId>) {
         for voice in &mut self.voices {
-            if actor.is_some_and(|id| id != voice.actor) {
+            if actor.is_some_and(|id| id != voice.channel.actor) {
                 continue;
             }
-            let mut percent = self.voice_volumes[voice.actor.index()];
+            let mut percent = self.voice_volumes[voice.channel.actor.index()];
             // Conversation controls keep their own level under a scene.
             if let Some(mix) = self.assets.scene_mix
                 && self.scene_owners != ActorSet::default()
-                && !self.scene_owners.contains(voice.actor)
+                && !self.scene_owners.contains(voice.channel.actor)
             {
                 percent = percent.min(mix.other_voice_percent);
             }
@@ -1273,7 +1224,7 @@ impl State {
         complete(
             completions,
             frame.max(submitted_until),
-            voice.complete,
+            voice.channel.complete,
             &self.assets.diagnostics,
         )
     }
@@ -1290,24 +1241,26 @@ impl State {
                 // Decide at the queue boundary, so a cancelled pause never
                 // adds a release fade on top of resumed PCM.
                 voice.source.break_stream(synth, 0);
-            } else if let VoiceSource::Stream { lead_in, .. } = &mut voice.source {
+            } else if let VoiceSource::Stream {
+                lead_in,
+                sampler,
+                gain,
+                tail,
+            } = &mut voice.source
+            {
                 let skip = (*lead_in).min(block.len());
                 *lead_in -= skip;
                 for (offset, buses) in block.iter_mut().enumerate().skip(skip) {
-                    if !voice.source.frame(buses) {
+                    let Some(samples) = sampler.sample() else {
                         break;
-                    }
+                    };
+                    *tail = Some(gains::add(buses, samples, *gain));
                     voice.submitted_until = start + offset as u64 + 1;
                 }
                 // Only count PCM committed to a block. Menu pauses and
                 // audio-device acknowledgements do not advance the sampler.
-                if let VoiceSource::Stream {
-                    sampler,
-                    remaining: Some(remaining),
-                    ..
-                } = &voice.source
-                {
-                    remaining.store(sampler.remaining(), Ordering::Relaxed);
+                if let Some(call) = &voice.channel.arte {
+                    call.remaining.store(sampler.remaining(), Ordering::Relaxed);
                 }
             }
         }
@@ -1328,7 +1281,7 @@ impl State {
             if let VoiceSource::Score(player) = &mut voice.source
                 && !prepare(player, "battle voice playback")?
             {
-                voice.complete.store(true, Ordering::Release);
+                voice.channel.complete.store(true, Ordering::Release);
                 return Ok(false);
             }
             Ok(true)
@@ -1347,11 +1300,11 @@ impl State {
             VoiceSource::Stream { sampler, .. } => {
                 sampler.finished() && frame >= voice.submitted_until
             }
-            source => !source.frame(buses),
+            VoiceSource::Score(player) => !player.mix(buses),
         }) {
-            debug!(source_frame = frame, actor = voice.actor.index(),
-                   playback = ?voice.playback, "Battle voice source completed");
-            complete(completions, frame, voice.complete, diagnostics)?;
+            debug!(source_frame = frame, actor = voice.channel.actor.index(),
+                   playback = ?voice.channel.playback, "Battle voice source completed");
+            complete(completions, frame, voice.channel.complete, diagnostics)?;
         }
         Ok(())
     }

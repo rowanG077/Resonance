@@ -1,6 +1,6 @@
 use super::*;
 use resonance_battle::{ActorAvailability, ActorSet, BattleResult, Cue};
-use resonance_content::{arte, diagnostics::Diagnostics};
+use resonance_content::diagnostics::Diagnostics;
 use resonance_game::battle::{
     lifecycle::{self, victory_selection},
     party::Character,
@@ -23,7 +23,6 @@ impl results::Presentation for Display {
 #[ignore = "requires prepared battle and audio assets; no devices"]
 fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()> {
     let fixture = ColdEncounter::load()?;
-    let catalogue = Arc::new(arte::Catalogue::load(&fixture.files)?);
     let mut party = fixture.party(&[Character::Raine.raw(), Character::Sheena.raw()])?;
     party.settings.battle_controls = [2; 4];
     for member in &mut party.members {
@@ -37,21 +36,20 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
         ..opening_options(&fixture.files, 4)?
     };
     let (_, prepared) = fixture.prepare_with(&party, 1, DefeatPolicy::GameOver, options)?;
-    let data = Arc::new(fixture.session);
-    let menus = fixture.menus;
+    let data = fixture.session;
 
     let group = victory_selection::VictoryGroupId(2); // Raine's fallen-companion dialogue.
     let expected = prepared
         .results
         .groups
         .iter()
-        .find(|row| row.id == group)
+        .find(|row| row.id == group.0)
         .unwrap();
     let expected_actor = prepared
         .results
         .actors
         .iter()
-        .find(|(_, character)| *character == expected.leader)
+        .find(|(_, character)| *character == expected.character)
         .unwrap()
         .0;
     let expected_voice = expected.voice;
@@ -71,8 +69,6 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
         party.clone(),
         Default::default(),
         data.clone(),
-        menus.clone(),
-        catalogue.clone(),
     )?;
     let context = candidate.victory_context(&live)?;
     assert!(
@@ -85,10 +81,9 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
     let selection = victory_selection::select(&context, || draws.next().unwrap());
     assert_eq!(selection, victory_selection::Selection::Group(group));
     candidate.select_victory(&live, selection)?;
-    assert_eq!(candidate.selection().unwrap().actor, expected_actor);
-    assert_eq!(
-        live.actors()[expected_actor.index()].availability,
-        ActorAvailability::Dead
+    observe!("selected speaker";
+        candidate.selection().unwrap().actor => expected_actor;
+        live.actors()[expected_actor].availability => ActorAvailability::Dead;
     );
     let mut speaker_busy = ActorSet::default();
     speaker_busy.insert(expected_actor);
@@ -115,8 +110,6 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
             party,
             resonance_events::GameplayRandom::new(3),
             data.clone(),
-            menus.clone(),
-            catalogue.clone(),
         )?;
         let mut lifecycle = lifecycle::Lifecycle::new(None);
         let mut outcome = None;
@@ -145,7 +138,7 @@ fn fallen_companion_results_place_speak_and_preserve_party_state() -> Result<()>
                 assert_eq!(candidate.selection().unwrap().group, Some(group));
                 assert_eq!(live.actors()[0].position, [70., 0., 0.]);
                 assert_eq!(live.actors()[1].position, [-70., 0., 0.]);
-                let speaker = &live.actors()[expected_actor.index()];
+                let speaker = &live.actors()[expected_actor];
                 assert_eq!(
                     (speaker.hp, speaker.availability),
                     (0, ActorAvailability::Active)

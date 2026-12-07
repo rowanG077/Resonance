@@ -1,7 +1,8 @@
 //! Enemy preview animation bindings.
 use crate::prelude::*;
 use resonance_content::{
-    TextureAnimation, model_behavior::ModelBehaviorBinding, model_preview::PreviewPart,
+    TextureAnimation, TextureInterpolation, TextureStep, model_behavior::ModelBehaviorBinding,
+    model_preview::PreviewPart,
 };
 use serde::Deserialize;
 use symphonia_constants::MonsterId;
@@ -46,56 +47,55 @@ pub fn animate_enemy_textures(parts: &mut [PreviewPart], settings: &[u8; 8]) -> 
         let texture = usize::from(settings[2 + channel]);
         let amount = i32::from(settings[4 + channel] as i8);
         let rate = i32::from(settings[6 + channel] as i8);
-        let (delay_ticks, offsets) = match settings[channel] {
+        let (interpolation, delay_ticks, step) = match settings[channel] {
             0 => continue,
             1 => {
                 ensure!(amount > 0 && rate >= 0, "invalid enemy texture atlas");
-                let interval = rate as usize + 1;
-                let frames = amount as usize;
                 (
+                    TextureInterpolation::Step,
                     1,
-                    (0..frames * interval)
-                        .map(|tick| [0., (tick / interval) as f32 / frames as f32])
-                        .collect(),
+                    TextureStep::Atlas {
+                        grid: [1, amount as u32],
+                        interval: rate as u32 + 1,
+                        first: 0,
+                        frames: None,
+                    },
                 )
             }
             2 => {
-                let mut phase = [0i32; 2];
-                let mut offsets = Vec::new();
-                loop {
-                    offsets.push(phase.map(|value| value as f32 / 1000.));
-                    phase[0] = (phase[0] + amount).rem_euclid(1000);
-                    phase[1] = (phase[1] + rate).rem_euclid(1000);
-                    if phase == [0; 2] {
-                        break;
-                    }
-                }
-                (0, offsets)
+                // Both signed velocities are in thousandths per tick. The
+                // shortest common cycle ends when both axes reach phase zero.
+                let period = (1..=1000)
+                    .find(|n| amount * n % 1000 == 0 && rate * n % 1000 == 0)
+                    .unwrap();
+                (
+                    TextureInterpolation::Scroll,
+                    0,
+                    TextureStep::Cycle {
+                        ticks: period as u32,
+                        turns: [amount, rate].map(|v| v * period / 1000),
+                    },
+                )
             }
             mode => bail!("unsupported enemy texture animation mode {mode}"),
         };
         animations.push(TextureAnimation {
             texture,
-            interpolation: if settings[channel] == 2 {
-                resonance_content::TextureInterpolation::Scroll
-            } else {
-                resonance_content::TextureInterpolation::Step
-            },
+            interpolation,
             delay_ticks,
             loop_start: 0,
-            offsets,
+            sequence: vec![step].try_into()?,
         });
     }
     for part in parts {
         part.scene.texture_animations = animations
             .iter()
             .filter(|animation| {
-                part.scene.materials.iter().any(|material| {
-                    [&material.color, &material.multiply]
-                        .into_iter()
-                        .flatten()
-                        .any(|binding| binding.texture == animation.texture)
-                })
+                part.scene
+                    .materials
+                    .iter()
+                    .flat_map(resonance_content::SceneMaterial::stages)
+                    .any(|(_, binding)| binding.texture == animation.texture)
             })
             .cloned()
             .collect();

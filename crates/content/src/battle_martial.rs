@@ -1,4 +1,5 @@
 //! Party melee techniques with resolved gameplay timelines.
+use crate::battle_action::Command as Op;
 use crate::{
     battle_action::{ActionHit, ActionPose},
     battle_normal::Event,
@@ -71,11 +72,11 @@ pub fn elapse_events<S, V>(
             Event::Projectile { .. } | Event::EmitProjectile { .. } => {
                 gameplay_tick(*at, preceding_contacts, holds)?
             }
-            Event::Forward(_) | Event::Vertical(_) | Event::Gravity(_) if *at == 0 => {
+            Event::Command(Op::Move { .. } | Op::Gravity(_)) if *at == 0 => {
                 holds.first().map_or(0, |(_, blend)| u16::from(*blend))
             }
             Event::Pose(_) => pose_tick(*at, holds)?,
-            Event::AnimationRate(_) => animation_rate_tick(*at, holds)?,
+            Event::Command(Op::AnimationRate(_)) => animation_rate_tick(*at, holds)?,
             _ if *at == 0 => 0,
             _ => gameplay_tick(*at, 0, holds)?,
         };
@@ -99,13 +100,29 @@ pub struct Attack<E = Event, V = Sound> {
     pub rearm_on_blend: bool,
     #[required]
     pub recovery: u16,
-    pub effect: Option<u16>,
-    /// Resolve startup and melee contact effects from the selected stored skill.
-    pub skill_effects: bool,
+    #[serde(flatten)]
+    pub callbacks: Callbacks,
     /// Explicit callback choreography shares the attack's source clock.
     pub presentation: Option<Vec<(u16, Presentation)>>,
     #[required]
     pub events: Vec<(u16, E)>,
+    pub shots: Option<Shots>,
+    /// Only unconverted source clocks count blend holds against gameplay.
+    pub blend_timing: bool,
+    pub pose_sequence: Vec<PoseStep>,
+    /// This pose waits for the floor at the end of the track. Gravity changes live in events.
+    pub finish_pose: Option<ActionPose>,
+    pub lucky_alternate: Option<LuckyAlternate>,
+    pub hammer: Option<Hammer>,
+    pub steal: Option<Steal<E, V>>,
+}
+
+/// Physical artes on both sides use the same release schedule and hit tables.
+#[symphonia_script::asset(sparse, Default)]
+pub struct Callbacks {
+    pub effect: Option<u16>,
+    /// Resolve startup and melee contact effects from the selected stored skill.
+    pub skill_effects: bool,
     #[asset_schema(as = "BTreeMap<u8, crate::battle_action::ActionHit>")]
     #[serde(
         default,
@@ -115,19 +132,39 @@ pub struct Attack<E = Event, V = Sound> {
     pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
     /// Elapsed releases of projectiles constructed by the action callback.
     pub launches: Vec<Launch>,
-    pub shots: Option<Shots>,
-    /// Only unconverted source clocks count blend holds against gameplay.
-    pub blend_timing: bool,
-    pub pose_sequence: Vec<PoseStep>,
-    /// This pose waits for the floor at the end of the track. Gravity changes live in events.
-    pub finish_pose: Option<ActionPose>,
     pub landing: Option<Landing>,
-    pub lucky_alternate: Option<LuckyAlternate>,
-    pub hammer: Option<Hammer>,
-    pub steal: Option<Steal<E, V>>,
     pub shockwaves: Vec<Shockwave>,
     pub contact_burst: Option<ContactBurst>,
     pub seal: Option<Seal>,
+}
+
+impl Callbacks {
+    pub fn hit_rules(&self) -> impl Iterator<Item = &ActionHit> {
+        self.callback_hits
+            .values()
+            .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
+            .chain(self.contact_burst.iter().map(|burst| &burst.hit))
+    }
+
+    pub(crate) fn sounds(&self) -> impl Iterator<Item = Sound> {
+        self.hit_rules().filter_map(|hit| hit.sound.map(Sound::Cue))
+    }
+
+    pub(crate) fn validate(
+        &self,
+        path: &str,
+        shots: Option<Shots>,
+        hammer: Option<&Hammer>,
+    ) -> Result<()> {
+        validate_launches(
+            path,
+            &self.launches,
+            shots,
+            hammer.map(|weapon| &weapon.pattern),
+            self.seal,
+            self.contact_burst.is_some(),
+        )
+    }
 }
 
 /// Follow-ups on the same action clock as the martial attack's launches.
@@ -229,25 +266,23 @@ pub enum Presentation {
 }
 
 impl crate::action::TechniqueTrack {
-    pub(crate) fn all_events(&self) -> impl Iterator<Item = &crate::action::TechniqueEvent> {
+    /// Include the success branch even when the current actor never takes it.
+    pub fn all_events(&self) -> impl Iterator<Item = &crate::action::TechniqueEvent> {
         self.events
             .iter()
-            .chain(self.steal.iter().flat_map(|steal| &steal.success_events))
+            .chain(self.steal.iter().flat_map(|branch| &branch.success_events))
             .map(|(_, event)| event)
     }
 
     /// Named timeline cues and voices are already indexed by the resource graph.
     pub fn sounds(&self) -> impl Iterator<Item = Sound> + '_ {
-        let hits = self
-            .callback_hits
-            .values()
-            .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
-            .chain(self.contact_burst.iter().map(|burst| &burst.hit));
-        let mut cues: Vec<_> = hits.filter_map(|hit| hit.sound).collect();
+        let mut cues = Vec::new();
         if let Some(bonus) = self.steal.as_ref().and_then(|steal| steal.bonus.as_ref()) {
             cues.extend(bonus.hit.sound);
         }
-        if let Some(LandingKind::Dive { sound, .. }) = self.landing.map(|landing| landing.kind) {
+        if let Some(LandingKind::Dive { sound, .. }) =
+            self.callbacks.landing.map(|landing| landing.kind)
+        {
             cues.push(sound);
         }
         if let Some(hammer) = &self.hammer {
@@ -265,6 +300,7 @@ impl crate::action::TechniqueTrack {
         }
         self.all_events()
             .flat_map(|event| event.feedback_sounds())
+            .chain(self.callbacks.sounds())
             .chain(cues.into_iter().map(Sound::Cue))
     }
 }
@@ -286,7 +322,7 @@ where
         .collect()
 }
 
-#[symphonia_script::asset]
+#[symphonia_script::asset(symphonia_script::TryMap)]
 #[serde(bound = "M: crate::battle_motion::Label")]
 pub struct PoseStep<M = u16> {
     pub start: PoseStart,
@@ -396,9 +432,8 @@ pub(crate) fn validate_launches(
         Some(_) => 1,
         None => usize::from(contact_burst),
     };
-    ensure!(
-        hammer.is_none() || shots.is_none(),
-        "{path}: hammer cannot share launches with shots"
+    requirements!("{path}: hammer cannot share launches with shots" =>
+        hammer.is_none() || shots.is_none()
     );
     if shots.is_some() || matches!(hammer, Some(HammerPattern::Volley { .. })) {
         ensure!(
@@ -420,23 +455,19 @@ pub(crate) fn validate_launches(
         Some(Shots::Sweep { .. }) | None => false,
     };
     for (index, launch) in launches.iter().enumerate() {
-        ensure!(
-            index == 0 || launches[index - 1].at <= launch.at,
-            "{path}.launches[{index}] precedes the previous launch"
-        );
-        ensure!(
-            !launch.secondary || secondary,
-            "{path}.launches[{index}].secondary requires rain or a non-rebound volley burst"
-        );
+        requirements! {
+            "{path}.launches[{index}] precedes the previous launch" =>
+                index == 0 || launches[index - 1].at <= launch.at;
+            "{path}.launches[{index}].secondary requires rain or a non-rebound volley burst" =>
+                !launch.secondary || secondary;
+        }
         if !launch.secondary && !matches!(shots, Some(Shots::Volley { .. })) {
-            ensure!(
-                launch.offset == [0.; 3],
-                "{path}.launches[{index}].offset requires a volley or a secondary rain shot"
-            );
-            ensure!(
-                launch.heading == 0.,
-                "{path}.launches[{index}].heading requires a volley or a secondary rain shot"
-            );
+            requirements! {
+                "{path}.launches[{index}].offset requires a volley or a secondary rain shot" =>
+                    launch.offset == [0.; 3];
+                "{path}.launches[{index}].heading requires a volley or a secondary rain shot" =>
+                    launch.heading == 0.;
+            }
         }
     }
     Ok(())
@@ -583,19 +614,13 @@ mod tests {
 
     #[test]
     fn static_elemental_selectors_are_rejected() {
-        use serde_json::{from_value, json};
-        assert!(
-            from_value::<super::LandingKind>(json!({
-                "dive":{"sound":7,"airborne":1,"elemental":[2,3]}
-            }))
-            .is_err()
-        );
-        assert!(
-            from_value::<super::LuckyAlternate>(json!({
-                "minimum_uses":200,"luck_divisor":8,"alternate":2,"ice":1
-            }))
-            .is_err()
-        );
+        use serde_json::json;
+        crate::check::unreadable::<super::LandingKind>(&json!({
+            "dive":{"sound":7,"airborne":1,"elemental":[2,3]}
+        }));
+        crate::check::unreadable::<super::LuckyAlternate>(&json!({
+            "minimum_uses":200,"luck_divisor":8,"alternate":2,"ice":1
+        }));
     }
 
     #[test]
@@ -611,14 +636,16 @@ mod tests {
         let LandingKind::Chain {
             projectile: Some(shot),
             ..
-        } = track.landing.unwrap().kind
+        } = track.callbacks.landing.unwrap().kind
         else {
             panic!("missing landing ring")
         };
-        assert_eq!(shot.member, 7);
-        assert_eq!(shot.hit_rule(&track.callback_hits)?.sound, Some(8));
-        track.callback_hits.remove(&3);
-        assert!(shot.hit_rule(&track.callback_hits).is_err());
+        crate::observe!("landing projectile";
+            shot.member => 7;
+            shot.hit_rule(&track.callbacks.callback_hits)?.sound => Some(8);
+        );
+        track.callbacks.callback_hits.remove(&3);
+        assert!(shot.hit_rule(&track.callbacks.callback_hits).is_err());
         Ok(())
     }
 
@@ -716,13 +743,13 @@ mod tests {
             json!({"weighted_voice":{"sounds":[null,{"cue":3}],"first_chance":25}}),
             json!({"voice_choice":{"options":[{"stream":4}]}}),
         ] {
-            assert!(serde_json::from_value::<TechniqueEvent>(event).is_err());
+            crate::check::unreadable::<TechniqueEvent>(&event);
         }
         let theft = json!({"duration":10,"recovery":0,"events":[],"steal":{
             "attempt_at":0,"luck_divisor":10,"success_duration":10,
             "success_events":[],"failure_voice":{"stream":2}
         }});
-        assert!(serde_json::from_value::<TechniqueTrack>(theft).is_err());
+        crate::check::unreadable::<TechniqueTrack>(&theft);
     }
 
     #[test]
@@ -742,14 +769,25 @@ mod tests {
 #[cfg(test)]
 mod authored_tests {
     use super::*;
-    use crate::library::tests::Fixture;
+    use crate::{
+        action,
+        animation::{
+            self,
+            Interpolation::Step,
+            Skeleton,
+            fixture::{clip, keys},
+        },
+        library::tests::{Fixture, expect_failure},
+        resources::{Key, Resource},
+    };
+    use serde_json::{Value, from_value, json};
 
-    fn action_document() -> serde_json::Value {
-        serde_json::json!({
+    fn action_document() -> Value {
+        json!({
             "motions": {"strike": {"file": "battle/artes/example/motion.glb", "joints": {}}},
             "execution": {
                 "kind": "martial", "duration": 20, "chain_at": 16, "recovery": 4,
-                "events": [[0, {"effect": "battle/effects/example#main"}], [6, {"forward": 2.0}]],
+                "events": [[0, {"effect": "battle/effects/example#main"}], [6, {"move":{"forward": 2.0}}]],
                 "pose_sequence": [{"start": {"at": 0}, "pose": {"clip": "strike"}}]
             }
         })
@@ -759,66 +797,57 @@ mod authored_tests {
     fn authored_actions_preserve_generic_timeline_and_resources() -> Result<()> {
         let fixture = Fixture::new();
         let document = action_document();
-        fixture.publish(
-            "base",
-            "battle/artes/example/action.jsonc",
-            document.clone(),
-        );
-        fixture.publish(
-            "base",
-            "battle/effects/example/effect.jsonc",
-            serde_json::json!({"programs":{"main":[]}}),
-        );
+        crate::check::install! { fixture, "base";
+            "battle/artes/example/action.jsonc" => value(&document);
+            "battle/effects/example/effect.jsonc" => json {"programs":{"main":[]}};
+        }
         let library = fixture.open(&[])?;
-        let action = library
-            .catalogue::<crate::action::Definition>()?
-            .get(&crate::action::Key::new("battle/artes/example")?)?;
+        let action = library.entry(&action::Key::new("battle/artes/example")?)?;
         assert_eq!(serde_json::to_value(action)?, document);
         for frame in [-1., f32::NAN, f32::INFINITY] {
             let mut invalid = action.clone();
-            invalid.motions.get_mut("strike").unwrap().reference =
-                Some(crate::action::MotionReference {
-                    file: "battle/artes/example/reference.glb".into(),
-                    frame,
-                });
-            assert!(crate::resources::Resource::validate(&invalid).is_err());
+            invalid.motions.get_mut("strike").unwrap().reference = Some(action::MotionReference {
+                file: "battle/artes/example/reference.glb".into(),
+                frame,
+            });
+            assert!(invalid.validate().is_err());
         }
         Ok(())
     }
 
     #[test]
     fn local_motion_actions_reject_model_slot_track_fields() -> Result<()> {
-        let hit = serde_json::json!({"kind": "slash", "power": {"percent": 100}});
+        let hit = json!({"kind": "slash", "power": {"percent": 100}});
         let recipes = [
-            ("finish_pose", serde_json::json!({"clip": "slot-110"})),
+            ("finish_pose", json!({"clip": "slot-110"})),
             (
                 "lucky_alternate",
-                serde_json::json!({"minimum_uses": 200, "luck_divisor": 8, "alternate": 2}),
+                json!({"minimum_uses": 200, "luck_divisor": 8, "alternate": 2}),
             ),
             (
                 "steal",
-                serde_json::json!({
+                json!({
                     "attempt_at": 2, "luck_divisor": 4, "success_duration": 10,
                     "success_events": [[2, {"reaction_armor": 18}]]
                 }),
             ),
             (
                 "shockwaves",
-                serde_json::json!([{"at":4,"hit":hit,"offset":[0,20,40],"lifetime":2,"size":90.0}]),
+                json!([{"at":4,"hit":hit,"offset":[0,20,40],"lifetime":2,"size":90.0}]),
             ),
             (
                 "contact_burst",
-                serde_json::json!({"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}),
+                json!({"hit":hit,"projectile":{"cylinder":{"lifetime":2,"radius":100.0,"height":50.0}},"effect":108}),
             ),
-            ("callback_hits", serde_json::json!({"0": hit})),
+            ("callback_hits", json!({"0": hit})),
         ];
         for (field, value) in recipes {
-            let mut native = serde_json::json!({"duration":20,"recovery":4,"events":[]});
+            let mut native = json!({"duration":20,"recovery":4,"events":[]});
             native[field] = value.clone();
-            let _: Attack = serde_json::from_value(native)?;
+            let _: Attack = from_value(native)?;
             let mut document = action_document();
             document["execution"][field] = value;
-            let error = serde_json::from_value::<crate::action::Definition>(document).unwrap_err();
+            let error = from_value::<action::Definition>(document).unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -831,36 +860,26 @@ mod authored_tests {
 
     #[test]
     fn ghost_wolf_assets_are_editable_with_imported_artwork() -> Result<()> {
-        use crate::{action, library::Library, resources::Key};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/ghost-wolf");
         let fixture = Fixture::new();
-        let base = fixture.0.path().join("base");
-        let publish = |path: &str, value| fixture.publish("base", path, value);
-        publish(
-            "characters/lloyd/character.jsonc",
-            serde_json::json!({"name":"Lloyd"}),
-        );
-        publish("characters/lloyd/learning.jsonc", serde_json::json!({}));
-        publish(
-            "audio/sounds/speech/btlstr/line-0094/sound.jsonc",
-            serde_json::json!({
+        let reference_path = "_packed/lloyd.glb";
+        let idle = "battle/party/lloyd/default/motions#idle";
+        crate::check::install! { fixture, "base";
+            "characters/lloyd/character.jsonc" => json {"name":"Lloyd"};
+            "characters/lloyd/learning.jsonc" => json {};
+            "audio/sounds/speech/btlstr/line-0094/sound.jsonc" => json {
                 "kind":"voice", "source":{"silence":{"frames":1,"sample_rate":22050,"channels":1}}
-            }),
-        );
-        publish(
-            "audio/sounds/effects/btl/effect-058/sound.jsonc",
-            serde_json::json!({"kind":"effect","file":"fixture.flac"}),
-        );
-        publish(
-            "battle/unison.jsonc",
-            serde_json::json!({
+            };
+            "audio/sounds/effects/btl/effect-058/sound.jsonc" => json {"kind":"effect","file":"fixture.flac"};
+            "battle/party/lloyd.collection.jsonc" => json {(idle): {"source":reference_path, "clip":"Reference"}};
+            "battle/unison.jsonc" => json {
                 "host":{"placement":[[-1,0,0],[1,0,0],[0,0,-1],[0,0,1]], "minimum_distance":1,
                     "short_weapon_penalty":0,"restore_height":0,"windup_rate":1,"windup_color":[255,255,255],
                     "entry_recovery":30,"combination_recovery":20,
                     "prelude":{"duration":76,"first_x":0,"spacing":1,"camera_eye":[0,0,1],"camera_target":[0,0,0],"color":[255,255,255]}},
                 "members":{}, "combinations":[]
-            }),
-        );
+            };
+        }
         let imported_artwork = [
             "battle/arenas/tethealla-base-2/effects/sprites#ray",
             "battle/effects/common/sprites#opaque",
@@ -873,111 +892,74 @@ mod authored_tests {
         ];
         // Change the sheet layout completely. Each named page occupies one pixel.
         let sheet = "_packed/test.ktx2";
-        let mut sprites = serde_json::json!({});
+        let mut sprites = json!({});
         for (x, image) in imported_artwork.iter().enumerate() {
-            sprites[*image] = serde_json::json!({"source":sheet, "region":[x,0,1,1]});
+            sprites[*image] = json!({"source":sheet, "region":[x,0,1,1]});
             assert!(!root.join(crate::media::loose_path(image, "ktx2")?).exists());
         }
-        publish("sprites.collection.jsonc", sprites);
+        fixture.base("sprites.collection.jsonc", sprites);
         fixture.write(
             &format!("base/{sheet}"),
             &resonance_formats::ktx2::encode_rgba8(8, 1, &[255; 32])?,
         );
-        let reference_path = "_packed/lloyd.glb";
-        publish(
-            "battle/party/lloyd.collection.jsonc",
-            serde_json::json!({
-                "battle/party/lloyd/default/motions#idle": {
-                    "source": reference_path, "clip": "Reference"
-                }
-            }),
-        );
-        let mut node = crate::animation::NodeTrack::new(Default::default());
-        node.translation = Some(crate::animation::Channel {
-            interpolation: crate::animation::Interpolation::Step,
-            times: vec![0.],
-            values: vec![[10., 20., 30.]],
-        });
-        node.scale = Some(crate::animation::Channel {
-            interpolation: crate::animation::Interpolation::Step,
-            times: vec![0.],
-            values: vec![[2., 3., 4.]],
-        });
-        let reference = crate::animation::Motion {
-            duration_frames: 30.,
-            tracks: vec![crate::animation::Track {
-                bone: 0,
-                nodes: vec![node.into()],
+        let translation = [10., 20., 30.];
+        let scale = [2., 3., 4.];
+        let reference = clip(
+            30.,
+            [animation::NodeTrack {
+                translation: Some(keys(Step, [0.], [translation])),
+                scale: Some(keys(Step, [0.], [scale])),
+                ..animation::NodeTrack::new(Default::default())
             }],
-        };
-        let mut bank = crate::animation::BankWriter::default();
-        bank.push(
-            "Reference",
-            &reference,
-            &crate::animation::Skeleton::single("mo6-hips"),
-        )?;
-        fixture.write(&format!("base/{reference_path}"), &bank.finish()?.remove(0));
-        let library = Library::open_paths(&base, std::slice::from_ref(&root))?;
-        let key = Key::new("battle/artes/ghost-wolf")?;
-        let technique = library
-            .catalogue::<crate::arte::document::Entry>()?
-            .get(&key)?;
-        assert_eq!(technique.text["name"], "Ghost Wolf");
-        assert_eq!(
-            library
-                .catalogue::<crate::characters::Learning>()?
-                .get(&Key::new("characters/lloyd")?)?[&key],
-            260000
         );
+        let mut bank = animation::BankWriter::default();
+        bank.push("Reference", &reference, &Skeleton::single("mo6-hips"))?;
+        fixture.write(&format!("base/{reference_path}"), &bank.finish()?.remove(0));
+        let library = fixture.open_packages(&[root])?;
+        let key = Key::<crate::arte::document::Entry>::new("battle/artes/ghost-wolf")?;
+        let technique = library.entry(&key)?;
+        let learning =
+            library.entry::<crate::characters::Learning>(&Key::new("characters/lloyd")?)?;
         let unison = library.document::<crate::battle_rules::Unison>("battle/unison.jsonc")?;
-        assert_eq!(unison.ingredient(&key).unwrap().0, &key);
+        crate::observe!("Ghost Wolf";
+            technique.text["name"] => "Ghost Wolf";
+            learning[&key] => 260000;
+            unison.ingredient(&key).unwrap().0 => &key;
+        );
         let mut snapshot = library.snapshot();
         let captured = action::capture(&mut snapshot, &technique.action, &|| false)?;
-        let action = library.catalogue()?.get(&technique.action)?;
+        let action = library.entry(&technique.action)?;
         let action::Execution::Martial(attack) = &action.execution else {
             anyhow::bail!("Ghost Wolf is not a martial action")
         };
         for (name, motion) in &action.motions {
             let bytes = snapshot.read(&motion.file, crate::preparation::ASSET_LIMIT)?;
             let glb = gltf::Gltf::from_slice(&bytes)?;
-            assert!(
-                glb.skins().len() == 0
-                    && glb.meshes().len() == 0
-                    && glb.images().len() == 0
-                    && glb.materials().len() == 0
-                    && glb.textures().len() == 0,
-                "the distributable motion must not bundle game models or artwork"
-            );
-            assert!(
+            // Distributable clips contain only curves, no hierarchy, rest transforms,
+            // model artwork or external payloads.
+            crate::observe!(name;
+                glb.skins().len() => 0;
+                glb.meshes().len() => 0;
+                glb.images().len() => 0;
+                glb.materials().len() => 0;
+                glb.textures().len() => 0;
                 glb.nodes().all(|node| node.children().len() == 0
-                    && node.transform().matrix()
-                        == crate::animation::Transform::default().matrix()),
-                "the distributable motion must not bundle native hierarchy or rest transforms"
+                    && node.transform().matrix() == animation::Transform::default().matrix());
+                glb.buffers().all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin));
             );
-            assert!(
-                glb.buffers()
-                    .all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin)),
-                "the distributable motion must not reference external payloads"
-            );
-            let motion = crate::animation::NamedMotion::decode(&bytes)?;
+            let motion = animation::NamedMotion::decode(&bytes)?;
             let bound = motion.bind(&motion.joints, &Default::default())?;
             assert!(!bound.tracks.is_empty());
             let reference = action.motions[name]
                 .reference
                 .as_ref()
                 .context("missing explicit reference")?;
-            assert_eq!(reference.file, "battle/party/lloyd/default/motions#idle");
+            assert_eq!(reference.file, idle);
             let selected = snapshot.resolve(&reference.file)?.motion()?;
             assert_eq!(selected.clip.as_deref(), Some("Reference"));
             assert!(snapshot.contains_key(&reference.file));
-            let skeleton = crate::animation::Skeleton {
-                bones: motion
-                    .joints
-                    .iter()
-                    .map(|name| crate::animation::Skeleton::single(name).bones.remove(0))
-                    .collect(),
-            };
-            let pose = crate::animation::Bank::parse(
+            let skeleton = Skeleton::roots(&motion.joints);
+            let pose = animation::Bank::parse(
                 &snapshot.read(&reference.file, crate::preparation::ASSET_LIMIT)?,
             )?
             .named(selected.clip.as_deref())?
@@ -991,18 +973,16 @@ mod authored_tests {
             for frame in [0., bound.duration_frames] {
                 let delta = skeleton.sample(&bound, frame)?.local[hips];
                 let actual = skeleton.sample(&restored, frame)?.local[hips];
-                for axis in 0..3 {
-                    assert!(
-                        (actual.translation[axis]
-                            - delta.translation[axis]
-                            - [10., 20., 30.][axis])
-                            .abs()
-                            < 0.0001
-                    );
-                    assert!(
-                        (actual.scale[axis] - delta.scale[axis] - [2., 3., 4.][axis]).abs()
-                            < 0.0001
-                    );
+                for (restored, offset, base) in [
+                    (actual.translation, delta.translation, translation),
+                    (actual.scale, delta.scale, scale),
+                ] {
+                    for axis in 0..3 {
+                        assert!(
+                            (restored[axis] - offset[axis] - base[axis]).abs() < 0.0001,
+                            "{name} frame {frame}, axis {axis}"
+                        );
+                    }
                 }
             }
             let (at, pose) = attack
@@ -1035,13 +1015,13 @@ mod authored_tests {
             })
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(pages.len(), imported_artwork.len());
-        std::fs::remove_file(base.join(reference_path))?;
-        let error = action::capture(&mut library.snapshot(), &technique.action, &|| false)
-            .err()
-            .context("missing reference must fail capture")?;
-        assert!(format!("{error:#}").contains(reference_path));
+        std::fs::remove_file(fixture.path(&format!("base/{reference_path}")))?;
+        expect_failure(
+            action::capture(&mut library.snapshot(), &technique.action, &|| false),
+            &[reference_path],
+        );
         for (_, effect) in library.catalogue::<action::Effect>()?.iter() {
-            for template in &effect.0.templates {
+            for template in &effect.0.actors {
                 template.particle()?.validate()?;
             }
         }

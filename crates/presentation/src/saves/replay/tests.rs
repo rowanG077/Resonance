@@ -4,13 +4,17 @@ use super::{
     observation::menu_observation,
     *,
 };
+use crate::test_support::TestApp;
 use crate::{
     menu_fixture as replay_party_source,
-    new_game::tests::scenarios::{observe, scenarios},
+    test_support::{observe, scenarios},
 };
 use resonance_content::diagnostics::Diagnostics;
 use resonance_game::clock::UPDATE_STEP;
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::AtomicU32},
+    time::Duration,
+};
 
 fn wait_app(ready: bool) -> App {
     let mut app = App::new();
@@ -50,7 +54,7 @@ scenarios! {
             wait_ready(app, &mut timed_out)?;
         } => [
             !timed_out, !app.world().contains_resource::<loading::Pending>(),
-            app.world().resource::<Clock>().0.tick() => 0,
+            app.read_resource::<Clock>().0.tick() => 0,
         ];
     }
 
@@ -63,7 +67,7 @@ scenarios! {
             let mut timed_out = true;
             wait_ready(app, &mut timed_out)?;
         } => [
-            !timed_out, app.world().resource::<crate::boot::Playback>().logos.as_ref().unwrap().tick => 0,
+            !timed_out, app.read_resource::<crate::boot::Playback>().logos.as_ref().unwrap().tick => 0,
         ];
     }
 }
@@ -144,17 +148,9 @@ fn checkpoint_fixture(party: resonance_events::party::Party) -> FieldCheckpoint 
         played_ticks: 100,
         allow_incomplete_scripts: false,
         camera: Some(CameraSettings {
-            axes: [true; 3],
-            fixed_position: [0.; 3],
-            angles: [0.; 3],
-            offset: [0.; 3],
-            distance: 1000.,
-            fov_degrees: 27.,
             position_bounds: [[-1000., 1000.]; 3],
             target_bounds: [[-1000., 1000.]; 3],
-            position_rate: 1.,
-            target_rate: 1.,
-            fog: None,
+            ..Default::default()
         }),
         progress: SavedProgress {
             random_state: 1,
@@ -166,7 +162,7 @@ fn checkpoint_fixture(party: resonance_events::party::Party) -> FieldCheckpoint 
 
 #[test]
 fn checkpoint_comparison_at_publication_preserves_all_state_except_setup_tick() {
-    let expected = checkpoint_fixture(replay_party_source::fixture().2);
+    let expected = checkpoint_fixture(replay_party_source::fixture().1);
     let mut advanced = expected.clone();
     advanced.progress.tick += 1;
     assert_checkpoint(&advanced, &expected).unwrap();
@@ -208,11 +204,11 @@ scenarios! {
     menu_waits_and_diagnostics_use_the_last_layout_of_the_active_screen(world = World::new()) {
         {
             use resonance_game::menu::{Menu, Page, Resources, script::Catalog};
-            let (session, data, party) = replay_party_source::fixture();
+            let (session, party) = replay_party_source::fixture();
             let checkpoint = SceneCheckpoint::Field(checkpoint_fixture(party));
             let mut menu = Menu::new(Page::Items, Some(checkpoint), false);
             menu.resources = Some(Arc::new(Resources {
-                session, data: Arc::new(data), files: default(), scripts: Some(Catalog::stock()?),
+                session, files: default(), scripts: Some(Catalog::stock()?),
             }));
             menu.prime_page()?;
             world.insert_resource(Clock::default());
@@ -284,7 +280,7 @@ scenarios! {
             app.insert_resource(crate::Menu(session));
             app.insert_resource(title::selector_tests::prepared(None, None, session, &[])?);
             install_cursor(app, steps, None)?;
-            let ui = app.world().resource::<title::Selector>().ui();
+            let ui = app.read_resource::<title::Selector>().ui();
         } => [ui.get("menu::title_state::selected", -1) => selected];
     }
 
@@ -411,8 +407,8 @@ fn benchmark_markers_observe_each_native_boundary_during_render_catch_up() {
     .unwrap();
     app.update();
     update(&mut app, UPDATE_STEP * 8);
-    assert_eq!(app.world().resource::<crate::Menu>().0.tick, 8);
-    assert_eq!(app.world().resource::<ScenarioInput>().updates, 8);
+    assert_eq!(app.read_resource::<crate::Menu>().0.tick, 8);
+    assert_eq!(app.read_resource::<ScenarioInput>().updates, 8);
     drop(app); // Flush the marker writer without completing the scenario.
     let markers: Vec<serde_json::Value> = fs::read_to_string(output.path().join("markers.jsonl"))
         .unwrap()
@@ -493,17 +489,17 @@ fn input_fixture(gamepad: bool) -> Result<App> {
         Step::capture("complete"),
     ]);
     spec.prepare(gamepad)?;
-    let pad = gamepad.then(|| app.world_mut().spawn(Gamepad::default()).id());
+    let pad = gamepad.then(|| app.spawn_node(Gamepad::default()));
     let mut steps = spec.steps;
     steps.retain(|step| !matches!(step, Step::Capture { .. }));
     install_cursor(&mut app, steps, pad)?;
     app.update();
     update(&mut app, UPDATE_STEP * 3);
     observe!(
-        app.world().resource::<Consumed>().field.is_empty(),
-        app.world().resource::<ScenarioInput>().updates => 0,
+        app.read_resource::<Consumed>().field.is_empty(),
+        app.read_resource::<ScenarioInput>().updates => 0,
     );
-    app.world_mut().resource_mut::<crate::timing::Ready>().0 = true;
+    app.edit_resource::<crate::timing::Ready>().0 = true;
     Ok(app)
 }
 
@@ -536,8 +532,8 @@ fn scenario_input_is_consumed_once_per_native_update_at_irregular_render_rates()
         for &duration in schedule {
             update(&mut app, duration);
         }
-        let input = app.world().resource::<ScenarioInput>();
-        let consumed = app.world().resource::<Consumed>();
+        let input = app.read_resource::<ScenarioInput>();
+        let consumed = app.read_resource::<Consumed>();
         assert!(
             input.complete() && input.updates == 6,
             "pad={gamepad}, schedule={schedule:?}"

@@ -15,13 +15,17 @@ fn saved_poison_emits_scene_feedback_that_expires() -> Result<()> {
     let (_, prepared) = fixture.prepare_with(&party, 1, DefeatPolicy::GameOver, options)?;
 
     let diagnostics = Diagnostics::new(true);
+    let poison = prepared
+        .feedback
+        .effect(symphonia_constants::CommonEffect::Poison)
+        .context("missing poison effect")?;
     let mut effects = Effects::new(
-        prepared.effect_banks,
-        Some(prepared.poison_effect),
+        prepared.programs.banks,
+        Some(poison),
         1,
         diagnostics.clone(),
     )?
-    .with_head_anchors(prepared.head_anchors);
+    .with_head_anchors(prepared.programs.head_anchors);
     let mut battle = prepared.core;
     let owner = ActorId::from_index(0)?;
     let pulse = Cue::PoisonPulse { actor: owner };
@@ -35,7 +39,7 @@ fn saved_poison_emits_scene_feedback_that_expires() -> Result<()> {
             let actor = &frame.actors[0];
             emitted = effects.frames().iter().any(|particle| {
                 particle.owner == owner
-                    && particle.resource == prepared.poison_effect.resource
+                    && particle.resource == poison.resource
                     && particle.origin[1] > actor.position[1]
             });
             if emitted {

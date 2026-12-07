@@ -14,12 +14,10 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
 
 fn manual(source: &Menu<'_>) -> Result<TrainingManual> {
     // Chapter counts and flags filter the nine-by-five topic grid.
-    let names = source.directory(0x8b95f8)?;
-    let topics = source.directory(0x8b9610)?;
+    native!(reader source; directory { names: 0x8b95f8, topics: 0x8b9610 });
     let counts = source.image.slice(0x768e9c, MANUAL_CHAPTERS)?;
     let flags = source.image.slice(0x770a68, MANUAL_CHAPTERS * 5)?;
-    let mut chapters = Vec::new();
-    for (chapter, &count) in counts.iter().enumerate() {
+    let chapters = read_rows(counts.iter().enumerate(), |(chapter, &count)| {
         ensure!(
             (1..=5).contains(&count),
             "invalid Steam manual chapter length"
@@ -29,28 +27,23 @@ fn manual(source: &Menu<'_>) -> Result<TrainingManual> {
             let index = chapter * 5 + topic;
             let name = source.caption(topics, index as u32 * 2)?;
             let body = source.word(topics + index as u32 * 8 + 4)?;
-            let paragraphs = source
-                .bank
-                .menu_paragraphs(body)?
-                .iter()
-                .map(|text| match index {
-                    // Basic attacks, EX Skills, both combo topics and setting orders.
-                    // The Unison diagrams retain their distinct A/B assignments.
-                    1 | 5 | 10 | 11 | 21 => text::action_prompt(text),
-                    _ => crate::text::decode(text, 9),
-                })
-                .collect::<Result<_>>()?;
+            let paragraphs = read_rows(&source.bank.menu_paragraphs(body)?, |text| match index {
+                // Basic attacks, EX Skills, both combo topics and setting orders.
+                // The Unison diagrams retain their distinct A/B assignments.
+                1 | 5 | 10 | 11 | 21 => text::action_prompt(text),
+                _ => crate::text::decode(text, 9),
+            })?;
             entries.push(ManualTopic {
                 name,
                 learned_flag: u16::from(flags[index]),
                 paragraphs,
             });
         }
-        chapters.push(ManualChapter {
+        Ok(ManualChapter {
             name: source.caption(names, chapter as u32)?,
             topics: entries,
-        });
-    }
+        })
+    })?;
     let data = TrainingManual {
         title: source.caption(source.directory(0x8b943c)?, 3)?,
         chapters,
@@ -64,8 +57,7 @@ fn rename(source: &Menu<'_>) -> Result<RenameData> {
     // independent of the default party names.
     let labels = source.directory(0x8bfcf0)?;
     let label = |index| source.caption(labels, index);
-    let names = source.directory(0x8bfcd8)?;
-    let keyboard = source.directory(0x8bfcc0)?;
+    native!(reader source; directory { names: 0x8bfcd8, keyboard: 0x8bfcc0 });
     let data = RenameData {
         defaults: read_table(0..9, |i| {
             Ok((
@@ -145,9 +137,7 @@ fn customize(source: &Menu<'_>, steam: &Source) -> Result<options::Document> {
         .get_mut("resolution")
         .context("missing resolution option")?
         .name = caption("mn_custom_text_resolution")?;
-    let names = source.directory(0x8c6550)?;
-    let help = source.directory(0x8c6568)?;
-    let labels = source.directory(0x8c6688)?;
+    native!(reader source; directory { names: 0x8c6550, help: 0x8c6568, labels: 0x8c6688 });
     // Movie subtitles use the string eleven places after the first caption,
     // with no row in the language directory. The controls row keeps its engine text.
     for (index, &key) in (0..).zip(&options::OPTIONS[..13]) {

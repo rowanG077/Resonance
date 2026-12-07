@@ -3,21 +3,6 @@ use symphonia_constants::PartyCharacterId;
 
 pub use symphonia_constants::ItemCategory as Category;
 
-asset_choices! {
-    #[derive(PartialOrd, Ord)]
-    #[serde(rename_all = "snake_case")]
-    #[repr(usize)]
-    pub enum Statistic {
-        Slash,
-        Thrust,
-        Defense,
-        Intelligence,
-        Accuracy,
-        Evasion,
-        Luck,
-    }
-}
-
 #[symphonia_script::asset(snake_case, Copy)]
 pub enum CharacterGroup {
     All,
@@ -76,18 +61,21 @@ asset_choices! {
     }
 }
 impl GrowthStat {
-    fn herb_scale(self, percent: bool) -> f64 {
-        if percent || matches!(self, Self::MaxHp | Self::MaxTp) {
+    /// Flat non-vital attributes use tenths internally. Vitals and percentages use whole units.
+    pub fn units(self, amount: f64, percent: bool) -> u16 {
+        let scale = if percent || matches!(self, Self::MaxHp | Self::MaxTp) {
             1.0
         } else {
             10.0
-        }
+        };
+        (amount * scale).round() as u16
     }
 }
 #[symphonia_script::asset(snake_case, Copy)]
+#[repr(u8)]
 pub enum EncounterAura {
-    Holy,
-    Dark,
+    Holy = 1,
+    Dark = 2,
 }
 #[symphonia_script::asset(sparse(hp, tp, party, percent), kind, strict, Copy)]
 pub enum Action {
@@ -108,61 +96,4 @@ pub enum Action {
     EncounterRate {
         aura: EncounterAura,
     },
-}
-impl TryFrom<ItemUse> for Action {
-    type Error = anyhow::Error;
-    fn try_from(action: ItemUse) -> Result<Self> {
-        Ok(match action {
-            ItemUse::Recover { hp, tp, party } => Self::Recover { hp, tp, party },
-            ItemUse::Revive => Self::Revive,
-            ItemUse::Cure => Self::Cure,
-            ItemUse::Transform => Self::Transform,
-            ItemUse::Herb {
-                stat,
-                amount,
-                percent,
-            } => {
-                let stat = *GrowthStat::ALL
-                    .get(stat)
-                    .context("unknown herb statistic")?;
-                Self::Herb {
-                    stat,
-                    amount: f64::from(amount) / stat.herb_scale(percent),
-                    percent,
-                }
-            }
-            ItemUse::EncounterRate { rate } => Self::EncounterRate {
-                aura: match rate {
-                    1 => EncounterAura::Holy,
-                    2 => EncounterAura::Dark,
-                    _ => anyhow::bail!("unknown encounter aura"),
-                },
-            },
-        })
-    }
-}
-impl From<Action> for ItemUse {
-    fn from(action: Action) -> Self {
-        match action {
-            Action::Recover { hp, tp, party } => Self::Recover { hp, tp, party },
-            Action::Revive => Self::Revive,
-            Action::Cure => Self::Cure,
-            Action::Transform => Self::Transform,
-            Action::Herb {
-                stat,
-                amount,
-                percent,
-            } => Self::Herb {
-                stat: stat as usize,
-                amount: (amount * stat.herb_scale(percent)).round() as u16,
-                percent,
-            },
-            Action::EncounterRate { aura } => Self::EncounterRate {
-                rate: match aura {
-                    EncounterAura::Holy => 1,
-                    EncounterAura::Dark => 2,
-                },
-            },
-        }
-    }
 }

@@ -1,6 +1,6 @@
 //! The frozen scene is captured before menu overlays. Read it back only when
 //! the player commits a save, then resize and encode on the save worker.
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use base64::prelude::*;
 use bevy::{
     prelude::*,
@@ -10,6 +10,7 @@ use bevy::{
     },
 };
 use image::{DynamicImage, ImageDecoder, ImageEncoder, codecs::png, imageops::FilterType};
+use resonance_content::requirements;
 use std::{
     io::Cursor,
     sync::{Arc, mpsc},
@@ -50,10 +51,7 @@ impl Capture {
 fn encode(mut pixels: Vec<u8>, size: UVec2) -> Result<Vec<u8>> {
     let row = size.x as usize * 4;
     let stride = RenderDevice::align_copy_bytes_per_row(row);
-    ensure!(
-        pixels.len() == stride * size.y as usize,
-        "invalid scene capture"
-    );
+    requirements!("invalid scene capture" => pixels.len() == stride * size.y as usize);
     // GPU readback pads each BGRA row to a multiple of 256 bytes.
     if stride != row {
         for y in 1..size.y as usize {
@@ -93,9 +91,8 @@ fn decoder(bytes: &[u8]) -> Result<png::PngDecoder<Cursor<&[u8]>>> {
     limits.max_image_height = Some(SIZE[1]);
     limits.max_alloc = Some(2 * 1024 * 1024);
     let decoder = png::PngDecoder::with_limits(Cursor::new(bytes), limits)?;
-    ensure!(
-        decoder.dimensions() == SIZE.into() && decoder.color_type() == image::ColorType::Rgb8,
-        "unexpected screenshot format"
+    requirements!("unexpected screenshot format" =>
+        decoder.dimensions() == SIZE.into(), decoder.color_type() == image::ColorType::Rgb8
     );
     Ok(decoder)
 }
@@ -125,15 +122,11 @@ mod tests {
             }
         }
         let image = decode(&encode(pixels, size)?)?;
-        assert_eq!(image.size().to_array(), SIZE);
-        assert!(
-            image
-                .data
-                .unwrap()
-                .chunks_exact(4)
-                .all(|p| p == [183, 64, 21, 255])
+        resonance_content::observe!(
+            image.size().to_array() => SIZE,
+            image.data.unwrap().chunks_exact(4).all(|p| p == [183, 64, 21, 255]),
+            decode(b"not an image").is_err(),
         );
-        assert!(decode(b"not an image").is_err());
         Ok(())
     }
 }

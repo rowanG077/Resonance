@@ -1,14 +1,286 @@
 //! Replay the ready boundary, noncombat entry and recorded controller changes.
-use super::{Binding, Case, Observation, Trace, Witness, random_inputs::Pin};
+use super::{Binding, Case, Observation, Trace, Witness, random_inputs::Pin, secondary_body};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::{
-    ActorId, Battle, BattleFrame, BattleInput, Control, ControlInput, ControllerPort, ModelRequest,
-    MotionBinding, Pose, WeaponSlot,
+    ActorId, AmbientEffect, Battle, BattleClock, BattleFrame, BattleInput, ButtonInput, CameraPose,
+    Control, ControlInput, ControllerPort, Effects, FixtureMotion, ModelRequest, MotionBinding,
+    Pose, WeaponSlot,
 };
 use resonance_content::battle_profile::RecurringEffect;
+use resonance_content::requirements;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+
+/// Reconstruct the camera and body poses at the idle boundary. The first
+/// sampled body frame may already include one presentation update while
+/// effects still need the complete noncombat interval.
+pub(super) struct Entry<'a> {
+    setup: &'a Value,
+    pub initial: bool,
+    pub ready: u32,
+    pub updates: u32,
+    pub visits: BTreeMap<u32, Visit>,
+    pub ambient: Option<AmbientClock>,
+    emitters: Vec<Emitter>,
+    presentation: u32,
+    request: u32,
+    deploy: bool,
+    conditions: Vec<ConditionVisit>,
+}
+
+#[derive(Deserialize)]
+struct ConditionVisit {
+    actor: usize,
+    position: [f32; 3],
+}
+
+#[derive(Deserialize)]
+pub(super) struct AmbientClock {
+    pub bank: String,
+    pub program: u16,
+    pub interval: u16,
+    counter: u16,
+    pub elapsed_updates: u16,
+}
+
+impl<'a> Entry<'a> {
+    pub fn admit(source: &'a Trace, request: u32, frozen: u32, max_updates: u32) -> Result<Self> {
+        let setup = &source.setup;
+        let initial = initial_effect_entry(setup)?;
+        let ready: u32 = setup["initial_battle"].read("combat_tick")?;
+        let presentation = setup["initial_battle"].read("presentation_tick")?;
+        let combat: u32 = source.frames[0].read("combat_tick")?;
+        let onset: u32 = source.frames[0].read("presentation_tick")?;
+        requirements!("source admission delay disagrees with its observed clocks" =>
+            combat.checked_sub(ready) == Some(request)
+        );
+        let updates = onset
+            .checked_sub(presentation)
+            .and_then(|n| n.checked_sub(request))
+            .and_then(|n| n.checked_sub(frozen))
+            .context("source presentation clock precedes its qualified combat/menu clocks")?;
+        requirements!("source non-combat prelude is not an observed entry interval" =>
+            updates <= max_updates, (updates == 0 || ready == 0)
+        );
+        let ambient: Option<AmbientClock> = setup.optional("ready_ambient_effect")?;
+        if let Some(clock) = &ambient {
+            let at = u32::from(clock.elapsed_updates);
+            requirements!("source ambient phase differs from the observed ready clock" =>
+                clock.interval > 0, clock.counter < clock.interval,
+                clock.elapsed_updates % clock.interval == clock.counter,
+                at <= presentation, (ready != 0 || presentation == at)
+            );
+        }
+        let deployed: Option<bool> = setup.optional("defense_deployed")?;
+        requirements!("fixture deployment must begin from its initial phase" => deployed != Some(true));
+        Ok(Self {
+            setup,
+            initial,
+            ready,
+            presentation,
+            request,
+            updates,
+            ambient,
+            deploy: deployed.is_some(),
+            visits: schedule(setup, presentation, updates)?,
+            emitters: Emitter::admit(setup, ready == 0, initial.then_some(presentation))?,
+            conditions: setup.list("ready_condition_visits")?,
+        })
+    }
+
+    pub fn replay(&self) -> bool {
+        !self.emitters.is_empty() || self.ambient.is_some() || !self.visits.is_empty()
+    }
+
+    pub fn restore(
+        &self,
+        core: &mut Battle,
+        frame: &mut BattleFrame,
+        trace: &mut Trace,
+        secondary: &[secondary_body::Binding],
+        recipient: Option<&RecipientInput>,
+    ) -> Result<Vec<ModelRequest>> {
+        let setup = self.setup;
+        let mut sampled = Vec::new();
+        if let Some(camera) = setup.get("ready_camera") {
+            requirements!("recorded camera lens differs from the prepared battle" =>
+                camera.read::<f32>("fov_degrees")?
+                    == resonance_battle::VERTICAL_FOV_DEGREES
+            );
+            frame.camera = Some(core.restore_fixture_camera(
+                CameraPose {
+                    eye: camera.read("eye")?,
+                    focus: camera.read("focus")?,
+                    pitch: camera.read("pitch")?,
+                    yaw: camera.read("yaw")?,
+                    radius: camera.read("radius")?,
+                },
+                camera.read("pending_radius")?,
+                camera.read("target_settle_remaining")?,
+            )?);
+        }
+        let replay = self.replay();
+        let initial_actors = setup["initial_battle"].rows("actors")?;
+        let poses = setup.rows("ready_models")?;
+        requirements!("source ready pose count differs" =>
+            poses.len() == frame.actors.len()
+        );
+        for (index, pose) in poses.iter().enumerate() {
+            requirements!("source ready pose order differs" =>
+                pose.read::<usize>("actor")? == index
+            );
+            // A saved model can already have sampled part of its first
+            // observed visit. Keep that phase separate from scene time.
+            let elapsed: u32 = pose.optional("entry_updates")?.unwrap_or(self.updates);
+            let secondary = secondary_body::ready(secondary, index);
+            requirements!("source ready model phase exceeds the observed entry visits" =>
+                elapsed <= self.updates,
+                (elapsed == self.updates
+                    || secondary.is_none()
+                        && (!replay
+                            || self.updates - elapsed == 1))
+            );
+            let actor = ActorId::from_index(index)?;
+            if recipient.is_some_and(|input| input.actor == index && input.mode.directed()) {
+                let source_slot: u64 = setup["source_actor_map"][index].read("source_slot")?;
+                let observed = select!(initial_actors, slot = source_slot)
+                    .next()
+                    .context("missing recipient")?;
+                let chosen = select!(initial_actors, address = observed["target"])
+                    .next()
+                    .context("recipient target was not observed")?;
+                let target = setup
+                    .rows("source_actor_map")?
+                    .iter()
+                    .position(|actor| actor["source_slot"] == chosen["slot"])
+                    .context("unmapped recipient target")?;
+                core.restore_fixture_target(actor, ActorId::from_index(target)?)?;
+            }
+            let source = &setup["actors"][index];
+            let observed = &mut trace.setup["actors"][index];
+            core.restore_fixture_motion(actor, source.read("motion")?)?;
+            frame.actors[actor].state = core.actors()[actor].clone();
+            observed["motion"] = json!(FixtureMotion::observe(&core.actors()[actor]));
+            if let Some(speed) = source.optional("movement_speed")? {
+                core.restore_fixture_forward_speed(actor, speed)?;
+                observed["movement_speed"] = json!(core.actors()[actor].movement.forward);
+            }
+            let ready_pose = [
+                play(core, actor, pose.read("clip")?, pose_sample(pose, 0)?)?,
+                ModelRequest::FixtureClock {
+                    actor,
+                    loop_start: pose.read("loop_start")?,
+                    secondary,
+                    defeated_hidden: pose.optional("defeated_hidden")?.unwrap_or(false),
+                    elapsed_updates: if replay { 0 } else { elapsed },
+                },
+            ];
+            if replay && elapsed < self.updates {
+                sampled.extend_from_slice(&ready_pose);
+            }
+            frame.model_requests.extend(ready_pose);
+        }
+        if self.deploy {
+            core.restore_fixture_defense_deployment()?;
+        }
+        Ok(sampled)
+    }
+
+    /// The condition visit uses the original placement and preceding effect
+    /// tick. Restore the actor to its ready position after observing the step.
+    pub fn conditions(
+        &self,
+        core: &mut Battle,
+        frame: &mut BattleFrame,
+        effects: &mut Effects,
+        completed: bool,
+    ) -> Result<()> {
+        requirements!("completed ready condition visit overlaps an entry replay" =>
+            self.conditions.is_empty() || (!self.replay() && !self.initial && self.updates == 0)
+        );
+        for visit in &self.conditions {
+            let actor = ActorId::from_index(visit.actor)?;
+            let observed = self.setup["actors"]
+                .get(visit.actor)
+                .context("completed ready condition actor is absent")?;
+            let tick: u16 = observed.read("effect_clock")?;
+            let position = if completed {
+                requirements!("completed ready condition visit did not advance its saved clock" =>
+                    effects.actor_effect_ticks()[visit.actor] == tick
+                );
+                observed.read("position")?
+            } else {
+                requirements!("invalid ready placement" =>
+                    visit.position.iter().all(|v| v.is_finite())
+                );
+                core.restore_fixture_overlimit(actor, observed.read("overlimit_remaining")?)?;
+                effects.restore_fixture_actor_clock(
+                    actor,
+                    tick.checked_sub(1)
+                        .context("completed ready condition clock is zero")?,
+                )?;
+                visit.position
+            };
+            core.restore_fixture_placement(actor, position, None)?;
+            frame.actors[actor].state = core.actors()[actor].clone();
+        }
+        Ok(())
+    }
+
+    pub fn advance(
+        &self,
+        core: &mut Battle,
+        frame: &mut BattleFrame,
+        effects: &mut Effects,
+        mut sampled: Vec<ModelRequest>,
+        ambient: Option<AmbientEffect>,
+        mut births: impl FnMut(&Effects),
+    ) -> Result<()> {
+        // Initial entry uses the ordinary newly initialized emitter clocks.
+        if !self.initial {
+            for emitter in &self.emitters {
+                emitter.restore(effects, frame, self.updates + self.request)?;
+            }
+        }
+        let update = frame.update;
+        let cues = std::mem::take(&mut frame.cues);
+        if let Some(clock) = &self.ambient {
+            effects.restore_fixture_ambient_phase(
+                ambient.context("missing prepared ambient clock")?,
+                clock.elapsed_updates,
+                frame,
+            )?;
+        }
+        let active = std::mem::take(&mut frame.combat_active);
+        // Replay an already sampled first visit on effects alone.
+        let first = u32::from(!(self.initial && self.presentation == 1));
+        for elapsed in first..=self.updates {
+            if elapsed > 0 {
+                frame.update = frame
+                    .update
+                    .checked_add(1)
+                    .context("entry update overflow")?;
+                frame.model_requests.append(&mut sampled);
+                if let Some(visit) = self.visits.get(&elapsed) {
+                    visit.apply(core, frame)?;
+                }
+                if self.deploy {
+                    core.advance_fixture_defense_deployment(frame)?;
+                }
+                core.advance_models(frame, BattleClock::Running, false)?;
+            }
+            effects.advance(frame, false)?;
+            if self.initial {
+                births(effects);
+            }
+        }
+        frame.combat_active = active;
+        frame.update = update;
+        frame.cues = cues;
+        Ok(())
+    }
+}
 
 /// A visit applies placements before changing poses, independent of how
 /// the two ordered streams are interleaved by the capture.
@@ -25,9 +297,8 @@ pub(super) fn schedule(setup: &Value, ready: u32, updates: u32) -> Result<BTreeM
         for row in setup.optional_rows(stream)? {
             let at: u32 = row.read("after_updates")?;
             let actor: usize = row.read("actor")?;
-            ensure!(
-                (1..=updates).contains(&at) && previous.is_none_or(|key| key < (at, actor)),
-                "{stream} outside the noncombat prelude or unordered"
+            requirements!("{stream} outside the noncombat prelude or unordered" =>
+                (1..=updates).contains(&at), previous.is_none_or(|key| key < (at, actor))
             );
             previous = Some((at, actor));
             let visit = schedule.entry(at).or_default();
@@ -37,17 +308,16 @@ pub(super) fn schedule(setup: &Value, ready: u32, updates: u32) -> Result<BTreeM
                 if let Some(heading) = heading {
                     let samples = setup.rows("entry_placement_observations")?;
                     let samples = select!(samples, presentation_tick = ready + at, actor);
-                    ensure!(
-                        heading.is_finite()
-                            && samples
-                                .filter(|sample| observes!(
-                                    sample,
-                                    position = json!(position),
-                                    heading = json!(heading)
-                                ))
-                                .only()
-                                .is_some(),
-                        "source entry heading differs from its observed boundary"
+                    requirements!("source entry heading differs from its observed boundary" =>
+                        heading.is_finite(),
+                        samples
+                            .filter(|sample| observes!(
+                                sample,
+                                position = json!(position),
+                                heading = json!(heading)
+                            ))
+                            .only()
+                            .is_some()
                     );
                 }
                 visit.placements.push((actor, position, heading));
@@ -56,13 +326,9 @@ pub(super) fn schedule(setup: &Value, ready: u32, updates: u32) -> Result<BTreeM
                     actor,
                     row.read("clip")?,
                     Pose {
-                        frame: row.read("frame")?,
                         end: Some(row.read("end")?),
-                        rate: row.read("rate")?,
-                        repeat: row.read("repeat")?,
-                        blend: row.read("blend")?,
                         loop_start: row.read("loop_start")?,
-                        ..Default::default()
+                        ..pose_sample(row, row.read("blend")?)?
                     },
                 ));
             }
@@ -92,7 +358,16 @@ impl Visit {
     }
 }
 
-pub(super) fn play(core: &Battle, actor: ActorId, clip: u16, pose: Pose) -> Result<ModelRequest> {
+fn pose_sample(row: &Value, blend: u8) -> Result<Pose> {
+    Ok(Pose::new(
+        row.read("frame")?,
+        row.read("rate")?,
+        row.read("repeat")?,
+        blend,
+    ))
+}
+
+fn play(core: &Battle, actor: ActorId, clip: u16, pose: Pose) -> Result<ModelRequest> {
     let body = core
         .models()
         .and_then(|models| models.definition(actor))
@@ -107,9 +382,90 @@ pub(super) fn play(core: &Battle, actor: ActorId, clip: u16, pose: Pose) -> Resu
     })
 }
 
+/// Reconstruct effects from the first initialized source visit.
+fn initial_effect_entry(setup: &Value) -> Result<bool> {
+    let births = setup.get("ready_particle_births");
+    let Some(lists) = setup
+        .get("ready_effect_lists")
+        .or_else(|| births.and_then(|_| setup.get("observed_ready_effect_lists")))
+    else {
+        return Ok(false);
+    };
+    let battle = &setup["initial_battle"];
+    let completed: u16 = battle.read("presentation_tick")?;
+    requirements!("effect entry must be an initial visit" =>
+        completed <= 1, battle.read::<u32>("combat_tick")? == 0
+    );
+    let births = if completed == 1 {
+        let births = births
+            .and_then(Value::as_array)
+            .context("first effect visit lacks observed births")?;
+        requirements!("first effect visit is not a complete body-emitter observation" =>
+            births.iter().all(|birth| birth["age"] == 1),
+            setup.get("ready_ambient_effect").is_none(),
+            ["ready_attachment_effects", "ready_idle_effects"]
+                .iter()
+                .all(|key| { setup[*key].as_array().is_some_and(Vec::is_empty) })
+        );
+        births.as_slice()
+    } else {
+        &[]
+    };
+    let pool: u32 = battle.read("pool")?;
+    let lists = lists.as_array().context("invalid ready effect lists")?;
+    ensure!(lists.len() == 4, "pristine effect lists are incomplete");
+    for (list, (kind, offset)) in lists.iter().zip([
+        ("projectile", 0x75c40),
+        ("program", 0x75ec8),
+        ("particle", 0x763d8),
+        ("alternate", 0x76660),
+    ]) {
+        let sentinel = pool
+            .checked_add(offset)
+            .context("effect list address overflow")?;
+        let (first, last) = match (kind, births.first(), births.last()) {
+            ("program", Some(birth), _) => {
+                let parent: u32 = birth.read("parent")?;
+                requirements!("first effect visit has multiple programs" =>
+                    births.iter().all(|birth| birth["parent"] == parent)
+                );
+                let program = parent.checked_sub(0x28).context("invalid effect parent")?;
+                (program, program)
+            }
+            ("particle", Some(first), Some(last)) => {
+                (first.read("address")?, last.read("address")?)
+            }
+            _ => (sentinel, sentinel),
+        };
+        requirements!("initial source effect list differs from its observed births" =>
+            [sentinel, first, last]
+                .iter()
+                .all(|address| (0x80000000..0x81800000).contains(address)),
+            list["kind"] == kind, list.read::<u32>("sentinel")? == sentinel,
+            list.read::<u32>("next")? == first, list.read::<u32>("previous")? == last
+        );
+    }
+    let actors = setup.rows("source_actor_map")?;
+    let poses = setup.rows("ready_models")?;
+    let models = setup.rows("ready_model_observations")?;
+    requirements!("pristine model observations are incomplete" =>
+        models.len() == actors.len(), poses.len() == actors.len()
+    );
+    for (index, model) in models.iter().enumerate() {
+        requirements!("pristine source model is not bound at its observed frame" =>
+            model.read::<usize>("actor")? == index,
+            model["source_slot"] == actors[index]["source_slot"], model.read::<u32>("child")? == 0,
+            (0x80000000..0x81800000).contains(&model.read::<u32>("controller")?),
+            (0x80000000..0x81800000).contains(&model.read::<u32>("resource")?),
+            model["frame"] == poses[index]["frame"]
+        );
+    }
+    Ok(true)
+}
+
 /// Attachment slots are byte indices. Passive and idle clocks carry full
 /// program IDs. They share the same restoration path after binding the slot.
-pub(super) struct Emitter {
+struct Emitter {
     actor: usize,
     slot: Option<WeaponSlot>,
     effect: RecurringEffect,
@@ -118,14 +474,23 @@ pub(super) struct Emitter {
 }
 
 impl Emitter {
-    pub fn admit(setup: &Value, initial: bool) -> Result<Vec<Self>> {
+    fn admit(setup: &Value, initial: bool, completed: Option<u32>) -> Result<Vec<Self>> {
         let mut clocks = Vec::new();
         for field in [
             "ready_attachment_effects",
             "ready_passive_effects",
             "ready_idle_effects",
         ] {
-            for row in setup.optional_rows(field)? {
+            let rows = if completed.is_some() {
+                setup.rows(field)?
+            } else {
+                setup.optional_rows(field)?
+            };
+            for row in rows {
+                let counter = row.read("counter")?;
+                requirements!("effect entry clock has advanced beyond its observed visits" =>
+                    completed.is_none_or(|tick| tick == u32::from(counter))
+                );
                 let slot = (field == "ready_attachment_effects")
                     .then(|| row.read("slot").map(WeaponSlot))
                     .transpose()?;
@@ -139,7 +504,7 @@ impl Emitter {
                         },
                         interval: row.read("interval")?,
                     },
-                    counter: row.read("counter")?,
+                    counter,
                     idle: field == "ready_idle_effects" && initial,
                 });
             }
@@ -176,6 +541,74 @@ impl Emitter {
     }
 }
 
+/// The capture stores two polls per combat update. Technique presses begin
+/// at the request. Guard and jump leads end there. Their release update must
+/// still be observable even when the actor has already stopped holding.
+#[derive(Clone, Copy)]
+pub(super) struct Window {
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Window {
+    pub fn admit(input: &Value, delay: u32, column: &str, lead: bool) -> Result<Self> {
+        let polls: u32 = input.read(column)?;
+        let held = polls / 2;
+        let request: u32 = input.read("request_after_updates")?;
+        requirements!("source {column} input is outside its admission interval" =>
+            polls > 0, polls.is_multiple_of(2), request <= delay,
+            request > if lead { held } else { 0 }
+        );
+        let start = if lead { request - held } else { request };
+        let end = start.checked_add(held).context("input interval overflow")?;
+        Ok(Self { start, end })
+    }
+
+    pub fn jump(input: &Value, delay: u32) -> Result<Self> {
+        let lead = Self::admit(input, delay, "aerial_lead_polls", true)?;
+        let up: u32 = input.read("aerial_up_polls")?;
+        requirements!("source jump lead is not a complete input interval" =>
+            up > 0, up.is_multiple_of(2), up / 2 < lead.end - lead.start
+        );
+        Ok(Self {
+            start: lead.start,
+            end: lead.start + up / 2,
+        })
+    }
+
+    pub fn button(self, elapsed: u32, repeat: Option<u32>) -> ButtonInput {
+        let active = (self.start..self.end).contains(&elapsed);
+        let phase = repeat.map(|period| elapsed.saturating_sub(self.start) % period);
+        ButtonInput {
+            held: active && phase.is_none_or(|tick| tick == 0),
+            pressed: active && (phase == Some(0) || elapsed == self.start),
+            released: elapsed == self.end || active && phase == Some(1),
+        }
+    }
+
+    pub fn stick(self, elapsed: u32, control: &mut ControlInput, stick: [i8; 2]) {
+        if (self.start..self.end).contains(&elapsed) {
+            control.stick = stick;
+            control.vertical_pressed = if elapsed == self.start {
+                stick[1].signum()
+            } else {
+                0
+            };
+        }
+    }
+
+    pub fn guard(self, owner: ActorId, elapsed: u32) -> ControlInput {
+        let mut control = ControlInput::neutral(owner);
+        control.guard.held = true;
+        control.guard.pressed = elapsed == self.start;
+        if elapsed == self.end {
+            control.stick = [0, -127];
+            control.vertical_pressed = -1;
+        }
+        control
+    }
+}
+
 #[derive(Deserialize)]
 struct StickInterval {
     press_after_updates: u32,
@@ -183,11 +616,47 @@ struct StickInterval {
     stick: [i8; 2],
 }
 
+#[derive(Deserialize, PartialEq, Eq, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Mode {
+    None,
+    Normal,
+    Special,
+    Attack,
+    Stick,
+}
+
+impl Mode {
+    pub fn directed(self) -> bool {
+        matches!(self, Self::Attack | Self::Stick)
+    }
+
+    fn guarding(self) -> bool {
+        matches!(self, Self::Normal | Self::Special)
+    }
+
+    pub fn permits(self, guard: &Value) -> bool {
+        guard.is_null()
+            || match guard.as_str() {
+                Some("normal" | "broken") => self.guarding(),
+                Some("special") => self == Self::Special,
+                _ => false,
+            }
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Controller {
+    Recipient,
+    Owner,
+}
+
 #[derive(Deserialize)]
 pub(super) struct RecipientInput {
     pub(super) actor: usize,
-    controller: Option<String>,
-    pub(super) mode: String,
+    controller: Option<Controller>,
+    pub(super) mode: Mode,
     pub(super) port: u8,
     press_after_updates: Option<u32>,
     down_after_updates: Option<u32>,
@@ -200,64 +669,44 @@ pub(super) struct RecipientInput {
 
 impl RecipientInput {
     pub(super) fn admit(case: &Case, setup: &Value) -> Result<Option<Self>> {
-        let recipient_input: Option<RecipientInput> = setup.optional("recipient_input")?;
-        if let Some(control) = &recipient_input {
-            ensure!(
-                matches!(case.binding, Binding::Enemy { .. })
-                    && if control.controller.as_deref() == Some("owner") {
-                        control.actor == setup.read::<usize>("owner")?
-                            && control.mode == "stick"
-                            && matches!(control.stick, Some([127, 0] | [-127, 0]))
-                            && control.stick_intervals.is_empty()
-                            && control.repeat_every_updates.is_none()
-                            && setup["recipient_input"]["source_slot"]
-                                == setup["source_actor_map"][control.actor]["source_slot"]
-                    } else {
-                        matches!(control.controller.as_deref(), None | Some("recipient"))
-                            && control.actor == 0
-                    }
-                    && setup["target"] == 0
-                    && control.port == 0
-                    && matches!(
-                        control.mode.as_str(),
-                        "none" | "normal" | "special" | "attack" | "stick"
-                    )
-                    && control.release_after_updates > 0
-                    && matches!(control.mode.as_str(), "attack" | "stick")
-                        == control.press_after_updates.is_some()
-                    && if control.mode == "stick" {
-                        matches!(
-                            control.stick,
-                            Some([127, 0] | [-127, 0] | [0, 127] | [127, 127] | [-127, 127])
-                        )
-                    } else {
-                        control.stick.is_none()
-                    }
-                    && control
-                        .press_after_updates
-                        .is_none_or(|press| { press > 0 && press < control.release_after_updates })
-                    && (control.mode == "special") == control.down_after_updates.is_some()
-                    && control.down_after_updates.is_none_or(|down| {
-                        down > 4 && down.saturating_add(2) < control.release_after_updates
-                    })
-                    && control
-                        .repeat_every_updates
-                        .is_none_or(|period| { control.mode == "attack" && period >= 2 }),
-                "invalid bounded recipient input"
+        let Some(input) = setup.optional::<Self>("recipient_input")? else {
+            return Ok(None);
+        };
+        let release = input.release_after_updates;
+        let mode = input.mode;
+        requirements!("invalid bounded recipient input" =>
+            matches!(case.binding, Binding::Enemy { .. }),
+            setup["target"] == 0, input.port == 0, release > 0,
+            setup["recipient_input"]["mode"].is_string(),
+            setup["recipient_input"].get("controller").is_none_or(|v| v.is_null() || v.is_string()),
+            if input.controller == Some(Controller::Owner) {
+                input.actor == setup.read::<usize>("owner")?
+                    && matches!(input.stick, Some([127, 0] | [-127, 0]))
+                    && input.stick_intervals.is_empty()
+                    && setup["recipient_input"]["source_slot"]
+                        == setup["source_actor_map"][input.actor]["source_slot"]
+            } else {
+                input.actor == 0
+            },
+            mode.directed() == input.press_after_updates.is_some(),
+            input.press_after_updates.is_none_or(|press| (1..release).contains(&press)),
+            (mode == Mode::Stick) == input.stick.is_some(),
+            input.stick.is_none_or(|stick| matches!(stick,
+                [127, 0] | [-127, 0] | [0, 127] | [127, 127] | [-127, 127])),
+            (mode == Mode::Special) == input.down_after_updates.is_some(),
+            input.down_after_updates.is_none_or(|down| down > 4 && down.saturating_add(2) < release),
+            input.repeat_every_updates.is_none_or(|period| mode == Mode::Attack && period >= 2)
+        );
+        let mut previous_release = release;
+        for interval in &input.stick_intervals {
+            requirements!("invalid bounded recipient movement interval" =>
+                interval.press_after_updates >= previous_release,
+                interval.press_after_updates < interval.release_after_updates,
+                matches!(interval.stick, [127, 0] | [-127, 0])
             );
-            let mut previous_release = control.release_after_updates;
-            for interval in &control.stick_intervals {
-                ensure!(
-                    interval.press_after_updates >= previous_release
-                        && interval.press_after_updates < interval.release_after_updates
-                        && matches!(interval.stick, [127, 0] | [-127, 0]),
-                    "invalid bounded recipient movement interval"
-                );
-                previous_release = interval.release_after_updates;
-            }
+            previous_release = interval.release_after_updates;
         }
-
-        Ok(recipient_input)
+        Ok(Some(input))
     }
 
     pub(super) fn apply(
@@ -268,42 +717,29 @@ impl RecipientInput {
         trace: &mut Trace,
     ) -> Result<()> {
         let mut control = ControlInput::neutral(ActorId::from_index(self.actor)?);
-        if matches!(self.mode.as_str(), "normal" | "special") {
-            control.guard.held = elapsed < self.release_after_updates;
-            control.guard.pressed = elapsed == 1;
-            control.guard.released = elapsed == self.release_after_updates;
+        let window = Window {
+            start: self.press_after_updates.unwrap_or(1),
+            end: self.release_after_updates,
+        };
+        match self.mode {
+            Mode::None => {}
+            Mode::Normal | Mode::Special => control.guard = window.button(elapsed, None),
+            Mode::Attack => control.attack = window.button(elapsed, self.repeat_every_updates),
+            Mode::Stick => window.stick(elapsed, &mut control, self.stick.unwrap()),
         }
-        if let Some(press) = self.press_after_updates {
-            let active = (press..self.release_after_updates).contains(&elapsed);
-            if let Some(stick) = self.stick {
-                if active {
-                    control.stick = stick;
-                    control.vertical_pressed = i8::from(elapsed == press && stick[1] > 0);
-                }
-            } else if let Some(period) = self.repeat_every_updates {
-                let phase = elapsed.saturating_sub(press) % period;
-                control.attack.held = active && phase == 0;
-                control.attack.pressed = control.attack.held;
-                control.attack.released =
-                    active && phase == 1 || elapsed == self.release_after_updates;
-            } else {
-                control.attack.held = active;
-                control.attack.pressed = elapsed == press;
-                control.attack.released = elapsed == self.release_after_updates;
+        if let Some(start) = self.down_after_updates {
+            Window {
+                start,
+                end: start + 2,
             }
-        }
-        if let Some(down) = self.down_after_updates
-            && (down..down + 2).contains(&elapsed)
-        {
-            control.stick = [0, -127];
-            control.vertical_pressed = if elapsed == down { -1 } else { 0 };
+            .stick(elapsed, &mut control, [0, -127]);
         }
         for interval in &self.stick_intervals {
             if (interval.press_after_updates..interval.release_after_updates).contains(&elapsed) {
                 control.stick = interval.stick;
             }
         }
-        if self.controller.as_deref() != Some("owner") {
+        if self.controller != Some(Controller::Owner) {
             input.controllers.push(control);
         } else if elapsed <= self.release_after_updates {
             core.apply_fixture_enemy_stick(
@@ -349,20 +785,17 @@ impl MenuPrelude {
     ) -> Result<Option<Self>> {
         let menu_prelude: Option<MenuPrelude> = setup.optional("menu_prelude")?;
         if let Some(menu) = &menu_prelude {
-            ensure!(
-                matches!(case.binding, Binding::Party { .. })
-                    && setup["input"]["button"] == "tech_menu"
-                    && menu.frozen_updates > 0
-                    && menu.frozen_updates <= max_updates
-                    && menu.command_after_updates > 0
-                    && menu.command_after_updates <= request_delay
-                    && menu.control_changes.iter().all(|change| {
-                        change.actor == setup["owner"].as_u64().unwrap_or(u64::MAX) as usize
-                            && change.after_updates < menu.command_after_updates
-                            && change.previous <= 2
-                            && change.mode <= 2
-                    }),
-                "source menu input is outside its observed prelude"
+            requirements!("source menu input is outside its observed prelude" =>
+                matches!(case.binding, Binding::Party { .. }),
+                setup["input"]["button"] == "tech_menu",
+                menu.frozen_updates > 0, menu.frozen_updates <= max_updates,
+                menu.command_after_updates > 0, menu.command_after_updates <= request_delay,
+                menu.control_changes.iter().all(|change| {
+                    change.actor == setup["owner"].as_u64().unwrap_or(u64::MAX) as usize
+                        && change.after_updates < menu.command_after_updates
+                        && change.previous <= 2
+                        && change.mode <= 2
+                })
             );
         }
 
@@ -387,9 +820,8 @@ impl MenuPrelude {
             .filter(|change| change.after_updates == elapsed)
         {
             let actor = ActorId::from_index(change.actor)?;
-            ensure!(
-                core.actors()[change.actor].control == control_mode(change.previous),
-                "source menu control change has a different initial mode"
+            requirements!("source menu control change has a different initial mode" =>
+                core.actors()[change.actor].control == control_mode(change.previous)
             );
             core.set_control_mode(actor, control_mode(change.mode))?;
         }
@@ -401,8 +833,7 @@ pub(super) fn neutral_after_admission(source: &Trace) -> Result<bool> {
     let Some(capture) = source.setup.get("capture") else {
         return Ok(false);
     };
-    let receipt: Value =
-        serde_json::from_slice(&serde_json::from_value::<Pin>(capture.clone())?.read_bytes()?)?;
+    let receipt: Value = Pin::load(capture)?;
     let Some(boundary) = receipt.get("single_action_control") else {
         return Ok(false);
     };
@@ -420,32 +851,26 @@ fn validate_boundary(source: &Trace, boundary: &Value) -> Result<()> {
         .context("missing source owner")?;
     let address: u64 = actor.read("address")?;
     let first = source.frames.first().context("missing admitted frame")?;
-    ensure!(
-        source.setup["actors"][owner]["side"] == 1
-            && observes!(
-                boundary,
-                source_owner = slot,
-                presentation_tick = first["presentation_tick"],
-                combat_tick = first["combat_tick"]
-            ),
-        "neutral controller change is not at the enemy admission boundary"
+    requirements!("neutral controller change is not at the enemy admission boundary" =>
+        source.setup["actors"][owner]["side"] == 1,
+        observes!(
+            boundary,
+            source_owner = slot,
+            presentation_tick = first["presentation_tick"],
+            combat_tick = first["combat_tick"]
+        )
     );
     let changes = boundary.rows("changes")?;
-    ensure!(
-        changes.len() == 2,
-        "unexpected single-action fixture changes"
-    );
+    requirements!("unexpected single-action fixture changes" => changes.len() == 2);
     for (change, (offset, clear, set)) in changes
         .iter()
         .zip([(0x107c, 0x38_u8, 0_u8), (0x107d, 0xc0_u8, 0xc0_u8)])
     {
         let before: u8 = serde_json::from_value(change[2].clone())?;
-        ensure!(
-            change.as_array().is_some_and(|values| values.len() == 4)
-                && change[0] == format!("{:#x}", address + offset)
-                && change[1] == "B"
-                && change[3] == ((before & !clear) | set),
-            "single-action fixture changed more than neutral controller input"
+        requirements!("single-action fixture changed more than neutral controller input" =>
+            change.as_array().is_some_and(|values| values.len() == 4),
+            change[0] == format!("{:#x}", address + offset), change[1] == "B",
+            change[3] == ((before & !clear) | set)
         );
     }
     Ok(())
@@ -493,9 +918,7 @@ fn controller_boundary_rejects_wrong_actor_time_and_unrelated_changes() {
             "source_actor_map":[{"source_slot":6}],
             "initial_battle":{"actors":[{"slot":6,"address":0x812e8480_u64}]}}),
         frames: vec![json!({"presentation_tick":89,"combat_tick":30})],
-        events: vec![],
-        assessment: Value::Null,
-        incomplete_observations: vec![],
+        ..Trace::default()
     };
     let boundary = json!({"source_owner":6,"presentation_tick":89,"combat_tick":30,
         "changes":[["0x812e94fc","B",218,194],["0x812e94fd","B",155,219]]});

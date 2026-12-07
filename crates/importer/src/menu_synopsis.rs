@@ -4,8 +4,8 @@ use resonance_content::{
     font::{BitmapFont, wraps_by_word},
     library::Mappings,
     menu_data::{
-        SYNOPSIS_COUNT, SYNOPSIS_MONTHS, SYNOPSIS_PATH, SynopsisData, SynopsisEntry, SynopsisLine,
-        SynopsisLocation, SynopsisSpan, document::unique_name,
+        MenuSpan, MenuText, SYNOPSIS_COUNT, SYNOPSIS_MONTHS, SYNOPSIS_PATH, SynopsisData,
+        SynopsisEntry, SynopsisLine, SynopsisLocation, document::unique_name,
     },
     overworld::World,
 };
@@ -23,16 +23,14 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
     // Keep every saved event separate and derive its key from English once.
     let english = source.word(0x8b5cdc + Language::English.slot() * 4)?;
     let mut entries = BTreeMap::new();
-    let mappings = source
-        .image
-        .rows::<24>(0x8b5d00, SYNOPSIS_COUNT)?
-        .iter()
-        .enumerate()
-        .map(|(event, row)| -> Result<_> {
-            ensure!(
-                half(row, 0)? == 0,
-                "unsupported Steam synopsis record flags"
-            );
+    let mappings = read_table(
+        source
+            .image
+            .rows::<24>(0x8b5d00, SYNOPSIS_COUNT)?
+            .iter()
+            .enumerate(),
+        |(event, row)| -> Result<_> {
+            requirements!("unsupported Steam synopsis record flags" => half(row, 0)? == 0);
             let id = half(row, 2)?;
             let location = if id < 0x152 {
                 let (world, table) = if id < 0x100 {
@@ -83,8 +81,8 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
             };
             entries.insert(key.clone(), entry);
             Ok((event as u32, key))
-        })
-        .collect::<Result<_>>()?;
+        },
+    )?;
     let months = source.directory(0x8b5cac)?;
     let document = SynopsisData {
         mappings: Mappings::new(mappings)?,
@@ -98,22 +96,21 @@ fn read(source: &Menu<'_>, font: &BitmapFont) -> Result<SynopsisData> {
 }
 
 fn wrap(text: &str, font: &BitmapFont) -> Result<Vec<SynopsisLine>> {
-    let mut chars = Vec::new();
-    for ch in text.chars() {
+    let chars = read_rows(text.chars(), |ch| {
         let width = if ch.is_control() {
             0
         } else {
             lookup!(font.glyphs[&ch] => "missing synopsis glyph {ch:?}")?.advance
         };
-        chars.push((ch, width));
-    }
+        Ok((ch, width))
+    })?;
     let mut lines = Vec::new();
     let mut at = 0;
     while at < chars.len() {
         let start = at;
         let mut x = 24;
         let mut color = 9;
-        let mut spans: Vec<SynopsisSpan> = Vec::new();
+        let mut spans = Vec::new();
         while let Some(&(ch, width)) = chars.get(at) {
             if ch.is_control() {
                 at += 1;
@@ -145,21 +142,21 @@ fn wrap(text: &str, font: &BitmapFont) -> Result<Vec<SynopsisLine>> {
             if overflows {
                 break;
             }
-            if spans.last().is_none_or(|span| span.color != color) {
-                spans.push(SynopsisSpan {
-                    text: String::new(),
+            match spans.last_mut() {
+                Some(MenuSpan::Text { text, color: last }) if *last == color => text.push(ch),
+                _ => spans.push(MenuSpan::Text {
+                    text: ch.to_string(),
                     color,
-                });
+                }),
             }
-            spans.last_mut().unwrap().text.push(ch);
             x += if ch == ' ' { 12 } else { width };
             at += 1;
         }
         ensure!(at > start, "journal word exceeds the reading panel");
-        lines.push(SynopsisLine(spans));
+        lines.push(SynopsisLine::try_from(MenuText { lines: vec![spans] })?);
     }
     if lines.is_empty() {
-        lines.push(SynopsisLine(Vec::new()));
+        lines.push(SynopsisLine::try_from(MenuText::default())?);
     }
     Ok(lines)
 }

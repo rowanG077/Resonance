@@ -40,7 +40,7 @@ pub(super) fn snapshot_with(
             let definition = if matches!(id, 1 | 2 | 50 | 51) {
                 json!({"kind":"voice","source":{"silence":{"frames":1,"sample_rate":22050,"channels":1}}})
             } else {
-                json!({"kind":"effect","file":format!("{}/recipe.jsonc",sound(id))})
+                json!({"kind":"effect","file":format!("{}/effect.flac",sound(id))})
             };
             source::write(root, &sound(id).entry_path(), &definition)?;
         }
@@ -272,25 +272,29 @@ fn contact_inventory_prepares_without_audio_packages() -> Result<()> {
         let resolver =
             Resolver::new(&files, &profiles, [(36, &enemy)])?.with_colette_state(state.into());
         let mut requested = Vec::new();
-        let audio = battle::contact_audio::prepare(
-            &resolver,
-            &[
-                ModelSource::Party(character(1)),
-                ModelSource::Party(character(2)),
-                ModelSource::Enemy(36),
-            ],
-            |sound| {
-                requested.push(sound);
-                resolve(sound)
-            },
-        )?;
-        assert_eq!(audio.actors[0].neutral, Some(selected(&files, 46)?));
-        assert_eq!(audio.actors[0].voices.defeat, Some(selected(&files, 618)?));
-        assert_eq!(audio.actors[1].voices.hurt, [None; 2]);
+        let actors = [
+            ModelSource::Party(character(1)),
+            ModelSource::Party(character(2)),
+            ModelSource::Enemy(36),
+        ];
+        let mut capture = |sound| {
+            requested.push(sound);
+            resolve(sound)
+        };
+        let audio = battle::contact_audio::prepare(&resolver, &actors, &mut capture)?;
+        let voices = actors
+            .iter()
+            .map(|actor| {
+                battle::feedback::ActorFeedback::from_voices(&resolver, actor, &mut capture)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(audio.neutral[0], Some(selected(&files, 46)?));
+        assert_eq!(voices[0].defeat, Some(selected(&files, 618)?));
+        assert_eq!(voices[1].hurt, [None; 2]);
         let stunned = selected(&files, 2)?;
-        assert_eq!(audio.actors[1].voices.stunned, voiced.then_some(stunned));
+        assert_eq!(voices[1].stunned, voiced.then_some(stunned));
         assert_eq!(requested.contains(&stunned), voiced);
-        assert_eq!(audio.actors[2].voices.hurt, [None; 2]);
+        assert_eq!(voices[2].hurt, [None; 2]);
         for cue in [46, 54, 55, 56, 58, 59, 618] {
             assert!(requested.contains(&selected(&files, cue)?));
         }

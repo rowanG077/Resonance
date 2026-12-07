@@ -9,14 +9,12 @@ pub(crate) mod smoothing_profile;
 mod stats;
 mod thread_cpu;
 mod window_probe;
-pub use window_probe::{
-    ScenarioBenchmark, run_frame_benchmark, run_offscreen_benchmark, run_offscreen_title,
-    run_window_benchmark, run_window_probe,
-};
+pub use window_probe::PerformanceProbe;
 
 use anyhow::{Context as ContextExt, Result};
 use bevy::prelude::*;
 use serde::Serialize;
+use serde_json::json;
 use stats::{History, Sample};
 use std::{
     fs::{self, File, OpenOptions},
@@ -50,32 +48,20 @@ struct Monitor {
     notice_until: Option<Instant>,
 }
 
-#[derive(Serialize)]
-struct Metadata {
-    kind: &'static str,
-    version: u8,
-    unix_seconds: u64,
-    headless: bool,
-    window_seconds: f64,
-    frame_time: &'static str,
-    app_time: &'static str,
-    low_fps: &'static str,
-}
-
-fn metadata(headless: bool) -> Metadata {
-    Metadata {
-        kind: "metadata",
-        version: 1,
-        unix_seconds: SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs(),
-        headless,
-        window_seconds: stats::WINDOW_SECONDS,
-        frame_time: "Wall time between main-loop starts; includes pacing, vsync and stalls. Not GPU presentation timestamps.",
-        app_time: "Previous main-app First-to-Last schedule duration; excludes separate render-app/GPU work. Not GPU frame time.",
-        low_fps: "1000 / nearest-rank p99 or p99.9 frame time in milliseconds; not a mean of the slowest subset. Warm-up: 1000 samples.",
-    }
+fn metadata(headless: bool) -> serde_json::Value {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    json!({
+        "kind":"metadata", "version":1, "unix_seconds":now.as_secs(),
+        "headless":headless, "window_seconds":stats::WINDOW_SECONDS,
+        "frame_time":"Wall time between main-loop starts; includes pacing, vsync and stalls. \
+                      Not GPU presentation timestamps.",
+        "app_time":"Previous main-app First-to-Last schedule duration; excludes separate \
+                    render-app/GPU work. Not GPU frame time.",
+        "low_fps":"1000 / nearest-rank p99 or p99.9 frame time in milliseconds; not a mean of \
+                   the slowest subset. Warm-up: 1000 samples.",
+    })
 }
 
 pub(crate) fn elapsed_seconds(world: &World) -> Option<f64> {
@@ -226,56 +212,88 @@ fn begin_frame(
     // Sort at most once per second for the stream; never sort once per frame.
     let summary = (flush && monitor.file.is_some()).then(|| monitor.history.summary());
     let app_cpu_ms = monitor.app_cpu_ms;
-    let result = (|| -> Result<()> {
-        if let Some(writer) = &mut monitor.file {
-            let sampler_stats = metrics.sampled.as_ref().map(|sampled| sampled.stats());
+    monitor.write(|writer| {
+        use std::{
+            collections::BTreeMap,
+            sync::atomic::Ordering::{Acquire, Relaxed},
+        };
+        let profile = metrics.profile.as_deref();
+        let battle = battle.as_deref();
+        let resident = resident.as_deref();
+        let session = session.as_deref();
+        let cameras: Vec<_> = field_cameras
+            .iter()
+            .filter(|(camera, _)| camera.is_active)
+            .map(|(_, msaa)| msaa.samples())
+            .collect();
+        let loading = pending.is_some()
+            || session.is_some() && resident.is_some_and(|r| !r.active.load(Acquire));
+        let phase = match battle {
+            Some(owner) if owner.view_ready() => "battle",
+            Some(_) => "battle_preparation",
+            None if loading => "field_preparation",
+            None if metrics.movie.is_some_and(|m| m.active) => "movie",
+            None if session.is_some() => "field",
+            None => "title",
+        };
+        let diagnostics = profile.and(metrics.diagnostics.as_deref()).map(|store| {
+            store
+                .iter()
+                .filter_map(|v| Some((v.path().as_str(), v.value()?)))
+                .collect::<BTreeMap<_, _>>()
+        });
+        let sampler = metrics.sampled.map(|images| images.stats());
+        let world_surfaces = metrics.world_surfaces.map(|assets| assets.len());
+        let frame = json!({
+            "kind": "frame", "sample": sample,
+            "app_thread_cpu_ms": app_cpu_ms,
+            "render_profile": profile.map(|p| p.snapshot()),
+            "gpu_render_profile": metrics.gpu_profile.map(|p| p.take()),
+            "smoothing_ns": smoothing_profile::take(),
+            "prediction_built_reused": metrics.prediction.map(|p| p.counts()),
+            "transform_work": profile.and(metrics.transforms.as_deref()),
+            "world_residency": profile.and(metrics.world_residency.as_deref()),
+            "game_speed": metrics.testing.map_or(1., |t| t.speed.factor()),
+            "render_diagnostics": diagnostics,
+            "resolution": display.map(|d| d.0),
+            "window_resolution": window.map(|w| crate::Resolution {
+                width: w.physical_width(), height: w.physical_height()
+            }),
+            "active_scene_cameras": cameras.len(), "scene_camera_msaa_samples": cameras,
+            "native_frames": metrics.native.map(|n| json!({
+                "rendered": n.frames, "native": n.native_frames,
+                "scene_sampling": n.particle_frames, "draws": n.draws,
+            })),
+            "model_particles": battle.and_then(|owner| owner.model_particle_stats()),
+            "battle_workload": battle.and_then(|owner| owner.benchmark_counts()),
+            "overworld": session.and_then(|s| s.overworld()).map(|s| s.session.travel.state()),
+            "phase": phase,
+            "field": session.and_then(|s| s.field_key()),
+            "tick": session.map(|s| s.events.tick()),
+            "resources": {
+                "images": metrics.images.map(|a| a.len()),
+                "meshes": metrics.meshes.map(|a| a.len()),
+                "surfaces": metrics.surfaces.map(|a| a.len() + world_surfaces.unwrap_or_default()),
+                "world_surfaces": world_surfaces,
+                "sampler_hits": sampler.map(|(hits, _)| hits),
+                "sampler_misses": sampler.map(|(_, misses)| misses),
+                "memory_reads": resident.map(|r| r.memory_reads.load(Relaxed)),
+                "late_reads": resident.map(|r| r.unprepared_reads.load(Relaxed)),
+            }
+        });
+        line(writer, &frame)?;
+        if let Some(summary) = summary {
+            let elapsed = sample.elapsed_seconds;
             line(
                 writer,
-                &serde_json::json!({"kind":"frame", "sample":sample,
-                    "app_thread_cpu_ms":app_cpu_ms,
-                    "render_profile":metrics.profile.as_ref().map(|p| p.snapshot()),
-                    "gpu_render_profile":metrics.gpu_profile.as_ref().map(|p| p.take()),
-                    "smoothing_ns":smoothing_profile::take(),
-                    "prediction_built_reused":metrics.prediction.as_ref().map(|p| p.counts()),
-                    "transform_work":metrics.profile.as_ref().and(metrics.transforms.as_ref()).map(|s| &**s),
-                    "world_residency":metrics.profile.as_ref().and(metrics.world_residency.as_ref()).map(|s| &**s),
-                    "game_speed":metrics.testing.as_ref().map_or(1., |t| t.speed.factor()),
-                    "render_diagnostics":metrics.profile.as_ref().and(metrics.diagnostics.as_ref()).map(|d| d.iter().filter_map(|v| v.value().map(|value| (v.path().as_str(),value))).collect::<std::collections::BTreeMap<_,_>>()),
-                    "resolution":display.as_ref().map(|d| d.0),
-                    "window_resolution":window.as_ref().map(|w| crate::Resolution { width: w.physical_width(), height: w.physical_height() }),
-                    "active_scene_cameras":field_cameras.iter().filter(|(camera,_)| camera.is_active).count(),
-                    "scene_camera_msaa_samples":field_cameras.iter().filter(|(camera,_)|camera.is_active).map(|(_,msaa)|msaa.samples()).collect::<Vec<_>>(),
-                    "native_frames":metrics.native.as_ref().map(|n| serde_json::json!({
-                        "rendered":n.frames, "native":n.native_frames,
-                        "scene_sampling":n.particle_frames, "draws":n.draws,
-                    })),
-                    "model_particles":battle.as_ref().and_then(|owner| owner.model_particle_stats()),
-                    "battle_workload":battle.as_ref().and_then(|owner| owner.benchmark_counts()),
-                    "overworld":session.as_ref().and_then(|s|s.overworld()).map(|s|s.session.travel.state()),
-                    "phase": if let Some(battle) = &battle { if battle.view_ready() {"battle"} else {"battle_preparation"} } else if pending.is_some() || session.is_some() && resident.as_ref().is_some_and(|r| !r.active.load(std::sync::atomic::Ordering::Acquire)) {"field_preparation"} else if metrics.movie.as_ref().is_some_and(|m| m.active) {"movie"} else if session.is_some() {"field"} else {"title"},
-                    "field":session.as_ref().and_then(|s| s.field_key()),
-                    "tick":session.as_ref().map(|s| s.events().tick()),
-                    "resources": {"images":metrics.images.as_ref().map(|a| a.len()), "meshes":metrics.meshes.as_ref().map(|a| a.len()), "surfaces":metrics.surfaces.as_ref().map(|a| a.len() + metrics.world_surfaces.as_ref().map_or(0, |w| w.len())),
-                        "world_surfaces":metrics.world_surfaces.as_ref().map(|a| a.len()),
-                        "sampler_hits":sampler_stats.map(|(hits, _)| hits), "sampler_misses":sampler_stats.map(|(_, misses)| misses),
-                        "memory_reads":resident.as_ref().map(|r| r.memory_reads.load(std::sync::atomic::Ordering::Relaxed)),
-                        "late_reads":resident.as_ref().map(|r| r.unprepared_reads.load(std::sync::atomic::Ordering::Relaxed))}}),
+                &json!({"kind":"summary", "elapsed_seconds":elapsed, "summary":summary}),
             )?;
-            if let Some(summary) = summary {
-                line(
-                    writer,
-                    &serde_json::json!({"kind":"summary", "elapsed_seconds":sample.elapsed_seconds, "summary":summary}),
-                )?;
-                writer.flush()?;
-            }
+            writer.flush()?;
         }
         Ok(())
-    })();
+    });
     if flush {
         monitor.last_flush = now;
-    }
-    if let Err(error) = result {
-        monitor.recording_failed(error);
     }
 }
 
@@ -292,21 +310,23 @@ fn end_frame(
     });
     if exit.read().next().is_some() {
         let summary = monitor.history.summary();
-        if let Some(writer) = &mut monitor.file {
-            let result = line(
+        monitor.write(|writer| {
+            line(
                 writer,
-                &serde_json::json!({"kind":"summary", "final":true, "summary":summary}),
-            )
-            .and_then(|()| writer.flush().map_err(Into::into));
-            if let Err(error) = result {
-                monitor.recording_failed(error);
-            }
-        }
+                &json!({"kind":"summary", "final":true, "summary":summary}),
+            )?;
+            Ok(writer.flush()?)
+        });
     }
 }
-
 impl Monitor {
-    fn recording_failed(&mut self, error: anyhow::Error) {
+    fn write(&mut self, write: impl FnOnce(&mut BufWriter<File>) -> Result<()>) {
+        let Some(writer) = &mut self.file else {
+            return;
+        };
+        let Err(error) = write(writer) else {
+            return;
+        };
         error!("Performance recording stopped: {error:#}");
         self.file = None;
         self.notice = "DUMP ERROR - SEE LOG";
@@ -321,7 +341,7 @@ impl Monitor {
         let mut writer = create_file(&path)?;
         serde_json::to_writer_pretty(
             &mut writer,
-            &serde_json::json!({
+            &json!({
                 "metadata":metadata(false),
                 "summary":self.history.summary(),
                 "frames":self.history.0,
@@ -362,109 +382,52 @@ fn controls(input: Res<crate::input::HostInput>, mut monitor: ResMut<Monitor>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn key(app: &mut App, window: Entity, key_code: KeyCode, state: bevy::input::ButtonState) {
-        app.world_mut()
-            .write_message(bevy::input::keyboard::KeyboardInput {
-                key_code,
-                logical_key: bevy::input::keyboard::Key::Character("test".into()),
-                state,
-                text: None,
-                repeat: false,
-                window,
-            });
-        app.update();
+    use crate::test_support::TestApp;
+    use crate::{config::Preferences, input::fixture};
+    use KeyCode::{F3, F4, KeyP};
+    use bevy::input::ButtonState::{Pressed, Released};
+
+    fn overlay_host() -> (App, Entity) {
+        let (mut app, window) = fixture::host(default());
+        app.init_resource::<Assets<Image>>();
+        install(&mut app, PerformanceOptions::default(), false).unwrap();
+        (app, window)
     }
 
     #[test]
     fn performance_controls_follow_remaps_and_explicit_unbindings() {
         use resonance_content::input::{PhysicalInput, StandardAction as A};
-        let mut app = App::new();
-        app.init_resource::<Assets<Image>>()
-            .add_plugins(bevy::input::InputPlugin)
-            .init_resource::<crate::config::Preferences>();
-        let window = app
-            .world_mut()
-            .spawn((Window::default(), bevy::window::PrimaryWindow))
-            .id();
-        crate::input::install(&mut app);
-        install(&mut app, PerformanceOptions::default(), false).unwrap();
-        app.world_mut()
-            .resource_mut::<crate::config::Preferences>()
+        let (mut app, window) = overlay_host();
+        app.edit_resource::<Preferences>()
             .settings
             .keymap
             .assign(A::PerformanceOverlay, PhysicalInput::Key("KeyP".into()));
-        key(
-            &mut app,
-            window,
-            KeyCode::F3,
-            bevy::input::ButtonState::Pressed,
-        );
-        assert!(!app.world().resource::<Monitor>().shown);
-        key(
-            &mut app,
-            window,
-            KeyCode::KeyP,
-            bevy::input::ButtonState::Pressed,
-        );
-        assert!(app.world().resource::<Monitor>().shown);
-        app.world_mut()
-            .resource_mut::<crate::config::Preferences>()
+        fixture::key(&mut app, window, F3, Pressed, false);
+        assert!(!app.read_resource::<Monitor>().shown);
+        fixture::key(&mut app, window, KeyP, Pressed, false);
+        assert!(app.read_resource::<Monitor>().shown);
+        app.edit_resource::<Preferences>()
             .settings
             .keymap
             .clear(A::PerformanceOverlay)
             .unwrap();
-        key(
-            &mut app,
-            window,
-            KeyCode::KeyP,
-            bevy::input::ButtonState::Released,
-        );
-        key(
-            &mut app,
-            window,
-            KeyCode::KeyP,
-            bevy::input::ButtonState::Pressed,
-        );
-        assert!(app.world().resource::<Monitor>().shown);
+        fixture::key(&mut app, window, KeyP, Released, false);
+        fixture::key(&mut app, window, KeyP, Pressed, false);
+        assert!(app.read_resource::<Monitor>().shown);
     }
 
     #[test]
     fn hotkeys_toggle_the_overlay_and_save_a_readable_snapshot_without_devices() {
-        let directory = std::env::temp_dir().join(format!(
-            "resonance-perf-controls-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let mut app = App::new();
-        app.init_resource::<Assets<Image>>()
-            .add_plugins(bevy::input::InputPlugin)
-            .init_resource::<crate::config::Preferences>();
-        let window = app
-            .world_mut()
-            .spawn((Window::default(), bevy::window::PrimaryWindow))
-            .id();
-        crate::input::install(&mut app);
-        install(&mut app, PerformanceOptions::default(), false).unwrap();
-        app.world_mut().resource_mut::<Monitor>().dump_directory = directory.clone();
+        let work = tempfile::tempdir().unwrap();
+        let directory = work.path();
+        let (mut app, window) = overlay_host();
+        app.edit_resource::<Monitor>().dump_directory = directory.into();
         app.update();
-        assert!(!app.world().resource::<Monitor>().shown);
-        key(
-            &mut app,
-            window,
-            KeyCode::F3,
-            bevy::input::ButtonState::Pressed,
-        );
-        assert!(app.world().resource::<Monitor>().shown);
-        key(
-            &mut app,
-            window,
-            KeyCode::F4,
-            bevy::input::ButtonState::Pressed,
-        );
-        let path = fs::read_dir(&directory)
+        assert!(!app.read_resource::<Monitor>().shown);
+        fixture::key(&mut app, window, F3, Pressed, false);
+        assert!(app.read_resource::<Monitor>().shown);
+        fixture::key(&mut app, window, F4, Pressed, false);
+        let path = fs::read_dir(directory)
             .unwrap()
             .next()
             .unwrap()
@@ -476,36 +439,24 @@ mod tests {
         assert_eq!(snapshot["summary"]["samples"], 2);
         assert_eq!(snapshot["frames"].as_array().unwrap().len(), 2);
         assert!(
-            app.world().resource::<Monitor>().shown,
+            app.read_resource::<Monitor>().shown,
             "saving must not toggle visibility"
         );
         app.world_mut()
             .write_message(bevy::input::keyboard::KeyboardInput {
-                key_code: KeyCode::F3,
                 logical_key: bevy::input::keyboard::Key::F3,
-                state: bevy::input::ButtonState::Released,
-                text: None,
-                repeat: false,
-                window,
+                ..fixture::event(window, F3, Released)
             });
-        key(
-            &mut app,
-            window,
-            KeyCode::F3,
-            bevy::input::ButtonState::Pressed,
-        );
-        assert!(!app.world().resource::<Monitor>().shown);
+        fixture::key(&mut app, window, F3, Pressed, false);
+        assert!(!app.read_resource::<Monitor>().shown);
         fs::remove_file(path).unwrap();
-        fs::remove_dir(directory).unwrap();
+        work.close().unwrap();
     }
 
     #[test]
     fn continuous_dump_has_metadata_frames_and_final_summary_without_devices() {
-        let path = std::env::temp_dir().join(format!(
-            "resonance-perf-test-{}-{}.jsonl",
-            std::process::id(),
-            metadata(true).unix_seconds
-        ));
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("frames.jsonl");
         let mut app = App::new();
         install(
             &mut app,

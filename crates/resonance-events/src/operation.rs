@@ -73,12 +73,8 @@ pub(crate) struct OperationScope {
     // A prediction allocates IDs locally, without advancing the live allocator.
     prediction_ids: Option<Arc<AtomicU64>>,
 }
-impl OperationScope {
-    pub(crate) fn inherit_allocator(&mut self, source: &Self) {
-        self.prediction_ids.clone_from(&source.prediction_ids);
-    }
-
-    pub(crate) fn fork(&self, fork: &mut OperationFork) -> Self {
+impl crate::Fork for OperationScope {
+    fn fork(&self, fork: &mut OperationFork) -> Self {
         Self {
             active: self
                 .active
@@ -89,6 +85,12 @@ impl OperationScope {
             prediction_ids: Some(fork.ids.clone()),
         }
     }
+}
+impl OperationScope {
+    pub(crate) fn inherit_allocator(&mut self, source: &Self) {
+        self.prediction_ids.clone_from(&source.prediction_ids);
+    }
+
     /// Also retain cancellation ownership for an operation published by a game service.
     pub fn track(&mut self, operation: &Operation) -> Result<(), String> {
         self.active.retain(|task| task.strong_count() != 0);
@@ -207,7 +209,20 @@ impl Drop for OperationScope {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Fork;
     use crate::wait::Wait;
+
+    fn pending() -> (OperationScope, Operation) {
+        let mut scope = OperationScope::default();
+        let op = scope.begin().unwrap();
+        (scope, op)
+    }
+
+    fn prediction(source: &Operation) -> (OperationFork, Operation) {
+        let mut fork = OperationFork::default();
+        let copy = fork.fork(source);
+        (fork, copy)
+    }
 
     #[test]
     fn voice_acknowledgements_are_isolated_and_invalidate_the_cache() {
@@ -224,8 +239,7 @@ mod tests {
 
     #[test]
     fn prediction_preserves_aliases_without_completing_or_cancelling_live_operations() {
-        let mut live = OperationScope::default();
-        let source = live.begin().unwrap();
+        let (live, source) = pending();
         source.advance(7).unwrap();
         let mut fork = OperationFork::default();
         let mut branch_scope = live.fork(&mut fork);
@@ -246,44 +260,36 @@ mod tests {
 
     #[test]
     fn cached_forks_detect_service_updates_even_without_a_simulation_step() {
-        let mut scope = OperationScope::default();
-        let source = scope.begin().unwrap();
+        let (mut scope, source) = pending();
         for position in [0, 4, 8] {
-            let mut fork = OperationFork::default();
-            let copy = fork.fork(&source);
+            let (fork, copy) = prediction(&source);
             assert!(fork.sources_unchanged());
             copy.cancel();
             assert!(fork.sources_unchanged());
             source.advance(position).unwrap();
             assert!(!fork.sources_unchanged());
         }
-        let mut fork = OperationFork::default();
-        let _copy = fork.fork(&source);
+        let (fork, _copy) = prediction(&source);
         source.complete(None).unwrap();
         assert!(!fork.sources_unchanged());
 
         let pending = scope.begin().unwrap();
-        let mut fork = OperationFork::default();
-        let _copy = fork.fork(&pending);
+        let (fork, _copy) = prediction(&pending);
         drop(scope);
         assert!(!fork.sources_unchanged());
     }
 
     #[test]
     fn cached_fork_does_not_keep_a_live_operation_pending() {
-        let mut scope = OperationScope::default();
-        let source = scope.begin().unwrap();
-        let mut fork = OperationFork::default();
-        let _copy = fork.fork(&source);
+        let (scope, source) = pending();
+        let (fork, _copy) = prediction(&source);
         drop(source);
-        assert_eq!(scope.active[0].strong_count(), 0);
-        assert!(!fork.sources_unchanged());
+        resonance_content::observe!(scope.active[0].strong_count() => 0, !fork.sources_unchanged());
     }
 
     #[test]
     fn discarded_prediction_does_not_cancel_a_pending_live_wait() {
-        let mut live = OperationScope::default();
-        let source = live.begin().unwrap();
+        let (live, source) = pending();
         let mut fork = OperationFork::default();
         let scope = live.fork(&mut fork);
         let copy = fork.fork(&source);
@@ -316,10 +322,7 @@ mod tests {
     #[test]
     fn observed_service_completion_survives_a_later_state_change() {
         let mut world = crate::GameWorld::default();
-        let mut wait = Wait::Service {
-            condition: Box::new(Wait::Voice),
-            ready_at: None,
-        };
+        let mut wait = Wait::Voice.service();
         assert!(!wait.poll(&mut world).unwrap());
         // Another caller can start a voice after this caller's wait cleared.
         // That must not re-block an already completed service command.
@@ -335,20 +338,15 @@ mod tests {
 
     #[test]
     fn scene_exit_cancels_live_callbacks_without_reusing_tokens() {
-        let mut first = OperationScope::default();
-        let old = first.begin().unwrap();
+        let (first, old) = pending();
         old.advance(4).unwrap();
         drop(first);
         assert!(old.complete(None).is_err());
-        let mut second = OperationScope::default();
-        let new = second.begin().unwrap();
+        let (_second, new) = pending();
         assert_ne!(old.id(), new.id());
         assert_eq!(new.progress().outcome, None);
-        assert!(
-            Wait::Ready(old)
-                .poll(&mut crate::GameWorld::default())
-                .is_err()
-        );
+        let stale = Wait::Ready(old).poll(&mut crate::GameWorld::default());
+        assert!(stale.is_err());
         new.complete(Some(7)).unwrap();
         assert!(new.complete(None).is_err());
         assert_eq!(new.progress().outcome, Some(Outcome::Completed(Some(7))));

@@ -1,5 +1,5 @@
 //! Cooked bitmap glyphs and advances; no executable lookup tables at runtime.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 mod dialogue;
@@ -44,7 +44,7 @@ pub enum TextSpan {
 }
 impl TextSpan {
     pub fn validate_system(&self) -> Result<()> {
-        ensure!(
+        requirements!("invalid system text span" =>
             match self {
                 Self::Text { text, color } =>
                     *color <= 6
@@ -55,20 +55,20 @@ impl TextSpan {
                 Self::Button { sprite } =>
                     usize::from(*sprite) < crate::menu_data::BUTTONS.len()
                         && !crate::input_prompts::PANEL_GLYPHS.contains(&usize::from(*sprite)),
-            },
-            "invalid system text span"
+            }
         );
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, symphonia_script::AssetSchema)]
-#[asset_schema(as = "document::Definition")]
+#[symphonia_script::asset(strict)]
 pub struct BitmapFont {
+    #[asset_schema(as = "crate::media::links::ImageFile")]
     pub texture: String,
     pub width: u32,
     pub height: u32,
     pub line_height: u32,
+    #[serde(with = "document")]
     pub glyphs: BTreeMap<char, Glyph>,
 }
 
@@ -98,7 +98,7 @@ impl crate::resources::Resource for BitmapFont {
         BitmapFont::validate(self)
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[symphonia_script::asset(strict, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Glyph {
     pub rect: [u32; 4],
     pub advance: u32,
@@ -125,36 +125,31 @@ pub struct SubtitleLine {
 }
 impl MovieSubtitles {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.cues.is_empty() && self.cues.len() <= 1024,
-            "invalid movie subtitle track"
-        );
-        ensure!(
-            self.cues.windows(2).all(|c| c[0].frame < c[1].frame),
-            "unordered subtitle cues"
-        );
+        requirements! {
+            "invalid movie subtitle track" => !self.cues.is_empty(), self.cues.len() <= 1024;
+            "unordered subtitle cues" => self.cues.windows(2).all(|c| c[0].frame < c[1].frame);
+        }
         for cue in &self.cues {
-            ensure!(
-                cue.lines.len() <= 3
-                    && cue.lines.iter().all(|l| {
-                        l.position.iter().all(|v| v.is_finite())
-                            && l.widescreen_glyph_size
-                                .is_none_or(|size| !size.contains(&0))
-                            && l.text.len() <= 1024
-                    }),
-                "invalid subtitle line"
+            requirements!("invalid subtitle line" =>
+                cue.lines.len() <= 3,
+                cue.lines.iter().all(|l| {
+                    l.position.iter().all(|v| v.is_finite())
+                        && l.widescreen_glyph_size
+                            .is_none_or(|size| !size.contains(&0))
+                        && l.text.len() <= 1024
+                })
             );
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, symphonia_script::AssetSchema)]
-#[asset_schema(as = "dialogue::Definition")]
+#[symphonia_script::asset(checked, strict, sparse(layout, glyph_widths))]
 pub struct DialogueArt {
     pub font: String,
     pub layout: DialogueLayout,
     /// Optional proportional crops in the source font's 48-pixel cells.
+    #[asset_schema(as = "BTreeMap<String, u16>")]
     pub glyph_widths: BTreeMap<char, u16>,
     pub textures: Vec<UiTexture>,
     pub cursor: UiTexture,
@@ -217,15 +212,14 @@ impl From<ImageDefinition> for UiTexture {
 impl UiTexture {
     pub fn validate(&self) -> Result<()> {
         crate::validate_asset_path(&self.path)?;
-        ensure!(
-            (1..=4096).contains(&self.width) && (1..=4096).contains(&self.height),
-            "invalid UI texture size"
+        requirements!("invalid UI texture size" =>
+            (1..=4096).contains(&self.width), (1..=4096).contains(&self.height)
         );
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[symphonia_script::asset(strict)]
 pub struct SelectionArt {
     pub mode: u8,
     pub color: [u8; 4],
@@ -235,33 +229,28 @@ pub struct SelectionArt {
 }
 impl DialogueArt {
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.layout
-                .scale
-                .into_iter()
-                .chain([self.layout.speaker_width])
-                .all(|v| v.is_finite() && v > 0.)
-                && self.layout.head_clearance.is_finite()
-                && self.layout.head_clearance >= 0.,
-            "invalid dialogue layout"
-        );
-        ensure!(
-            self.textures.len() == 9,
-            "dialogue artwork requires its nine drawing roles"
-        );
+        requirements! {
+            "invalid dialogue layout" =>
+                self.layout
+                    .scale
+                    .into_iter()
+                    .chain([self.layout.speaker_width])
+                    .all(|v| v.is_finite() && v > 0.),
+                self.layout.head_clearance.is_finite(), self.layout.head_clearance >= 0.;
+            "dialogue artwork requires its nine drawing roles" => self.textures.len() == 9;
+        }
         crate::validate_asset_path(&self.font)?;
-        ensure!(
-            self.selection.mode <= 2
-                && self
-                    .selection
-                    .row_offsets
-                    .iter()
-                    .all(|v| (0..=32).contains(v))
-                && self.selection.bob_amplitude.is_finite()
-                && (0. ..=16.).contains(&self.selection.bob_amplitude)
-                && self.selection.bob_step.is_finite()
-                && (0. ..=1.).contains(&self.selection.bob_step),
-            "invalid selection artwork"
+        requirements!("invalid selection artwork" =>
+            self.selection.mode <= 2,
+            self
+                .selection
+                .row_offsets
+                .iter()
+                .all(|v| (0..=32).contains(v)),
+            self.selection.bob_amplitude.is_finite(),
+            (0. ..=16.).contains(&self.selection.bob_amplitude),
+            self.selection.bob_step.is_finite(),
+            (0. ..=1.).contains(&self.selection.bob_step)
         );
         for texture in self.textures.iter().chain([&self.cursor]) {
             texture.validate()?;
@@ -332,9 +321,8 @@ impl BitmapFont {
 
     /// Validate a single line. A space may be supplied by the renderer's advance.
     pub fn validate_text(&self, text: &str) -> Result<()> {
-        ensure!(
-            !text.is_empty() && !text.chars().any(char::is_control),
-            "invalid single-line text"
+        requirements!("invalid single-line text" =>
+            !text.is_empty(), !text.chars().any(char::is_control)
         );
         self.validate_message(text, Spacing::Menu)
     }
@@ -342,10 +330,9 @@ impl BitmapFont {
     /// Menu spacing supplies its own blank advance. Dialogue needs a space glyph.
     pub fn validate_message(&self, text: &str, spacing: Spacing) -> Result<()> {
         for character in text.chars().filter(|&ch| ch != '\n') {
-            ensure!(
+            requirements!("glyph {character:?} was not prepared" =>
                 (character == ' ' && matches!(spacing, Spacing::Menu))
-                    || (!character.is_control() && self.glyphs.contains_key(&character)),
-                "glyph {character:?} was not prepared"
+                    || (!character.is_control() && self.glyphs.contains_key(&character))
             );
         }
         Ok(())
@@ -353,20 +340,16 @@ impl BitmapFont {
 
     pub fn validate(&self) -> Result<()> {
         crate::validate_asset_path(&self.texture)?;
-        ensure!(
-            (1..=4096).contains(&self.width)
-                && (1..=4096).contains(&self.height)
-                && (1..=64).contains(&self.line_height),
-            "invalid font dimensions"
-        );
-        ensure!(
-            !self.glyphs.is_empty() && self.glyphs.len() <= 16384,
-            "invalid font glyph count"
-        );
+        requirements! {
+            "invalid font dimensions" =>
+                (1..=4096).contains(&self.width),
+                (1..=4096).contains(&self.height),
+                (1..=64).contains(&self.line_height);
+            "invalid font glyph count" => !self.glyphs.is_empty(), self.glyphs.len() <= 16384;
+        }
         for glyph in self.glyphs.values() {
-            ensure!(
-                crate::contains_rect([self.width, self.height], glyph.rect) && glyph.advance <= 64,
-                "invalid font glyph rectangle"
+            requirements!("invalid font glyph rectangle" =>
+                crate::contains_rect([self.width, self.height], glyph.rect), glyph.advance <= 64
             );
         }
         Ok(())

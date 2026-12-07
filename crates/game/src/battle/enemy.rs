@@ -3,10 +3,10 @@
 use super::{ActionDefinition, encounter::resources::Arte, model::ModelSource};
 use anyhow::{Context, Result};
 use resonance_battle::{
-    ActionKey, AttackEvent as Event, AttackOrigin as Origin, Difficulty, MeleeAnchor,
-    MeleeDefinition, MeleeVolume, ModelDefinition, PreparedAttack, PreparedSpell, VoicePriority,
-    WeaponDefinition,
+    ActionKey, AttackEvent as Event, AttackOrigin as Origin, Difficulty, MeleeAnchor, MeleeVolume,
+    ModelDefinition, PreparedAttack, PreparedSpell, VoicePriority, WeaponDefinition,
 };
+use resonance_content::battle_action::Command as Op;
 use resonance_content::{
     action::{Execution, Release},
     arte::document::Key as ArteKey,
@@ -21,150 +21,92 @@ use symphonia_constants::MonsterId;
 #[cfg(test)]
 mod final_fury_tests;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EnemyStatistics {
-    pub hp: i32,
-    pub initial_hp: i32,
-    pub tp: u16,
-    pub initial_tp: u16,
-    pub attack: i32,
-    pub thrust: i32,
-    pub defense: i32,
-    pub intelligence: i32,
-    pub accuracy: i32,
-    pub evasion: i32,
-    pub luck: u16,
-    pub level: u8,
-}
-
-impl EnemyStatistics {
-    pub(super) fn with_fixed_hp(mut self, hp: Option<u32>) -> Result<Self> {
-        if let Some(hp) = hp {
-            anyhow::ensure!(
-                hp > 0 && hp <= i32::MAX as u32,
-                "invalid fixed enemy health"
-            );
-            self.hp = hp as i32;
-            self.initial_hp = self.hp;
-        }
-        Ok(self)
-    }
-}
-
 /// Difficulty increases health, TP and offensive statistics. Imported storage
 /// widths never limit combat arithmetic; only the actor's vital bounds apply.
-pub fn statistics(source: &MonsterStats, difficulty: Difficulty) -> EnemyStatistics {
+fn statistics(
+    source: &MonsterStats,
+    difficulty: Difficulty,
+    fixed: Option<u32>,
+) -> Result<resonance_battle::Actor> {
+    use resonance_battle::{Actor, CombatStats, Control, EquipmentAttributes, Side};
     let vital_numerator = difficulty as u64 + 2;
     let combat_numerator = difficulty as i32 + 4;
     let hp = |value: u32| (u64::from(value) * vital_numerator / 2).min(i32::MAX as u64) as i32;
     let tp = |value: u16| (u64::from(value) * vital_numerator / 2).min(u64::from(u16::MAX)) as u16;
     let combat = |value: i32| value.max(0) * combat_numerator / 4;
-    let max_hp = hp(source.hp);
-    let max_tp = tp(source.tp);
-    EnemyStatistics {
-        hp: max_hp,
-        initial_hp: if source.initial_hp == 0 {
-            max_hp
-        } else {
-            hp(source.initial_hp).min(max_hp)
-        },
-        tp: max_tp,
-        initial_tp: if source.initial_tp == 0 {
-            max_tp
-        } else {
-            tp(source.initial_tp).min(max_tp)
-        },
-        attack: combat(i32::from(source.attack)),
+    let combat = CombatStats {
+        slash: combat(i32::from(source.attack)),
         thrust: combat(i32::from(source.thrust)),
         defense: i32::from(source.defense),
         intelligence: combat(i32::from(source.intelligence)),
         accuracy: combat(i32::from(source.accuracy)),
         evasion: combat(i32::from(source.evasion)),
-        luck: u16::from(source.luck),
         level: source.level,
+    };
+    let max_hp = if let Some(value) = fixed {
+        anyhow::ensure!(
+            value > 0 && value <= i32::MAX as u32,
+            "invalid fixed enemy health"
+        );
+        value as i32
+    } else {
+        hp(source.hp)
+    };
+    let mut gear = EquipmentAttributes::new(max_hp, tp(source.tp), combat);
+    gear.luck = u16::from(source.luck);
+    let mut actor = Actor::new(Side::Enemy, Control::Enemy, gear);
+    if fixed.is_none() && source.initial_hp != 0 {
+        actor.hp = hp(source.initial_hp);
     }
-}
-
-pub(super) fn spawn<P>(
-    monster: &resonance_content::monster::Monster<P>,
-    rules: &battle_enemy::rules::Rules,
-    stats: EnemyStatistics,
-    variant: usize,
-    recoil: &super::recoil::Parameters,
-) -> Result<resonance_battle::Actor> {
-    let mut actor = actor(
-        monster,
-        &rules.profile.body,
-        rules.body_collider,
-        rules.guard_recovery_bonus,
-        stats,
-        recoil,
-    )?;
-    for change in super::enemy_stage::changes(rules, variant) {
-        actor.body.scale += change.scale_delta;
+    if source.initial_tp != 0 {
+        actor.tp = tp(source.initial_tp);
     }
     Ok(actor)
 }
 
-/// Construct gameplay state without loading a body, motion, or attachment.
-pub(super) fn actor<P>(
+/// Live encounters can override HP. A detached viewer uses the Monster Book values.
+pub(super) fn spawn<P>(
     monster: &resonance_content::monster::Monster<P>,
-    profile: &resonance_content::battle_profile::ProfileBody,
-    collider: resonance_content::battle_profile::StandingCollider,
-    guard_recovery_bonus: u8,
-    stats: EnemyStatistics,
-    recoil: &super::recoil::Parameters,
+    rules: &battle_enemy::rules::Rules,
+    variant: usize,
+    difficulty: Difficulty,
+    fixed_hp: Option<u32>,
+    recoil: &resonance_content::battle_recoil::Table,
 ) -> Result<resonance_battle::Actor> {
-    use resonance_battle::{Actor, Affinity, Body, Collider, CombatStats, Control, Side};
-    let mut actor = Actor {
-        overlimit: resonance_battle::OverLimit::new(
-            u16::try_from(profile.initial_overlimit)
-                .context("negative initial Over Limit charge")?,
-        )?,
-        guard: resonance_battle::Guard {
-            recovery_bonus: guard_recovery_bonus,
-            ..Default::default()
-        },
-        one_damage_per_hit: profile.traits.one_damage_per_hit.unwrap_or(false),
-        hp: stats.initial_hp,
-        tp: stats.initial_tp,
-        body: Body {
-            collider: Some(Collider::standing(collider.radius, collider.height)),
-            ..Default::default()
-        },
-        ..Actor::new(
-            Side::Enemy,
-            Control::Enemy,
-            resonance_battle::EquipmentAttributes {
-                luck: stats.luck,
-                affinities: monster.affinities.map(|code| match code {
-                    1 => Affinity::Weak,
-                    2 => Affinity::Resistant,
-                    3 => Affinity::Absorb,
-                    4 => Affinity::Immune,
-                    _ => Affinity::Normal,
-                }),
-                base_element: monster.attack_element,
-                ..resonance_battle::EquipmentAttributes::new(
-                    stats.hp,
-                    stats.tp,
-                    CombatStats {
-                        slash: stats.attack,
-                        thrust: stats.thrust,
-                        defense: stats.defense,
-                        intelligence: stats.intelligence,
-                        accuracy: stats.accuracy,
-                        evasion: stats.evasion,
-                        level: stats.level,
-                    },
-                )
-            },
-        )
-    };
+    use resonance_battle::{Affinity::*, Collider, OverLimit};
+    let row = monster
+        .statistics
+        .get(variant)
+        .context("enemy statistics variant is not authored")?;
+    let mut actor = statistics(row, difficulty, fixed_hp)?;
+    let profile = &rules.profile.body;
+    let collider = rules.body_collider;
+    let gear = &mut actor.equipment;
+    gear.base_element = monster.attack_element;
+    gear.affinities = monster.affinities.map(|code| match code {
+        1 => Weak,
+        2 => Resistant,
+        3 => Absorb,
+        4 => Immune,
+        _ => Normal,
+    });
+
+    actor.body.collider = Some(Collider::standing(collider.radius, collider.height));
+    actor.overlimit = OverLimit::new(
+        profile
+            .initial_overlimit
+            .try_into()
+            .context("negative initial Over Limit charge")?,
+    )?;
+    actor.guard.recovery_bonus = rules.guard_recovery_bonus;
+    actor.one_damage_per_hit = profile.traits.one_damage_per_hit.unwrap_or(false);
     // Prepare braking before an enemy can time out during approach.
     actor.movement.braking = 0.55;
     super::profile::apply(recoil, profile, &mut actor)?;
     actor.position[1] = profile.ground_offset;
+    for change in super::enemy_stage::changes(rules, variant) {
+        actor.body.scale += change.scale_delta;
+    }
     Ok(actor)
 }
 
@@ -232,7 +174,7 @@ impl super::encounter::resources::Resources<'_> {
                 .context("missing enemy action")?;
             let mut arte = execution
                 .spell()
-                .map(|key| Arte::resolve(self.catalogue, key))
+                .map(|key| Arte::resolve(&self.rules.techniques, key))
                 .transpose()?;
             let key = match arte {
                 Some(arte) => &arte.entry.action,
@@ -257,10 +199,8 @@ impl super::encounter::resources::Resources<'_> {
                 Execution::Enemy { track } => {
                     let key = self.enemy_track(input, track, weapon_groups)?;
                     if let EnemyExecution::Physical { physical, .. } = track.as_ref() {
-                        let skill = Arte::resolve(self.catalogue, &physical.arte)?;
-                        self.feedback
-                            .action_catalogues
-                            .insert(key, resonance_battle::TechniqueId(skill.id));
+                        let skill = Arte::resolve(&self.rules.techniques, &physical.arte)?;
+                        self.feedback.register(key, skill.id);
                         arte = Some(skill);
                     }
                     key
@@ -283,7 +223,7 @@ impl super::encounter::resources::Resources<'_> {
         }
         if let Some(resource) = self
             .enemy_effects
-            .get(&enemy)
+            .get(usize::from(enemy))
             .and_then(|resource| self.prepared.effects.get(&resource.resource))
         {
             super::effect_program::validate_owner(resource, model)
@@ -297,7 +237,7 @@ impl super::encounter::resources::Resources<'_> {
         key: &ArteKey,
         motion: Option<(&ModelDefinition, &BTreeSet<u16>)>,
     ) -> Result<Arc<PreparedSpell>> {
-        let arte = Arte::resolve(self.catalogue, key)?;
+        let arte = Arte::resolve(&self.rules.techniques, key)?;
         let selected = self
             .actions
             .get(&arte.entry.action)
@@ -312,7 +252,10 @@ impl super::encounter::resources::Resources<'_> {
             && let Some(cutin) = &mut Arc::make_mut(&mut spell).cutin
             && let Some((tick, duration)) = cutin.deferred_notice.take()
         {
-            let menus = self.menus.context("missing enemy spell menu data")?;
+            let menus = &self
+                .encounter
+                .context("missing enemy spell menu data")?
+                .menus;
             cutin.reveal = Some((tick, menus.technique_text(key)?.name.clone(), duration));
         }
         Ok(spell)
@@ -381,12 +324,12 @@ impl super::encounter::resources::Resources<'_> {
     }
     fn physical_opening(
         &mut self,
-        common: &battle_enemy::Physical,
+        common: &resonance_content::battle_martial::Callbacks,
         bank: Option<&super::EffectResource>,
         events: &mut Vec<(u16, Event)>,
     ) -> Result<()> {
         const ARTE_BRAKING: f32 = 0.55;
-        events.push((0, Event::Braking(ARTE_BRAKING)));
+        events.push((0, Event::Command(Op::Braking(ARTE_BRAKING))));
         if let Some(member) = common.effect {
             let appearance = self
                 .prepared
@@ -401,18 +344,10 @@ impl super::encounter::resources::Resources<'_> {
                 },
             ));
         }
-        if let Some(seal) = common.seal {
-            self.seal_events(&common.launches, &common.callback_hits, seal, events)?;
-        }
-        if let Some(burst) = &common.contact_burst {
-            let launch = common
-                .launches
-                .first()
-                .context("missing physical arte release")?;
-            events.push((launch.at, self.contact_burst(burst)?));
-        }
-        self.shockwaves(&common.shockwaves, events)?;
-        Ok(())
+        // Enemy callback order differs from party artes on a shared release tick.
+        self.seal_events(common, events)?;
+        self.contact_burst(common, events)?;
+        self.shockwaves(&common.shockwaves, events)
     }
 
     fn enemy_track(
@@ -451,11 +386,14 @@ impl super::encounter::resources::Resources<'_> {
             physical: common, ..
         } = execution
         {
-            self.physical_opening(common, attack_bank.as_ref(), &mut events)?;
+            self.physical_opening(&common.callbacks, attack_bank.as_deref(), &mut events)?;
         }
-        let weapons = if let Some(EnemyBehavior::ActionWeapons { actions, .. }) =
+        let weapons = if let Some(EnemyBehavior::ActionWeapons(weapons)) =
             &source.actions.policy.behavior
-            && let Some(group) = actions.get(index).context("missing enemy weapon choice")?
+            && let Some(group) = weapons
+                .actions
+                .get(index)
+                .context("missing enemy weapon choice")?
         {
             weapon_groups
                 .get(usize::from(*group))
@@ -477,34 +415,31 @@ impl super::encounter::resources::Resources<'_> {
                 {
                     continue;
                 }
-                EnemyEvent::AnimationRate(_) if !body_motion => continue,
+                EnemyEvent::Command(Op::AnimationRate(_)) if !body_motion => continue,
                 _ => {}
             }
             let skill = execution.event_skill(event)?;
-            let event = super::normal::bind_attack!(event, EnemyEvent => Event;
-                values [
-                    BattlePause, Tint, CapturedVisibility, CapturedForward, CapturedVertical,
-                    Acceleration, TurnMotion,
-                ]
-                records [
-                    CarriedPose { slot, clip => {
-                        anyhow::ensure!(
-                            model.is_some_and(|model| model.weapons.iter().any(|weapon| {
-                                weapon.slot == Some(*slot) && weapon.has_carried_motion(*clip)
-                            })),
-                            "enemy {enemy} has no independent carried clip {clip} in slot {slot:?}"
-                        );
-                        *clip
-                    }, rate, repeat },
-                    Defeat { rewards },
-                    WaitForEffectiveHit { deadline },
-                    ReleaseCaptured { hitstun },
-                    PositionFromTarget { height => f32::from(*height), retreat => f32::from(*retreat) },
-                    OffsetPosition { height => f32::from(*height), retreat => f32::from(*retreat) },
-                    StatUp { condition, amount },
-                    AfflictOpponents { groups => groups.clone(), value, dispel },
-                    PassThrough { enabled, duration },
-                ]
+            let event = match event {
+                EnemyEvent::Command(command) => Event::Command(command.clone()),
+                EnemyEvent::CarriedPose {
+                    slot,
+                    clip,
+                    rate,
+                    repeat,
+                } => {
+                    anyhow::ensure!(
+                        model.is_some_and(|model| model.weapons.iter().any(|weapon| {
+                            weapon.slot == Some(*slot) && weapon.has_carried_motion(*clip)
+                        })),
+                        "enemy {enemy} has no independent carried clip {clip} in slot {slot:?}"
+                    );
+                    Event::CarriedPose {
+                        slot: *slot,
+                        clip: *clip,
+                        rate: *rate,
+                        repeat: *repeat,
+                    }
+                }
                 EnemyEvent::SkillPresentation { event, .. } => self.skill_presentation(
                     None,
                     skill.map(|key| self.arte_handle(key)).transpose()?,
@@ -512,17 +447,32 @@ impl super::encounter::resources::Resources<'_> {
                     event.clone(),
                 )?,
                 EnemyEvent::AuthoredCallback { event, .. } => match event.as_ref() {
-                    Callback::EmitProjectile { definition, hit, feedback } => {
+                    Callback::EmitProjectile {
+                        definition,
+                        hit,
+                        feedback,
+                    } => {
                         let local = skill.map(|key| self.enemy_skill_bank(key)).transpose()?;
                         Event::projectile(self.martial_projectile(
-                            definition, hit, *feedback, local.as_ref(),
+                            definition,
+                            hit,
+                            *feedback,
+                            local.as_deref(),
                         )?)
                     }
                     Callback::Voice(sound) => {
                         let Some(sound) = self.voices.absolute(
-                            ModelSource::Enemy(enemy), *sound, &mut self.sound,
-                        )? else { continue };
-                        Event::Voice { sound, priority: VoicePriority::Action }
+                            ModelSource::Enemy(enemy),
+                            *sound,
+                            &mut self.sound,
+                        )?
+                        else {
+                            continue;
+                        };
+                        Event::Voice {
+                            sound,
+                            priority: VoicePriority::Action,
+                        }
                     }
                     other => super::normal::movement_event(other)?,
                 },
@@ -541,13 +491,11 @@ impl super::encounter::resources::Resources<'_> {
                     );
                     Event::InitializedEffect {
                         appearance: self.enemy_effect(enemy, *member)?,
-                        origin: Origin::Bone(
-                            MeleeAnchor {
-                                group: None,
-                                resource: weapon.primary_resource(),
-                                bone: *bone,
-                            },
-                        ),
+                        origin: Origin::Bone(MeleeAnchor {
+                            group: None,
+                            resource: weapon.primary_resource(),
+                            bone: *bone,
+                        }),
                     }
                 }
                 EnemyEvent::CommonEffect(member) => Event::InitializedEffect {
@@ -559,10 +507,14 @@ impl super::encounter::resources::Resources<'_> {
                         .filter(|_| body_motion)
                         .map(|model| (model, &source.null_motions));
                     let definition = self.enemy_spell(enemy, technique, motion)?;
-                    let rule = self.catalogue.definition(technique)?;
+                    let rule = self.rules.techniques.definition(technique)?;
                     let stored = definition.transition_ticks > 0;
                     let effects = &rule.casting.effects;
-                    let member = if stored { effects.opening_member() } else { effects.members()[1] };
+                    let member = if stored {
+                        effects.opening_member()
+                    } else {
+                        effects.members()[1]
+                    };
                     Event::ReleaseSpell {
                         definition,
                         aim: rule.capabilities.target,
@@ -576,13 +528,21 @@ impl super::encounter::resources::Resources<'_> {
                     use resonance_battle::item::Effect;
                     use resonance_content::{items::Entry, menu_data::ui_handle};
                     let item = ui_handle(self.files.catalogue::<Entry>()?.resolve(item)?)?;
-                    let policy = self.item_policies.get(&item)
+                    let policy = self
+                        .item_policies
+                        .get(&item)
                         .context("enemy item has no prepared benefit")?;
                     anyhow::ensure!(
-                        matches!((*party, policy.effect),
-                            (true, Effect::Hourglass)
-                            | (false, Effect::Recover { .. } | Effect::Revive | Effect::Buff(_))
-                        ),
+                        if *party {
+                            policy.effect == Effect::Hourglass
+                        } else {
+                            matches!(
+                                policy.effect,
+                                Effect::Recover { party: false, .. }
+                                    | Effect::Revive
+                                    | Effect::Grant { .. }
+                            )
+                        },
                         "enemy item recipient scope is not prepared"
                     );
                     Event::UseItem(item)
@@ -631,38 +591,40 @@ impl super::encounter::resources::Resources<'_> {
                                 format!("enemy {enemy} action {index} contact at {at}")
                             })
                     })?;
-                    if matches!(&volume, MeleeVolume::Attached { anchors, .. } if anchors.is_empty())
-                    {
+                    if matches!(&volume, MeleeVolume::Attached(anchors) if anchors.is_empty()) {
                         continue;
                     }
-                    let duration = contact.duration;
-                    let definition = Arc::new(MeleeDefinition {
-                        hit: self.prepared.native_hit(
-                            &contact.hit,
-                            self.recoil,
-                            self.sound,
-                            attack_bank
-                                .as_ref()
-                                .or_else(|| self.enemy_effects.get(&enemy)),
-                        )?,
-                        volume,
-                        trail: None,
-                    });
+                    let hit = self.prepared.native_hit(
+                        &contact.hit,
+                        &self.rules.recoil,
+                        self.sound,
+                        attack_bank
+                            .as_deref()
+                            .or_else(|| self.enemy_effects.get(usize::from(enemy))),
+                    )?;
+                    let definition = super::hit::contact(contact, volume, hit);
                     let previous = last_contact.replace(events.len());
                     if matches!(event, EnemyEvent::ContinueContact(_)) {
-                        let previous = previous.context("enemy contact continuation has no previous window")?;
+                        let previous = previous
+                            .context("enemy contact continuation has no previous window")?;
                         let (start, contact) = &mut events[previous];
-                        let (Event::Contact { duration: span, .. } | Event::ContinueContact { duration: span, .. }) = contact else {
+                        let (Event::Contact(previous) | Event::ContinueContact(previous)) = contact
+                        else {
                             unreachable!("last_contact indexes a contact command")
                         };
-                        anyhow::ensure!(start.checked_add(*span) == Some(*at),
-                            "enemy contact continuation is not contiguous");
+                        let span = &mut Arc::make_mut(previous).duration;
+                        anyhow::ensure!(
+                            start.checked_add(*span) == Some(*at),
+                            "enemy contact continuation is not contiguous"
+                        );
                         // Keep the window alive through the definition update.
-                        *span = at.checked_add(duration).and_then(|end| end.checked_sub(*start))
+                        *span = at
+                            .checked_add(definition.duration)
+                            .and_then(|end| end.checked_sub(*start))
                             .context("continued enemy contact exceeds tick range")?;
-                        Event::ContinueContact { definition, duration }
+                        Event::ContinueContact(definition)
                     } else {
-                        Event::Contact { definition, duration }
+                        Event::Contact(definition)
                     }
                 }
                 EnemyEvent::Projectile {
@@ -684,9 +646,6 @@ impl super::encounter::resources::Resources<'_> {
                     ],
                     retreat: *retreat,
                 },
-                EnemyEvent::SetPosition(value) => Event::SetPosition(value.map(f32::from)),
-                EnemyEvent::FaceTarget => Event::FaceTarget,
-                EnemyEvent::Stun => Event::Stun,
                 EnemyEvent::Sound(cue) => {
                     Event::sound((self.sound)(super::voice::Sound::Cue(*cue))?)
                 }
@@ -706,7 +665,7 @@ impl super::encounter::resources::Resources<'_> {
                         },
                     }
                 }
-            );
+            };
             events.push((*at, event));
         }
         if matches!(execution, EnemyExecution::Physical { .. }) {
@@ -715,7 +674,7 @@ impl super::encounter::resources::Resources<'_> {
         // Recovery keeps an already selected clip running.
         let last_pose = events.iter().rev().find_map(|(at, event)| match event {
             Event::Pose(pose) | Event::PoseKeepingParts(pose) if *at <= attack.duration => {
-                Some(pose.motion.clip)
+                Some(pose.clip.clip)
             }
             _ => None,
         });
@@ -742,15 +701,20 @@ impl super::encounter::resources::Resources<'_> {
             });
         }
         if let EnemyExecution::Physical { physical, .. } = execution
-            && let Some(landing) = physical.landing
+            && let Some(landing) = physical.callbacks.landing
         {
             prepared.chain_at = None;
-            self.finish_landing(&mut prepared, model, landing, &physical.callback_hits)?;
+            self.finish_landing(
+                &mut prepared,
+                model,
+                landing,
+                &physical.callbacks.callback_hits,
+            )?;
         }
         if prepared
             .events
             .iter()
-            .any(|(_, event)| matches!(event, Event::ActionScene { .. }))
+            .any(|(_, event)| matches!(event, Event::Command(Op::ActionScene { .. })))
         {
             prepared.chain_at = None;
         }
@@ -787,23 +751,23 @@ impl super::encounter::resources::Resources<'_> {
         }
         let bank = self
             .enemy_effects
-            .get(&enemy)
+            .get(usize::from(enemy))
             .context("missing enemy effect bank")?;
         let rule = self
             .prepared
-            .native_hit(hit, self.recoil, self.sound, Some(bank))?;
+            .native_hit(hit, &self.rules.recoil, self.sound, Some(bank))?;
         self.prepared.projectile(
             self.files,
             definition,
             rule,
-            hit.cooldown,
             &[(0, &self.common), (1, &self.techniques), (2, bank)],
         )
     }
 
-    fn enemy_skill_bank(&self, skill: &ArteKey) -> Result<super::EffectResource> {
+    fn enemy_skill_bank(&self, skill: &ArteKey) -> Result<Arc<super::EffectResource>> {
         let scene = resonance_battle::ArteScene::Skill(self.arte_handle(skill)?);
-        self.arte_scenes
+        self.scenes
+            .artes
             .get(&scene)
             .and_then(|scene| scene.bank.clone())
             .with_context(|| format!("missing enemy skill artwork for {skill}"))
@@ -816,7 +780,7 @@ impl super::encounter::resources::Resources<'_> {
     ) -> Result<resonance_battle::EffectAppearance> {
         self.prepared.effect_member(
             self.enemy_effects
-                .get(&enemy)
+                .get(usize::from(enemy))
                 .context("missing enemy effect bank")?,
             member,
         )
@@ -847,32 +811,28 @@ mod statistics_tests {
         };
         let before = source.clone();
         let scaled = [Difficulty::Normal, Difficulty::Hard, Difficulty::Mania]
-            .map(|rank| statistics(&source, rank));
+            .map(|rank| statistics(&source, rank, None).unwrap());
+        let gear = scaled.each_ref().map(|actor| &actor.equipment);
+        observe!("enemy difficulty scaling";
+            gear.map(|s| (s.max_hp, s.max_tp)) => [(501, 91), (751, 136), (1002, 182)];
+            scaled.each_ref().map(|s| (s.hp, s.tp)) => [(120, 20), (180, 30), (240, 40)];
+            gear.map(|s| (s.stats.slash, s.stats.thrust)) => [(101, 83), (126, 103), (151, 124)];
+            gear.iter().all(|s| s.stats.defense == 30 && s.luck == 25 && s.stats.level == 10);
+            source => before;
+        );
+        let fixed = statistics(&source, Difficulty::Mania, Some(255)).unwrap();
+        assert_eq!((fixed.equipment.max_hp, fixed.hp), (255, 255));
         assert_eq!(
-            scaled.map(|s| (s.hp, s.tp)),
-            [(501, 91), (751, 136), (1002, 182)]
+            (fixed.equipment.max_tp, fixed.equipment.stats.slash),
+            (gear[2].max_tp, gear[2].stats.slash)
         );
-        assert_eq!(
-            scaled.map(|s| (s.initial_hp, s.initial_tp)),
-            [(120, 20), (180, 30), (240, 40)]
-        );
-        assert_eq!(
-            scaled.map(|s| (s.attack, s.thrust)),
-            [(101, 83), (126, 103), (151, 124)]
-        );
-        assert!(
-            scaled
-                .iter()
-                .all(|s| s.defense == 30 && s.luck == 25 && s.level == 10)
-        );
-        assert_eq!(source, before);
-        let fixed = scaled[2].with_fixed_hp(Some(255)).unwrap();
-        assert_eq!((fixed.hp, fixed.initial_hp), (255, 255));
-        assert_eq!((fixed.tp, fixed.attack), (scaled[2].tp, scaled[2].attack));
         source.initial_hp = 0;
         source.initial_tp = 0;
-        let full = statistics(&source, Difficulty::Hard);
-        assert_eq!((full.initial_hp, full.initial_tp), (full.hp, full.tp));
+        let full = statistics(&source, Difficulty::Hard, None).unwrap();
+        assert_eq!(
+            (full.hp, full.tp),
+            (full.equipment.max_hp, full.equipment.max_tp)
+        );
         source.hp = u32::MAX;
         source.initial_hp = u32::MAX;
         source.tp = 40_000;
@@ -880,10 +840,13 @@ mod statistics_tests {
         source.attack = u16::MAX;
         source.thrust = -3;
         source.intelligence = -1;
-        let bounded = statistics(&source, Difficulty::Mania);
-        assert_eq!((bounded.hp, bounded.initial_hp), (i32::MAX, i32::MAX));
-        assert_eq!((bounded.tp, bounded.initial_tp), (u16::MAX, u16::MAX));
-        assert!(bounded.attack > i32::from(u16::MAX));
-        assert_eq!((bounded.thrust, bounded.intelligence), (0, 0));
+        let bounded = statistics(&source, Difficulty::Mania, None).unwrap();
+        let stats = &bounded.equipment.stats;
+        observe!("presentation widths do not truncate combat stats";
+            (bounded.equipment.max_hp,bounded.hp) => (i32::MAX, i32::MAX);
+            (bounded.equipment.max_tp,bounded.tp) => (u16::MAX, u16::MAX);
+            stats.slash > i32::from(u16::MAX);
+            (stats.thrust,stats.intelligence) => (0,0);
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! Battle technique and learning rules.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use symphonia_constants::CommonEffect;
@@ -82,18 +82,17 @@ impl Definition {
 impl LearningRules<document::Key> {
     fn validate(&self, entries: &crate::resources::Catalogue<document::Entry>) -> Result<()> {
         let known = |key: &document::Key| entries.resolve(key).is_ok();
-        ensure!(
+        requirements!("invalid technique learning rule" =>
             self.parent
                 .iter()
                 .chain(&self.technical_successor)
                 .chain(&self.strike_successor)
                 .chain(&self.excludes)
-                .all(known)
-                && self
-                    .prerequisites
-                    .iter()
-                    .all(|group| !group.any_of.is_empty() && group.any_of.iter().all(known)),
-            "invalid technique learning rule"
+                .all(known),
+            self
+                .prerequisites
+                .iter()
+                .all(|group| !group.any_of.is_empty() && group.any_of.iter().all(known))
         );
         Ok(())
     }
@@ -176,24 +175,17 @@ impl TechniqueCapabilities {
     /// Keep the command's target and posture compatible with its replacement.
     /// The variant can change combo family, effect area and AI target scope.
     pub fn validate_elemental_variant(self, base: Self) -> Result<()> {
-        ensure!(
-            self.spell == base.spell && !self.summon && !base.summon,
-            "elemental substitution requires two martial artes or two spells without summons"
-        );
-        ensure!(
-            !self.has_activation_gate() && !base.has_activation_gate(),
-            "elemental substitution cannot require Over Limit or low HP"
-        );
-        ensure!(
-            self.target == base.target
-                && self.revives == base.revives
-                && self.offensive == base.offensive,
-            "elemental substitution requires matching targets, revival and offensive flags"
-        );
-        ensure!(
-            self.regal_family == base.regal_family && self.aerial == base.aerial,
-            "elemental substitution requires matching Regal and aerial availability"
-        );
+        requirements! {
+            "elemental substitution requires two martial artes or two spells without summons" =>
+                self.spell == base.spell, !self.summon, !base.summon;
+            "elemental substitution cannot require Over Limit or low HP" =>
+                !self.has_activation_gate(), !base.has_activation_gate();
+            "elemental substitution requires matching targets, revival and offensive flags" =>
+                self.target == base.target, self.revives == base.revives,
+                self.offensive == base.offensive;
+            "elemental substitution requires matching Regal and aerial availability" =>
+                self.regal_family == base.regal_family, self.aerial == base.aerial;
+        }
         Ok(())
     }
 }
@@ -271,10 +263,9 @@ impl Catalogue {
         owner: crate::characters::Key,
         keys: &[document::Key],
     ) -> Result<()> {
-        ensure!(
-            keys.iter().collect::<BTreeSet<_>>().len() == keys.len()
-                && keys.iter().all(|key| self.entries.resolve(key).is_ok()),
-            "invalid battle form repertoire for {owner}"
+        requirements!("invalid battle form repertoire for {owner}" =>
+            keys.iter().collect::<BTreeSet<_>>().len() == keys.len(),
+            keys.iter().all(|key| self.entries.resolve(key).is_ok())
         );
         self.learning.insert(owner, keys.to_vec());
         Ok(())
@@ -302,18 +293,16 @@ impl Catalogue {
         learning: BTreeMap<crate::characters::Key, Vec<document::Key>>,
     ) -> Result<Self> {
         for (key, entry) in entries.iter() {
-            ensure!(
-                entry.menu.rank <= 2
-                    && (!entry.menu.event_only || entry.rules.learning.route.is_none()),
-                "invalid arte menu {key}"
+            requirements!("invalid arte menu {key}" =>
+                entry.menu.rank <= 2,
+                (!entry.menu.event_only || entry.rules.learning.route.is_none())
             );
             entry.rules.learning.validate(&entries)?;
         }
         for (owner, list) in &learning {
-            ensure!(
-                list.iter().collect::<BTreeSet<_>>().len() == list.len()
-                    && list.iter().all(|key| entries.resolve(key).is_ok()),
-                "invalid technique learning list for {owner}"
+            requirements!("invalid technique learning list for {owner}" =>
+                list.iter().collect::<BTreeSet<_>>().len() == list.len(),
+                list.iter().all(|key| entries.resolve(key).is_ok())
             );
         }
         Ok(Self {

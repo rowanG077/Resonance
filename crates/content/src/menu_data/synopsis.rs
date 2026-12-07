@@ -39,57 +39,33 @@ pub struct SynopsisLocation {
     pub world: World,
     pub point: Option<[i16; 2]>,
 }
-#[derive(Debug, Clone, PartialEq, Eq, symphonia_script::AssetSchema)]
+/// A journal row uses the same styled text as menus, without controller
+/// glyphs or embedded line breaks. Blank rows still occupy vertical space.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[asset_schema(as = "MenuText")]
-pub struct SynopsisLine(pub Vec<SynopsisSpan>);
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SynopsisSpan {
-    pub text: String,
-    pub color: u8,
-}
+#[serde(try_from = "MenuText")]
+pub struct SynopsisLine(MenuText);
 
-impl Serialize for SynopsisLine {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        MenuText {
-            lines: vec![
-                self.0
-                    .iter()
-                    .map(|span| MenuSpan::Text {
-                        text: span.text.clone(),
-                        color: span.color,
-                    })
-                    .collect(),
-            ],
-        }
-        .serialize(serializer)
+impl TryFrom<MenuText> for SynopsisLine {
+    type Error = anyhow::Error;
+    fn try_from(text: MenuText) -> Result<Self> {
+        let [line] = text.lines.as_slice() else {
+            anyhow::bail!("a synopsis line cannot contain a line break");
+        };
+        anyhow::ensure!(
+            line.iter()
+                .all(|span| matches!(span, MenuSpan::Text { .. })),
+            "synopsis lines do not display button glyphs"
+        );
+        Ok(Self(text))
+    }
+}
+impl SynopsisLine {
+    pub fn text(&self) -> &MenuText {
+        &self.0
     }
 }
 
-impl<'de> Deserialize<'de> for SynopsisLine {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
-        let text = MenuText::deserialize(deserializer)?;
-        if text.lines.len() != 1 {
-            return Err(D::Error::custom(
-                "a synopsis line cannot contain a line break",
-            ));
-        }
-        let spans = text
-            .lines
-            .into_iter()
-            .next()
-            .unwrap()
-            .into_iter()
-            .map(|span| match span {
-                MenuSpan::Text { text, color } => Ok(SynopsisSpan { text, color }),
-                MenuSpan::Button { .. } => Err(D::Error::custom(
-                    "synopsis lines do not display button glyphs",
-                )),
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(Self(spans))
-    }
-}
 impl SynopsisData {
     pub fn record(&self, id: u8) -> Result<&SynopsisEntry> {
         let key = self.mappings.target(u32::from(id))?;
@@ -99,33 +75,25 @@ impl SynopsisData {
     }
 
     pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.mappings.iter().count() == SYNOPSIS_COUNT,
-            "synopsis needs all 200 saved event IDs"
+        requirements!("synopsis needs all 200 saved event IDs" =>
+            self.mappings.iter().count() == SYNOPSIS_COUNT
         );
         for id in 0..SYNOPSIS_COUNT {
             self.record(id as u8)?;
         }
-        ensure!(
-            self.months.len() == SYNOPSIS_MONTHS.len()
-                && SYNOPSIS_MONTHS
-                    .iter()
-                    .all(|&month| self.months.contains_key(month)),
-            "synopsis needs exactly the twelve calendar months"
+        requirements!("synopsis needs exactly the twelve calendar months" =>
+            self.months.len() == SYNOPSIS_MONTHS.len(),
+            SYNOPSIS_MONTHS
+                .iter()
+                .all(|&month| self.months.contains_key(month))
         );
         for entry in self.entries.values() {
-            ensure!(
-                entry.updates.keys().all(|state| (2..=3).contains(state))
-                    && std::iter::once(&entry.text)
-                        .chain(entry.updates.values())
-                        .all(|lines| lines.len() <= 512
-                            && lines
-                                .iter()
-                                .flat_map(|line| &line.0)
-                                .all(|span| span.color <= 10
-                                    && !span.text.is_empty()
-                                    && span.text.chars().all(|ch| !ch.is_control()))),
-                "invalid synopsis entry"
+            requirements!("invalid synopsis entry" =>
+                entry.updates.keys().all(|state| (2..=3).contains(state)),
+                std::iter::once(&entry.text)
+                    .chain(entry.updates.values())
+                    .all(|lines| lines.len() <= 512
+                        && lines.iter().all(|line| line.text().validate().is_ok()))
             );
         }
         Ok(())
@@ -135,19 +103,20 @@ impl SynopsisData {
             .iter()
             .filter_map(|(_, key)| self.entries.get(key))
             .flat_map(|entry| {
-                [&entry.heading, &entry.title].into_iter().chain(
-                    std::iter::once(&entry.text)
-                        .chain(entry.updates.values())
-                        .flatten()
-                        .flat_map(|line| line.0.iter().map(|s| &s.text)),
-                )
+                [entry.heading.as_str(), entry.title.as_str()]
+                    .into_iter()
+                    .chain(
+                        std::iter::once(&entry.text)
+                            .chain(entry.updates.values())
+                            .flatten()
+                            .flat_map(|line| line.text().texts()),
+                    )
             })
             .chain(
                 SYNOPSIS_MONTHS
                     .iter()
-                    .filter_map(|&key| self.months.get(key)),
+                    .filter_map(|&key| self.months.get(key).map(String::as_str)),
             )
-            .map(String::as_str)
     }
 }
 impl SynopsisEntry {

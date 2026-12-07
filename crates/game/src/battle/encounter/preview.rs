@@ -5,8 +5,8 @@ mod opponent;
 mod playback;
 
 use super::{
-    Common, CommonEquipment, ModelAccessory, RenderEffect, RenderModel,
-    common::Body,
+    Common, ModelAccessory, RenderEffect, RenderModel,
+    assets::Loader,
     preparation::{Artwork, COLETTE_WING_CENTER_RISE, CostumeDetails, PartyArt, attachment},
     resources::Arte,
 };
@@ -20,6 +20,7 @@ use resonance_battle::{
     ParticleFrame, ResourceId, Side, TechniqueTarget, WeaponFrame,
 };
 use resonance_content::battle_effect::document::{COMMON, TECHNIQUES};
+use resonance_content::requirements;
 use resonance_content::{
     ANIMATION_HZ, animation::FRAME_HZ, appearance, arte, battle_audio, battle_enemy, characters,
     costumes, items, library::Library, prepared::Files,
@@ -190,21 +191,18 @@ impl Prepared {
         let mut snapshot = library.snapshot_with(&common.files)?;
         let member = common.rules.party.member(&appearance.who)?;
         let profile = &member.profile.body;
-        let (_, source, cached) = Body::selected(
-            &mut snapshot,
-            Some(common),
-            &appearance.who,
-            &appearance.costume,
+        let mut load = Loader {
+            snapshot: &mut snapshot,
             diagnostics,
             cancelled,
-        )?;
+            common: Some(common),
+        };
+        let (source, cached) = load.body(&appearance.who, &appearance.costume)?;
         let source = &*source;
         let equipment = [&appearance.weapon, &appearance.shield]
             .into_iter()
             .flatten()
-            .map(|item| {
-                CommonEquipment::selected(&mut snapshot, Some(common), item, diagnostics, cancelled)
-            })
+            .map(|item| load.equipment(item))
             .collect::<Result<Vec<_>>>()?;
         let opponent = opponent
             .map(|key| opponent::Input::capture(&mut snapshot, key, diagnostics, cancelled))
@@ -215,12 +213,8 @@ impl Prepared {
             diagnostics.clone(),
         )?);
         let motions = match &cached {
-            Some(body) => body.motions.clone(),
-            None => model::motions(
-                &files,
-                source.parts.first().context("missing party body")?,
-                &source.body.skeleton,
-            )?,
+            Some(body) => body.motions.as_ref().clone(),
+            None => model::party_motions(&files, source, "missing party body")?,
         };
         let idle = MotionRole::Idle.id();
         ensure!(
@@ -243,7 +237,7 @@ impl Prepared {
             source,
             profile,
         };
-        let (mut definition, mut body) = art.body(
+        let (mut binding, mut body) = art.body(
             &files,
             motions,
             &actor,
@@ -252,14 +246,14 @@ impl Prepared {
         appearance.details.apply(&mut body);
         let mut output = Artwork::new(&files, &common.effect_models, ResourceId(1));
         output.models.push(body);
-        let binding = Arc::make_mut(&mut definition);
         binding.forced_eye_frame = appearance.eyes;
-        for (weapon, shield) in equipment.iter().filter_map(attachment) {
+        for (weapon, fitting) in equipment.iter().filter_map(|gear| attachment(gear)) {
             binding
                 .weapons
-                .extend(art.equipment(&mut output, weapon, shield)?);
+                .extend(art.fit(&mut output, weapon, fitting)?);
         }
         ensure!(!cancelled(), "menu preview cancelled");
+        let mut definition = Arc::new(binding);
         let wings = if appearance.winged && source.wings.is_some() {
             actor.body.center_offset[1] += COLETTE_WING_CENTER_RISE;
             let bank = common.banks.get(COMMON).context("missing wing effects")?;
@@ -388,10 +382,7 @@ impl Player {
             MotionRole::Idle.id()
         };
         let duration = self.definition.motions[&clip].duration_frames;
-        ensure!(
-            duration.is_finite() && duration > 0.,
-            "invalid menu animation duration"
-        );
+        requirements!("invalid menu animation duration" => duration.is_finite(), duration > 0.);
         let rate = FRAME_HZ / ANIMATION_HZ;
         let frame = (f64::from(tick) * f64::from(rate) % f64::from(duration)) as f32;
         let sample = ModelSample {
@@ -417,9 +408,7 @@ impl Player {
 mod tests {
     use super::*;
     use resonance_battle::{BattleFrame, Cue, WeaponSlot};
-    use resonance_content::{
-        diagnostics::Diagnostics, library::Mod, preparation, session::SessionData,
-    };
+    use resonance_content::diagnostics::Diagnostics;
     use std::{collections::BTreeSet, path::Path};
     use symphonia_constants::StoryFlag;
 
@@ -441,19 +430,11 @@ mod tests {
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS with Steam battle actions"]
     fn menu_arte_playback_is_detached_repeatable_and_includes_effects() -> Result<()> {
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
         let mods = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods");
-        let library = Library::open_paths(
-            Path::new(&root),
-            &[mods.join("ghost-wolf"), mods.join("haste")],
-        )?;
+        let layers = ["ghost-wolf", "haste"].map(|name| mods.join(name));
+        let library = Library::open_paths(&crate::common::required_root()?, &layers)?;
         let diagnostics = Diagnostics::new(true);
-        let mut snapshot = library.snapshot();
-        preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-        preparation::ui(&mut snapshot, &diagnostics, &|| false)?;
-        let common = Common::capture(&mut snapshot, &diagnostics, &|| false)?;
-        let data = SessionData::load(&common.files)?;
+        let (common, data) = Common::startup(&library, &diagnostics, true)?;
         let party = Party::new(&data, Default::default())?;
         let original = serde_json::to_value(&party)?;
         let opponent = battle_enemy::document::Key::new("battle/enemies/living-doll-0062")?;
@@ -486,24 +467,24 @@ mod tests {
                     player
                         .sample_arte_with(period - 1, visit)
                         .with_context(|| format!("play {who} performing {key}"))?;
-                    assert_eq!(visits, period, "{key}");
-                    assert!(heard.sounds.is_subset(&selected.audio.sounds), "{key}");
-                    assert!(heard.streams.is_subset(&selected.audio.streams), "{key}");
+                    observe!(format_args!("playback of {key}");
+                        visits => period;
+                        heard.sounds.is_subset(&selected.audio.sounds);
+                        heard.streams.is_subset(&selected.audio.streams);
+                    );
                     if key.as_str() == "battle/artes/summon-fire" {
                         assert!(!heard.sounds.is_empty() && !heard.streams.is_empty());
                     }
                     assert_eq!(player.sample_arte(period)?, first, "{key}");
                 }
                 let (tick, bodies) = match key.as_str() {
-                    "battle/artes/demon-fang-lloyd" => (24, 2),
-                    "battle/artes/ghost-wolf" => (24, 2),
-                    "battle/artes/haste" => (72, 1),
+                    "battle/artes/demon-fang-lloyd" | "battle/artes/ghost-wolf" => (24, 2),
+                    "battle/artes/haste" | "battle/artes/first-aid-raine" => (72, 1),
                     "battle/artes/ray-thrust" => {
                         assert!(selected.wings.is_none());
                         (40, 2)
                     }
                     "battle/artes/fire-ball-genis" => (63, 2),
-                    "battle/artes/first-aid-raine" => (72, 1),
                     "battle/artes/judgment-colette-and-zelos" | "battle/artes/meteor-storm" => {
                         if appearance.role == Some(Character::Colette) {
                             let wings = selected.wings.as_ref().context("missing angel wings")?;
@@ -528,32 +509,29 @@ mod tests {
                     _ => continue,
                 };
                 let frame = player.sample_arte(tick)?;
-                if matches!(
-                    key.as_str(),
-                    "battle/artes/demon-fang-lloyd" | "battle/artes/first-aid-raine"
-                ) {
+                let (actors, weapons, particles) = &frame;
+                let fang = key.as_str() == "battle/artes/demon-fang-lloyd";
+                if fang || key.as_str() == "battle/artes/first-aid-raine" {
                     assert!(player.spell_framing().is_none());
                 }
-                assert_eq!(frame.0.len(), bodies, "{key}");
-                if key.as_str() == "battle/artes/demon-fang-lloyd" {
-                    let doll = &frame.0[1];
+                assert_eq!(actors.len(), bodies, "{key}");
+                if fang {
+                    let doll = &actors[1];
                     assert_eq!(doll.clip, MotionRole::Hurt.id());
                     // The doll's head is a carried attachment.
                     assert!(
-                        frame
-                            .1
+                        weapons
                             .iter()
                             .any(|w| w.owner == doll.actor && w.draw_visible())
                     );
                 }
-                assert!(!frame.2.is_empty(), "{key}");
-                for particle in &frame.2 {
-                    assert!(
-                        selected
-                            .effects
-                            .iter()
-                            .any(|e| e.resource == particle.resource)
-                    );
+                assert!(!particles.is_empty(), "{key}");
+                for particle in particles {
+                    let published = selected
+                        .effects
+                        .iter()
+                        .any(|e| e.resource == particle.resource);
+                    assert!(published, "unpublished particle in {key}");
                     if let Some(model) = &particle.model {
                         assert!(selected.models.iter().any(|m| m.resource == model.resource));
                     }
@@ -570,21 +548,10 @@ mod tests {
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS with Steam party models"]
     fn menu_previews_follow_equipment_and_outfits_on_the_menu_clock() -> Result<()> {
-        let root =
-            std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-        let library = Library::open(
-            Path::new(&root),
-            &[Mod {
-                name: "traveller".into(),
-                root: Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/traveller"),
-            }],
-        )?;
-        let diagnostics = Diagnostics::new(true);
-        let mut snapshot = library.snapshot();
-        preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-        preparation::ui(&mut snapshot, &diagnostics, &|| false)?;
-        let common = Common::capture(&mut snapshot, &diagnostics, &|| false)?;
-        let data = SessionData::load(&common.files)?;
+        crate::common::required_root()?;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/traveller");
+        let library = crate::common::mod_library("traveller", &root)?;
+        let (common, data) = Common::startup(&library, &Diagnostics::new(true), true)?;
         let mut progress = SavedProgress::new(Party::new(&data, Default::default())?);
         let original = serde_json::to_value(&progress)?;
         let load = |appearance: &Appearance| Prepared::load(&common, appearance, &|| false);
@@ -608,11 +575,9 @@ mod tests {
             let appearance = Appearance::new(&library, &progress, &member.character)?;
             let mut other = load(&appearance)?;
             let (_, weapons) = other.player.sample_idle(false, 20)?;
-            assert_eq!(weapons.len() + 1, other.models.len());
-            assert!(
-                weapons
-                    .iter()
-                    .all(|w| w.attachment.is_some() && w.draw_visible())
+            observe!("preview attachments";
+                weapons.len() + 1 => other.models.len();
+                weapons.iter().all(|w| w.attachment.is_some() && w.draw_visible());
             );
             let slots = weapons
                 .iter()

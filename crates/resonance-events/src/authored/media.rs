@@ -37,13 +37,8 @@ field_api! {
     audio::voice(VOICE) => |h, a, _| {
         let key = h.key::<sound::Definition>(&a[0])?;
         h.require_sound(&key, sound::Role::ActionVoice)?;
-        let owner = h.world.skit.as_ref().and_then(|scene| scene.definition.as_ref());
-        let sample_rate = if let Some(owner) = owner {
-            let skits = h.resources.skits.as_ref().ok_or("skit catalogue is missing")?;
-            let definition = skits.definitions.get(owner).map_err(|e| format!("{e:#}"))?;
-            skits.voices.get(&key)
-                .map(|media| definition.media.playback_rate(media.sample_rate))
-                .transpose().map_err(|e| format!("{e:#}"))?
+        let sample_rate = if h.world.skit.is_some() {
+            h.resources.skit_catalogue()?.voices.get(&key).map(|media| media.playback_rate)
         } else {
             None
         };

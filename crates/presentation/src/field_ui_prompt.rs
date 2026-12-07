@@ -5,15 +5,15 @@ use resonance_content::input::{Keymap, StandardAction::*};
 
 impl Artwork {
     // The prompt and damage digits share a filtered copy of the dialogue symbols.
-    pub(super) fn prompt_surface(&self, materials: &Assets<Surface>) -> Surface {
-        let mut atlas = materials.get(&self.dialogue.surfaces[0]).unwrap().clone();
+    pub(super) fn prompt_surface(&self) -> Surface {
+        let mut atlas = self.dialogue.surface(0);
         atlas.sampling = self.dialogue.images[FONT_ATLAS].clone();
         atlas
     }
 
     pub(super) fn refresh_prompt(&self, materials: &mut Assets<Surface>) {
         if let Some(hud) = &self.hud {
-            let atlas = self.prompt_surface(materials);
+            let atlas = self.prompt_surface();
             if let Some(mut surface) = materials.get_mut(&hud.prompts[0].material) {
                 *surface = atlas;
             }
@@ -34,25 +34,26 @@ impl Artwork {
             } else {
                 "Home / Start: Return to overworld"
             };
-            skit::centered(&mut batches[1], &self.font, hint, 16., 15., 0.9, true)?;
+            skit::centered(&mut batches[1], self.font(), hint, 16., 15., 0.9, true)?;
         }
         if let Some(prompt) = session.action_prompt() {
             // In widescreen, truncate each glyph advance on the 1280×720
             // canvas before anchoring the prompt at x=1104.
-            let wide = self.spec.layout.widescreen;
+            let skin = self.menu.skin();
+            let wide = skin.dialogue.layout.widescreen;
             let glyphs = self
                 .menu
                 .action_label(prompt.action)?
                 .chars()
                 .map(|c| -> Result<_> {
-                    let glyph = self
+                    let glyph = skin
                         .font
                         .glyphs
                         .get(&c)
                         .with_context(|| format!("uncooked action prompt glyph {c:?}"))?;
                     Ok(if wide {
-                        let texels = self
-                            .spec
+                        let texels = skin
+                            .dialogue
                             .glyph_widths
                             .get(&c)
                             .copied()
@@ -140,7 +141,7 @@ impl Artwork {
         };
         draw_skit_prompt(
             &mut batches,
-            &self.font,
+            self.font(),
             self.menu.input_atlas(),
             skit,
             party_keymap(world),
@@ -177,13 +178,14 @@ impl Artwork {
                 batch.interpolate(target, alpha);
             }
         }
-        let texture = &self.spec.textures[0];
+        let skin = self.menu.skin();
+        let texture = &skin.dialogue.textures[0];
         let Some(hud) = &mut self.hud else {
             return Ok(());
         };
         for ((layer, batch), size) in hud.prompts.iter_mut().zip(batches).zip([
             [texture.width, texture.height],
-            [self.font.width, self.font.height],
+            [skin.font.width, skin.font.height],
             self.menu.input_atlas().size,
         ]) {
             layer.publish_ref(&batch, size, commands);
@@ -202,12 +204,10 @@ fn draw_skit_prompt(
     device: PromptDevice,
 ) -> Result<()> {
     let Some(prompt) = prompt else { return Ok(()) };
-    let uv = input_icons::action_rect_state(atlas, keymap, Skit, pressed, device);
+    let input = input_icons::action_input(keymap, Skit, device);
+    let (uv, label) = input_icons::icon(atlas, input, pressed);
     batches[2].quad([12., 428., 44., 460.], glyph_uv(uv), tint(prompt.opacity));
-    if let Some(input) = input_icons::action_input(keymap, Skit, device)
-        && !input_icons::has_specific_icon(atlas, input)
-    {
-        let label = input_icons::short_label(input);
+    if let Some(label) = label {
         let rgb = if pressed { 0. } else { 1. };
         let width = (24. / label.len().max(1) as f32).min(10.);
         let mut x = 16.;
@@ -248,13 +248,7 @@ mod tests {
 
     #[test]
     fn skit_notification_uses_the_configured_icon_and_modded_atlas_rectangle() -> Result<()> {
-        let font = BitmapFont {
-            texture: String::new(),
-            width: 1,
-            height: 1,
-            line_height: 24,
-            glyphs: Default::default(),
-        };
+        let font = fixture::font(1, [0, 0, 24, 24], []);
         let mut map = Keymap::default();
         map.assign(StandardAction::Skit, PhysicalInput::Key("F11".into()));
         let mut atlas = crate::input_icons::default_atlas().clone();

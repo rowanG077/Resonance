@@ -1,6 +1,6 @@
 //! Apply Strategy page edits to the suspended battle candidate.
 use super::*;
-use crate::menu::strategy::Page as StrategyPage;
+use crate::menu::Roster;
 use resonance_battle::StrategyRefresh;
 
 impl Candidate {
@@ -9,7 +9,7 @@ impl Candidate {
             .preset_index()
             .map(|index| {
                 self.party
-                    .preset_name(&self.menus, index, self.dialogue_font())
+                    .preset_name(&self.session.rules, index, self.dialogue_font())
             })
             .transpose()
     }
@@ -18,11 +18,10 @@ impl Candidate {
         self.active_order
     }
 
-    pub fn strategy_page(&self) -> StrategyPage<'_> {
-        StrategyPage {
-            party: self.menu_party(),
-            data: &self.menus,
-            draft_name: self.editor().map_or("", |m| &m.drafts().strategy_name),
+    pub fn strategy_page(&self) -> Roster<'_> {
+        Roster {
+            menu: self.editor(),
+            ..Roster::formation(self.menu_party(), &self.session, false)
         }
     }
 
@@ -35,9 +34,10 @@ impl Candidate {
         battle: &mut Battle,
         order: QuickOrder,
     ) -> Result<()> {
-        let preset = order
-            .preset_index()
-            .map(|index| self.party.preset_orders(&self.menus.strategy, index));
+        let preset = order.preset_index().map(|index| {
+            self.party
+                .preset_orders(&self.session.rules.strategy, index)
+        });
         let rows: Vec<_> = self
             .setup
             .actors

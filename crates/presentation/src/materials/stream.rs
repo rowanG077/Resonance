@@ -18,40 +18,14 @@ const MAX_UPLOAD_GAP: usize = 65_536;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SurfacePublication;
 
-/// The images and pipeline choices of a title surface.
-struct Recipe {
-    textures: [Option<Handle<Image>>; 4],
-    key: SurfaceKey,
-}
-impl Recipe {
-    fn from_surface(surface: &TitleSurface) -> Self {
-        Self {
-            textures: [
-                surface.color.clone(),
-                surface.sampling.clone(),
-                surface.multiply.clone(),
-                surface.toon_ramp.clone(),
-            ],
-            key: SurfaceKey::from(surface),
-        }
-    }
-}
-
+/// Image leases stay with the asset. A published entry carries the exact
+/// draw material and the most recent uniform, even while the draw is hidden.
 struct Entry {
     state: SurfaceUniform,
-    recipe: Recipe,
+    material: crate::native::Material,
     row: Option<u32>,
-    /// The state changed after its row was written; written once drawn.
     dirty: bool,
 }
-/// A retained title surface as the native display-list renderer draws it.
-pub(crate) struct NativeSurface {
-    pub row: u32,
-    /// Color, sampler source, multiply and toon ramp images.
-    pub textures: [Option<AssetId<Image>>; 4],
-    pub key: SurfaceKey,
-}
-
 #[derive(Resource, Default)]
 pub(crate) struct Records {
     storage: RecordBuffer<SurfaceUniform>,
@@ -65,7 +39,10 @@ impl Records {
     }
 
     /// Resolve a visible draw's record, writing a deferred state change.
-    pub(crate) fn native(&mut self, id: AssetId<TitleSurface>) -> Option<NativeSurface> {
+    pub(crate) fn native(
+        &mut self,
+        id: AssetId<TitleSurface>,
+    ) -> Option<(u32, crate::native::Material)> {
         let entry = self.entries.get_mut(&id)?;
         let row = entry.row?;
         if entry.dirty {
@@ -76,15 +53,7 @@ impl Records {
                 .insert(row, entry.state.clone());
             entry.dirty = false;
         }
-        Some(NativeSurface {
-            row,
-            textures: entry
-                .recipe
-                .textures
-                .each_ref()
-                .map(|image| image.as_ref().map(Handle::id)),
-            key: entry.recipe.key,
-        })
+        Some((row, entry.material))
     }
 }
 pub(super) fn install(app: &mut App) {
@@ -149,13 +118,13 @@ fn publish(
             continue;
         };
         let state = SurfaceUniform::from(source);
-        let recipe = Recipe::from_surface(source);
+        let material = source.into();
         if let Some(entry) = records.entries.get_mut(&id) {
             if entry.state != state {
                 entry.dirty = entry.row.is_some();
                 entry.state = state;
             }
-            entry.recipe = recipe;
+            entry.material = material;
             continue;
         }
         let row = records.storage.allocate(state.clone());
@@ -163,7 +132,7 @@ fn publish(
             id,
             Entry {
                 state,
-                recipe,
+                material,
                 row,
                 dirty: false,
             },
@@ -189,83 +158,63 @@ fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::ecs::system::RunSystemOnce;
-    fn state(tint: Vec4) -> SurfaceUniform {
-        SurfaceUniform::from(&TitleSurface { tint, ..default() })
-    }
-    #[test]
-    fn hidden_material_changes_catch_up_when_first_drawn() {
+    use crate::test_support::TestApp;
+
+    fn published(row: u32) -> (World, AssetId<TitleSurface>) {
         let mut world = World::new();
         world.init_resource::<Assets<TitleSurface>>();
         world.init_resource::<Records>();
         world.init_resource::<Messages<AssetEvent<TitleSurface>>>();
-        let source = world
-            .resource_mut::<Assets<TitleSurface>>()
-            .add(TitleSurface::default());
-        world.write_message(AssetEvent::<TitleSurface>::Added { id: source.id() });
-        world.run_system_once(publish).unwrap();
-        // Exercise the storage-buffer path without requiring a GPU in this test.
-        world
-            .resource_mut::<Records>()
-            .entries
-            .get_mut(&source.id())
-            .unwrap()
-            .row = Some(7);
-        for tint in [Vec4::ZERO, Vec4::splat(0.5)] {
-            world
-                .resource_mut::<Assets<TitleSurface>>()
-                .get_mut(&source)
-                .unwrap()
-                .tint = tint;
-            world.write_message(AssetEvent::<TitleSurface>::Modified { id: source.id() });
-            world.run_system_once(publish).unwrap();
-            assert!(
-                world
-                    .resource::<Records>()
-                    .storage
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .is_empty()
-            );
+        let id = TestApp::add_asset(&mut world, TitleSurface::default()).id();
+        world.write_message(AssetEvent::<TitleSurface>::Added { id });
+        world.run_once(publish);
+        // Exercise the storage path without a GPU.
+        let mut records = world.edit_resource::<Records>();
+        for _ in 0..=row {
+            records.storage.rows.allocate();
         }
-        let mut records = world.resource_mut::<Records>();
-        assert_eq!(records.native(source.id()).unwrap().row, 7);
-        assert_eq!(
-            records.storage.pending.get_mut().unwrap().remove(&7),
-            Some(state(Vec4::splat(0.5)))
-        );
-        assert!(!records.entries[&source.id()].dirty);
+        records.entries.get_mut(&id).unwrap().row = Some(row);
+        (world, id)
     }
 
     #[test]
-    fn removed_surfaces_free_their_rows() {
-        let mut world = World::new();
-        world.init_resource::<Assets<TitleSurface>>();
-        world.init_resource::<Messages<AssetEvent<TitleSurface>>>();
-        let mut records = Records::default();
-        for _ in 0..3 {
-            records.storage.rows.allocate();
+    fn hidden_material_changes_catch_up_when_first_drawn() {
+        let (mut world, id) = published(7);
+        for tint in [Vec4::ZERO, Vec4::splat(0.5)] {
+            world
+                .edit_resource::<Assets<TitleSurface>>()
+                .get_mut(id)
+                .unwrap()
+                .tint = tint;
+            world.write_message(AssetEvent::<TitleSurface>::Modified { id });
+            world.run_once(publish);
+            let records = world.read_resource::<Records>();
+            assert!(records.storage.pending.lock().unwrap().is_empty());
         }
-        world.insert_resource(records);
-        let source = world
-            .resource_mut::<Assets<TitleSurface>>()
-            .add(TitleSurface::default());
-        world.resource_mut::<Records>().entries.insert(
-            source.id(),
-            Entry {
-                state: state(Vec4::ONE),
-                recipe: Recipe::from_surface(&TitleSurface::default()),
-                row: Some(2),
-                dirty: true,
-            },
-        );
+        let mut records = world.edit_resource::<Records>();
+        let expected = TitleSurface {
+            tint: Vec4::splat(0.5),
+            ..default()
+        };
+        resonance_content::observe! { "first visible material";
+            records.native(id).unwrap().0 => 7;
+            records.storage.pending.get_mut().unwrap().remove(&7) => Some(SurfaceUniform::from(&expected));
+            !records.entries[&id].dirty;
+        }
+    }
+    #[test]
+    fn removed_surfaces_free_their_rows() {
+        let (mut world, id) = published(2);
         world
-            .resource_mut::<Assets<TitleSurface>>()
-            .remove(source.id());
-        world.write_message(AssetEvent::<TitleSurface>::Removed { id: source.id() });
-        world.run_system_once(publish).unwrap();
-        let mut records = world.resource_mut::<Records>();
+            .edit_resource::<Records>()
+            .entries
+            .get_mut(&id)
+            .unwrap()
+            .dirty = true;
+        world.edit_resource::<Assets<TitleSurface>>().remove(id);
+        world.write_message(AssetEvent::<TitleSurface>::Removed { id });
+        world.run_once(publish);
+        let mut records = world.edit_resource::<Records>();
         assert!(records.entries.is_empty());
         assert_eq!(records.storage.rows.allocate(), 2);
         assert_eq!(records.storage.rows.allocate(), 3);

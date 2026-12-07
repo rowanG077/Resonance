@@ -1,5 +1,5 @@
 //! Stored spells share scene preparation and independent release timing.
-use super::{ActionResources, EffectResource, encounter::EncounterScene, recoil};
+use super::{ActionResources, EffectResource, encounter::EncounterScene};
 use anyhow::{Context, Result};
 use resonance_battle::{PreparedSpell, Sound, SpellCamera, SpellOrigin, StageTint};
 use resonance_content::{battle_scene, prepared::Files};
@@ -60,7 +60,7 @@ pub(super) fn framed_spell(
 
 pub struct SpellResources<'a> {
     pub files: &'a Files,
-    pub recoil: &'a recoil::Parameters,
+    pub recoil: &'a resonance_content::battle_recoil::Table,
     pub effects: &'a mut ActionResources,
     pub sound: &'a mut dyn FnMut(Sound) -> Result<Option<Sound>>,
     pub common: &'a EffectResource,
@@ -79,8 +79,7 @@ impl SpellResources<'_> {
         let hit = self
             .effects
             .native_hit(rule, self.recoil, self.sound, Some(bank))?;
-        self.effects
-            .projectile(self.files, source, hit, rule.cooldown, banks)
+        self.effects.projectile(self.files, source, hit, banks)
     }
 }
 
@@ -111,7 +110,9 @@ pub(super) fn schedule(
         .collect()
 }
 
-impl EncounterScene<EffectResource> {
+pub type SpellScene = EncounterScene<Arc<EffectResource>>;
+
+impl SpellScene {
     pub(super) fn scheduled_projectiles(
         &self,
         resources: &mut SpellResources<'_>,
@@ -131,12 +132,9 @@ impl EncounterScene<EffectResource> {
     }
 }
 
-pub fn prepare(
-    selected: &EncounterScene<EffectResource>,
-    bindings: &mut SpellResources<'_>,
-) -> Result<PreparedSpell> {
+pub fn prepare(selected: &SpellScene, bindings: &mut SpellResources<'_>) -> Result<PreparedSpell> {
     let scene = selected.choreography.as_ref();
-    let bank = &selected.bank;
+    let bank = selected.bank.as_ref();
     let (common, techniques) = (bindings.common, bindings.techniques);
     scene.validate()?;
     use battle_scene::SpellRecipe;

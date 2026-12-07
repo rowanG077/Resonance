@@ -17,9 +17,7 @@ pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
     resource_paths!("arte", "battle/artes");
     fn validate_links(&self, _: &Key, library: &Library) -> Result<()> {
-        let action = library
-            .catalogue::<action::Definition>()?
-            .get(&self.action)?;
+        let action = library.entry(&self.action)?;
         property(
             r#"$["action"]"#,
             self.validate_action(library, &action.execution),
@@ -50,8 +48,7 @@ impl crate::resources::Resource for Entry {
             property(
                 r#"$["menu"]["elemental_base"]"#,
                 library
-                    .catalogue::<Entry>()?
-                    .get(base)
+                    .entry(base)
                     .and_then(|base| self.validate_elemental_base(base)),
             )?;
         }
@@ -68,14 +65,10 @@ impl Entry {
     }
 
     fn validate_elemental_base(&self, base: &Entry) -> Result<()> {
-        ensure!(
-            base.menu.elemental_base.is_none(),
-            "an elemental variant cannot itself be a base"
-        );
-        ensure!(
-            self.rules.element.is_some(),
-            "elemental variant needs rules.element"
-        );
+        requirements! {
+            "an elemental variant cannot itself be a base" => base.menu.elemental_base.is_none();
+            "elemental variant needs rules.element" => self.rules.element.is_some();
+        }
         self.rules
             .capabilities
             .validate_elemental_variant(base.rules.capabilities)
@@ -130,7 +123,7 @@ impl Entry {
             return Ok(());
         };
         let needs_bank = std::iter::once(track).chain(alternate).any(|row| {
-            row.skill_effects
+            row.callbacks.skill_effects
                 || row
                     .all_events()
                     .any(|event| event.uses_skill_projectile_effect())
@@ -190,7 +183,7 @@ fn is_spirit_summon(library: &Library, execution: &Execution) -> Result<bool> {
     if let Execution::Cast { release } = execution
         && let Release::Scene { scene } = release.as_ref()
     {
-        let scene = library.catalogue::<scene::Definition>()?.get(scene)?;
+        let scene = library.entry(scene)?;
         return Ok(matches!(scene.spell_recipe, Some(SpellRecipe::Summon(_))));
     }
     Ok(false)
@@ -200,10 +193,8 @@ pub(crate) fn require_enemy_spell<'a>(
     library: &'a Library,
     key: &Key,
 ) -> Result<(&'a Entry, &'a Release)> {
-    let arte = library.catalogue::<Entry>()?.get(key)?;
-    let action = library
-        .catalogue::<action::Definition>()?
-        .get(&arte.action)?;
+    let arte = library.entry(key)?;
+    let action = library.entry(&arte.action)?;
     let Execution::Cast { release } = &action.execution else {
         anyhow::bail!(
             "spell arte {key} requires a cast action, got {}",
@@ -385,89 +376,68 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn skill_effects_follow_the_selected_profile() -> Result<()> {
-        let fixture = Fixture::new();
-        let library = fixture.open(&[])?;
-        let arte: Entry = serde_json::from_value(json!({"action":"battle/artes/test","rules":{}}))?;
-        let action: action::Definition = serde_json::from_value(json!({"execution":{
-            "kind":"technique",
-            "track":{"duration":10,"recovery":2,"events":[]},
-            "variants":{"battle/profiles/caster":{"duration":10,"recovery":2,"events":[],
-                "presentation":[[0,{"skill_effect":{"member":1}}]]}}
-        }}))?;
-        let caster = ProfileKey::new("battle/profiles/caster")?;
-        let fighter = ProfileKey::new("battle/profiles/fighter")?;
-        arte.validate_skill(&library, &action, Some(&fighter))?;
-        assert!(
-            arte.validate_skill(&library, &action, Some(&caster))
-                .is_err()
-        );
-        Ok(())
-    }
+    crate::scenarios! {
+        setup { let fixture = Fixture::new(); }
 
-    #[test]
-    fn elemental_base_drives_menu_membership_and_checks_the_final_pair() -> Result<()> {
-        let fixture = Fixture::new();
-        let base = Key::new("battle/artes/thrust")?;
-        let variant = Key::new("battle/artes/ice-thrust")?;
-        fixture.publish(
-            "base",
-            "battle/artes/thrust/action.jsonc",
-            json!({"execution":{"kind":"martial","duration":30,"recovery":10,"events":[]}}),
-        );
-        fixture.publish(
-            "base",
-            &base.entry_path(),
-            json!({"action":base,"rules":{"tp_cost":4,"capabilities":{"family":"basic"}}}),
-        );
-        let linked = json!({
-            "action":base, "rules":{"tp_cost":7,"element":"ice","capabilities":{"family":"arcane"}},
-            "menu":{"elemental_base":base}
-        });
-        fixture.publish("base", &variant.entry_path(), linked.clone());
-        let copy = Key::new("battle/artes/other-ice-thrust")?;
-        fixture.publish("base", &copy.entry_path(), linked.clone());
-        let library = fixture.open(&[])?;
-        let profile = ProfileKey::new("battle/profiles/fighter")?;
-        validate_profile_skills(&library, &profile, [&base, &variant])?;
-        validate_profile_skills(&library, &profile, [&base, &copy])?;
-        assert!(validate_profile_skills(&library, &profile, [&variant]).is_err());
-        let error =
-            validate_profile_skills(&library, &profile, [&base, &variant, &copy]).unwrap_err();
-        for key in [&base, &variant, &copy] {
-            assert!(error.to_string().contains(key.as_str()), "{error}");
+        skill_effects_follow_the_selected_profile {
+            let library = fixture.open(&[])?;
+            let arte: Entry = serde_json::from_value(json!({"action":"battle/artes/test","rules":{}}))?;
+            let action: action::Definition = serde_json::from_value(json!({"execution":{
+                "kind":"technique",
+                "track":{"duration":10,"recovery":2,"events":[]},
+                "variants":{"battle/profiles/caster":{"duration":10,"recovery":2,"events":[],
+                    "presentation":[[0,{"skill_effect":{"member":1}}]]}}
+            }}))?;
+            let caster = ProfileKey::new("battle/profiles/caster")?;
+            let fighter = ProfileKey::new("battle/profiles/fighter")?;
+            arte.validate_skill(&library, &action, Some(&fighter))?;
+        } => [arte.validate_skill(&library, &action, Some(&caster)).is_err()];
+
+        elemental_base_drives_menu_membership_and_checks_the_final_pair {
+            let base = Key::new("battle/artes/thrust")?;
+            let variant = Key::new("battle/artes/ice-thrust")?;
+            crate::check::install! { fixture, "base";
+                "battle/artes/thrust/action.jsonc" => json {"execution":{"kind":"martial","duration":30,"recovery":10,"events":[]}};
+                base.entry_path() => json {"action":base,"rules":{"tp_cost":4,"capabilities":{"family":"basic"}}};
+            }
+            let linked = json!({
+                "action":base, "rules":{"tp_cost":7,"element":"ice","capabilities":{"family":"arcane"}},
+                "menu":{"elemental_base":base}
+            });
+            fixture.publish("base", &variant.entry_path(), linked.clone());
+            let copy = Key::new("battle/artes/other-ice-thrust")?;
+            fixture.publish("base", &copy.entry_path(), linked.clone());
+            let library = fixture.open(&[])?;
+            let profile = ProfileKey::new("battle/profiles/fighter")?;
+            validate_profile_skills(&library, &profile, [&base, &variant])?;
+            validate_profile_skills(&library, &profile, [&base, &copy])?;
+            assert!(validate_profile_skills(&library, &profile, [&variant]).is_err());
+            let error =
+                validate_profile_skills(&library, &profile, [&base, &variant, &copy]).unwrap_err();
+            for key in [&base, &variant, &copy] {
+                assert!(error.to_string().contains(key.as_str()), "{error}");
+            }
+            let prepared = load_namespace(&library)?;
+            assert!(!prepared.menu[&base].elemental);
+            assert!(prepared.menu[&variant].elemental);
+            let path=variant.entry_path();
+            let edit=|(field,value)| fixture.admit("mod",&path,crate::check::changed(&linked,field,value));
+            crate::check::cases!{edit;
+                ("/menu/elemental_uses",json!(999)) => ok;
+                ("/menu/elemental_uses",json!(1000)) => [r#"$["menu"]["elemental_uses"]"#];
+            }
+            for capabilities in [
+                json!({"requires_overlimit":true}),
+                json!({"hp_below_percent":30}),
+                json!({"summon":true}),
+                json!({"target":"ally"}),
+                json!({"revives":true}),
+                json!({"offensive":true}),
+                json!({"aerial":true}),
+            ] {
+                crate::library::tests::expect_failure(edit(("/rules/capabilities",capabilities)),
+                    &[&path,r#"$["menu"]["elemental_base"]"#]);
+            }
         }
-        let prepared = load_namespace(&library)?;
-        assert!(!prepared.menu[&base].elemental);
-        assert!(prepared.menu[&variant].elemental);
-        let mut threshold = linked.clone();
-        threshold["menu"]["elemental_uses"] = json!(999);
-        fixture.publish("mod", &variant.entry_path(), threshold.clone());
-        fixture.open(&["mod"])?;
-        threshold["menu"]["elemental_uses"] = json!(1000);
-        fixture.publish("mod", &variant.entry_path(), threshold);
-        let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-        assert!(error.contains(r#"$["menu"]["elemental_uses"]"#), "{error}");
-        for capabilities in [
-            json!({"requires_overlimit":true}),
-            json!({"hp_below_percent":30}),
-            json!({"summon":true}),
-            json!({"target":"ally"}),
-            json!({"revives":true}),
-            json!({"offensive":true}),
-            json!({"aerial":true}),
-        ] {
-            let mut edited = linked.clone();
-            edited["rules"]["capabilities"] = capabilities;
-            fixture.publish("mod", &variant.entry_path(), edited);
-            let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
-            assert!(
-                error.contains(&variant.entry_path())
-                    && error.contains(r#"$["menu"]["elemental_base"]"#),
-                "{error}"
-            );
-        }
-        Ok(())
     }
 }

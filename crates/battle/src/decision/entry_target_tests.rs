@@ -13,17 +13,6 @@ fn actor(side: Side, x: f32) -> crate::Actor {
     actor
 }
 
-fn choices(strategies: &[TargetPolicy]) -> Vec<EntryChoice> {
-    strategies
-        .iter()
-        .enumerate()
-        .map(|(index, &strategy)| EntryChoice {
-            actor: ActorId(index as u8),
-            strategy,
-        })
-        .collect()
-}
-
 #[test]
 fn followers_observe_the_leaders_actual_target() -> Result<()> {
     let actors = vec![
@@ -32,20 +21,12 @@ fn followers_observe_the_leaders_actual_target() -> Result<()> {
         actor(Side::Enemy, 100.),
         actor(Side::Enemy, 300.),
     ];
-    let prepared = PreparedBattle::new(
-        (actors)
-            .into_iter()
-            .map(|actor| (actor, Default::default()))
-            .collect(),
-        Default::default(),
-        42,
-    )?
-    .with_entry_choices(choices(&[
+    let prepared = crate::tests::prepare_actors(actors, 42).with_entry_choices(&[
         TargetPolicy::Farthest,
         TargetPolicy::Leader,
         TargetPolicy::Nearest,
         TargetPolicy::Nearest,
-    ]))?;
+    ])?;
     assert_eq!(prepared.targets[..2], [ActorId(2), ActorId(2)]);
     assert_eq!(prepared.initial_actors()[0].facing_direction, [1., 0., 0.]);
     assert_eq!(prepared.initial_actors()[1].facing_direction, [-1., 0., 0.]);
@@ -64,7 +45,7 @@ fn enemy_faces_the_party_member_selected_by_its_opening_action() -> Result<()> {
     action.target_policy = Some(TargetPolicy::Farthest);
     prepared.resources.actor_setup[2].enemy_decision =
         Some(crate::tests::enemy_decision(vec![action]));
-    let prepared = prepared.with_entry_choices(choices(&[TargetPolicy::Nearest; 3]))?;
+    let prepared = prepared.with_entry_choices(&[TargetPolicy::Nearest; 3])?;
     assert_eq!(prepared.targets[2], ActorId(0));
     let battle = prepared.with_entry().finish()?;
     assert_eq!(battle.target(ActorId(2)), Some(ActorId(1)));
@@ -79,23 +60,16 @@ fn entry_spread_uses_distinct_opponents() -> Result<()> {
         .enumerate()
         .map(|(index, x)| actor(if index < 3 { Side::Party } else { Side::Enemy }, x))
         .collect();
-    let mut prepared = PreparedBattle::new(
-        (actors)
-            .into_iter()
-            .map(|actor| (actor, Default::default()))
-            .collect(),
-        Default::default(),
-        42,
-    )?;
+    let mut prepared = crate::tests::prepare_actors(actors, 42);
     prepared.targets = [4, 4, 4, 0, 0, 0].map(ActorId).to_vec();
-    let prepared = prepared.with_entry_choices(choices(&[
+    let prepared = prepared.with_entry_choices(&[
         TargetPolicy::Nearest,
         TargetPolicy::Spread,
         TargetPolicy::Spread,
         TargetPolicy::Nearest,
         TargetPolicy::Nearest,
         TargetPolicy::Nearest,
-    ]))?;
+    ])?;
     assert_eq!(
         prepared.targets[..3]
             .iter()
@@ -121,7 +95,7 @@ fn entry_rejects_unavailable_targets_and_party_self_targeting() -> Result<()> {
             Default::default(),
             42,
         )?
-        .with_entry_choices(choices(&[party, enemy]))
+        .with_entry_choices(&[party, enemy])
     };
     let prepared = prepare(TargetPolicy::Nearest, TargetPolicy::SelfTarget, true)?;
     assert_eq!(prepared.targets, [ActorId(1), ActorId(1)]);

@@ -1,4 +1,4 @@
-use crate::{Actor, Affinity, DamageKind, distance, state::Random};
+use crate::{Actor, Affinity, DamageKind, HitRule, distance, state::Random};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Control {
@@ -84,28 +84,6 @@ impl Guard {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct GuardRule {
-    pub enabled: bool,
-    /// Retain custom contact audio without the ordinary blocking cue.
-    pub suppress_sound: bool,
-    pub pressure: u8,
-    pub breaks: bool,
-    pub unbreakable: bool,
-}
-
-impl Default for GuardRule {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            suppress_sound: false,
-            pressure: 0,
-            breaks: false,
-            unbreakable: false,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GuardResult {
     #[default]
@@ -117,12 +95,8 @@ pub enum GuardResult {
     Broken,
 }
 
-pub(crate) fn attempt(
-    target: &mut Actor,
-    activity: Activity,
-    affinity: Affinity,
-    roll: impl FnOnce() -> u16,
-) -> bool {
+/// Admission has already excluded absorption and immunity.
+pub(crate) fn attempt(target: &mut Actor, activity: Activity, roll: impl FnOnce() -> u16) -> bool {
     use Activity::{Approaching, Guarding, Idle, Jumping, Taunting};
     use Control::{Auto, Enemy, Manual, SemiAuto};
     let guard = &target.guard;
@@ -141,7 +115,6 @@ pub(crate) fn attempt(
         Enemy => {
             if !ready
                 || guard.auto_disabled
-                || matches!(affinity, Affinity::Absorb | Affinity::Immune)
                 || guard.pressure >= guard.break_pressure
                 || target.airborne() && !guard.allow_airborne
             {
@@ -272,8 +245,7 @@ pub(crate) fn percentage(owner: &Actor, target: &Actor, kind: DamageKind) -> i64
 pub(crate) fn resolve_from(
     owner: &Actor,
     target: &mut Actor,
-    kind: DamageKind,
-    rule: GuardRule,
+    rule: HitRule,
     affinity: Affinity,
     incoming: [f32; 3],
     amount: &mut i64,
@@ -281,18 +253,20 @@ pub(crate) fn resolve_from(
     if matches!(affinity, Affinity::Absorb | Affinity::Immune) || !target.guard.active {
         return GuardResult::None;
     }
+    let kind = rule.kind;
     let guard = &mut target.guard;
     let first = guard.pressure == 0;
     if guard.kind == GuardKind::Normal {
-        if !rule.enabled {
+        if rule.bypass_guard {
             guard.active = false;
             return GuardResult::None;
         }
         // Only the stored pressure wraps to five bits. The limit can exceed 31.
-        guard.pressure = guard.pressure.wrapping_add(u32::from(rule.pressure)) & PRESSURE_MASK;
+        guard.pressure =
+            guard.pressure.wrapping_add(u32::from(rule.guard_pressure)) & PRESSURE_MASK;
         let behind = !target.equipment.damage.rear_guard
             && distance::dot(target.facing_direction, incoming) > 0.75;
-        let broken = !rule.unbreakable
+        let broken = !rule.unbreakable_guard
             && (guard.pressure >= guard.break_pressure
                 || behind
                 || (kind != DamageKind::Magic
@@ -301,7 +275,7 @@ pub(crate) fn resolve_from(
         if broken {
             guard.pressure = guard.break_pressure & PRESSURE_MASK;
         }
-        if broken || rule.breaks {
+        if broken || rule.breaks_guard {
             guard.active = false;
             return GuardResult::Broken;
         }
@@ -319,8 +293,10 @@ mod tests {
     use super::*;
     use crate::{Side, tests::actor};
     use Activity::{Action, Approaching, Casting, Idle, Jumping};
+    use Control::{Auto, Enemy, Manual, SemiAuto};
     use GuardKind::{Normal, Special};
     use GuardResult::{Blocked, Broken};
+    use resonance_content::scenarios;
 
     impl GuardResult {
         pub(crate) const FIRST_BLOCK: Self = Blocked {
@@ -339,29 +315,13 @@ mod tests {
 
     fn slash(
         target: &mut Actor,
-        rule: GuardRule,
-        incoming: [f32; 3],
-        amount: i64,
-    ) -> (GuardResult, i64) {
-        guard_hit(target, rule, incoming, amount, Affinity::Normal)
-    }
-
-    fn guard_hit(
-        target: &mut Actor,
-        rule: GuardRule,
+        rule: HitRule,
         incoming: [f32; 3],
         mut amount: i64,
-        affinity: Affinity,
     ) -> (GuardResult, i64) {
-        let guard = resolve_from(
-            &actor(Side::Party),
-            target,
-            DamageKind::Slash,
-            rule,
-            affinity,
-            incoming,
-            &mut amount,
-        );
+        let owner = actor(Side::Party);
+        let affinity = target.affinity(None);
+        let guard = resolve_from(&owner, target, rule, affinity, incoming, &mut amount);
         (guard, amount)
     }
 
@@ -378,157 +338,118 @@ mod tests {
         actor
     }
 
-    #[test]
-    fn automatic_guard_requires_free_work_and_eligible_controls() {
-        use Control::{Auto, Enemy, Manual, SemiAuto};
-        for (control, activity, kind, allowed) in [
-            (Manual, Idle, Normal, false),
-            (Enemy, Idle, Normal, true),
-            (Enemy, Approaching, Normal, true),
-            (Auto, Idle, Normal, true),
-            (SemiAuto, Idle, Normal, true),
-            (Enemy, Action, Normal, false),
-            (Auto, Casting { held: false }, Normal, false),
-            (Auto, Jumping, Normal, false),
-            (Auto, Idle, Special, false),
-        ] {
+    scenarios! {
+        setup {
             let mut target = defender();
-            target.control = control;
             target.guard.active = false;
+        }
+        automatic_guard_requires_free_work_and_eligible_controls(
+            (control, activity, kind, allowed) in [
+                (Manual, Idle, Normal, false),
+                (Enemy, Idle, Normal, true),
+                (Enemy, Approaching, Normal, true),
+                (Auto, Idle, Normal, true),
+                (SemiAuto, Idle, Normal, true),
+                (Enemy, Action, Normal, false),
+                (Auto, Casting { held: false }, Normal, false),
+                (Auto, Jumping, Normal, false),
+                (Auto, Idle, Special, false),
+            ]
+        ) {
+            target.control = control;
             target.guard.auto_chance = 100;
             target.guard.enemy_chance = 100;
             target.guard.kind = kind;
-            let guarded = attempt(&mut target, activity, Affinity::Normal, || {
+            let guarded = attempt(&mut target, activity, || {
                 assert!(allowed, "ineligible actors must not roll");
                 0
             });
-            assert_eq!(guarded, allowed, "{control:?} {activity:?} {kind:?}");
-            assert_eq!(target.guard.active, allowed);
-        }
-    }
+        } => [guarded => allowed, target.guard.active => allowed];
 
-    #[test]
-    fn enemy_guard_probability_accounts_for_approach_and_recent_hurt() {
-        for (chance, activity, hurt, roll, expected) in [
-            (50, Idle, false, 49, true),
-            (50, Idle, false, 50, false),
-            (10, Approaching, false, 49, true),
-            (10, Approaching, false, 50, false),
-            (10, Idle, true, 29, true),
-            (10, Idle, true, 30, false),
-            (0, Approaching, true, 0, false),
-            (1, Approaching, true, 59, true),
-            (-1, Approaching, true, 0, false),
-        ] {
-            let mut target = defender();
-            target.guard.active = false;
+        enemy_guard_probability_accounts_for_approach_and_recent_hurt(
+            (chance, activity, hurt, roll, expected) in [
+                (50, Idle, false, 49, true),
+                (50, Idle, false, 50, false),
+                (10, Approaching, false, 49, true),
+                (10, Approaching, false, 50, false),
+                (10, Idle, true, 29, true),
+                (10, Idle, true, 30, false),
+                (0, Approaching, true, 0, false),
+                (1, Approaching, true, 59, true),
+                (-1, Approaching, true, 0, false),
+            ]
+        ) {
             target.guard.enemy_chance = chance;
             target.guard.recent_hurt_ticks = u8::from(hurt);
-            assert_eq!(
-                attempt(&mut target, activity, Affinity::Normal, || roll),
-                expected
-            );
-            assert_eq!(target.guard.active, expected);
+            let guarded = attempt(&mut target, activity, || roll);
+        } => [guarded => expected, target.guard.active => expected];
+    }
+
+    scenarios! {
+        setup { let mut target = defender(); }
+        normal_guard_marks_first_contact_then_breaks_at_pressure_limit {
+            let rule = HitRule { guard_pressure: 5, ..Default::default() };
+            let hits = [(GuardResult::FIRST_BLOCK, 10, 5), (Broken, 43, 10)];
+            for (expected, damage, pressure) in hits {
+                assert_eq!(slash(&mut target, rule, [0.; 3], 43), (expected, damage));
+                assert_eq!(target.guard.pressure, pressure);
+            }
+        } => [!target.guard.active];
+
+        behind_test_uses_cached_facing_instead_of_heading_or_movement {
+            target.heading = 0.;
+            target.movement.direction = [0., 0., -1.];
+            target.facing_direction = [1., 0., 0.];
+            let (result, _) = slash(&mut target, HitRule::default(), [1., 0., 0.], 40);
+        } => [result => Broken];
+
+        pressure_wraps_at_five_bits_before_comparing_to_the_limit {
+            target.guard.break_pressure = 32;
+            target.guard.pressure = 31;
+            let rule = HitRule { guard_pressure: 1, ..Default::default() };
+            let hits = [(GuardResult::REPEAT_BLOCK, 0), (GuardResult::FIRST_BLOCK, 1)];
+            for (expected, pressure) in hits {
+                assert_eq!(slash(&mut target, rule, [0.; 3], 100), (expected, 25));
+                assert_eq!(target.guard.pressure, pressure);
+                assert!(target.guard.active);
+            }
         }
-    }
 
-    #[test]
-    fn normal_guard_marks_first_contact_then_breaks_at_pressure_limit() {
-        let mut target = defender();
-        let rule = GuardRule {
-            pressure: 5,
-            ..Default::default()
-        };
-        for (expected, damage, pressure) in [(GuardResult::FIRST_BLOCK, 10, 5), (Broken, 43, 10)] {
-            assert_eq!(slash(&mut target, rule, [0.; 3], 43), (expected, damage));
-            assert_eq!(target.guard.pressure, pressure);
-        }
-        assert!(!target.guard.active);
-    }
-
-    #[test]
-    fn behind_test_uses_cached_facing_instead_of_heading_or_movement() {
-        let mut target = defender();
-        target.heading = 0.;
-        target.movement.direction = [0., 0., -1.];
-        target.facing_direction = [1., 0., 0.];
-        let (result, _) = slash(&mut target, GuardRule::default(), [1., 0., 0.], 40);
-        assert_eq!(result, Broken);
-    }
-
-    #[test]
-    fn pressure_wraps_at_five_bits_before_comparing_to_the_limit() {
-        let mut target = defender();
-        target.guard.break_pressure = 32;
-        target.guard.pressure = 31;
-        let rule = GuardRule {
-            pressure: 1,
-            ..Default::default()
-        };
-        for (expected, pressure) in [
-            (GuardResult::REPEAT_BLOCK, 0),
-            (GuardResult::FIRST_BLOCK, 1),
-        ] {
-            assert_eq!(slash(&mut target, rule, [0.; 3], 100), (expected, 25));
-            assert_eq!(target.guard.pressure, pressure);
-            assert!(target.guard.active);
-        }
-    }
-
-    #[test]
-    fn unbreakable_guard_accumulates_pressure_and_still_allows_forced_break() {
-        let mut target = defender();
-        target.guard.pressure = 29;
-        let mut rule = GuardRule {
-            pressure: 2,
-            unbreakable: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            slash(&mut target, rule, [0.; 3], 40).0,
-            GuardResult::REPEAT_BLOCK
-        );
-        assert_eq!(target.guard.pressure, 31);
-        rule.pressure = 10;
-        let (result, damage) = slash(&mut target, rule, [0., 0., 20.], 40);
-        assert!(matches!(result, Blocked { .. }));
-        assert_eq!(target.guard.pressure, 9);
-        rule.breaks = true;
-        assert_eq!(slash(&mut target, rule, [0.; 3], damage).0, Broken);
-        assert_eq!(target.guard.pressure, 19);
-    }
-
-    #[test]
-    fn special_guard_ignores_pressure_and_break_rules_while_absorb_and_immune_skip_both() {
-        for (affinity, expected, damage) in [
-            (Affinity::Normal, GuardResult::SPECIAL_BLOCK, 8),
-            (Affinity::Absorb, GuardResult::None, 43),
-            (Affinity::Immune, GuardResult::None, 43),
-        ] {
-            let mut target = defender();
-            target.guard.kind = GuardKind::Special;
-            target.guard.pressure = 9;
-            let rule = GuardRule {
-                pressure: 10,
-                breaks: true,
-                ..Default::default()
+        unbreakable_guard_accumulates_pressure_and_still_allows_forced_break {
+            target.guard.pressure = 29;
+            let mut rule = HitRule {
+                guard_pressure: 2, unbreakable_guard: true, ..Default::default()
             };
-            let actual = guard_hit(&mut target, rule, [0., 0., 20.], 43, affinity);
-            assert_eq!(actual, (expected, damage), "{affinity:?}");
+            assert_eq!(slash(&mut target, rule, [0.; 3], 40).0, GuardResult::REPEAT_BLOCK);
+            assert_eq!(target.guard.pressure, 31);
+            rule.guard_pressure = 10;
+            let (result, damage) = slash(&mut target, rule, [0., 0., 20.], 40);
+            assert!(matches!(result, Blocked { .. }));
             assert_eq!(target.guard.pressure, 9);
-            assert!(target.guard.active);
-        }
-    }
+            rule.breaks_guard = true;
+        } => [slash(&mut target, rule, [0.; 3], damage).0 => Broken, target.guard.pressure => 19];
 
-    #[test]
-    fn guard_reduction_is_bounded_and_preparation_accepts_arbitrary_recovery_bonuses() {
-        let mut target = defender();
-        target.guard.reduction = 101;
-        assert_eq!(slash(&mut target, GuardRule::default(), [0.; 3], 43).1, 0);
-        target.guard.recovery_bonus = 11;
-        target.guard.auto_chance = 255;
-        target.guard.enemy_chance = -128;
-        assert!(target.validate().is_ok());
+        special_guard_ignores_pressure_and_break_rules_while_absorb_and_immune_skip_both(
+            (affinity, expected, damage) in [
+                (Affinity::Normal, GuardResult::SPECIAL_BLOCK, 8),
+                (Affinity::Absorb, GuardResult::None, 43),
+                (Affinity::Immune, GuardResult::None, 43),
+            ]
+        ) {
+            target.guard.kind = Special;
+            target.guard.pressure = 9;
+            target.equipment.affinities[0] = affinity;
+            let rule = HitRule { guard_pressure: 10, breaks_guard: true, ..Default::default() };
+            let actual = slash(&mut target, rule, [0., 0., 20.], 43);
+        } => [actual => (expected, damage), target.guard.pressure => 9, target.guard.active];
+
+        guard_reduction_is_bounded_and_preparation_accepts_arbitrary_recovery_bonuses {
+            target.guard.reduction = 101;
+            let (_, damage) = slash(&mut target, HitRule::default(), [0.; 3], 43);
+            target.guard.recovery_bonus = 11;
+            target.guard.auto_chance = 255;
+            target.guard.enemy_chance = -128;
+        } => [damage => 0, target.validate().is_ok()];
     }
 
     #[test]

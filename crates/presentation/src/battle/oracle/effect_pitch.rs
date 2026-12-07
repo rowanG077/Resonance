@@ -1,41 +1,42 @@
 //! Admit authored initial rotations while retaining each instance's later transform.
 use super::{
     Observation, Trace, Witness,
-    compare::{EffectKey as Key, effect_key as key, effect_models, particle_matches},
+    compare::{EffectKey as Key, axes, effect_key as key, equal, near, particle_matches},
+    observation::{
+        Lifetime as Birth, Sample, angle_basis, model_world, row_major, scale as column_scales,
+    },
 };
 use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_content::battle_effect::ValueRange;
+use bevy::math::{DAffine3, DMat3, DVec3};
+use resonance_content::battle_effect::{ParticleBirth, ParticleGeometry, ValueRange};
+use resonance_content::requirements;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) type Rotations = BTreeMap<Key, Rotation>;
+type Rotations = BTreeMap<Key, Rotation>;
+
+pub(super) struct Validated {
+    pub attached: [BTreeMap<Key, u64>; 2],
+    pub rotations: [Rotations; 2],
+}
 
 #[derive(Default)]
 pub(super) struct Rotation {
     initial: [f64; 3],
     offset: [f64; 3],
     ordinal: u64,
-    motion: Option<Motion>,
-    spin: Option<Spin>,
-    relative: Option<Relative>,
+    relative: Option<DMat3>,
     scaled_pitch: bool,
+    frames: BTreeMap<usize, Correction>,
 }
 
-struct Relative {
-    basis: [[f64; 3]; 3],
-    frames: BTreeMap<usize, u64>,
-}
-
-struct Spin {
-    first: [f64; 3],
-    velocity: [f64; 3],
-    frames: BTreeMap<usize, (u64, [f64; 3])>,
-}
-
-struct Motion {
-    vertical_velocity: f64,
-    frames: BTreeMap<usize, u64>,
+/// A particle can both spin and move vertically. The two projections must
+/// always use one witnessed age, even when a combat pause repeats a sample.
+struct Correction {
+    age: u64,
+    spin: Option<[f64; 3]>,
+    rise: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -97,17 +98,17 @@ enum Rule {
     Choices,
 }
 
-pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Rotations; 2]> {
+pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Validated> {
+    let tracks = [Models::record(source)?, Models::record(native)?];
+    let attached = [tracks[0].attached()?, tracks[1].attached()?];
     let descriptors: Vec<Pitch> = source.setup.list("effect_random_pitch")?;
     let mut result = [BTreeMap::new(), BTreeMap::new()];
     for pitch in descriptors {
         let words = &pitch.template.modifier_words;
-        ensure!(
-            pitch.template.binds(&pitch.bank, pitch.member)
-                && pitch.heading.is_finite()
-                && pitch.first_step.is_finite()
-                && matches!(words.as_slice(), [11, 0x58, _, 0, u16::MAX]),
-            "random pitch lacks an independently bound scalar modifier"
+        requirements!("random pitch lacks an independently bound scalar modifier" =>
+            pitch.template.binds(&pitch.bank, pitch.member), pitch.heading.is_finite(),
+            pitch.first_step.is_finite(),
+            matches!(words.as_slice(), [11, 0x58, _, 0, u16::MAX])
         );
         let extent = (i32::from(words[2] as i16).abs() - 1) as f64 * 0.1;
         ensure!(
@@ -116,29 +117,18 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Rotations; 2]>
         );
         let id = (pitch.owner, pitch.bank, pitch.member, pitch.ordinal);
         for (side, trace) in [source, native].into_iter().enumerate() {
-            let start = trace.start_tick()?;
-            let (frame, model) = trace
-                .frames
-                .iter()
-                .find_map(|frame| {
-                    frame["effect_models"].as_array()?.iter().find_map(|model| {
-                        (key(model).ok().as_ref() == Some(&id)).then_some((frame, model))
-                    })
-                })
+            let birth = tracks[side]
+                .observed
+                .get(&id)
                 .context("random-pitch model was not observed")?;
-            ensure!(
-                frame["combat_tick"]
-                    .as_u64()
-                    .and_then(|clock| clock.checked_sub(start))
-                    == Some(pitch.birth_clock)
-                    && program_started(trace, &id, pitch.template.program, pitch.birth_clock),
-                "random-pitch birth clock or program differs"
+            let model = birth.model();
+            requirements!("random-pitch birth clock or program differs" =>
+                birth.clock() == pitch.birth_clock,
+                program_started(trace, &id, pitch.template.program, pitch.birth_clock)
             );
-            let world = world(model)?;
+            let up = world(model)?.matrix3.y_axis;
             let (sine, cosine) = pitch.heading.to_radians().sin_cos();
-            let observed = (sine * world[1] + cosine * world[9])
-                .atan2(world[5])
-                .to_degrees();
+            let observed = (sine * up.x + cosine * up.z).atan2(up.y).to_degrees();
             let initial = (observed - pitch.first_step + 180.).rem_euclid(360.) - 180.;
             ensure!(
                 initial.abs() <= extent + 0.001
@@ -157,46 +147,40 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Rotations; 2]>
         }
     }
     for rule in [Rule::Yaw, Rule::Choices] {
-        validate_births(source, native, &mut result, rule)?;
+        validate_births(&tracks, &mut result, rule)?;
     }
-    validate_relative(source, native, &mut result)?;
-    match_detached_lifetimes(source, native, &mut result)?;
-    Ok(result)
+    validate_relative(&tracks, &mut result)?;
+    match_detached_lifetimes(&tracks, &mut result)?;
+    Ok(Validated {
+        attached,
+        rotations: result,
+    })
 }
 
 /// Allocation order is not visible identity. Reuse the admitted-birth lifetime
 /// matcher without removing any transform for unqualified detached models.
 /// A failed family remains untouched so the ordinary frame comparison reports
 /// its geometry, missing instance or retirement difference.
-fn match_detached_lifetimes(
-    source: &Trace,
-    native: &Trace,
-    result: &mut [Rotations; 2],
-) -> Result<()> {
-    let mut families = BTreeSet::new();
-    for trace in [source, native] {
-        for frame in &trace.frames {
-            for model in effect_models(frame)? {
-                if model.get("attachment").is_some_and(Value::is_null) {
-                    let id = key(model)?;
-                    families.insert((id.0, id.1, id.2));
-                }
-            }
-        }
-    }
-    let families: Vec<_> = families.into_iter().collect();
-    let observed = [births(source, &families)?, births(native, &families)?];
+fn match_detached_lifetimes(tracks: &[Models; 2], result: &mut [Rotations; 2]) -> Result<()> {
+    let detached = |model: &Value| model.get("attachment").is_some_and(Value::is_null);
+    let families: BTreeSet<_> = tracks
+        .iter()
+        .flat_map(|run| &run.observed)
+        .filter(|(_, birth)| birth.samples.iter().any(|sample| detached(sample.row)))
+        .map(|(id, _)| family(id))
+        .collect();
+    let observed = select_families(tracks, &families)?;
     let unchanged = |ordinal| Rotation {
         ordinal,
         ..Rotation::default()
     };
-    for family in families {
+    for group in families {
         let eligible = |side: usize| {
             observed[side]
                 .iter()
                 .filter(|(id, birth)| {
-                    (id.0, id.1.as_str(), id.2) == (family.0, family.1.as_str(), family.2)
-                        && birth.model().get("attachment").is_some_and(Value::is_null)
+                    family(id) == group
+                        && detached(birth.model())
                         && !result[side].contains_key(*id)
                 })
                 .collect::<Vec<_>>()
@@ -243,9 +227,7 @@ struct Choices {
     vertical_velocity: Option<ValueRange>,
     model: ValueRange,
     lifetime: Option<u64>,
-    // Old normalized traces retained matrices but omitted these deterministic
-    // fields. This declaration is allowed only for an unchanging authored
-    // orientation and model slot; the observed matrix still proves its basis.
+    // A fixed binding proves the same slot and orientation for every sample.
     static_binding: Option<StaticBinding>,
     angular_velocity: Option<[f64; 3]>,
 }
@@ -261,55 +243,51 @@ impl Choices {
     fn validate(&self, template: &Template) -> Result<()> {
         self.model.validate()?;
         if let Some(binding) = &self.static_binding {
-            ensure!(
-                self.angles.iter().all(Option::is_none)
-                    && self.model.min == self.model.max
-                    && f64::from(self.model.min) == binding.model as f64
-                    && binding.angles.iter().all(|angle| angle.is_finite()),
-                "authored static binding contains a random field"
+            requirements!("authored static binding contains a random field" =>
+                self.angles.iter().all(Option::is_none), self.model.min == self.model.max,
+                f64::from(self.model.min) == binding.model as f64,
+                binding.angles.iter().all(|angle| angle.is_finite())
             );
         }
-        ensure!(
-            self.model.draw.is_none() && !self.model.reverse,
-            "shared or reversed model choices are unsupported"
-        );
-        ensure!(
-            self.heading.is_finite()
-                && self
+        requirements! {
+            "shared or reversed model choices are unsupported" =>
+                self.model.draw.is_none(), !self.model.reverse;
+            "unsupported random model birth" =>
+                self.heading.is_finite(),
+                self
                     .first_step
                     .iter()
                     .chain(&self.first_offset)
-                    .all(|x| x.is_finite())
-                && self.offsets[1].is_none()
-                && (self.origin.is_some() || self.offsets.iter().all(Option::is_none))
-                && (self.angles[1].is_none()
+                    .all(|x| x.is_finite()),
+                self.offsets[1].is_none(),
+                (self.origin.is_some() || self.offsets.iter().all(Option::is_none)),
+                (self.angles[1].is_none()
                     || self.first_step[2] == 0.
-                    || self.angular_velocity.is_some())
-                && self
+                    || self.angular_velocity.is_some()),
+                self
                     .angular_velocity
-                    .is_none_or(|velocity| velocity.iter().all(|v| v.is_finite()))
-                && self.lifetime.is_none_or(|lifetime| lifetime > 0),
-            "unsupported random model birth"
-        );
-        // A draw can write its target directly or through the temporary
-        // register. Keep those encodings together as one mandatory choice.
-        let mut modifiers = Vec::new();
+                    .is_none_or(|velocity| velocity.iter().all(|v| v.is_finite())),
+                self.lifetime.is_none_or(|lifetime| lifetime > 0);
+        }
+        // A scalar may write its target directly or through the temporary
+        // register. Compare decoded writes, once per authored field, so the
+        // validation does not depend on instruction order or encoding.
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Write {
+            Draw(u16, u16),
+            Add(u16, u32),
+            Mesh,
+        }
+        use Write::*;
+        let mut modifiers = BTreeSet::new();
         let mut scalar = |target, range: ValueRange, max| -> Result<()> {
             range.validate()?;
             let limit = (f64::from(range.max) * 10.).round() + 1.;
-            ensure!(
-                range.draw.is_none()
-                    && !range.reverse
-                    && range.min == -range.max
-                    && range.step == 0.1
-                    && (2. ..=max).contains(&limit),
-                "unsupported scalar birth choice at {target:#x}"
+            requirements!("unsupported scalar birth choice at {target:#x}" =>
+                range.draw.is_none(), !range.reverse, range.min == -range.max, range.step == 0.1,
+                (2. ..=max).contains(&limit)
             );
-            let divisor = limit as u16;
-            modifiers.push(vec![
-                vec![11, target, divisor, 0],
-                vec![11, 0x7ff8, divisor, 0, 8, target, 0, 0, 0x7ff8, 0],
-            ]);
+            modifiers.insert(Draw(target, limit as u16));
             Ok(())
         };
         for (base, ranges, max) in [(0x34, &self.offsets, 1800.), (0x58, &self.angles, 3600.)] {
@@ -320,9 +298,8 @@ impl Choices {
             }
         }
         if let Some(range) = self.vertical_velocity {
-            ensure!(
-                self.origin.is_some() && self.offsets.iter().all(Option::is_none),
-                "unsupported vertical birth velocity"
+            requirements!("unsupported vertical birth velocity" =>
+                self.origin.is_some(), self.offsets.iter().all(Option::is_none)
             );
             scalar(0x44, range, 1800.)?;
         }
@@ -334,51 +311,21 @@ impl Choices {
         {
             ensure!(addition.is_finite(), "invalid fixed angle addition");
             if addition != 0. {
-                let bits = addition.to_bits();
-                let target = 0x58 + axis as u16 * 4;
-                modifiers.push(vec![vec![
-                    8,
-                    target,
-                    (bits >> 16) as u16,
-                    bits as u16,
-                    0,
-                    0,
-                ]]);
+                modifiers.insert(Add(0x58 + axis as u16 * 4, addition.to_bits()));
             }
         }
         let model = self.model;
-        ensure!(
-            model.min >= 0.
-                && model.max <= 255.
-                && model.min.fract() == 0.
-                && model.max.fract() == 0.
-                && (model.min == model.max || model.step == 1.),
-            "invalid model choices"
+        requirements!("invalid model choices" =>
+            model.min >= 0., model.max <= 255., model.min.fract() == 0., model.max.fract() == 0.,
+            (model.min == model.max || model.step == 1.)
         );
         let mut words = template.modifier_words.as_slice();
         let first = model.min as u16;
-        if model.min != model.max {
-            let count = (model.max - model.min) as u16 + 1;
-            let mut assignments = vec![
-                vec![2, 0x7ffc, count, 0, 12, 0xd4, 0x7ffc, 0],
-                vec![
-                    2, 0x7ffc, count, 0, 3, 0x7ffc, first, 0, 10, 0xd4, 0x7ffc, 0,
-                ],
-            ];
-            if first == 0 {
-                assignments.push(vec![2, 0x7ffc, count, 0, 10, 0xd4, 0x7ffc, 0]);
-            }
-            modifiers.push(assignments);
-        } else {
-            let assignment = vec![0, 0x7ffc, first, 0, 10, 0xd4, 0x7ffc, 0];
-            if words
-                .windows(assignment.len())
-                .any(|block| block == assignment)
-            {
-                modifiers.push(vec![assignment]);
-            }
+        let count = (model.max - model.min) as u16 + 1;
+        let fixed = [0, 0x7ffc, first, 0, 10, 0xd4, 0x7ffc, 0];
+        if count > 1 || words.windows(fixed.len()).any(|block| block == fixed) {
+            modifiers.insert(Mesh);
         }
-        // Independent draw blocks may be reordered, never omitted or reused.
         while words != [u16::MAX] {
             if let Some(mut remaining) = words.strip_prefix(&[11, 0x7ff8, 1, 0]) {
                 // A draw modulo one only allows zero additions to known vector fields.
@@ -394,17 +341,32 @@ impl Choices {
                 words = remaining;
                 continue;
             }
-            let (index, rest) = modifiers
-                .iter()
-                .enumerate()
-                .find_map(|(i, variants)| {
-                    let rest = variants
-                        .iter()
-                        .find_map(|block| words.strip_prefix(block.as_slice()))?;
-                    Some((i, rest))
-                })
-                .context("birth choices differ from the independently bound modifier")?;
-            modifiers.remove(index);
+            let (write, rest) = match words {
+                [11, 0x7ff8, n, 0, 8, target, 0, 0, 0x7ff8, 0, rest @ ..]
+                | [11, target, n, 0, rest @ ..] => (Draw(*target, *n), rest),
+                [8, target, hi, lo, 0, 0, rest @ ..] => {
+                    (Add(*target, u32::from(*hi) << 16 | u32::from(*lo)), rest)
+                }
+                _ => {
+                    let next = if count == 1 {
+                        words.strip_prefix(&fixed)
+                    } else {
+                        // Relative model draws may add the authored base before assignment.
+                        words.strip_prefix(&[2, 0x7ffc, count, 0]).and_then(|next| {
+                            let relative = next
+                                .strip_prefix(&[3, 0x7ffc, first, 0])
+                                .or_else(|| (first == 0).then_some(next));
+                            next.strip_prefix(&[12, 0xd4, 0x7ffc, 0])
+                                .or_else(|| relative?.strip_prefix(&[10, 0xd4, 0x7ffc, 0]))
+                        })
+                    };
+                    (Mesh, next.context("unsupported birth modifier")?)
+                }
+            };
+            ensure!(
+                modifiers.remove(&write),
+                "birth choices differ from the independently bound modifier"
+            );
             words = rest;
         }
         ensure!(
@@ -418,48 +380,41 @@ impl Choices {
 /// Both recipe families must identify every observed instance by family,
 /// parent program and birth clock. Yaw has a unique canonical first frame.
 /// Other simultaneous births can require a complete lifetime assignment.
-fn validate_births(
-    source: &Trace,
-    native: &Trace,
-    result: &mut [Rotations; 2],
-    rule: Rule,
-) -> Result<()> {
+fn validate_births(tracks: &[Models; 2], result: &mut [Rotations; 2], rule: Rule) -> Result<()> {
+    let [source, native] = tracks.each_ref().map(|run| run.trace);
     let field = match rule {
         Rule::Yaw => "effect_random_yaw",
         Rule::Choices => "effect_random_births",
     };
     let descriptors: Vec<Descriptor> = source.setup.list(field)?;
-    let families: Vec<_> = descriptors
+    let families = descriptors
         .iter()
-        .map(|d| (d.owner, d.bank.clone(), d.member))
+        .map(|d| (d.owner, d.bank.as_str(), d.member))
         .collect();
-    let observed = [births(source, &families)?, births(native, &families)?];
-    ensure!(
+    let observed = select_families(tracks, &families)?;
+    requirements!("{field} descriptors do not cover every instance" =>
         observed
             .iter()
-            .all(|births| births.len() == descriptors.len()),
-        "{field} descriptors do not cover every instance"
+            .all(|births| births.len() == descriptors.len())
     );
     let mut bindings = Vec::new();
     for d in descriptors {
         let id = (d.owner, d.bank, d.member, d.ordinal);
-        ensure!(
-            d.template.binds(&id.1, d.member)
-                && d.program_clock <= d.birth_clock
-                && [source, native].into_iter().all(|trace| program_started(
-                    trace,
-                    &id,
-                    d.template.program,
-                    d.program_clock
-                )),
-            "{field} parent program or binding differs for {id:?}"
+        requirements!("{field} parent program or binding differs for {id:?}" =>
+            d.template.binds(&id.1, d.member), d.program_clock <= d.birth_clock,
+            [source, native].into_iter().all(|trace| program_started(
+                trace,
+                &id,
+                d.template.program,
+                d.program_clock
+            ))
         );
         let birth = observed[0]
             .get(&id)
             .context("source birth ordinal differs")?;
-        ensure!(birth.clock == d.birth_clock, "source birth clock differs");
+        ensure!(birth.clock() == d.birth_clock, "source birth clock differs");
         let matches = observed[1].iter().filter(|(other, sample)| {
-            other.0 == id.0 && other.1 == id.1 && other.2 == id.2 && sample.clock == birth.clock
+            family(other) == family(&id) && sample.clock() == birth.clock()
         });
         let rotation = match rule {
             Rule::Yaw => {
@@ -468,12 +423,11 @@ fn validate_births(
                 if let Some(slot) = yaw.fixed_model {
                     ensure!(slot <= 255, "invalid fixed yaw model slot");
                     words.extend([0, 0x7ffc, slot as u16, 0, 10, 0xd4, 0x7ffc, 0]);
-                    yaw_model_binding(birth, slot, true)?;
+                    fixed_mesh(birth, slot)?;
                 }
                 words.push(u16::MAX);
-                ensure!(
-                    yaw.first_step.is_finite() && d.template.modifier_words == words,
-                    "random yaw lacks an independently bound scalar modifier"
+                requirements!("random yaw lacks an independently bound scalar modifier" =>
+                    yaw.first_step.is_finite(), d.template.modifier_words == words
                 );
                 let rotation = yaw_rotation(birth.model(), yaw, id.3)?;
                 let mut expected = birth.model().clone();
@@ -483,21 +437,21 @@ fn validate_births(
                     if result[1].contains_key(other)
                         || yaw
                             .fixed_model
-                            .is_some_and(|slot| yaw_model_binding(sample, slot, false).is_err())
+                            .is_some_and(|slot| fixed_mesh(sample, slot).is_err())
                     {
                         continue;
                     }
                     let native = yaw_rotation(sample.model(), yaw, id.3)?;
                     let mut model = sample.model().clone();
                     apply(&mut model, &native, 0)?;
-                    if super::compare::equal(&expected, &model, "random-yaw birth").is_ok() {
+                    if equal(&expected, &model, "random-yaw birth").is_ok() {
                         candidates.push((other.clone(), native));
                     }
                 }
                 ensure!(
                     candidates.len() == 1,
                     "random-yaw birth {id:?} clock={} has {} native matches",
-                    birth.clock,
+                    birth.clock(),
                     candidates.len()
                 );
                 result[1].extend(candidates);
@@ -506,10 +460,10 @@ fn validate_births(
             Rule::Choices => {
                 let choice = &Choices::deserialize(&d.modifier)?;
                 choice.validate(&d.template)?;
-                let rotation = choice_rotation(birth, choice, id.3, true)?;
+                let rotation = choice_rotation(birth, choice, id.3)?;
                 let mut candidates: Vec<_> = matches
                     .filter_map(|(other, sample)| {
-                        choice_rotation(sample, choice, id.3, false)
+                        choice_rotation(sample, choice, id.3)
                             .ok()
                             .map(|native| (other.clone(), native))
                     })
@@ -553,19 +507,15 @@ struct RelativeTemplate {
     program: u64,
 }
 
-fn validate_relative(source: &Trace, native: &Trace, result: &mut [Rotations; 2]) -> Result<()> {
+fn validate_relative(tracks: &[Models; 2], result: &mut [Rotations; 2]) -> Result<()> {
+    let [source, native] = tracks.each_ref().map(|run| run.trace);
     let templates: Vec<RelativeTemplate> = source.setup.list("effect_relative_rotations")?;
     for template in templates {
-        let metadata = super::content_evidence::effect_value(
-            template.metadata.registered_effect(&source.setup)?,
-        )?;
+        let metadata = template.metadata.registered_effect(&source.setup)?;
         let bank = template.metadata.source_digest()?;
         ensure!(digest(bank), "invalid relative rotation bank");
-        let declaration = &metadata["actors"][template.member as usize];
-        let slot = declaration["binding"].uint("slot")?;
-        let particle: resonance_content::battle_effect::ParticleTemplate =
-            serde_json::from_value(declaration["template"].clone())?;
-        let resonance_content::battle_effect::ParticleGeometry::Size {
+        let (particle, slot) = super::content_evidence::static_model(&metadata, template.member)?;
+        let ParticleGeometry::Size {
             value: scale,
             velocity,
             acceleration,
@@ -574,48 +524,33 @@ fn validate_relative(source: &Trace, native: &Trace, result: &mut [Rotations; 2]
             anyhow::bail!("relative rotation requires size geometry");
         };
         let scale = (*scale).map(f64::from);
-        let program = metadata["programs"][template.program as usize]
-            .as_array()
+        let program = metadata
+            .programs
+            .get(template.program as usize)
             .context("missing relative rotation program")?;
-        let [emission] = program.as_slice() else {
-            anyhow::bail!("relative rotation has additional operations");
-        };
-        let birth = &emission["operation"]["birth"];
-        ensure!(
-            declaration["kind"] == "model_particle"
-                && declaration["binding"]["animation"].is_null()
-                && !metadata["art"]["models"][slot.to_string()].is_null()
-                && particle.follow_origin
-                && !particle.follow_orientation
-                && scale.iter().all(|value| value.is_finite() && *value > 0.)
-                && *velocity == [0.; 3]
-                && *acceleration == [0.; 3]
-                && emission["at"] == 0
-                && emission["operation"]["kind"] == "spawn"
-                && emission["operation"]["particle"] == template.member
-                && birth.as_object().is_some_and(|fields| fields.len() == 2)
-                && birth["random_draws"] == 3,
-            "unsupported relative rotation recipe"
+        let (member, birth) = super::content_evidence::single_birth(program)
+            .context("relative rotation needs one initial spawn")?;
+        requirements!("unsupported relative rotation recipe" =>
+            u64::from(member) == template.member,
+            metadata.art.as_ref().is_some_and(|art|art.models.contains_key(&slot)),
+            particle.follow_origin, !particle.follow_orientation,
+            scale.iter().all(|value| value.is_finite() && *value > 0.),
+            *velocity == [0.; 3],
+            *acceleration == [0.; 3],
+            *birth == ParticleBirth {random_draws:3, angles:birth.angles,..Default::default()}
         );
-        for axis in 0..3 {
-            let range = &birth["angles"][axis];
-            let min = range.number("min")?;
-            let max = range.number("max")?;
-            ensure!(
-                min <= -179.9
-                    && max >= 179.9
-                    && min >= -360.
-                    && max <= 360.
-                    && range["draw"] == axis,
-                "birth does not independently randomize every rotation axis"
+        for (axis, range) in birth.angles.iter().enumerate() {
+            let range = range.context("missing birth rotation")?;
+            let [min, max] = [range.min, range.max].map(f64::from);
+            requirements!("birth does not independently randomize every rotation axis" =>
+                min <= -179.9, max >= 179.9, min >= -360., max <= 360., range.draw == Some(axis as _)
             );
         }
+        let slot = u64::from(slot);
         let owner = source.setup.uint("owner")?;
-        let families = [(owner, bank.to_owned(), template.member)];
-        let observed = [births(source, &families)?, births(native, &families)?];
-        ensure!(
-            !observed[0].is_empty() && observed[0].len() == observed[1].len(),
-            "relative model instance count differs"
+        let observed = select_families(tracks, &BTreeSet::from([(owner, bank, template.member)]))?;
+        requirements!("relative model instance count differs" =>
+            !observed[0].is_empty(), observed[0].len() == observed[1].len()
         );
         let mut used = BTreeSet::new();
         for (id, birth) in &observed[0] {
@@ -623,11 +558,10 @@ fn validate_relative(source: &Trace, native: &Trace, result: &mut [Rotations; 2]
                 .iter()
                 .filter(|(other, candidate)| {
                     !used.contains(*other)
-                        && candidate.clock == birth.clock
+                        && candidate.clock() == birth.clock()
                         && candidate.model()["attachment"] == birth.model()["attachment"]
                 })
-                .only()
-                .context("relative model lacks a unique projectile binding")?;
+                .witness("relative model lacks a unique projectile binding")?;
             let mut rotations = [
                 relative_rotation(source, id, birth, template.program, slot, scale)?,
                 relative_rotation(
@@ -642,12 +576,11 @@ fn validate_relative(source: &Trace, native: &Trace, result: &mut [Rotations; 2]
             rotations[1].ordinal = id.3;
             same_history([birth, native_birth], [&rotations[0], &rotations[1]])?;
             let [source_rotation, native_rotation] = rotations;
-            ensure!(
-                result[0].insert(id.clone(), source_rotation).is_none()
-                    && result[1]
-                        .insert(native_id.clone(), native_rotation)
-                        .is_none(),
-                "relative rotation already normalized"
+            requirements!("relative rotation already normalized" =>
+                result[0].insert(id.clone(), source_rotation).is_none(),
+                result[1]
+                    .insert(native_id.clone(), native_rotation)
+                    .is_none()
             );
             used.insert(native_id.clone());
         }
@@ -663,74 +596,51 @@ fn relative_rotation(
     slot: u64,
     scale: [f64; 3],
 ) -> Result<Rotation> {
-    ensure!(
-        birth.model()["attachment"]["kind"] == "projectile"
-            && program_started(trace, id, program, birth.clock),
-        "relative rotation is not bound to its projectile program"
+    requirements!("relative rotation is not bound to its projectile program" =>
+        birth.model()["attachment"]["kind"] == "projectile",
+        program_started(trace, id, program, birth.clock())
     );
-    let mut relative = Relative {
-        basis: rotation_basis(birth.model(), scale)?,
-        frames: BTreeMap::new(),
-    };
-    let mut particle_id = None;
-    for (offset, sample) in birth.samples.iter().enumerate() {
-        let model = sample.model;
-        rotation_basis(model, scale)?;
-        ensure!(
-            model["attachment"] == birth.model()["attachment"]
-                && model["model"]["clip"].is_null()
-                && model["model"]["frame"].is_null(),
-            "relative model binding changed"
-        );
-        let particle = sample
-            .particle()
-            .context("relative model particle is ambiguous")?;
-        let age = particle.uint("age")?;
-        let actual_id = particle.uint("id")?;
-        ensure!(
-            particle["initialized"] == true
-                && age == (offset + 1) as u64
-                && particle_id.is_none_or(|id| id == actual_id)
-                && particle
-                    .get("model_slot")
-                    .is_none_or(|observed| observed.as_u64() == Some(slot)),
-            "relative model age, identity or fixed mesh differs"
-        );
-        particle_id = Some(actual_id);
-        relative.frames.insert(birth.first_frame + offset, age);
-    }
-    Ok(Rotation {
+    fixed_mesh(birth, slot)?;
+    let mut rotation = Rotation {
         ordinal: id.3,
-        relative: Some(relative),
-        ..Rotation::default()
-    })
+        relative: Some(rotation_basis(birth.model(), scale)?),
+        ..Default::default()
+    };
+    for (offset, sample) in birth.samples.iter().enumerate() {
+        let model = sample.row;
+        rotation_basis(model, scale)?;
+        requirements!("relative model binding changed" =>
+            model["attachment"] == birth.model()["attachment"], model["model"]["clip"].is_null(),
+            model["model"]["frame"].is_null()
+        );
+        rotation.frames.insert(
+            birth.first_frame + offset,
+            Correction {
+                age: offset as u64 + 1,
+                spin: None,
+                rise: None,
+            },
+        );
+    }
+    Ok(rotation)
 }
 
-fn rotation_basis(model: &Value, scale: [f64; 3]) -> Result<[[f64; 3]; 3]> {
-    let world = world(model)?;
-    let basis: [[f64; 3]; 3] = std::array::from_fn(|row| {
-        std::array::from_fn(|column| world[row * 4 + column] / scale[column])
-    });
-    for first in 0..3 {
-        for second in 0..3 {
-            let dot: f64 = (0..3)
-                .map(|row| basis[row][first] * basis[row][second])
-                .sum();
-            super::compare::equal(
-                &Value::from(dot),
-                &Value::from(if first == second { 1. } else { 0. }),
-                "relative model positive scale and orthogonality",
-            )?;
-        }
+fn rotation_basis(model: &Value, [x, y, z]: [f64; 3]) -> Result<DMat3> {
+    let matrix = world(model)?.matrix3;
+    let basis = DMat3::from_cols(matrix.x_axis / x, matrix.y_axis / y, matrix.z_axis / z);
+    let gram = basis.transpose() * basis;
+    for (dot, expected) in gram
+        .to_cols_array()
+        .into_iter()
+        .zip(DMat3::IDENTITY.to_cols_array())
+    {
+        near(
+            dot,
+            expected,
+            "relative model positive scale and orthogonality",
+        )?;
     }
-    let determinant = basis[0][0] * (basis[1][1] * basis[2][2] - basis[1][2] * basis[2][1])
-        - basis[0][1] * (basis[1][0] * basis[2][2] - basis[1][2] * basis[2][0])
-        + basis[0][2] * (basis[1][0] * basis[2][1] - basis[1][1] * basis[2][0]);
-    super::compare::equal(
-        &Value::from(determinant),
-        &Value::from(1.),
-        "relative model handedness",
-    )?;
+    near(basis.determinant(), 1_f64, "relative model handedness")?;
     Ok(basis)
 }
 
@@ -775,18 +685,17 @@ fn assign_birth(
 }
 
 fn same_history(births: [&Birth<'_>; 2], rotations: [&Rotation; 2]) -> Result<()> {
-    ensure!(
-        births[0].first_frame == births[1].first_frame
-            && births[0].samples.len() == births[1].samples.len(),
-        "random model birth or retirement differs"
+    requirements!("random model birth or retirement differs" =>
+        births[0].first_frame == births[1].first_frame,
+        births[0].samples.len() == births[1].samples.len()
     );
     for index in 0..births[0].samples.len() {
         let frame = births[0].first_frame + index;
-        let mut models = births.map(|birth| birth.samples[index].model.clone());
+        let mut models = births.map(|birth| birth.samples[index].row.clone());
         for side in 0..2 {
             apply(&mut models[side], rotations[side], frame)?;
         }
-        super::compare::equal(&models[0], &models[1], "random model lifetime")?;
+        equal(&models[0], &models[1], "random model lifetime")?;
     }
     Ok(())
 }
@@ -799,44 +708,27 @@ fn admit(value: f64, range: ValueRange) -> Result<()> {
         f64::from(range.step),
     );
     if min == max {
-        super::compare::equal(&Value::from(value), &Value::from(min), "fixed birth value")?;
+        near(value, min, "fixed birth value")?;
     } else {
-        ensure!(
-            step > 0. && value.is_finite(),
-            "invalid discrete birth choice"
-        );
+        requirements!("invalid discrete birth choice" => step > 0., value.is_finite());
         let index = (value - min) / step;
         let nearest = index.round();
-        ensure!(
-            nearest >= 0.
-                && min + nearest * step <= max + step * 0.01
-                && (index - nearest).abs() <= 0.01,
-            "birth value {value} is outside authored discrete choices"
+        requirements!("birth value {value} is outside authored discrete choices" =>
+            nearest >= 0.,
+            min + nearest * step <= max + step * 0.01,
+            (index - nearest).abs() <= 0.01
         );
     }
     Ok(())
 }
 
-fn choice_rotation(
-    birth: &Birth<'_>,
-    choice: &Choices,
-    ordinal: u64,
-    source: bool,
-) -> Result<Rotation> {
+fn choice_rotation(birth: &Birth<'_>, choice: &Choices, ordinal: u64) -> Result<Rotation> {
     let particle = birth.samples[0]
         .particle()
         .context("model birth lacks a unique particle identity")?;
     let particle_id = particle.uint("id")?;
-    let angles: [f64; 3] = if source && particle.get("angles").is_none() {
-        choice
-            .static_binding
-            .as_ref()
-            .context("missing actual birth angles")?
-            .angles
-    } else {
-        serde_json::from_value(particle["angles"].clone())?
-    };
-    let offset: [f64; 3] = serde_json::from_value(particle["offset"].clone())?;
+    let angles = particle.vector("angles")?;
+    let offset = particle.vector("offset")?;
     let delta = std::array::from_fn::<_, 3, _>(|axis| offset[axis] - choice.first_offset[axis]);
     let (sin, cos) = choice.heading.to_radians().sin_cos();
     let local = [
@@ -846,11 +738,6 @@ fn choice_rotation(
     ];
     let mut rotation = Rotation {
         ordinal,
-        spin: choice.angular_velocity.map(|velocity| Spin {
-            first: angles,
-            velocity,
-            frames: BTreeMap::new(),
-        }),
         scaled_pitch: choice.angles[0].is_some(),
         ..Rotation::default()
     };
@@ -862,9 +749,9 @@ fn choice_rotation(
             admit(initial, range)?;
             rotation.initial[axis] = initial;
         } else {
-            super::compare::equal(
-                &Value::from(angles[axis]),
-                &Value::from(base_angles[axis] + choice.first_step[axis]),
+            near(
+                angles[axis],
+                base_angles[axis] + choice.first_step[axis],
                 "deterministic birth angle",
             )?;
         }
@@ -872,19 +759,11 @@ fn choice_rotation(
             && let Some(range) = choice.vertical_velocity
         {
             admit(local[axis], range)?;
-            rotation.motion = Some(Motion {
-                vertical_velocity: local[axis],
-                frames: BTreeMap::new(),
-            });
         } else if let Some(range) = choice.offsets[axis] {
             admit(local[axis], range)?;
             admitted_offset[axis] = local[axis];
         } else {
-            super::compare::equal(
-                &Value::from(local[axis]),
-                &Value::from(0.),
-                "deterministic birth offset",
-            )?;
+            near(local[axis], 0., "deterministic birth offset")?;
         }
     }
     rotation.offset = [
@@ -892,128 +771,94 @@ fn choice_rotation(
         0.,
         cos * admitted_offset[2] - sin * admitted_offset[0],
     ];
-    let slot = if source && particle.get("model_slot").is_none() {
-        choice
-            .static_binding
-            .as_ref()
-            .context("missing actual model choice")?
-            .model
-    } else {
-        particle.uint("model_slot")?
-    };
+    let slot = particle.uint("model_slot")?;
     admit(slot as f64, choice.model)?;
-    ensure!(
+    requirements!("random model lifetime differs" =>
         choice
             .lifetime
-            .is_none_or(|lifetime| birth.samples.len() == lifetime as usize),
-        "random model lifetime differs"
+            .is_none_or(|lifetime| birth.samples.len() == lifetime as usize)
     );
     for (offset, sample) in birth.samples.iter().enumerate() {
         let index = birth.first_frame + offset;
-        let model = sample.model;
+        let model = sample.row;
         let particle = sample
             .frame
             .rows("particles")?
             .iter()
             .filter(|particle| particle["id"] == particle_id)
-            .only()
-            .context("random model identity changed during its lifetime")?;
-        ensure!(
-            particle["initialized"] == true
-                && (particle["model_slot"] == slot
-                    || (source
-                        && particle.get("model_slot").is_none()
-                        && choice
-                            .static_binding
-                            .as_ref()
-                            .is_some_and(|binding| binding.model == slot)))
-                && particle_matches(particle, model)
-                && model["model"]["clip"].is_null()
-                && model["model"]["frame"].is_null()
-                && if choice.origin.is_some() {
-                    model["attachment"].is_null()
-                } else {
-                    model["attachment"]["kind"] == "projectile"
-                },
-            "random model binding changed"
+            .witness("random model identity changed during its lifetime")?;
+        requirements!("random model binding changed" =>
+            particle["initialized"] == true,
+            particle["model_slot"] == slot,
+            particle_matches(particle, model),
+            model["model"]["clip"].is_null(), model["model"]["frame"].is_null(),
+            if choice.origin.is_some() {
+                model["attachment"].is_null()
+            } else {
+                model["attachment"]["kind"] == "projectile"
+            }
         );
         if let Some(binding) = &choice.static_binding {
-            if let Some(observed) = particle.get("angles") {
-                super::compare::equal(
-                    observed,
-                    &serde_json::to_value(binding.angles)?,
-                    "authored static model angles",
-                )?;
-            }
+            axes(
+                particle.vector("angles")?,
+                binding.angles,
+                "authored static model angles",
+            )?;
             positive_scale(model, binding.angles)?;
         }
-        if let Some(spin) = &mut rotation.spin {
+        if choice.angular_velocity.is_some() || choice.vertical_velocity.is_some() {
             let age = particle.uint("age")?;
-            let previous = spin.frames.last_key_value().map(|(_, (age, _))| *age);
-            ensure!(
-                previous.map_or(age == 1, |previous| age == previous || age == previous + 1),
-                "model spin age is discontinuous"
+            let previous = rotation
+                .frames
+                .last_key_value()
+                .map(|(_, sample)| sample.age);
+            requirements!("particle spin or motion age is discontinuous" =>
+                previous.map_or(age == 1, |prev| age == prev || age == prev + 1)
             );
-            let angles: [f64; 3] = serde_json::from_value(particle["angles"].clone())?;
-            if choice.origin.is_some() {
-                let expected = std::array::from_fn::<_, 3, _>(|axis| {
-                    spin.first[axis] + spin.velocity[axis] * (age - 1) as f64
-                });
-                super::compare::equal(
-                    &particle["angles"],
-                    &serde_json::to_value(expected)?,
-                    "authored model spin",
+            let rise = choice.vertical_velocity.map(|_| local[1] * age as f64);
+            if let Some(y) = rise {
+                equal(
+                    &particle["offset"][1],
+                    &Value::from(choice.first_offset[1] + y),
+                    "retained vertical birth velocity",
                 )?;
             }
-            // Projectile contact and rebound can change angular velocity. Keep
-            // every observed angle so the comparison retains those responses.
-            positive_scale(model, angles)?;
-            spin.frames.insert(index, (age, angles));
-        } else if rotation.scaled_pitch {
-            positive_scale(model, serde_json::from_value(particle["angles"].clone())?)?;
+            let spin = if let Some(velocity) = choice.angular_velocity {
+                let observed = particle.vector("angles")?;
+                if choice.origin.is_some() {
+                    let expected = std::array::from_fn::<_, 3, _>(|axis| {
+                        angles[axis] + velocity[axis] * (age - 1) as f64
+                    });
+                    axes(observed, expected, "authored model spin")?;
+                }
+                // A projectile rebound may change angular velocity. Compare
+                // the observed angle at each age, including contact responses.
+                Some(observed)
+            } else {
+                None
+            };
+            rotation
+                .frames
+                .insert(index, Correction { age, spin, rise });
+        }
+        if choice.angular_velocity.is_some() || rotation.scaled_pitch {
+            positive_scale(model, particle.vector("angles")?)?;
         }
         if let Some(origin) = choice.origin {
-            super::compare::equal(
-                &particle["origin"],
-                &serde_json::to_value(origin)?,
-                "retained model origin",
-            )?;
-        }
-        if let Some(motion) = &mut rotation.motion {
-            let age = particle.uint("age")?;
-            let previous = motion.frames.last_key_value().map(|(_, age)| *age);
-            ensure!(
-                previous.map_or(age == 1, |previous| age == previous || age == previous + 1),
-                "particle motion age is discontinuous"
-            );
-            super::compare::equal(
-                &particle["offset"][1],
-                &Value::from(choice.first_offset[1] + motion.vertical_velocity * age as f64),
-                "retained vertical birth velocity",
-            )?;
-            motion.frames.insert(index, age);
+            axes(particle.vector("origin")?, origin, "retained model origin")?;
         }
     }
     Ok(rotation)
 }
 
-/// One contiguous lifetime. Every comparison uses these same observations,
-/// including when several indistinguishable births must be paired across traces.
-struct Birth<'a> {
-    clock: u64,
-    first_frame: usize,
-    samples: Vec<Sample<'a>>,
-}
-
 impl Birth<'_> {
     fn model(&self) -> &Value {
-        self.samples[0].model
+        self.samples[0].row
     }
-}
 
-struct Sample<'a> {
-    frame: &'a Value,
-    model: &'a Value,
+    fn clock(&self) -> u64 {
+        self.samples[0].clock.0
+    }
 }
 
 impl<'a> Sample<'a> {
@@ -1021,68 +866,87 @@ impl<'a> Sample<'a> {
         self.frame["particles"]
             .as_array()?
             .iter()
-            .filter(|particle| particle_matches(particle, self.model))
+            .filter(|particle| particle_matches(particle, self.row))
             .only()
     }
 }
 
-fn births<'a>(
+/// Bind model identities once per capture. Every rule sees the identical
+/// sequence, including duplicate or interrupted lifetimes.
+struct Models<'a> {
     trace: &'a Trace,
-    families: &[(u64, String, u64)],
-) -> Result<BTreeMap<Key, Birth<'a>>> {
-    let mut births: BTreeMap<Key, Birth<'a>> = BTreeMap::new();
-    if families.is_empty() {
-        return Ok(births);
+    observed: BTreeMap<Key, Birth<'a>>,
+}
+
+type Family<'a> = (u64, &'a str, u64);
+fn family(key: &Key) -> Family<'_> {
+    (key.0, &key.1, key.2)
+}
+
+impl<'a> Models<'a> {
+    fn record(trace: &'a Trace) -> Result<Self> {
+        let observed = trace.lifetimes("effect_models", |model| key(model).map(Some))?;
+        Ok(Self { trace, observed })
     }
-    let start = trace.start_tick()?;
-    for (index, frame) in trace.frames.iter().enumerate() {
-        for model in effect_models(frame)? {
-            let id = key(model)?;
-            if !families
-                .iter()
-                .any(|family| id.0 == family.0 && id.1 == family.1 && id.2 == family.2)
-            {
+
+    /// Actor-attached effects are numbered within their recipient, independent
+    /// of interleaving between actors. Never reassign an identity after birth.
+    fn attached(&self) -> Result<BTreeMap<Key, u64>> {
+        let mut ordinals = BTreeMap::new();
+        let mut result = BTreeMap::new();
+        for (key, birth) in &self.observed {
+            let Some(first) = birth.samples.iter().position(|sample| {
+                matches!(
+                    sample.row["attachment"]["kind"].as_str(),
+                    Some("actor" | "center")
+                )
+            }) else {
                 continue;
-            }
-            if let Some(birth) = births.get_mut(&id) {
-                ensure!(
-                    birth.first_frame + birth.samples.len() == index,
-                    "random-yaw identity duplicated or reappeared after retirement"
+            };
+            let samples = &birth.samples[first..];
+            let attachment = &samples[0].row["attachment"];
+            requirements!("attached effect identity changed, duplicated or reappeared" =>
+                samples.iter().enumerate().all(|(i,s)|s.index == samples[0].index + i && &s.row["attachment"] == attachment)
+            );
+            let ordinal = ordinals
+                .entry((family(key), attachment.to_string()))
+                .or_insert(0);
+            *ordinal += 1;
+            result.insert(key.clone(), *ordinal);
+        }
+        Ok(result)
+    }
+}
+
+fn select_families<'a>(
+    tracks: &'a [Models; 2],
+    families: &BTreeSet<Family>,
+) -> Result<[BTreeMap<Key, &'a Birth<'a>>; 2]> {
+    let mut groups = [BTreeMap::new(), BTreeMap::new()];
+    for (run, group) in tracks.iter().zip(&mut groups) {
+        for (key, birth) in &run.observed {
+            if families.contains(&family(key)) {
+                requirements!("random model identity duplicated or reappeared after retirement" =>
+                    birth.samples.iter().enumerate().all(|(i,s)|s.index==birth.first_frame+i)
                 );
-                birth.samples.push(Sample { frame, model });
-            } else {
-                let clock = frame["combat_tick"]
-                    .as_u64()
-                    .and_then(|clock| clock.checked_sub(start))
-                    .context("invalid model birth clock")?;
-                births.insert(
-                    id,
-                    Birth {
-                        clock,
-                        first_frame: index,
-                        samples: vec![Sample { frame, model }],
-                    },
-                );
+                group.insert(key.clone(), birth);
             }
         }
     }
-    Ok(births)
+    Ok(groups)
 }
 
-fn yaw_model_binding(birth: &Birth<'_>, slot: u64, source: bool) -> Result<()> {
+fn fixed_mesh(birth: &Birth<'_>, slot: u64) -> Result<()> {
     let mut particle_id = None;
     for (offset, sample) in birth.samples.iter().enumerate() {
         let particle = sample
             .particle()
-            .context("fixed yaw model lacks a unique particle")?;
+            .context("fixed model lacks a unique particle")?;
         let observed_id = particle.uint("id")?;
-        ensure!(
-            particle_id.is_none_or(|id| id == observed_id)
-                && particle["initialized"] == true
-                && particle["age"] == offset + 1
-                && (particle["model_slot"] == slot
-                    || (source && particle.get("model_slot").is_none())),
-            "fixed yaw model identity, age or authored slot differs"
+        requirements!("fixed model identity, age or authored slot differs" =>
+            particle_id.is_none_or(|id| id == observed_id),
+            particle["initialized"] == true, particle["age"] == offset + 1,
+            particle["model_slot"] == slot
         );
         particle_id = Some(observed_id);
     }
@@ -1095,11 +959,11 @@ fn yaw_rotation(model: &Value, yaw: &Yaw, ordinal: u64) -> Result<Rotation> {
         "random-yaw model is not detached"
     );
     let initial_world = world(model)?;
-    let observed = (-initial_world[8]).atan2(initial_world[0]).to_degrees();
+    let right = initial_world.matrix3.x_axis;
+    let observed = (-right.z).atan2(right.x).to_degrees();
     let initial = (observed - yaw.first_step + 180.).rem_euclid(360.) - 180.;
-    ensure!(
-        initial.abs() <= 179.901 && (initial * 10. - (initial * 10.).round()).abs() <= 0.01,
-        "initial model yaw {initial} is outside the authored tenth-degree choices"
+    requirements!("initial model yaw {initial} is outside the authored tenth-degree choices" =>
+        initial.abs() <= 179.901, (initial * 10. - (initial * 10.).round()).abs() <= 0.01
     );
     let rotation = Rotation {
         initial: [0., initial, 0.],
@@ -1109,29 +973,20 @@ fn yaw_rotation(model: &Value, yaw: &Yaw, ordinal: u64) -> Result<Rotation> {
     let mut model = model.clone();
     apply(&mut model, &rotation, 0)?;
     let canonical = world(&model)?;
-    let [sx, sy, sz] = [0, 1, 2].map(|column| column_length(&initial_world, column));
-    ensure!(
-        [sx, sy, sz].into_iter().all(|scale| scale > 0.),
-        "random-yaw model has nonpositive scale"
+    let [sx, sy, sz] = column_scales(initial_world.matrix3);
+    requirements!("random-yaw model has nonpositive scale" =>
+        [sx, sy, sz].into_iter().all(|scale| scale > 0.)
     );
     let (sine, cosine) = yaw.first_step.to_radians().sin_cos();
-    let expected = [
-        cosine * sx,
-        -sine * sy,
-        0.,
-        initial_world[3],
-        0.,
-        0.,
-        sz,
-        initial_world[7],
-        -sine * sx,
-        -cosine * sy,
-        0.,
-        initial_world[11],
-    ];
-    super::compare::equal(
-        &serde_json::to_value(expected)?,
-        &serde_json::to_value(canonical)?,
+    let basis = DMat3::from_cols(
+        DVec3::new(cosine * sx, 0., -sine * sx),
+        DVec3::new(-sine * sy, 0., -cosine * sy),
+        DVec3::new(0., sz, 0.),
+    );
+    let expected = DAffine3::from_mat3_translation(basis, initial_world.translation);
+    equal(
+        &serde_json::to_value(row_major(expected))?,
+        &serde_json::to_value(row_major(canonical))?,
         "random-yaw birth pitch, roll or scale",
     )?;
     Ok(rotation)
@@ -1148,116 +1003,65 @@ pub(super) fn canonicalize(model: &mut Value, rotations: &Rotations, frame: usiz
 
 fn apply(model: &mut Value, rotation: &Rotation, frame: usize) -> Result<()> {
     let mut world = world(model)?;
-    if let Some(relative) = &rotation.relative {
-        let original = world;
-        for row in 0..3 {
-            for column in 0..3 {
-                world[row * 4 + column] = (0..3)
-                    .map(|axis| relative.basis[axis][row] * original[axis * 4 + column])
-                    .sum();
-            }
-        }
-        model["rotation_age"] = (*relative
+    let basis = &mut world.matrix3;
+    let mut spin = None;
+    if !rotation.frames.is_empty() {
+        let sample = rotation
             .frames
             .get(&frame)
-            .context("missing relative rotation age")?)
-        .into();
+            .context("missing model motion age")?;
+        if let Some(relative) = rotation.relative {
+            *basis = relative.transpose() * *basis;
+        }
+        if rotation.relative.is_some() || sample.spin.is_some() {
+            model["rotation_age"] = sample.age.into();
+        }
+        if let Some(rise) = sample.rise {
+            world.translation.y -= rise;
+            model["motion_age"] = sample.age.into();
+        }
+        spin = sample.spin;
     }
-    if let Some(spin) = &rotation.spin {
-        let (age, observed) = spin.frames.get(&frame).context("missing model spin age")?;
+    if let Some(observed) = spin {
         let angles = std::array::from_fn(|axis| observed[axis] - rotation.initial[axis]);
-        let basis = angle_basis(angles);
-        // Euler increments on multiple axes do not commute with a constant
-        // inverse birth rotation. Every observed basis was independently
-        // checked against its retained angles above; retain its column scales.
-        for column in 0..3 {
-            let scale = column_length(&world, column);
-            for row in 0..3 {
-                world[row * 4 + column] = basis[row][column] * scale;
-            }
-        }
-        model["rotation_age"] = (*age).into();
-    }
-    // Pitch rotates between the Y/Z basis vectors, not their scale magnitudes.
-    // Positive scales were independently checked against retained particle angles.
-    let [sy, sz] = if rotation.scaled_pitch {
-        [1, 2].map(|column| column_length(&world, column))
+        // Multi-axis Euler increments do not commute with the birth rotation.
+        // Rebuild each independently verified basis, retaining column scales.
+        let scale = DVec3::from_array(column_scales(*basis));
+        *basis = angle_basis(angles) * DMat3::from_diagonal(scale);
     } else {
-        [1.; 2]
-    };
-    // Inverse birth roll and yaw act on the left; inverse pitch acts on the right.
-    // Only constant birth choices are removed, never the subsequent motion.
-    for (angle, first, second) in if rotation.spin.is_none() {
-        [(rotation.initial[2], 0, 4), (rotation.initial[1], 8, 0)]
-    } else {
-        [(0., 0, 4), (0., 8, 0)]
-    } {
-        let (sine, cosine) = angle.to_radians().sin_cos();
-        for column in 0..3 {
-            let a = world[first + column];
-            let b = world[second + column];
-            world[first + column] = cosine * a + sine * b;
-            world[second + column] = cosine * b - sine * a;
-        }
+        // Remove constant birth roll and yaw on the left. Pitch acts on
+        // the right, between Y/Z basis vectors of independently checked scale.
+        let [pitch, yaw, roll] = rotation.initial.map(f64::to_radians);
+        let [sy, sz] = if rotation.scaled_pitch {
+            [basis.y_axis.length(), basis.z_axis.length()]
+        } else {
+            [1.; 2]
+        };
+        *basis = DMat3::from_rotation_z(-roll) * *basis;
+        *basis = DMat3::from_rotation_y(-yaw) * *basis;
+        let (sine, cosine) = pitch.sin_cos();
+        let (y, z) = (basis.y_axis / sy, basis.z_axis / sz);
+        basis.y_axis = (cosine * y - sine * z) * sy;
+        basis.z_axis = (sine * y + cosine * z) * sz;
     }
-    if let Some(motion) = &rotation.motion {
-        let age = motion
-            .frames
-            .get(&frame)
-            .context("missing vertical motion age")?;
-        world[7] -= motion.vertical_velocity * *age as f64;
-        model["motion_age"] = (*age).into();
-    }
-    let (sine, cosine) = if rotation.spin.is_none() {
-        rotation.initial[0]
-    } else {
-        0.
-    }
-    .to_radians()
-    .sin_cos();
-    for row in 0..3 {
-        let y = world[row * 4 + 1] / sy;
-        let z = world[row * 4 + 2] / sz;
-        world[row * 4 + 1] = (cosine * y - sine * z) * sy;
-        world[row * 4 + 2] = (sine * y + cosine * z) * sz;
-        world[row * 4 + 3] -= rotation.offset[row];
-    }
-    model["model"]["world"] = serde_json::to_value(world)?;
+    world.translation -= DVec3::from_array(rotation.offset);
+    model["model"]["world"] = serde_json::to_value(row_major(world))?;
     model["ordinal"] = rotation.ordinal.into();
     Ok(())
 }
 
-fn angle_basis(angles: [f64; 3]) -> [[f64; 3]; 3] {
-    let [(sx, cx), (sy, cy), (sz, cz)] = angles.map(|angle| angle.to_radians().sin_cos());
-    [
-        [cy * cz, sx * sy * cz - cx * sz, cx * sy * cz + sx * sz],
-        [cy * sz, sx * sy * sz + cx * cz, cx * sy * sz - sx * cz],
-        [-sy, sx * cy, cx * cy],
-    ]
-}
-
-fn column_length(world: &[f64; 12], column: usize) -> f64 {
-    (0..3)
-        .map(|row| world[row * 4 + column].powi(2))
-        .sum::<f64>()
-        .sqrt()
-}
-
 fn positive_scale(model: &Value, angles: [f64; 3]) -> Result<()> {
     let basis = angle_basis(angles);
-    let world = world(model)?;
+    let matrix = world(model)?.matrix3;
     for column in 0..3 {
-        let scale = (0..3)
-            .map(|row| world[row * 4 + column] * basis[row][column])
-            .sum::<f64>();
-        ensure!(
-            scale.is_finite() && scale > 0.,
-            "ambiguous random-pitch scale"
-        );
+        let axis = basis.col(column);
+        let actual = matrix.col(column);
+        let scale = actual.dot(axis);
+        requirements!("ambiguous random-pitch scale" => scale.is_finite(), scale > 0.);
         for row in 0..3 {
-            super::compare::equal(
-                &Value::from(world[row * 4 + column]),
-                &Value::from(scale * basis[row][column]),
+            near(
+                actual[row],
+                scale * axis[row],
                 "random-pitch matrix differs from retained angles",
             )?;
         }
@@ -1265,12 +1069,9 @@ fn positive_scale(model: &Value, angles: [f64; 3]) -> Result<()> {
     Ok(())
 }
 
-fn world(model: &Value) -> Result<[f64; 12]> {
-    let world: [f64; 12] = serde_json::from_value(model["model"]["world"].clone())?;
-    ensure!(
-        world.iter().all(|value| value.is_finite()),
-        "invalid model world"
-    );
+fn world(model: &Value) -> Result<DAffine3> {
+    let world = model_world(model)?;
+    ensure!(world.is_finite(), "invalid model world");
     Ok(world)
 }
 
@@ -1283,26 +1084,18 @@ mod fixed_yaw_tests {
     use super::*;
     use serde_json::json;
 
-    fn trace(initial: f64, source: bool) -> Trace {
+    fn trace(initial: f64) -> Trace {
         let bank = "a".repeat(64);
         let frames = (0..3)
             .map(|frame| {
                 let basis = angle_basis([-90., initial + 0.25 * (frame + 1) as f64, 0.]);
-                let world: [f64; 12] = std::array::from_fn(|index| {
-                    if index % 4 == 3 {
-                        0.
-                    } else {
-                        basis[index / 4][index % 4] * [1.1, 1.1, 1.][index % 4]
-                    }
-                });
+                let scale = DMat3::from_diagonal(DVec3::new(1.1, 1.1, 1.));
+                let world = row_major(DAffine3::from_mat3_translation(basis * scale, DVec3::ZERO));
                 let model = json!({"owner":0,"bank":bank,"member":2,"ordinal":1,
                 "attachment":null,"model":{"clip":null,"frame":null,"world":world}});
-                let mut particle = json!({"id":1,"owner":0,"bank":bank,"member":2,
+                let particle = json!({"id":1,"owner":0,"bank":bank,"member":2,
                 "initialized":true,"age":frame+1,"model":model["model"],"model_slot":2});
-                if source {
-                    particle.as_object_mut().unwrap().remove("model_slot");
-                }
-                json!({"combat_tick":frame,"effect_models":if frame<2 {vec![model]} else {vec![]},
+                json!({"combat_tick":frame,"presentation_tick":frame,"effect_models":if frame<2 {vec![model]} else {vec![]},
                 "particles":if frame<2 {vec![particle]} else {vec![]}})
             })
             .collect();
@@ -1316,35 +1109,26 @@ mod fixed_yaw_tests {
             events: vec![
                 json!({"kind":"program_started","owner":0,"bank":bank,"program":1,"clock":0}),
             ],
-            assessment: Value::Null,
-            incomplete_observations: vec![],
+            ..Trace::default()
         }
     }
 
     #[test]
     fn fixed_yaw_models_require_authored_slot_and_stable_particle_identity() {
-        assert!(validate(&trace(35., true), &trace(-80., false)).is_ok());
-        for (field, value) in [
-            ("model_slot", json!(3)),
-            ("id", json!(2)),
-            ("age", json!(3)),
-        ] {
-            let mut wrong = trace(-80., false);
-            wrong.frames[1]["particles"][0][field] = value;
-            assert!(validate(&trace(35., true), &wrong).is_err());
+        replay! {
+            validate, trace(35.), trace(-80.);
+            native {
+                native.frames[1]["particles"][0]["model_slot"] = json!(3),
+                native.frames[1]["particles"][0]["id"] = json!(2),
+                native.frames[1]["particles"][0]["age"] = json!(3),
+                native.frames[0]["particles"][0].as_object_mut().unwrap().remove("model_slot"),
+            }
+            source {
+                source.frames[0]["particles"][0]["model_slot"] = json!(3),
+                source.frames[0]["particles"][0].as_object_mut().unwrap().remove("model_slot"),
+                source.setup["effect_random_yaw"][0]["template"]["modifier_words"][6] = json!(3),
+            }
         }
-        let mut missing = trace(-80., false);
-        missing.frames[0]["particles"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("model_slot");
-        assert!(validate(&trace(35., true), &missing).is_err());
-        let mut wrong_source = trace(35., true);
-        wrong_source.frames[0]["particles"][0]["model_slot"] = json!(3);
-        assert!(validate(&wrong_source, &trace(-80., false)).is_err());
-        let mut wrong_recipe = trace(35., true);
-        wrong_recipe.setup["effect_random_yaw"][0]["template"]["modifier_words"][6] = json!(3);
-        assert!(validate(&wrong_recipe, &trace(-80., false)).is_err());
     }
 }
 
@@ -1355,13 +1139,10 @@ mod relative_tests {
 
     fn model(angles: [f64; 3], x: f64) -> Value {
         let basis = angle_basis(angles);
-        let world: [f64; 12] = std::array::from_fn(|index| {
-            if index % 4 == 3 {
-                if index == 3 { x } else { 0. }
-            } else {
-                basis[index / 4][index % 4]
-            }
-        });
+        let world = row_major(DAffine3::from_mat3_translation(
+            basis,
+            DVec3::new(x, 0., 0.),
+        ));
         json!({"owner":0,"bank":"test","member":90,"ordinal":1,
             "attachment":{"kind":"projectile","projectile":1},
             "model":{"clip":null,"frame":null,"world":world}})
@@ -1372,10 +1153,19 @@ mod relative_tests {
         let births = [model([25., 60., -30.], 4.), model([-10., 15., 80.], 4.)];
         let rotations = births.each_ref().map(|birth| Rotation {
             ordinal: 1,
-            relative: Some(Relative {
-                basis: rotation_basis(birth, [1.; 3]).unwrap(),
-                frames: BTreeMap::from([(0, 1), (1, 2)]),
-            }),
+            relative: Some(rotation_basis(birth, [1.; 3]).unwrap()),
+            frames: (0..2)
+                .map(|i| {
+                    (
+                        i,
+                        Correction {
+                            age: i as u64 + 1,
+                            spin: None,
+                            rise: None,
+                        },
+                    )
+                })
+                .collect(),
             ..Rotation::default()
         });
         for change in [5., -6.] {
@@ -1386,17 +1176,15 @@ mod relative_tests {
             for side in 0..2 {
                 apply(&mut frames[side], &rotations[side], 1).unwrap();
             }
-            super::super::compare::equal(&frames[0], &frames[1], "relative rotation").unwrap();
+            super::equal(&frames[0], &frames[1], "relative rotation").unwrap();
             frames[1]["model"]["world"][3] = json!(11.);
-            assert!(
-                super::super::compare::equal(&frames[0], &frames[1], "relative placement").is_err()
-            );
+            assert!(super::equal(&frames[0], &frames[1], "relative placement").is_err());
         }
         let mut wrong = model([-4., 15., 80.], 10.); // Wrong +6 spin instead of +5.
         let mut expected = model([30., 60., -30.], 10.);
         apply(&mut wrong, &rotations[1], 1).unwrap();
         apply(&mut expected, &rotations[0], 1).unwrap();
-        assert!(super::super::compare::equal(&expected, &wrong, "relative spin").is_err());
+        assert!(super::equal(&expected, &wrong, "relative spin").is_err());
     }
 
     #[test]
@@ -1407,28 +1195,26 @@ mod relative_tests {
             initial,
             ordinal: 1,
             scaled_pitch: true,
-            spin: Some(Spin {
-                first: std::array::from_fn(|axis| initial[axis] + changes[0][axis]),
-                velocity: [2., 3., 0.],
-                frames: changes
-                    .iter()
-                    .enumerate()
-                    .map(|(frame, change)| {
-                        (
-                            frame,
-                            (
-                                frame as u64 + 1,
-                                std::array::from_fn(|axis| initial[axis] + change[axis]),
-                            ),
-                        )
-                    })
-                    .collect(),
-            }),
+            frames: changes
+                .iter()
+                .enumerate()
+                .map(|(i, change)| {
+                    let angles = std::array::from_fn(|axis| initial[axis] + change[axis]);
+                    (
+                        i,
+                        Correction {
+                            age: i as u64 + 1,
+                            spin: Some(angles),
+                            rise: None,
+                        },
+                    )
+                })
+                .collect(),
             ..Rotation::default()
         });
         for frame in 0..changes.len() {
             let mut models = std::array::from_fn::<_, 2, _>(|side| {
-                let angles = rotations[side].spin.as_ref().unwrap().frames[&frame].1;
+                let angles = rotations[side].frames[&frame].spin.unwrap();
                 let model = model(angles, frame as f64);
                 positive_scale(&model, angles).unwrap();
                 model
@@ -1436,22 +1222,22 @@ mod relative_tests {
             for side in 0..2 {
                 apply(&mut models[side], &rotations[side], frame).unwrap();
             }
-            super::super::compare::equal(&models[0], &models[1], "projectile spin").unwrap();
+            super::equal(&models[0], &models[1], "projectile spin").unwrap();
         }
-        let expected_angles = rotations[0].spin.as_ref().unwrap().frames[&2].1;
+        let expected_angles = rotations[0].frames[&2].spin.unwrap();
         let wrong = rotations[1]
-            .spin
-            .as_mut()
-            .unwrap()
             .frames
             .get_mut(&2)
+            .unwrap()
+            .spin
+            .as_mut()
             .unwrap();
-        wrong.1[0] += 8.; // Continuing +2 instead of reversing to -6 at contact.
-        let mut models = [model(expected_angles, 2.), model(wrong.1, 2.)];
+        wrong[0] += 8.; // Continuing +2 instead of reversing to -6 at contact.
+        let mut models = [model(expected_angles, 2.), model(*wrong, 2.)];
         for side in 0..2 {
             apply(&mut models[side], &rotations[side], 2).unwrap();
         }
-        assert!(super::super::compare::equal(&models[0], &models[1], "contact spin").is_err());
+        assert!(super::equal(&models[0], &models[1], "contact spin").is_err());
     }
 
     #[test]

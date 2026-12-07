@@ -4,7 +4,7 @@ use crate::{
     battle_formation as runtime,
     resources::{Key, Resource},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use std::collections::BTreeSet;
 
 pub type FormationKey = Key<Formation>;
@@ -14,18 +14,15 @@ impl Resource for Formation {
     const ROOT: &'static str = "battle/formations";
     const ENTRY: &'static str = "formation.jsonc";
     fn validate(&self) -> Result<()> {
-        ensure!(
-            self.actors.iter().all(|actor| actor.count > 0),
-            "formation has an empty actor group"
-        );
-        ensure!(
-            self.actors
-                .iter()
-                .map(|actor| usize::from(actor.count))
-                .sum::<usize>()
-                <= usize::from(u8::MAX) + 1,
-            "formation exceeds actor capacity"
-        );
+        requirements! {
+            "formation has an empty actor group" => self.actors.iter().all(|actor| actor.count > 0);
+            "formation exceeds actor capacity" =>
+                self.actors
+                    .iter()
+                    .map(|actor| usize::from(actor.count))
+                    .sum::<usize>()
+                    <= usize::from(u8::MAX) + 1;
+        }
         let limit = usize::from(u8::MAX) + 1;
         if self.actors.len() + self.reserves.len() > limit {
             let resources = self
@@ -34,10 +31,7 @@ impl Resource for Formation {
                 .map(|a| (&a.enemy, a.hidden_name))
                 .chain(self.reserves.iter().map(|r| (&r.enemy, r.hidden_name)))
                 .collect::<BTreeSet<_>>();
-            ensure!(
-                resources.len() <= limit,
-                "too many formation resource slots"
-            );
+            requirements!("too many formation resource slots" => resources.len() <= limit);
         }
         Ok(())
     }
@@ -47,9 +41,8 @@ impl Resource for Pool {
     const ROOT: &'static str = "battle/encounter-pools";
     const ENTRY: &'static str = "pool.jsonc";
     fn validate(&self) -> Result<()> {
-        ensure!(
-            !self.choices.is_empty() && self.choices.iter().all(|choice| choice.weight > 0),
-            "empty encounter pool choice"
+        requirements!("empty encounter pool choice" =>
+            !self.choices.is_empty(), self.choices.iter().all(|choice| choice.weight > 0)
         );
         Ok(())
     }

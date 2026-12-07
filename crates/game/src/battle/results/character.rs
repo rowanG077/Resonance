@@ -21,7 +21,7 @@ impl Candidate {
             .iter()
             .enumerate()
             .filter_map(|(slot, &(id, _))| {
-                let actor = &battle.actors()[id.index()];
+                let actor = &battle.actors()[id];
                 (actor.availability != ActorAvailability::Absent
                     && (slot == 0 || actor.control == Control::Auto))
                     .then_some(slot)
@@ -54,11 +54,9 @@ mod tests {
     };
 
     fn fixture(formation: &[u8], modes: [u8; 4]) -> Result<Scenario> {
-        let mut f = prepared_fixture_with_party(formation, 2, &[], |party, _, _| {
-            party.settings.battle_controls = modes;
-            Ok(())
-        })?;
-        f.enter()?;
+        let mut installed = Installed::new(formation, 2, &[])?;
+        installed.party.settings.battle_controls = modes;
+        let mut f = installed.enter()?;
         f.command(Input::open())?;
         Ok(f)
     }
@@ -80,16 +78,11 @@ mod tests {
 
     #[test]
     fn shoulder_reveals_then_reverses_formation_until_the_notice_expires() -> Result<()> {
-        let mut f = native_fixture(
-            &[1, 2],
-            |_, _, _| Ok(()),
-            |mut actors, _| {
-                actors[1].position = [-200., 0., 100.];
-                actors[1].control_slot = ControllerPort::Two;
-                native_battle(actors)
-            },
-        )?;
-        f.enable_commands(u8::MAX)?;
+        let mut f = Native::new(&[1, 2])?.stage(|actors, _| {
+            actors[1].position = [-200., 0., 100.];
+            actors[1].control_slot = ControllerPort::Two;
+        })?;
+        f.enable_commands(u8::MAX);
         let menu = Input::open();
         let press = Input {
             formation: true,
@@ -146,13 +139,12 @@ mod tests {
         ] {
             let expected = formation_keys(&f.candidate.session, &expected)?;
             let before = f.battle.snapshot();
-            assert_eq!(change(&mut f)?, [Event::Cue(1)]);
-            assert_eq!(f.candidate.persistent_party().formation, expected);
-            assert_eq!(
-                f.candidate.persistent_party().settings.battle_controls,
-                [1, 2, 2, 2]
+            observe!("controller rotation";
+                change(&mut f)? => [Event::Cue(1)];
+                f.candidate.persistent_party().formation => expected;
+                f.candidate.persistent_party().settings.battle_controls => [1, 2, 2, 2];
             );
-            let menu = f.lifecycle.command_frame().unwrap();
+            let menu = f.lifecycle.commands().frame().unwrap();
             assert_eq!(menu.actor, f.leader());
             let switched = f.battle.snapshot().camera.unwrap();
             assert_ne!(switched.focus, before.camera.unwrap().focus);
@@ -162,17 +154,12 @@ mod tests {
             assert_eq!(f.actor(selected_actor).control_label_ticks, 60);
             for (slot, &(id, ref character)) in f.candidate.setup.actors.iter().enumerate() {
                 let actor = &f.actor(id);
-                assert_eq!(character, &expected[slot]);
-                assert_eq!(actor.control_slot.index(), slot);
-                assert_eq!(
-                    actor.control,
-                    if slot == 0 {
-                        Control::SemiAuto
-                    } else {
-                        Control::Auto
-                    }
+                observe!(format_args!("formation slot {slot}");
+                    character => &expected[slot];
+                    actor.control_slot.index() => slot;
+                    actor.control => if slot == 0 { Control::SemiAuto } else { Control::Auto };
+                    actor.position => before.actors[id].position;
                 );
-                assert_eq!(actor.position, before.actors[id.index()].position);
             }
             assert_eq!(f.battle.snapshot().targets, before.targets);
             assert_eq!(f.battle.random_state(), random);
@@ -186,7 +173,7 @@ mod tests {
         assert_eq!(f.actor(next).control, Control::SemiAuto);
         assert_eq!(f.actor(next).control_label_ticks, 60);
         assert_eq!(f.actor(selected_actor).control_label_ticks, 60);
-        let outcome = escape(&mut f.candidate, &mut f.battle)?;
+        let outcome = f.candidate.finish_as_escaped(&mut f.battle)?;
         let expected = formation_keys(&f.candidate.session, &[2, 3, 4, 1, 5])?;
         let completed = f.candidate.finish(&f.battle, &outcome)?;
         assert_eq!(completed.party.formation, expected);
@@ -197,12 +184,10 @@ mod tests {
     #[test]
     #[ignore = "requires cooked battle assets; GameCube Z multiplayer regression"]
     fn z_keeps_other_manual_characters_fixed_and_rebinds_menu_selection() -> Result<()> {
-        let mut f = prepared_fixture_with_party(&[1, 2, 3, 4], 2, &[], |party, _, _| {
-            party.settings.battle_controls = [1, 0, 2, 2];
-            party.members[2].hp = 0;
-            Ok(())
-        })?;
-        f.enter()?;
+        let mut installed = Installed::new(&[1, 2, 3, 4], 2, &[])?;
+        installed.party.settings.battle_controls = [1, 0, 2, 2];
+        installed.party.members[2].hp = 0;
+        let mut f = installed.enter()?;
         f.command(Input::open())?;
         change(&mut f)?;
         assert_eq!(

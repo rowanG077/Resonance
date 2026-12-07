@@ -245,7 +245,7 @@ fn describe(world: &World) -> String {
         let _ = writeln!(snapshot, "Presentation tick: {}", clock.0.tick());
     }
     if let Some(session) = world.get_resource::<crate::new_game::Session>() {
-        let events = session.events();
+        let events = &session.events;
         owners = Some(events);
         let scene = &events.world;
         let player = scene.actors.get(&scene.controlled_actor);
@@ -333,12 +333,13 @@ pub(super) fn record(world: &World, log: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TestApp;
 
     #[test]
     fn first_fatal_error_survives_world_teardown_with_its_cause_and_backtrace() {
         let mut app = App::new();
         install(&mut app);
-        let failures = app.world().resource::<FatalErrors>().clone();
+        let failures = app.read_resource::<FatalErrors>().clone();
         let error = anyhow::Error::new(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "bad movie frame",
@@ -363,7 +364,7 @@ mod tests {
     fn system_failure_preserves_the_error_without_a_logging_subscriber() {
         let mut app = App::new();
         install(&mut app);
-        let failures = app.world().resource::<FatalErrors>().clone();
+        let failures = app.read_resource::<FatalErrors>().clone();
         app.add_systems(Update, |mut failure: Fatal| {
             failure.fail(
                 "title script",
@@ -411,8 +412,7 @@ mod tests {
         // Failure paths can hold a removed owner, then retire its scene.
         context.remember_failure("battle: state=Active; setup=Formation(77); seed=1234".into());
         let failure = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(failure, context.snapshot());
-        assert!(failure.contains("map: 332"));
+        resonance_content::observe!(failure => context.snapshot(), failure.contains("map: 332"));
         context.record("Scene: title".into());
         let snapshot = context.snapshot();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), snapshot);

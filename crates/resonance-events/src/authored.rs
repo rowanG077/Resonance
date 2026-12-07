@@ -1,9 +1,10 @@
 //! Typed field services for authored source, using the ordinary event dispatcher.
+use crate::ScriptResult;
 use crate::{
     GameWorld, ResourceLibrary,
-    dialogue::{ResolvedMessage, TextToken},
+    dialogue::ResolvedMessage,
     native::{DONE, Reply, answer},
-    scheduler::{ChildStart, NativeHost},
+    scheduler::NativeHost,
     wait::Wait,
 };
 use symphonia_script::authored::{
@@ -98,7 +99,7 @@ macro_rules! field_api {
     };
 }
 
-mod actors;
+pub(crate) mod actors;
 mod battle;
 mod camera;
 mod exploration;
@@ -208,7 +209,7 @@ impl Host for NativeHost<'_> {
         self.resources
             .namespace()?
             .asset_reference(&declaration.kind, &declaration.path)
-            .map_err(|e| e.to_string())
+            .script()
     }
     fn validate_asset(
         &self,
@@ -218,7 +219,7 @@ impl Host for NativeHost<'_> {
         self.resources
             .namespace()?
             .validate_asset_type(kind, reference)
-            .map_err(|e| e.to_string())
+            .script()
     }
     fn native_asset_resolver(&self) -> Option<&dyn symphonia_script::vm::NativeAssetResolver> {
         Some(self.resources)
@@ -245,14 +246,7 @@ impl Host for NativeHost<'_> {
             .and_then(|module| module.functions.get(usize::from(function)))
             .filter(|function| function.is_task)
             .ok_or("spawn target is not a task")?;
-        let entry = function.entry;
-        self.queue_child(
-            entry,
-            ChildStart::Task {
-                program: self.program.clone(),
-                arguments: arguments.to_vec(),
-            },
-        )
+        self.spawn_script(function.entry, arguments)
     }
 
     fn join_values(&mut self, handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
@@ -263,12 +257,7 @@ impl Host for NativeHost<'_> {
 impl NativeHost<'_> {
     fn notice(&mut self, arguments: &[NativeValue], flags: u16) -> Reply {
         let text = self.message(arguments)?;
-        let operation = self.world.show_notice(
-            ResolvedMessage {
-                tokens: vec![TextToken::Text { text }],
-            },
-            flags,
-        )?;
+        let operation = self.world.show_notice(text.into(), flags)?;
         self.suspend(Wait::Complete(operation))
     }
 
@@ -303,18 +292,6 @@ impl NativeHost<'_> {
         resolve_message(self.program, arguments, usize::MAX, |kind, value| {
             self.text_reference(kind, value)
         })
-    }
-
-    fn wait_ticks(&mut self, duration: u32) -> Reply {
-        if duration == 0 {
-            return DONE;
-        }
-        let tick = self
-            .world
-            .tick
-            .checked_add(duration)
-            .ok_or("field wait clock overflow")?;
-        self.suspend(Wait::Tick(tick))
     }
 }
 

@@ -1,5 +1,8 @@
 use crate::{
-    ActionKey, ActorId, Battle, Cue, TechniqueId,
+    ActionExecution::Attack,
+    ActionKey, ActorId,
+    AttackEvent::Steal,
+    Battle, Cue, TechniqueId,
     TitleMilestone::Theft,
     learning::{LearningAttempt, LearningMode},
 };
@@ -34,20 +37,20 @@ impl Battle {
             return None;
         }
         self.learning_member_mut(actor)?.record_use(catalogue)?;
-        self.ledger.achievements[actor.index()].used_arte = true;
+        self.ledger.achievements[actor].used_arte = true;
         let theft = |key: ActionKey| {
-            matches!(&self.prepared.actions[key].execution, crate::ActionExecution::Attack(attack)
-                if attack.events.iter().any(|(_, event)| matches!(event, crate::AttackEvent::Steal(_))))
+            matches!(&self.prepared.actions[key].execution, Attack(attack)
+                if attack.events.iter().any(|(_, event)| matches!(event, Steal(_))))
         };
         if theft(action) {
-            let uses = self.prepared.actor_setup[actor.index()]
+            let counts = self.technique_counts(actor)?;
+            let uses = self.prepared.actor_setup[actor]
                 .techniques
                 .iter()
                 .filter(|row| theft(row.action))
-                .map(|row| self.technique_uses(actor, row.catalogue).unwrap_or(0))
+                .filter_map(|row| counts.get(&row.catalogue).copied())
                 .fold(0u16, u16::saturating_add);
-            let i = actor.index();
-            self.ledger.achievements[i].qualify(Theft(uses), self.actors[i].control);
+            self.ledger.achievements[actor].qualify(Theft(uses), self.actors[actor].control);
         }
         Some(catalogue)
     }
@@ -59,8 +62,7 @@ impl Battle {
             if self.prepared.elemental_base(id).is_some() {
                 return Ok(());
             }
-            self.ledger.achievements[actor.index()]
-                .admit_technique(id, self.actors[actor.index()].control);
+            self.ledger.achievements[actor].admit_technique(id, self.actors[actor].control);
         }
         let casting = self.prepared.casting(action).is_some();
         ensure!(
@@ -78,8 +80,7 @@ impl Battle {
         let id = self
             .record_technique_use(actor, action, true)
             .context("immediate spell has no learning member")?;
-        self.ledger.achievements[actor.index()]
-            .admit_technique(id, self.actors[actor.index()].control);
+        self.ledger.achievements[actor].admit_technique(id, self.actors[actor].control);
         Ok(())
     }
 
@@ -96,7 +97,7 @@ impl Battle {
         let Some(row) = self.learning_members.iter().find(|row| row.actor == actor) else {
             return Ok(None);
         };
-        let owner = &self.actors[actor.index()];
+        let owner = &self.actors[actor];
         let attempt = LearningAttempt {
             mode,
             current: current_catalogue,
@@ -105,8 +106,8 @@ impl Battle {
         // A free learning use must obey the same scene lock as a command.
         let block_finishers = self.martial_finisher_blocked();
         let resources = &self.prepared;
-        let setup = &resources.actor_setup[actor.index()];
-        let selected = row.member.select_after_count(
+        let setup = &resources.actor_setup[actor];
+        let selected = row.select_after_count(
             attempt,
             |id| {
                 // A form already knows its base artes. Only variants can be learned by use.
@@ -157,7 +158,7 @@ impl Battle {
             return;
         };
         let catalogue = self.prepared.elemental_base(catalogue).unwrap_or(catalogue);
-        self.actors[actor.index()].proficiency =
+        self.actors[actor].proficiency =
             (self.technique_uses(actor, catalogue).unwrap_or(0) / 50).min(5) as u8;
     }
 }

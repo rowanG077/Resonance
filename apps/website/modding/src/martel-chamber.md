@@ -413,7 +413,7 @@ again once you've watched the skit.
 
 Prepare `models/field/props/treasure-chest/interactive` in
 [actors.jsonc](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/fields/martel-chamber/actors.jsonc).
-Keep the `native_models` entry too. Selector `2147418368` is the
+Keep `"selector": 2147418368` on the model entry. This is the
 engine's slot for the standard animated chest. It selects a model. Each
 individual chest gets its own **flag** to remember whether you opened it.
 

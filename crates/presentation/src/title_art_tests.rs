@@ -3,7 +3,7 @@ use crate::saves::title::{
     Selector,
     selector_tests::{prepared, selector, stock},
 };
-use bevy::ecs::system::RunSystemOnce;
+use crate::test_support::TestApp;
 
 struct Fixture {
     app: App,
@@ -24,53 +24,46 @@ impl Fixture {
                 resonance_content::diagnostics::Diagnostics::new(true),
             ));
         let world = app.world_mut();
-        let manifest = serde_json::from_value(serde_json::json!([
+        let manifest: TitleAssets = serde_json::from_value(serde_json::json!([
             {"image":"load.ktx2","size":[152,32],"top":300,"choice":"continue",
              "selected_image":{"image":"selected.ktx2","size":[180,40]}},
             {"image":"logo.ktx2","size":[512,208],"top":24}
         ]))?;
-        let images = Art::textures(&manifest)
-            .map(|t| TitleImage {
-                handle: world.resource_mut::<Assets<Image>>().add(Image::default()),
-                size: [t.width, t.height],
-            })
+        let images = manifest
+            .iter()
+            .flat_map(|art| art.images())
+            .map(|_| TestApp::add_asset(world, Image::default()))
             .collect();
-        let art = Art { manifest, images };
+        let art = Art::new(&manifest, images);
         let mut quads = art
             .quads(
                 Handle::default(),
-                &mut world.resource_mut::<Assets<TitleText>>(),
+                &mut world.edit_resource::<Assets<TitleText>>(),
             )
             .into_iter();
-        let row = world.spawn(quads.next().unwrap()).id();
-        let logo = world.spawn(quads.next().unwrap()).id();
+        let row = world.spawn_node(quads.next().unwrap());
+        let logo = world.spawn_node(quads.next().unwrap());
         world.insert_resource(art);
         Ok(Self { app, row, logo })
     }
 
     fn draw(&mut self, selector: Selector) {
         self.app.insert_resource(selector);
-        self.app.world_mut().run_system_once(layout).unwrap();
+        self.app.run_once(layout);
     }
 
     fn material(&self, entity: Entity) -> &TitleText {
-        let world = self.app.world();
-        let handle = world.get::<MeshMaterial2d<TitleText>>(entity).unwrap();
-        world
-            .resource::<Assets<TitleText>>()
-            .get(&handle.0)
-            .unwrap()
+        self.app
+            .asset(&self.app.component::<MeshMaterial2d<TitleText>>(entity).0)
     }
 
     fn check(&self, entity: Entity, image: usize, [x, y, w, h]: [f32; 4]) {
-        let world = self.app.world();
-        let transform = world.get::<Transform>(entity).unwrap();
-        assert_eq!(transform.scale, Vec3::new(w, h, 1.));
-        assert_eq!(transform.translation.truncate(), Vec2::new(x, y));
-        assert_eq!(
-            self.material(entity).source,
-            world.resource::<Art>().images[image].handle
-        );
+        let transform = self.app.component::<Transform>(entity);
+        resonance_content::observe! {format_args!("title image {image}");
+            transform.scale => Vec3::new(w,h,1.);
+            transform.translation.truncate() => Vec2::new(x,y);
+            self.material(entity).source => self.app.read_resource::<Art>().images[image];
+        }
     }
 }
 
@@ -90,8 +83,8 @@ fn title_drawing_follows_named_choices_positions_and_actual_image_sizes() -> Res
     assert_eq!(f.material(f.logo).opacity_pulse.y, 0.);
     f.draw(stock(&[(OPACITY, 200)])?);
     f.check(f.row, 0, [0., -76., 152., 32.]);
-    for image in &mut f.app.world_mut().resource_mut::<Art>().images {
-        image.size = image.size.map(|v| v / 4);
+    for slot in &mut f.app.edit_resource::<Art>().slots {
+        slot.sizes = slot.sizes.map(|size| size.map(|v| v / 4.));
     }
     f.draw(stock(&[(OPACITY, 200)])?);
     f.check(f.row, 0, [0., -64., 38., 8.]);
@@ -115,12 +108,9 @@ fn title_blends_growth_and_pulse_without_switching_to_the_predicted_texture() ->
         ("menu::title_state::growth[0]", 60),
         ("menu::title_state::growth[1]", 39),
     ])?;
-    f.app
-        .world_mut()
-        .run_system_once(move |mut artwork: saves::title::Artwork| {
-            artwork.paint(Some((future.frame().unwrap(), 0.25)))
-        })
-        .unwrap()?;
+    f.app.run_once(move |mut artwork: saves::title::Artwork| {
+        artwork.paint(Some((future.frame().unwrap(), 0.25)))
+    })?;
     f.check(f.row, 1, [0., -80., 187.5, 47.5]);
     assert_eq!(
         f.material(f.row).opacity_pulse,
@@ -171,9 +161,7 @@ fn title_mod_can_replace_the_controller_or_only_the_paint_program() -> Result<()
     )?);
     let error = f
         .app
-        .world_mut()
-        .run_system_once(|mut artwork: saves::title::Artwork| artwork.paint(None).unwrap_err())
-        .unwrap();
+        .run_once(|mut artwork: saves::title::Artwork| artwork.paint(None).unwrap_err());
     assert!(format!("{error:#}").contains("invalid title image"));
     f.check(f.row, 0, [80., -95., 160., 50.]);
     f.draw(stock(&[(OPACITY, 200)])?);

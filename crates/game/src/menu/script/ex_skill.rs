@@ -72,8 +72,8 @@ menu_reads! {
         };
         gameplay::stats(h.projection().member(h.data()?, loadout))
     };
-    ex_skill::compound(slot: usize, skill_row, index) => |h| {
-        let (menu, cache) = h.cached_service(Service::ExSkills)?;
+    ex_skill::compound(slot: usize, skill_row, index) =>
+        |(menu, cache) = cached_service(Service::ExSkills)| {
         let member = owner(menu)?;
         member.active_gems().get(slot).ok_or("invalid EX slot")?;
         let ex = &menu.data().ex_skills;
@@ -130,7 +130,8 @@ mod tests {
     // The shared metadata fixture has no EX boards. Give its first character
     // four levels, a learned compound and one of every gem, including Max.
     fn menu() -> anyhow::Result<Menu> {
-        let (mut session, mut data, mut party) = fixture();
+        let (mut session, mut party) = fixture();
+        let data = crate::menu_fixture::rules_mut(&mut session);
         let skill = |n: usize| SkillKey::new(format!("ex-skills/test-{n}")).unwrap();
         for index in 0..=16 {
             data.ex_skills.skills.insert(
@@ -155,22 +156,14 @@ mod tests {
             },
         );
         data.ex_skills.characters.insert(character(1), board);
-        let data = Arc::new(data);
-        Arc::make_mut(&mut session).rules = Some(data.clone());
         party.bind_rules(&session);
-        for id in &data.ex_skills.gem_items {
-            party
-                .change_item(&session, id, 1)
-                .map_err(anyhow::Error::msg)?;
+        for id in &session.rules.ex_skills.gem_items {
+            party.change_item(&session, id, 1).runtime()?;
         }
         party.members[0].ex_gems[2] = 1;
         party.members[0].ex_skills[2] = Some(skill(0));
         party.members[0].compound_ex_skills.insert(skill(16));
-        let mut menu = field_menu(
-            Page::ExSkills,
-            (session, data, party),
-            Some(Catalog::stock()?),
-        );
+        let mut menu = field_menu(Page::ExSkills, (session, party), Some(Catalog::stock()?));
         menu.prime_page()?;
         Ok(menu)
     }
@@ -196,25 +189,19 @@ mod tests {
     fn confirmation_keeps_the_gem_level_when_inventory_rows_move() -> anyhow::Result<()> {
         use Button::{Accept, Down};
         let mut menu = menu()?;
-        tap(&mut menu, Accept, Some(2));
-        for _ in 0..7 {
-            assert_eq!(menu.step(Default::default()), None);
-        }
-        tap(&mut menu, Down, Some(1));
-        tap(&mut menu, Accept, Some(2));
-        assert_eq!(
-            menu.script_frame()
-                .unwrap()
-                .value("menu::ex_state::view.caption.gem"),
-            Some(2)
+        assert_eq!(tap(&mut menu, Accept), Some(2));
+        menu.settle_for(7);
+        run_steps!(|key| tap(&mut menu, key);
+            [Down => Some(1), Accept => Some(2)]
+                menu.script_frame().unwrap().value("menu::ex_state::view.caption.gem") => Some(2);
         );
 
         // Removing the first row makes the second row a level 3 gem.
-        let first = menu.resources.as_ref().unwrap().data.ex_skills.gem_items[0].clone();
+        let first = menu.data().ex_skills.gem_items[0].clone();
         menu.party_mut().items.remove(&first);
-        tap(&mut menu, Accept, Some(2));
+        assert_eq!(tap(&mut menu, Accept), Some(2));
         assert_eq!(menu.member().active_gems()[0], 2);
-        let gems = &menu.resources.as_ref().unwrap().data.ex_skills.gem_items;
+        let gems = &menu.data().ex_skills.gem_items;
         for (i, gem) in gems.iter().enumerate() {
             assert_eq!(menu.party().items.contains_key(gem), i >= 2);
         }

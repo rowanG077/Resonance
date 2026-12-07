@@ -1,86 +1,67 @@
 //! Ordered title awards over the same key-based party and item rules.
 
-#[symphonia_script::asset(sparse(battle), strict, Default)]
-pub struct TitleAwardRules {
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub priorities: std::collections::BTreeMap<crate::titles::Key, i32>,
-    pub levels: Vec<LevelTitleAward>,
-    pub combos: Vec<ComboTitleAward>,
-    pub battle: Vec<BattleTitleAward>,
-    pub equipment: Vec<EquipmentTitleAward>,
-}
+pub type TitleAwardRules = Vec<TitleAward>;
+
 #[symphonia_script::asset]
-pub struct BattleTitleAward {
+pub struct TitleAward {
     pub character: crate::characters::Key,
     pub title: crate::titles::Key,
-    pub order: i32,
-    pub manual: bool,
-    pub at_entry: bool,
-    pub formation: Option<crate::battle_rules::FormationKey>,
-    pub check: crate::titles::BattleCheck,
+    pub priority: Option<i32>,
+    pub award: crate::titles::Award,
 }
-#[symphonia_script::asset]
-pub struct LevelTitleAward {
-    pub character: crate::characters::Key,
-    pub title: crate::titles::Key,
-    pub minimum: u8,
-}
-#[symphonia_script::asset]
-pub struct ComboTitleAward {
-    pub character: crate::characters::Key,
-    pub title: crate::titles::Key,
-    pub minimum: u16,
-}
-#[symphonia_script::asset(sparse(check_leader))]
-pub struct EquipmentTitleAward {
-    pub character: crate::characters::Key,
-    pub title: crate::titles::Key,
-    #[serde(default)]
-    pub order: i32,
-    pub check_leader: bool,
-    pub requirements: Vec<EquipmentRequirement>,
+
+impl TitleAward {
+    /// Levels precede combos, then equipment and battle checks interleave.
+    /// Equipment wins equal order. A stable sort preserves catalogue ties.
+    pub fn notice_order(&self) -> (u8, i32, bool) {
+        use crate::titles::Condition::*;
+        let (phase, battle) = match self.award.condition {
+            Level { .. } => (0, false),
+            Combo { .. } => (1, false),
+            Equipment { .. } => (2, false),
+            Battle { .. } => (2, true),
+        };
+        (phase, self.award.order, battle)
+    }
 }
 #[symphonia_script::asset]
 pub struct EquipmentRequirement {
     pub slots: Vec<crate::titles::Slot>,
     pub items: Vec<crate::items::Key>,
 }
-impl EquipmentTitleAward {
-    pub fn matches(&self, equipment: &[Option<crate::items::Key>; 6]) -> bool {
-        self.requirements.iter().all(|requirement| {
-            requirement.slots.iter().any(|slot| {
-                equipment
-                    .get(*slot as usize)
-                    .and_then(Option::as_ref)
-                    .is_some_and(|item| requirement.items.contains(item))
-            })
+pub fn equipment_matches(
+    requirements: &[EquipmentRequirement],
+    equipment: &[Option<crate::items::Key>; 6],
+) -> bool {
+    requirements.iter().all(|requirement| {
+        requirement.slots.iter().any(|slot| {
+            equipment
+                .get(*slot as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(|item| requirement.items.contains(item))
         })
-    }
+    })
 }
 
 #[test]
 fn equipment_requires_each_group_and_accepts_slot_and_item_alternatives() {
     use crate::titles::Slot;
     let item = |number| crate::items::Key::new(format!("items/item-{number}")).unwrap();
-    let rule = EquipmentTitleAward {
-        character: crate::characters::Key::new("characters/sheena").unwrap(),
-        title: crate::titles::Key::new("titles/sheena/test").unwrap(),
-        order: 0,
-        check_leader: false,
-        requirements: vec![
-            EquipmentRequirement {
-                slots: vec![Slot::Accessory1, Slot::Accessory2],
-                items: vec![item(2)],
-            },
-            EquipmentRequirement {
-                slots: vec![Slot::Arm],
-                items: vec![item(3), item(4)],
-            },
-        ],
+    let requirements = [
+        EquipmentRequirement {
+            slots: vec![Slot::Accessory1, Slot::Accessory2],
+            items: vec![item(2)],
+        },
+        EquipmentRequirement {
+            slots: vec![Slot::Arm],
+            items: vec![item(3), item(4)],
+        },
+    ];
+    let matches = |values: [u8; 6]| {
+        equipment_matches(&requirements, &values.map(|id| (id != 0).then(|| item(id))))
     };
-    let equipment = |values: [u8; 6]| values.map(|id| (id != 0).then(|| item(id)));
-    assert!(rule.matches(&equipment([0, 0, 0, 2, 0, 3])));
-    assert!(rule.matches(&equipment([0, 0, 0, 0, 2, 4])));
-    assert!(!rule.matches(&equipment([2, 0, 0, 0, 0, 3])));
-    assert!(!rule.matches(&equipment([0, 0, 0, 2, 0, 2])));
+    assert!(matches([0, 0, 0, 2, 0, 3]));
+    assert!(matches([0, 0, 0, 0, 2, 4]));
+    assert!(!matches([2, 0, 0, 0, 0, 3]));
+    assert!(!matches([0, 0, 0, 2, 0, 2]));
 }

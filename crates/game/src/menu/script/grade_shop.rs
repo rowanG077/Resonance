@@ -34,12 +34,12 @@ menu_reads! {
 menu_api! {
     grade_shop::purchase(basket) -> Bool => |h| {
         h.require_page(h.menu.page() == Page::GradeShop)?;
-        h.require_update()?;
+        h.updating()?;
         reject!(h.menu.closed || h.menu.checkpoint.is_none(), "Grade Shop needs an active checkpoint");
         // Only the New Game Plus service can debit Grade and grant benefits.
         let menu = h.stage_party()?;
         let Some(resources) = &menu.resources else { return scalar(false) };
-        let shop = &resources.data.grade_shop;
+        let shop = &resources.session.rules.grade_shop;
         let Ok(selected) = benefits(shop, basket) else { return scalar(false) };
         let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
         reject!(party.buy_new_game_plus(shop, selected).is_err());

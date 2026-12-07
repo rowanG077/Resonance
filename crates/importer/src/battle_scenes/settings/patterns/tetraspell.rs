@@ -3,11 +3,9 @@ use super::*;
 
 pub(super) fn read(image: &PeImage, voice: &Voice<'_>) -> Result<SpellRecipe> {
     let descriptor = image.word(0x8e9b08 + 298 * 4)?;
-    ensure!(
-        image.word(descriptor)? == 0x41a310
-            && image.word(descriptor + 4)? == 0x4280b0
-            && image.word(descriptor + 8)? == 0x41a880,
-        "Tetraspell native handler changed"
+    requirements!("Tetraspell native handler changed" =>
+        image.word(descriptor)? == 0x41a310, image.word(descriptor + 4)? == 0x4280b0,
+        image.word(descriptor + 8)? == 0x41a880
     );
     image.verify(
         "Tetraspell callback",
@@ -57,14 +55,8 @@ pub(super) fn read(image: &PeImage, voice: &Voice<'_>) -> Result<SpellRecipe> {
             })
             .collect(),
         cutin: Some(PatternCutin {
-            tick,
-            duration: 64,
-            hold_ticks: 61,
-            voices: vec![(tick, voice(line)?)],
-            reveal: None,
-            deferred_notice: None,
             enemy_portrait: Some(battle_scene::EnemyPortrait::Shared),
-            enemy_speaker: None,
+            ..portrait(tick, 64, 61, vec![(tick, voice(line)?)])
         }),
         ..PatternSpell::new(GROUND)
     };

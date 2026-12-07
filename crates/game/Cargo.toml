@@ -21,6 +21,7 @@ symphonia-script-compiler.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+resonance-battle = { workspace = true, features = ["test-support"] }
 resonance-formats = { workspace = true, features = ["media"] }
 resonance-content = { workspace = true, features = ["test-support"] }
 tempfile = "3"

@@ -14,6 +14,16 @@ pub(crate) enum Binding {
     Unmatched,
 }
 
+impl Curve {
+    fn channel<const N: usize>(&self, values: Vec<[f32; N]>) -> Channel<N> {
+        Channel {
+            interpolation: self.interpolation,
+            times: map_rows(&self.times, |t| t / SOURCE_HZ),
+            values,
+        }
+    }
+}
+
 impl Animation {
     pub(crate) fn binding(&self, rig: &Rig) -> Binding {
         if self.targets.is_empty() {
@@ -51,19 +61,12 @@ impl Animation {
     }
 
     fn bake(&self, source: &Rig, model: &Rig, skeleton: &Skeleton, sparse: bool) -> Result<Motion> {
-        ensure!(
-            skeleton.bones.len() == model.nodes.len(),
-            "Steam animation rig count differs"
+        requirements!("Steam animation rig count differs" =>
+            skeleton.bones.len() == model.nodes.len()
         );
-        let names = model.joint_names();
-        ensure!(
-            skeleton
-                .bones
-                .iter()
-                .zip(&names)
-                .all(|(bone, name)| bone.name == *name),
-            "Steam animation rig names differ"
-        );
+        native!(names = model.joint_names() =>
+            skeleton.bones.iter().zip(&names).all(|(bone, name)| bone.name == *name),
+            "Steam animation rig names differ");
         let bindings = source
             .nodes
             .iter()
@@ -73,32 +76,23 @@ impl Animation {
         // Reset each declared channel before selecting curves.
         // Shared sparse playback can retain an outgoing pose, so make those
         // resets explicit standard channels in the cook, including absent bones.
-        let constant = |value| Channel {
-            interpolation: Interpolation::Step,
-            times: vec![0.],
-            values: vec![value],
-        };
-        let mut tracks = model
-            .nodes
-            .iter()
-            .map(|node| {
-                let rest = coordinates::transform(node.rest);
-                if sparse {
-                    return NodeTrack::new(rest);
-                }
-                NodeTrack {
-                    visibility: None,
-                    bind: rest,
-                    translation: Some(constant(rest.translation)),
-                    rotation: Some(Channel {
-                        interpolation: Interpolation::Step,
-                        times: vec![0.],
-                        values: vec![rest.rotation],
-                    }),
-                    scale: Some(constant(rest.scale)),
-                }
+        fn constant<const N: usize>(value: [f32; N]) -> Option<Channel<N>> {
+            Some(Channel {
+                interpolation: Interpolation::Step,
+                times: vec![0.],
+                values: vec![value],
             })
-            .collect::<Vec<_>>();
+        }
+        let mut tracks = map_rows(&model.nodes, |node| {
+            let rest = coordinates::transform(node.rest);
+            let mut track = NodeTrack::new(rest);
+            if !sparse {
+                track.translation = constant(rest.translation);
+                track.rotation = constant(rest.rotation);
+                track.scale = constant(rest.scale);
+            }
+            track
+        });
         let declared = &source.animation_bindings;
         for target in &self.targets {
             // A clip may contain channels for other costumes and model parts.
@@ -112,34 +106,17 @@ impl Animation {
             let rest = coordinates::transform(source.nodes[bone].rest);
             let node = lookup!(mut tracks[bone] => "missing bound Steam node")?;
             let curve = &self.curves[target.curve];
-            let channel = |values| Channel {
-                interpolation: curve.interpolation,
-                times: curve.times.iter().map(|t| t / SOURCE_HZ).collect(),
-                values,
-            };
             match target.kind {
                 3 => {
-                    node.scale = Some(channel(
-                        curve
-                            .values
-                            .iter()
-                            // Scale keys are offsets from the native rest
-                            // scale, including non-unit and mirrored axes.
-                            .map(|v| std::array::from_fn(|i| rest.scale[i] + v[i]))
-                            .collect(),
-                    ))
+                    node.scale = Some(curve.channel(map_rows(&curve.values, |v| {
+                        std::array::from_fn(|i| rest.scale[i] + v[i])
+                    })))
                 }
                 0x20003 => {
-                    node.translation = Some(channel(
-                        curve
-                            .values
-                            .iter()
-                            .map(|v| {
-                                let delta = coordinates::vector([v[0], v[1], v[2]]);
-                                std::array::from_fn(|i| rest.translation[i] + delta[i])
-                            })
-                            .collect(),
-                    ))
+                    node.translation = Some(curve.channel(map_rows(&curve.values, |v| {
+                        let delta = coordinates::vector([v[0], v[1], v[2]]);
+                        std::array::from_fn(|i| rest.translation[i] + delta[i])
+                    })))
                 }
                 0x10014 => {
                     let values = read_rows(&curve.values, |&value| {
@@ -152,34 +129,29 @@ impl Animation {
                             .normalize()
                             .to_array())
                     })?;
-                    node.rotation = Some(Channel {
-                        interpolation: curve.interpolation,
-                        times: curve.times.iter().map(|t| t / SOURCE_HZ).collect(),
-                        values,
-                    });
+                    node.rotation = Some(curve.channel(values));
                 }
                 0x80001 => {
                     let visible = f32::from(u8::from(source.nodes[bone].visible));
-                    node.visibility = Some(Box::new(Channel {
-                        interpolation: Interpolation::Step,
-                        times: curve.times.iter().map(|t| t / SOURCE_HZ).collect(),
-                        values: curve.values.iter().map(|v| [visible + v[0]]).collect(),
-                    }));
+                    let mut keys = curve.channel(map_rows(&curve.values, |v| [visible + v[0]]));
+                    keys.interpolation = Interpolation::Step;
+                    node.visibility = Some(Box::new(keys));
                 }
                 kind => anyhow::bail!("unsupported Steam animation channel {kind:#x}"),
             }
         }
         let motion = Motion {
             duration_frames: self.duration_frames * FRAME_HZ / SOURCE_HZ,
-            tracks: tracks
-                .into_iter()
-                .enumerate()
-                .filter(|(_, node)| node.channels().any() || node.visibility.is_some())
-                .map(|(bone, node)| Track {
+            tracks: map_rows(
+                tracks
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(_, node)| node.channels().any() || node.visibility.is_some()),
+                |(bone, node)| Track {
                     bone: bone as u16,
                     nodes: vec![node.into()],
-                })
-                .collect(),
+                },
+            ),
         };
         motion.validate(skeleton)?;
         Ok(motion)

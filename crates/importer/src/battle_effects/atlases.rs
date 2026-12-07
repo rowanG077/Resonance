@@ -73,9 +73,8 @@ impl<'a> Atlases<'a> {
             match (kind, slot) {
                 (AtlasBank::Arena(_), 9) if name.to_ascii_lowercase().ends_with(".pac") => {
                     package = self.source.package(name)?;
-                    ensure!(
-                        package.len() == 2,
-                        "paired arena atlas must have color and opacity images"
+                    requirements!("paired arena atlas must have color and opacity images" =>
+                        package.len() == 2
                     );
                     name = package.name(0, "missing arena color atlas")?;
                     opacity = Some(package.name(1, "missing arena opacity atlas")?);
@@ -84,9 +83,8 @@ impl<'a> Atlases<'a> {
                     let path = format!("{owner}/textures/portrait.ktx2");
                     let icon =
                         crate::ui_images::cook(self.source, self.library, name, &path, false)?;
-                    ensure!(
-                        [icon.width, icon.height] == [32, 32],
-                        "invalid enemy HUD portrait: {name}"
+                    requirements!("invalid enemy HUD portrait: {name}" =>
+                        [icon.width, icon.height] == [32, 32]
                     );
                     portrait = Some(icon);
                 }
@@ -111,7 +109,7 @@ impl<'a> Atlases<'a> {
             // Set zero is for fixed artwork. Each layer appends one set per
             // sprite in declaration order, even when their page counts differ.
             for (index, plan) in plans.iter().enumerate() {
-                if let Declaration::Particle { visual, .. } = &mut bank.templates[plan.member] {
+                if let Declaration::Particle { visual, .. } = &mut bank.actors[plan.member] {
                     visual.texture = ParticleTexture::Atlas {
                         slot,
                         dual: opacity.is_some() && visual.texture.dual(),

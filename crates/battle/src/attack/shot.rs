@@ -1,6 +1,7 @@
 //! Relative projectile placement is resolved from the actor at release.
-use crate::{ActionId, ActorId, Battle, ProjectileDefinition};
-use anyhow::{Result, ensure};
+use crate::{ProjectileDefinition, action::ActionTick};
+use anyhow::Result;
+use resonance_content::requirements;
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -12,7 +13,7 @@ pub struct ProjectileShot {
     pub scatter: Option<ProjectileScatter>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProjectileScatter {
     /// Independent signed grid positions along world X and Z.
     pub position_range: u16,
@@ -25,59 +26,29 @@ pub struct ProjectileScatter {
 impl ProjectileShot {
     pub(super) fn validate(&self) -> Result<()> {
         self.definition.validate_independent_launch()?;
-        ensure!(
-            self.offset.iter().all(|value| value.is_finite()) && self.heading_offset.is_finite(),
-            "invalid projectile placement"
+        requirements!("invalid projectile placement" =>
+            self.offset.iter().all(|value| value.is_finite()), self.heading_offset.is_finite()
         );
         if let Some(scatter) = self.scatter {
-            ensure!(
-                scatter.position_range > 0
-                    && scatter.lateral_range > 0
-                    && scatter.position_step.is_finite()
-                    && scatter.lateral_step.is_finite()
-                    && self.definition.motion.velocity_jitter == [0.; 3],
-                "invalid projectile scatter"
+            requirements!("invalid projectile scatter" =>
+                scatter.position_range > 0, scatter.lateral_range > 0,
+                scatter.position_step.is_finite(), scatter.lateral_step.is_finite(),
+                self.definition.motion.velocity_jitter == [0.; 3]
             );
         }
         Ok(())
     }
 
-    pub(super) fn emit(
-        &self,
-        battle: &mut Battle,
-        action: ActionId,
-        actor: ActorId,
-        target: ActorId,
-    ) -> Result<()> {
-        let owner = battle.actor(actor)?;
+    pub(super) fn emit(&self, tick: &mut ActionTick<'_>) -> Result<()> {
+        let owner = tick.battle.actor(tick.sequence.actor)?;
         let mut launch = crate::projectile::Launch::from(owner.heading + self.heading_offset);
         let offset = crate::geometry::rotate(self.offset, owner.heading);
         let mut position = std::array::from_fn(|axis| owner.position[axis] + offset[axis]);
         if let Some(scatter) = self.scatter {
-            #[cfg(any(test, feature = "test-support"))]
-            let observed = battle
-                .random_inputs
-                .as_mut()
-                .map(|inputs| {
-                    inputs.scatter(
-                        crate::random_inputs::Key {
-                            clock: battle.ledger.elapsed_ticks,
-                            owner: actor,
-                            target,
-                            action: action.0,
-                            contact: crate::random_inputs::Contact::Projectile(
-                                battle.next_projectile,
-                            ),
-                        },
-                        scatter,
-                    )
-                })
-                .transpose()?;
-            #[cfg(any(test, feature = "test-support"))]
-            let [x, z, lateral] =
-                observed.unwrap_or_else(|| std::array::from_fn(|_| battle.random.next_u16()));
-            #[cfg(not(any(test, feature = "test-support")))]
-            let [x, z, lateral] = std::array::from_fn(|_| battle.random.next_u16());
+            let [x, z, lateral] = tick.projectile_samples(
+                #[cfg(any(test, feature = "test-support"))]
+                |inputs, key| inputs.scatter(key, scatter),
+            )?;
             let sample =
                 |value: u16, range: u16| (i32::from(value as i16) % i32::from(range)) as f32;
             position[0] += scatter.position_step * sample(x, scatter.position_range);
@@ -86,14 +57,6 @@ impl ProjectileShot {
             velocity[0] += scatter.lateral_step * sample(lateral, scatter.lateral_range);
             launch.velocity = Some(velocity);
         }
-        battle.emit_at(
-            self.definition.clone(),
-            action,
-            actor,
-            target,
-            position,
-            launch,
-        )?;
-        Ok(())
+        tick.emit(self.definition.clone(), position, launch)
     }
 }

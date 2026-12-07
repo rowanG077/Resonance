@@ -43,8 +43,7 @@ fn repeated_nested_collections_reuse_storage_without_system_calls() {
         assert_eq!(*first_address.get_or_insert(address), address);
         drop(values);
     }
-    assert_eq!(system_calls(), before);
-    assert!(arena.used() > 0);
+    observe!(system_calls() => before, arena.used() > 0);
 }
 
 #[test]
@@ -88,8 +87,7 @@ fn alignment_zeroing_reallocation_and_exhaustion_respect_allocator_contracts() {
 fn system_reallocation_preserves_header_and_unwinding_restores_allocator() {
     let mut values = vec![7_u64; 16];
     values.resize(1000, 8);
-    assert_eq!(values[15], 7);
-    assert_eq!(values[999], 8);
+    observe!(values[15] => 7, values[999] => 8);
     let mut arena = Arena::new(65536).unwrap();
     let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = arena.run(|| {
@@ -125,8 +123,7 @@ fn exhaustion_discards_infallible_collections_and_allows_a_fresh_scope() {
     let mut arena = Arena::new(128).unwrap();
     let before = system_calls();
     let result = arena.run(|| (vec![1u8; 32], vec![2u8; 4096]));
-    assert_eq!(result.unwrap_err(), Error::OutOfMemory);
-    assert!(ACTIVE.get().is_null());
+    observe!(result.unwrap_err() => Error::OutOfMemory, ACTIVE.get().is_null());
     let after = system_calls();
     assert_eq!(after.0 - before.0, 1);
     assert_eq!(after.1 - before.1, 1);

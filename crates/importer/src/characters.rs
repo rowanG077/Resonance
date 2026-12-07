@@ -25,13 +25,9 @@ pub(crate) fn cook(
     titles: &titles::Bindings,
 ) -> Result<()> {
     let image = menu.image;
-    let names = menu.directory(0x8cf10c)?;
-    let formats = menu.directory(0x8b87a0)?;
-    let growth_rows = image.rows::<14>(GROWTH, 9)?;
-    ensure!(
-        growth_rows[5] == growth_rows[8],
-        "magic swordsmen have different growth"
-    );
+    native!(reader menu; directory { names: 0x8cf10c, formats: 0x8b87a0 });
+    native!(growth_rows = image.rows::<14>(GROWTH, 9)? =>
+        growth_rows[5] == growth_rows[8], "magic swordsmen have different growth");
     let rows = image.rows::<STRIDE>(CHARACTERS, 11)?;
     let mut characters = BTreeMap::new();
     for (index, record) in techniques::learning_lists(image)?.enumerate() {
@@ -80,14 +76,10 @@ pub(crate) fn cook(
         },
     );
     let bindings = authoring::native_bindings::<Entry, CharacterId>()?;
-    ensure!(
-        characters.len() == bindings.iter().count(),
-        "missing character names"
-    );
+    requirements!("missing character names" => characters.len() == bindings.iter().count());
     for (id, character) in &characters {
-        ensure!(
-            !character.name.is_empty() && !character.name.chars().any(char::is_control),
-            "invalid character name {id}"
+        requirements!("invalid character name {id}" =>
+            !character.name.is_empty(), !character.name.chars().any(char::is_control)
         );
     }
     let mut experience = image.words::<252>(EXPERIENCE)?.to_vec();
@@ -118,14 +110,13 @@ pub(crate) fn cook(
         initial,
         group_item_gate: Some(source_key(1)?),
     };
-    let mut lessons = Vec::new();
-    for (owner, artes) in learning {
+    let lessons = read_rows(learning, |(owner, artes)| {
         let learning: characters::Learning = output::ordered(artes)?;
-        lessons.push((
+        Ok((
             resonance_content::resources::Key::new(owner.as_str())?,
             learning,
-        ));
-    }
+        ))
+    })?;
     output::family(library, characters)?;
     output::family(library, lessons)?;
     library.save("bindings/characters.jsonc", &bindings)?;
@@ -137,12 +128,8 @@ fn growth(row: &[u8]) -> GrowthTable {
         .into_iter()
         .enumerate()
         .filter_map(|(index, stat)| {
-            let base = row[index * 2];
-            let random = row[index * 2 + 1];
-            if base == 0 && random == 0 {
-                return None;
-            }
-            Some((stat, Gain::from_parts(stat, base, random)))
+            let [base, random] = row.as_chunks::<2>().0[index];
+            (base != 0 || random != 0).then(|| (stat, Gain::from_parts(stat, base, random)))
         })
         .collect()
 }
@@ -196,8 +183,7 @@ fn initial(
     )?;
     let mut ex_gems = BTreeMap::new();
     for slot in 0..4 {
-        let level = row[0xea + slot];
-        let skill = row[0xee + slot];
+        native!(le row; u8 { level: 0xea + slot, skill: 0xee + slot });
         if level == 0 && skill == 0 {
             continue;
         }

@@ -1,43 +1,18 @@
 //! Enemy gameplay inputs, available independently of body and attachment artwork.
-use crate::battle_action::{POSE_BLEND, POSE_RATE};
-use crate::battle_martial::{ContactBurst, Landing, Launch, Seal, Shockwave};
+use crate::battle_action::ActionPose;
 use serde::Deserialize;
-use std::collections::BTreeMap;
 
 pub mod document;
 pub mod rules;
 
 /// Extra effects and releases for an enemy's physical arte. The attack itself
 /// owns the enemy's poses, contacts, captions and recovery.
-#[symphonia_script::asset(sparse(skill_effects, launches, shockwaves), omit_none, strict)]
+#[symphonia_script::asset(strict)]
 pub struct Physical {
     /// Also supplies the default artwork for callback projectiles and presentation.
     pub arte: crate::arte::document::Key,
-    pub effect: Option<u16>,
-    /// Use this arte's skill artwork for the opening effect and melee hits.
-    pub skill_effects: bool,
-    #[asset_schema(as = "BTreeMap<u8, crate::battle_action::ActionHit>")]
-    #[serde(
-        default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "crate::battle_martial::read_slots"
-    )]
-    pub callback_hits: BTreeMap<u8, crate::battle_action::ActionHit>,
-    pub launches: Vec<Launch>,
-    pub landing: Option<Landing>,
-    pub shockwaves: Vec<Shockwave>,
-    pub contact_burst: Option<ContactBurst>,
-    pub seal: Option<Seal>,
-}
-
-impl Physical {
-    pub(crate) fn sounds(&self) -> impl Iterator<Item = crate::battle_voice::Sound> + '_ {
-        self.callback_hits
-            .values()
-            .chain(self.shockwaves.iter().map(|pulse| &pulse.hit))
-            .chain(self.contact_burst.iter().map(|burst| &burst.hit))
-            .filter_map(|hit| hit.sound.map(crate::battle_voice::Sound::Cue))
-    }
+    #[serde(flatten)]
+    pub callbacks: crate::battle_martial::Callbacks,
 }
 
 #[symphonia_script::asset(snake_case, Copy, PartialEq, Eq)]
@@ -66,10 +41,12 @@ impl WeaponVisibility {
 
 /// Optional opening shot and the final enemy's defeat hold.
 #[symphonia_script::asset(sparse(conversation))]
-#[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>"))]
+#[serde(bound(
+    deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>, P: Deserialize<'de>, Q: Deserialize<'de>"
+))]
 #[derive(symphonia_script::TryMap)]
-pub struct Presentation<C = u8, A = crate::battle_voice::Sound, E = u16> {
-    pub opening: Option<Opening<C, A, E>>,
+pub struct Presentation<C = u8, A = crate::battle_voice::Sound, E = u16, P = ActionPose, Q = P> {
+    pub opening: Option<Opening<C, A, E, P, Q>>,
     pub defeat: crate::battle_voice::TimedVoice<A>,
     pub conversation: Option<HealthConversation<C, A>>,
 }
@@ -114,17 +91,21 @@ pub struct ConversationLine<C = u8, A = crate::battle_voice::Sound> {
 
 /// An opening either holds for a voice or plays an authored entrance.
 #[symphonia_script::asset(snake_case)]
-#[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>"))]
+#[serde(bound(
+    deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>, P: Deserialize<'de>, Q: Deserialize<'de>"
+))]
 #[derive(symphonia_script::TryMap)]
-pub enum Opening<C = u8, A = crate::battle_voice::Sound, E = u16> {
+pub enum Opening<C = u8, A = crate::battle_voice::Sound, E = u16, P = ActionPose, Q = P> {
     Voice(crate::battle_voice::TimedVoice<A>),
-    Entrance(Entrance<C, A, E>),
+    Entrance(Entrance<C, A, E, P, Q>),
 }
 
 #[symphonia_script::asset(sparse(reveal_at, hide_combat_indicators, staging))]
-#[serde(bound(deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>"))]
+#[serde(bound(
+    deserialize = "C: Deserialize<'de>, A: Deserialize<'de>, E: Deserialize<'de>, P: Deserialize<'de>, Q: Deserialize<'de>"
+))]
 #[derive(symphonia_script::TryMap)]
-pub struct Entrance<C = u8, A = crate::battle_voice::Sound, E = u16> {
+pub struct Entrance<C = u8, A = crate::battle_voice::Sound, E = u16, P = ActionPose, Q = P> {
     pub ticks: u16,
     pub gravity: f32,
     pub flash: Option<EntranceFlash>,
@@ -133,7 +114,7 @@ pub struct Entrance<C = u8, A = crate::battle_voice::Sound, E = u16> {
     /// Vertical impulses applied before movement, indexed by actor age.
     pub launches: Vec<(u16, f32)>,
     /// Presentation cues run after movement, indexed by the displayed update.
-    pub cues: Vec<(u16, EntranceCue<A, E>)>,
+    pub cues: Vec<(u16, EntranceCue<A, E, P, Q>)>,
     pub camera: EntranceCamera,
     /// Maximum height of each cinematic bar in a 480-pixel viewport.
     #[serde(default)]
@@ -201,19 +182,11 @@ pub struct EntranceCamera {
 
 #[symphonia_script::asset(snake_case, Copy)]
 #[derive(symphonia_script::TryMap)]
-pub enum EntranceCue<A = crate::battle_voice::Sound, E = u16> {
+pub enum EntranceCue<A = crate::battle_voice::Sound, E = u16, P = ActionPose, Q = P> {
     Height(f32),
     Vertical(f32),
     AnimationRate(f32),
-    Pose {
-        #[serde(with = "crate::battle_motion")]
-        clip: u16,
-        #[initial(POSE_RATE)]
-        rate: f32,
-        repeat: bool,
-        #[initial(POSE_BLEND)]
-        blend: u8,
-    },
+    Pose(P),
     StageTint {
         color: [u8; 3],
         duration: u16,
@@ -230,15 +203,7 @@ pub enum EntranceCue<A = crate::battle_voice::Sound, E = u16> {
     Voice(A),
     PartyVoice(A),
     PartyActiveExpression,
-    PartyPose {
-        #[serde(with = "crate::battle_motion")]
-        clip: u16,
-        #[initial(POSE_RATE)]
-        rate: f32,
-        repeat: bool,
-        #[initial(POSE_BLEND)]
-        blend: u8,
-    },
+    PartyPose(Q),
     Dissolve,
     Sound(A),
     Shake {

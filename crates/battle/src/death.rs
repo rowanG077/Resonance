@@ -1,4 +1,5 @@
 //! Death and revival change availability independently of their visual feedback.
+use crate::attack::PlayPose;
 use crate::{Actor, ActorId, Battle, Cue, Side};
 use anyhow::{Result, ensure};
 
@@ -45,20 +46,11 @@ impl Battle {
     pub fn end_overlimit(&mut self, id: ActorId) -> Result<()> {
         ensure!(!self.ended, "Over Limit change after battle completion");
         self.actor(id)?;
-        let actor = &mut self.actors[id.index()];
+        let actor = &mut self.actors[id];
         if actor.overlimit.is_active() {
             actor.overlimit = crate::OverLimit::default();
         }
         Ok(())
-    }
-
-    fn react_to_ally_death(&mut self, victim: ActorId) {
-        for index in 0..self.actors.len() {
-            let actor = &self.actors[index];
-            if index != victim.index() && actor.side == Side::Party && actor.available() {
-                self.gain_overlimit(ActorId(index as u8), 10);
-            }
-        }
     }
 
     pub(crate) fn advance_dead(&mut self, index: usize) {
@@ -80,7 +72,7 @@ impl Battle {
         if !self.defeat_actor(id, cues) {
             return false;
         }
-        if let Some(layers) = self.prepared.actor_setup[id.index()].knockout_expression {
+        if let Some(layers) = self.prepared.actor_setup[id].knockout_expression {
             self.model_requests
                 .push(crate::ModelRequest::KnockoutExpression { actor: id, layers });
         }
@@ -95,22 +87,27 @@ impl Battle {
                 actor: id,
                 alternate: false,
             });
-            self.actors[id.index()].reaction.defeat_pose = DefeatPose::Preserve;
+            self.actors[id].reaction.defeat_pose = DefeatPose::Preserve;
         }
     }
 
     /// Scripted deaths supply their own feedback through the action timeline.
     pub(crate) fn defeat_actor(&mut self, id: ActorId, cues: &mut Vec<Cue>) -> bool {
-        if self.actors[id.index()].availability == ActorAvailability::Dead {
+        if self.actors[id].availability == ActorAvailability::Dead {
             return false;
         }
         self.disable_actor(id, ActorAvailability::Dead, cues);
-        if self.actors[id.index()].side == Side::Party {
-            let first = self.actors[id.index()].control_slot == crate::ControllerPort::One;
+        if self.actors[id].side == Side::Party {
+            let first = self.actors[id].control_slot == crate::ControllerPort::One;
             self.ledger.death(id, first);
-            self.react_to_ally_death(id);
+            for ally in self.actor_ids() {
+                let actor = &self.actors[ally];
+                if actor.side == Side::Party && actor.available() {
+                    self.gain_overlimit(ally, 10);
+                }
+            }
         }
-        let actor = &mut self.actors[id.index()];
+        let actor = &mut self.actors[id];
         actor.sample_gauge_trails();
         actor.reaction.defeat_pose = DefeatPose::Hit;
         actor.time_stop = 0;
@@ -134,7 +131,7 @@ impl Battle {
         cues: &mut Vec<Cue>,
     ) {
         self.cancel_actor_tasks(id, cues);
-        let actor = &mut self.actors[id.index()];
+        let actor = &mut self.actors[id];
         let stone = status == ActorAvailability::Petrified;
         if actor.conditions.clear_base(stone) {
             actor.elements.enchantment = None;
@@ -152,13 +149,13 @@ impl Battle {
 
     pub(crate) fn enter_revival(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
         self.interrupt_actor(id, cues);
-        let actor = &mut self.actors[id.index()];
+        let actor = &mut self.actors[id];
         actor.reaction.protection.recover();
         actor.reaction.recoil = Default::default();
         actor.reaction.defeat_pose = DefeatPose::Hit;
         actor.availability = ActorAvailability::Active;
-        if let Some((pose, ticks)) = self.prepared.actor_setup[id.index()].revival {
-            pose.play(self, id.index());
+        if let Some((pose, ticks)) = self.prepared.actor_setup[id].revival {
+            pose.play(self, id);
             self.set_task(
                 id.index(),
                 crate::state::ActorTask::Recovering {

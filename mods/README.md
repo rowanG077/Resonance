@@ -90,6 +90,6 @@ and calls to the stock editors.
 ```sh
 export RESONANCE_TEST_ASSETS="$PWD/local/steam-assets"
 cargo test -p resonance-presentation --lib scenario_path_mods -- --ignored
-cargo test -p resonance-game --features test-support --test example_mods -- --ignored
-cargo test -p resonance-game --test menu_mods -- --include-ignored
+cargo test -p resonance-game --features test-support --test exploration -- --ignored example_mods::
+cargo test -p resonance-game --test menus -- --include-ignored menu_mods::
 ```

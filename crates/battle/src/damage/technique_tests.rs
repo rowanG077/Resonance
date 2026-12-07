@@ -1,16 +1,15 @@
 use super::cases::Combat;
 use super::*;
 use crate::{
-    ActionId, ActorId, Cue,
+    Cue,
     contact::Contacts,
-    tests::{contact_projectile, prepared},
+    tests::{contact_projectile, cue_values, fire, prepared},
 };
-use std::sync::Arc;
 
 fn pair(kind: DamageKind) -> Combat {
     let mut c = Combat::new(kind, Power::Normal);
     c.rule.arte = true;
-    c.power = 135;
+    c.context.power = 135;
     c.health(1000);
     let owner = &mut c.owner;
     owner.casting_state.power_percent = 100;
@@ -52,7 +51,7 @@ fn emitted_projectile_reads_changed_owner_proficiency_but_retains_combo_power() 
         c.owner.attack_power = 135;
         let stats = c.owner.equipment.stats;
         c.target.body.collider = Some(crate::Collider::sphere(1.));
-        let mut battle = prepared(vec![c.owner.clone(), c.target.clone()], 1)
+        let mut battle = prepared([c.owner.clone(), c.target.clone()], 1)
             .finish()
             .unwrap();
         let mut projectile = contact_projectile(false, true);
@@ -60,19 +59,11 @@ fn emitted_projectile_reads_changed_owner_proficiency_but_retains_combo_power() 
         projectile.clamp_ground = false;
         let contact = projectile.contact.as_mut().unwrap();
         contact.hit = c.rule;
-        contact.cooldown = 0;
+        contact.hit.cooldown = 0;
         contact.radius = 10.;
         contact.height = 10.;
         contact.shape = crate::HitShape::Box;
-        let projectile_id = battle
-            .emit(
-                Arc::new(projectile),
-                ActionId(1),
-                ActorId(0),
-                ActorId(1),
-                [0.; 3],
-            )
-            .unwrap();
+        let projectile_id = fire(&mut battle, projectile, 1, 0, [0.; 3]).unwrap();
         assert_eq!(battle.projectiles[&projectile_id].attack_power, 135);
         // Projectiles use current proficiency while retaining their emitted attack power.
         battle.actors[0].proficiency = contact_bonus;
@@ -85,14 +76,9 @@ fn emitted_projectile_reads_changed_owner_proficiency_but_retains_combo_power() 
         projectile.frame.contact_active = true;
         let mut contacts = Contacts::default();
         contacts.submit(projectile).unwrap();
-        let mut cues = vec![];
-        contacts.resolve(&mut battle, &mut cues, &[]).unwrap();
-        let hit = cues
-            .iter()
-            .find_map(|cue| match cue {
-                Cue::Hit { result, .. } => Some(result),
-                _ => None,
-            })
+        let cues = contacts.resolve_test(&mut battle).unwrap();
+        let hit = cue_values!(cues, Cue::Hit { result, .. } => result)
+            .next()
             .unwrap();
         assert_eq!(hit.amount, expected);
         assert_eq!(battle.actors[1].hp, 1000 - expected);

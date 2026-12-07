@@ -17,8 +17,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
         let key: Key = authoring::source_key(PortraitId::try_from(id)?)?;
         declare!(owners, key.clone() => id, "duplicate portrait owner {key}");
         let package = source.package(&filename)?;
-        let mut images = Vec::with_capacity(package.len());
-        for index in 0..package.len() {
+        let images = read_rows(0..package.len(), |index| {
             let reference = package.name(index, "missing portrait image")?;
             let name = if index == 0 {
                 "base".to_owned()
@@ -27,12 +26,12 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             };
             let path = format!("{key}/{name}.ktx2");
             let texture = ui_images::cook(source, library, reference, &path, true)?;
-            images.push(Cutout {
+            Ok(Cutout {
                 name,
                 image: texture.path,
                 size: [texture.width, texture.height],
-            });
-        }
+            })
+        })?;
         library.publish(
             &key,
             &Document {
@@ -82,11 +81,9 @@ fn recipe(image: &PeImage, id: u16) -> Result<PortraitRecipe> {
                 254 => break,
                 _ => {}
             }
-            let index = half(row, 6)? as i16;
-            ensure!(
+            native!(le row; index: i16 @ 6 =>
                 duration >= 0 && index >= -1 && recipe.tracks[channel].len() < 255,
-                "invalid portrait frame"
-            );
+                    "invalid portrait frame");
             recipe.tracks[channel].push(PortraitFrame {
                 ticks: duration,
                 image: (index != -1).then_some(index as u16),

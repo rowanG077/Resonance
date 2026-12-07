@@ -7,39 +7,10 @@ enum Call {
     Name,
     Invoke,
     Await,
+    Spawn,
 }
 
 impl Body<'_, '_> {
-    pub(super) fn assign_slot(
-        &mut self,
-        ty: &Ty,
-        operator: &str,
-        value: &Expr,
-        load: Op,
-        store: Op,
-        at: &Location,
-    ) -> Checked {
-        if operator != "=" {
-            self.emit(load, at);
-        }
-        self.assignment_value(ty, operator, value, at)?;
-        self.emit(store, at);
-        Ok(())
-    }
-
-    fn assignment_value(
-        &mut self,
-        ty: &Ty,
-        operator: &str,
-        value: &Expr,
-        at: &Location,
-    ) -> Checked {
-        self.expr(value, Some(ty))?;
-        if operator != "=" {
-            self.binary(operator.strip_suffix('=').unwrap(), ty, at)?;
-        }
-        Ok(())
-    }
     pub(super) fn assign(
         &mut self,
         target: &Expr,
@@ -47,10 +18,11 @@ impl Body<'_, '_> {
         value: &Expr,
         at: &Location,
     ) -> Checked {
-        if self.compiler.output.managed.is_some() {
-            return self.metadata_assign(target, op, value, at);
-        }
-        let local = self.place(target)?;
+        let local = if self.compiler.output.managed.is_some() {
+            self.metadata_place(target, at)?
+        } else {
+            self.place(target)?
+        };
         match local.scope {
             None if !local.mutable => {
                 return at.reject("assignment requires a mutable local");
@@ -63,34 +35,32 @@ impl Body<'_, '_> {
             }
             _ => {}
         }
+        let width = self.compiler.width(&local.ty, at)?;
         if op != "=" {
-            if self.compiler.width(&local.ty, at)? != 1 {
-                return at.reject("compound assignment requires a scalar");
-            }
+            at.require(width == 1, "compound assignment requires a scalar")?;
             self.read_place(&local, at)?;
         }
-        let ty = local.ty;
-        self.assignment_value(&ty, op, value, at)?;
-        if let Some((index_slot, len)) = local.index {
-            let temp = self.reserve(&ty, at)?;
-            self.store(temp, &ty, at)?;
-            for offset in 0..self.compiler.width(&ty, at)? {
-                self.emit(Op::LoadLocal(index_slot), at);
-                self.emit(Op::LoadLocal(temp + offset), at);
-                let base = local.base + offset;
-                let op = if local.scope.is_some() {
-                    Op::StoreStateIndexed { base, len }
-                } else {
-                    Op::StoreLocalIndexed { base, len }
-                };
-                self.emit(op, at);
-            }
-        } else if local.scope.is_some() {
-            for offset in (0..self.compiler.width(&ty, at)?).rev() {
-                self.emit(Op::StoreState(local.base + offset), at);
+        self.expr(value, Some(&local.ty))?;
+        if op != "=" {
+            self.binary(op.strip_suffix('=').unwrap(), &local.ty, at)?;
+        }
+        let write = |offset| Op::Write(local.place, local.base + offset);
+        if let Some(index) = local.index {
+            // Preserve declaration order when writing an indexed aggregate.
+            let temp = self.reserve(&local.ty, at)?;
+            self.store(temp, &local.ty, at)?;
+            for offset in 0..width {
+                self.emit_all(
+                    [
+                        Op::Read(Place::Local, index),
+                        Op::Read(Place::Local, temp + offset),
+                        write(offset),
+                    ],
+                    at,
+                );
             }
         } else {
-            self.store(local.base, &ty, at)?;
+            self.emit_all((0..width).rev().map(write), at);
         }
         Ok(())
     }
@@ -128,10 +98,9 @@ impl Body<'_, '_> {
                 let length = *length;
                 self.expr(index, Some(&INT))?;
                 let stride = self.compiler.width(&item, &expr.at)?;
-                self.emit(Op::Push(i32::from(stride)), &expr.at);
-                self.emit(Op::Binary(B::MulI32), &expr.at);
+                self.scale_index(stride, &expr.at);
                 let slot = self.reserve(&INT, &expr.at)?;
-                self.emit(Op::StoreLocal(slot), &expr.at);
+                self.emit(Op::Write(Place::Local, slot), &expr.at);
                 local.ty = item;
                 // The base already includes the field's offset within its element.
                 let len = if stride == 0 || length == 0 {
@@ -139,81 +108,44 @@ impl Body<'_, '_> {
                 } else {
                     (length - 1) * stride + 1
                 };
-                local.index = Some((slot, len));
+                local.index = Some(slot);
+                local.place = if local.scope.is_some() {
+                    Place::StateAt(len)
+                } else {
+                    Place::LocalAt(len)
+                };
                 Ok(local)
             }
             _ => {
                 let ty = self.expr(expr, None)?;
                 let base = self.reserve(&ty, &expr.at)?;
                 self.store(base, &ty, &expr.at)?;
-                Ok(Local {
-                    base,
-                    ty,
-                    mutable: false,
-                    scope: None,
-                    index: None,
-                })
+                Ok(Local::new(base, ty, false))
             }
         }
     }
     fn read_place(&mut self, local: &Local, at: &Location) -> Checked {
         for offset in 0..self.compiler.width(&local.ty, at)? {
-            let base = local.base + offset;
-            if let Some((slot, _)) = local.index {
-                self.emit(Op::LoadLocal(slot), at);
+            if let Some(index) = local.index {
+                self.emit(Op::Read(Place::Local, index), at);
             }
-            let op = match (local.scope, local.index) {
-                (Some(_), Some((_, len))) => Op::LoadStateIndexed { base, len },
-                (None, Some((_, len))) => Op::LoadLocalIndexed { base, len },
-                (Some(_), None) => Op::LoadState(base),
-                (None, None) => Op::LoadLocal(base),
-            };
-            self.emit(op, at);
+            self.emit(Op::Read(local.place, local.base + offset), at);
         }
         Ok(())
     }
     pub(super) fn expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Checked<Ty> {
         let at = &expr.at;
-        if self.function.is_none() {
-            match &expr.kind {
-                E::Number(_)
-                | E::Bool(_)
-                | E::Text(_)
-                | E::Name(_)
-                | E::Call(..)
-                | E::Array(_)
-                | E::Record(..) => {}
-                E::Unary(op, value) if op == "-" => {
-                    if !matches!(value.kind, E::Number(_)) {
-                        return at.reject("constant negation requires a numeric literal");
-                    }
-                }
-                _ => return at.reject(
-                    "constant requires a literal, record, enum variant, array or another constant",
-                ),
-            }
-        }
+        let managed = self.compiler.output.managed.is_some();
+        let runtime = self.function.is_some();
         let ty = match &expr.kind {
             E::Number(number) => self.number_literal(number, expected, at)?,
-            E::Bool(value) => self.boolean_literal(*value, at)?,
-            E::Text(value) if self.compiler.output.managed.is_some() => {
+            E::Bool(value) => self.word_literal(*value, self.compiler.boolean(), at)?,
+            E::Text(value) if managed => {
                 let ty = match expected {
                     Some(Ty::Managed(id)) => *id,
                     _ => self.compiler.named_id("string"),
                 };
                 self.metadata_literal(value.clone().into(), ty, at)?
-            }
-            E::Name(name)
-                if self.compiler.output.managed.is_some()
-                    && (name == "None" || name == "Option::None") =>
-            {
-                let Some(Ty::Managed(ty)) = expected else {
-                    return at.reject("None requires an Option context");
-                };
-                self.metadata_literal(serde_json::Value::Null, *ty, at)?
-            }
-            E::Field(parent, _) | E::Index(parent, _) if self.compiler.output.managed.is_some() => {
-                self.metadata_read(expr, parent)?
             }
             E::Text(value) => {
                 let message = expected == Some(&Ty::Scalar(Scalar::Message));
@@ -226,7 +158,13 @@ impl Body<'_, '_> {
                     Ty::Scalar(Scalar::String)
                 }
             }
-            E::Name(name) if name == "None" && self.function.is_some() => {
+            E::Name(name) if managed && (name == "None" || name == "Option::None") => {
+                let Some(Ty::Managed(ty)) = expected else {
+                    return at.reject("None requires an Option context");
+                };
+                self.metadata_literal(serde_json::Value::Null, *ty, at)?
+            }
+            E::Name(name) if name == "None" && runtime => {
                 let Some(Ty::Option(inner)) = expected else {
                     return at.reject("None requires an Option type");
                 };
@@ -237,9 +175,9 @@ impl Body<'_, '_> {
                 if let Some(local) = self.find_local(name) {
                     self.load(local.base, &local.ty, at)?;
                     local.ty
-                } else if self.compiler.output.managed.is_some() {
+                } else if managed {
                     self.metadata_constant(name, expected, at)?
-                } else if self.function.is_some()
+                } else if runtime
                     && let Some(state) = self.compiler.state(self.source_module, name, at)?
                 {
                     self.read_place(&state, at)?;
@@ -248,33 +186,47 @@ impl Body<'_, '_> {
                     self.call(name, &[], Call::Name, expected, at)?
                 }
             }
+            E::Unary("-", value) if let E::Number(number) = &value.kind => {
+                self.number_literal(&format!("-{number}"), expected, at)?
+            }
+            E::Call(name, arguments) => self.call(name, arguments, Call::Invoke, expected, at)?,
+            E::Array(items) => self.array_literal(items, expected, at)?,
+            E::Record(name, fields) => self.record_literal(name, fields, at)?,
+            // The initializer grammar ends here. Calls above are restricted
+            // to enum construction when there is no enclosing function.
+            E::Unary("-", _) if !runtime => {
+                return at.reject("constant negation requires a numeric literal");
+            }
+            _ if !runtime => {
+                return at.reject(
+                    "constant requires a literal, record, enum variant, array or another constant",
+                );
+            }
+            E::Field(parent, _) | E::Index(parent, _) if managed => {
+                let id = self.expr(parent, None)?.managed(at)?;
+                Ty::Managed(self.access(id, expr, at, None)?)
+            }
             E::Field(_, _) | E::Index(_, _) => {
                 let local = self.place(expr)?;
                 self.read_place(&local, at)?;
                 local.ty
-            }
-            E::Unary(op, value)
-                if op == "-"
-                    && let E::Number(number) = &value.kind =>
-            {
-                self.number_literal(&format!("-{number}"), expected, at)?
             }
             E::Unary(op, value) => {
                 let ty = self.expr(value, None)?;
                 self.unary(op, &ty, at)?;
                 ty
             }
-            E::Binary(op, left, right) if op == "&&" || op == "||" => {
+            E::Binary(op @ ("&&" | "||"), left, right) => {
                 let boolean = self.compiler.boolean();
                 self.expr(left, Some(&boolean))?;
-                if op == "||" {
+                if *op == "||" {
                     self.unary("!", &boolean, at)?;
                 }
                 let branch = self.emit(Op::BranchFalseStack(0), at);
                 self.expr(right, Some(&boolean))?;
                 let done = self.emit(Op::Jump(0), at);
                 self.patch(branch, self.pc());
-                self.boolean_literal(op == "||", at)?;
+                self.word_literal(*op == "||", boolean.clone(), at)?;
                 self.patch(done, self.pc());
                 boolean
             }
@@ -282,7 +234,7 @@ impl Body<'_, '_> {
                 let ty = self.expr(left, None)?;
                 // A dynamic link identifies the same asset as a typed screen.
                 // Comparing keys never grants the link a call signature.
-                if (op == "==" || op == "!=")
+                if matches!(*op, "==" | "!=")
                     && matches!(ty, Ty::Screen(..) | Ty::Scalar(SCREEN_ASSET))
                 {
                     match (&ty, self.expr(right, None)?) {
@@ -295,7 +247,6 @@ impl Body<'_, '_> {
                 }
                 self.binary(op, &ty, at)?
             }
-            E::Call(name, arguments) => self.call(name, arguments, Call::Invoke, expected, at)?,
             E::Await(value) => {
                 if let E::Call(name, arguments) = &value.kind {
                     self.call(name, arguments, Call::Await, expected, at)?
@@ -313,9 +264,7 @@ impl Body<'_, '_> {
                     *result
                 }
             }
-            E::Spawn(name, arguments) => self.spawn(name, arguments, at)?,
-            E::Array(items) => self.array_literal(items, expected, at)?,
-            E::Record(name, fields) => self.record_literal(name, fields, at)?,
+            E::Spawn(name, arguments) => self.call(name, arguments, Call::Spawn, None, at)?,
         };
         if let Some(expected) = expected {
             self.compiler.same(expected, &ty, at)?;
@@ -335,12 +284,12 @@ impl Body<'_, '_> {
         fields: &[(String, Expr)],
         at: &Location,
     ) -> Checked<Ty> {
-        if self.compiler.output.managed.is_some() {
-            return self.metadata_record_literal(name, fields, at);
-        }
         let ty = self
             .compiler
             .require_named_type(self.source_module, name, at)?;
+        if let Ty::Managed(id) = ty {
+            return self.metadata_record_literal(id, fields, at);
+        }
         let Ty::Record(record_name) = &ty else {
             return at.reject("record literal requires a record type");
         };
@@ -388,22 +337,23 @@ impl Body<'_, '_> {
                 .array_hint(ty.managed(at)?, values.len()),
             _ => None,
         };
-        let shape = hint.map(|id| self.compiler.metadata_get(id));
-        let mut element = match (expected, &shape) {
-            (Some(Ty::Array(item, _)), _) => Some((**item).clone()),
-            (_, Some(Shape::List { element, .. })) => Some(Ty::Managed(*element)),
-            _ => None,
+        let mut element = match expected {
+            Some(Ty::Array(ty, _)) => Some((**ty).clone()),
+            _ => hint.and_then(|id| match self.graph().shape(id) {
+                Shape::List { element, .. } => Some(Ty::Managed(*element)),
+                _ => None,
+            }),
         };
         for (index, value) in values.iter().enumerate() {
-            let tuple_item = match &shape {
-                Some(Shape::Tuple(types)) => Some(Ty::Managed(types[index])),
+            let tuple_item = hint.and_then(|id| match self.graph().shape(id) {
+                Shape::Tuple(types) => Some(Ty::Managed(types[index])),
                 _ => None,
-            };
+            });
             let ty = self.expr(value, tuple_item.as_ref().or(element.as_ref()))?;
             if !managed {
-                if ty == Ty::Unit {
-                    return value.at.reject("array element cannot be unit");
-                }
+                value
+                    .at
+                    .require(ty != Ty::Unit, "array element cannot be unit")?;
                 value_type(&ty, &value.at)?;
             }
             element.get_or_insert(ty);
@@ -441,15 +391,17 @@ impl Body<'_, '_> {
         Ok(ty)
     }
 
-    fn boolean_literal(&mut self, value: bool, at: &Location) -> Checked<Ty> {
-        let ty = self.compiler.boolean();
-        match ty {
-            Ty::Managed(id) => self.metadata_literal(value.into(), id, at),
-            _ => {
-                self.emit(Op::Push(i32::from(value)), at);
-                Ok(ty)
-            }
+    pub(super) fn word_literal(
+        &mut self,
+        value: impl Into<i32> + Into<serde_json::Value>,
+        ty: Ty,
+        at: &Location,
+    ) -> Checked<Ty> {
+        if let Ty::Managed(id) = ty {
+            return self.metadata_literal(value.into(), id, at);
         }
+        self.emit(Op::Push(value.into()), at);
+        Ok(ty)
     }
 
     fn unary(&mut self, operator: &str, ty: &Ty, at: &Location) -> Checked {
@@ -515,6 +467,75 @@ impl Body<'_, '_> {
         }
     }
 
+    /// Constructors and explicit conversions precede imported functions.
+    fn builtin(
+        &mut self,
+        name: &str,
+        arguments: &[Expr],
+        awaited: bool,
+        expected: Option<&Ty>,
+        at: &Location,
+    ) -> Checked<Option<Ty>> {
+        let managed = self.compiler.output.managed.is_some();
+        if managed {
+            at.require(!awaited, "asset transformations cannot suspend")?;
+        }
+        if name == "Some" || managed && name == "Option::Some" {
+            if awaited || arguments.len() != 1 {
+                return at.reject(if managed {
+                    "Some requires one argument"
+                } else {
+                    "Some expects one synchronous value"
+                });
+            }
+            if !managed {
+                self.emit(Op::Push(1), at);
+            }
+            let hint = expected.and_then(|ty| self.compiler.optional_payload(ty));
+            let inner = self.expr(&arguments[0], hint.as_ref())?;
+            if managed {
+                let id = inner.managed(at)?;
+                let ty = self
+                    .compiler
+                    .add_shape(format!("option:{}", id.0), Shape::Option(id));
+                return Ok(Some(Ty::Managed(ty)));
+            }
+            value_type(&inner, at)?;
+            return Ok(Some(Ty::Option(Box::new(inner))));
+        }
+        if managed && let Some(ty) = self.metadata_call(name, arguments, expected, at)? {
+            return Ok(Some(ty));
+        }
+        if matches!(name, "i32" | "f32" | "ticks") {
+            if awaited || arguments.len() != 1 {
+                return at.reject("conversion expects one synchronous argument");
+            }
+            let from = self.expr(&arguments[0], None)?;
+            let (to, op) = match (name, &from) {
+                ("i32", Ty::Enum(name))
+                    if self.compiler.enums[name]
+                        .iter()
+                        .all(|v| v.payload.is_empty()) =>
+                {
+                    return Ok(Some(INT));
+                }
+                ("i32", Ty::Scalar(Scalar::I32 | Scalar::Ticks)) => return Ok(Some(INT)),
+                ("f32", Ty::Scalar(Scalar::F32)) | ("ticks", Ty::Scalar(Scalar::Ticks)) => {
+                    return Ok(Some(from));
+                }
+                ("i32", Ty::Scalar(Scalar::F32)) => (INT, Conversion::F32ToI32),
+                ("f32", Ty::Scalar(Scalar::I32)) => (FLOAT, Conversion::I32ToF32),
+                ("ticks", Ty::Scalar(Scalar::I32)) => {
+                    (Ty::Scalar(Scalar::Ticks), Conversion::I32ToTicks)
+                }
+                _ => return at.reject("unsupported explicit conversion"),
+            };
+            self.emit(Op::Convert(op), at);
+            return Ok(Some(to));
+        }
+        Ok(None)
+    }
+
     fn call(
         &mut self,
         name: &str,
@@ -523,58 +544,22 @@ impl Body<'_, '_> {
         expected: Option<&Ty>,
         at: &Location,
     ) -> Checked<Ty> {
+        let spawning = call == Call::Spawn;
+        if spawning {
+            at.require(
+                self.compiler.kind != ScriptKind::Menu,
+                "menus cannot spawn tasks",
+            )?;
+            at.require(!self.in_cleanup, "cleanup cannot spawn tasks")?;
+            at.require(
+                self.function.unwrap().ast.task,
+                "spawn is only valid inside a task",
+            )?;
+        }
         let awaited = call == Call::Await;
-        let invoke = call != Call::Name && self.function.is_some();
-        if invoke && self.compiler.output.managed.is_some() {
-            if awaited {
-                return at.reject("asset transformations cannot suspend");
-            }
-            if let Some(ty) = self.metadata_call(name, arguments, expected, at)? {
-                return Ok(ty);
-            }
-        }
-        if invoke && name == "Some" {
-            if awaited || arguments.len() != 1 {
-                return at.reject("Some expects one synchronous value");
-            }
-            self.emit(Op::Push(1), at);
-            let hint = if let Some(Ty::Option(inner)) = expected {
-                Some(inner.as_ref())
-            } else {
-                None
-            };
-            let inner = self.expr(&arguments[0], hint)?;
-            value_type(&inner, at)?;
-            return Ok(Ty::Option(Box::new(inner)));
-        }
-        if invoke && matches!(name, "i32" | "f32" | "ticks") {
-            if awaited || arguments.len() != 1 {
-                return at.reject("conversion expects one synchronous argument");
-            }
-            let from = self.expr(&arguments[0], None)?;
-            let to = match name {
-                "i32" => INT,
-                "f32" => FLOAT,
-                _ => Ty::Scalar(Scalar::Ticks),
-            };
-            if let Ty::Enum(name) = &from
-                && to == INT
-                && self.compiler.enums[name]
-                    .iter()
-                    .all(|v| v.payload.is_empty())
-            {
-                return Ok(INT);
-            }
-            let op = match (from.scalar(), to.scalar()) {
-                (Some(Scalar::I32), Some(Scalar::F32)) => Conversion::I32ToF32,
-                (Some(Scalar::F32), Some(Scalar::I32)) => Conversion::F32ToI32,
-                (Some(Scalar::I32), Some(Scalar::Ticks)) => Conversion::I32ToTicks,
-                (Some(Scalar::Ticks), Some(Scalar::I32)) => return Ok(to),
-                _ if from == to => return Ok(to),
-                _ => return at.reject("unsupported explicit conversion"),
-            };
-            self.emit(Op::Convert(op), at);
-            return Ok(to);
+        let invoke = matches!(call, Call::Invoke | Call::Await) && self.function.is_some();
+        if invoke && let Some(result) = self.builtin(name, arguments, awaited, expected, at)? {
+            return Ok(result);
         }
         for qualified in self.compiler.candidates(self.source_module, name) {
             if call == Call::Name
@@ -586,17 +571,13 @@ impl Body<'_, '_> {
                     return at.reject("state is not a compile-time constant");
                 }
                 let value = self.compiler.constant(&qualified, at)?;
-                for op in value.words {
-                    self.emit(op, at);
-                }
+                self.emit_all(value.words, at);
                 return Ok(value.ty);
             }
             if invoke && let Some(&(index, public)) = self.compiler.messages.get(&qualified) {
                 self.compiler
                     .visible(self.source_module, &qualified, public, at)?;
-                if awaited {
-                    return at.reject("message construction cannot be awaited");
-                }
+                at.require(!awaited, "message construction cannot be awaited")?;
                 let count = self.compiler.output.templates[&index].parameters.len();
                 if arguments.len() != count {
                     return at.reject(format!("message '{name}' expects {count} arguments"));
@@ -609,13 +590,12 @@ impl Body<'_, '_> {
                 self.pad(MAX_MESSAGE_ARGUMENTS - arguments.len(), at);
                 return Ok(Ty::Scalar(Scalar::Message));
             }
-            if let Some((enum_name, variant)) = qualified.rsplit_once("::")
+            if !spawning
+                && let Some((enum_name, variant)) = qualified.rsplit_once("::")
                 && let Some(variants) = self.compiler.enums.get(enum_name)
                 && let Some(variant) = variants.iter().find(|v| v.name == variant)
             {
-                if awaited {
-                    return at.reject("enum construction cannot be awaited");
-                }
+                at.require(!awaited, "enum construction cannot be awaited")?;
                 let tag = variant.tag;
                 let parameters = variant.payload.clone();
                 if parameters.len() != arguments.len() {
@@ -633,10 +613,10 @@ impl Body<'_, '_> {
                 self.pad(usize::from(self.compiler.width(&ty, at)? - used), at);
                 return Ok(ty);
             }
-            if !invoke {
+            if !invoke && !spawning {
                 continue;
             }
-            if let Some(&native) = self.compiler.natives.get(qualified.as_str()) {
+            if invoke && let Some(&native) = self.compiler.natives.get(qualified.as_str()) {
                 self.check_await(awaited, native.suspends, at)?;
                 if native.is_screen_call() {
                     return self.screen_call(native, arguments, at);
@@ -656,13 +636,34 @@ impl Body<'_, '_> {
             if let Some(function) = self.signatures.get(&qualified) {
                 self.compiler
                     .visible(self.source_module, &qualified, function.ast.public, at)?;
-                self.check_await(awaited, function.ast.task, at)?;
+                if spawning {
+                    at.require(
+                        function.ast.task,
+                        "spawn requires a task, not a synchronous function",
+                    )?;
+                    for ty in function.parameters.iter().chain([&function.result]) {
+                        if self.compiler.storage(ty, at)?.1 {
+                            return at
+                                .reject("std::text::Text cannot cross a spawned task boundary");
+                        }
+                    }
+                } else {
+                    self.check_await(awaited, function.ast.task, at)?;
+                }
                 self.arguments(&function.ast.name, &function.parameters, arguments, at)?;
-                self.emit(Op::CallFunction(function.index), at);
-                return Ok(function.result.clone());
+                let result = function.result.clone();
+                let index = function.index;
+                return if spawning {
+                    self.emit(Op::SpawnFunction(index), at);
+                    Ok(Ty::Task(Box::new(result)))
+                } else {
+                    self.emit(Op::CallFunction(index), at);
+                    Ok(result)
+                };
             }
         }
         match call {
+            Call::Spawn => at.reject(format!("unknown authored task '{name}'")),
             Call::Name => at.reject(format!("unknown value '{name}'")),
             _ if !invoke => at.reject("only enum constructors may be called in constants"),
             _ => at.reject(format!("unknown function '{name}'")),
@@ -690,35 +691,6 @@ impl Body<'_, '_> {
             }
         }
         Ok(())
-    }
-    fn spawn(&mut self, name: &str, arguments: &[Expr], at: &Location) -> Checked<Ty> {
-        if self.compiler.kind == ScriptKind::Menu {
-            return at.reject("menus cannot spawn tasks");
-        }
-        if self.in_cleanup {
-            return at.reject("cleanup cannot spawn tasks");
-        }
-        if !self.function.unwrap().ast.task {
-            return at.reject("spawn is only valid inside a task");
-        }
-        for qualified in self.compiler.candidates(self.source_module, name) {
-            if let Some(function) = self.signatures.get(&qualified) {
-                self.compiler
-                    .visible(self.source_module, &qualified, function.ast.public, at)?;
-                if !function.ast.task {
-                    return at.reject("spawn requires a task, not a synchronous function");
-                }
-                for ty in function.parameters.iter().chain([&function.result]) {
-                    if self.compiler.storage(ty, at)?.1 {
-                        return at.reject("std::text::Text cannot cross a spawned task boundary");
-                    }
-                }
-                self.arguments(&function.ast.name, &function.parameters, arguments, at)?;
-                self.emit(Op::SpawnFunction(function.index), at);
-                return Ok(Ty::Task(Box::new(function.result.clone())));
-            }
-        }
-        at.reject(format!("unknown authored task '{name}'"))
     }
     fn check_await(&self, awaited: bool, suspends: bool, at: &Location) -> Checked {
         if awaited && self.in_cleanup {
@@ -753,9 +725,7 @@ impl Body<'_, '_> {
         let Ty::Screen(request, reply) = ty else {
             self.compiler
                 .same(&Ty::Scalar(SCREEN_ASSET), &ty, &target.at)?;
-            if !payload.is_empty() {
-                return at.reject("a plain ui::Screen takes no request");
-            }
+            at.require(payload.is_empty(), "a plain ui::Screen takes no request")?;
             self.emit(Op::ArgumentValues(1), &target.at);
             self.emit(Op::AuthoredNative(opcode), at);
             return Ok(INT);

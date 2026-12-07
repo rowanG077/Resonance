@@ -1,8 +1,6 @@
 //! The VM issues commands against a snapshot of vacant slots. All commands are
 //! applied in call order after this VM yields, including edits to the caller.
-use super::{
-    Background, Callback, EventRuntime, GameWorld, Instance, Program, ResourceLibrary, Wait,
-};
+use super::{EventRuntime, GameWorld, Instance, Program, ResourceLibrary, Role, Wait};
 use crate::native::{Reply, answer};
 use anyhow::{Result, ensure};
 use std::{
@@ -58,16 +56,20 @@ impl Tasks {
         }
         Ok(result)
     }
-    pub(super) fn children(&self, parent: i32) -> Vec<i32> {
+    pub(super) fn first_child(&self, parent: i32) -> Option<i32> {
         self.children
             .iter()
-            .filter_map(|(&handle, child)| (child.parent == parent).then_some(handle))
-            .collect()
+            .find_map(|(&handle, child)| (child.parent == parent).then_some(handle))
     }
-    pub(super) fn finish(&mut self, handle: i32, result: Vec<NativeValue>) {
+
+    /// Retire execution ownership immediately. Completed child results remain
+    /// available to their parent until joined or the parent itself retires.
+    pub(super) fn retire(&mut self, handle: i32, result: Option<Vec<NativeValue>>) {
         self.released.remove(&handle);
-        if let Some(child) = self.children.get_mut(&handle) {
-            child.result = Some(result);
+        if result.is_none() {
+            self.children.remove(&handle);
+        } else if let Some(child) = self.children.get_mut(&handle) {
+            child.result = result;
         }
     }
     pub(super) fn root(&self, mut handle: i32) -> i32 {
@@ -79,74 +81,40 @@ impl Tasks {
     pub(super) fn contains(&self, handle: i32) -> bool {
         self.children.contains_key(&handle)
     }
-    pub(super) fn remove(&mut self, handle: i32) {
-        self.released.remove(&handle);
-        self.children.remove(&handle);
-    }
-    fn release_control(&mut self, handle: i32) {
-        self.released.insert(self.root(handle));
-    }
     pub(super) fn control_released(&self, handle: i32) -> bool {
         self.released.contains(&handle)
     }
-    pub(super) fn clear(&mut self) {
-        self.children.clear();
-        self.released.clear();
-    }
 }
 
-// Only actual child tasks keep a handle and parent. A background event
-// addresses a slot and receives its handle at the end of the VM turn.
-pub(crate) enum ChildStart {
-    Task {
-        program: Arc<Program>,
-        arguments: Vec<NativeValue>,
-    },
-    Callback {
-        key: u32,
-        actor: i32,
-        completion: crate::Operation,
-    },
+/// A slot can be edited after a turn, including by its own script. Only
+/// child tasks acquire an execution handle before that turn has ended.
+pub(super) enum Action {
+    // Decode child arguments directly from the VM stack. An abandoned caller
+    // discards both its children and any entry error at the end of the turn.
+    Start(i32, Result<Box<Instance>>),
+    Background { entry: u32, key: u32 },
+    Edit(Option<EventControl>),
 }
-
-pub(super) enum Command {
-    Child {
-        slot: usize,
-        entry: u32,
-        handle: i32,
-        start: ChildStart,
-    },
-    Background {
-        slot: usize,
-        entry: u32,
-        key: u32,
-    },
-    Edit {
-        handle: i32,
-        control: Option<EventControl>,
-    },
-}
-
 pub(crate) struct NativeHost<'a> {
     pub(crate) world: &'a mut GameWorld,
     pub(crate) resources: &'a ResourceLibrary,
     pub(crate) resolve_motion: &'a mut dyn FnMut(&mut GameWorld, i32, [f32; 3]),
     pub(crate) program: &'a Arc<Program>,
-    pub(crate) scenario: &'a Program,
+    pub(super) scenario: &'a Arc<Program>,
     pub(crate) handle: i32,
     pub(super) tasks: &'a mut Tasks,
     pub(super) next_handle: &'a mut i32,
     pub(crate) event_actor: i16,
     pub(crate) foreground: bool,
     pub(crate) registers: &'a mut symphonia_script::vm::NativeRegisters,
-    pub(super) commands: Vec<Command>,
+    pub(super) commands: Vec<(usize, Action)>,
     pub(super) vacancies: u32,
     pub(super) wait: Option<Wait>,
 }
 
 impl NativeHost<'_> {
     pub(crate) fn release_control(&mut self) {
-        self.tasks.release_control(self.handle);
+        self.tasks.released.insert(self.tasks.root(self.handle));
     }
 
     pub(crate) fn join_child(&mut self, handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
@@ -162,21 +130,40 @@ impl NativeHost<'_> {
         Ok(slot as usize)
     }
 
-    pub(crate) fn queue_child(&mut self, entry: u32, start: ChildStart) -> Result<i32, String> {
+    pub(crate) fn spawn_script(&mut self, entry: u32, args: &[NativeValue]) -> Result<i32, String> {
+        let program = self.program;
+        self.queue_child(|id| Instance::new(program, entry, id, None, args))
+    }
+
+    pub(crate) fn interact_actor(&mut self, actor: i32, key: u32) -> Reply {
+        let program = self.scenario;
+        let kind = symphonia_constants::EventKind::ActorInteraction;
+        let Some(entry) = program.event(kind.into(), key) else {
+            return crate::native::DONE;
+        };
+        let completion = self.world.operations.begin()?;
+        self.queue_child(|id| {
+            let mut child = Instance::new(program, entry, id, Some(key), &[])?;
+            child.role = Role::Owned(completion.clone(), Some(actor));
+            Ok(child)
+        })?;
+        self.suspend(Wait::Complete(completion))
+    }
+
+    fn queue_child(
+        &mut self,
+        start: impl FnOnce(i32) -> Result<Box<Instance>>,
+    ) -> Result<i32, String> {
         let slot = self.reserve_slot()?;
         let handle = super::allocate_handle(self.next_handle).map_err(|e| e.to_string())?;
         self.tasks.register(self.handle, handle)?;
-        self.commands.push(Command::Child {
-            slot,
-            entry,
-            handle,
-            start,
-        });
+        self.commands
+            .push((slot, Action::Start(handle, start(handle))));
         Ok(handle)
     }
 
     fn command_capacity(&self) -> Result<(), String> {
-        if self.commands.len() >= 32 {
+        if self.commands.len() >= super::SLOTS {
             return Err("event command limit exceeded".into());
         }
         Ok(())
@@ -185,7 +172,8 @@ impl NativeHost<'_> {
     pub(crate) fn queue_background(&mut self, entry: u32, key: u32) -> Reply {
         self.command_capacity()?;
         let slot = self.reserve_slot()?;
-        self.commands.push(Command::Background { slot, entry, key });
+        self.commands
+            .push((slot, Action::Background { entry, key }));
         answer(slot as i32 + 1)
     }
 
@@ -195,7 +183,8 @@ impl NativeHost<'_> {
             .map(|code| EventControl::try_from(code as u8))
             .transpose()
             .map_err(|_| "unknown event control command")?;
-        self.commands.push(Command::Edit { handle, control });
+        let slot = handle.wrapping_sub(1) as usize;
+        self.commands.push((slot, Action::Edit(control)));
         crate::native::DONE
     }
 
@@ -206,15 +195,18 @@ impl NativeHost<'_> {
 }
 
 impl EventRuntime {
-    pub(super) fn apply_command(&mut self, command: Command) -> Result<()> {
-        let (slot, instance) = match command {
-            Command::Edit { handle, control } => {
-                let Some(slot) = self.instances.get_mut(handle.wrapping_sub(1) as usize) else {
-                    return Ok(());
-                };
-                if let Some(bg) = slot.as_mut().and_then(|i| i.background.as_mut()) {
+    pub(super) fn apply_command(&mut self, slot: usize, change: Action) -> Result<()> {
+        use Action::*;
+        let instance = match change {
+            Edit(control) => {
+                if let Some(place) = self.instances.get_mut(slot)
+                    && let Some(Instance {
+                        role: Role::Background(bg),
+                        ..
+                    }) = place.as_deref_mut()
+                {
                     match control {
-                        None => *slot = None,
+                        None => *place = None,
                         Some(EventControl::Resume) => bg.paused = false,
                         Some(EventControl::Pause) => bg.paused = true,
                         Some(EventControl::ReleaseControlGate) => bg.require_control = false,
@@ -223,37 +215,13 @@ impl EventRuntime {
                 }
                 return Ok(());
             }
-            Command::Background { slot, entry, key } => {
+            Start(handle, _) if !self.tasks.contains(handle) => return Ok(()),
+            Start(_, child) => child?,
+            Background { entry, key } => {
                 let handle = super::allocate_handle(&mut self.next_handle)?;
-                let mut event = Instance::new(&self.program, entry, handle, Some(key))?;
-                event.background = Some(Background::default());
-                (slot, event)
-            }
-            Command::Child {
-                slot,
-                entry,
-                handle,
-                start,
-            } => {
-                // A parent returning without joining discarded this child.
-                if !self.tasks.contains(handle) {
-                    return Ok(());
-                }
-                let event = match start {
-                    ChildStart::Task { program, arguments } => {
-                        Instance::with_values(&program, entry, handle, None, &arguments)?
-                    }
-                    ChildStart::Callback {
-                        key,
-                        actor,
-                        completion,
-                    } => {
-                        let mut event = Instance::new(&self.program, entry, handle, Some(key))?;
-                        event.callback = Some(Callback::Owned(completion, Some(actor)));
-                        event
-                    }
-                };
-                (slot, event)
+                let mut event = Instance::new(&self.program, entry, handle, Some(key), &[])?;
+                event.role = Role::Background(Default::default());
+                event
             }
         };
         ensure!(

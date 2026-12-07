@@ -37,8 +37,7 @@ macro_rules! actions {
                 match self {
                     $($(Self::$edge => &[StandardAction::$control],)?)+
                     $($(Self::$repeat => &[StandardAction::$camera],)?)+
-                    _ => Button::ACTIONS.into_iter().find(|(b, _)| Some(*b) == self.button())
-                        .map_or(&[], |(_, actions)| actions),
+                    _ => self.button().map_or(&[], Button::controls),
                 }
             }
             pub(in crate::menu) fn pressed(self, $input: FieldInput) -> bool {
@@ -105,7 +104,7 @@ menu_api! {
     #[suspends]
     ui::push(screen: SCREEN) -> I32 => values |h| {
         let key = Key::new(&screen.asset_ref().ok_or("missing screen key")?.key).script()?;
-        reject!(!h.catalog.programs.contains_key(&key), format!("unknown menu screen {key}"));
+        reject!(!h.catalog.screens.contains_key(&key), format!("unknown menu screen {key}"));
         h.navigate(Transition::Visit(key, Entry::Push, None))?;
         Ok(NativeResult::Suspend)
     };
@@ -113,11 +112,10 @@ menu_api! {
         h.require_plain_screen()?;
         h.result = result;
     };
-    ui::activate(index) => |h| {
-        h.require_writable()?;
-        let key = h.catalog.link_key(h.key.as_str(), index)?;
-        if h.menu.link_enabled(key, false) {
-            h.navigate(Transition::Visit(key.clone(), Entry::Activate, None))?;
+    ui::activate(index) => |h = writable()| {
+        let link = catalog::Link::find(h.catalog.links(h.key.as_str()), index)?;
+        if h.menu.link_enabled(link, false) {
+            h.navigate(Transition::Visit(link.key.clone(), Entry::Activate, None))?;
         } else {
             h.cue = Some(ServiceCue::Error);
         }
@@ -147,13 +145,13 @@ mod tests {
         menu.prime_page()?;
         for shift in [2, 1] {
             menu.party_mut().formation.truncate(4 + shift);
-            tap(&mut menu, NextPage, Some(ServiceCue::Page.raw()));
-            assert_eq!(menu.character, 2 + shift);
-            assert_eq!(menu.ui.get("menu::main_state::first", 0), shift as i32);
-            tap(&mut menu, NextPage, None);
-            tap(&mut menu, PreviousPage, Some(ServiceCue::Page.raw()));
-            assert_eq!(menu.character, 2);
-            assert_eq!(menu.ui.get("menu::main_state::first", 0), 0);
+            run_steps!(|key| tap(&mut menu, key);
+                [NextPage => Some(ServiceCue::Page.raw())] menu.character => 2 + shift;
+                [] menu.ui.get("menu::main_state::first", 0) => shift as i32;
+                [NextPage => None, PreviousPage => Some(ServiceCue::Page.raw())]
+                    menu.character => 2;
+                [] menu.ui.get("menu::main_state::first", 0) => 0;
+            );
         }
         Ok(())
     }
@@ -164,21 +162,13 @@ mod tests {
         // a transition that fails after the picker has already accepted.
         let picker = include_str!("../../../../../scripts/menu/character.sym")
             .replace("ui::cue(4);", "ui::cue(1);");
-        let catalog = Catalog::stock_overlay(&[
-            ("scripts/menu/character.sym", &picker),
-            (
-                "menus/gear/screen.jsonc",
-                r#"{"module":"menu::equip","access":"equip",
-                "entries":{"menus/main":{"label":"Gear","order":75,"pick_character":true}}}"#,
-            ),
-            (
-                "menus/notes/screen.jsonc",
-                r#"{"module":"notes",
-                "entries":{"menus/main":{"label":"Notes","order":0,"pick_character":true}}}"#,
-            ),
-            (
-                "scripts/notes.sym",
-                r#"script menu;
+        let catalog = Catalog::stock_overlay(&menu_pack! {
+            script "menu/character" => &picker;
+            manifest "gear" => r#"{"module":"menu::equip","access":"equip",
+                "entries":{"menus/main":{"label":"Gear","order":75,"pick_character":true}}}"#;
+            manifest "notes" => r#"{"module":"notes",
+                "entries":{"menus/main":{"label":"Notes","order":0,"pick_character":true}}}"#;
+            script "notes" => r#"script menu;
                 use game::ui;
                 use game::ui::Action;
                 instance member: i32 = - 1;
@@ -187,22 +177,21 @@ mod tests {
                     member = ui::context().character;
                     await ui::next_tick();
                     ui::set_result(7);
-                }"#,
-            ),
-        ])?;
-        let (session, data, mut party) = fixture();
+                }"#;
+        })?;
+        let (session, mut party) = fixture();
         party.members[1].hp = 0;
-        let mut menu = field_menu(Page::Main, (session, data, party), Some(Arc::new(catalog)));
+        let mut menu = field_menu(Page::Main, (session, party), Some(Arc::new(catalog)));
         menu.prime_page()?;
         let root = menu.script_instance();
-        tap(&mut menu, Accept, Some(ServiceCue::Confirm.raw()));
+        assert_eq!(tap(&mut menu, Accept), Some(ServiceCue::Confirm.raw()));
         assert_eq!(menu.page(), Page::Character);
-        tap(&mut menu, Down, Some(ServiceCue::Navigate.raw()));
+        assert_eq!(tap(&mut menu, Down), Some(ServiceCue::Navigate.raw()));
         for key in ["menus/equip", "menus/gear"] {
             let mut picker = menu.clone();
             let index = picker.main_entry_index(key).unwrap();
             picker.ui.set("menu::main_state::selected", index as i32);
-            tap(&mut picker, Accept, Some(ServiceCue::Navigate.raw()));
+            assert_eq!(tap(&mut picker, Accept), Some(ServiceCue::Navigate.raw()));
             assert_eq!(picker.page(), Page::Character);
         }
         let input = FieldInput {
@@ -213,12 +202,10 @@ mod tests {
         assert_eq!(menu.script_key().unwrap().as_str(), "menus/notes");
         assert_eq!(menu.ui.value("notes::member"), Some(1));
         menu.step(Default::default());
-        assert_eq!(menu.script_instance(), root);
-        assert_eq!(menu.character, 1);
+        resonance_content::observe!(menu.script_instance() => root, menu.character => 1);
         // Activation consumes the input edge. Main is not awaiting a reply.
         menu.step(Default::default());
-        assert_eq!(menu.script_result(), 0);
-        assert!(menu.take_failure().is_none());
+        resonance_content::observe!(menu.script_result() => 0, menu.take_failure().is_none());
         Ok(())
     }
 }

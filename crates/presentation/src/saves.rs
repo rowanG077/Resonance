@@ -1,6 +1,5 @@
 //! Player save menus, shared checkpoint diagnostics, and scene restoration.
-mod fixture;
-mod harness;
+pub(super) mod fixture;
 mod menu;
 mod menu_probe;
 mod overworld_test;
@@ -10,27 +9,23 @@ pub use fixture::prepare_checkpoint_fixture;
 pub use overworld_test::{prepare_overworld_test_fixture, run_overworld_field_probe};
 #[cfg(test)]
 pub(crate) use replay::assert_checkpoint;
-pub use replay::{
-    CheckpointRecordingOptions, CheckpointReplay, record_battle, record_checkpoint,
-    record_checkpoint_window, record_new_game,
-};
+pub use replay::{CheckpointRecordingOptions, CheckpointReplay};
 pub(crate) use replay::{
-    Event as ScenarioEvent, ScenarioInput, Step as ScenarioStep, capture_image, encounter,
-    install_benchmark_replay, record_app, recording_scene, scenario_consumed,
+    Destination, Event as ScenarioEvent, Recording, ScenarioInput, Step as ScenarioStep, encounter,
+    install_benchmark_replay, recording_scene, scenario_consumed,
 };
 pub(super) mod title;
-mod title_probe;
 use super::{field_view, loading, new_game};
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
-pub use menu_probe::run_menu_probe;
+pub use menu_probe::{run_menu_probe, run_title_load_probe};
+use resonance_content::requirements;
 use resonance_formats::save::{Header, SlotId, Store};
 use resonance_game::field::FieldCheckpoint;
 use std::{
     path::PathBuf,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-pub use title_probe::run_title_load_probe;
 
 pub(super) use resonance_game::Checkpoint as SceneCheckpoint;
 
@@ -93,25 +88,18 @@ pub(super) fn checkpoint(world: &mut World) -> Result<FieldCheckpoint> {
 }
 
 fn scene_checkpoint(world: &mut World) -> Result<SceneCheckpoint> {
-    ensure!(
-        !world.resource::<Time<Virtual>>().is_paused(),
-        "checkpoint unavailable while the game is paused"
-    );
-    ensure!(
-        scene_prepared(world),
-        "checkpoint unavailable while preparing the scene"
-    );
-    ensure!(
-        !world.resource::<super::movie::Playback>().active,
-        "checkpoint unavailable during a movie"
-    );
+    requirements! {
+        "checkpoint unavailable while the game is paused" =>
+            !world.resource::<Time<Virtual>>().is_paused();
+        "checkpoint unavailable while preparing the scene" => scene_prepared(world);
+        "checkpoint unavailable during a movie" =>
+            !world.resource::<super::movie::Playback>().active;
+    }
     let session = world
         .get_resource::<new_game::Session>()
         .context("checkpoint requires an active scene")?;
-    ensure!(
-        !session.media_preparing()
-            && !world.contains_resource::<crate::overworld::warm::Candidate>(),
-        "checkpoint unavailable during media preparation"
+    requirements!("checkpoint unavailable during media preparation" =>
+        !session.media_preparing(), !world.contains_resource::<crate::overworld::warm::Candidate>()
     );
     match &session.scene {
         new_game::Scene::Field(field) => {
@@ -141,7 +129,7 @@ pub(super) fn reset_scene(world: &mut World) {
     crate::config::restore(world);
     world.remove_resource::<new_game::TransitionFailure>();
     let files = world.resource::<new_game::Session>().files();
-    *world.resource::<loading::Resident>().files.write().unwrap() = Some(files);
+    world.resource::<loading::Resident>().files.install(files);
     // Resetting actors creates fresh material bindings even on the same map.
     // Retain prepared assets, but require a new opening-frame GPU submission.
     world

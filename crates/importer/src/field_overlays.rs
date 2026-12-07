@@ -6,39 +6,45 @@ use resonance_content::{
     TextureWrap, effect::OverlayArt, physical_scene::TextureImage, resources::Key,
 };
 
-fn local_banks(
-    source: &Source,
-    package: &Package<'_>,
-) -> Result<BTreeMap<usize, Vec<Option<String>>>> {
-    let mut banks = BTreeMap::new();
+// Slots after the fixed MAP header are shared by camera, picture and
+// actor selectors. Classify them together while the directory is resident.
+#[derive(Default)]
+pub(crate) struct Extras<'a> {
+    pub cameras: Vec<(u32, &'a str)>,
+    pub actors: BTreeMap<u32, String>,
+    art: BTreeMap<usize, Vec<Option<String>>>,
+}
+
+pub(crate) fn extras<'a>(source: &Source, package: &'a Package<'_>) -> Result<Extras<'a>> {
+    let mut extra = Extras::default();
     for entry in package.references(16) {
         let (slot, name) = entry?;
-        let lower = name.to_ascii_lowercase();
-        let names = if lower.ends_with(".totexb_d") {
+        let selector = resonance_content::field::LOCAL_MODEL_RESOURCES.start + (slot - 16) as u32;
+        if extension(name, "cam") {
+            extra.cameras.push((selector, name));
+            continue;
+        }
+        // Including picture slots here prevents script declarations with the
+        // same ID from falling through to a global actor.
+        extra.actors.insert(selector, name.into());
+        let names = if extension(name, "totexb_d") {
             vec![Some(name.to_owned())]
-        } else if lower.ends_with(".pac") {
+        } else if extension(name, "pac") {
             let bank = source.package(name)?;
             let names = read_rows(0..bank.len(), |index| {
                 Ok(bank.reference(index)?.map(str::to_owned))
             })?;
-            if !names
-                .iter()
-                .flatten()
-                .any(|name| name.to_ascii_lowercase().ends_with(".totexb_d"))
-                || !names
-                    .iter()
-                    .flatten()
-                    .all(|name| name.to_ascii_lowercase().ends_with(".totexb_d"))
-            {
+            let mut members = names.iter().flatten().peekable();
+            if members.peek().is_none() || !members.all(|name| extension(name, "totexb_d")) {
                 continue;
             }
             names
         } else {
             continue;
         };
-        banks.insert(slot, names);
+        extra.art.insert(slot, names);
     }
-    Ok(banks)
+    Ok(extra)
 }
 
 fn local_key(root: &str, slot: usize) -> Result<Key<OverlayArt>> {
@@ -51,7 +57,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
     for (id, field) in field_directory::bindings(english)?.iter() {
         let bytes = field_directory::archive(source, id)?;
         let package = Package::parse(bytes.as_ref())?;
-        for (slot, names) in local_banks(source, &package)? {
+        for (slot, names) in extras(source, &package)?.art {
             if !names
                 .iter()
                 .flatten()
@@ -62,10 +68,7 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
             let owner = local_key(field.as_str(), slot)?;
             let mut art: OverlayArt = english.entry(&owner)?;
             art.validate()?;
-            ensure!(
-                names.len() == art.textures.len(),
-                "changed picture count for {owner}"
-            );
+            requirements!("changed picture count for {owner}" => names.len() == art.textures.len());
             for (name, texture) in names.iter().zip(&mut art.textures) {
                 let Some(name) = name.as_ref().filter(|name| source.has_localized(name)) else {
                     continue;
@@ -86,14 +89,14 @@ pub(crate) fn localized(source: &Source, english: &Path, stage: &Path) -> Result
 }
 
 pub(crate) fn cook(
-    source: &Source,
-    library: &Path,
-    package: &Package<'_>,
+    models: &crate::field_models::Models,
     field: &Field,
+    extras: Extras<'_>,
 ) -> Result<BTreeMap<i32, String>> {
+    let (source, library) = (models.source, models.library);
     let root = field.key.as_str();
-    let mut overlays = shared(source, library, package, &field.declared)?;
-    for (slot, names) in local_banks(source, package)? {
+    let mut overlays = shared(source, library, field, &models.resources)?;
+    for (slot, names) in extras.art {
         let resource = 0xffee0000u32 + (slot - 16) as u32;
         let owner = local_key(root, slot)?;
         let mut art = OverlayArt::default();
@@ -105,15 +108,9 @@ pub(crate) fn cook(
             let path = format!("{owner}/texture-{index}.ktx2");
             // Field picture coordinates address native texels.
             let image = ui_images::cook(source, library, &name, &path, false)?;
-            let mut sampler = OverlayArt::default_sampler();
-            if (field.id == 171 && slot == 23) || ((511..=518).contains(&field.id) && slot == 22) {
-                sampler.wrap = [TextureWrap::Repeat; 2];
-            }
-            art.textures.push(Some(TextureImage {
-                sampler,
-                images: vec![path],
-                size: Some([image.width, image.height]),
-            }));
+            let repeat = matches!((field.id, slot), (171, 23) | (511..=518, 22));
+            art.textures
+                .push(Some(picture(path, [image.width, image.height], repeat)));
         }
         write_resource(library, &owner, &art)?;
         overlays.insert(resource as i32, owner.entry_path());
@@ -146,16 +143,8 @@ pub(crate) fn write_single(
     size: [u32; 2],
     repeat: bool,
 ) -> Result<()> {
-    let mut sampler = OverlayArt::default_sampler();
-    if repeat {
-        sampler.wrap = [TextureWrap::Repeat; 2];
-    }
     let art = OverlayArt {
-        textures: vec![Some(TextureImage {
-            sampler,
-            images: vec![image],
-            size: Some(size),
-        })],
+        textures: vec![Some(picture(image, size, repeat))],
     };
     art.validate()?;
     library.save(document, &art)
@@ -165,21 +154,14 @@ pub(crate) fn write_single(
 fn shared(
     source: &Source,
     library: &Path,
-    package: &Package<'_>,
-    declared: &BTreeSet<u32>,
+    field: &Field,
+    resources: &crate::resources::Resources,
 ) -> Result<BTreeMap<i32, String>> {
     let mut overlays = BTreeMap::new();
     // Low IDs in a field bank shadow the independent ending pictures.
-    let local = if (49..=51).any(|id| declared.contains(&id))
-        && let Some(bank) = package.reference(7)?
-        && bank.to_ascii_lowercase().ends_with(".pac")
-    {
-        crate::field_actors::bank_entries(source, bank)?
-    } else {
-        BTreeMap::new()
-    };
+    let declared = &field.declared;
     for id in [49, 50, 51] {
-        if declared.contains(&id) && !local.contains_key(&id) {
+        if declared.contains(&id) && !field.actors.local_resources.contains(&id) {
             let path = global_overlay_path(id).context("unnamed ending picture")?;
             overlays.insert(id as i32, path.to_owned());
         }
@@ -191,12 +173,8 @@ fn shared(
         if !declared.contains(&id) {
             continue;
         }
-        let resources = crate::resources::Resources::read(source)?;
-        let name = resources.loaded(id)?;
-        ensure!(
-            name.eq_ignore_ascii_case(expected),
-            "shared {stem} source changed"
-        );
+        native!(name = resources.loaded(id)? =>
+            name.eq_ignore_ascii_case(expected), "shared {stem} source changed");
         let path = format!("effects/overlays/{stem}.ktx2");
         let image = ui_images::cook(source, library, name, &path, false)?;
         let document = format!("effects/overlays/{stem}.jsonc");
@@ -210,6 +188,14 @@ fn shared(
         overlays.insert(id as i32, document);
     }
     Ok(overlays)
+}
+
+fn picture(path: String, size: [u32; 2], repeat: bool) -> TextureImage {
+    let mut image = image(path, size);
+    if repeat {
+        image.sampler.wrap = [TextureWrap::Repeat; 2];
+    }
+    image
 }
 
 /// An overlay's coordinate space stays independent of its stored image size.

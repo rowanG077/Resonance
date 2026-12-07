@@ -1,8 +1,9 @@
 //! PHD/PBD banks and streamed effects share named recordings and playback recipes.
 use crate::audio_streams;
 use crate::prelude::*;
-use resonance_audio::effect::{Alternative, Definition, Loop, Wave};
+use resonance_audio::effect::{Alternative, Loop, Wave};
 use resonance_content::{
+    battle_martial::ProjectileFeedback,
     field_audio::{FOOTSTEP_EFFECTS, ServiceCue, document::EFFECTS},
     sound,
 };
@@ -19,15 +20,11 @@ pub(crate) fn id(native: u16) -> Result<u16> {
 
 /// Projectile hit feedback uses zero for silence. In a playback command the
 /// same value selects SYS row zero, a looping field effect.
-pub(crate) fn map_projectile_feedback(
-    feedback: &mut Option<resonance_content::battle_martial::ProjectileFeedback>,
-) -> Result<()> {
-    if let Some(feedback) = feedback
-        && feedback.sound != 0
-    {
+pub(crate) fn projectile_feedback(mut feedback: ProjectileFeedback) -> Result<ProjectileFeedback> {
+    if feedback.sound != 0 {
         feedback.sound = id(feedback.sound)?;
     }
-    Ok(())
+    Ok(feedback)
 }
 
 #[derive(Default)]
@@ -52,7 +49,7 @@ impl Effects {
         let cue = id(0x8000 | index)?;
         declare!(self.mappings, u32::from(cue) => key.clone(), "duplicate streamed effect");
         let wave = self.encode(library, &key, bytes, 1., false)?;
-        publish(library, &key, wave)
+        library.publish(&key, &sound::Definition::Effect(wave))
     }
 
     fn encode(
@@ -86,18 +83,6 @@ impl Effects {
     }
 }
 
-/// Only a one-shot with default controls can reference the FLAC directly.
-fn publish(library: &Path, key: &sound::Key, wave: Wave) -> Result<()> {
-    if wave.repeat.is_none()
-        && wave.gain == 1.
-        && !wave.start_centered
-        && wave.alternatives.is_empty()
-    {
-        return library.publish(key, &sound::Definition::Effect { file: wave.audio });
-    }
-    recipe(library, key, &Definition::Wave(wave))
-}
-
 /// A zero threshold always selects the current recording.
 /// For other thresholds, follow a link only when the roll exceeds the threshold.
 /// Stereo pairs have links too, but always pass their initial test.
@@ -109,33 +94,20 @@ fn bank_wave(
     let mut wave = recordings[index].1.clone();
     while let threshold @ 1..=98 = rows[index][5] {
         let row = &rows[index];
-        let remaining = half(row, 10)?;
-        ensure!(
-            remaining != 0 && half(row, 12)? == 3,
-            "unsupported random effect link"
-        );
+        native!(le row; remaining: u16 @ 10 =>
+            remaining != 0 && half(row, 12)? == 3, "unsupported random effect link");
         index = usize::from(half(row, 8)?);
         let target = lookup!(rows[index] => "effect link outside bank")?;
-        let next = &recordings[index].1;
-        ensure!(
-            half(target, 10)? == remaining - 1
-                && next.gain == wave.gain
-                && next.start_centered == wave.start_centered
-                && next.repeat == wave.repeat,
-            "inconsistent random effect chain"
-        );
+        native!(next = &recordings[index].1 =>
+            half(target, 10)? == remaining - 1 && next.gain == wave.gain
+                && next.start_centered == wave.start_centered && next.repeat == wave.repeat,
+            "inconsistent random effect chain");
         wave.alternatives.push(Alternative {
             chance_percent: threshold + 1,
             audio: std::mem::replace(&mut wave.audio, next.audio.clone()),
         });
     }
     Ok(wave)
-}
-
-fn recipe(library: &Path, key: &sound::Key, definition: &Definition) -> Result<()> {
-    let file = format!("{key}/recipe.jsonc");
-    library.save(&file, definition)?;
-    library.publish(key, &sound::Definition::Effect { file })
 }
 
 /// Shared services select a native recording during import. Aliases reference
@@ -238,24 +210,14 @@ pub(crate) fn bind_unused(
     if missing.is_empty() {
         return Ok(entries);
     }
-    let image = source.executable.as_ref();
-    ensure!(
+    native!(image = source.executable.as_ref() =>
         image.matches(0x580943, &[0x66, 0x39, 0x78, 8, 0x0f, 0x82, 0x98, 0, 0, 0])?,
-        "changed effect bank range guard"
-    );
+        "changed effect bank range guard");
     let package = source.sound()?;
     let mut mappings = entries
         .iter()
         .map(|(id, key)| (id, key.clone()))
         .collect::<Vec<_>>();
-    let file = "audio/sounds/effects/no-sound/recipe.jsonc";
-    library.save(
-        file,
-        &Definition::Silence(resonance_audio::effect::Silence {
-            frames: 1,
-            sample_rate: 48_000,
-        }),
-    )?;
     let mut silent = 0;
     for mapped in missing {
         let native = mapped
@@ -276,7 +238,10 @@ pub(crate) fn bind_unused(
             library.load(&format!("audio/sounds/effects/{recording}/sound.jsonc"))?
         } else {
             silent += 1;
-            sound::Definition::Effect { file: file.into() }
+            sound::Definition::Silence(resonance_audio::effect::Silence {
+                frames: 1,
+                sample_rate: 48_000,
+            })
         };
         library.publish(&key, &sound)?;
         mappings.push((mapped, key));
@@ -306,13 +271,10 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
             .to_ascii_lowercase()
             .replace('_', "-");
         let bytes = source.require(name)?;
-        let header = package.data(bank, "missing effect header")?;
-        ensure!(
+        native!(header = package.data(bank, "missing effect header")? =>
             header.get(..4) == Some(b"PHDp") && half(header, 6)? == bank as u16,
-            "invalid effect bank header"
-        );
-        let count = usize::from(half(header, 8)?);
-        ensure!(count <= 256, "effect bank exceeds ID range");
+            "invalid effect bank header");
+        native!(le header; count: index @ 8 => count <= 256, "effect bank exceeds ID range");
         let rows = lookup!(header[16..16 + count * 80] => "truncated effect rows")?
             .as_chunks::<80>()
             .0;
@@ -366,17 +328,16 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
         for (index, (key, _)) in recordings.iter().enumerate() {
             let wave = bank_wave(rows, &recordings, index)
                 .with_context(|| format!("bind {name}:{index}"))?;
-            publish(library, key, wave)?;
+            library.publish(key, &sound::Definition::Effect(wave))?;
         }
     }
     effects.media.write(library)?;
     let mut mappings = effects.mappings;
-    ensure!(
-        services.is_empty()
-            && ServiceCue::ALL
-                .iter()
-                .all(|cue| mappings.contains_key(&(*cue as u32))),
-        "unbound field service cue"
+    requirements!("unbound field service cue" =>
+        services.is_empty(),
+        ServiceCue::ALL
+            .iter()
+            .all(|cue| mappings.contains_key(&(*cue as u32)))
     );
     crate::battle_audio::bind_cues(image, &mut mappings)?;
     let bindings = NativeBindings::new(mappings)?;
@@ -387,7 +348,6 @@ pub(crate) fn cook(source: &Source, library: &Path, mut effects: Effects) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::battle_martial::ProjectileFeedback;
 
     #[test]
     fn silent_projectile_contact_keeps_its_effect_without_starting_sys_zero() -> Result<()> {
@@ -397,8 +357,7 @@ mod tests {
                 on_guard: true,
                 sound,
             };
-            let mut feedback = Some(contact);
-            map_projectile_feedback(&mut feedback)?;
+            let feedback = Some(contact).map(projectile_feedback).transpose()?;
             assert_eq!(
                 feedback,
                 Some(ProjectileFeedback {

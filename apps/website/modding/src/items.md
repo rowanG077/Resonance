@@ -116,7 +116,34 @@ character. Check both the field and battle menus. Use a character missing
 at least 40% of maximum HP so that the HP cap doesn't hide the difference
 from Apple Gel.
 
+## Equipment and field actions
+
+An equipment bonus is an `equipment_stats` array of seven signed numbers
+in the order slash, thrust, defense, intelligence, accuracy, evasion and
+luck. For example, `[12, 0, 0, 0, -3, 0, 0]` adds 12 slash and subtracts
+3 accuracy. Omit the field for no bonuses. When two items have the same
+sort key, the game uses the first matching item binding. Unbound items
+follow in catalogue order. Set `native_order` to supply a tie breaker.
+
+Equipment uses the same condition names as battle profiles. Inside
+`properties`, list passive benefits in `intrinsic`, forced effects in
+`ailments`, and blocked effects in `immunities`. For example,
+`"intrinsic": ["casting_speed", "kill_tp_recovery"]` grants two benefits.
+Use `"immunities": ["poison_mild", "poison_severe"]` to block both
+strengths of poison. Equipping the item leaves existing poison in place.
+
+An herb's `field_use.amount` is measured in stat points, or a percentage
+when `percent` is true. A flat 1.5 strength bonus adds fifteen tenths.
+HP and TP use whole points. Set `field_usable` to true to enable the
+action in the field. The independent `battle_usable` flag controls battle use.
+
 ## Try a different battle action
+
+To grant a temporary boost, set `battle_use` to
+`{"kind":"grant","buff":"flare"}`. For an elemental weapon boost, use
+`{"kind":"grant","buff":{"quartz":"ice"}}`. To remove conditions, use
+`{"kind":"cure","scope":"physical"}` for a Panacea Bottle effect,
+`anti_magic` for a Remedy Bottle, or `all` for a Miracle Bottle.
 
 The [repository examples](https://github.com/rowanG077/Resonance/tree/main/mods)
 use this pattern with other supported actions. Open each project's

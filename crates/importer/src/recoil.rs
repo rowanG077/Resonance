@@ -1,9 +1,6 @@
 //! Steam hit impulses and automatic guard preferences.
 use crate::prelude::*;
-use resonance_content::{
-    battle_recoil::{self, GuardRecovery, Table},
-    battle_rules::Recoil,
-};
+use resonance_content::battle_recoil::{self, GuardRecovery, Table};
 
 pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
     let image = source.executable.as_ref();
@@ -15,45 +12,37 @@ pub(crate) fn cook(source: &Source, output: &Path) -> Result<()> {
         Ok(value)
     };
     let table = Table {
-        impulses: image
-            .rows::<8>(0x918f98, 19)?
-            .iter()
-            .map(|row| {
-                let value = [f32::from_bits(word(row, 0)?), f32::from_bits(word(row, 4)?)];
-                ensure!(
-                    value.iter().all(|v| v.is_finite()),
-                    "invalid Steam recoil impulse"
-                );
-                Ok(value)
-            })
-            .collect::<Result<_>>()?,
+        impulses: read_rows(image.rows::<8>(0x918f98, 19)?, |row| {
+            let value = [f32::from_bits(word(row, 0)?), f32::from_bits(word(row, 4)?)];
+            requirements!("invalid Steam recoil impulse" =>
+                value.iter().all(|v| v.is_finite())
+            );
+            Ok(value)
+        })?,
         suppression_distance: double(0x882e08)?,
         guard_speed: image.float(0x882bd0)?,
         light_vertical_scale: double(0x882e00)?,
         heavy_vertical_scale: double(0x882a80)?,
         guard_recovery,
         default_guard_recovery_bonuses: (1..=9)
-            .map(|id| (id as u8, guard_recovery.bonus(strategy[19 + id])))
-            .collect(),
+            .map(|id| {
+                Ok((
+                    crate::characters::source_key(id as u32)?,
+                    guard_recovery.bonus(strategy[19 + id]),
+                ))
+            })
+            .collect::<Result<_>>()?,
     };
-    output.save(
-        battle_recoil::PATH,
-        &Recoil::from_table(table, &mut |id| crate::characters::source_key(id.into()))?,
-    )
+    output.save(battle_recoil::PATH, &table)
 }
 
 pub(crate) fn guard_recovery(image: &PeImage) -> Result<GuardRecovery> {
     // Subtract one from the position, clamp the index and multiply
     // by five. Position zero wraps to the maximum index, and the
     // hold-position row gets an additional bonus.
-    let limit = image.byte(0x444522)?;
-    let special = image.byte(0x444534)?;
-    let extra = image.byte(0x44453e)?;
-    let divisor = u8::try_from(image.word(0x444504)?)?;
-    ensure!(
-        divisor > 0 && limit < 6,
-        "invalid Steam guard recovery operands"
-    );
+    native!(pe image; u8 { limit: 0x444522, special: 0x444534, extra: 0x44453e });
+    native!(divisor = u8::try_from(image.word(0x444504)?)? =>
+        divisor > 0 && limit < 6, "invalid Steam guard recovery operands");
     Ok(GuardRecovery {
         base_chance: image.byte(0x42fa52)?,
         variation: divisor - 1,

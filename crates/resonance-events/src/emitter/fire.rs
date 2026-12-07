@@ -1,28 +1,6 @@
 //! Rising fire and smoke share a drifting outer sprite; fire adds a yellow core.
-use crate::{
-    effect::{BillboardEffect, Blend, Fade, GLOW_SPRITE},
-    world::random,
-};
-
-pub(super) fn emit(
-    center: [f32; 3],
-    born: u32,
-    clock: u32,
-    size: f32,
-    smoke: bool,
-    rng: &mut u32,
-    out: &mut super::Births,
-) {
-    if !clock.is_multiple_of(if smoke { 8 } else { 4 }) {
-        return;
-    }
-    for sprite in sprites(center, born, size, smoke, rng)
-        .into_iter()
-        .take(if smoke { 1 } else { 2 })
-    {
-        out.push(sprite);
-    }
-}
+use super::ParticleRandom;
+use crate::effect::{BillboardEffect, Blend, Fade, GLOW_SPRITE};
 
 /// Shared fire layers for scripted emitters and continuous field scenery.
 pub fn sprites(
@@ -32,16 +10,13 @@ pub fn sprites(
     smoke: bool,
     rng: &mut u32,
 ) -> [BillboardEffect; 2] {
-    let red_size = size + (random(rng) % 16) as f32;
-    let red_rise = 2. + (random(rng) % 16) as f32 / 16.;
-    let drift = (random(rng) % 16) as f32 / 32.;
+    let red_size = size + rng.sample(16);
+    let red_rise = 2. + rng.sample(16) / 16.;
+    let drift = rng.sample(16) / 32.;
     let (yellow_size, yellow_rise) = if smoke {
         (0., 0.)
     } else {
-        (
-            size / 2. + (random(rng) % 16) as f32,
-            2. + (random(rng) % 16) as f32 / 32.,
-        )
+        (size / 2. + rng.sample(16), 2. + rng.sample(16) / 32.)
     };
     [
         (

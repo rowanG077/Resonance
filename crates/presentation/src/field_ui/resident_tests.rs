@@ -4,10 +4,10 @@ use super::*;
 use crate::materials::TitleOutput;
 use crate::new_game::{Session, scene_fade::Fade};
 use crate::test_support::gpu::capture_held;
+use crate::test_support::{Install, Overlay as Mod, TestApp, observe};
+use crate::transition_metrics::Place;
 use crate::{battle_view, field_effects, field_view, loading};
 use bevy::camera::{RenderTarget, visibility::RenderLayers};
-use bevy::time::TimeUpdateStrategy::ManualDuration;
-use resonance_content::library::init_mod;
 use resonance_game::clock::UPDATE_STEP;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -21,10 +21,7 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
 
     let pipelines = Arc::new(AtomicUsize::new(0));
     let observed = pipelines.clone();
-    let mut options = Scenario::options()?;
-    if let Some(mods) = std::env::var_os("RESONANCE_TEST_MOD_ASSETS") {
-        options.mods.push(mods.into());
-    }
+    let options = with_mods()?;
     let mut scenario = Scenario::boot_with_options(options, "1920x1080".parse().unwrap(), |app| {
         app.sub_app_mut(RenderApp).add_systems(
             Render,
@@ -37,20 +34,18 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
     let startup = pipelines.load(Ordering::Acquire);
     // Loading can finish while playback is still waiting for the renderer.
     scenario.wait_for_playback()?;
-    let resident = scenario.app.world().resource::<Resident>().clone();
-    for layer in resident.0.lock().unwrap().menus.values() {
+    let resident = scenario.app.read_resource::<Resident>().clone();
+    for layer in resident.0.lock().unwrap().menu.as_ref().unwrap().layers() {
         assert_eq!(
-            scenario.app.world().get::<Visibility>(layer.entity),
-            Some(&Visibility::Hidden)
+            *scenario.app.component::<Visibility>(layer.entity),
+            Visibility::Hidden
         );
     }
     scenario.enter_playable_field()?;
     let entities: std::collections::HashSet<_> = resident.entities().into_iter().collect();
     // Keep the production fractional clock on the offscreen graphics fixture.
     scenario.enable_prediction();
-    scenario
-        .app
-        .insert_resource(ManualDuration(UPDATE_STEP / 3));
+    scenario.clock(UPDATE_STEP / 3);
     for _ in 0..2 {
         scenario.press(Button::Menu)?;
         let mut previous = None;
@@ -65,7 +60,7 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
                 .filter(|layer| layer.visible)
                 .and_then(|layer| layer.uploaded.as_ref())
             {
-                let opacity = shade.colors[0][3];
+                let opacity = shade[0].colors[0][3];
                 moved |= previous.is_some_and(|(tick, alpha)| tick == menu.tick && opacity > alpha);
                 previous = Some((menu.tick, opacity));
             }
@@ -86,7 +81,7 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
         })?;
         assert!(moved, "menu did not move between fixed ticks");
         {
-            let draws = scenario.app.world().resource::<MenuDraws>();
+            let draws = scenario.app.read_resource::<MenuDraws>();
             let report = draws.0.lock().unwrap();
             assert!(
                 !report.expected.is_empty() && !report.pipelines.is_empty(),
@@ -95,11 +90,19 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
         }
         scenario.press(Button::Cancel)?;
         scenario.wait("menu did not finish closing", |app| {
-            app.world().resource::<Session>().menu().is_none()
+            app.read_resource::<Session>().menu().is_none()
         })?;
         scenario.update()?;
     }
     Ok(())
+}
+
+fn with_mods() -> Result<crate::RunOptions> {
+    let mut options = Scenario::options()?;
+    options
+        .mods
+        .extend(std::env::var_os("RESONANCE_TEST_MOD_ASSETS").map(std::path::PathBuf::from));
+    Ok(options)
 }
 
 fn boot(options: crate::RunOptions) -> Result<Scenario> {
@@ -118,14 +121,15 @@ fn pause_feedback_animates_while_game_time_is_stopped_at_two_resolutions() -> Re
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| directory.path().into());
     std::fs::create_dir_all(&output)?;
-    for [width, height] in [[640, 480], [1280, 960]] {
-        let mut scenario = Scenario::boot(crate::Resolution { width, height }, |_| {})?;
-        let samples = Arc::new(std::sync::Mutex::new(None));
-        let feedback = samples.clone();
+    let sizes =
+        [[640, 480], [1280, 960]].map(|[width, height]| crate::Resolution { width, height });
+    for [initial, resized] in [sizes, [sizes[1], sizes[0]]] {
+        let crate::Resolution { width, height } = initial;
+        let mut scenario = Scenario::boot(initial, |_| {})?;
+        let (send, shots) = std::sync::mpsc::channel();
         scenario.app.add_observer(
             move |shot: On<bevy::render::view::screenshot::ScreenshotCaptured>| {
-                let pixels = shot.image.clone().try_into_dynamic().unwrap().to_rgba8();
-                *feedback.lock().unwrap() = Some(pixels);
+                send.send(shot.image.clone()).unwrap();
             },
         );
         let world = scenario.app.world_mut();
@@ -143,34 +147,17 @@ fn pause_feedback_animates_while_game_time_is_stopped_at_two_resolutions() -> Re
         let RenderTarget::Image(target) = target else {
             panic!("pause UI must render offscreen")
         };
-        let initial = crate::Resolution { width, height };
-        let resized = if width == 640 {
-            crate::Resolution {
-                width: 1280,
-                height: 960,
-            }
-        } else {
-            crate::Resolution::default()
-        };
         for size in [initial, resized] {
-            scenario
-                .app
-                .world_mut()
-                .resource_mut::<crate::display::Display>()
-                .0 = size;
+            scenario.app.edit_resource::<crate::display::Display>().0 = size;
             // Stay away from blink boundaries while settling each render size.
             scenario.tick(12)?;
             let world = scenario.app.world();
             let expected = UVec2::new(size.width, size.height);
-            let image = world
-                .resource::<Assets<Image>>()
-                .get(&target.handle)
-                .unwrap();
-            assert_eq!(
-                cameras.single(world)?.0.physical_target_size(),
-                Some(expected)
+            let image = world.asset(&target.handle);
+            observe!(
+                cameras.single(world)?.0.physical_target_size() => Some(expected),
+                image.size() => expected,
             );
-            assert_eq!(image.size(), expected);
             let mut captures = Vec::new();
             for frame in 0..2 {
                 if frame != 0 {
@@ -181,11 +168,11 @@ fn pause_feedback_animates_while_game_time_is_stopped_at_two_resolutions() -> Re
                     size.width, size.height
                 ));
                 capture_held(&mut scenario.app, path)?;
-                let pixels = samples
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .context("pause capture missing")?;
+                let pixels = shots
+                    .try_recv()
+                    .context("pause capture missing")?
+                    .try_into_dynamic()?
+                    .to_rgba8();
                 assert_eq!(pixels.dimensions(), (width, height));
                 // The title is held black. Its translucent card must keep the
                 // encoded UI colors without accumulating opacity.
@@ -223,10 +210,7 @@ fn pause_feedback_animates_while_game_time_is_stopped_at_two_resolutions() -> Re
         let mut outputs = world
             .query_filtered::<&MeshMaterial2d<TitleOutput>, With<crate::display::OutputQuad>>();
         let output = outputs.single(world)?;
-        let material = world
-            .resource::<Assets<TitleOutput>>()
-            .get(&output.0)
-            .unwrap();
+        let material = world.asset(&output.0);
         assert!(material.overlay.is_none());
     }
     Ok(())
@@ -237,62 +221,40 @@ fn pause_feedback_animates_while_game_time_is_stopped_at_two_resolutions() -> Re
 fn save_installation_renders_overworld_and_field_replacements() -> Result<()> {
     let field = std::env::var_os("RESONANCE_TEST_LOAD_FIELD").context("field save required")?;
     let overworld = std::env::var_os("RESONANCE_TEST_LOAD_WORLD").context("world save required")?;
-    let mut options = Scenario::options()?;
+    let mut options = with_mods()?;
     options.saves.load = Some(overworld.clone().into());
     let directory = tempfile::tempdir()?;
     options.saves.directory = Some(directory.path().to_owned());
     let captures = std::env::var_os("RESONANCE_SAVE_SEQUENCE_CAPTURE")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| directory.path().join("frames"));
-    if let Some(mods) = std::env::var_os("RESONANCE_TEST_MOD_ASSETS") {
-        options.mods.push(mods.into());
-    }
     let mut scenario = boot(options)?;
-    scenario.app.insert_resource(ManualDuration(UPDATE_STEP));
+    scenario.clock(UPDATE_STEP);
     scenario.wait("initial world save did not render", scene_visible)?;
     for (index, path) in [&field, &overworld, &field, &field].into_iter().enumerate() {
-        let options = scenario.app.world().resource::<crate::RunOptions>();
+        let options = scenario.app.read_resource::<crate::RunOptions>();
         let pending = loading::Pending::start(
             options.assets.clone(),
             Some(std::fs::read(path)?),
             None,
-            scenario.app.world().resource::<loading::Resident>(),
+            scenario.app.read_resource::<loading::Resident>(),
         )?;
-        let candidate = loop {
-            if let Some(candidate) = pending.poll()? {
-                break candidate?;
-            }
-            scenario.update()?;
-        };
+        let candidate =
+            scenario.poll("save replacement timed out", || pending.poll()?.transpose())?;
         crate::saves::install_loaded(scenario.app.world_mut(), candidate);
-        let since = std::time::Instant::now();
-        loop {
+        let visible = crate::test_support::until(15, 0, "save did not become visible", || {
             scenario.update()?;
-            if scene_visible(&mut scenario.app) {
-                break;
-            }
-            if since.elapsed().as_secs() >= 15 {
-                let world = scenario.app.world_mut();
-                let ready = crate::new_game::scene_ready(world);
-                let active = world
-                    .resource::<loading::Resident>()
-                    .active
-                    .load(std::sync::atomic::Ordering::Acquire);
-                let cameras: Vec<_> = world
-                    .query::<(Entity, &Camera)>()
-                    .iter(world)
-                    .map(|(id, c)| (id, c.is_active))
-                    .collect();
-                anyhow::bail!(
-                    "save replacement stuck: scene_ready={ready}, resident={active}, cameras={cameras:?}"
-                );
-            }
-        }
-        scenario.app.insert_resource(ManualDuration(Duration::ZERO));
-        let receive = scenario.request_screenshot();
-        let image = scenario.read_screenshot(receive)?;
-        crate::screenshot::write(&image, &captures.join(format!("{index}.png")), None)?;
-        let pixels = image.try_into_dynamic()?.to_rgb8();
+            Ok(scene_visible(&mut scenario.app).then_some(()))
+        });
+        visible.with_context(|| {
+            let world = scenario.app.world_mut();
+            let ready = crate::new_game::scene_ready(world);
+            let active = world.resource::<loading::Resident>().active.load(Ordering::Acquire);
+            let cameras: Vec<_> = world.query::<(Entity, &Camera)>().iter(world).map(|(id, c)| (id,c.is_active)).collect();
+            format!("save replacement stuck: scene_ready={ready}, resident={active}, cameras={cameras:?}")
+        })?;
+        scenario.clock(Duration::ZERO);
+        let pixels = scenario.capture(Some(captures.join(format!("{index}.png"))))?;
         assert!(
             pixels
                 .pixels()
@@ -301,7 +263,7 @@ fn save_installation_renders_overworld_and_field_replacements() -> Result<()> {
                 > 1000,
             "save replacement {index} rendered black"
         );
-        scenario.app.insert_resource(ManualDuration(UPDATE_STEP));
+        scenario.clock(UPDATE_STEP);
     }
     Ok(())
 }
@@ -320,29 +282,28 @@ fn save_loading_and_cached_world_entry_reveal_only_ready_scenes() -> Result<()> 
         capture_held(app, output.join(name))
     };
     let brightness = |app: &App| {
-        app.world()
-            .resource::<Assets<TitleOutput>>()
-            .iter()
-            .next()
-            .unwrap()
-            .1
-            .brightness
-            .x
+        let outputs = app.read_resource::<Assets<TitleOutput>>();
+        outputs.iter().next().unwrap().1.brightness.x
+    };
+    let incoming = |scenario: &mut Scenario, scene: &str, path: &str| -> Result<()> {
+        scenario.wait(&format!("{scene} fade did not begin"), |app| {
+            brightness(app) > 0.
+        })?;
+        scenario.advance(6)?;
+        assert!(
+            brightness(&scenario.app) < 1.,
+            "{scene} skipped its fade in"
+        );
+        capture(&mut scenario.app, path)
     };
     scenario.request_scene(332)?;
     scenario.wait("saved field did not become ready", scene_ready)?;
     assert!(scenario.app.world().contains_resource::<Fade>());
-    scenario.wait("save fade did not begin", |app| brightness(app) > 0.)?;
-    scenario.advance(6)?;
-    assert!(
-        brightness(&scenario.app) < 1.,
-        "loading a save skipped its fade in"
-    );
-    capture(&mut scenario.app, "load-fade-in.png")?;
+    incoming(&mut scenario, "save", "load-fade-in.png")?;
     scenario.enable_prediction();
     // Depart during the saved field's fade in as well as after a cached return.
     for visit in 0..2 {
-        let events = scenario.session_mut().events_mut();
+        let events = &mut scenario.session_mut().events;
         events.world.fade = Some(resonance_events::Fade {
             start_tick: events.tick(),
             duration: 0,
@@ -368,22 +329,19 @@ fn save_loading_and_cached_world_entry_reveal_only_ready_scenes() -> Result<()> 
             (Duration::ZERO, true, 9.),
             (Duration::ZERO, false, 8.5),
         ] {
-            scenario.app.insert_resource(ManualDuration(elapsed));
+            scenario.clock(elapsed);
             scenario
                 .app
-                .world_mut()
-                .resource_mut::<crate::testing::Controls>()
+                .edit_resource::<crate::testing::Controls>()
                 .paused = paused;
             scenario.app.update();
             assert!(
                 (brightness(&scenario.app) - initial_brightness * remaining / 15.).abs() < 0.001
             );
         }
-        scenario
-            .app
-            .insert_resource(ManualDuration(UPDATE_STEP - half));
+        scenario.clock(UPDATE_STEP - half);
         scenario.update()?;
-        scenario.app.insert_resource(ManualDuration(Duration::ZERO));
+        scenario.clock(Duration::ZERO);
         assert!(
             scenario.session().is_field(),
             "cached destination skipped the outgoing fade"
@@ -391,15 +349,9 @@ fn save_loading_and_cached_world_entry_reveal_only_ready_scenes() -> Result<()> 
         assert!((brightness(&scenario.app) - initial_brightness * 8. / 15.).abs() < 0.001);
         capture(&mut scenario.app, &format!("{visit}-fade-out.png"))?;
         scenario.wait("world artwork did not become ready", |app| {
-            app.world().resource::<Session>().overworld().is_some() && scene_ready(app)
+            app.read_resource::<Session>().overworld().is_some() && scene_ready(app)
         })?;
-        scenario.wait("world fade did not begin", |app| brightness(app) > 0.)?;
-        scenario.advance(6)?;
-        assert!(
-            brightness(&scenario.app) < 1.,
-            "ready destination skipped its incoming fade"
-        );
-        capture(&mut scenario.app, &format!("{visit}-fade-in.png"))?;
+        incoming(&mut scenario, "world", &format!("{visit}-fade-in.png"))?;
         scenario.wait("world fade did not finish", |app| {
             !app.world().contains_resource::<Fade>()
         })?;
@@ -413,14 +365,10 @@ fn save_loading_and_cached_world_entry_reveal_only_ready_scenes() -> Result<()> 
 }
 
 // Invalid bytes fail in the real image loader, independently of the selected scene.
-fn broken_image(work: &std::path::Path, image: &str) -> Result<crate::RunOptions> {
-    let overlay = work.join("mod");
-    init_mod(&overlay)?;
-    let path = overlay.join(image);
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(path, b"invalid image")?;
+fn broken_image(overlay: &Mod, image: &str) -> Result<crate::RunOptions> {
+    overlay.write(image, b"invalid image")?;
     let mut options = Scenario::options()?;
-    options.mods.push(overlay);
+    options.mods.push(overlay.path());
     options.paranoid = false;
     Ok(options)
 }
@@ -446,70 +394,67 @@ fn failed_world_entry(scenario: &mut Scenario) -> Result<String> {
     Ok(crate::diagnostics::crash_context())
 }
 
-#[test]
-#[ignore = "requires RESONANCE_TEST_ASSETS and a native GPU; run serially"]
-fn failed_world_ui_image_reports_selected_error_without_hanging() -> Result<()> {
-    let work = tempfile::tempdir()?;
-    let image = "ui/menu/sylvarant-map.ktx2";
-    let options = broken_image(work.path(), image)?;
-    let mut scenario = boot(options)?;
-    let report = failed_world_entry(&mut scenario)?;
-    assert!(
-        report.contains(image),
-        "original loader error lost: {report}"
-    );
-    Ok(())
-}
+resonance_content::scenarios! {
+    setup { let overlay = Mod::new()?; }
+    #[ignore = "requires RESONANCE_TEST_ASSETS and a native GPU; run serially"]
+    failed_world_ui_image_reports_selected_error_without_hanging {
+        let image = "ui/menu/sylvarant-map.ktx2";
+        let options = broken_image(&overlay, image)?;
+        let mut scenario = boot(options)?;
+        let report = failed_world_entry(&mut scenario)?;
+        assert!(
+            report.contains(image),
+            "original loader error lost: {report}"
+        );
+    }
 
-#[test]
-#[ignore = "requires RESONANCE_TEST_ASSETS and a GPU; run serially"]
-fn unused_battle_gpu_failure_does_not_block_world_admission() -> Result<()> {
-    let work = tempfile::tempdir()?;
-    let image = resonance_content::model_preview::document::TOON_RAMP;
-    let mut options = broken_image(work.path(), image)?;
-    let save = work.path().join("world.json");
-    crate::saves::prepare_overworld_test_fixture(&options.assets, &options.mods, &save)?;
-    options.saves.load = Some(save);
-    options.saves.directory = Some(work.path().join("saves"));
-    let mut strict = options.clone();
-    strict.paranoid = true;
-    let mut scenario = boot(options)?;
-    scenario.wait("healthy world did not become ready", scene_ready)?;
-    let world = scenario.app.world();
-    assert!(world.resource::<Session>().overworld().is_some());
-    assert_eq!(world.resource::<battle_view::ResidentModels>().len(), 0);
-    assert_eq!(world.resource::<battle_view::ResidentBindings>().len(), 0);
-    check_asset_failure(world, "startup battle graphics", image);
-    drop(scenario);
-    let error = boot(strict)
-        .err()
-        .context("strict startup must preserve the image error")?;
-    assert!(format!("{error:#}").contains(image), "{error:#}");
-    Ok(())
-}
+    #[ignore = "requires RESONANCE_TEST_ASSETS and a GPU; run serially"]
+    unused_battle_gpu_failure_does_not_block_world_admission {
+        let image = resonance_content::model_preview::document::TOON_RAMP;
+        let mut options = broken_image(&overlay, image)?;
+        let work = tempfile::tempdir()?;
+        let save = work.path().join("world.json");
+        crate::saves::prepare_overworld_test_fixture(&options.assets, &options.mods, &save)?;
+        options.saves.load = Some(save);
+        options.saves.directory = Some(work.path().join("saves"));
+        let mut strict = options.clone();
+        strict.paranoid = true;
+        let mut scenario = boot(options)?;
+        scenario.wait("healthy world did not become ready", scene_ready)?;
+        let world = scenario.app.world();
+        observe!("world despite failed battle assets";
+            world.resource::<Session>().overworld().is_some();
+            world.resource::<battle_view::ResidentModels>().len() => 0;
+            world.resource::<battle_view::ResidentBindings>().len() => 0;
+        );
+        check_asset_failure(world, "startup battle graphics", image);
+        drop(scenario);
+        let error = boot(strict)
+            .err()
+            .context("strict startup must preserve the image error")?;
+        assert!(format!("{error:#}").contains(image), "{error:#}");
+    }
 
-#[test]
-#[ignore = "requires RESONANCE_TEST_ASSETS and a native GPU; run serially"]
-fn unused_world_gpu_failure_does_not_block_field_admission() -> Result<()> {
-    let work = tempfile::tempdir()?;
-    let image = "world/models/skies/normal/textures/part-0-texture-0.ktx2";
-    let options = broken_image(work.path(), image)?;
-    assert!(
-        options.assets.join(image).is_file(),
-        "missing installed sky texture {image}"
-    );
-    let mut scenario = boot(options)?;
-    // CPU capture succeeded; only GPU preparation rejected this texture.
-    assert!(scenario.common().world.is_some());
-    check_asset_failure(scenario.app.world(), "startup world", image);
-    let diagnostic = failed_world_entry(&mut scenario)?;
-    assert!(
-        diagnostic
-            .lines()
-            .any(|line| line.contains("area transition") && line.contains(image)),
-        "world transition did not report its selected sky texture: {diagnostic}"
-    );
-    Ok(())
+    #[ignore = "requires RESONANCE_TEST_ASSETS and a native GPU; run serially"]
+    unused_world_gpu_failure_does_not_block_field_admission {
+        let image = "world/models/skies/normal/textures/part-0-texture-0.ktx2";
+        let options = broken_image(&overlay, image)?;
+        assert!(
+            options.assets.join(image).is_file(),
+            "missing installed sky texture {image}"
+        );
+        let mut scenario = boot(options)?;
+        // CPU capture succeeded; only GPU preparation rejected this texture.
+        assert!(scenario.common().world.is_some());
+        check_asset_failure(scenario.app.world(), "startup world", image);
+        let diagnostic = failed_world_entry(&mut scenario)?;
+        assert!(
+            diagnostic
+                .lines()
+                .any(|line| line.contains("area transition") && line.contains(image)),
+            "world transition did not report its selected sky texture: {diagnostic}"
+        );
+    }
 }
 
 #[test]
@@ -517,29 +462,20 @@ fn common_images_share_identity_and_retirement_keeps_only_resident_entities() {
     let resident = Resident::default();
     let mut images = Assets::<Image>::default();
     let first = resident.images(&mut images);
-    assert_eq!(first, resident.images(&mut images));
-    assert_eq!(images.len(), 2);
+    observe!(first => resident.images(&mut images), images.len() => 2);
     let weak = resident.downgrade();
     let mut world = World::new();
-    let common = world.spawn((Canvas, Visibility::Visible)).id();
-    let transient = world.spawn(Visibility::Visible).id();
-    let dialogue = DialogueOverlay {
-        images: Vec::new(),
-        surfaces: Vec::new(),
-        layers: [common, transient]
-            .into_iter()
-            .map(|entity| Layer {
-                entity,
-                geometry: UiGeometry::default(),
-                material: Handle::default(),
-                populated: false,
-                uploaded: None,
-                visible: true,
-            })
-            .collect(),
-        head_heights: Default::default(),
-        choice_trail: Default::default(),
+    let mut dialogue = DialogueOverlay {
+        images: vec![Handle::default(); CURSOR_ATLAS + 1],
+        ..default()
     };
+    dialogue.prepare(&mut world.commands(), &mut Assets::<Surface>::default());
+    world.flush();
+    let [common, transient] = [dialogue.windows[0][0].entity, dialogue.windows[0][1].entity];
+    world
+        .entity_mut(common)
+        .insert((Canvas, Visibility::Visible));
+    world.entity_mut(transient).insert(Visibility::Visible);
     dialogue.despawn(&mut world);
     assert_eq!(world.get::<Visibility>(common), Some(&Visibility::Hidden));
     assert!(world.get_entity(transient).is_err());
@@ -551,67 +487,45 @@ fn common_images_share_identity_and_retirement_keeps_only_resident_entities() {
 #[ignore = "requires RESONANCE_TEST_ASSETS and a native GPU; run serially"]
 fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
     use resonance_content::{
-        field::document as field_document, library::Library, overworld::document::cinematics, sound,
+        field::document as field_document, overworld::document::cinematics, sound,
     };
 
     // Native 513 otherwise uses sources also selected by ordinary travel.
     let mut options = Scenario::options()?;
-    let overlay = tempfile::tempdir()?;
-    init_mod(overlay.path())?;
+    let install = Install::at(options.assets.clone())?;
+    let overlay = Mod::empty()?;
+    install.entry(
+        332,
+        &overlay.path(),
+        field_document::EntryWhen::Entry,
+        "script field; state entered: i32 = 0; pub task run() { entered = 1; }",
+    )?;
     let exclusive = sound::Key::new("audio/sounds/residency-cinematic-only")?;
     let wave = format!("{exclusive}/sound.flac");
-    std::fs::create_dir_all(overlay.path().join(exclusive.as_str()))?;
-    std::fs::write(
-        overlay.path().join(&wave),
+    overlay.write(
+        &wave,
         resonance_formats::flac::encode(1, 32000, &[0, 1024, -1024, 0], None)?,
     )?;
-    std::fs::write(
-        overlay.path().join(exclusive.entry_path()),
-        serde_json::to_vec(&sound::Definition::Effect { file: wave.clone() })?,
+    overlay.save(
+        exclusive.entry_path(),
+        sound::Definition::Effect(resonance_audio::effect::Wave::new(wave.clone())),
     )?;
-    {
-        let library = Library::open(&options.assets, &[])?;
-        let key = library.native_key::<cinematics::Presentation>(513)?;
-        let mut scene = library
-            .catalogue::<cinematics::Presentation>()?
-            .get(&key)?
-            .clone();
-        scene.presentation.initial_audio.push(
-            resonance_content::overworld::CinematicAudio::Sound {
-                sound: exclusive.clone(),
-                pan: 64,
-                volume: 127,
-                slot: None,
-                repeat: false,
-            },
-        );
-        let path = overlay.path().join(key.entry_path());
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_vec(&scene)?)?;
-        let key = library.native_key::<field_document::Definition>(332)?;
-        let mut field = library
-            .catalogue::<field_document::Definition>()?
-            .get(&key)?
-            .clone();
-        field.entry = Some(field_document::EntryTask {
-            module: "residency::entry".into(),
-            task: "run".into(),
-            arguments: Vec::new(),
-            on: field_document::EntryWhen::Entry,
+    let key = install.base.native_key::<cinematics::Presentation>(513)?;
+    let mut scene = install.base.catalogue()?.get(&key)?.clone();
+    scene
+        .presentation
+        .initial_audio
+        .push(resonance_content::overworld::CinematicAudio::Sound {
+            sound: exclusive.clone(),
+            pan: 64,
+            volume: 127,
+            slot: None,
+            repeat: false,
         });
-        let path = overlay.path().join(key.entry_path());
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(path, serde_json::to_vec(&field)?)?;
-        let path = overlay.path().join("scripts/residency/entry.sym");
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        std::fs::write(
-            path,
-            "script field; state entered: i32 = 0; pub task run() { entered = 1; }",
-        )?;
-    }
-    options.mods.push(overlay.path().into());
+    overlay.save(key.entry_path(), &scene)?;
+    options.mods.push(overlay.path());
     let mut scenario = boot(options)?;
-    let resident = scenario.app.world().resource::<Resident>().clone();
+    let resident = scenario.app.read_resource::<Resident>().clone();
     let common = scenario.common();
     let world = scenario.app.world();
     let battle = common.battle.as_ref().context("startup battle missing")?;
@@ -622,27 +536,20 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         .collect();
     let shared_shadow = world.resource::<field_view::SharedShadows>().binding();
     let entities: std::collections::HashSet<_> = resident.entities().into_iter().collect();
-    assert!(!entities.is_empty());
+    {
+        let inventory = resident.0.lock().unwrap();
+        let field = inventory.field.as_ref().unwrap();
+        let subtitle = field.hud.as_ref().unwrap().subtitle.entity;
+        observe!("boot";
+            !entities.is_empty();
+            world.component::<RenderLayers>(subtitle) => &RenderLayers::layer(3);
+        );
+    }
     assert_eq!(
         entities.len(),
         resident.entities().len(),
         "UI canvases alias"
     );
-    {
-        let inventory = resident.0.lock().unwrap();
-        let subtitle = &inventory
-            .field
-            .as_ref()
-            .unwrap()
-            .hud
-            .as_ref()
-            .unwrap()
-            .subtitle;
-        assert_eq!(
-            world.get::<RenderLayers>(subtitle.entity),
-            Some(&RenderLayers::layer(3))
-        );
-    }
     let check = |app: &App| -> Result<()> {
         resident.check(app.world())?;
         loading::graphics::check(app.world())?;
@@ -654,9 +561,8 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
     // One route checks field and world reentry through production admission.
     let mut fields = BTreeMap::new();
     let mut world_roots = None;
-    let mut reentered = false;
-    let first = scenario.native_field(332)?;
-    for map in [
+    // The second visit to 332 immediately reloads a save in place.
+    for (visit, map) in [
         Some(332),
         Some(340),
         Some(520),
@@ -665,27 +571,23 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         None,
         Some(332),
         None,
-    ] {
-        if map == Some(332) && fields.contains_key(&first) && !reentered {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        scenario.enter(map)?;
+        if visit == 3 {
             // Field reentry and same-map save reloads both create fresh bindings.
-            scenario.enter(332)?;
             let package = scenario.session().field_package().clone();
-            let saved = crate::test_support::field_checkpoint(&package.files)?;
-            let candidate = Session::load_prepared(package, Some(saved), None)?;
+            let saved = crate::test_support::field_checkpoint(&package.menu.files)?;
+            let candidate = Session::load_prepared(package, Some(&saved), None)?;
             crate::saves::install_loaded(scenario.app.world_mut(), candidate);
             scenario.wait("reloaded field did not become visible", scene_visible)?;
-            reentered = true;
-        } else {
-            match map {
-                Some(map) => scenario.enter(map)?,
-                None => scenario.enter_world()?,
-            }
         }
         check(&scenario.app)?;
         if map.is_none() {
             let roots = crate::overworld::residency_roots(scenario.app.world_mut());
-            assert!(!roots.is_empty());
-            assert_eq!(world_roots.get_or_insert_with(|| roots.clone()), &roots);
+            observe!(!roots.is_empty(), world_roots.get_or_insert_with(|| roots.clone()) => &roots);
             continue;
         }
         let session = scenario.session();
@@ -696,13 +598,10 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
             .prepared_bindings()
             .map(|(mesh, material)| (mesh.id(), material.id()))
             .collect();
-        assert!(
-            shared_effects
-                .iter()
-                .all(|binding| bindings.contains(binding)),
-            "field entry rebuilt default effect bindings"
+        observe!(format_args!("field {map:?}, visit {visit}");
+            shared_effects.iter().all(|binding| bindings.contains(binding)), "field entry rebuilt default effect bindings";
+            art.shadow_binding() => Some(shared_shadow.clone());
         );
-        assert_eq!(art.shadow_binding(), Some(shared_shadow.clone()));
         let slot = Arc::downgrade(&session.field_package().graphics);
         if let Some(previous) = fields.insert(session.field_key().unwrap().clone(), slot) {
             assert!(
@@ -712,20 +611,14 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         }
         if map == Some(332) {
             let package = session.field_package();
-            let checkpoint = crate::test_support::field_checkpoint(&package.files)?;
+            let checkpoint = crate::test_support::field_checkpoint(&package.menu.files)?;
             let (mut field, _) =
-                package.restore(&checkpoint, package.files.catalogue()?.clone())?;
+                package.restore(&checkpoint, package.menu.files.catalogue()?.clone())?;
             for _ in 0..8 {
                 field.step(Default::default())?;
             }
-            assert_eq!(
-                field
-                    .events
-                    .world
-                    .script_state
-                    .get("residency::entry::entered"),
-                Some(&1.into())
-            );
+            let globals = &field.events.world.script_state;
+            assert_eq!(globals.get("entry::entered"), Some(&1.into()));
         }
         for layer in world.resource::<Artwork>().common_layers() {
             assert!(entities.contains(&layer.entity));
@@ -735,12 +628,9 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
                 .spec
                 .prepared_motion_snapshot()
                 .context("field motions missing")?;
-            assert_eq!(motions.len(), part.motions.len());
-            assert!(
-                motions
-                    .iter()
-                    .zip(&part.motions)
-                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            observe!(format_args!("field {map:?}, visit {visit}");
+                motions.len() => part.motions.len();
+                motions.iter().zip(&part.motions).all(|(a, b)| Arc::ptr_eq(a, b));
             );
         }
     }
@@ -748,7 +638,7 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
     // A cinematic uses its own graph while the ordinary world stays resident.
     scenario.enter(332)?;
     scenario.native_cinematic(513)?;
-    scenario.wait_for_world()?;
+    scenario.wait_for_place(Place::World)?;
     let roots = world_roots.unwrap();
     for &root in &roots {
         assert!(scenario.app.world().get_entity(root).is_ok());
@@ -763,44 +653,27 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         .find(|(key, _)| key == exclusive.as_str())
         .context("cinematic-only source was not prepared")?
         .1;
-    assert!(
-        !common_audio
-            .iter()
-            .any(|shared| exclusive_source.ptr_eq(shared))
+    let key_is_shared = common
+        .world
+        .iter()
+        .flat_map(|w| w.audio.owners())
+        .any(|(key, _)| key == exclusive.as_str());
+    observe!("cinematic isolation";
+        !common_audio.iter().any(|shared| exclusive_source.ptr_eq(shared));
+        !key_is_shared;
+        !common.files.contains_key(&wave);
     );
-    assert!(common.world.iter().all(|world| {
-        world
-            .audio
-            .owners()
-            .iter()
-            .all(|(key, _)| key != exclusive.as_str())
-    }));
-    assert!(!common.files.contains_key(&wave));
     let exclusive_bytes = Arc::downgrade(&session.files().read(&wave)?);
     scenario.enter(332)?;
-    assert!(
-        cinematic_package.upgrade().is_none(),
-        "departed cinematic retained its package"
-    );
-    assert!(
-        cinematic_audio.upgrade().is_none(),
-        "departed cinematic retained its audio bank"
-    );
     let session = scenario.session();
     let destination_sources = session.audio_assets().owners();
-    assert!(
-        !destination_sources
-            .iter()
-            .any(|(key, _)| key == exclusive.as_str())
-    );
-    assert!(!session.files().contains_key(&wave));
-    assert!(
-        exclusive_source.upgrade().is_none(),
-        "cinematic-only source retained"
-    );
-    assert!(
-        exclusive_bytes.upgrade().is_none(),
-        "cinematic-only FLAC retained"
+    observe!("departed cinematic";
+        cinematic_package.upgrade().is_none();
+        cinematic_audio.upgrade().is_none();
+        !destination_sources.iter().any(|(key, _)| key == exclusive.as_str());
+        !session.files().contains_key(&wave);
+        exclusive_source.upgrade().is_none();
+        exclusive_bytes.upgrade().is_none();
     );
     for (key, source) in selected_sources {
         assert!(
@@ -812,7 +685,7 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
             "departed cinematic retained {key} without a live common or destination owner"
         );
     }
-    scenario.enter_world()?;
+    scenario.enter(None)?;
     assert_eq!(
         &roots,
         &crate::overworld::residency_roots(scenario.app.world_mut())
@@ -820,27 +693,18 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
 
     // Reenter battle with a different costume; materials and effects still reuse
     // their fixed owners, while the selected alternate retires when deselected.
-    let namespace = common
-        .files
-        .library()
-        .context("startup namespace missing")?;
+    let namespace = &common.data.namespace;
     let owner = namespace.native_key::<resonance_content::characters::Entry>(1)?;
-    let costumes = namespace.document::<BTreeMap<
-        resonance_content::characters::Key,
-        resonance_content::resources::NativeBindings<resonance_content::costumes::Entry>,
-    >>("bindings/costumes.jsonc")?;
-    let costumes = costumes
-        .get(&owner)
+    let costumes = owner
+        .bindings::<resonance_content::costumes::Entry>(namespace)?
         .context("native character costumes missing")?;
     let alternate_costume = costumes.target(1)?.clone();
+    let retained = |scenario: &Scenario| {
+        loading::party::retains_costume(scenario.app.world(), &owner, &alternate_costume)
+    };
     let select_costume = |scenario: &mut Scenario, index| -> Result<()> {
-        let party = scenario
-            .session_mut()
-            .events_mut()
-            .world
-            .party
-            .as_mut()
-            .unwrap();
+        let events = &mut scenario.session_mut().events;
+        let party = events.world.party.as_mut().unwrap();
         let member = party.member_index(&owner).map_err(anyhow::Error::msg)?;
         party.members[member].costume = costumes.target(index)?.clone();
         scenario.update()
@@ -857,24 +721,19 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         }
         // The battle-requesting update cannot run the ordinary field audio
         // adapter. Its outgoing cues must be admitted at the handoff instead.
-        scenario
-            .session_mut()
-            .events_mut()
+        let events = &mut scenario.session_mut().events;
+        events
             .world
             .audio_commands
             .push(resonance_events::AudioCommand::StopVoice);
         let request = scenario.battle()?;
         if costume == 1 {
-            assert!(loading::party::retains_costume(
-                scenario.app.world(),
-                &owner,
-                &alternate_costume
-            ));
+            assert!(retained(&scenario));
             alternate = Some(Arc::downgrade(
                 &battle.body(&owner, &alternate_costume).unwrap(),
             ));
         }
-        assert!(scenario.session().events().world.audio_commands.is_empty());
+        assert!(scenario.session().events.world.audio_commands.is_empty());
         battle_view::check_entry_frame(scenario.app.world_mut())?;
         loading::startup::check_audio_reuse(scenario.app.world())?;
         battle_view::startup::check_reuse(scenario.app.world())?;
@@ -887,11 +746,7 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
         check(&scenario.app)?;
     }
     select_costume(&mut scenario, 0)?;
-    assert!(!loading::party::retains_costume(
-        scenario.app.world(),
-        &owner,
-        &alternate_costume
-    ));
+    assert!(!retained(&scenario));
     assert!(alternate.unwrap().upgrade().is_none());
 
     let weak = resident.downgrade();

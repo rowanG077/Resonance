@@ -2,6 +2,7 @@
 //! existing scheduler. Preparing an event never advances gameplay or changes it.
 use anyhow::{Context, Result, ensure};
 use resonance_content::field::document::Interaction;
+use resonance_content::requirements;
 use resonance_events::EventRuntime;
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::authored::AssetReference;
@@ -119,10 +120,7 @@ pub(crate) fn compile_field(module: &str, sources: &impl SourceResolver) -> Resu
         sources,
         &resonance_events::authored::native_declarations(),
     )?;
-    ensure!(
-        compiled.kind == ScriptKind::Field,
-        "event entry must declare script field"
-    );
+    requirements!("event entry must declare script field" => compiled.kind == ScriptKind::Field);
     Ok(Arc::new(compiled.program))
 }
 

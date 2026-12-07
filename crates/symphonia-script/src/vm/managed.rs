@@ -18,9 +18,8 @@ impl Vm {
         let entry = program.entry();
         let error = |fault| VmError { pc: entry, fault };
         let module = program.authored().ok_or_else(|| error(Fault::CallShape))?;
-        let managed = module
-            .managed
-            .as_ref()
+        let managed = program
+            .managed_module()
             .ok_or_else(|| error(Fault::CallShape))?;
         let function = module.functions.first().ok_or_else(|| error(Fault::Pc))?;
         let ValueLayout::Sequence(layout) = &function.parameter_layout else {
@@ -84,6 +83,23 @@ impl Vm {
             })
             .collect()
     }
+    pub(super) fn access_path(&mut self, local: u16, path: u32, writing: bool) -> Execution {
+        let program = self.program.clone();
+        let managed = program.managed_module().ok_or(Fault::Pc)?;
+        let graph = &managed.graph;
+        let value = writing.then(|| self.managed_pop()).transpose()?;
+        let path = self.managed_path(managed, path)?;
+        let slot = self.local(local)?;
+        let Slot::Managed(root) = &mut self.locals[slot] else {
+            return Err(Fault::CallShape);
+        };
+        if let Some(value) = value {
+            root.set_path(&path, value, graph).map_err(Fault::Managed)?;
+            return Ok(());
+        }
+        let value = root.get_path(&path, graph).map_err(Fault::Managed)?;
+        self.push(Slot::Managed(value))
+    }
     pub(super) fn managed_op(&mut self, op: Op) -> Execution {
         let program = self.program.clone();
         let managed = program.managed_module().ok_or(Fault::Pc)?;
@@ -143,48 +159,24 @@ impl Vm {
                     .cloned()
                     .map_err(Fault::Managed)?
             }
-            Op::ReadPath { local, path } => {
-                let path = self.managed_path(managed, path)?;
-                let Slot::Managed(value) = &self.locals[self.local(local)?] else {
-                    return Err(Fault::CallShape);
-                };
-                value.get_path(&path, graph).map_err(Fault::Managed)?
-            }
-            Op::WritePath { local, path } => {
-                let value = self.managed_pop()?;
-                let path = self.managed_path(managed, path)?;
-                let local = self.local(local)?;
-                let Slot::Managed(root) = &mut self.locals[local] else {
-                    return Err(Fault::CallShape);
-                };
-                root.set_path(&path, value, graph).map_err(Fault::Managed)?;
-                return Ok(());
-            }
-            Op::Project(ty) | Op::Construct(ty) | Op::Check(ty) => {
-                let value = self.managed_pop()?;
-                let value = if matches!(op, Op::Project(_)) {
-                    graph.project(ty, &value.into())
-                } else if matches!(op, Op::Construct(_)) {
-                    graph.construct(ty, value.into())
-                } else {
-                    graph.normalize(ty, value.into())
-                };
-                value.map(Value::from).map_err(Fault::Managed)?
-            }
+            Op::Project(ty) => graph
+                .project(ty, &self.managed_pop()?.into())
+                .map(Value::from)
+                .map_err(Fault::Managed)?,
+            Op::Construct(ty) => graph
+                .construct(ty, self.managed_pop()?.into())
+                .map(Value::from)
+                .map_err(Fault::Managed)?,
+            Op::Check(ty) => normalize(ty, self.managed_pop()?)?,
             Op::Keys(ty) => {
                 let Value::Map(values) = self.managed_pop()? else {
                     return Err(Fault::Managed("keys requires a map".into()));
                 };
+                let keys = values
+                    .keys()
+                    .map(|key| graph.decode_key(ty, key).map(Value::from));
                 Value::List(Arc::new(
-                    values
-                        .keys()
-                        .map(|key| {
-                            graph
-                                .decode_key(ty, key)
-                                .map(Value::from)
-                                .map_err(Fault::Managed)
-                        })
-                        .collect::<Result<Vec<_>, _>>()?,
+                    keys.collect::<Result<_, _>>().map_err(Fault::Managed)?,
                 ))
             }
             Op::OptionTag => {

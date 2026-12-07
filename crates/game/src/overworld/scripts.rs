@@ -6,6 +6,7 @@ use super::{
     travel::Mount,
 };
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{
     library::Library,
     overworld::{
@@ -13,6 +14,7 @@ use resonance_content::{
     },
     resources::{Key, NativeBindings as ResourceBindings, Resource},
 };
+use resonance_events::ScriptResult;
 use resonance_events::{PersistentState, ResourceLibrary};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -117,20 +119,18 @@ impl RuleHost<'_> {
         if reference.family != T::FAMILY {
             return Err(format!("expected {}", T::FAMILY));
         }
-        let key = Key::new(reference.key.clone()).map_err(|e| e.to_string())?;
+        let key = Key::new(reference.key.clone()).script()?;
         self.library()
             .catalogue::<T>()
             .and_then(|c| c.get(&key))
-            .map_err(|e| e.to_string())?;
+            .script()?;
         Ok(key)
     }
     fn native_asset<T: Resource>(&self, selector: i32) -> Result<NativeResult, String> {
         let library = self.library();
         let id = id(selector)?;
         Ok(NativeResult::Resource(NativeValue::Asset(
-            library
-                .native_asset(T::FAMILY, id.into())
-                .map_err(|e| e.to_string())?,
+            library.native_asset(T::FAMILY, id.into()).script()?,
         )))
     }
     fn locations(&self) -> Result<&Locations, String> {
@@ -172,20 +172,18 @@ impl Host for RuleHost<'_> {
     ) -> Result<symphonia_script::authored::AssetReference, String> {
         self.library()
             .asset_reference(&declaration.kind, &declaration.path)
-            .map_err(|e| e.to_string())
+            .script()
     }
     fn validate_asset(
         &self,
         reference: &symphonia_script::authored::AssetReference,
         kind: &str,
     ) -> Result<(), String> {
-        self.library()
-            .validate_asset_type(kind, reference)
-            .map_err(|e| e.to_string())
+        self.library().validate_asset_type(kind, reference).script()
     }
     const AUTHORED_NATIVES: AuthoredBindings<Self> = world_natives! {
         64 "game::native::world::global"(index: I32) -> I32 => |h|
-            value(resonance_events::script_global(h.progress()?.memory, index).map_err(|e| e.to_string())?);
+            value(resonance_events::script_global(h.progress()?.memory, index).script()?);
         65 "game::native::world::flag"(flag: I32) -> Bool => |h|
             value(h.progress()?.event_flags.contains(&id(flag)?));
         66 "game::world::item_count"(item: ITEM) -> I32 => |h|
@@ -212,7 +210,7 @@ impl Host for RuleHost<'_> {
         };
         72 "game::world::set_interaction"(location: LOCATION, mode: I32) => |h| {
             let raw = u8::try_from(mode).map_err(|_| "invalid landmark interaction")?;
-            let interaction = Interaction::try_from(raw).map_err(|e| e.to_string())?;
+            let interaction = Interaction::try_from(raw).script()?;
             h.set(&location, |a| a.interaction = interaction)
         };
         73 "game::world::hide_marker"(location: LOCATION) => |h|
@@ -234,7 +232,7 @@ impl Host for RuleHost<'_> {
             };
             let column = u8::try_from(column).map_err(|_| "invalid terrain column")?;
             let row = u8::try_from(row).map_err(|_| "invalid terrain row")?;
-            alternates.insert(TileCoordinate::new(column, row).map_err(|e| e.to_string())?);
+            alternates.insert(TileCoordinate::new(column, row).script()?);
             Ok(NativeResult::Continue(None))
         };
         78 "game::native::world::location"(selector: I32) -> LOCATION => |h|
@@ -248,15 +246,15 @@ impl Host for RuleHost<'_> {
             let library = h.library();
             let key = library.document::<ResourceBindings<WorldModel>>(
                 resonance_content::overworld::document::MARKERS,
-            ).and_then(|b| b.target((world * 256 + model) as u32)).map_err(|e| e.to_string())?;
-            library.catalogue::<WorldModel>().and_then(|c| c.get(key)).map_err(|e| e.to_string())?;
+            ).and_then(|b| b.target((world * 256 + model) as u32)).script()?;
+            library.catalogue::<WorldModel>().and_then(|c| c.get(key)).script()?;
             Ok(NativeResult::Resource(ResourceLibrary::asset(key)))
         };
         81 "game::native::world::location_in_range"(location: LOCATION, first: I32, last: I32) -> Bool => |h| {
             let ids = u32::from(id(first)?)..=u32::from(id(last)?);
             let bindings = h.library().document::<ResourceBindings<Landmark>>(
                 resonance_content::overworld::document::LOCATIONS,
-            ).map_err(|e| e.to_string())?;
+            ).script()?;
             value(bindings.iter().any(|(id, target)| ids.contains(&id) && target == &location))
         };
         82 "game::native::world::music"(selector: I32) -> MUSIC => |h|
@@ -349,11 +347,9 @@ impl Rules {
                 .iter()
                 .find(|f| f.name == name)
                 .with_context(|| format!("missing {name}"))?;
-            ensure!(
-                !function.is_task
-                    && usize::from(function.parameters) == I
-                    && usize::from(function.results) == O,
-                "invalid world rule signature: {name}"
+            requirements!("invalid world rule signature: {name}" =>
+                !function.is_task, usize::from(function.parameters) == I,
+                usize::from(function.results) == O
             );
             Ok(Rule(name, function.entry))
         }
@@ -374,20 +370,15 @@ impl Rules {
         mut host: RuleHost<'_>,
     ) -> Result<[NativeValue; N]> {
         for declaration in self.program.assets() {
-            let reference = host
-                .resolve_asset(declaration)
-                .map_err(anyhow::Error::msg)?;
+            let reference = host.resolve_asset(declaration).runtime()?;
             host.validate_asset(&reference, &declaration.kind)
-                .map_err(anyhow::Error::msg)?;
+                .runtime()?;
         }
         let mut vm = Vm::with_values(self.program.clone(), pc, &args)?;
         let result = vm
             .run(&mut host, &mut Memory::default(), 32_768)
             .with_context(|| format!("world rule {name}"))?;
-        ensure!(
-            result.event == RunEvent::Halted,
-            "world rule unexpectedly suspended"
-        );
+        requirements!("world rule unexpectedly suspended" => result.event == RunEvent::Halted);
         vm.result_values()
             .context("world rule did not return")?
             .try_into()
@@ -415,7 +406,7 @@ impl Rules {
             [ResourceLibrary::asset(location)],
             RuleHost::Pure(library),
         )?;
-        Ok(value.as_scalar().map_err(anyhow::Error::msg)? != 0)
+        Ok(value.as_scalar().runtime()? != 0)
     }
     pub(super) fn music(
         &self,
@@ -426,9 +417,9 @@ impl Rules {
         let [value] = self.run(
             self.music,
             [(mount as i32).into(), bank.into()],
-            RuleHost::Pure(resources.namespace().map_err(anyhow::Error::msg)?),
+            RuleHost::Pure(resources.namespace().runtime()?),
         )?;
-        resources.key(&value).map_err(anyhow::Error::msg)
+        resources.key(&value).runtime()
     }
     pub(super) fn refresh(
         &self,

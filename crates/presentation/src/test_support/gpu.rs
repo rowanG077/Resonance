@@ -1,5 +1,6 @@
 //! Headless GPU test scenes with the native renderer and real image readback.
 use crate::anti_aliasing::{AntiAliasingCapabilities, AntiAliasingPlugin};
+use crate::test_support::TestApp;
 use bevy::{
     camera::RenderTarget,
     image::ToExtents,
@@ -14,10 +15,7 @@ use bevy::{
 use resonance_content::menu_data::AntiAliasing;
 use std::{
     collections::HashSet,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -60,14 +58,12 @@ pub(crate) fn app(features: wgpu::Features) -> App {
 }
 
 pub(crate) fn target(app: &mut App, width: u32, height: u32) -> Handle<Image> {
-    app.world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new_target_texture(
-            width,
-            height,
-            crate::renderer::SCENE_COLOR_FORMAT,
-            None,
-        ))
+    app.add_asset(Image::new_target_texture(
+        width,
+        height,
+        crate::renderer::SCENE_COLOR_FORMAT,
+        None,
+    ))
 }
 
 /// Give scene cameras the game's target format and a separate, unused framebuffer.
@@ -82,15 +78,12 @@ pub(crate) fn scene(app: &mut App, width: u32, height: u32) -> Handle<Image> {
     if !app.is_plugin_added::<AntiAliasingPlugin>() {
         app.add_plugins(AntiAliasingPlugin);
     }
-    let framebuffer =
-        app.world_mut()
-            .resource_mut::<Assets<Image>>()
-            .add(Image::new_target_texture(
-                1,
-                1,
-                TextureFormat::Bgra8UnormSrgb,
-                None,
-            ));
+    let framebuffer = app.add_asset(Image::new_target_texture(
+        1,
+        1,
+        TextureFormat::Bgra8UnormSrgb,
+        None,
+    ));
     crate::set_display_targets(
         app.world_mut(),
         scene.clone(),
@@ -100,29 +93,48 @@ pub(crate) fn scene(app: &mut App, width: u32, height: u32) -> Handle<Image> {
 }
 
 pub(crate) fn resize(app: &mut App, target: &Handle<Image>, size: UVec2) {
-    app.world_mut()
-        .resource_mut::<Assets<Image>>()
-        .get_mut(target)
-        .unwrap()
-        .resize(size.to_extents());
+    app.edit_asset(target).resize(size.to_extents());
 }
 
 pub(crate) fn rgba(app: &mut App, width: u32, height: u32, pixels: Vec<u8>) -> Handle<Image> {
-    app.world_mut()
-        .resource_mut::<Assets<Image>>()
-        .add(Image::new(
-            UVec2::new(width, height).to_extents(),
-            TextureDimension::D2,
-            pixels,
-            TextureFormat::Rgba8Unorm,
-            default(),
-        ))
+    app.add_asset(Image::new(
+        UVec2::new(width, height).to_extents(),
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8Unorm,
+        default(),
+    ))
 }
 
 pub(crate) fn square(app: &mut App, width: f32) -> Handle<Mesh> {
-    app.world_mut()
-        .resource_mut::<Assets<Mesh>>()
-        .add(Rectangle::new(width, width))
+    app.add_asset(Mesh::from(Rectangle::new(width, width)))
+}
+
+/// Scene, overlay and preview cameras share one target and differ in when
+/// they clear it. Leave layers, projection and sample count explicit in each case.
+pub(crate) fn view(
+    target: &Handle<Image>,
+    order: isize,
+    clear_color: ClearColorConfig,
+) -> impl Bundle {
+    (
+        RenderTarget::Image(target.clone().into()),
+        Camera {
+            order,
+            clear_color,
+            ..default()
+        },
+    )
+}
+
+pub(crate) fn modes(app: &App) -> Vec<AntiAliasing> {
+    app.read_resource::<AntiAliasingCapabilities>()
+        .available_modes()
+        .to_vec()
+}
+
+pub(crate) fn white(app: &mut App) -> Handle<Image> {
+    rgba(app, 1, 1, vec![255; 4])
 }
 
 /// A two-unit view of the origin with black margins around a unit draw.
@@ -153,20 +165,17 @@ pub(crate) fn skinned_quad(app: &mut App) -> Handle<Mesh> {
         VertexAttributeValues::Uint16x4(vec![[0; 4]; count]),
     );
     mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1., 0., 0., 0.]; count]);
-    app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh)
+    app.add_asset(mesh)
 }
 
 pub(crate) fn identity_bindpose(app: &mut App) -> Handle<SkinnedMeshInverseBindposes> {
-    app.world_mut()
-        .resource_mut::<Assets<SkinnedMeshInverseBindposes>>()
-        .add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]))
+    app.add_asset(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]))
 }
 
 /// Only the multisampling cases, including the single-sample baseline.
 pub(crate) fn msaa_modes(app: &App) -> anyhow::Result<Vec<AntiAliasing>> {
     let modes = app
-        .world()
-        .resource::<AntiAliasingCapabilities>()
+        .read_resource::<AntiAliasingCapabilities>()
         .available_modes()
         .iter()
         .copied()
@@ -201,16 +210,23 @@ pub(crate) fn render_until(
     message: &str,
     ready: impl Fn(&App) -> bool,
 ) -> anyhow::Result<()> {
-    let began = Instant::now();
-    loop {
-        app.update();
-        crate::playthrough::check_exit(app)?;
-        if ready(app) {
-            return Ok(());
-        }
-        anyhow::ensure!(began.elapsed().as_secs() < 120, "{message}");
-        std::thread::sleep(Duration::from_millis(1));
+    super::until(120, 1, message, || {
+        advance(app, 1, 0)?;
+        Ok(ready(app).then_some(()))
+    })
+}
+
+pub(crate) fn requests(
+    app: &App,
+    issue: impl FnOnce(&mut crate::gpu_prepare::Report),
+) -> crate::gpu_prepare::Shared {
+    let owner = crate::gpu_prepare::Shared::new(app.world());
+    {
+        let mut report = owner.0.lock().unwrap();
+        issue(&mut report);
+        report.armed = true;
     }
+    owner
 }
 
 pub(crate) fn warm(
@@ -227,7 +243,7 @@ pub(crate) fn warm(
 }
 
 pub(crate) fn drawn(app: &App) -> &crate::native::Drawn {
-    app.sub_app(RenderApp).world().resource()
+    app.sub_app(RenderApp).read_resource()
 }
 
 /// Require actual draws. Where recipes were prepared, first use must reuse them.
@@ -238,7 +254,7 @@ pub(crate) fn wait_for_draws(
     context: &str,
 ) -> anyhow::Result<()> {
     render_until(app, &format!("{context}: draws did not render"), |app| {
-        let cache = app.sub_app(RenderApp).world().resource::<PipelineCache>();
+        let cache = app.sub_app(RenderApp).read_resource::<PipelineCache>();
         let draws = &drawn(app).draws;
         entities.iter().all(|entity| {
             draws.iter().any(|(draw, pipeline)| {
@@ -264,33 +280,27 @@ pub(crate) fn wait_for_smaa(app: &mut App, mode: AntiAliasing, size: UVec2) -> a
 }
 
 /// Capture the real rendered image; each call waits for its own GPU readback.
-pub(crate) fn capture(app: &mut App, target: &Handle<Image>) -> anyhow::Result<image::RgbaImage> {
+/// A channel per request keeps successive or in-flight readbacks independent.
+pub(crate) fn readback(app: &mut App, target: RenderTarget) -> std::sync::mpsc::Receiver<Image> {
     use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
-    #[derive(Resource, Default)]
-    struct Captured(Option<Image>);
-
-    app.init_resource::<Captured>();
+    let (send, receive) = std::sync::mpsc::channel();
     app.world_mut()
-        .spawn(Screenshot::image(target.clone()))
-        .observe(
-            |shot: On<ScreenshotCaptured>, mut captured: ResMut<Captured>| {
-                captured.0 = Some(shot.image.clone());
-            },
-        );
-    render_until(app, "GPU readback timed out", |app| {
-        app.world().resource::<Captured>().0.is_some()
-    })?;
-    Ok(app
-        .world_mut()
-        .resource_mut::<Captured>()
-        .0
-        .take()
-        .unwrap()
-        .try_into_dynamic()?
-        .to_rgba8())
+        .spawn(Screenshot(target))
+        .observe(move |event: On<ScreenshotCaptured>| {
+            let _ = send.send(event.image.clone());
+        });
+    receive
 }
 
-/// Read a single-layer texture with one aligned row per row of texel blocks.
+pub(crate) fn capture(app: &mut App, target: &Handle<Image>) -> anyhow::Result<image::RgbaImage> {
+    let receive = readback(app, RenderTarget::Image(target.clone().into()));
+    let image = super::until(120, 1, "GPU readback timed out", || {
+        advance(app, 1, 0)?;
+        Ok(receive.try_recv().ok())
+    })?;
+    Ok(image.try_into_dynamic()?.to_rgba8())
+}
+
 pub(crate) fn read_rows(
     world: &World,
     mut encoder: CommandEncoder,
@@ -349,8 +359,7 @@ pub(crate) fn warm_field(app: &mut App, sleep_ms: u64) -> anyhow::Result<()> {
             .get_resource::<crate::new_game::Session>()
             .is_some_and(|s| s.is_field() && s.ready_for_field)
             && app
-                .world()
-                .resource::<crate::loading::Resident>()
+                .read_resource::<crate::loading::Resident>()
                 .active
                 .load(Ordering::Acquire)
             && crate::new_game::scene_ready(app.world_mut())
@@ -368,10 +377,9 @@ pub(crate) fn capture_held(
     app: &mut App,
     path: impl Into<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
-    let failed = Arc::new(AtomicBool::new(false));
-    let written = Arc::new(AtomicU32::new(0));
-    crate::new_game_capture::screenshot_held(app, path.into(), failed.clone(), written.clone())?;
-    assert!(!failed.load(Ordering::Acquire));
-    assert_eq!(written.load(Ordering::Acquire), 1);
+    let writes = Arc::new(crate::screenshot::Writes::default());
+    crate::new_game_capture::screenshot_held(app, path.into(), &writes)?;
+    assert!(!writes.failed.load(Ordering::Acquire));
+    assert_eq!(writes.written.load(Ordering::Acquire), 1);
     Ok(())
 }

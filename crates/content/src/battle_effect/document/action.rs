@@ -68,7 +68,10 @@ impl Effect {
         cancelled: &impl Fn() -> bool,
     ) -> Result<SourceBank> {
         let bank = snapshot.resource(key)?;
-        let definition = bank.0.clone().try_map(|child| bank.member(key, &child.0))?;
+        let definition = bank
+            .0
+            .clone()
+            .try_map(|child| bank.member(key, &child.0), Ok)?;
         capture_definition(
             definition,
             snapshot,
@@ -119,12 +122,11 @@ impl Resource for Effect {
 }
 
 fn validate_name(name: &str) -> Result<()> {
-    ensure!(
-        (1..=128).contains(&name.len())
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-        "invalid effect program name {name:?}"
+    requirements!("invalid effect program name {name:?}" =>
+        (1..=128).contains(&name.len()),
+        name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     );
     Ok(())
 }

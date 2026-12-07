@@ -1,13 +1,11 @@
 use super::*;
-use crate::battle::results::test_support::{Source, installed_assets};
-use resonance_content::diagnostics::Diagnostics;
+use crate::battle::fixtures::{Source, installed_assets};
 
 #[test]
 #[ignore = "requires current cooked Steam costume props; CPU preparation and unchanged-stat checks"]
 fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
     let library = installed_assets()?;
-    let source = Source::load(&library, &Diagnostics::new(true))?;
-    let menus = &source.menus;
+    let source = Source::from_library(&library)?;
     let costumes = source.files.document::<BTreeMap<
         resonance_content::characters::Key,
         resonance_content::resources::NativeBindings<resonance_content::costumes::Entry>,
@@ -23,17 +21,12 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
             party.members[slot].costume = costumes[owner].target(costume)?.clone();
             let inputs = source.capture(&party, 1)?;
             let input = &inputs.party_actors[0];
-            let profile = &inputs.party_profiles.member(owner)?.profile.body;
             let member = &party.members[slot];
-            let loadout = battle::party::loadout(menus, member, &source.session)?;
-            let initial = entry::initial_playback(
-                &mut resonance_battle::Random::default(),
-                &inputs.party_profiles.entry,
-                profile,
-                resonance_battle::Side::Party,
-                &input.motions,
-                (i32::from(member.hp), loadout.attributes.max_hp),
-                member.ailments.petrified,
+            let loadout = battle::party::loadout(member, &source.session)?;
+            let setup = inputs.fighter(0)?.entry_setup(
+                &loadout,
+                ResourceId(100),
+                &mut Random::default(),
             )?;
             let prop = input
                 .source
@@ -57,33 +50,17 @@ fn native_costume_props_change_only_selected_weapon_artwork() -> Result<()> {
             } else {
                 &[(26, false), (8, true)]
             };
+            let rules = inputs.party_rules(false, None);
             for &(seed, selected) in trials {
-                let mut prepared = inputs.prepare_party_member(
-                    menus,
-                    0,
-                    battle::party::loadout(menus, member, &source.session)?,
-                    battle::party::Setup {
-                        position: input.position,
-                        heading: 0.,
-                        model: Some(model::ModelSetup {
-                            resource: ResourceId(100),
-                            initial,
-                            suppress_root_translation: [false; 3],
-                        }),
-                    },
-                    false,
-                    ResourceId(200),
-                    None,
-                )?;
-                inputs.select_costume_prop(
-                    0,
-                    &mut prepared,
-                    &mut resonance_battle::Random::new(seed),
+                let mut art = inputs.artwork(ResourceId(200));
+                let prepared = inputs.fighter(0)?.prepare(
+                    Placement::Fixed(setup.clone(), Some(&mut Random::new(seed))),
+                    &mut art,
+                    &rules,
                 )?;
                 let model = prepared.model.as_ref().context("missing party body")?;
                 let active_prop = model.weapons.iter().any(|weapon| {
-                    prepared
-                        .models
+                    art.models
                         .iter()
                         .filter(|model| model.resource == weapon.primary_resource())
                         .flat_map(|model| &model.parts)

@@ -13,10 +13,7 @@ pub struct Entry {
 
 impl Entry {
     pub fn read(&self, input: &mut (impl Read + Seek)) -> Result<Vec<u8>> {
-        ensure!(
-            self.size <= MAX_STREAM_BYTES,
-            "AWB stream exceeds read budget"
-        );
+        requirements!("AWB stream exceeds read budget" => self.size <= MAX_STREAM_BYTES);
         input.seek(SeekFrom::Start(self.offset))?;
         let mut bytes = vec![0; self.size];
         input.read_exact(&mut bytes)?;
@@ -29,22 +26,14 @@ pub fn index(input: &mut (impl Read + Seek)) -> Result<Vec<Entry>> {
     input.seek(SeekFrom::Start(0))?;
     let mut header = [0; 16];
     input.read_exact(&mut header)?;
-    ensure!(
-        &header[..4] == b"AFS2" && header[4] == 1,
-        "unsupported AWB header"
-    );
+    requirements!("unsupported AWB header" => &header[..4] == b"AFS2", header[4] == 1);
     let width = usize::from(header[5]);
     let id_width = usize::from(u16::from_le_bytes(header[6..8].try_into()?));
     let count = u32::from_le_bytes(header[8..12].try_into()?) as usize;
-    let alignment = u64::from(u16::from_le_bytes(header[12..14].try_into()?));
-    ensure!(
+    native!(alignment = u64::from(u16::from_le_bytes(header[12..14].try_into()?)) =>
         matches!(width, 2 | 4) && id_width == 2 && count <= 65536 && alignment > 0,
-        "unsupported AWB table dimensions"
-    );
-    ensure!(
-        header[14..16] == [0, 0],
-        "encrypted AWB subkeys are unsupported"
-    );
+        "unsupported AWB table dimensions");
+    requirements!("encrypted AWB subkeys are unsupported" => header[14..16] == [0, 0]);
     let table_size = count * id_width + (count + 1) * width;
     ensure!(16 + table_size as u64 <= size, "truncated AWB index");
     let mut table = vec![0; table_size];
@@ -70,17 +59,11 @@ pub fn index(input: &mut (impl Read + Seek)) -> Result<Vec<Entry>> {
     let mut entries = Vec::with_capacity(count);
     let mut seen = BTreeSet::new();
     for (bytes, end) in ids.as_chunks::<2>().0.iter().zip(offsets) {
-        let id = u16::from_le_bytes(*bytes);
-        ensure!(seen.insert(id), "duplicate AWB wave ID {id}");
+        native!(id = u16::from_le_bytes(*bytes) => seen.insert(id), "duplicate AWB wave ID {id}");
         ensure!(start <= end, "reversed AWB offsets");
         let next = align(end)?;
-        let length = next
-            .checked_sub(offset)
-            .context("invalid AWB stream range")?;
-        ensure!(
-            length <= MAX_STREAM_BYTES as u64,
-            "AWB stream exceeds read budget"
-        );
+        native!(length = next.checked_sub(offset).context("invalid AWB stream range")? =>
+            length <= MAX_STREAM_BYTES as u64, "AWB stream exceeds read budget");
         entries.push(Entry {
             id,
             offset,

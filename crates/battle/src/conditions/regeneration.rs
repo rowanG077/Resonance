@@ -1,4 +1,5 @@
-use crate::{ActorId, Battle, Cue, RecoveryKind};
+use super::{POISON, RegenerateHp, RegenerateTp};
+use crate::{ActorId, Battle, Cue};
 
 impl Battle {
     pub(crate) fn advance_condition_callbacks(
@@ -7,26 +8,22 @@ impl Battle {
         combat: bool,
         cues: &mut Vec<Cue>,
     ) {
+        let id = ActorId(index as u8);
         let actor = &mut self.actors[index];
         let tick = actor.tick_conditions(combat);
-        let percentages = actor.conditions.gear_regeneration();
-        for (enabled, kind, percent) in [
-            (tick.regenerate_hp, RecoveryKind::Hp, percentages.hp_percent),
-            (tick.regenerate_tp, RecoveryKind::Tp, percentages.tp_percent),
-        ] {
-            if enabled {
-                cues.push(actor.recover_percent(
-                    ActorId(index as u8),
-                    kind,
-                    i32::from(percent),
-                    false,
-                ));
-            }
+        if tick.is_empty() {
+            return;
         }
-        if tick.poison_percent != 0 {
-            cues.push(Cue::PoisonPulse {
-                actor: ActorId(index as u8),
-            });
+        let gear = actor.conditions.gear_regeneration();
+        let hp = tick
+            .contains(RegenerateHp)
+            .then_some(i32::from(gear.hp_percent));
+        let tp = tick
+            .contains(RegenerateTp)
+            .then_some(i32::from(gear.tp_percent));
+        actor.recover_percentages(id, [hp, tp], false, cues);
+        if tick.intersects(POISON) {
+            cues.push(Cue::PoisonPulse { actor: id });
         }
     }
 }

@@ -3,9 +3,7 @@ use crate::dls::{self, LOG_MAXIMUM};
 use crate::volume::{Ramp, frames_from_millis};
 
 #[cfg_attr(test, derive(PartialEq))]
-#[derive(
-    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
-)]
+#[symphonia_script::asset(Copy)]
 pub struct Parameters {
     pub attack_ms: u16,
     pub decay_ms: u16,

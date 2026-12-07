@@ -13,11 +13,11 @@ fn equipped_rescue_traits_arm_angel_tear() -> Result<()> {
     member.recent_compound_ex_skills.clear();
     member.equipment[3] = Some(native_key(&fixture.files, 414)?);
     member.equipment[4] = Some(native_key(&fixture.files, 457)?);
-    let mut setup = party_setup(2);
+    let mut setup = PartySetup::stationary(2);
     let model = setup.model.as_mut().unwrap();
     model.initial.rate = 0.;
     model.suppress_root_translation = [false; 3];
-    let mut actors = prepare_party_fixture(&fixture.files, &fixture.menus, &party, vec![setup])?;
+    let mut actors = prepare_party_fixture(&fixture.files, &fixture.session, &party, vec![setup])?;
     let actor = actors.remove(0);
     assert!(
         actor.actor.equipment.recovery.lethal.resurrect

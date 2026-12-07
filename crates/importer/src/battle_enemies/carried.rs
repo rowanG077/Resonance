@@ -1,16 +1,11 @@
 //! Carried controls and alternate weapons share the enemy artwork owner.
 use super::*;
-use crate::{
-    authoring::read_document, battle_equipment, effect_atlas, monsters, preview_model, texture,
-};
+use crate::{authoring::read_document, battle_equipment, effect_atlas, monsters, texture};
 use resonance_content::{
     battle_effect::{EffectTexture, document::Definition as Effects},
     battle_model::{
         AttachmentAnimation, TrailMaterial, TrailTexture,
-        document::{
-            Model,
-            enemy::{Definition as Artwork, Variant},
-        },
+        document::enemy::{Definition as Artwork, Variant},
     },
     font::UiTexture,
     model_preview::PreviewPart,
@@ -65,32 +60,28 @@ pub(super) fn bind(
         let Some(part) = package(bytes, slot)? else {
             continue;
         };
-        ensure!(equipped != 0, "alternate weapon has no equipped attachment");
-        ensure!(
-            part.member(2)?.is_none() && part.member(4)?.is_none(),
-            "layered alternate weapon is not decoded"
-        );
+        requirements! {
+            "alternate weapon has no equipped attachment" => equipped != 0;
+            "layered alternate weapon is not decoded" =>
+                part.member(2)?.is_none(), part.member(4)?.is_none();
+        }
         let (settings, animation) = controls(&part)?;
         let body = part.name(1, "missing alternate weapon model")?;
         let motion = part.reference(3)?.map(|name| (0, name));
         let owner = format!("{}/weapon-variants/{slot}", monsters::enemy_key(id)?);
-        let (mut scene, native) =
-            preview_model::part(source, library, body, &owner, "body", motion.as_slice())?;
+        let (mut scene, native, rig) =
+            source
+                .model(library, &owner)
+                .part(body, "body", motion.as_slice())?;
         crate::equipment::weapon_light(&mut scene, &native);
         scene.autoplay = motion.is_some();
-        let trail = battle_equipment::trail(&read_document(library, &scene.mesh)?, settings)?;
+        let trail = battle_equipment::trail_on_rig(&rig, settings)?;
         ensure!(trail.is_some(), "alternate weapon has no blade endpoints");
-        let model = Model {
-            attachment_nodes: Default::default(),
-            independent_layers: Default::default(),
-            layers: vec![PreviewPart {
-                scene,
-                animation: motion.map(|(slot, _)| slot),
-                attached_to: None,
-                additive: metadata[0x130] & 0x10 != 0,
-                uv_offsets: Vec::new(),
-            }],
-        };
+        let model = crate::battle_effect_media::layered(vec![PreviewPart {
+            animation: motion.map(|(slot, _)| slot),
+            additive: metadata[0x130] & 0x10 != 0,
+            ..crate::battle_effect_media::layer(scene)
+        }]);
         artwork.weapon_variants.insert(
             slot,
             Variant {
@@ -163,7 +154,7 @@ fn local_trail_images(
 ) -> Result<()> {
     let owner = format!("battle/enemies/{name}/effects");
     let textures = effects
-        .artwork
+        .art
         .as_mut()
         .context("enemy effect artwork is missing")?
         .textures
@@ -175,7 +166,9 @@ fn local_trail_images(
                     wrap: [resonance_content::TextureWrap::Clamp; 2],
                     ..Default::default()
                 },
-                palette_sets: vec![vec![None; 256]],
+                palette_sets: vec![resonance_content::battle_effect::Palette::Choices(
+                    Vec::new(),
+                )],
             }]
         });
     let texture = textures
@@ -185,10 +178,7 @@ fn local_trail_images(
         .palette_sets
         .first_mut()
         .context("enemy ribbon palette set is absent")?;
-    ensure!(
-        set.len() == 256,
-        "enemy ribbon selectors do not cover shared palette space"
-    );
+    requirements!("enemy ribbon selectors do not cover shared palette space" => !matches!(set, resonance_content::battle_effect::Palette::Choices(pages) if pages.len() > 256));
     let resource =
         monsters::reference(package, 0x1d0)?.context("enemy ribbon has no local atlas")?;
     let descriptor = texture::Descriptor::read(&source.require(resource)?)?;
@@ -207,7 +197,7 @@ fn local_trail_images(
             &relative,
             &resonance_formats::ktx2::encode_rgba8(512, 512, &pixels)?,
         )?;
-        set[usize::from(selector)] = Some(texture.images.len());
+        set.bind(selector, texture.images.len());
         texture.images.push(
             UiTexture {
                 path: relative,
@@ -233,9 +223,8 @@ fn restore_rectangles(
     let mut occupied = vec![0u8; 512 * 512];
     for &rect in rectangles {
         let [x, y, width, height] = rect.map(i32::from);
-        ensure!(
-            width > 0 && height > 0 && x >= 0 && y >= 0 && x + width <= SIDE && y + height <= SIDE,
-            "enemy ribbon rectangle exceeds shared atlas"
+        requirements!("enemy ribbon rectangle exceeds shared atlas" =>
+            width > 0, height > 0, x >= 0, y >= 0, x + width <= SIDE, y + height <= SIDE
         );
         let cell = crate::battle_effects::Cell::remap(
             table,
@@ -244,12 +233,11 @@ fn restore_rectangles(
         )
         .context("enemy ribbon atlas changes texel scale")?;
         let [u, v] = cell.origin;
-        ensure!(
-            u >= 0
-                && v >= 0
-                && u + width <= source.width() as i32
-                && v + height <= source.height() as i32,
-            "enemy ribbon source rectangle exceeds packed atlas"
+        requirements!("enemy ribbon source rectangle exceeds packed atlas" =>
+            u >= 0,
+            v >= 0,
+            u + width <= source.width() as i32,
+            v + height <= source.height() as i32
         );
         cell.restore(
             &source,
@@ -271,10 +259,7 @@ mod tests {
     #[test]
     fn carried_weapons_keep_effect_interval_and_trail_alpha() -> Result<()> {
         let mut bytes = vec![1, 0, 0, 0, 8, 0, 0, 0];
-        let mut row = [0; 64];
-        row[10] = 40;
-        row[19] = 128;
-        row[20..22].copy_from_slice(&192i16.to_le_bytes());
+        let mut row = native_row!(64; 10 => 40u8, 19 => 128u8, 20 => 192i16);
         bytes.extend(row);
         let package = Package::parse(bytes)?;
         let (settings, animation) = controls(&package)?;
@@ -295,25 +280,13 @@ mod tests {
                 .flat_map(|y| (0..8u8).flat_map(move |x| [x, y, 7, x * 10]))
                 .collect(),
         };
-        let table = effect_atlas::Table {
-            rows: vec![effect_atlas::Remap {
-                palette: 5,
-                source: [1., 1., 3., 3.],
-                packed: [4., 1., 6., 3.],
-            }],
-        };
-        let image = restore_rectangles(&source, Some(&table), 5, &BTreeSet::from([[1, 1, 2, 2]]))?;
-        assert_eq!(&image[(512 + 1) * 4..][..4], &[4, 1, 7, 40]);
-        assert_eq!(&image[..4], &[3, 0, 7, 30]);
-        assert!(
-            restore_rectangles(
-                &source,
-                Some(&table),
-                5,
-                &BTreeSet::from([[1, 1, 2, 2], [2, 1, 2, 2]])
-            )
-            .is_err()
-        );
+        let table = crate::battle_fixtures::remaps(5, [([1., 1., 3., 3.], [4., 1., 6., 3.])]);
+        let restore = |cells| restore_rectangles(&source, Some(&table), 5, &cells);
+        let mut cells = BTreeSet::from([[1, 1, 2, 2]]);
+        let image = restore(cells.clone())?;
+        observe!(&image[(512 + 1) * 4..][..4] => &[4, 1, 7, 40], &image[..4] => &[3, 0, 7, 30]);
+        cells.insert([2, 1, 2, 2]);
+        assert!(restore(cells).is_err());
         Ok(())
     }
 }

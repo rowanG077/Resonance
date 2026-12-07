@@ -1,148 +1,114 @@
 //! The installed port retains a few original actor and motion payloads.
 use super::*;
-use crate::animation::Clips;
-use crate::output::Stage;
-use resonance_content::{
-    ScenePart,
-    field::document::{AnimationBinding, ModelKey, Scene},
-};
+use crate::{animation::Clips, world_motion::Decoded};
+use resonance_content::{ScenePart, field::document::ModelKey};
 
 pub(super) fn actors(
-    source: &Source,
-    library: &Path,
     models: &mut Models,
-    fields: &mut [FieldActors<'_>],
+    fields: &mut [Field],
     pending: &mut BTreeSet<String>,
 ) -> Result<()> {
-    let mut shared = BTreeMap::new();
     let mut added = 0;
-    for FieldActors {
-        root,
-        actors,
-        retained,
-    } in fields
-    {
-        let mut additions = Vec::new();
-        for (resource, filename) in retained.drain(..) {
-            let bytes = source.require(&filename)?;
+    for field in fields {
+        let root = &field.key;
+        for (resource, filename) in field.retained.drain(..) {
+            let bytes = models.source.require(&filename)?;
             if !bytes.starts_with(&31u32.to_be_bytes()) {
                 continue;
             }
             let model = if let Some(key) = models.names.find(resource)
                 && models.mappings.find(resource).is_none()
-                && !shared.contains_key(&resource)
             {
-                shared.insert(resource, key.clone());
+                models.mappings.bind(resource, key.clone())?;
                 key.clone()
             } else {
                 ModelKey::new(format!("models/field/{root}/model-{resource}"))?
             };
-            crate::field_npc_models::convert(library, resource, &model, &bytes)?;
+            crate::field_npc_models::convert(models.library, resource, &model, &bytes)?;
             pending.remove(&filename);
-            additions.push((resource, model.clone()));
-            actors.models.push(ModelBinding::Local(Actor {
-                model,
-                hidden_geometry: None,
-            }));
+            field.actors.bind_model(resource, model)?;
             added += 1;
         }
-        if !additions.is_empty() {
-            authoring::extend(&mut actors.native_models, additions)?;
-        }
     }
-    authoring::extend(&mut models.mappings, shared)?;
     eprintln!("  Retained field resources: {added} actor packages");
     Ok(())
 }
 
-pub(super) fn motions(
-    library: &Path,
+pub(crate) fn motions(
+    models: &Models,
     root: &str,
     bank: &Package<'_>,
     actors: &mut Actors,
-    scene: &mut Scene,
+    scenery: &mut crate::field_scene::Scenery,
 ) -> Result<usize> {
     let ids = bank.data(0, "retained field bank has no IDs")?;
-    let groups: BTreeMap<String, document::ModelGroup> = library.load(document::MODEL_GROUPS)?;
-    let party = lookup!(groups["party"] => "missing model group")?;
-    let targets = actors
-        .native_models
+    let party = models
+        .mappings
         .iter()
-        .chain(party.native_models.iter())
-        .map(|(id, key)| (key, id))
+        .filter(|(id, _)| *id == COLETTE_WINGS_RESOURCE || models.party.contains_key(id));
+    let targets = actors
+        .local_routes()
+        .chain(party)
+        .map(|(id, key)| (key.clone(), id))
         .collect::<BTreeMap<_, _>>();
-    let mut added = 0;
-    let mut clips = BTreeMap::new();
+    let mut motions = Vec::new();
     for slot in 1..bank.len() {
-        let Some(motion) = bank.member(slot)? else {
-            continue;
-        };
-        if !motion.starts_with(&0x007b7960u32.to_le_bytes()) {
-            continue;
+        if let Some(bytes) = bank.member(slot)?
+            && bytes.starts_with(&0x007b7960u32.to_le_bytes())
+        {
+            let resource = u32::from(half(ids, (slot - 1) * 2)?);
+            actors.local_animations.insert(resource, Vec::new());
+            motions.push((resource, Decoded::retained(bytes)?));
         }
-        let resource = u32::from(pe::half(ids, (slot - 1) * 2)?);
-        let name = format!("resource-{resource:08x}");
-        let mut bindings = Vec::new();
-        for (&actor, &id) in &targets {
-            let model: Model = library.entry(actor)?;
-            for (part, spec) in model.parts.iter().enumerate() {
-                let bank = clips
-                    .entry(format!("actor-{id:08x}-part-{part}"))
-                    .or_insert_with_key(|key| Clips::new(format!("{root}/motions/retained-{key}")));
-                if let Some((path, pose_chains)) = bind(library, motion, spec, bank, &name)? {
-                    bindings.push(AnimationBinding {
-                        actors: vec![actor.clone()],
-                        parts: vec![part as u16],
-                        motion: path,
-                        joints: Default::default(),
-                        resource_slot: 12,
-                        pose_chains,
-                    });
-                }
+    }
+    if motions.is_empty() {
+        return Ok(0);
+    }
+    // Retained curves use cooked names and can add absent joints. Keep the
+    // original rig immutable for the other banks and native Steam clips.
+    let bind = |part: &ScenePart, original: &Skeleton, key: String| -> Result<Vec<_>> {
+        let mut bank = Clips::new(format!("{root}/motions/retained-{key}"));
+        let names = &part.bone_names;
+        let mut clips = Vec::new();
+        for (resource, motion) in &motions {
+            if motion.first_target() >= names.len() {
+                continue;
+            }
+            let mut skeleton = original.clone();
+            let (clip, chains) =
+                motion.bind_retained(&mut skeleton, names, &part.secondary_motion)?;
+            let path = bank.push(&format!("resource-{resource:08x}"), &clip, &skeleton)?;
+            clips.push((*resource, path, chains));
+        }
+        if !clips.is_empty() {
+            bank.write(models.library)?;
+        }
+        Ok(clips)
+    };
+    for (actor, id) in targets {
+        for (part, spec, (_, _, skeleton)) in models.target(&actor)?.parts() {
+            for (resource, motion, pose_chains) in
+                bind(spec, skeleton, format!("actor-{id:08x}-part-{part}"))?
+            {
+                let row = crate::field_actors::actor_binding(&actor, part, motion, pose_chains);
+                actors
+                    .local_animations
+                    .entry(resource)
+                    .or_default()
+                    .push(row);
             }
         }
-        for part in &mut scene.parts {
-            let bank = clips
-                .entry(format!("scenery-{}", part.resource))
-                .or_insert_with_key(|key| Clips::new(format!("{root}/motions/retained-{key}")));
-            if let Some((path, _)) = bind(library, motion, part, bank, &name)? {
-                part.clips
-                    .retain(|clip| clip.animation_resource != Some(resource));
-                part.clips.push(clip(path, 12, Some(resource)));
-            }
-        }
-        actors.local_animations.insert(resource, bindings);
-        added += 1;
     }
-    for bank in clips.into_values() {
-        bank.write(library)?;
-    }
-    Ok(added)
-}
-
-fn bind(
-    library: &Path,
-    motion: &[u8],
-    part: &ScenePart,
-    bank: &mut Clips,
-    name: &str,
-) -> Result<Option<(String, Vec<String>)>> {
-    let mesh = read(&library.join(&part.mesh))?;
-    // Rigid scenery may have no indexed bones and cannot receive a motion.
-    let names = resonance_content::animation::joint_names_from_glb(&mesh)?;
-    let count = usize::from(pe::half(motion, 10)?);
-    let start = pe::word(motion, 28)? as usize;
-    for index in 0..count {
-        if usize::from(pe::half(motion, start + index * 16 + 10)?) < names.len() {
-            let mut skeleton = Skeleton::from_glb(&mesh)?;
-            let (clip, chains) = crate::legacy_motion::convert_with_chains(
-                motion,
-                &mut skeleton,
-                &names,
-                &part.secondary_motion,
-            )?;
-            return Ok(Some((bank.push(name, &clip, &skeleton)?, chains)));
+    for part in &mut scenery.scene.parts {
+        let (_, _, skeleton) = scenery
+            .rigs
+            .get(&part.resource)
+            .context("missing scenery rig")?;
+        for (resource, path, _) in bind(part, skeleton, format!("scenery-{}", part.resource))? {
+            part.clips
+                .retain(|clip| clip.animation_resource != Some(resource));
+            part.clips.push(clip(path, 12, Some(resource)));
         }
     }
-    Ok(None)
+    Ok(motions.len())
 }

@@ -1,7 +1,9 @@
 //! Persistent battle records. Transient actors and result tasks never enter saves.
 use super::{CharacterKey, Party, party_record, recovery};
+use crate::ScriptResult;
 use crate::battle::HuntingSymbol;
 use anyhow::{Context, Result, ensure};
+use resonance_content::requirements;
 use resonance_content::{
     battle_profile::Species,
     library::Library,
@@ -64,7 +66,7 @@ impl SpeciesHistory {
 
 party_record! {
     #[derive(PartialEq, Eq)]
-    BattleStatistics() {
+    BattleStatistics {
         #[serde(skip)]
         pub species_history: SpeciesHistory,
         /// No previous formation until the first encounter starts.
@@ -99,11 +101,6 @@ party_record! {
         pub items: BTreeMap<CharacterKey, u8> => "recovery::counts" <= MAX_DEATHS_AND_ITEMS,
         /// Accepted victory voice groups, recorded at confirmation.
         pub victory_groups: u64,
-    }
-}
-impl Default for BattleStatistics {
-    fn default() -> Self {
-        Self::initial()
     }
 }
 
@@ -157,9 +154,8 @@ impl BattleStatistics {
     }
 
     pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            self.amounts_valid() && self.hunting_streak <= self.hunting_limit(),
-            "invalid saved battle statistics"
+        requirements!("invalid saved battle statistics" =>
+            self.amounts_valid(), self.hunting_streak <= self.hunting_limit()
         );
         Ok(())
     }
@@ -254,11 +250,10 @@ impl Party {
         let mut participants = Vec::with_capacity(active.len());
         let mut non_wooden_blade = false;
         for (key, balance) in active {
-            let index = self.member_index(key).map_err(anyhow::Error::msg)?;
-            ensure!(
-                (-100..=100).contains(balance)
-                    && !participants.iter().any(|(other, _)| *other == index),
-                "invalid active battle formation"
+            let index = self.member_index(key).runtime()?;
+            requirements!("invalid active battle formation" =>
+                (-100..=100).contains(balance),
+                !participants.iter().any(|(other, _)| *other == index)
             );
             non_wooden_blade |= self.members[index].lloyd_uses_non_wooden_blade(library)?;
             participants.push((index, *balance));
@@ -368,20 +363,13 @@ mod tests {
     #[test]
     fn weapon_history_remembers_any_non_wooden_blade() -> Result<()> {
         use super::super::native_test_source as source;
-        let (_root, library) = source::library_with(|root| {
-            source::write(
-                root,
-                "bindings/items.jsonc",
-                &serde_json::json!({"135":source::item(1)}),
-            )
-        })?;
-        let data =
-            resonance_content::session::SessionData::load(source::files(&library)?.as_ref())?;
+        let (_root, library) = super::super::fixture::package(serde_json::json!({
+            "bindings/items.jsonc": {"135": source::item(1)}
+        }))?;
+        let data = super::super::fixture::session(&library)?;
         let mut party = Party::new(&data, Default::default())?;
         let lloyd = [(source::character(1), 0)];
-        let member = party
-            .member_index(&lloyd[0].0)
-            .map_err(anyhow::Error::msg)?;
+        let member = party.member_index(&lloyd[0].0).runtime()?;
         party.members[member].equipment[0] = Some(source::item(1));
         party.begin_battle(&lloyd, &library)?;
         assert!(!party.battles.lloyd_non_wooden_blade_used);

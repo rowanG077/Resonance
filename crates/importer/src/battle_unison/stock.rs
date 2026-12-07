@@ -249,14 +249,10 @@ fn shared_scene_keeps_the_recipe_voice_in_the_editable_execution() -> Result<()>
     let scene = BattleSequenceId::MirageThrustAndPowerThrust.raw();
     let mut mirage = read(scene, UnisonRecipeId::MirageThrust.raw())?;
     let mut power = read(scene, UnisonRecipeId::PowerThrust.raw())?;
-    assert_eq!(
-        mirage.roles[1].opening_voice.take(),
-        Some(BattleStream::MirageThrust.into())
+    observe!(
+        mirage.roles[1].opening_voice.take() => Some(BattleStream::MirageThrust.into()),
+        power.roles[1].opening_voice.take() => Some(BattleStream::PowerThrust.into()),
+        mirage => power,
     );
-    assert_eq!(
-        power.roles[1].opening_voice.take(),
-        Some(BattleStream::PowerThrust.into())
-    );
-    assert_eq!(mirage, power);
     Ok(())
 }

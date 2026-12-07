@@ -1,13 +1,12 @@
 //! Steam weapon packages and inventory bindings.
+use crate::actor_model;
 use crate::prelude::*;
-use crate::{actor_model, preview_model};
 use crate::{
     battle_equipment,
     battle_trails::{Palette, Sample},
 };
 use resonance_content::{
     CullFace,
-    animation::Skeleton,
     battle_model::document::{EquipmentKey, Model, TrailStyle, WeaponDefinition},
     model_preview::PreviewPart,
 };
@@ -22,14 +21,8 @@ fn inline_metadata(bytes: &[u8]) -> bool {
 /// The primary weapon inherits the owner's RGB tint.
 /// Only the additive-light draws use the raw baked light with that tint.
 pub(crate) fn weapon_light(scene: &mut resonance_content::ScenePart, model: &crate::model::Model) {
-    for (mesh, material) in model
-        .meshes
-        .iter()
-        .filter(|mesh| !mesh.indices.is_empty())
-        .zip(&mut scene.materials)
-    {
-        material.additive_light =
-            model.materials.records[usize::from(mesh.material)].additive_light;
+    for ((_, record), material) in model.draws().zip(&mut scene.materials) {
+        material.additive_light = record.additive_light;
     }
 }
 
@@ -46,7 +39,7 @@ pub(crate) fn package(
     let nested = !directory.member(0)?.is_some_and(inline_metadata)
         && directory
             .reference(0)?
-            .is_some_and(|name| name.to_ascii_lowercase().ends_with(".pac"));
+            .is_some_and(|name| extension(name, "pac"));
     let mut weapon = WeaponDefinition {
         parts: BTreeMap::new(),
         trails: BTreeMap::new(),
@@ -102,9 +95,8 @@ fn add_part(
     slot: u8,
     weapon: &mut WeaponDefinition,
 ) -> Result<()> {
-    ensure!(
-        (5..=7).contains(&part.len()) && part.member(4)?.is_none(),
-        "invalid equipment part directory"
+    requirements!("invalid equipment part directory" =>
+        (5..=7).contains(&part.len()), part.member(4)?.is_none()
     );
     let reference = |index| {
         if index < part.len() {
@@ -120,9 +112,8 @@ fn add_part(
             source.require(reference(0)?.context("missing equipment metadata reference")?)?;
         settings = &external;
     }
-    ensure!(
-        settings.len() == 64 && settings[10] == 0,
-        "unsupported equipment appearance controls"
+    requirements!("unsupported equipment appearance controls" =>
+        settings.len() == 64, settings[10] == 0
     );
     if let Some(animation) = battle_equipment::texture_animation(settings)? {
         weapon.uv_animation.insert(slot, animation);
@@ -138,11 +129,9 @@ fn add_part(
         let Some(body) = reference(member)? else {
             continue;
         };
-        let motion = reference(motion_member)?;
-        ensure!(
+        native!(motion = reference(motion_member)? =>
             additive || owner_motions.is_empty() || motion.is_none(),
-            "equipment has both local and owner-linked motion"
-        );
+            "equipment has both local and owner-linked motion");
         let local_motion = motion.map(|name| (0, name));
         let motions = if additive || owner_motions.is_empty() {
             local_motion.as_slice()
@@ -150,15 +139,10 @@ fn add_part(
             owner_motions
         };
         let layer = u16::try_from(layers.len())?;
-        let (mut scene, mut native) = preview_model::part_on_rig(
-            source,
-            library,
-            body,
-            owner,
-            &format!("part-{slot}-layer-{layer}"),
-            motions,
-            if outline { primary_rig.as_ref() } else { None },
-        )?;
+        let (mut scene, mut native, rig) = source
+            .model(library, owner)
+            .on_rig(if outline { primary_rig.as_ref() } else { None })
+            .part(body, &format!("part-{slot}-layer-{layer}"), motions)?;
         if member == 1 {
             weapon_light(&mut scene, &native);
         }
@@ -166,8 +150,6 @@ fn add_part(
             crate::battle_effects::normalize_model_color(library, &scene, &mut native)?;
         }
         if layer == 0 {
-            let mesh = output::read(&library.join(&scene.mesh))?;
-            let rig = Skeleton::from_glb(&mesh)?;
             if let Some(trail) = battle_equipment::trail_on_rig(&rig, settings)? {
                 weapon.trails.insert(slot, trail);
             }
@@ -249,10 +231,7 @@ fn packages(source: &Source) -> Result<Vec<NativeEquipment<'_>>> {
         let filename = image.pointer(0x8e3800 + u32::from(slot) * 4)?;
         if !source.contains(filename)? {
             // Slot 151 is an unused prop between the costume overrides.
-            ensure!(
-                slot == 151,
-                "missing equipment source slot {slot}: {filename}"
-            );
+            requirements!("missing equipment source slot {slot}: {filename}" => slot == 151);
             continue;
         }
         let item = match slot {

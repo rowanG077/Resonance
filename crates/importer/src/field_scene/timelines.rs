@@ -1,45 +1,38 @@
 //! Steam field callbacks with pauses, one-shot endings or column-major atlases.
 use super::controllers::Callback;
+use crate::prelude::map_rows;
 use anyhow::{Result, ensure};
 use resonance_content::{
-    TextureAnimation, TextureInterpolation,
+    TextureAnimation, TextureInterpolation, TextureSequence,
     field::{
         FieldTextureAnimation, RenderValue, TextureClock, TextureControl, TextureMotion,
         scenery_actor,
     },
 };
 
-fn steps(offsets: Vec<[f32; 2]>) -> TextureAnimation<()> {
-    TextureAnimation {
+fn steps(offsets: Vec<[f32; 2]>) -> Result<TextureAnimation<()>> {
+    Ok(TextureAnimation {
         texture: (),
         delay_ticks: 0,
         loop_start: 0,
-        offsets,
+        sequence: TextureSequence::sampled(offsets)?,
         interpolation: TextureInterpolation::Step,
-    }
+    })
 }
 
 // These counters advance V before U. The last column can be incomplete.
 fn columns(rows: u8, length: u8, step: f32) -> Result<TextureAnimation<()>> {
     ensure!(rows > 0, "empty field atlas");
-    Ok(steps(
-        (0..length)
-            .map(|frame| {
-                [
-                    f32::from(frame / rows) * step,
-                    f32::from(frame % rows) * step,
-                ]
-            })
-            .collect(),
-    ))
+    steps(map_rows(0..length, |frame| {
+        [
+            f32::from(frame / rows) * step,
+            f32::from(frame % rows) * step,
+        ]
+    }))
 }
 
-fn vertical(length: u32, interval: u32, step: f32) -> TextureAnimation<()> {
-    steps(
-        (0..length)
-            .map(|t| [0., (t / interval) as f32 * step])
-            .collect(),
-    )
+fn vertical(length: u32, interval: u32, step: f32) -> Result<TextureAnimation<()>> {
+    steps(map_rows(0..length, |t| [0., (t / interval) as f32 * step]))
 }
 
 // Steam stores each sum as f32, draws it, then resets after crossing one
@@ -53,7 +46,7 @@ pub(super) fn accumulated_scroll(velocity: [f32; 2]) -> Result<TextureAnimation<
         offset[1] += velocity[1];
         offsets.push(offset);
     }
-    let mut scroll = steps(offsets);
+    let mut scroll = steps(offsets)?;
     scroll.loop_start = 1;
     scroll.interpolation = TextureInterpolation::Scroll;
     Ok(scroll)
@@ -123,16 +116,16 @@ pub(super) fn append(
                 offsets.extend(std::iter::repeat_n([0., v], ticks));
             }
             let texture = callback.literal(0xa)?;
+            let cycle = steps(offsets)?;
             for actor in actors {
-                let cycle = steps(offsets.clone());
-                add(setting(actor)?, texture.clone(), Field, cycle, None);
+                add(setting(actor)?, texture.clone(), Field, cycle.clone(), None);
             }
         }
         // Flying Dragon clamps the frame counter on reaching the last row.
         0x4dcb90 => {
             let interval = count(0xa8)?;
             let end = count(0xe2)? * interval;
-            let mut strip = vertical(end + 1, interval, number(0xfc)?);
+            let mut strip = vertical(end + 1, interval, number(0xfc)?)?;
             strip.loop_start = end as usize;
             let clear = TextureControl::ClearWhenDisabled;
             add(main(), setting(0xf6)?, Field, strip, Some(clear));
@@ -154,7 +147,7 @@ pub(super) fn append(
                         ticks.into(),
                     ));
                 }
-                add(layer(), setting(texture)?, Field, steps(offsets), None);
+                add(layer(), setting(texture)?, Field, steps(offsets)?, None);
             }
         }
         // The title and field controllers advance two atlas counters after
@@ -167,7 +160,7 @@ pub(super) fn append(
                     (0xc5, 0x12d)
                 };
                 let ticks = count(interval)?;
-                let mut strip = vertical(count(rows)? * ticks, ticks, number(step)?);
+                let mut strip = vertical(count(rows)? * ticks, ticks, number(step)?)?;
                 strip.delay_ticks = 1;
                 Ok(strip)
             };
@@ -194,8 +187,8 @@ pub(super) fn append(
                 v = (v + speed).min(limit);
                 offsets.push([0., v]);
             }
-            let mut animation = steps(offsets);
-            animation.loop_start = animation.offsets.len() - 1;
+            let mut animation = steps(offsets)?;
+            animation.loop_start = animation.sequence.ticks() - 1;
             animation.interpolation = Scroll;
             let finish = TextureControl::FinishWhen {
                 setting: callback.slot(0x83)?,

@@ -14,9 +14,8 @@ mod writer;
 pub use writer::BankWriter;
 
 fn validate_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.trim().is_empty() && !name.contains('#') && !name.chars().any(char::is_control),
-        "invalid animation name {name:?}"
+    requirements!("invalid animation name {name:?}" =>
+        !name.trim().is_empty(), !name.contains('#'), !name.chars().any(char::is_control)
     );
     Ok(())
 }
@@ -32,7 +31,9 @@ impl Motion {
     }
 
     pub fn decode_for_bones(bytes: &[u8], names: &[String]) -> Result<Self> {
-        Bank::parse(bytes)?.nodes(None)?.select(Some(names), false)
+        Bank::parse(bytes)?
+            .nodes(None)?
+            .select(names.iter(), Boundary::Selected)
     }
 
     /// Evaluate named nodes in scene space, including static nodes and every
@@ -63,17 +64,15 @@ impl Bank {
             "animation must be a glTF 2.0 GLB"
         );
         let glb = gltf::Gltf::from_slice(bytes).context("decode glTF animation")?;
-        ensure!(
-            glb.buffers().len() == 1
-                && glb
+        requirements! {
+            "animation GLB needs one embedded buffer" =>
+                glb.buffers().len() == 1,
+                glb
                     .buffers()
-                    .all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin)),
-            "animation GLB needs one embedded buffer"
-        );
-        ensure!(
-            glb.extensions_required().next().is_none(),
-            "unsupported required glTF animation extension"
-        );
+                    .all(|buffer| matches!(buffer.source(), gltf::buffer::Source::Bin));
+            "unsupported required glTF animation extension" =>
+                glb.extensions_required().next().is_none();
+        }
         let count = glb.animations().len();
         ensure!(count > 0, "GLB has no animations");
         let mut names = BTreeMap::new();
@@ -99,9 +98,8 @@ impl Bank {
                 .get(name)
                 .with_context(|| format!("unknown animation {name}"))?
         } else {
-            ensure!(
-                self.glb.animations().len() == 1,
-                "multi-clip GLB needs a clip name in its media collection"
+            requirements!("multi-clip GLB needs a clip name in its media collection" =>
+                self.glb.animations().len() == 1
             );
             0
         };
@@ -122,20 +120,20 @@ impl Bank {
     }
 
     pub fn motion(&self, clip: Option<&str>) -> Result<Motion> {
-        self.nodes(clip)?.select(None, false)
+        let nodes = self.nodes(clip)?;
+        nodes.project(
+            nodes.rig.default_selection.iter().copied().map(Some),
+            Boundary::Selected,
+        )
     }
 
     pub fn for_skeleton(&self, clip: Option<&str>, skeleton: &Skeleton) -> Result<Motion> {
-        let names = skeleton
-            .bones
-            .iter()
-            .map(|bone| bone.name.clone())
-            .collect::<Vec<_>>();
-        self.nodes(clip)?.select(Some(&names), false)
+        self.nodes(clip)?
+            .select(skeleton.names(), Boundary::Selected)
     }
 
     pub fn world_nodes(&self, clip: Option<&str>, names: &[String]) -> Result<Motion> {
-        self.nodes(clip)?.select(Some(names), true)
+        self.nodes(clip)?.select(names.iter(), Boundary::World)
     }
 }
 
@@ -237,12 +235,11 @@ impl Nodes {
         let mut end = 0_f32;
         for channel in animation.channels() {
             let target = channel.target();
-            ensure!(
+            requirements!("animated node must use TRS" =>
                 !matches!(
                     target.node().transform(),
                     gltf::scene::Transform::Matrix { .. }
-                ),
-                "animated node must use TRS"
+                )
             );
             let reader = channel.reader(|buffer| (buffer.index() == 0).then_some(binary));
             let times: Vec<_> = reader
@@ -290,48 +287,36 @@ impl Nodes {
         Ok(())
     }
 
-    fn select(&self, names: Option<&[String]>, world_space: bool) -> Result<Motion> {
-        let selected = if let Some(names) = names {
-            ensure!(
-                names.iter().collect::<BTreeSet<_>>().len() == names.len(),
-                "model has duplicate joint names"
-            );
-            names
-                .iter()
-                .map(|name| {
-                    self.rig
-                        .by_name
-                        .get(name)
-                        .copied()
-                        .map(Some)
-                        .with_context(|| format!("animation lacks model joint {name}"))
-                })
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            self.rig
-                .default_selection
-                .iter()
-                .copied()
-                .map(Some)
-                .collect()
-        };
-        self.project(
-            &selected,
-            if world_space {
-                Boundary::World
-            } else {
-                Boundary::Selected
-            },
-        )
+    /// Exact model bindings require every named joint. Resolve against the
+    /// already indexed hierarchy without copying any names out of the model.
+    fn select<'a>(
+        &self,
+        names: impl Clone + ExactSizeIterator<Item = &'a String>,
+        boundary: Boundary,
+    ) -> Result<Motion> {
+        requirements!("model has duplicate joint names" =>
+            names.clone().collect::<BTreeSet<_>>().len() == names.len()
+        );
+        let selected = names
+            .map(|name| {
+                self.rig
+                    .by_name
+                    .get(name)
+                    .copied()
+                    .with_context(|| format!("animation lacks model joint {name}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.project(selected.iter().copied().map(Some), boundary)
     }
 
     /// Build tracks directly at their model indices. Curves and the complete
     /// hierarchy were validated at decode, so only shared handles move here.
-    pub(super) fn project(&self, selected: &[Option<usize>], boundary: Boundary) -> Result<Motion> {
-        ensure!(
-            selected.len() <= usize::from(u16::MAX),
-            "too many animation joints"
-        );
+    pub(super) fn project(
+        &self,
+        selected: impl Clone + ExactSizeIterator<Item = Option<usize>>,
+        boundary: Boundary,
+    ) -> Result<Motion> {
+        requirements!("too many animation joints" => selected.len() <= usize::from(u16::MAX));
         let mut stops = vec![false; self.transforms.len()];
         match boundary {
             Boundary::Skin => self
@@ -339,11 +324,11 @@ impl Nodes {
                 .default_selection
                 .iter()
                 .for_each(|&i| stops[i] = true),
-            Boundary::Selected => selected.iter().flatten().for_each(|&i| stops[i] = true),
+            Boundary::Selected => selected.clone().flatten().for_each(|i| stops[i] = true),
             Boundary::World => {}
         }
         let mut tracks = Vec::new();
-        for (bone, &target) in selected.iter().enumerate() {
+        for (bone, target) in selected.enumerate() {
             let Some(target) = target else { continue };
             // A skin track normally contains only the joint itself.
             let mut nodes = Vec::with_capacity(1);

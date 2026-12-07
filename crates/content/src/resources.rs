@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize, de};
 use std::{collections::BTreeMap, fmt, marker::PhantomData, sync::Arc};
 
 mod registry;
-pub(crate) use registry::{Admitted, Descriptor, Erased, Pattern, Selectors};
+pub(crate) use registry::{Admitted, Descriptor, Erased, NativeAdapter, Pattern, Selectors};
 pub use registry::{DocumentRegistration, Registry};
 mod builtin;
 pub(crate) use builtin::registry;
@@ -58,6 +58,8 @@ pub(crate) fn ordered_keys<T: Resource>(order: &BTreeMap<Key<T>, i32>) -> Vec<Ke
 }
 
 /// A persistent library-relative owner directory. The type identifies its family.
+#[derive(Serialize)]
+#[serde(transparent)]
 pub struct Key<T: Resource> {
     path: Arc<str>,
     family: PhantomData<fn() -> T>,
@@ -134,11 +136,6 @@ impl<T: Resource> std::hash::Hash for Key<T> {
         std::hash::Hash::hash(&self.path, state);
     }
 }
-impl<T: Resource> Serialize for Key<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.path.serialize(serializer)
-    }
-}
 impl<'de, T: Resource> Deserialize<'de> for Key<T> {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         Self::new(String::deserialize(deserializer)?).map_err(de::Error::custom)
@@ -202,6 +199,11 @@ impl<T: Resource> Catalogue<T> {
         }
     }
 
+    /// Matching keys alone do not guarantee that the admitted definitions agree.
+    pub fn same_selection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries) && self.selected == other.selected
+    }
+
     /// Keep a compact, ordered view. Selecting a subset of a subset resolves
     /// into the same admitted storage and cannot resurrect an excluded key.
     pub fn select(&self, keys: impl IntoIterator<Item = Key<T>>) -> Result<Self> {
@@ -221,14 +223,17 @@ impl<T: Resource> Catalogue<T> {
         self.selected.as_ref().map_or(id, |indices| indices[id])
     }
 
-    pub fn resolve(&self, key: &Key<T>) -> Result<usize> {
+    fn search(&self, key: &str) -> std::result::Result<usize, usize> {
         match &self.selected {
             None => self
                 .entries
-                .binary_search_by(|(candidate, _)| candidate.cmp(key)),
-            Some(indices) => indices.binary_search_by(|&id| self.entries[id].0.cmp(key)),
+                .binary_search_by(|(candidate, _)| candidate.as_str().cmp(key)),
+            Some(indices) => indices.binary_search_by(|&id| self.entries[id].0.as_str().cmp(key)),
         }
-        .map_err(|_| anyhow::anyhow!("missing {} resource {key}", T::FAMILY))
+    }
+    pub fn resolve(&self, key: &Key<T>) -> Result<usize> {
+        self.search(key.as_str())
+            .map_err(|_| anyhow::anyhow!("missing {} resource {key}", T::FAMILY))
     }
 
     /// Resolve a named entry once when both the runtime handle and its definition are needed.
@@ -287,6 +292,8 @@ impl<T: Resource> Catalogue<T> {
 
 /// Original selectors are an adapter to keys, never resource registration.
 /// Owner-local selectors use this same type inside an owner-keyed map.
+#[derive(Serialize)]
+#[serde(transparent)]
 pub struct NativeBindings<T: Resource>(Arc<BTreeMap<u32, Key<T>>>);
 
 impl<T: Resource> Clone for NativeBindings<T> {
@@ -306,14 +313,27 @@ impl<T: Resource> fmt::Debug for NativeBindings<T> {
 }
 impl<T: Resource> NativeBindings<T> {
     pub fn new(entries: impl IntoIterator<Item = (u32, Key<T>)>) -> Result<Self> {
-        let mut bindings = BTreeMap::new();
+        let mut bindings = Self::default();
         for (id, key) in entries {
-            ensure!(
-                bindings.insert(id, key).is_none(),
-                "duplicate native selector {id}"
-            );
+            bindings.bind(id, key)?;
         }
-        Ok(Self(Arc::new(bindings)))
+        Ok(bindings)
+    }
+
+    /// Override a single selector in a test copy of a native bank.
+    #[cfg(feature = "test-support")]
+    pub fn replace_for_test(&mut self, id: u32, key: Key<T>) {
+        Arc::make_mut(&mut self.0).insert(id, key);
+    }
+
+    /// Register one native selector without replacing an earlier declaration.
+    pub fn bind(&mut self, id: u32, key: Key<T>) -> Result<()> {
+        let std::collections::btree_map::Entry::Vacant(slot) = Arc::make_mut(&mut self.0).entry(id)
+        else {
+            anyhow::bail!("duplicate native selector {id}");
+        };
+        slot.insert(key);
+        Ok(())
     }
 
     pub fn target(&self, id: u32) -> Result<&Key<T>> {
@@ -345,15 +365,9 @@ impl<T: Resource> NativeBindings<T> {
         self.0.is_empty()
     }
 }
-impl<T: Resource> Serialize for NativeBindings<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.as_ref().serialize(serializer)
-    }
-}
 impl<'de, T: Resource> Deserialize<'de> for NativeBindings<T> {
     fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let entries = crate::library::MappingValues::<Key<T>>::deserialize(deserializer)?;
-        Ok(Self(Arc::new(entries.0)))
+        symphonia_script::schema::id_table(deserializer).map(|entries| Self(Arc::new(entries)))
     }
 }
 impl<T: Resource> symphonia_script::schema::AssetSchema for NativeBindings<T> {

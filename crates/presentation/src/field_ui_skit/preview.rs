@@ -23,10 +23,8 @@ struct Stage {
     playback: Playback,
     finished: bool,
     history: BTreeMap<u32, Input>,
-    font: BitmapFont,
-    spec: Arc<DialogueArt>,
+    skin: menu::Skin,
     dialogue: DialogueOverlay,
-    inputs: crate::input_icons::Prepared,
     art: Artwork,
 }
 
@@ -35,43 +33,43 @@ impl Source {
         let library = Library::open_paths(&self.root, &self.mods)?;
         let (prepared, files) = PreparedSkit::preview(&library, &self.key)?;
         let (parent, playback) = start(&prepared)?;
-        let (spec, font) = DialogueArt::select(&library, |path| files.read(path))?;
+        let (spec, font) = dialogue_art(&library, &|path| files.read(path))?;
         let formats = CompressedImageFormats::NONE;
-        let dialogue = DialogueOverlay::load(&spec, font, &files, materials, images, formats)?;
+        let dialogue = DialogueOverlay::load(&spec, &font, &files, materials, images, formats)?;
         let atlas = files.document_arc::<input_prompts::Atlas>(input_prompts::MANIFEST_PATH)?;
-        let image = images.add(ui_image(
-            input_prompts::IMAGE_PATH,
-            atlas.size,
-            false,
-            formats,
-            &|path| Ok(files.read(path)?.to_vec()),
-        )?);
+        let mut load = |files: &Files, path: &str, size| -> Result<_> {
+            Ok(images.add(ui_image(path, size, false, formats, &|path| {
+                Ok(files.read(path)?.to_vec())
+            })?))
+        };
+        let image = load(&files, input_prompts::IMAGE_PATH, atlas.size)?;
         let inputs = crate::input_icons::Prepared { atlas, image };
-        let mut art = Artwork::new(materials, &dialogue.surfaces[FONT_ATLAS], images);
         // Own fresh handles on every reload, even when only a texture changed.
-        for (&id, pose) in &portrait_catalog(&playback)?.portraits {
-            let mut sources = Vec::new();
-            for cutout in &pose.images {
-                sources.push(images.add(ui_image(
-                    &cutout.image,
-                    cutout.size,
-                    false,
-                    formats,
-                    &|path| Ok(prepared.files.read(path)?.to_vec()),
-                )?));
-            }
-            art.images.insert(id, sources.into());
+        let mut portraits = BTreeMap::new();
+        let catalog = portrait_catalog(&playback)?;
+        for &id in catalog.portrait_scales.keys() {
+            let pose = catalog.portrait(id).context("portrait is not prepared")?;
+            let sources = pose
+                .images
+                .iter()
+                .map(|cutout| load(&prepared.files, &cutout.image, cutout.size))
+                .collect::<Result<Arc<[_]>>>()?;
+            portraits.insert(id, sources);
         }
+        let mut art = Artwork::new(materials, &dialogue.font, images);
+        art.images = portraits;
         Ok(Stage {
             prepared,
             parent,
             playback,
             finished: false,
             history: BTreeMap::new(),
-            font: font.clone(),
-            spec,
+            skin: menu::Skin {
+                font,
+                dialogue: spec,
+                inputs,
+            },
             dialogue,
-            inputs,
             art,
         })
     }
@@ -103,7 +101,9 @@ impl Stage {
         info!("{} · tick {}", self.playback.key, self.tick());
         for (slot, actor) in &scene.portraits {
             let key = catalog.portrait_catalogue.key(actor.resource as usize)?;
-            let pose = &catalog.portraits[&actor.resource];
+            let pose = catalog
+                .portrait(actor.resource)
+                .context("portrait is not prepared")?;
             let mut description = format!("Slot {slot} · {key} at {:?}", actor.drawn_position);
             if let Some(id) = actor.timeline {
                 description.push_str(&format!(" · recipe {id}"));
@@ -114,7 +114,7 @@ impl Stage {
             // Read the displayed canvas, including manual edits. Use logical
             // coordinates so these positions can go straight into layer().
             let runs = pixel_runs(
-                pose.size,
+                pose.size(),
                 &actor.tiles,
                 |i| pose.images.get(i).map(|p| p.size),
                 [1; 2],
@@ -171,15 +171,8 @@ impl Stage {
         }
         d.prepare(commands, materials);
         let world = &self.playback.events.world;
-        DialogueDraw {
-            resolution,
-            attached_positions: &BTreeMap::new(),
-            font: &self.font,
-            spec: &self.spec,
-            overlay: d,
-            ui: DialogueUi::Standalone(&self.inputs),
-        }
-        .render(
+        DialogueDraw::new(world, resolution, &self.skin, None).render(
+            d,
             world,
             &self.playback.dialogue,
             DialogueCamera::field(world),
@@ -223,11 +216,9 @@ pub fn preview_skit(root: PathBuf, mods: Vec<PathBuf>, key: String, silent: bool
     let mut app = App::new();
     display::preview_window(&mut app);
     super::install(&mut app);
-    let stage = app
-        .world_mut()
-        .resource_scope(|world, mut images: Mut<Assets<Image>>| {
-            source.load(&mut images, &mut world.resource_mut::<Assets<Surface>>())
-        })?;
+    let stage = ui_assets(app.world_mut(), |materials, images| {
+        source.load(images, materials)
+    })?;
     audio::install(&mut app, silent)?;
     app.insert_resource(Player {
         source,
@@ -355,7 +346,7 @@ fn play(
         stage.art.render(
             Some(&stage.playback),
             None,
-            &stage.font,
+            &stage.skin.font,
             display.0,
             &mut commands,
             &mut images,

@@ -12,7 +12,7 @@ fn sheet(
     images: Vec<RgbaImage>,
 ) -> Result<()> {
     let mut atlas = Sheet::new(side, 1);
-    let rects = atlas.named(group, images.iter())?;
+    let rects = atlas.group(group, images.iter())?;
     // Keep sheets GPU-compressed on adapters that require complete BC7 blocks.
     let pixels = atlas.finish(4)?;
     let &(role, _) = SHEETS.iter().find(|(_, sprite)| *sprite == group).unwrap();
@@ -34,13 +34,12 @@ fn picture(source: &Source, bank: &str, group: usize, index: usize) -> Result<Rg
 
 pub(super) fn cook(source: &Source, output: &Path, art: &mut Definition) -> Result<()> {
     let blackjack = |group, index| picture(source, "bj", group, index);
-    let mut cards = Vec::new();
-    for id in (47..=98).chain([46, 99, 100]) {
+    let mut cards = read_rows((47..=98).chain([46, 99, 100]), |id| {
         // The rightmost 58 columns of every 256-square card are empty.
         let image = blackjack(id, 0)?;
         ensure!(image.dimensions() == (256, 256), "unexpected card size");
-        cards.push(imageops::crop_imm(&image, 0, 0, 198, 256).to_image());
-    }
+        Ok(imageops::crop_imm(&image, 0, 0, 198, 256).to_image())
+    })?;
     for (group, count) in [(105, 1), (101, 1), (103, 5), (104, 8), (45, 13)] {
         for index in 0..count {
             cards.push(blackjack(group, index)?);

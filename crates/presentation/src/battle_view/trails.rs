@@ -28,7 +28,7 @@ fn wrapped_page(
     let page = resonance_formats::texture::extract_page(&sheet, region)?;
     crate::texture::decode(
         &image.path,
-        &ImageLoaderSettings::default(),
+        &bevy::image::ImageLoaderSettings::default(),
         bevy::image::CompressedImageFormats::NONE,
         page,
     )
@@ -39,13 +39,13 @@ struct Ribbon {
     bones: Vec<u16>,
     material: TrailMaterial,
     textures: Vec<Option<(Handle<Image>, EffectImage, Sampler)>>,
-    draws: Vec<StreamDraw>,
+    surfaces: Vec<Handle<TitleSurface>>,
 }
 pub(super) struct Trails {
     diagnostics: Diagnostics,
     ribbons: BTreeMap<ResourceId, Ribbon>,
     history: BTreeMap<(ActorId, WeaponSlot), Trail>,
-    ropes: Vec<StreamDraw>,
+    rope: Option<Handle<TitleSurface>>,
 }
 impl Trails {
     pub fn load(
@@ -87,7 +87,7 @@ impl Trails {
                     bones: asset.bones,
                     material: asset.material,
                     textures,
-                    draws: Vec::new(),
+                    surfaces: Vec::new(),
                 })
             };
             let scope = format!("battle ribbon {resource}");
@@ -101,7 +101,7 @@ impl Trails {
             diagnostics,
             ribbons,
             history: BTreeMap::new(),
-            ropes: Vec::new(),
+            rope: None,
         })
     }
     pub fn images_mut(&mut self) -> impl Iterator<Item = &mut Handle<Image>> {
@@ -110,31 +110,20 @@ impl Trails {
             .flat_map(|r| &mut r.textures)
             .filter_map(|texture| texture.as_mut().map(|(h, _, _)| h))
     }
-    pub fn entities(&self) -> impl Iterator<Item = Entity> + '_ {
-        self.ribbons
-            .values()
-            .flat_map(|r| &r.draws)
-            .chain(&self.ropes)
-            .map(|d| d.entity)
-    }
     pub fn prepare(
         &mut self,
-        commands: &mut Commands,
         assets: &mut AssetsForView,
         sampled: &mut crate::scene::SampledImages,
         report: &mut gpu::Report,
     ) -> Result<()> {
-        if !self.ropes.is_empty() {
+        if self.rope.is_some() {
             return Ok(());
         }
-        let mesh = &assets.geometry_mesh.0;
-        let mut prepare = |surface: TitleSurface, draws: &mut Vec<StreamDraw>, count| {
-            report.prepare(gpu::View::Battle, mesh.id(), &surface, true, None);
-            let material = assets.surfaces.add(surface);
-            draws.extend(
-                (0..count)
-                    .map(|_| StreamDraw::spawn(commands, mesh.clone(), material.clone(), LAYER)),
-            );
+        // Warm every valid material. The live stream owns the geometry, even
+        // when only one of a weapon's palette variants is ever displayed.
+        let mut prepare = |surface: TitleSurface| {
+            report.battle(assets.geometry_mesh.0.id(), &surface, true);
+            assets.surfaces.add(surface)
         };
         for ribbon in self.ribbons.values_mut() {
             for texture in &ribbon.textures {
@@ -153,21 +142,15 @@ impl Trails {
                         mipmapped: false,
                         scale: resonance_content::TextureBinding::unscaled(),
                     };
-                    crate::scene::sampled_image(
-                        Some((image.clone(), binding)),
-                        &mut assets.images,
-                        sampled,
-                    )
-                    .unwrap()
+                    sampled.sample(&mut assets.images, image, &binding)
                 });
                 let mut surface = trail_surface(ribbon.material.additive, false, color);
                 surface.uv_regions[0] = texture.as_ref().and_then(|(_, page, _)| page.region);
-                prepare(surface, &mut ribbon.draws, 1);
+                ribbon.surfaces.push(prepare(surface));
             }
         }
-        // Eight native actors, each with at most two ordinary weapon slots.
         // Enable ordinary weapon depth writes before drawing the ribbon.
-        prepare(trail_surface(false, true, None), &mut self.ropes, 16);
+        self.rope = Some(prepare(trail_surface(false, true, None)));
         Ok(())
     }
 
@@ -175,21 +158,11 @@ impl Trails {
         &self,
         frame: &BattleFrame,
         sample: &super::interpolation::Input,
+        stream: &mut effects::GeometryStream,
         commands: &mut Commands,
         order: &ActorOrder,
         models: &BTreeMap<ResourceId, super::Model>,
     ) -> Result<()> {
-        for entity in self.entities() {
-            commands.entity(entity).insert(Visibility::Hidden);
-        }
-        let mut submit = |draw: &StreamDraw, data: Vertices, actor, slot, style| -> Result<()> {
-            let layer = weapon_layer(order.get(actor)?, slot, style, true);
-            draw.data.replace(data.packed());
-            commands
-                .entity(draw.entity)
-                .insert((Visibility::Inherited, DrawOrder(layer, 0, 0)));
-            Ok(())
-        };
         for (&(actor, slot), trail) in &self.history {
             if trail.samples.is_empty() || !actor_visible(frame, actor) {
                 continue;
@@ -214,15 +187,14 @@ impl Trails {
                     .iter()
                     .find(|w| w.owner == actor && w.slot == Some(slot));
                 let step = weapon.and_then(|w| trail.predicted_step(ribbon, sample, w));
-                let data = trail.vertices(ribbon, size, step.as_ref(), sample.alpha, weapon)?;
-                if data.is_empty() {
-                    return Ok(());
-                }
-                let draw = ribbon
-                    .draws
+                let surface = ribbon
+                    .surfaces
                     .get(variant)
                     .context("weapon trail was not prepared")?;
-                submit(draw, data, actor, Some(slot), model.weapon_style)
+                let layer = weapon_layer(order.get(actor)?, Some(slot), model.weapon_style, true);
+                stream.publish(commands, surface, None, DrawOrder(layer, 0, 0), |out| {
+                    trail.write(out, ribbon, size, step.as_ref(), sample.alpha, weapon)
+                })
             };
             self.diagnostics
                 .attempt("battle weapon trail drawing", draw())?;
@@ -231,7 +203,8 @@ impl Trails {
         let fov = frame.vertical_fov_degrees().to_radians();
         let transform = crate::battle::camera_transform(camera);
         let eye = transform.translation;
-        let mut ropes = self.ropes.iter();
+        // Eight native actors, each with at most two ordinary weapon slots.
+        let mut ropes = std::iter::repeat_n(self.rope.as_ref(), 16).flatten();
         for weapon in &frame.weapons {
             let owner = weapon.owner;
             if !weapon.visible || !actor_visible(frame, owner) || weapon.links.is_empty() {
@@ -255,24 +228,23 @@ impl Trails {
                         .context("invalid battle rope bone")?;
                     Ok((world * Mat4::from_cols_array_2d(matrix)).transform_point3(Vec3::ZERO))
                 };
-                let mut data = Vertices::default();
-                for &[a, b] in &weapon.links {
-                    data.line(
-                        endpoint(a)?,
-                        endpoint(b)?,
-                        eye,
-                        transform.rotation,
-                        width,
-                        fov,
-                    );
-                }
-                if data.is_empty() {
-                    return Ok(());
-                }
                 let model = models
                     .get(&weapon.resource)
                     .context("missing battle rope model")?;
-                submit(draw, data, owner, weapon.slot, model.weapon_style)
+                let layer = weapon_layer(order.get(owner)?, weapon.slot, model.weapon_style, true);
+                stream.publish(commands, draw, None, DrawOrder(layer, 0, 0), |data| {
+                    for &[a, b] in &weapon.links {
+                        data.line(
+                            endpoint(a)?,
+                            endpoint(b)?,
+                            eye,
+                            transform.rotation,
+                            width,
+                            fov,
+                        );
+                    }
+                    Ok(())
+                })
             };
             if let Err(error) = draw() {
                 self.diagnostics
@@ -280,11 +252,6 @@ impl Trails {
             }
         }
         Ok(())
-    }
-    pub fn despawn(self, commands: &mut Commands) {
-        for entity in self.entities() {
-            commands.entity(entity).despawn();
-        }
     }
 }
 pub(super) fn trail_surface(
@@ -332,7 +299,7 @@ struct RibbonStep {
 // Hourglass holds the action timer, while weapon poses still shed stationary samples.
 // A local hit stop holds the sampled path as well.
 fn samples_weapon(frame: &BattleFrame, actor: ActorId) -> bool {
-    !frame.paused_actors.contains(&actor)
+    !frame.paused_actors.contains(actor)
         || frame.hourglass_actors.contains(actor) && frame.actors[actor.index()].hit_stop == 0
 }
 
@@ -344,7 +311,7 @@ fn lifetime(
     paused: bool,
     remaining: Option<u16>,
 ) -> (bool, Option<u16>) {
-    let count = !paused && !frame.paused_actors.contains(&key.0);
+    let count = !paused && !frame.paused_actors.contains(key.0);
     let mut left = remaining.map(|ticks| ticks.saturating_sub(u16::from(count)));
     let mut cleared = false;
     for cue in &frame.cues {
@@ -440,14 +407,15 @@ impl Trail {
         self.step(ribbon, weapon, left? > 0).ok()
     }
 
-    fn vertices(
+    fn write(
         &self,
+        out: &mut Vertices,
         ribbon: &Ribbon,
         size: [u32; 2],
         step: Option<&RibbonStep>,
         alpha: f32,
         weapon: Option<&WeaponFrame>,
-    ) -> Result<Vertices> {
+    ) -> Result<()> {
         let from = RibbonPath {
             history: &self.samples,
             head: None,
@@ -470,15 +438,15 @@ impl Trail {
         } else {
             ribbon_vertices::<EDGE_SAMPLES>
         };
-        Ok(build(
+        build(
+            out,
             from,
             to,
             head.as_deref(),
-            &ribbon.material,
-            size,
-            self.variant,
+            (&ribbon.material, size, self.variant),
             alpha,
-        ))
+        );
+        Ok(())
     }
 }
 
@@ -747,10 +715,11 @@ fn sampled_edge<const N: usize>(
 /// blade length and a feathered outside edge. Each band follows the same
 /// spline samples, so its boundary is shared even in a tight turn.
 fn blade_glow<const N: usize>(
+    data: &mut Vertices,
     inner: &[Vec3; N],
     outer: &[Vec3; N],
     colors: &[[f32; 4]; N],
-) -> Vertices {
+) {
     // (fraction of blade length, white mix, opacity)
     const PROFILE: [(f32, f32, f32); 9] = [
         (0., 0., 0.),
@@ -763,7 +732,6 @@ fn blade_glow<const N: usize>(
         (1.025, 0.18, 0.32),
         (1.10, 0., 0.),
     ];
-    let mut data = Vertices::default();
     let sample = |i: usize, (along, white, opacity): (f32, f32, f32)| {
         let [r, g, b, a] = colors[i];
         let tint = Vec3::new(r, g, b).lerp(Vec3::ONE, white);
@@ -782,24 +750,20 @@ fn blade_glow<const N: usize>(
             (a, b) = (c, d);
         }
     }
-    data
 }
-
 fn ribbon_vertices<const N: usize>(
+    data: &mut Vertices,
     from: RibbonPath,
     to: RibbonPath,
     visual_head: Option<&[Vec3]>,
-    material: &TrailMaterial,
-    size: [u32; 2],
-    variant: usize,
+    (material, size, variant): (&TrailMaterial, [u32; 2], usize),
     alpha: f32,
-) -> Vertices {
-    let mut data = Vertices::default();
+) {
     let Some(first) = from.history.front() else {
-        return data;
+        return;
     };
     if from.count.max(to.count) < 2 {
-        return data;
+        return;
     }
     let rows = first.len();
     let [u, v, width, height] = material.uv.map(f32::from);
@@ -821,7 +785,7 @@ fn ribbon_vertices<const N: usize>(
     let edge = |row| sampled_edge::<N>(from, to, row, visual_head, alpha);
     let mut top = edge(0);
     if material.smooth && material.texture.is_none() && rows == 2 {
-        return blade_glow(&top, &edge(1), &colors);
+        return blade_glow(data, &top, &edge(1), &colors);
     }
     for row in 0..rows - 1 {
         let bottom = edge(row + 1);
@@ -853,12 +817,27 @@ fn ribbon_vertices<const N: usize>(
         }
         top = bottom;
     }
-    data
 }
 
 #[cfg(test)]
 mod tests {
+    use resonance_content::observe;
+    impl Trail {
+        fn vertices(
+            &self,
+            ribbon: &Ribbon,
+            step: Option<&RibbonStep>,
+            alpha: f32,
+            weapon: Option<&WeaponFrame>,
+        ) -> Result<Vertices> {
+            let mut out = Vertices::default();
+            self.write(&mut out, ribbon, [256; 2], step, alpha, weapon)?;
+            Ok(out)
+        }
+    }
+
     use super::*;
+    use crate::battle::fixtures::actor_id;
     use resonance_battle::{BattleResult, Side};
     use std::sync::Arc;
 
@@ -882,25 +861,18 @@ mod tests {
         assert!(wrapped_page(&files, &mut image, &sampler)?.is_none());
         sampler.wrap[1] = TextureWrap::Mirror;
         let page = wrapped_page(&files, &mut image, &sampler)?.unwrap();
-        assert_eq!(
-            page.data.unwrap(),
-            [&pixels[4..8], &pixels[16..20]].concat()
+        observe!(
+            page.data.unwrap() => [&pixels[4..8], &pixels[16..20]].concat(),
+            image.region => None,
+            wrapped_page(&files, &mut image, &sampler)?.is_none(),
         );
-        assert_eq!(image.region, None);
-        assert!(wrapped_page(&files, &mut image, &sampler)?.is_none());
         Ok(())
     }
 
     #[test]
     fn weapon_ribbons_follow_equipment_hold_fade_and_omit_bad_art() -> Result<()> {
-        let mut frame = crate::test_support::prepare_battle([crate::test_support::actor(
-            Side::Party,
-            100,
-            20,
-        )])?
-        .finish()?
-        .snapshot();
-        let actor = ActorId::from_index(0)?;
+        let mut frame = crate::battle::fixtures::roster([Side::Party])?.snapshot();
+        let actor = actor_id(0);
         let material = TrailMaterial {
             smooth: false,
             fixed_variant: false,
@@ -921,13 +893,13 @@ mod tests {
                             bones,
                             material,
                             textures: vec![None],
-                            draws: Vec::new(),
+                            surfaces: Vec::new(),
                         },
                     )
                 })
                 .collect(),
             history: BTreeMap::new(),
-            ropes: Vec::new(),
+            rope: None,
         };
         frame.weapons.push(WeaponFrame {
             tint: [255; 4],
@@ -957,10 +929,7 @@ mod tests {
         let vertices = |trails: &Trails| -> Result<Vec<_>> {
             let trail = &trails.history[&key];
             let ribbon = &trails.ribbons[&trail.resource];
-            Ok(trail
-                .vertices(ribbon, [256; 2], None, 0., None)?
-                .packed()
-                .collect())
+            Ok(trail.vertices(ribbon, None, 0., None)?.0)
         };
         assert!(vertices(&trails)?.iter().all(|v| v.color[3] == 0.));
         // A normal can hide its effects one update before the mesh disappears.
@@ -978,8 +947,8 @@ mod tests {
                 alpha: 0.5,
             };
             let step = trail.predicted_step(ribbon, &sample, &frame.weapons[0]);
-            let mesh = trail.vertices(ribbon, [256; 2], step.as_ref(), sample.alpha, None)?;
-            assert_eq!(mesh.packed().next().unwrap().color[3], expected_opacity);
+            let mesh = trail.vertices(ribbon, step.as_ref(), sample.alpha, None)?;
+            assert_eq!(mesh[0].color[3], expected_opacity);
         }
         frame.weapons[0].world[3][0] += 2.;
         trails.advance(&frame, false)?;
@@ -1007,8 +976,7 @@ mod tests {
             let mut visual = frame.weapons[0].clone();
             visual.world[3][2] += 4. * alpha;
             visual.world[3][1] += alpha * (1. - alpha);
-            let sampled = trail.vertices(ribbon, [256; 2], Some(&step), alpha, Some(&visual))?;
-            let mesh: Vec<_> = sampled.packed().collect();
+            let mesh = trail.vertices(ribbon, Some(&step), alpha, Some(&visual))?;
             let point = |slice: usize| Vec3::from_slice(&mesh[6 * slice].position);
             assert_eq!(point(0), ribbon.sample(&visual)?[0]);
             // The new four-unit interval grows ahead of the four-unit retained path.
@@ -1029,8 +997,7 @@ mod tests {
         assert_eq!(trails.history[&key].samples.len(), 3);
         frame.actors[actor.index()].elements.enchantment = Some(resonance_battle::Element::Fire);
         trails.advance(&frame, true)?;
-        assert_eq!(trails.history[&key].variant, 4);
-        assert_eq!(vertices(&trails)?[0].color[..3], [0.75; 3]);
+        observe!(trails.history[&key].variant => 4, vertices(&trails)?[0].color[..3] => [0.75; 3]);
         // A fixed material keeps its authored color under both highlight and enchantment.
         let set_fixed = |trails: &mut Trails, fixed| {
             trails
@@ -1056,9 +1023,9 @@ mod tests {
             let ribbon = &trails.ribbons[&trail.resource];
             let sword = &frame.weapons[0];
             let step = trail.step(ribbon, sword, true)?;
-            let end = trail.vertices(ribbon, [256; 2], Some(&step), 1., Some(sword))?;
+            let end = trail.vertices(ribbon, Some(&step), 1., Some(sword))?;
             trails.advance(&frame, false)?;
-            for (a, b) in end.packed().zip(vertices(&trails)?) {
+            for (a, b) in end.iter().zip(vertices(&trails)?) {
                 assert!(
                     Vec3::from_slice(&a.position).abs_diff_eq(Vec3::from_slice(&b.position), 1e-5)
                 );
@@ -1074,10 +1041,9 @@ mod tests {
             (b - a).cross(c - a).length_squared() > 0.01
         }));
         let remaining = trails.history[&key].remaining;
-        frame.paused_actors.push(actor);
+        frame.paused_actors.insert(actor);
         trails.advance(&frame, false)?;
-        assert_eq!(trails.history[&key].remaining, remaining);
-        assert_eq!(vertices(&trails)?, held_swing);
+        observe!(trails.history[&key].remaining => remaining, vertices(&trails)? => held_swing);
         frame.hourglass_actors.insert(actor);
         frame.actors[actor.index()].hit_stop = 1;
         trails.advance(&frame, false)?;
@@ -1114,7 +1080,7 @@ mod tests {
         assert!(!trails.history.contains_key(&key));
         frame.cues.clear();
         frame.hourglass_actors.insert(actor);
-        frame.paused_actors.push(actor);
+        frame.paused_actors.insert(actor);
         frame.weapons[0].world[3][0] += 2.;
         frame
             .weapon_flights
@@ -1148,7 +1114,7 @@ mod tests {
         frame.clock = resonance_battle::BattleClock::Running;
         // A hit on the last frozen visit must leave the same baseline for the next refresh.
         frame.hourglass_actors.insert(actor);
-        frame.paused_actors.push(actor);
+        frame.paused_actors.insert(actor);
         frame.cues = vec![Cue::ClearWeaponTrails { actor }];
         trails.advance(&frame, false)?;
         frame.hourglass_actors = Default::default();
@@ -1197,15 +1163,14 @@ mod tests {
         let head = ribbon.sample(&frame.weapons[0])?;
         let trail = &trails.history[&key];
         let step = trail.step(ribbon, &frame.weapons[0], false)?;
-        let end = trail.vertices(ribbon, [256; 2], Some(&step), 1., None)?;
+        let end = trail.vertices(ribbon, Some(&step), 1., None)?;
         trails.advance(&frame, false)?;
         let trail = &trails.history[&key];
-        assert_eq!(
-            (trail.remaining, trail.fade, trail.samples.len()),
-            (0, 1, samples - 1)
+        observe!(
+            (trail.remaining, trail.fade, trail.samples.len()) => (0, 1, samples - 1),
+            trail.samples[0] => head,
         );
-        assert_eq!(trail.samples[0], head);
-        let predicted: Vec<_> = end.packed().collect();
+        let predicted = end;
         let committed = vertices(&trails)?;
         assert_eq!(trail.samples.back(), Some(&tail));
         assert_eq!(committed.len(), (head.len() - 1) * 15 * 6);
@@ -1227,8 +1192,7 @@ mod tests {
         frame.weapons[0].world[3][2] += 0.01;
         trails.advance(&frame, false)?;
         let trail = &trails.history[&key];
-        assert_eq!((trail.fade, trail.samples.len()), (2, samples - 3));
-        assert_eq!(trail.samples[0], head);
+        observe!((trail.fade, trail.samples.len()) => (2, samples - 3), trail.samples[0] => head);
 
         // An ordinary action draws on its last positive count and fades on zero.
         frame.cues = vec![cue(Set(2))];
@@ -1261,22 +1225,19 @@ mod tests {
         Arc::make_mut(&mut frame.weapons[0].bones).global[1][3][2] += 2.;
         trails.advance(&frame, false)?;
         let trail = &trails.history[&key];
-        assert_eq!(trail.samples.len(), 3);
-        assert!(vertices(&trails)?.iter().any(|v| v.color[3] > 0.));
+        observe!(trail.samples.len() => 3, vertices(&trails)?.iter().any(|v| v.color[3] > 0.));
         let ribbon = &trails.ribbons[&trail.resource];
         // The atlas stays on the same sixteen slices while the held path shortens.
         for active in [true, false] {
             let step = trail.step(ribbon, &frame.weapons[0], active)?;
             for t in [0., 0.5, 1.] {
-                let mesh = trail.vertices(ribbon, [256; 2], Some(&step), t, None)?;
-                let mut vertices = mesh.packed();
-                let head = vertices.next().unwrap();
+                let mesh = trail.vertices(ribbon, Some(&step), t, None)?;
+                let head = mesh[0];
                 // Dropping from three poses to two fades the last visible strip.
-                assert_eq!(head.color[3], (240. / 256.) * (1. - t));
-                assert_eq!(vertices.nth(47).unwrap().uv[0], 34. / 256.);
-                assert!(
-                    mesh.packed()
-                        .all(|v| Vec3::from_slice(&v.position).is_finite())
+                observe!(
+                    head.color[3] => (240. / 256.) * (1. - t),
+                    mesh[48].uv[0] => 34. / 256.,
+                    mesh.iter().all(|v| Vec3::from_slice(&v.position).is_finite()),
                 );
             }
         }
@@ -1289,13 +1250,10 @@ mod tests {
         frame.cues = vec![request.clone()];
         for paranoid in [false, true] {
             trails.diagnostics = Diagnostics::new(paranoid);
-            assert_eq!(trails.advance(&frame, false).is_err(), paranoid);
-            assert!(trails.diagnostics.has_errors());
-            assert!(
-                trails
-                    .history
-                    .values()
-                    .all(|trail| trail.samples.is_empty())
+            observe!(
+                trails.advance(&frame, false).is_err() => paranoid,
+                trails.diagnostics.has_errors(),
+                trails.history.values().all(|trail| trail.samples.is_empty()),
             );
         }
         trails.ribbons.get_mut(&ResourceId(8)).unwrap().bones[0] = 2;

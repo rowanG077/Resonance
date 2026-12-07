@@ -30,7 +30,7 @@ impl Assets {
             let Some(body) = &row.model else { continue };
             let enemy = input.slot;
             let Some(source) = &input.model else { continue };
-            for binding in &source.source.attached_models {
+            for binding in &source.attached_models {
                 let wing = input
                     .effects
                     .as_ref()
@@ -56,9 +56,7 @@ impl Assets {
     pub(super) fn enemy_openings(
         &self,
         rows: &[ActorRow<'_>],
-        ids: &[ActorId],
         sources: &[model::ModelSource],
-        presentation_effects: &PresentationEffects,
         resources: &mut Resources<'_>,
     ) -> Result<(
         Vec<resonance_battle::EnemyPresentation>,
@@ -78,8 +76,8 @@ impl Assets {
             };
             if let Some(conversation) = presentation.conversation.take()
                 && let Some(conversation) =
-                    prepare_conversation(&conversation, sources, ids, index, |source, line| {
-                        voices.absolute_keyed(source.clone(), line, &mut *sound)
+                    prepare_conversation(&conversation, sources, index, |source, line| {
+                        voices.absolute_keyed(source, line, &mut *sound)
                     })?
             {
                 enemy_conversations.push(conversation);
@@ -93,28 +91,16 @@ impl Assets {
                     .iter()
                     .position(|v| *v == source)
                     .filter(|&i| !rows[i].setup.battle_form)
-                    .map(|i| ids[i]);
+                    .map(|i| rows[i].id);
                 if speaker.is_none() {
                     presentation.opening = stage.fallback.clone().map(Opening::Voice);
                 }
             }
             let speaker_model = speaker.and_then(|id| rows[id.index()].model.as_ref());
-            let model = row.model.as_ref();
-            if let Some(Opening::Entrance(entrance)) = &presentation.opening {
-                for (_, cue) in &entrance.cues {
-                    match cue {
-                        EntranceCue::Pose { clip, .. } => ensure!(
-                            model.is_some_and(|model| model.motions.contains_key(clip)),
-                            "entrance pose is absent"
-                        ),
-                        EntranceCue::PartyPose { clip, .. } => ensure!(
-                            speaker_model.is_some_and(|model| model.motions.contains_key(clip)),
-                            "entrance speaker pose is absent"
-                        ),
-                        _ => {}
-                    }
-                }
-            }
+            let model = row
+                .model
+                .as_ref()
+                .context("enemy presentation model absent")?;
             let own_voices = voices.available_voices(&sources[index])?.is_some();
             let speaker_voices = if let Some(id) = speaker {
                 voices.available_voices(&sources[id.index()])?.is_some()
@@ -131,24 +117,30 @@ impl Assets {
                 _ => {}
             }
             let presentation = presentation.try_map(
-                Ok,
+                |_| speaker.context("entrance conversation requires its party speaker"),
                 |key| {
                     sound(voices.sound(&key, resonance_content::sound::Role::ActionVoice)?)?
                         .context("required entrance sound was suppressed")
                 },
                 |effect| {
-                    let resource = presentation_effects
+                    let resource = resources
+                        .scenes
+                        .entrances
                         .get(&effect.bank)
                         .context("entrance effect bank was not captured")?;
                     resources.prepared.effect_member(resource, effect.program)
+                },
+                |pose| model.action_pose(pose).context("entrance pose is absent"),
+                |pose| {
+                    speaker_model
+                        .context("entrance speaker pose is absent")?
+                        .action_pose(pose)
+                        .context("entrance speaker pose is absent")
                 },
             )?;
             enemy_presentations.push(resonance_battle::EnemyPresentation {
                 actor: row.id,
                 definition: presentation,
-                model: model.context("enemy presentation model absent")?.resource,
-                speaker,
-                speaker_model: speaker_model.map(|model| model.resource),
             });
         }
         Ok((enemy_presentations, enemy_conversations))
@@ -157,6 +149,7 @@ impl Assets {
     pub(super) fn entry_voice(
         &self,
         rows: &[ActorRow<'_>],
+        sources: &[model::ModelSource],
         level_difference: i8,
         cosmetic_random: &mut Random,
         resources: &mut Resources<'_>,
@@ -175,7 +168,7 @@ impl Assets {
             if !row.actor.available() || row.actor.hp == 0 {
                 continue;
             }
-            let Some(profile) = &voices.profile(row.source())?.voices else {
+            let Some(profile) = voices.available_voices(&sources[row.id.index()])? else {
                 continue;
             };
             for line in battle::voice::entry_lines(
@@ -186,9 +179,7 @@ impl Assets {
                 self.enemies.spawns.len(),
                 i32::from(level_difference),
             ) {
-                if let Some(voice) =
-                    voices.absolute_keyed(row.source(), line.as_ref(), &mut *resources.sound)?
-                {
+                if let Some(voice) = voices.line(line.as_ref(), &mut *resources.sound)? {
                     choices.push((row.id, voice));
                 }
             }
@@ -231,7 +222,7 @@ impl Assets {
         if let Some((_, particle)) = &stun_particle
             && let Some(render) = effects.iter_mut().find(|r| r.resource == common_id)
         {
-            render.members.insert(particle.member);
+            render.members.entry(particle.member).or_default();
         }
         Ok((effects, stun_particle))
     }

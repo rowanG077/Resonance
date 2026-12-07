@@ -45,30 +45,28 @@ impl Buffer {
         self.stream_offset + (self.bit_index >> 3) as u64
     }
 
-    /// Whether at least `count` more bits are available.
-    fn has(&self, count: usize) -> bool {
-        (self.bytes.len() << 3).saturating_sub(self.bit_index) >= count
-    }
-
     /// Read `count` bits (0..=32) MSB-first as an unsigned integer.
     /// Returns 0 and poisons the current picture if insufficient data remains.
-    pub fn read(&mut self, mut count: usize) -> u32 {
-        if count > 32 || !self.has(count) {
+    pub fn read(&mut self, count: usize) -> u32 {
+        if let Some(value) = self.peek(count) {
+            self.bit_index += count;
+            value
+        } else {
             self.failed = true;
-            return 0;
+            0
         }
-        let mut value: u32 = 0;
-        while count > 0 {
-            let current_byte = u32::from(self.bytes[self.bit_index >> 3]);
-            let remaining = 8 - (self.bit_index & 7); // remaining bits in this byte
-            let read = remaining.min(count); // bits read in this run
-            let shift = remaining - read;
-            let mask = 0xffu32 >> (8 - read);
-            value = (value << read) | ((current_byte & (mask << shift)) >> shift);
-            self.bit_index += read;
-            count -= read;
+    }
+
+    /// Any 32-bit field touches at most five bytes, even at a bit offset.
+    fn peek(&self, count: usize) -> Option<u32> {
+        if count > 32 {
+            return None;
         }
-        value
+        let end = self.bit_index + count;
+        let bytes = self.bytes.get(self.bit_index / 8..end.div_ceil(8))?;
+        let word = bytes.iter().fold(0u64, |v, &b| (v << 8) | u64::from(b));
+        let shift = (8 - end % 8) % 8;
+        Some(((word >> shift) & ((1 << count) - 1)) as u32)
     }
 
     /// Align, then scan forward for the next `00 00 01 xx` start code.
@@ -100,8 +98,10 @@ impl Buffer {
     /// The compile-time tree bounds the number of bits for every code.
     pub fn read_vlc(&mut self, tree: &Tree) -> i32 {
         let mut node = 0;
-        while self.has(1) {
-            match tree[node][self.read(1) as usize] {
+        while let Some(&byte) = self.bytes.get(self.bit_index / 8) {
+            let bit = (byte >> (7 - self.bit_index % 8)) & 1;
+            self.bit_index += 1;
+            match tree[node][bit as usize] {
                 Edge::Branch(next) => node = next,
                 Edge::Symbol(value) => return value,
                 Edge::Invalid => break,
@@ -112,14 +112,8 @@ impl Buffer {
     }
 
     /// Peek `bit_count` bits without consuming them; return whether non-zero.
-    pub fn peek_non_zero(&mut self, bit_count: usize) -> bool {
-        if !self.has(bit_count) {
-            return false;
-        }
-        let saved = self.bit_index;
-        let val = self.read(bit_count);
-        self.bit_index = saved;
-        val != 0
+    pub fn peek_non_zero(&self, bit_count: usize) -> bool {
+        self.peek(bit_count).is_some_and(|bits| bits != 0)
     }
 
     /// Drop byte-aligned data already consumed while retaining any partial

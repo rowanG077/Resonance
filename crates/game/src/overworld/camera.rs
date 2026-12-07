@@ -99,49 +99,46 @@ mod tests {
         },
     };
 
-    #[test]
-    fn open_terrain_settles_with_acceleration_and_alternate_view_has_no_lead() -> Result<()> {
-        let travel = Travel::new(state(Mount::Foot), parameters())?;
-        let terrain = terrain(TerrainSurface::Grassland);
-        let mut camera = Camera::default();
-        let initial = camera.angle();
-        camera.step(&travel, &terrain, None)?;
-        assert!((camera.angle() - initial - 0.0005).abs() < 1e-6);
-        for _ in 0..300 {
+    resonance_content::scenarios! {
+        setup { let travel = Travel::new(state(Mount::Foot), parameters())?; }
+        open_terrain_settles_with_acceleration_and_alternate_view_has_no_lead {
+            let terrain = terrain(TerrainSurface::Grassland);
+            let mut camera = Camera::default();
+            let initial = camera.angle();
             camera.step(&travel, &terrain, None)?;
+            assert!((camera.angle() - initial - 0.0005).abs() < 1e-6);
+            for _ in 0..300 {
+                camera.step(&travel, &terrain, None)?;
+            }
+            assert!((camera.angle().to_degrees() - 170.).abs() < 0.001);
+            assert!((camera.lead(false) - 400.).abs() < 0.01);
+            assert_eq!(camera.lead(true), 0.);
         }
-        assert!((camera.angle().to_degrees() - 170.).abs() < 0.001);
-        assert!((camera.lead(false) - 400.).abs() < 0.01);
-        assert_eq!(camera.lead(true), 0.);
-        Ok(())
-    }
 
-    #[test]
-    fn nearby_high_geometry_raises_the_view_and_failure_keeps_camera_state() -> Result<()> {
-        let travel = Travel::new(state(Mount::Foot), parameters())?;
-        let open = terrain(TerrainSurface::Grassland);
-        let mut camera = Camera::default();
-        for _ in 0..300 {
-            camera.step(&travel, &open, None)?;
+        nearby_high_geometry_raises_the_view_and_failure_keeps_camera_state {
+            let open = terrain(TerrainSurface::Grassland);
+            let mut camera = Camera::default();
+            for _ in 0..300 {
+                camera.step(&travel, &open, None)?;
+            }
+            let cliff = rectangle(
+                TerrainSurface::Barrier,
+                [-100., -900.],
+                [100., -700.],
+                1000.,
+            );
+            let high = terrain_grid(&[cliff], false);
+            for _ in 0..300 {
+                camera.step(&travel, &high, None)?;
+            }
+            assert!(camera.angle().to_degrees() < 135.);
+            let mut edge = state(Mount::Foot);
+            edge.position = Position::from_map([0., 0., 0.])?;
+            let edge = Travel::new(edge, parameters())?;
+            let before = camera.angle;
+            assert!(camera.step(&edge, &high, None).is_err());
+            assert_eq!(camera.angle, before);
         }
-        let cliff = rectangle(
-            TerrainSurface::Barrier,
-            [-100., -900.],
-            [100., -700.],
-            1000.,
-        );
-        let high = terrain_grid(&[cliff], false);
-        for _ in 0..300 {
-            camera.step(&travel, &high, None)?;
-        }
-        assert!(camera.angle().to_degrees() < 135.);
-        let mut edge = state(Mount::Foot);
-        edge.position = Position::from_map([0., 0., 0.])?;
-        let edge = Travel::new(edge, parameters())?;
-        let before = camera.angle;
-        assert!(camera.step(&edge, &high, None).is_err());
-        assert_eq!(camera.angle, before);
-        Ok(())
     }
 
     #[test]

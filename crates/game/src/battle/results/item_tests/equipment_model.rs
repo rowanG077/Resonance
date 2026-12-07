@@ -17,16 +17,17 @@ impl Scenario {
 #[test]
 #[ignore = "requires current cooked equipment resources; CPU only"]
 fn equipped_arm_item_transfers_between_members_and_commits_without_inventory_stock() -> Result<()> {
-    let mut f = prepared_fixture_with_party(&[1, 7], 0, &[], |party, session, _| {
-        party.items.retain(|item, _| {
-            session.items[item].equipment_kind != Some(symphonia_constants::EquipmentClass::Arm)
-        });
-        let lloyd = native_member(party, session, 1)?;
-        let presea = native_member(party, session, 7)?;
-        party.members[lloyd].equipment[5] = Some(native_item(session, 367)?);
-        party.members[presea].equipment[5] = None;
-        Ok(())
-    })?;
+    let mut installed = Installed::new(&[1, 7], 0, &[])?;
+    let party = &mut installed.party;
+    let session = &installed.source.session;
+    party.items.retain(|item, _| {
+        session.rules.items[item].equipment_kind() != Some(symphonia_constants::EquipmentClass::Arm)
+    });
+    let lloyd = native_member(party, session, 1)?;
+    let presea = native_member(party, session, 7)?;
+    party.members[lloyd].equipment[5] = Some(native_item(session, 367)?);
+    party.members[presea].equipment[5] = None;
+    let mut f = installed.start()?;
     let arm = native_item(&f.candidate.session, 367)?;
     let members =
         [1, 7].map(|id| native_member(&f.candidate.party, &f.candidate.session, id).unwrap());
@@ -43,8 +44,11 @@ fn equipped_arm_item_transfers_between_members_and_commits_without_inventory_sto
     assert!(!draft.items.contains_key(&arm));
     assert_eq!(arms(&f.candidate.party), [Some(arm.clone()), None]);
     assert_eq!(f.battle.snapshot().actors, before.actors);
-    let expected_defense =
-        members.map(|member| draft.members[member].stats(&f.candidate.menus).defense);
+    let expected_defense = members.map(|member| {
+        draft.members[member]
+            .stats(&f.candidate.session.rules)
+            .defense
+    });
     close_equipment(&mut f.candidate, &mut f.battle)?;
     assert_eq!(arms(&f.candidate.party), [None, Some(arm.clone())]);
     assert!(!f.candidate.party.items.contains_key(&arm));
@@ -106,7 +110,7 @@ fn strike(
         }
     }
     let frame = battle.snapshot();
-    let state = &frame.actors[actor.index()];
+    let state = &frame.actors[actor];
     anyhow::bail!(
         "Lloyd did not land a new prepared melee attack: activity {:?}, HP {}, position {:?}, result {:?}",
         state.activity,
@@ -120,17 +124,18 @@ fn strike(
 #[test]
 #[ignore = "requires current cooked party/profile publications; CPU only"]
 fn weapon_swap_preserves_active_contacts_and_native_state() -> Result<()> {
-    let mut f = prepared_fixture_with_party(&[1, 2], 0, &[], |party, session, _| {
-        party.settings.battle_controls[0] = 1;
-        party.settings.preferences.battle_rank = 2;
-        let lloyd = native_member(party, session, 1)?;
-        party.members[lloyd].equipment[0] = Some(native_item(session, 135)?);
-        party.members[lloyd].equipment[5] = Some(native_item(session, 367)?);
-        for item in [136, 44] {
-            give_item(party, session, item, 1)?;
-        }
-        Ok(())
-    })?;
+    let mut installed = Installed::new(&[1, 2], 0, &[])?;
+    let party = &mut installed.party;
+    let session = &installed.source.session;
+    party.settings.battle_controls[0] = 1;
+    party.settings.preferences.battle_rank = 2;
+    let lloyd = native_member(party, session, 1)?;
+    party.members[lloyd].equipment[0] = Some(native_item(session, 135)?);
+    party.members[lloyd].equipment[5] = Some(native_item(session, 367)?);
+    for item in [136, 44] {
+        give_item(party, session, item, 1)?;
+    }
+    let mut f = installed.start()?;
     let member = f.member_index(1)?;
     let enchant = native_item_id(&f.candidate.session, 44)?;
     let replacement = native_item(&f.candidate.session, 136)?;
@@ -161,14 +166,13 @@ fn weapon_swap_preserves_active_contacts_and_native_state() -> Result<()> {
         Some(&replacement)
     )?);
     close_equipment(&mut f.candidate, &mut f.battle)?;
-    assert_eq!(f.battle.action_definition(admitted), Some(definition));
-    assert_eq!(f.battle.action_age(admitted), Some(age_before));
-    assert_eq!(f.actor(actor).elements.action, elements_before.action);
-    assert_eq!(f.actor(actor).elements.enchantment, enchantment);
-    assert_eq!(f.actor(actor).conditions, conditions_before);
-    assert_eq!(
-        f.candidate.party.members[member].equipment[0],
-        Some(replacement)
+    observe!("equipped action";
+        f.battle.action_definition(admitted) => Some(definition);
+        f.battle.action_age(admitted) => Some(age_before);
+        f.actor(actor).elements.action => elements_before.action;
+        f.actor(actor).elements.enchantment => enchantment;
+        f.actor(actor).conditions => conditions_before;
+        f.candidate.party.members[member].equipment[0] => Some(replacement);
     );
 
     let (next, _) = strike(&mut f.candidate, &mut f.battle, actor, Some(admitted))?;
@@ -194,7 +198,7 @@ fn missing_required_actor_resources_abort_preparation() -> Result<()> {
                 0,
                 &[],
                 diagnostics.clone(),
-                |party, session, _, snapshot, modification| {
+                |party, session, snapshot, modification| {
                     use crate::menu_fixture::write;
                     use resonance_content::{battle_model::document as models, costumes, items};
                     let library = snapshot.library();
@@ -221,8 +225,8 @@ fn missing_required_actor_resources_abort_preparation() -> Result<()> {
                     let irrelevant = party.members[genis].equipment[0].as_ref().unwrap();
                     for owner in [lloyd, kratos] {
                         assert!(
-                            !session.items[irrelevant]
-                                .allowed_characters
+                            !session.rules.items[irrelevant]
+                                .characters
                                 .contains(&party.members[owner].character)
                         );
                     }
@@ -247,7 +251,7 @@ fn missing_required_actor_resources_abort_preparation() -> Result<()> {
                     let mut entry = entries.get(&item)?.clone();
                     if broken == 136 {
                         assert_eq!(
-                            session.items[&item].equipment_kind,
+                            session.rules.items[&item].equipment_kind(),
                             Some(symphonia_constants::EquipmentClass::Weapon)
                         );
                         let key = entry.model.as_ref().context("missing equipment")?;
@@ -265,7 +269,7 @@ fn missing_required_actor_resources_abort_preparation() -> Result<()> {
                     Ok(())
                 },
             )
-            .and_then(|loaded| loaded.prepare(2500));
+            .and_then(LoadedFixture::prepare);
             let error = loaded
                 .err()
                 .context("preparation accepted missing required actor resources")?;
@@ -284,26 +288,23 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
     const MAGIC_MIST: u16 = 456;
     const ALL_DIVIDE: u16 = 38;
 
-    let mut f = prepared_fixture_with_party(&[1, 2, 4], 0, &[], |party, session, _| {
-        let lloyd = native_member(party, session, 1)?;
-        let kratos = native_member(party, session, 9)?;
-        party.members[lloyd].equipment[3] = None;
-        party.members[kratos].equipment[3] = Some(native_item(session, MAGIC_MIST)?);
-        for item in [ALL_DIVIDE, MAGIC_MIST] {
-            give_item(party, session, item, 1)?;
-        }
-        Ok(())
-    })?;
+    let mut installed = Installed::new(&[1, 2, 4], 0, &[])?;
+    let party = &mut installed.party;
+    let session = &installed.source.session;
+    let lloyd = native_member(party, session, 1)?;
+    let kratos = native_member(party, session, 9)?;
+    party.members[lloyd].equipment[3] = None;
+    party.members[kratos].equipment[3] = Some(native_item(session, MAGIC_MIST)?);
+    for item in [ALL_DIVIDE, MAGIC_MIST] {
+        give_item(party, session, item, 1)?;
+    }
+    let mut f = installed.start()?;
     let magic_mist = native_item(&f.candidate.session, MAGIC_MIST)?;
     let all_divide = native_item_id(&f.candidate.session, ALL_DIVIDE)?;
     let lloyd = f.member_index(1)?;
     f.enter()?;
     let user = f.leader();
-    release(
-        &mut f.candidate,
-        &mut f.battle,
-        use_on_self(user, all_divide),
-    )?;
+    f.use_item(user, all_divide)?;
     assert!(f.battle.all_divide_active());
     f.battle.toggle_escape(user)?;
     let mut growth = Vec::new();
@@ -322,26 +323,19 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
             &[Alternate]
         })?;
         let draft = f.candidate.menu_party.as_ref().unwrap();
-        assert_eq!(
-            draft.members[lloyd].equipment[3].as_ref(),
-            equipped.then_some(&magic_mist)
+        observe!("draft loadout";
+            draft.members[lloyd].equipment[3].as_ref() => equipped.then_some(&magic_mist);
+            draft.items.get(&magic_mist).copied().unwrap_or(0) => u8::from(!equipped);
+            f.candidate.party.members[lloyd].equipment => committed_equipment;
+            f.candidate.party.items => committed_inventory;
+            f.candidate.menu_party.is_some();
         );
-        assert_eq!(
-            draft.items.get(&magic_mist).copied().unwrap_or(0),
-            u8::from(!equipped)
-        );
-        assert_eq!(
-            f.candidate.party.members[lloyd].equipment,
-            committed_equipment
-        );
-        assert_eq!(f.candidate.party.items, committed_inventory);
-        assert!(f.candidate.menu_party.is_some());
         close_equipment(&mut f.candidate, &mut f.battle)?;
         assert!(f.battle.all_divide_active());
         assert_eq!(f.battle.random_state(), random);
         assert!(f.candidate.menu_party.is_none());
-        let before = step(&mut f.candidate, &mut f.battle)?.escape.unwrap().gauge;
-        let after = step(&mut f.candidate, &mut f.battle)?.escape.unwrap().gauge;
+        let before = f.step()?.escape.unwrap().gauge;
+        let after = f.step()?.escape.unwrap().gauge;
         growth.push(after - before);
     }
     // Reserve gear cannot supply the bonus after the combatant unequips it.

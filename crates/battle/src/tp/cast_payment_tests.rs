@@ -1,72 +1,59 @@
 use super::*;
-use crate::tests::actor;
+use crate::Side::{Enemy, Party};
+use crate::{
+    conditions::{ConditionSet, Conditions},
+    tests::actor,
+};
 
 #[test]
 fn casting_traits_respect_probability_boundaries_and_resumed_casts() {
-    for (quick, random, rolls, expected) in [
-        (true, false, vec![4], 1),
-        (true, false, vec![5], 30),
-        (false, true, vec![4], 1),
-        (false, true, vec![5, 9], 60),
-        (false, true, vec![5, 10], 30),
-        (true, true, vec![4, 5, 9], 2),
+    // Every row specifies its entire RNG stream, including visits without a roll.
+    for (quick, random, side, resumed, rolls, expected) in [
+        (true, false, Party, false, vec![4], 1),
+        (true, false, Party, false, vec![5], 30),
+        (false, true, Party, false, vec![4], 1),
+        (false, true, Party, false, vec![5, 9], 60),
+        (false, true, Party, false, vec![5, 10], 30),
+        (true, true, Party, false, vec![4, 5, 9], 2),
+        (true, true, Party, true, vec![], 30),
+        (true, true, Enemy, false, vec![], 30),
     ] {
-        let mut owner = actor(Side::Party);
+        let mut owner = actor(Party);
+        owner.side = side;
         owner.equipment.casting.quick = quick;
         owner.equipment.casting.random = random;
         let mut rolls = rolls.into_iter();
+        let duration = initialize_random_clock(&owner, resumed, 30, || rolls.next().unwrap());
         assert_eq!(
-            initialize_random_clock(&owner, false, 30, || rolls.next().unwrap()),
-            expected
+            (duration, rolls.next()),
+            (expected, None),
+            "{quick}/{random}/{side:?}/{resumed}"
         );
-        assert!(rolls.next().is_none());
     }
-    let mut owner = actor(Side::Party);
-    owner.equipment.casting.quick = true;
+    let mut owner = actor(Party);
     owner.equipment.casting.random = true;
-    assert_eq!(
-        initialize_random_clock(&owner, true, 30, || panic!("resumed cast must not reroll")),
-        30
-    );
-    owner.side = Side::Enemy;
-    assert_eq!(
-        initialize_random_clock(&owner, false, 30, || panic!("enemy cast must not roll")),
-        30
-    );
-    owner.side = Side::Party;
-    owner.equipment.casting.quick = false;
-    assert_eq!(
-        initialize_random_clock(&owner, false, u32::MAX, || 5),
-        u32::MAX
-    );
+    let longest = initialize_random_clock(&owner, false, u32::MAX, || 5);
+    assert_eq!(longest, u32::MAX);
     owner.equipment.luck = 999;
     assert_eq!(initialize_random_clock(&owner, false, 30, || 99), 30);
 }
 
 #[test]
 fn lucky_casting_can_waive_the_final_tp_cost() {
-    use crate::conditions::{Condition, ConditionSet, Conditions, Layers};
-    let mut owner = actor(Side::Party);
+    let mut owner = actor(Party);
     owner.equipment.casting.lucky_magic = true;
     owner.equipment.tp_cost_reduction = true;
-    owner.conditions = Conditions::new(Layers {
-        equipment_overlay: ConditionSet::of(&[Condition::TpHalf, Condition::TpThird]),
-        ..Default::default()
-    });
+    let rings = ConditionSet::of(&[Condition::TpHalf, Condition::TpThird]);
+    owner.conditions = Conditions::equipped(rings);
     let ordinary = spell_quote(&owner, 13, true);
-    assert_eq!(commit_spell_cost(&owner, ordinary, || 4), (0, true));
-    assert_eq!(commit_spell_cost(&owner, ordinary, || 5), (ordinary, false));
-    owner.equipment.luck = 100;
-    assert_eq!(commit_spell_cost(&owner, ordinary, || 14), (0, true));
-    assert_eq!(
-        commit_spell_cost(&owner, ordinary, || 15),
-        (ordinary, false)
-    );
-    owner.side = Side::Enemy;
-    assert_eq!(
-        commit_spell_cost(&owner, spell_quote(&owner, 13, true), || panic!(
-            "enemy cast must not roll"
-        )),
-        (13, false)
-    );
+    for (luck, threshold) in [(0, 5), (100, 15)] {
+        owner.equipment.luck = luck;
+        let pay = |roll| commit_spell_cost(&owner, ordinary, || roll);
+        assert_eq!(pay(threshold - 1), (0, true));
+        assert_eq!(pay(threshold), (ordinary, false));
+    }
+    owner.side = Enemy;
+    let raw = spell_quote(&owner, 13, true);
+    let result = commit_spell_cost(&owner, raw, || panic!("enemy cast must not roll"));
+    assert_eq!(result, (13, false));
 }

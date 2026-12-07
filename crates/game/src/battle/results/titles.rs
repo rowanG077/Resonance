@@ -1,8 +1,13 @@
 use super::{CharacterKey, ResultNotice, TitleKey};
 use anyhow::Result;
 use resonance_battle::{Actor, ActorId, Control, Ledger, TitleMilestone};
-use resonance_content::titles::BattleCheck;
-use resonance_events::party::Party;
+use resonance_content::{
+    battle_rules::FormationKey,
+    items::Key as ItemKey,
+    menu_data::{TitleAward, equipment_matches},
+    titles::{BattleCheck, Condition},
+};
+use resonance_events::party::{BattleStatistics, Member, Party};
 
 fn grant_title(
     owned: &mut std::collections::BTreeSet<TitleKey>,
@@ -23,210 +28,218 @@ pub(super) struct CompletedBattle<'a> {
     pub actors: &'a [Actor],
     pub ledger: &'a Ledger,
     pub hard_victories_at_entry: u16,
+    pub encounter: &'a FormationKey,
+    pub level_difference: i8,
 }
 
-/// Unranked titles unlock independently. Ranked titles share one award per member.
-pub(super) fn award(
-    rules: &resonance_content::menu_data::TitleAwardRules,
-    party: &mut Party,
-    CompletedBattle {
-        roster,
-        actors,
-        ledger,
-        hard_victories_at_entry,
-    }: CompletedBattle<'_>,
-    encounter: &resonance_content::battle_rules::FormationKey,
-    level_difference: i8,
-) -> Result<Vec<ResultNotice>> {
-    use BattleCheck::*;
-    let survivors = roster
-        .iter()
-        .filter(|(id, _)| actors[id.index()].available())
-        .count();
-    let leader_equipment = resonance_battle::preferred_party_leader(actors)
-        .and_then(|leader| roster.iter().find(|(id, _)| *id == leader))
-        .and_then(|(_, owner)| party.member(owner))
-        .map(|member| member.equipment.clone());
-    let mut notices = Vec::new();
-    for owner in party.formation.clone() {
-        let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
-        let member = &mut party.members[index];
-        let actor = roster
-            .iter()
-            .find(|(_, key)| key == &owner)
-            .map(|(id, _)| (*id, &actors[id.index()]));
-        if !actor.map_or(
-            !member.knocked_out() && !member.ailments.petrified,
-            |(_, actor)| actor.available(),
-        ) {
-            continue;
-        }
-        let manual = actor.is_some_and(|(_, actor)| actor.control != Control::Auto);
-        let level = member.level;
-        let mut pending = None;
-        let mut consider = |title: &TitleKey, order: usize| {
-            let Some(&priority) = rules.priorities.get(title) else {
-                grant_title(&mut member.titles, &owner, title, &mut notices);
-                return;
-            };
-            let rank = (priority, order);
-            if !member.titles.contains(title)
-                && pending
-                    .as_ref()
-                    .is_none_or(|(previous, _)| rank < *previous)
-            {
-                pending = Some((rank, title.clone()));
+impl CompletedBattle<'_> {
+    /// An award triggered in combat is ordered by its first qualifying event.
+    /// Final checks run after all live milestones, including combo thresholds.
+    fn earned_at(
+        &self,
+        id: Option<ActorId>,
+        rule: &TitleAward,
+        history: &BattleStatistics,
+        member: &Member,
+        leader: Option<&[Option<ItemKey>; 6]>,
+    ) -> Option<usize> {
+        use BattleCheck::*;
+        let (manual, at_entry, formation, check) = match &rule.award.condition {
+            Condition::Level { minimum } => {
+                return (member.level >= *minimum).then_some(usize::MAX);
             }
-        };
-        for rule in &rules.levels {
-            if owner == rule.character && level >= rule.minimum {
-                consider(&rule.title, usize::MAX);
-            }
-        }
-        let Some((id, actor)) = actor else {
-            if let Some((_, title)) = pending {
-                grant_title(&mut member.titles, &owner, &title, &mut notices);
-            }
-            continue;
-        };
-        let facts = &ledger.achievements[id.index()];
-        let milestones = &facts.title_milestones;
-        for rule in &rules.combos {
-            let combo = if rules.priorities.contains_key(&rule.title) {
-                facts.title_combo
-            } else {
-                ledger.maximum_combo
-            };
-            if owner == rule.character && combo >= rule.minimum {
+            Condition::Combo { minimum } => {
+                let facts = &self.ledger.achievements[id?];
+                let combo = if rule.priority.is_some() {
+                    facts.title_combo
+                } else {
+                    self.ledger.maximum_combo
+                };
                 // Even positions are the gaps before, between and after live checks.
-                let before = milestones.partition_point(|&(_, combo, _)| combo < rule.minimum);
-                consider(&rule.title, 2 * before);
+                return (combo >= *minimum).then(|| {
+                    2 * facts
+                        .title_milestones
+                        .partition_point(|&(_, combo, _)| combo < *minimum)
+                });
             }
+            Condition::Equipment {
+                check_leader,
+                requirements,
+            } => {
+                id?;
+                let items = if *check_leader {
+                    leader?
+                } else {
+                    &member.equipment
+                };
+                return equipment_matches(requirements, items).then_some(usize::MAX);
+            }
+            Condition::Battle {
+                manual,
+                at_entry,
+                formation,
+                check,
+            } => (*manual, *at_entry, formation, check),
+        };
+        let id = id?;
+        let roster = self.roster;
+        let ledger = self.ledger;
+        let actor = &self.actors[id];
+        let facts = &ledger.achievements[id];
+        if at_entry && !facts.available_at_entry
+            || formation
+                .as_ref()
+                .is_some_and(|required| required != self.encounter)
+        {
+            return None;
         }
-        let mut equipment = rules
-            .equipment
-            .iter()
-            .filter(|rule| {
-                owner == rule.character
-                    && if rule.check_leader {
-                        leader_equipment
-                            .as_ref()
-                            .is_some_and(|items| rule.matches(items))
-                    } else {
-                        rule.matches(&member.equipment)
-                    }
-            })
-            .peekable();
-        for rule in rules.battle.iter().filter(|rule| owner == rule.character) {
-            // Equipment and other battle awards share the authored notice order.
-            while let Some(previous) = equipment.next_if(|item| item.order <= rule.order) {
-                consider(&previous.title, usize::MAX);
+        // Check control at the moment of the event, even after a later mode change.
+        let live = |required| {
+            facts
+                .title_milestones
+                .iter()
+                .position(|&(seen, _, controlled)| {
+                    (!manual || controlled) && seen.reaches(required)
+                })
+                .map(|index| 2 * index + 1)
+        };
+        let eligible = match *check {
+            NormalChain { minimum } => return live(TitleMilestone::NormalChain(minimum)),
+            RepeatedTechnique { minimum } => {
+                return live(TitleMilestone::RepeatedTechnique(minimum));
             }
-            if rule.at_entry && !facts.available_at_entry
-                || rule
-                    .formation
-                    .as_ref()
-                    .is_some_and(|required| required != encounter)
-            {
+            Theft { minimum } => return live(TitleMilestone::Theft(minimum)),
+            SoleCommand => return live(TitleMilestone::SoleCommand),
+            _ if manual && actor.control == Control::Auto => false,
+            HardVictories { minimum } => {
+                let count = if at_entry {
+                    self.hard_victories_at_entry
+                } else {
+                    history.hard_victories
+                };
+                count >= minimum
+            }
+            PartyComposition {
+                ref characters,
+                minimum,
+            } => {
+                roster
+                    .iter()
+                    .filter(|(_, key)| characters.contains(key))
+                    .count()
+                    >= usize::from(minimum)
+            }
+            WoodenBladeOnly => !history.lloyd_non_wooden_blade_used,
+            NoEscape => !history.ordinary_escape_used,
+            NoDeath => {
+                !history.death_this_run
+                    && roster.iter().all(|&(id, _)| ledger.deaths[id.index()] == 0)
+            }
+            NoGel => !history.battle_gel_used,
+            LevelDifferenceAtMost { maximum } => self.level_difference <= maximum,
+            LevelDifferenceAtLeast { minimum } => self.level_difference >= minimum,
+            Assists { minimum } => {
+                roster
+                    .iter()
+                    .map(|(id, _)| u16::from(ledger.achievements[id].assist_commands))
+                    .sum::<u16>()
+                    >= u16::from(minimum)
+            }
+            Deaths { minimum } => ledger.deaths[id.index()] >= minimum,
+            Survivor {
+                minimum_party,
+                maximum_alive,
+            } => {
+                let survivors = roster
+                    .iter()
+                    .filter(|(id, _)| self.actors[id].available())
+                    .count();
+                roster.len() >= usize::from(minimum_party)
+                    && survivors <= usize::from(maximum_alive)
+            }
+            Items { minimum } => ledger.items[id.index()] >= minimum,
+            Potions { minimum } => facts.potions >= minimum,
+            Knockdowns { minimum } => facts.knockdowns >= minimum,
+            WeaponChanges { minimum } => facts.weapon_changes >= minimum,
+            NullifiedContacts { minimum } => facts.nullified_contacts >= minimum,
+            GuardBreaks { minimum } => facts.guard_breaks >= minimum,
+            HuntingStreak { minimum } => history.hunting_repeats() >= minimum,
+            StrategyOrders { minimum } => facts.orders_as_leader >= minimum,
+            Voices { minimum } => facts.voices >= minimum,
+            UnisonStarts { minimum } => facts.unison_starts >= minimum,
+            NoDamageOutsideUnison => !ledger.damage_outside_unison,
+            EscapeCancellations { minimum } => ledger.escape_cancellations >= minimum,
+            LedEscapes { minimum } => history.sheena_escapes >= minimum,
+            PoisonedAtEntryAndVictory => {
+                facts.poisoned_at_entry
+                    && actor
+                        .conditions
+                        .effective()
+                        .intersects(resonance_battle::conditions::POISON)
+            }
+            NoArte => !facts.used_arte,
+            NoRunning => !facts.ran,
+            NoAttackOrHit => !facts.attacked_or_hit,
+            SpellElements { mask } => facts.released_elements == mask,
+        };
+
+        eligible.then_some(usize::MAX)
+    }
+
+    /// Unranked titles unlock independently. Ranked titles share one award per member.
+    pub(super) fn award(
+        &self,
+        rules: &[TitleAward],
+        party: &mut Party,
+    ) -> Result<Vec<ResultNotice>> {
+        let roster = self.roster;
+        let actors = self.actors;
+        let leader_equipment = resonance_battle::preferred_party_leader(actors)
+            .and_then(|leader| roster.iter().find(|(id, _)| *id == leader))
+            .and_then(|(_, owner)| party.member(owner))
+            .map(|member| member.equipment.clone());
+        let mut notices = Vec::new();
+        for owner in party.formation.clone() {
+            let index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
+            let member = &mut party.members[index];
+            let actor = roster
+                .iter()
+                .find(|(_, key)| key == &owner)
+                .map(|(id, _)| *id);
+            if !actor.map_or(!member.knocked_out() && !member.ailments.petrified, |id| {
+                actors[id].available()
+            }) {
                 continue;
             }
-            // Live awards check control when the event occurred. A later
-            // control change must neither grant nor revoke a pending award.
-            let mut when = usize::MAX;
-            let mut live = |required| {
-                let Some(index) = milestones.iter().position(|&(seen, _, controlled)| {
-                    (!rule.manual || controlled) && seen.reaches(required)
-                }) else {
-                    return false;
+            let mut pending = None;
+            for rule in rules.iter().filter(|rule| rule.character == owner) {
+                if member.titles.contains(&rule.title) {
+                    continue;
+                }
+                let Some(order) = self.earned_at(
+                    actor,
+                    rule,
+                    &party.battles,
+                    member,
+                    leader_equipment.as_ref(),
+                ) else {
+                    continue;
                 };
-                when = 2 * index + 1;
-                true
-            };
-            let eligible = match rule.check {
-                NormalChain { minimum } => live(TitleMilestone::NormalChain(minimum)),
-                RepeatedTechnique { minimum } => live(TitleMilestone::RepeatedTechnique(minimum)),
-                Theft { minimum } => live(TitleMilestone::Theft(minimum)),
-                SoleCommand => live(TitleMilestone::SoleCommand),
-                _ if rule.manual && !manual => false,
-                HardVictories { minimum } => {
-                    let count = if rule.at_entry {
-                        hard_victories_at_entry
-                    } else {
-                        party.battles.hard_victories
-                    };
-                    count >= minimum
+                if let Some(priority) = rule.priority {
+                    let rank = (priority, order);
+                    if pending.is_none_or(|(previous, _)| rank < previous) {
+                        pending = Some((rank, &rule.title));
+                    }
+                } else {
+                    grant_title(&mut member.titles, &owner, &rule.title, &mut notices);
                 }
-                PartyComposition {
-                    ref characters,
-                    minimum,
-                } => {
-                    roster
-                        .iter()
-                        .filter(|(_, key)| characters.contains(key))
-                        .count()
-                        >= usize::from(minimum)
-                }
-                WoodenBladeOnly => !party.battles.lloyd_non_wooden_blade_used,
-                NoEscape => !party.battles.ordinary_escape_used,
-                NoDeath => {
-                    !party.battles.death_this_run
-                        && roster.iter().all(|&(id, _)| ledger.deaths[id.index()] == 0)
-                }
-                NoGel => !party.battles.battle_gel_used,
-                LevelDifferenceAtMost { maximum } => level_difference <= maximum,
-                LevelDifferenceAtLeast { minimum } => level_difference >= minimum,
-                Assists { minimum } => {
-                    roster
-                        .iter()
-                        .map(|(id, _)| u16::from(ledger.achievements[id.index()].assist_commands))
-                        .sum::<u16>()
-                        >= u16::from(minimum)
-                }
-                Deaths { minimum } => ledger.deaths[id.index()] >= minimum,
-                Survivor {
-                    minimum_party,
-                    maximum_alive,
-                } => {
-                    roster.len() >= usize::from(minimum_party)
-                        && survivors <= usize::from(maximum_alive)
-                }
-                Items { minimum } => ledger.items[id.index()] >= minimum,
-                Potions { minimum } => facts.potions >= minimum,
-                Knockdowns { minimum } => facts.knockdowns >= minimum,
-                WeaponChanges { minimum } => facts.weapon_changes >= minimum,
-                NullifiedContacts { minimum } => facts.nullified_contacts >= minimum,
-                GuardBreaks { minimum } => facts.guard_breaks >= minimum,
-                HuntingStreak { minimum } => party.battles.hunting_repeats() >= minimum,
-                StrategyOrders { minimum } => facts.orders_as_leader >= minimum,
-                Voices { minimum } => facts.voices >= minimum,
-                UnisonStarts { minimum } => facts.unison_starts >= minimum,
-                NoDamageOutsideUnison => !ledger.damage_outside_unison,
-                EscapeCancellations { minimum } => ledger.escape_cancellations >= minimum,
-                LedEscapes { minimum } => party.battles.sheena_escapes >= minimum,
-                PoisonedAtEntryAndVictory => {
-                    facts.poisoned_at_entry
-                        && actor
-                            .conditions
-                            .effective()
-                            .intersects(resonance_battle::conditions::POISON)
-                }
-                NoArte => !facts.used_arte,
-                NoRunning => !facts.ran,
-                NoAttackOrHit => !facts.attacked_or_hit,
-                SpellElements { mask } => facts.released_elements == mask,
-            };
-            if eligible {
-                consider(&rule.title, when);
+            }
+            if let Some((_, title)) = pending {
+                grant_title(&mut member.titles, &owner, title, &mut notices);
             }
         }
-        for rule in equipment {
-            consider(&rule.title, usize::MAX);
-        }
-        if let Some((_, title)) = pending {
-            grant_title(&mut member.titles, &owner, &title, &mut notices);
-        }
+        Ok(notices)
     }
-    Ok(notices)
 }
 
 #[cfg(test)]
@@ -237,17 +250,14 @@ mod tests {
         results::test_support::{native_battle, native_key, native_session as session},
     };
     use resonance_battle::ActorAvailability;
-    use resonance_content::{
-        menu_data::{ComboTitleAward, LevelTitleAward, TitleAwardRules},
-        titles,
-    };
+    use resonance_content::{menu_data::EquipmentRequirement, titles};
 
     fn character(role: Character) -> CharacterKey {
         native_key(session(), u32::from(role as u8)).unwrap()
     }
     fn title(role: Character, selector: u8) -> TitleKey {
         character(role)
-            .bindings::<titles::Entry>(session().namespace.as_ref().unwrap())
+            .bindings::<titles::Entry>(&session().namespace)
             .unwrap()
             .unwrap()
             .target(u32::from(selector))
@@ -267,18 +277,27 @@ mod tests {
         ids.map(|id| (id != 0).then(|| item(id)))
     }
 
-    fn award_rules() -> TitleAwardRules {
+    fn rule(owner: Character, selector: u8, condition: Condition) -> TitleAward {
+        TitleAward {
+            character: character(owner),
+            title: title(owner, selector),
+            priority: None,
+            award: titles::Award {
+                order: selector.into(),
+                condition,
+            },
+        }
+    }
+
+    fn award_rules() -> Vec<TitleAward> {
         use BattleCheck::*;
-        use resonance_content::menu_data::{
-            BattleTitleAward, EquipmentRequirement, EquipmentTitleAward,
-        };
         let composition = |roster: [Character; 4], minimum| PartyComposition {
             characters: roster.map(character).to_vec(),
             minimum,
         };
         let women = [Colette, Raine, Sheena, Presea];
         let men = [Lloyd, Genis, Kratos, Regal];
-        let battle = [
+        let mut rules: Vec<_> = [
             (Lloyd, 22, true, NormalChain { minimum: 3 }),
             (Lloyd, 24, true, SoleCommand),
             (Lloyd, 25, true, Assists { minimum: 10 }),
@@ -336,40 +355,30 @@ mod tests {
                 NoDeath => Some(15),
                 _ => None,
             };
-            BattleTitleAward {
-                character: character(owner),
-                title: title(owner, selector),
-                order: selector.into(),
-                manual,
-                at_entry: matches!(check, PartyComposition { .. } | HardVictories { .. }),
-                formation: formation.map(|id| native_key(session(), id).unwrap()),
-                check,
-            }
+            rule(
+                owner,
+                selector,
+                Condition::Battle {
+                    manual,
+                    at_entry: matches!(check, PartyComposition { .. } | HardVictories { .. }),
+                    formation: formation.map(|id| native_key(session(), id).unwrap()),
+                    check,
+                },
+            )
         })
         .collect();
-        TitleAwardRules {
-            battle,
-            priorities: Default::default(),
-            levels: [(20, 15), (40, 16), (100, 17)]
-                .into_iter()
-                .map(|(minimum, selector)| LevelTitleAward {
-                    character: character(Lloyd),
-                    title: title(Lloyd, selector),
-                    minimum,
-                })
-                .collect(),
-            combos: [(10, 18), (30, 19), (60, 20), (100, 21)]
-                .into_iter()
-                .map(|(minimum, selector)| ComboTitleAward {
-                    character: character(Lloyd),
-                    title: title(Lloyd, selector),
-                    minimum,
-                })
-                .collect(),
-            equipment: vec![EquipmentTitleAward {
-                character: character(Zelos),
-                title: title(Zelos, 14),
-                order: 14,
+        rules.extend(
+            [(20, 15), (40, 16), (100, 17)]
+                .map(|(minimum, selector)| rule(Lloyd, selector, Condition::Level { minimum })),
+        );
+        rules.extend(
+            [(10, 18), (30, 19), (60, 20), (100, 21)]
+                .map(|(minimum, selector)| rule(Lloyd, selector, Condition::Combo { minimum })),
+        );
+        rules.push(rule(
+            Zelos,
+            14,
+            Condition::Equipment {
                 check_leader: false,
                 requirements: [
                     (vec![titles::Slot::Weapon], vec![238]),
@@ -387,13 +396,15 @@ mod tests {
                     items: items.into_iter().map(item).collect(),
                 })
                 .collect(),
-            }],
-        }
+            },
+        ));
+        rules.sort_by_key(TitleAward::notice_order);
+        rules
     }
 
     #[derive(Clone)]
     struct Fixture {
-        rules: TitleAwardRules,
+        rules: Vec<TitleAward>,
         party: Party,
         roster: Vec<(ActorId, CharacterKey)>,
         actors: Vec<Actor>,
@@ -404,16 +415,14 @@ mod tests {
     }
 
     fn fixture(role: Character) -> Fixture {
-        let menus = session().rules.as_ref().unwrap();
         let mut party = Party::new(session(), Default::default()).unwrap();
         let owner = character(role);
         party.formation = vec![owner.clone()];
         let member = &mut party.members[role as usize - 1];
         member.level = 1;
         member.titles.clear();
-        let loadout = crate::battle::party::loadout(menus, member, session()).unwrap();
-        let actor =
-            crate::battle::party::actor(&loadout, member, Control::Manual, [0.; 3], 0.).unwrap();
+        let loadout = crate::battle::party::loadout(member, session()).unwrap();
+        let actor = loadout.standing(member).unwrap();
         let ledger = native_battle(vec![actor.clone()]).unwrap().ledger().clone();
         Fixture {
             rules: award_rules(),
@@ -428,6 +437,27 @@ mod tests {
     }
 
     impl Fixture {
+        fn rank(&mut self, role: Character, selector: u8, priority: Option<i32>) {
+            let key = title(role, selector);
+            for rule in self.rules.iter_mut().filter(|r| r.title == key) {
+                rule.priority = priority;
+            }
+        }
+
+        fn check_leader(&mut self, value: bool) {
+            let Condition::Equipment { check_leader, .. } = &mut self.equipment().award.condition
+            else {
+                unreachable!()
+            };
+            *check_leader = value;
+        }
+
+        fn equipment(&mut self) -> &mut TitleAward {
+            self.rules
+                .iter_mut()
+                .find(|r| matches!(r.award.condition, Condition::Equipment { .. }))
+                .unwrap()
+        }
         // Keep the award recipient's saved formation independent of the live roster.
         fn add_actors(&mut self, others: &[Character]) {
             for &role in others {
@@ -438,27 +468,22 @@ mod tests {
         }
 
         fn award(&mut self) -> Vec<ResultNotice> {
-            let battle = CompletedBattle {
+            CompletedBattle {
                 roster: if self.reserve { &[] } else { &self.roster },
                 actors: if self.reserve { &[] } else { &self.actors },
                 ledger: &self.ledger,
                 hard_victories_at_entry: self.party.battles.hard_victories,
-            };
-            let encounter = native_key(session(), u32::from(self.encounter)).unwrap();
-            super::award(
-                &self.rules,
-                &mut self.party,
-                battle,
-                &encounter,
-                self.level_difference,
-            )
+                encounter: &native_key(session(), u32::from(self.encounter)).unwrap(),
+                level_difference: self.level_difference,
+            }
+            .award(&self.rules, &mut self.party)
             .unwrap()
         }
 
         fn ids(&mut self) -> Vec<u8> {
             let owner = self.party.formation[0].clone();
             let bindings = owner
-                .bindings::<titles::Entry>(session().namespace.as_ref().unwrap())
+                .bindings::<titles::Entry>(&session().namespace)
                 .unwrap()
                 .unwrap();
             let mut ids = self
@@ -476,80 +501,74 @@ mod tests {
         }
     }
 
-    #[test]
-    fn level_awards_follow_prepared_thresholds_and_preserve_saved_eligibility() -> anyhow::Result<()>
-    {
-        let mut f = fixture(Sheena);
-        f.rules = TitleAwardRules {
-            levels: vec![LevelTitleAward {
-                character: character(Sheena),
-                title: title(Sheena, 11),
-                minimum: 23,
-            }],
-            ..Default::default()
-        };
-        f.party.members[4].level = 22;
-        assert!(f.award().is_empty());
-        f.party.members[4].level = 23;
-        f.actors[0].availability = ActorAvailability::Dead;
-        assert!(f.award().is_empty());
-        f.actors[0].availability = ActorAvailability::Active;
-        assert_eq!(f.award(), [notice(Sheena, 11)]);
-        f.party = serde_json::from_slice(&serde_json::to_vec(&f.party)?)?;
-        f.reserve = true;
-        assert!(f.award().is_empty());
-        f.party.members[4].titles.clear();
-        f.party.members[4].ailments.petrified = true;
-        assert!(f.award().is_empty());
-        f.party.members[4].ailments.petrified = false;
-        assert_eq!(f.award(), [notice(Sheena, 11)]);
-        Ok(())
-    }
+    resonance_content::scenarios! {
+        level_awards_follow_prepared_thresholds_and_preserve_saved_eligibility(
+            f = fixture(Sheena)
+        ) {
+            {
+                f.rules = vec![rule(Sheena, 11, Condition::Level { minimum: 23 })];
+                f.party.members[4].level = 22;
+            } => [f.award().is_empty()];
+            {
+                f.party.members[4].level = 23;
+                f.actors[0].availability = ActorAvailability::Dead;
+            } => [f.award().is_empty()];
+            { f.actors[0].availability = ActorAvailability::Active; } =>
+                [f.award() => [notice(Sheena, 11)]];
+            {
+                f.party = serde_json::from_slice(&serde_json::to_vec(&f.party)?)?;
+                f.reserve = true;
+            } => [f.award().is_empty()];
+            {
+                f.party.members[4].titles.clear();
+                f.party.members[4].ailments.petrified = true;
+            } => [f.award().is_empty()];
+            { f.party.members[4].ailments.petrified = false; } =>
+                [f.award() => [notice(Sheena, 11)]];
+        }
 
-    #[test]
-    fn combo_rules_use_declared_recipient_and_threshold_with_final_eligibility() {
-        let mut f = fixture(Sheena);
-        f.rules = TitleAwardRules {
-            combos: vec![ComboTitleAward {
-                character: character(Sheena),
-                title: title(Sheena, 11),
-                minimum: 23,
-            }],
-            ..Default::default()
-        };
-        f.ledger.maximum_combo = 22;
-        assert!(f.award().is_empty());
-        f.ledger.maximum_combo = 23;
-        f.reserve = true;
-        assert!(f.award().is_empty());
-        f.reserve = false;
-        f.actors[0].availability = ActorAvailability::Dead;
-        assert!(f.award().is_empty());
-        f.actors[0].availability = ActorAvailability::Active;
-        f.rules.priorities.insert(title(Sheena, 11), 20);
-        assert!(f.award().is_empty());
-        f.rules.priorities.clear();
-        assert_eq!(f.award(), [notice(Sheena, 11)]);
-        assert!(f.award().is_empty());
-    }
+        combo_rules_use_declared_recipient_and_threshold_with_final_eligibility(
+            f = fixture(Sheena)
+        ) {
+            {
+                f.rules = vec![rule(Sheena, 11, Condition::Combo { minimum: 23 })];
+                f.ledger.maximum_combo = 22;
+            } => [f.award().is_empty()];
+            {
+                f.ledger.maximum_combo = 23;
+                f.reserve = true;
+            } => [f.award().is_empty()];
+            {
+                f.reserve = false;
+                f.actors[0].availability = ActorAvailability::Dead;
+            } => [f.award().is_empty()];
+            {
+                f.actors[0].availability = ActorAvailability::Active;
+                f.rank(Sheena, 11, Some(20));
+            } => [f.award().is_empty()];
+            { f.rank(Sheena, 11, None); } =>
+                [f.award() => [notice(Sheena, 11)], f.award().is_empty()];
+        }
 
-    #[test]
-    fn completed_battle_grants_all_eligible_titles_once() {
-        let mut f = fixture(Lloyd);
-        f.encounter = 19;
-        f.party.members[0].level = 100;
-        f.party.members[0].titles.insert(title(Lloyd, 18));
-        f.ledger.maximum_combo = 100;
-        f.ledger.achievements[0].title_milestones = vec![(TitleMilestone::NormalChain(3), 0, true)];
-        f.ledger.achievements[0].assist_commands = 10;
-        f.actors[0].availability = ActorAvailability::Dead;
-        assert!(f.ids().is_empty());
-        f.actors[0].availability = ActorAvailability::Active;
-        assert_eq!(f.ids(), [15, 16, 17, 19, 20, 21, 22, 25, 27]);
-        assert!(f.ids().is_empty());
-        f.party.members[0].titles.clear();
-        f.reserve = true;
-        assert_eq!(f.ids(), [15, 16, 17]);
+        completed_battle_grants_all_eligible_titles_once(f = fixture(Lloyd)) {
+            {
+                f.encounter = 19;
+                f.party.members[0].level = 100;
+                f.party.members[0].titles.insert(title(Lloyd, 18));
+                f.ledger.maximum_combo = 100;
+                f.ledger.achievements[0].title_milestones =
+                    vec![(TitleMilestone::NormalChain(3), 0, true)];
+                f.ledger.achievements[0].assist_commands = 10;
+                f.actors[0].availability = ActorAvailability::Dead;
+            } => [f.ids().is_empty()];
+            { f.actors[0].availability = ActorAvailability::Active; } => [
+                f.ids() => [15, 16, 17, 19, 20, 21, 22, 25, 27], f.ids().is_empty(),
+            ];
+            {
+                f.party.members[0].titles.clear();
+                f.reserve = true;
+            } => [f.ids() => [15, 16, 17]];
+        }
     }
 
     #[test]
@@ -563,7 +582,7 @@ mod tests {
             (60, &[15, 16, 17]),
         ] {
             for &id in ids {
-                f.rules.priorities.insert(title(Lloyd, id), priority);
+                f.rank(Lloyd, id, Some(priority));
             }
         }
         f.party.members[0].level = 100;
@@ -616,7 +635,7 @@ mod tests {
         f.party.members[0].equipment = gear.clone();
         assert!(f.ids().is_empty());
         f.actors[0].control = Control::Auto;
-        f.rules.equipment[0].check_leader = true;
+        f.check_leader(true);
         f.add_actors(&[Lloyd]);
         f.actors[1].control = Control::Manual;
         assert_eq!(f.clone().award().len(), 1);
@@ -625,7 +644,7 @@ mod tests {
         assert!(f.award().is_empty());
         f.actors[1].control = Control::Auto;
         assert_eq!(f.clone().award().len(), 1);
-        f.rules.equipment[0].check_leader = false;
+        f.check_leader(false);
         f.roster.truncate(1);
         f.actors.truncate(1);
         assert_eq!(f.ids(), [14]);
@@ -641,19 +660,23 @@ mod tests {
         facts.voices = 50;
         f.add_actors(&[Colette, Raine, Sheena]);
         // A second equipment rule follows Gilgamesh despite its earlier menu position.
-        let mut extra = f.rules.equipment[0].clone();
+        let mut extra = f.equipment().clone();
         extra.title = title(Zelos, 11);
-        f.rules.equipment.push(extra);
+        f.rules.push(extra);
+        f.rules.sort_by_key(TitleAward::notice_order);
         assert_eq!(
             f.award(),
             [12, 13, 14, 11, 15, 16].map(|id| notice(Zelos, id))
         );
 
         let mut f = fixture(Sheena);
-        let rule = &mut f.rules.equipment[0];
+        let rule = f.equipment();
         rule.character = character(Sheena);
         rule.title = title(Sheena, 11);
-        rule.requirements[0].items = vec![item(239)];
+        let Condition::Equipment { requirements, .. } = &mut rule.award.condition else {
+            unreachable!()
+        };
+        requirements[0].items = vec![item(239)];
         f.ledger.damage_outside_unison = true;
         f.party.members[4].equipment = equipment([238, 288, 330, 444, 0, 366]);
         assert!(f.award().is_empty());
@@ -664,8 +687,7 @@ mod tests {
         f.actors[0].availability = ActorAvailability::Dead;
         assert!(f.award().is_empty());
         f.actors[0].availability = ActorAvailability::Active;
-        assert_eq!(f.award(), [notice(Sheena, 11)]);
-        assert!(f.award().is_empty());
+        resonance_content::observe!(f.award() => [notice(Sheena, 11)], f.award().is_empty());
     }
 
     #[test]
@@ -755,7 +777,7 @@ mod tests {
             other.orders_as_leader = 4;
             f.ledger.achievements.push(other.clone());
             assert!(!f.ids().contains(&selector));
-            f.rules.priorities.insert(title(role, selector), 30);
+            f.rank(role, selector, Some(30));
             f.add_actors(&[Raine]);
             assert_eq!(!f.clone().award().is_empty(), role == Lloyd);
             f.ledger.achievements[0] = other;
@@ -764,7 +786,7 @@ mod tests {
                 actor.control = Control::Auto;
             }
             assert!(f.clone().award().is_empty());
-            f.rules.priorities.clear();
+            f.rank(role, selector, None);
             f.roster.truncate(1);
             f.actors.truncate(1);
             assert!(!f.ids().contains(&selector));
@@ -813,11 +835,11 @@ mod tests {
             let reserve = f.roster.pop().unwrap();
             assert!(!f.award().contains(&expected));
             f.roster.push(reserve);
-            f.rules.priorities.insert(title(role, id), 10);
+            f.rank(role, id, Some(10));
             f.ledger.achievements[0].available_at_entry = false;
             assert!(!f.award().contains(&expected));
             f.ledger.achievements[0].available_at_entry = true;
-            f.rules.priorities.clear();
+            f.rank(role, id, None);
             assert!(f.award().contains(&expected));
         }
     }

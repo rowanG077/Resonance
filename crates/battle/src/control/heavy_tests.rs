@@ -2,6 +2,7 @@
 use super::*;
 use crate::conditions::{Condition, ConditionSet};
 use crate::conditions::{Conditions, Layers};
+use resonance_content::observe;
 
 fn equip_heavy(battle: &mut Battle, enabled: bool) -> Result<()> {
     let mut replacement = battle.actors[0].clone();
@@ -26,8 +27,7 @@ fn heavy_blocks_rising_attack_from_guard_without_committing_selection() -> Resul
 
             let frame = battle.step(player_buttons(true, false, true, [0, 80]))?;
             if heavy {
-                assert_eq!(frame.actors[0].activity, Activity::Guarding);
-                assert!(frame.actions.is_empty());
+                observe!(frame.actors[0].activity => Activity::Guarding, frame.actions.is_empty());
             } else {
                 assert_eq!(frame.actors[0].activity, Activity::Approaching);
                 assert!(frame.actions.is_empty());
@@ -59,7 +59,6 @@ fn heavy_leaves_other_normals_and_techniques_available() -> Result<()> {
     battle.step(guard_input())?;
     battle.step(player_buttons(false, true, true, [0; 2]))?;
     battle.idle()?;
-    assert!(battle.has_sequence(ActionKey(7)));
-    assert_eq!(battle.actors[0].tp, 36);
+    observe!(battle.has_sequence(ActionKey(7)), battle.actors[0].tp => 36);
     Ok(())
 }

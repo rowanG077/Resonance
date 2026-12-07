@@ -35,10 +35,7 @@ mod tests {
         assert_eq!(resonance_formats::texture::dimensions(&image)?, atlas.size);
         std::fs::write(library.path().join(prompts::IMAGE_PATH), b"old output")?;
         cook(library.path())?;
-        assert_eq!(
-            std::fs::read(library.path().join(prompts::IMAGE_PATH))?,
-            image
-        );
+        observe!(std::fs::read(library.path().join(prompts::IMAGE_PATH))? => image);
         Ok(())
     }
 }

@@ -1,14 +1,13 @@
 //! One installed integration gate for the actual save, preview and load workers.
 use super::*;
-use crate::new_game::tests::scenarios::{Install, observe, scenarios, write_layer};
+use crate::test_support::{Install, TestApp, observe, scenarios, write_layer};
 use resonance_content::sound;
 use resonance_content::{
     library::{Library, Mod},
-    prepared::Files,
     resources::{Key, Resource},
 };
 use resonance_game::menu::Mode;
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc};
 
 fn publish<T: Resource>(root: &std::path::Path, name: &str, definition: &T) -> Result<Key<T>> {
     let key = Key::new(name)?;
@@ -37,25 +36,18 @@ fn load(app: &mut App) -> Result<new_game::Session> {
 }
 
 fn replace_menu(app: &mut App, page: Page) {
-    let mut session = app.world_mut().resource_mut::<new_game::Session>();
+    let mut session = app.edit_resource::<new_game::Session>();
     session.field_mut().menu = Some(Menu::new(page, None, false));
 }
 
 fn refresh_metadata(app: &App, library: &Library) -> Result<()> {
-    let resident = app.world().resource::<loading::Resident>();
-    *resident.files.write().unwrap() = Some(metadata(library)?);
+    let resident = app.read_resource::<loading::Resident>();
+    resident
+        .files
+        .install(Arc::new(loading::records(library, default())?));
     Ok(())
 }
 
-fn metadata(library: &Library) -> Result<Arc<Files>> {
-    let mut snapshot = library.snapshot();
-    resonance_content::preparation::records(&mut snapshot, &|| false)?;
-    Ok(Arc::new(Files::from_snapshot(
-        snapshot,
-        || false,
-        Default::default(),
-    )?))
-}
 fn shifted<T: Resource>(before: &Library, after: &Library, key: &Key<T>) -> Result<()> {
     ensure!(
         before.catalogue::<T>()?.resolve(key)? != after.catalogue::<T>()?.resolve(key)?,
@@ -63,35 +55,25 @@ fn shifted<T: Resource>(before: &Library, after: &Library, key: &Key<T>) -> Resu
     );
     Ok(())
 }
-/// The worker waits never advance the simulation clock. Each caller chooses
-/// which queue to poll and reports the subsystem that timed out.
-fn await_idle(label: &str, mut poll: impl FnMut() -> Result<bool>) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(180);
-    while !poll()? {
-        ensure!(Instant::now() < deadline, "{label} timed out");
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
-}
-
-fn finish_menu(app: &mut App) -> Result<()> {
-    await_idle("save menu worker", || {
-        let world = app.world_mut();
-        if !world.contains_resource::<super::Pending>()
-            && world
-                .get_resource::<Previews>()
-                .is_none_or(|p| p.reads.is_empty())
-        {
-            return Ok(true);
-        }
-        super::update(world);
-        Ok(false)
-    })
+/// Wait for save and preview jobs without advancing the simulation clock.
+fn finish_menu(app: &mut App) {
+    app.wait(
+        180,
+        "save menu worker timed out",
+        |app| {
+            !app.world().contains_resource::<super::Pending>()
+                && app
+                    .world()
+                    .get_resource::<Previews>()
+                    .is_none_or(|p| p.reads.is_empty())
+        },
+        |app| super::update(app.world_mut()),
+    );
 }
 
 fn list(app: &mut App) -> Result<Mut<'_, Menu>> {
     super::update(app.world_mut());
-    finish_menu(app)?;
+    finish_menu(app);
     super::current(app.world_mut()).context("save browser disappeared")
 }
 
@@ -114,7 +96,7 @@ fn check_audio(
         AudioCommand::Named,
         NamedAudioCommand::{Sound, Voice},
     };
-    let tick = session.events().tick();
+    let tick = session.events.tick();
     let effect = |sound| Sound {
         sound,
         pan: 64,
@@ -143,13 +125,11 @@ fn check_audio(
         ),
         (voice, Some((effect_key, "RecordedVoice playback"))),
     ] {
-        session
-            .events_mut()
-            .world
-            .audio_commands
-            .push(Named(command));
-        let queued = format!("{:?}", session.events().world.audio_commands);
-        let result = await_idle("selected audio worker", || session.media_ready(resident));
+        session.events.world.audio_commands.push(Named(command));
+        let queued = format!("{:?}", session.events.world.audio_commands);
+        let result = crate::test_support::until(180, 10, "selected audio worker timed out", || {
+            Ok(session.media_ready(resident)?.then_some(()))
+        });
         if let Some((key, role)) = expected_error {
             let error = result.expect_err("wrong playback role was accepted");
             let diagnostic = format!("{error:#}");
@@ -161,9 +141,9 @@ fn check_audio(
             result?;
         }
         observe!(
-            session.events().tick() => tick, format!("{:?}", session.events().world.audio_commands) => queued,
+            session.events.tick() => tick, format!("{:?}", session.events.world.audio_commands) => queued,
         );
-        session.events_mut().world.audio_commands.pop();
+        session.events.world.audio_commands.pop();
     }
     Ok(())
 }
@@ -179,10 +159,7 @@ scenarios! {
         } => [menu.slots.is_none(), !menu.busy];
         {
             std::fs::remove_file(blocked)?;
-            menu.step(resonance_game::field::FieldInput {
-                pressed_buttons: [resonance_events::input::Button::Accept].into(),
-                ..default()
-            });
+            menu.step(resonance_game::field::tap(resonance_events::input::Button::Accept));
         } => [menu.busy, menu.ui.get("menu::slots_state::answer", -1) => -1];
         { let menu = list(&mut app)?; } => [menu.slots.as_ref().unwrap().is_empty()];
     }
@@ -194,7 +171,7 @@ scenarios! {
             use resonance_events::{SavedAssetCell, SavedProgress};
             use symphonia_script::{Width::*, authored::{AssetReference, ScriptValue}};
             let sounds = i.base.catalogue::<sound::Definition>()?;
-            let effect = sounds.values().find(|s| matches!(s, sound::Definition::Effect { .. })).context("effect")?;
+            let effect = sounds.values().find(|s| s.is_effect()).context("effect")?;
             let voice = sounds.values().find(|s| matches!(s, sound::Definition::Voice { .. })).context("voice")?;
             let music = first::<music::Definition>(&i.base)?;
             let movie = first::<movie::Definition>(&i.base)?;
@@ -208,7 +185,7 @@ scenarios! {
             let cinematic_key = publish(root, "world/cinematics/zz-save-worker", &cinematic)?;
             let open = || Library::open(&i.root, &[Mod {name: "save-worker".into(), root: root.into()}]);
             let before = open()?;
-            let files = metadata(&before)?;
+            let files = Arc::new(loading::records(&before, default())?);
             let mut checkpoint = crate::test_support::field_checkpoint(&files)?;
 
             // A removed mod can leave history after the last copy of its item was used.
@@ -232,23 +209,21 @@ scenarios! {
                 offset, width, asset: AssetReference { family: family.into(), key: key.into() },
             }).collect();
             progress.script_state.insert("worker/film".into(), ScriptValue::Asset(progress.script_assets[3].asset.clone()));
-            let mut session = new_game::Session::capture_start(
-                &before, Some(checkpoint), None, &mut default(), default(), || false,
-            )?;
+            let mut session = new_game::Session::start(&before, Some(&checkpoint))?;
             let saved = SceneCheckpoint::Field(session.field().checkpoint()?);
             session.field_mut().menu = Some(Menu::new(Page::Slots(Mode::Save), Some(saved), true));
             let saves = tempfile::tempdir()?;
             let store = Store::new(saves.path());
             let mut app = app(&i.root, store.clone());
-            *app.world().resource::<loading::Resident>().files.write().unwrap() = Some(files);
+            app.read_resource::<loading::Resident>().files.install(files);
             app.insert_resource(session);
             super::update(app.world_mut());
-            finish_menu(&mut app)?;
+            finish_menu(&mut app);
             super::start(app.world_mut(), Command::Save(0))?;
             // Completion must not reach a replacement browser.
             replace_menu(&mut app, Page::Main);
-            finish_menu(&mut app)?;
-            let main = app.world().resource::<new_game::Session>().menu().unwrap();
+            finish_menu(&mut app);
+            let main = app.read_resource::<new_game::Session>().menu().unwrap();
             let wire = store.read(&super::slot_id(0)?)?;
             let save = resonance_formats::save::decode::<SceneCheckpoint>(&wire)?;
         } => [
@@ -290,17 +265,17 @@ scenarios! {
         {
             for (offset, width, family, key) in cells {
                 let width = match width { 1 => S8, 2 => S16, _ => S32 };
-                let value = loaded.events().memory().read_value(offset, width)?;
+                let value = loaded.events.memory().read_value(offset, width)?;
                 let asset = value.asset_ref().context("field entry erased a packed resource")?;
                 observe!(asset.family => family, asset.key => key);
             }
-            check_audio(&mut loaded, app.world().resource(), &effect_key, &voice_key, shifted_effect)?;
+            check_audio(&mut loaded, app.read_resource(), &effect_key, &voice_key, shifted_effect)?;
         } => [!loaded.files().contains_key(&movie.file)];
         {
             std::fs::remove_file(root.join(movie_key.entry_path()))?;
             refresh_metadata(&app, &open()?)?;
             super::start(app.world_mut(), Command::ReadSlots)?;
-            finish_menu(&mut app)?;
+            finish_menu(&mut app);
             let menu = super::current(app.world_mut()).unwrap();
         } => [matches!(menu.save_slot(0).unwrap(), Slot::Saved { .. })];
         {
@@ -309,7 +284,7 @@ scenarios! {
         } => [progress.script_assets.len() => 4, !progress.script_state.contains_key("worker/film")];
         {
             let mut restored: SavedProgress = serde_json::from_slice(&serde_json::to_vec(&progress)?)?;
-            let returned = resonance_content::session::SessionData::load(metadata(&after)?.as_ref())?;
+            let returned = resonance_content::session::SessionData::load(&loading::records(&after, default())?)?;
             restored.recover(&returned)?;
         } => [
             restored.script_assets.len() => 5,
@@ -317,7 +292,7 @@ scenarios! {
         ];
         {
             // A real zero write to an unavailable movie must defeat later restoration.
-            loaded.events_mut().set_global(0x344 / 4, 0)?;
+            loaded.events.set_global(0x344 / 4, 0)?;
             let mut cleared = loaded.field().checkpoint()?.progress;
             cleared.recover(&returned)?;
         } => [cleared.script_assets.len() => 4, cleared.script_state.contains_key("worker/film")];

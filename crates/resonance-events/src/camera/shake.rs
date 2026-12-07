@@ -66,25 +66,21 @@ mod tests {
 
     #[test]
     fn shake_holds_then_decays_and_stops_consuming_randomness() {
-        let mut shake = Shake::new(12., 3, 2);
         let mut random = 1;
-        for envelope in [12., 12., 12., 8., 4.] {
+        for (mut shake, envelope) in [
+            (Shake::new(12., 3, 2), &[12., 12., 12., 8., 4.][..]),
+            (Shake::new(10., 0, 1), &[10.][..]),
+        ] {
+            for &limit in envelope {
+                let before = random;
+                shake.step(&mut random);
+                assert_ne!(random, before);
+                assert!(shake.offset.into_iter().all(|v| v.abs() <= limit * 0.5));
+            }
             let before = random;
             shake.step(&mut random);
-            assert_ne!(random, before);
-            assert!(shake.offset.into_iter().all(|v| v.abs() <= envelope * 0.5));
+            resonance_content::observe!(shake.offset => [0.; 2], random => before);
         }
-        let before = random;
-        shake.step(&mut random);
-        assert_eq!(shake.offset, [0.; 2]);
-        assert_eq!(random, before);
-
-        let mut shake = Shake::new(10., 0, 1);
-        shake.step(&mut random);
-        let before = random;
-        shake.step(&mut random);
-        assert_eq!(shake.offset, [0.; 2]);
-        assert_eq!(random, before);
         let mut shake = Shake::new(10., 0, 0);
         for _ in 0..20 {
             let before = random;

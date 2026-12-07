@@ -32,7 +32,7 @@ pub(super) fn begin(world: &mut World) {
     let session = world.resource::<super::Session>();
     if !session.is_field()
         || !session
-            .events()
+            .events
             .world
             .world_transition
             .as_ref()
@@ -56,7 +56,7 @@ pub(super) fn begin(world: &mut World) {
         .get_resource::<Fade>()
         .filter(|fade| matches!(&fade.destination, Place::Field(field) if Some(field) == session.field_key()))
         .map_or(0., |fade| fade.opacity(tick));
-    let source = &session.events().world;
+    let source = &session.events.world;
     let phase = if source.brightness() == 0.
         || from == 1.
         || !world
@@ -117,7 +117,7 @@ pub(crate) fn update(
             } else {
                 !arrived
                     && (fade.destination != Place::World
-                        || session.events().world.world_transition.is_none())
+                        || session.events.world.world_transition.is_none())
             }
         })
         || world.contains_resource::<crate::battle::Owner>()

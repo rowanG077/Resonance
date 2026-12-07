@@ -2,13 +2,31 @@
 //! World and actor fields declare their copy policy alongside their types.
 use crate::{GameWorld, Operation, OperationFork};
 use std::collections::BTreeMap;
+use std::sync::{Arc, atomic::AtomicBool};
 
-pub(crate) trait Fork: Sized {
+/// Copy a live scene into a disposable branch with independent operation
+/// tokens. Use one fork for every record that can share an operation.
+pub trait Fork: Sized {
     fn fork(&self, fork: &mut OperationFork) -> Self;
+}
+impl Fork for Arc<AtomicBool> {
+    fn fork(&self, fork: &mut OperationFork) -> Self {
+        fork.fork_flag(self)
+    }
 }
 impl<T: Fork> Fork for Option<T> {
     fn fork(&self, fork: &mut OperationFork) -> Self {
         self.as_ref().map(|value| value.fork(fork))
+    }
+}
+impl<T: Fork> Fork for Box<T> {
+    fn fork(&self, fork: &mut OperationFork) -> Self {
+        Box::new((**self).fork(fork))
+    }
+}
+impl<T: Fork, const N: usize> Fork for [T; N] {
+    fn fork(&self, fork: &mut OperationFork) -> Self {
+        self.each_ref().map(|value| value.fork(fork))
     }
 }
 impl<T: Fork> Fork for Vec<T> {
@@ -66,7 +84,7 @@ impl Fork for crate::VoicePlayback {
     fn fork(&self, fork: &mut OperationFork) -> Self {
         Self {
             resource: self.resource.clone(),
-            completion: self.completion.as_ref().map(|done| fork.fork_flag(done)),
+            completion: self.completion.fork(fork),
             end_tick: self.end_tick,
         }
     }
@@ -76,18 +94,6 @@ impl GameWorld {
     /// Nested scenes started by speculation inherit its private ID allocator.
     pub fn inherit_prediction_allocator(&mut self, source: &Self) {
         self.operations.inherit_allocator(&source.operations);
-    }
-}
-
-impl crate::battle::Request {
-    pub fn fork_for_prediction(&self, fork: &mut OperationFork) -> Self {
-        self.fork(fork)
-    }
-}
-
-impl crate::menu::Request {
-    pub fn fork_for_prediction(&self, fork: &mut OperationFork) -> Self {
-        self.fork(fork)
     }
 }
 
@@ -114,7 +120,7 @@ mod tests {
         world.insert_actor(1, actor);
         world.resource_requests.push(crate::ResourceRequest {
             selection: resonance_content::field::document::ResourceSelection::NativeAnimation(1),
-            action: crate::ResourceAction::Load { handle: 2 },
+            handle: Some(2),
             operation: operation.clone(),
         });
         let mut fork = OperationFork::default();

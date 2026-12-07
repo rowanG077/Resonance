@@ -1,4 +1,6 @@
 //! Popup notices and saved portraits for the file browser.
+#[cfg(test)]
+use super::test_support::Fixture;
 use super::*;
 use resonance_game::menu::{MAX_SLOT_PAGE, Slot};
 #[cfg(test)]
@@ -8,7 +10,11 @@ use std::sync::Arc;
 
 impl<'b> Canvas<'_, 'b> {
     pub(super) fn save_slot(&self, row: i32) -> Result<&'b Slot> {
-        self.menu()?.save_slot(row).map_err(anyhow::Error::msg)
+        self.text
+            .owner
+            .menu()?
+            .save_slot(row)
+            .map_err(anyhow::Error::msg)
     }
 }
 
@@ -45,19 +51,22 @@ fn screenshot_budget_counts_only_distinct_drawn_rows() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+impl Fixture {
+    fn browser(&self, mode: Mode) -> Result<Menu> {
+        let mut menu = Menu::new(Page::Slots(mode), None, mode == Mode::Save);
+        menu.install_scripts(self.scripts())?;
+        menu.prime_page()?;
+        menu.take_command();
+        Ok(menu)
+    }
+}
+
 #[test]
 #[ignore = "requires cooked menu captions and window artwork"]
 fn closing_confirmation_keeps_its_file_number_and_hides_the_cursor_during_writes() -> Result<()> {
-    use super::test_support::Fixture;
     let mut fixture = Fixture::load()?;
-    fixture
-        .art
-        .labels
-        .insert("confirm_overwrite".into(), "Overwrite %d?".into());
-    let mut menu = Menu::new(Page::Slots(Mode::Save), None, true);
-    menu.install_scripts(fixture.scripts.clone())?;
-    menu.prime_page()?;
-    menu.take_command();
+    let mut menu = fixture.browser(Mode::Save)?;
     menu.slots = Some(Default::default());
     menu.finish(None);
     // The cursor is back on 001 while the old prompt for 009 is fading.
@@ -65,26 +74,26 @@ fn closing_confirmation_keeps_its_file_number_and_hides_the_cursor_during_writes
     menu.ui.set("menu::popup_state::row", 8);
     menu.ui.set("menu::popup_state::yes", 0);
     menu.ui.set("menu::popup_state::opacity", 223);
-    let popup = |fixture: &Fixture, menu: &Menu| -> Result<_> {
+    let mut popup = |caption: &str, menu: &Menu| -> Result<_> {
+        fixture
+            .art
+            .labels
+            .insert("confirm_overwrite".into(), caption.into());
         let mut batches = fixture.paint(menu)?.batches;
         batches.retain(|(plane, _, _), _| *plane >= 2);
         Ok(batches)
     };
-    let mut visible = popup(&fixture, &menu)?;
-    assert!(visible.keys().any(|(_, role, _)| *role == DrawRole::Cursor));
+    let mut visible = popup("Overwrite %d?", &menu)?;
+    assert!(test_support::cursor(&visible, None).is_some());
     visible.retain(|(_, role, _), _| *role != DrawRole::Cursor);
     menu.busy = true;
-    assert!(visible == popup(&fixture, &menu)?);
-    fixture
-        .art
-        .labels
-        .insert("confirm_overwrite".into(), "Overwrite 009?".into());
-    assert!(visible == popup(&fixture, &menu)?);
-    fixture
-        .art
-        .labels
-        .insert("confirm_overwrite".into(), "Overwrite 001?".into());
-    assert!(visible != popup(&fixture, &menu)?);
+    for (caption, matches) in [
+        ("Overwrite %d?", true),
+        ("Overwrite 009?", true),
+        ("Overwrite 001?", false),
+    ] {
+        assert_eq!(visible == popup(caption, &menu)?, matches, "{caption}");
+    }
     Ok(())
 }
 
@@ -92,11 +101,8 @@ fn closing_confirmation_keeps_its_file_number_and_hides_the_cursor_during_writes
 #[ignore = "requires cooked menus to draw the title's Load screen"]
 fn title_load_repaints_restored_directory_and_saved_vitals_without_a_live_party() -> Result<()> {
     const TICKS_PER_MINUTE: u64 = 60 * 60;
-    let fixture = super::test_support::Fixture::load()?;
-    let mut menu = Menu::new(Page::Slots(Mode::Load), None, false);
-    menu.install_scripts(fixture.scripts.clone())?;
-    menu.prime_page()?;
-    menu.take_command();
+    let fixture = Fixture::load()?;
+    let mut menu = fixture.browser(Mode::Load)?;
     let paint = |menu: &Menu| -> Result<_> {
         let mut draw = fixture.drawing(0);
         draw.preferences = menu.preferences();
@@ -106,71 +112,60 @@ fn title_load_repaints_restored_directory_and_saved_vitals_without_a_live_party(
 
     // Both the pending read and a failed listing have no directory to inspect.
     assert!(menu.slots.is_none());
-    let has_cursor =
-        |batches: &DrawBatches| batches.keys().any(|(_, role, _)| *role == DrawRole::Cursor);
-    assert!(!has_cursor(&paint(&menu)?));
+    assert!(test_support::cursor(&paint(&menu)?, None).is_none());
     menu.finish(None);
-    assert!(has_cursor(&paint(&menu)?));
+    assert!(test_support::cursor(&paint(&menu)?, None).is_some());
 
     let index = 1_000;
     menu.ui.retain("menu::slots_state::row", index as i32);
     let mut slots = SlotDirectory::default();
-    let mut selected = fixture.saved_slot((10_000 * 60 + 1) * TICKS_PER_MINUTE);
-    slots.insert(index, selected.clone());
+    let initial_time = (10_000 * 60 + 1) * TICKS_PER_MINUTE;
+    slots.insert(
+        index,
+        crate::menu_fixture::saved_slot(&fixture.party, initial_time, ["Iselia", "The Chosen"]),
+    );
     // Both the unselected row and the selected preview must tolerate mod glyphs.
-    let mut previous = fixture.saved_slot(0);
-    if let Slot::Saved {
-        location, synopsis, ..
-    } = &mut previous
-    {
-        *location = "Moon 🌙".into();
-        *synopsis = "Nightfall 🌙".into();
-    }
-    slots.insert(index - 1, previous);
+    slots.insert(
+        index - 1,
+        crate::menu_fixture::saved_slot(&fixture.party, 0, ["Moon 🌙", "Nightfall 🌙"]),
+    );
     menu.slots = Some(slots.into());
-    let change_hp = |slot: &mut Slot| {
-        let Slot::Saved { party, .. } = slot else {
-            unreachable!()
-        };
-        let first = party.member_index(&party.formation[0]).unwrap();
-        Arc::make_mut(party).members[first].hp ^= 1;
-    };
     let restored = paint(&menu)?;
     menu.ui.retain("menu::slots_state::first", index as i32 - 5);
     assert!(restored == paint(&menu)?);
-    let mut repaint = |slot: &Slot| {
-        Arc::make_mut(menu.slots.as_mut().unwrap()).insert(index, slot.clone());
+    // Change one field at a time to see whether it contributes to the preview.
+    let mut repaint = |damaged: bool, synopsis, image: bool| {
+        let mut saved = crate::menu_fixture::saved_slot(
+            &fixture.party,
+            initial_time + TICKS_PER_MINUTE,
+            ["Iselia", synopsis],
+        );
+        let Slot::Saved {
+            party, screenshot, ..
+        } = &mut saved
+        else {
+            unreachable!()
+        };
+        if damaged {
+            let first = party.member_index(&party.formation[0]).unwrap();
+            Arc::make_mut(party).members[first].hp ^= 1;
+        }
+        *screenshot = image.then(|| Arc::from([1]));
+        Arc::make_mut(menu.slots.as_mut().unwrap()).insert(index, saved);
         paint(&menu)
     };
-    let Slot::Saved { played_ticks, .. } = &mut selected else {
-        unreachable!()
-    };
-    *played_ticks += TICKS_PER_MINUTE;
-    let later = repaint(&selected)?;
+    let later = repaint(false, "The Chosen", false)?;
     assert!(restored != later);
-    change_hp(&mut selected);
-    let updated = repaint(&selected)?;
+    let updated = repaint(true, "The Chosen", false)?;
     assert!(later != updated);
-    let Slot::Saved { synopsis, .. } = &mut selected else {
-        unreachable!()
-    };
-    *synopsis = "The Journey Begins".into();
-    assert!(updated != repaint(&selected)?);
+    let title = "The Journey Begins";
+    assert!(updated != repaint(true, title, false)?);
 
-    let Slot::Saved { screenshot, .. } = &mut selected else {
-        unreachable!()
-    };
-    *screenshot = Some(Arc::from([1]));
-    let has_screenshot = |batches: &DrawBatches| {
-        batches
-            .keys()
-            .any(|(_, _, key)| *key == MaterialKey::Screenshot(index))
-    };
-    let with_image = repaint(&selected)?;
+    let has_screenshot = |batches: &DrawBatches| test_support::uses(batches, Screenshot(index));
+    let with_image = repaint(true, title, true)?;
     assert!(has_screenshot(&with_image));
-    change_hp(&mut selected);
     assert!(
-        with_image != repaint(&selected)?,
+        with_image != repaint(false, title, true)?,
         "a screenshot must leave HP visible"
     );
     menu.ui.retain("menu::slots_state::row", index as i32 - 1);

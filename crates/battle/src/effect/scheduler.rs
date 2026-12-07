@@ -1,12 +1,9 @@
 use super::*;
-use crate::particle::Particle;
+use crate::particle::{Particle, size_motion};
 use resonance_content::battle_effect::*;
+use resonance_content::requirements;
+use std::convert::identity;
 
-#[derive(Debug, Clone, Default)]
-pub struct EffectDefinition {
-    pub events: Arc<Vec<ScheduledEvent>>,
-    pub particles: BTreeMap<u8, Arc<crate::ParticleDefinition>>,
-}
 /// A muted sound takes no place in the order or duration of its timeline.
 pub(super) fn muted(operation: &EffectOperation, bound: impl FnOnce(u16) -> bool) -> bool {
     matches!(operation, EffectOperation::Sound { id, .. } if !bound(*id))
@@ -37,7 +34,7 @@ impl EffectDefinition {
         let mut previous = 0;
         let mut draws = 0_u32;
         let mut spawned = Vec::new();
-        for event in self.events.iter() {
+        for event in self.events() {
             if muted(&event.operation, bound) {
                 continue;
             }
@@ -99,7 +96,7 @@ impl Spawn<'_> {
         &self,
         earlier: &[Spawn<'_>],
         draws: &mut u32,
-        blend: Option<u8>,
+        blend: Option<ParticleBlend>,
         palette: Option<u8>,
         models: &mut impl FnMut(u8) -> Option<&'a crate::PreparedEffectModel>,
     ) -> Result<()> {
@@ -109,9 +106,9 @@ impl Spawn<'_> {
         ensure!(
             has_size_motion(&data.state.geometry)
                 || !birth
-                    .sums
+                    .size
                     .iter()
-                    .any(|sum| matches!(sum.field, BirthField::Size(_))),
+                    .any(|slot| matches!(slot, Some(Parameter::Sum(_)))),
             "summed particle size requires size geometry"
         );
         ensure!(
@@ -151,28 +148,23 @@ impl Spawn<'_> {
                 "model attachment requires an earlier model birth"
             );
         }
-        ensure!(
-            birth.effect_group.is_none() || data.state.effect_group.is_some(),
-            "effect group has no prepared binding"
+        requirements!("effect group has no prepared binding" =>
+            birth.effect_group.is_none() || data.state.effect_group.is_some()
         );
         *draws = draws
             .checked_add(birth.random_draws)
             .context("too many particle random draws")?;
-        ensure!(
-            birth
-                .draw_references()
-                .all(|draw| draw >= 0 && draw < i64::from(*draws)),
-            "unbound particle random draw"
-        );
-        ensure!(blend.is_none_or(|v| v <= 1), "invalid particle blend");
-        ensure!(
-            definition.model.is_none()
-                || (blend.is_none()
-                    && palette.is_none()
-                    && birth.palette.is_none()
-                    && birth.alpha_palette.is_none()),
-            "model appearance override is unsupported"
-        );
+        requirements! {
+            "unbound particle random draw" =>
+                birth.draw_references().all(|draw| draw >= 0 && draw < i64::from(*draws));
+            "invalid particle blend" => blend != Some(ParticleBlend::Subtractive);
+            "model appearance override is unsupported" =>
+                definition.model.is_none()
+                    || (blend.is_none()
+                        && palette.is_none()
+                        && birth.palette.is_none()
+                        && birth.alpha_palette.is_none());
+        }
 
         validate_geometry(&data.state.geometry, birth)?;
         if let Some(animation) = birth.animation {
@@ -186,9 +178,8 @@ impl Spawn<'_> {
                 && animation.repeat
                 && binding.attachment.is_none()
                 && animation.rate == 0.;
-            ensure!(
-                binding.program_animation || held_default,
-                "unbound program-owned model animation"
+            requirements!("unbound program-owned model animation" =>
+                binding.program_animation || held_default
             );
         }
         if let Some(choice) = birth.model {
@@ -201,9 +192,8 @@ impl Spawn<'_> {
                     models(slot).with_context(|| format!("unprepared effect model {slot}"))?;
                 }
                 if let Some(animation) = birth.animation {
-                    ensure!(
-                        animation.model == slot,
-                        "model animation selects a different model"
+                    requirements!("model animation selects a different model" =>
+                        animation.model == slot
                     );
                     models(slot)
                         .context("unprepared animated model")?
@@ -228,53 +218,31 @@ fn validate_geometry(geometry: &ParticleGeometry, birth: &ParticleBirth) -> Resu
     let ribbon = matches!(geometry, Ribbon { .. });
     let trail = matches!(geometry, BillboardTrail { .. });
     let sized = has_size_motion(geometry);
-    ensure!(
-        matches!(geometry, Quad { .. })
-            || (birth
-                .vertices
-                .iter()
-                .chain(&birth.vertex_velocity)
-                .flatten()
-                .all(Option::is_none)
-                && !birth.sums.iter().any(|sum| matches!(
-                    sum.field,
-                    BirthField::QuadVertex { .. } | BirthField::QuadVertexVelocity { .. }
-                ))),
-        "vertex edits require a quad"
-    );
-    ensure!(
-        !birth.ribbon_depth || ribbon,
-        "depth modifier requires a ribbon"
-    );
-    ensure!(
-        segmented || birth.segment_offset.iter().all(Option::is_none),
-        "particle has no segmented displacement"
-    );
-    ensure!(
-        sized
-            || trail
-            || (ribbon && birth.size[2].is_none())
-            || birth.size.iter().all(Option::is_none),
-        "particle has no size settings"
-    );
+    requirements! {
+        "vertex edits require a quad" =>
+            matches!(geometry, Quad { .. })
+            || birth.vertices.iter().chain(&birth.vertex_velocity).flatten().all(Option::is_none);
+        "depth modifier requires a ribbon" => !birth.ribbon_depth || ribbon;
+        "particle has no segmented displacement" =>
+            segmented || birth.segment_offset.iter().all(Option::is_none);
+        "particle has no size settings" =>
+            sized
+                || trail
+                || (ribbon && birth.size[2].is_none())
+                || birth.size.iter().all(Option::is_none);
+    }
     // A billboard trail only integrates radius, encoded by the third velocity.
-    ensure!(
-        sized
-            || (birth.size_velocity[..2]
-                .iter()
-                .chain(&birth.size_acceleration)
-                .all(Option::is_none)
-                && (trail || birth.size_velocity[2].is_none())),
-        "particle has no size motion settings"
-    );
-    ensure!(
-        segmented || birth.segment_angle_step.is_none(),
-        "particle has no segment angle"
-    );
-    ensure!(
-        ribbon || birth.phase.is_none(),
-        "particle has no ribbon phase"
-    );
+    requirements! {
+        "particle has no size motion settings" =>
+            sized
+                || (birth.size_velocity[..2]
+                    .iter()
+                    .chain(&birth.size_acceleration)
+                    .all(Option::is_none)
+                    && (trail || birth.size_velocity[2].is_none()));
+        "particle has no segment angle" => segmented || birth.segment_angle_step.is_none();
+        "particle has no ribbon phase" => ribbon || birth.phase.is_none();
+    }
     Ok(())
 }
 
@@ -287,9 +255,8 @@ fn validate_motion<'a>(
     let source = earlier.get(spawn);
     if let Some(animation) = motion.animation {
         animation.validate()?;
-        ensure!(
-            source.and_then(Spawn::animated_slot) == Some(animation.model),
-            "delayed animation requires the selected program-owned model"
+        requirements!("delayed animation requires the selected program-owned model" =>
+            source.and_then(Spawn::animated_slot) == Some(animation.model)
         );
         models(animation.model)
             .context("unprepared animated model")?
@@ -298,19 +265,17 @@ fn validate_motion<'a>(
     let definition = source
         .context("motion edit has no earlier birth")?
         .definition;
-    ensure!(
-        motion.local_jerk.is_none() || definition.integrates_jerk(),
-        "particle motion does not integrate jerk"
+    requirements!("particle motion does not integrate jerk" =>
+        motion.local_jerk.is_none() || definition.integrates_jerk()
     );
     let sizes = [
         &motion.size,
         &motion.size_velocity,
         &motion.size_acceleration,
     ];
-    ensure!(
+    requirements!("size edit requires size geometry" =>
         has_size_motion(&definition.data.state.geometry)
-            || sizes.into_iter().flatten().all(Option::is_none),
-        "size edit requires size geometry"
+            || sizes.into_iter().flatten().all(Option::is_none)
     );
     let components = [
         &motion.offset,
@@ -326,19 +291,13 @@ fn validate_motion<'a>(
         motion.angles_add,
         motion.angular_velocity_add,
     ];
-    ensure!(
-        components
-            .into_iter()
-            .chain(sizes)
-            .flatten()
-            .flatten()
-            .all(|value| value.is_finite())
-            && vectors.into_iter().flatten().flatten().all(f32::is_finite)
-            && motion.forward_motion.is_none_or(|forward| {
-                forward.velocity.is_none_or(f32::is_finite)
-                    && forward.acceleration.is_none_or(f32::is_finite)
-            }),
-        "nonfinite particle motion edit"
+    requirements!("nonfinite particle motion edit" =>
+        components.into_iter().chain(sizes).flatten().flatten().all(|value| value.is_finite()),
+        vectors.into_iter().flatten().flatten().all(f32::is_finite),
+        motion.forward_motion.is_none_or(|forward| {
+            forward.velocity.is_none_or(f32::is_finite)
+                && forward.acceleration.is_none_or(f32::is_finite)
+        })
     );
     Ok(())
 }
@@ -352,10 +311,11 @@ impl Active {
         cues: &mut Vec<Cue>,
         initialize: Option<&EffectRequest>,
     ) -> Result<bool> {
+        use EffectOperation::*;
         let anchor = initialize
             .and_then(|request| Some((request.follow?.particle_position(frame)?, request.origin)));
-        let events = self.definition.events.clone();
-        while let Some(event) = events.get(self.next) {
+        let program = self.definition.clone();
+        while let Some(event) = program.events().get(self.next) {
             // Muted cues are omitted without extending the emitter's lifetime.
             if muted(&event.operation, |id| {
                 effects.banks[&self.request.appearance.resource]
@@ -370,49 +330,44 @@ impl Active {
                 return Ok(true);
             }
             self.next += 1;
-            match &event.operation {
-                EffectOperation::Unsupported { reason } => anyhow::bail!("{reason}"),
-                EffectOperation::Notice { text } => {
-                    cues.push(Cue::effect_notice(self.request.owner, text, 90))
-                }
-                EffectOperation::Shake {
+            match event.operation {
+                Unsupported { ref reason } => anyhow::bail!("{reason}"),
+                Notice { ref text } => cues.push(Cue::effect_notice(self.request.owner, text, 90)),
+                Shake {
                     duration,
                     amplitude,
                 } => cues.push(Cue::Shake {
-                    duration: *duration,
-                    amplitude: *amplitude,
+                    duration,
+                    amplitude,
                 }),
-                EffectOperation::StageTint { color, duration } => {
-                    cues.push(Cue::StageTint(crate::StageTint {
-                        color: *color,
-                        duration: *duration,
-                    }));
+                StageTint { color, duration } => {
+                    cues.push(Cue::StageTint(crate::StageTint { color, duration }));
                 }
-                EffectOperation::Sound { id, priority } => {
-                    if let Some(sound) = effects.banks[&self.request.appearance.resource].sound(*id)
-                    {
-                        cues.push(Cue::sound(
-                            self.request.owner,
-                            sound,
-                            self.request.origin,
-                            *priority,
-                        ));
+                Sound { id, priority } => {
+                    let EffectRequest {
+                        owner,
+                        origin,
+                        appearance,
+                        ..
+                    } = self.request;
+                    if let Some(sound) = effects.banks[&appearance.resource].sound(id) {
+                        cues.push(Cue::sound(owner, sound, origin, priority));
                     }
                 }
-                EffectOperation::SetMotion { spawn, motion } => {
-                    if let Some(handle) = self.spawned[*spawn]
+                SetMotion { spawn, ref motion } => {
+                    if let Some(handle) = self.spawned[spawn]
                         && let Some(particle) = effects.particles.get_mut(&handle)
                     {
                         apply_motion(particle, motion)?;
                     }
                 }
-                EffectOperation::Spawn {
+                Spawn {
                     particle,
                     blend,
                     palette,
-                    birth,
+                    ref birth,
                 } => {
-                    let birth = self.spawn(effects, frame, *particle, *blend, *palette, birth)?;
+                    let birth = self.spawn(effects, frame, particle, blend, palette, birth)?;
                     let handle = birth.map(|mut particle| {
                         // Only initialized followers adopt the live pose immediately.
                         // Dormant model orientation keeps the emission point.
@@ -441,7 +396,7 @@ impl Active {
         effects: &mut Effects,
         frame: &BattleFrame,
         particle: u8,
-        blend: Option<u8>,
+        blend: Option<ParticleBlend>,
         palette: Option<u8>,
         birth: &ParticleBirth,
     ) -> Result<Option<Particle>> {
@@ -484,20 +439,16 @@ impl Active {
         if let Some(recorded) = &recorded {
             self.samples[first_draw..].copy_from_slice(&recorded.samples);
         }
-        // Preserve timeline indices and random draws for invisible equipment.
-        if let Some(binding) = definition.model
-            && birth.model.is_none()
-            && effects.banks[&self.request.appearance.resource]
-                .model(self.request.owner, binding.slot)
-                .is_none()
-        {
-            return Ok(None);
-        }
+        // Missing equipment still consumes its timeline index and random draws.
         let request = EffectRequest {
             origin,
             ..self.request
         };
-        let mut particle = effects.prepare_particle(definition.clone(), &request)?;
+        let Some(mut particle) =
+            effects.prepare_particle(definition.clone(), &request, birth.model.is_some())?
+        else {
+            return Ok(None);
+        };
         #[cfg(feature = "test-support")]
         if let Some(recorded) = recorded
             && let Some(ordinal) = recorded.model_ordinal
@@ -534,8 +485,7 @@ impl Active {
         if let Some(choice) = birth.model {
             let slot = samples.sample(choice) as u8;
             let binding = definition.model.context("particle has no model binding")?;
-            let bank = &effects.banks[&particle.frame.resource];
-            let model = |slot| bank.model(particle.frame.owner, slot);
+            let model = |slot| effects.model(particle.frame.resource, particle.frame.owner, slot);
             let mut selected = model(slot).context("unprepared particle model")?.clone();
             if let Some(animation) = birth.animation {
                 selected.play(animation)?;
@@ -557,7 +507,7 @@ impl Active {
         let state = &mut particle.frame.state;
         crate::particle::apply_scale(state, self.request.scale)?;
         let tint = self.request.tint;
-        if tint.enabled && particle.element_tint {
+        if tint.enabled && (definition.data.element_tint || birth.element_tint) {
             state.palettes[0] = tint.palette;
             state.colors[1][..3].copy_from_slice(&tint.rgb.map(i16::from));
         }
@@ -610,29 +560,9 @@ fn apply_motion(particle: &mut Particle, motion: &MotionChange) -> Result<()> {
     Ok(())
 }
 
-/// The same dimensions accept birth settings, sums and later motion edits.
-fn size_motion(geometry: &mut ParticleGeometry) -> Option<[&mut [f32; 3]; 3]> {
-    match geometry {
-        ParticleGeometry::Size {
-            value,
-            velocity,
-            acceleration,
-        }
-        | ParticleGeometry::Spiral {
-            value,
-            velocity,
-            acceleration,
-            ..
-        } => Some([value, velocity, acceleration]),
-        _ => None,
-    }
-}
-
 fn add(output: &mut [f32; 3], delta: Option<[f32; 3]>) {
     if let Some(delta) = delta {
-        for (current, value) in output.iter_mut().zip(delta) {
-            *current += value;
-        }
+        crate::particle::add(output, delta);
     }
 }
 
@@ -676,9 +606,9 @@ impl BirthSamples<'_> {
         crate::geometry::polar_point(angles, radius)
     }
 
-    fn scalar(&mut self, output: &mut f32, range: Option<ValueRange>) {
+    fn scalar<T>(&mut self, output: &mut T, range: Option<ValueRange>, convert: impl Fn(f32) -> T) {
         if let Some(range) = range {
-            *output = self.sample(range);
+            *output = convert(self.sample(range));
         }
     }
 
@@ -689,19 +619,38 @@ impl BirthSamples<'_> {
         convert: impl Fn(f32) -> T,
     ) {
         for (out, range) in output.iter_mut().zip(values) {
-            if let Some(range) = range {
-                *out = convert(self.sample(*range));
-            }
+            self.scalar(out, *range, &convert);
         }
     }
 
     fn floats<const N: usize>(&mut self, output: &mut [f32; N], values: &[Option<ValueRange>; N]) {
-        self.write(output, values, std::convert::identity);
+        self.write(output, values, identity);
+    }
+
+    fn channels<T>(
+        &mut self,
+        output: &mut [T],
+        values: &[Option<Parameter>],
+        convert: impl Fn(f32) -> T,
+    ) {
+        for (target, value) in output.iter_mut().zip(values) {
+            if let Some(value) = value {
+                // Shared draws are sampled in authored addition order. Independent
+                // sums never advance the generator during this traversal.
+                let result = value
+                    .terms()
+                    .iter()
+                    .map(|&term| self.sample(term))
+                    .reduce(|a, b| a + b)
+                    .expect("validated particle channel");
+                *target = convert(result);
+            }
+        }
     }
 
     fn geometry(&mut self, geometry: &mut ParticleGeometry, birth: &ParticleBirth) {
         if let Some([value, velocity, acceleration]) = size_motion(geometry) {
-            self.floats(value, &birth.size);
+            self.channels(value, &birth.size, identity);
             self.floats(velocity, &birth.size_velocity);
             self.floats(acceleration, &birth.size_acceleration);
         }
@@ -713,15 +662,15 @@ impl BirthSamples<'_> {
                 segment_angle_step,
                 ..
             } => {
-                self.floats(size, &[birth.size[0], birth.size[1]]);
-                self.scalar(radius, birth.size[2]);
-                self.scalar(radius_velocity, birth.size_velocity[2]);
-                self.scalar(segment_angle_step, birth.segment_angle_step);
+                self.channels(size, &birth.size[..2], identity);
+                self.channels(std::slice::from_mut(radius), &birth.size[2..], identity);
+                self.scalar(radius_velocity, birth.size_velocity[2], identity);
+                self.scalar(segment_angle_step, birth.segment_angle_step, identity);
             }
             ParticleGeometry::Spiral {
                 segment_angle_step, ..
             } => {
-                self.scalar(segment_angle_step, birth.segment_angle_step);
+                self.scalar(segment_angle_step, birth.segment_angle_step, identity);
             }
             ParticleGeometry::Ribbon {
                 length,
@@ -729,18 +678,16 @@ impl BirthSamples<'_> {
                 phase,
                 ..
             } => {
-                self.scalar(length, birth.size[0]);
-                self.scalar(width, birth.size[1]);
-                if let Some(range) = birth.phase {
-                    *phase = byte(self.sample(range));
-                }
+                self.channels(std::slice::from_mut(length), &birth.size[0..], identity);
+                self.channels(std::slice::from_mut(width), &birth.size[1..], identity);
+                self.scalar(phase, birth.phase, byte);
             }
             ParticleGeometry::Quad { vertices, velocity } => {
                 for (vertex, settings) in vertices.iter_mut().zip(&birth.vertices) {
-                    self.floats(vertex, settings);
+                    self.channels(vertex, settings, identity);
                 }
                 for (speed, settings) in velocity.iter_mut().zip(&birth.vertex_velocity) {
-                    self.floats(speed, settings);
+                    self.channels(speed, settings, identity);
                 }
             }
             ParticleGeometry::MotionTrail { .. } | ParticleGeometry::Size { .. } => {}
@@ -757,8 +704,8 @@ impl BirthSamples<'_> {
             state.velocity = self.polar(spread);
         }
 
-        self.floats(&mut state.offset, &birth.offset);
-        self.floats(&mut state.velocity, &birth.velocity);
+        self.channels(&mut state.offset, &birth.offset, identity);
+        self.channels(&mut state.velocity, &birth.velocity, identity);
         self.floats(&mut state.acceleration, &birth.acceleration);
         self.floats(&mut state.angles, &birth.angles);
         self.floats(&mut state.angular_velocity, &birth.angular_velocity);
@@ -770,24 +717,19 @@ impl BirthSamples<'_> {
         self.geometry(&mut state.geometry, birth);
         self.write(&mut state.colors[0], &birth.color, word);
         self.write(&mut state.colors[1], &birth.end_color, word);
-        self.write(&mut state.uv, &birth.uv, word);
+        self.channels(&mut state.uv, &birth.uv, word);
         self.write(&mut state.brighten, &birth.brighten, byte);
         self.write(&mut particle.fade, &birth.fade, byte);
-        if let Some(range) = birth.brighten_until {
-            let duration = self.sample(range).round() as u32;
-            state.brighten_until = (duration != 0).then_some(duration);
-        }
-        if let Some(range) = birth.lifetime {
-            let duration = self.sample(range).round() as u32;
-            particle.lifetime = (duration != 0).then_some(duration);
-        }
-        if let Some(range) = birth.fade_from {
-            particle.fade_from = u32::from(byte(self.sample(range)));
-        }
-        if let Some(range) = birth.geometry_count {
-            state.geometry_count = byte(self.sample(range));
-        }
-
+        let duration = |value: f32| {
+            let ticks = value.round() as u32;
+            (ticks != 0).then_some(ticks)
+        };
+        self.scalar(&mut state.brighten_until, birth.brighten_until, duration);
+        self.scalar(&mut particle.lifetime, birth.lifetime, duration);
+        self.scalar(&mut particle.fade_from, birth.fade_from, |v| {
+            u32::from(byte(v))
+        });
+        self.scalar(&mut state.geometry_count, birth.geometry_count, byte);
         self.write(
             &mut state.palettes,
             &[birth.palette, birth.alpha_palette],
@@ -796,39 +738,8 @@ impl BirthSamples<'_> {
         if let Some(group) = birth.effect_group {
             state.effect_group = Some(group);
         }
-        for sum in &birth.sums {
-            let value = sum
-                .terms
-                .iter()
-                .map(|&term| self.sample(term))
-                .reduce(|a, b| a + b)
-                .expect("validated sum");
-            match sum.field {
-                BirthField::Offset(axis) => state.offset[usize::from(axis)] = value,
-                BirthField::Velocity(axis) => state.velocity[usize::from(axis)] = value,
-                BirthField::Uv(axis) => state.uv[usize::from(axis)] = value.round() as i16,
-                BirthField::QuadVertex { corner, axis }
-                | BirthField::QuadVertexVelocity { corner, axis } => {
-                    let ParticleGeometry::Quad { vertices, velocity } = &mut state.geometry else {
-                        unreachable!("validated quad sum geometry");
-                    };
-                    let values = if matches!(sum.field, BirthField::QuadVertex { .. }) {
-                        vertices
-                    } else {
-                        velocity
-                    };
-                    values[usize::from(corner)][usize::from(axis)] = value;
-                }
-                BirthField::Size(axis) => {
-                    let [size, _, _] =
-                        size_motion(&mut state.geometry).expect("validated particle sum geometry");
-                    size[usize::from(axis)] = value;
-                }
-            }
-        }
         state.cull_back |= birth.cull_back;
         state.ribbon_depth |= birth.ribbon_depth;
-        particle.element_tint |= birth.element_tint;
     }
 }
 

@@ -35,7 +35,7 @@ fn check_scripts(index: &Index) -> Result<()> {
     let supplied = index.files.iter().filter_map(|(path, file)| {
         (script_input(path)
             && public(path)
-            && (file.layer.is_some_and(|layer| layer != 0) || file.edits().is_some()))
+            && (file.layer.is_some_and(|layer| layer != 0) || index.edits.contains_key(path)))
         .then_some(path.as_str())
     });
     for path in supplied {

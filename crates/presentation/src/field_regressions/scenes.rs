@@ -5,21 +5,21 @@ scenarios! {
 
     mana_reunion_restores_both_groups_with_empty_slots(s = MANA_START.enter(362)?) {
         { s.advance_until(|f| f.events.world.field_transition.is_some())?; } => [mission(s, 0xcc) => 11_000];
-        { s.follow_transition(&assets_root()?)?; } => [s.field.field => native_field(364)?];
+        { s.follow_transition()?; } => [s.field.field => s.namespace()?.native_key(364)?];
         {
             // Keep the intro's split-party flags, then grant the solved puzzles.
-            s.replay_to_control(&assets_root()?)?;
+            s.replay_to_control()?;
             let mut persistent = s.events.persistent_state()?;
             persistent.memory.write(0xcc, symphonia_script::Width::S32, 13_500)?;
-            let package = Scene::prepare(&assets_root()?, 366)?;
+            let library = s.namespace()?;
+            let package = crate::test_support::capture_field(library, &library.native_key(366)?, &mut Default::default())?;
             let mut reunion = Scene::enter(&package, FieldEntry {
-                persistent, available_fields: package.files.catalogue()?.clone(),
+                persistent, available_fields: package.menu.files.catalogue()?.clone(),
                 position: [-400., 2600., 913.], ..Default::default()
             })?;
             reunion.regain_control()?;
             reunion.trigger(1101, false)?;
             reunion.advance_until(|f| f.player_has_control() && mission(f, 0xcc) == 13_600)?;
-            let library = package.files.library().unwrap();
             for id in [1, 2, 3, 4, 9] {
                 assert!(reunion.party().formation.contains(&library.native_key(id)?), "missing reunited member {id}");
             }
@@ -144,13 +144,13 @@ scenarios! {
         {
             use resonance_content::overworld::World::Sylvarant;
             use resonance_events::{battle::Encounter::Formation, WorldTarget};
-            s.party_mut().formation = [1, 2, 3].into_iter().map(native).collect::<Result<_>>()?;
+            s.party_mut().formation = [1, 2, 3].into_iter().map(|id| s.namespace()?.native_key(id)).collect::<Result<_>>()?;
             s.regain_control()?;
             s.trigger(2002, false)?;
             for formation in [1, 2] {
                 s.advance_until(|f| f.events.world.battle_request.is_some())?;
                 let request = s.world().battle_request.as_ref().unwrap();
-                assert_eq!(request.setup.encounter, Formation(native(formation)?));
+                assert_eq!(request.setup.encounter, Formation(s.namespace()?.native_key(formation)?));
                 skip_battle(s)?;
             }
             s.regain_control()?;
@@ -159,14 +159,12 @@ scenarios! {
             s.trigger(1006, true)?;
             s.advance_until(|f| f.events.world.world_transition.is_some())?;
             let request = s.world().world_transition.as_ref().unwrap();
-        } => [request.target => WorldTarget::Landmark {key: native(2)?, direction: 6}];
+        } => [request.target => WorldTarget::Landmark {key: s.namespace()?.native_key(2)?, direction: 6}];
         {
-            let package = new_game::tests::capture_world(&assets_root()?)?.world;
+            let package = crate::test_support::capture_world(s.namespace()?)?.world;
             let progress = s.events.persistent_state()?;
             let formation = progress.party.as_ref().unwrap().formation.clone();
-            let mut world = resonance_game::overworld::Session::return_from_field(
-                package.assets(Sylvarant, &progress)?, request, progress, s.play_time,
-            )?;
+            let mut world = package.enter(&request.target, progress, s.play_time)?;
             for _ in 0..120 {
                 world.step(Default::default())?;
                 if world.player_has_control() { break; }

@@ -2,6 +2,9 @@
 use super::*;
 use ffv1::decoder::Decoder;
 use matroska_demuxer::{MatroskaFile, TrackEntry, TrackType};
+#[cfg(test)]
+use resonance_content::observe;
+use resonance_content::requirements;
 use std::{collections::BTreeSet, io::BufReader};
 
 const RESOLUTION: (u32, u32) = (640, 480);
@@ -22,9 +25,8 @@ impl Timestamp {
         // GQSEAF uses the NTSC 60000/1001 Hz VI clock. Matroska rounds PTS to
         // milliseconds; permit that quantization, never a half-tick ambiguity.
         let tick = self.pts as f64 * time_base * (60_000. / 1001.);
-        ensure!(
-            self.pts >= 0 && tick <= f64::from(u32::MAX) && (tick - tick.round()).abs() <= 0.04,
-            "timestamp is not on the NTSC VI clock"
+        requirements!("timestamp is not on the NTSC VI clock" =>
+            self.pts >= 0, tick <= f64::from(u32::MAX), (tick - tick.round()).abs() <= 0.04
         );
         first_vi
             .checked_add(tick.round() as i64)
@@ -33,10 +35,7 @@ impl Timestamp {
 }
 
 fn index(timestamps: &[Timestamp], time_base: f64, first_vi: i64) -> Result<Vec<Frame>> {
-    ensure!(
-        timestamps.first().is_some_and(|f| f.pts == 0),
-        "video must start at PTS zero"
-    );
+    requirements!("video must start at PTS zero" => timestamps.first().is_some_and(|f| f.pts == 0));
     let mut frames = Vec::with_capacity(timestamps.len());
     for (index, sample) in timestamps.iter().enumerate() {
         let vi = sample.vi(time_base, first_vi)?;
@@ -79,9 +78,8 @@ pub(super) fn reuse(
             return Ok(false);
         };
         let name = format!("vi-{vi:06}.png");
-        ensure!(
-            image["path"] == name && image["sha256"] == pair::file_hash(&cache.join(&name))?,
-            "cached video image differs from its extraction manifest"
+        requirements!("cached video image differs from its extraction manifest" =>
+            image["path"] == name, image["sha256"] == pair::file_hash(&cache.join(&name))?
         );
         selected.push(image.clone());
     }
@@ -103,30 +101,24 @@ fn rgb_decoder(track: &TrackEntry) -> Result<Decoder> {
     let video = track.video().context("missing movie video dimensions")?;
     let width = u32::try_from(video.pixel_width().get())?;
     let height = u32::try_from(video.pixel_height().get())?;
-    ensure!(
-        (width, height) == RESOLUTION,
-        "expected native-resolution lossless RGB FFV1"
-    );
-    ensure!(track.codec_id() == "V_FFV1", "expected an FFV1 movie track");
+    requirements! {
+        "expected native-resolution lossless RGB FFV1" => (width, height) == RESOLUTION;
+        "expected an FFV1 movie track" => track.codec_id() == "V_FFV1";
+    }
     let config = track
         .codec_private()
         .context("expected FFV1 version 3 with a configuration record")?;
     let decoder = Decoder::new(config, width, height)?;
     let record = decoder.config_record();
-    ensure!(
-        record.colorspace_type == 1
-            && record.bits_per_raw_sample == 8
-            && record.chroma_planes
-            && !record.extra_plane
-            && record.log2_h_chroma_subsample == 0
-            && record.log2_v_chroma_subsample == 0,
-        "expected lossless 8-bit RGB FFV1"
+    requirements!("expected lossless 8-bit RGB FFV1" =>
+        record.colorspace_type == 1, record.bits_per_raw_sample == 8, record.chroma_planes,
+        !record.extra_plane, record.log2_h_chroma_subsample == 0,
+        record.log2_v_chroma_subsample == 0
     );
     // rust-av allocates entropy contexts by table count but RGB uses
     // two plane groups. Reject this unsupported profile before decoding.
-    ensure!(
-        record.quant_table_set_count >= 2,
-        "RGB FFV1 requires two quantization tables with this decoder"
+    requirements!("RGB FFV1 requires two quantization tables with this decoder" =>
+        record.quant_table_set_count >= 2
     );
     Ok(decoder)
 }
@@ -139,9 +131,8 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
         .iter()
         .filter(|t| t.track_type() == TrackType::Video);
     let track = tracks.next().context("missing video track")?;
-    ensure!(
-        tracks.next().is_none() && track.content_encodings().is_none(),
-        "expected one unencoded video track"
+    requirements!("expected one unencoded video track" =>
+        tracks.next().is_none(), track.content_encodings().is_none()
     );
     let id = track.track_number().get();
     let mut decoder = rgb_decoder(track)?;
@@ -166,9 +157,8 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
         // Unselected frames still advance FFV1 entropy state.
         let frame = decoder.decode_frame(&packet.data)?;
         let pixels = (width * height) as usize;
-        ensure!(
-            frame.buf.len() == 3 && frame.buf.iter().all(|p| p.len() == pixels),
-            "invalid decoded RGB planes"
+        requirements!("invalid decoded RGB planes" =>
+            frame.buf.len() == 3, frame.buf.iter().all(|p| p.len() == pixels)
         );
         let frame_index = timestamps.len();
         let stamp = Timestamp { pts };
@@ -189,9 +179,8 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
     // marking an extraction complete. Never substitute a neighboring image.
     let frames = index(&timestamps, TIME_BASE, first_vi)?;
     for vi in requested {
-        ensure!(
-            frames.iter().any(|frame| frame.vi == i64::from(vi)),
-            "no video presentation at VI {vi}"
+        requirements!("no video presentation at VI {vi}" =>
+            frames.iter().any(|frame| frame.vi == i64::from(vi))
         );
     }
     fs::write(
@@ -224,14 +213,13 @@ mod tests {
         )
         .unwrap();
         let output = root.join("reused");
-        assert!(!reuse(&root, &output, "other-video", 0, &[10]).unwrap());
-        assert!(!reuse(&root, &output, "video", 1, &[10]).unwrap());
-        assert!(!reuse(&root, &output, "video", 0, &[10, 11]).unwrap());
-        assert!(!output.exists());
-        assert!(reuse(&root, &output, "video", 0, &[10]).unwrap());
-        assert_eq!(
-            fs::read(output.join("vi-000010.png")).unwrap(),
-            fs::read(&source).unwrap()
+        observe!(
+            !reuse(&root, &output, "other-video", 0, &[10]).unwrap(),
+            !reuse(&root, &output, "video", 1, &[10]).unwrap(),
+            !reuse(&root, &output, "video", 0, &[10, 11]).unwrap(),
+            !output.exists(),
+            reuse(&root, &output, "video", 0, &[10]).unwrap(),
+            fs::read(output.join("vi-000010.png")).unwrap() => fs::read(&source).unwrap(),
         );
         fs::write(&source, b"changed pixels").unwrap();
         assert!(reuse(&root, &root.join("tampered"), "video", 0, &[10]).is_err());
@@ -268,16 +256,12 @@ mod tests {
     fn ntsc_timestamps_preserve_gaps_and_reject_ambiguous_frames() {
         let samples = [0, 17, 67].map(|pts| Timestamp { pts });
         let frames = index(&samples, 0.001, 100).unwrap();
-        assert_eq!(
-            frames.iter().map(|f| f.vi).collect::<Vec<_>>(),
-            [100, 101, 104]
+        observe!(
+            frames.iter().map(|f| f.vi).collect::<Vec<_>>() => [100, 101, 104],
+            !frames.iter().any(|f| f.vi == 102),
         );
-        assert!(!frames.iter().any(|f| f.vi == 102));
         let preroll = index(&samples, 0.001, -2).unwrap();
-        assert_eq!(
-            preroll.iter().map(|f| f.vi).collect::<Vec<_>>(),
-            [-2, -1, 2]
-        );
+        observe!(preroll.iter().map(|f| f.vi).collect::<Vec<_>>() => [-2, -1, 2]);
         for invalid in [[0, 8, 67], [0, 17, 17], [0, 67, 17], [0, -17, 67]] {
             assert!(index(&invalid.map(|pts| Timestamp { pts }), 0.001, 0).is_err());
         }

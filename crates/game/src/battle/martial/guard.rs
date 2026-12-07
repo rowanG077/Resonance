@@ -26,11 +26,7 @@ impl Guard {
             },
             Event::sound((resources.sound)(sound)?),
         ];
-        if let Some(sound) = resources.voices.absolute_keyed(
-            source.clone(),
-            guard.voice.as_ref(),
-            &mut resources.sound,
-        )? {
+        if let Some(sound) = resources.voice(source, guard.voice.as_ref())? {
             events.push(Event::Voice {
                 sound,
                 priority: VoicePriority::Action,

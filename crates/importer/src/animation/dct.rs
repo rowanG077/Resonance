@@ -3,21 +3,16 @@ use super::*;
 use std::{collections::BTreeMap, sync::LazyLock};
 
 static BASIS: LazyLock<Vec<Vec<f64>>> = LazyLock::new(|| {
-    (1..=8)
-        .map(|groups| {
-            let n = groups * 4;
-            (0..n * n)
-                .map(|index| {
-                    let row = index / n;
-                    let column = index % n;
-                    (2. / n as f64).sqrt()
-                        * (std::f64::consts::PI * (row as f64 + 0.5) * (column as f64 + 0.5)
-                            / n as f64)
-                            .cos()
-                })
-                .collect()
+    map_rows(1..=8, |groups| {
+        let n = groups * 4;
+        map_rows(0..n * n, |index| {
+            let row = index / n;
+            let column = index % n;
+            (2. / n as f64).sqrt()
+                * (std::f64::consts::PI * (row as f64 + 0.5) * (column as f64 + 0.5) / n as f64)
+                    .cos()
         })
-        .collect()
+    })
 });
 
 struct Component {
@@ -37,11 +32,9 @@ impl Component {
         let bytes = usize::from(counts & 15);
         let nibbles = usize::from(tail >> 4);
         let zeros = usize::from(tail & 15);
-        let groups = shorts + bytes + nibbles + zeros;
-        ensure!(
+        native!(groups = shorts + bytes + nibbles + zeros =>
             (1..=8).contains(&groups) && nibbles % 2 == 0,
-            "invalid compressed animation coefficient counts"
-        );
+            "invalid compressed animation coefficient counts");
         let mut coefficients = Vec::new();
         for _ in 0..shorts * 4 {
             coefficients.push(f64::from(source.half()? as i16) / 32767.);
@@ -103,10 +96,7 @@ pub(super) fn read(
     } else {
         1
     };
-    ensure!(
-        segments == expected,
-        "compressed animation segment count mismatch"
-    );
+    requirements!("compressed animation segment count mismatch" => segments == expected);
     let mut offsets = vec![0usize];
     if segmented {
         for _ in 1..segments {
@@ -136,10 +126,7 @@ pub(super) fn read(
             .context("compressed animation segment exceeds stream")?;
         let mut segment = Cursor::new(data);
         let components = read_rows(0..dimensions, |_| Component::read(&mut segment, scale))?;
-        ensure!(
-            segment.at == data.len(),
-            "unexpected compressed animation segment extent"
-        );
+        requirements!("unexpected compressed animation segment extent" => segment.at == data.len());
         blocks.insert(offset, components);
     }
     source.at = source.bytes.len();

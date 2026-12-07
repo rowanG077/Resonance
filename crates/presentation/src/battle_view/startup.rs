@@ -1,5 +1,6 @@
 //! Fixed battle bindings and real renderer pipeline preparation at boot.
 use super::*;
+use resonance_content::requirements;
 use std::{collections::VecDeque, time::Instant};
 
 use crate::gpu_prepare::Shared;
@@ -48,11 +49,14 @@ impl Warm {
             // Missing optional pages were already diagnosed by CPU capture.
             // Do not request uncaptured files just to populate a warm cache.
             .filter(|bank| {
-                bank.textures
-                    .values()
-                    .flatten()
-                    .flat_map(|texture| &texture.images)
-                    .all(|image| common.files.contains_key(&image.path))
+                bank.members.is_empty()
+                    || bank
+                        .source
+                        .textures()
+                        .values()
+                        .flatten()
+                        .flat_map(|texture| &texture.images)
+                        .all(|image| common.files.contains_key(&image.path))
             })
             .map(|bank| {
                 effects::Effects::load(
@@ -68,13 +72,7 @@ impl Warm {
             .effect_banks()
             .flat_map(|bank| &bank.actors)
             .filter_map(|declaration| declaration.model_visual().ok())
-            .filter(|visual| usize::from(visual.blend) < Blend::ALL.len())
-            .flat_map(|visual| {
-                [
-                    ModelStyle::new(visual, false),
-                    ModelStyle::new(visual, true),
-                ]
-            })
+            .flat_map(ModelStyle::variants)
             .collect();
         let mut warm = Self {
             next: 0,
@@ -112,13 +110,11 @@ impl Warm {
                 );
             });
         }
-        self.shared.0.lock().unwrap().prepare(
-            crate::gpu_prepare::View::Battle,
-            mesh.id(),
-            &recipe,
-            streamed,
-            None,
-        );
+        self.shared
+            .0
+            .lock()
+            .unwrap()
+            .battle(mesh.id(), &recipe, streamed);
     }
 
     fn model(
@@ -128,7 +124,7 @@ impl Warm {
         additive: bool,
         kind: CommonModelKind,
     ) -> Result<()> {
-        let layout = part.layout.as_ref().context("unresolved common model")?;
+        let plan = part.plan.as_ref().context("unresolved common model")?;
         let mut recipes = vec![Vec::new(); part.spec.materials.len()];
         let styles = match kind {
             CommonModelKind::Body | CommonModelKind::Particle => vec![(true, None)],
@@ -152,12 +148,11 @@ impl Warm {
         let body = matches!(kind, CommonModelKind::Body | CommonModelKind::Wings);
         let particle = matches!(kind, CommonModelKind::Particle);
         for (lit, weapon) in styles {
-            for (slot, (material, views)) in part.spec.materials.iter().zip(&part.views).enumerate()
-            {
+            for (slot, material, base) in plan.surfaces(&part.spec) {
                 let surface = model_surface(
                     &part.spec,
                     material,
-                    views.clone(),
+                    base,
                     lit.then_some(&self.toon),
                     weapon,
                     additive,
@@ -167,7 +162,7 @@ impl Warm {
                     recipes[slot].extend(
                         self.styles
                             .iter()
-                            .map(|style| (style.surface(surface.clone(), &self.toon), false)),
+                            .map(|style| (style.surface(&surface, &self.toon), false)),
                     );
                 } else {
                     let (surface, faded) = model_surface_variants(surface, body);
@@ -175,7 +170,7 @@ impl Warm {
                 }
             }
         }
-        for draw in layout.nodes.iter().filter_map(|node| node.draw.as_ref()) {
+        for draw in &plan.layout.draws {
             let slot = draw.slot.index(recipes.len())?;
             for (recipe, resident) in &recipes[slot] {
                 self.draw(world, &draw.mesh, recipe.clone(), *resident, false);
@@ -199,9 +194,8 @@ impl Warm {
                 return Ok(true);
             }
         }
-        ensure!(
-            self.since.elapsed().as_secs() < 120,
-            "common battle GPU preparation timed out"
+        requirements!("common battle GPU preparation timed out" =>
+            self.since.elapsed().as_secs() < 120
         );
         // Materials referencing a rejected image never acquire a GPU binding.
         // Surface the loader error instead of waiting for the submission timeout.
@@ -252,7 +246,7 @@ impl Warm {
                 break;
             };
             if let Some(part) = &model.part {
-                if part.layout.is_none() {
+                if part.plan.is_none() {
                     break;
                 }
                 if let Err(error) = self.model(world, part, model.additive, model.kind) {
@@ -298,9 +292,8 @@ impl Warm {
 pub(crate) fn check_reuse(world: &World) -> Result<()> {
     let models = world.resource::<ResidentModels>();
     let effects = world.resource::<ResidentBindings>();
-    ensure!(
-        models.hits() > 0 && effects.textured_hits() > 0 && effects.hits() > 0,
-        "battle did not reuse common GPU bindings"
+    requirements!("battle did not reuse common GPU bindings" =>
+        models.hits() > 0, effects.textured_hits() > 0, effects.hits() > 0
     );
     ResidentBindings::check_retained(world)
 }

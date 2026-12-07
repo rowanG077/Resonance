@@ -47,9 +47,77 @@ pub fn score(
 ) -> Result<Score> {
     let (loop_start_tick, end_tick) = song.playback_interval()?;
     let mut programs = setup.channels.map(|c| c.program);
-    let first = song.events();
-    let first_events = events(setup, &first, &mut programs, &mut resolve)?;
-    let loop_events = events(setup, &song.loop_events()?, &mut programs, &mut resolve)?;
+    let mut bind = |looping| -> Result<Vec<Event>> {
+        let mut output = Vec::new();
+        for song::Event {
+            tick,
+            channel,
+            kind,
+            ..
+        } in song.traversal(looping)?
+        {
+            use song::EventKind as Original;
+            let current = programs
+                .get_mut(usize::from(channel))
+                .with_context(|| format!("invalid song channel {channel} at tick {tick}"))?;
+            // Missing instrument pages leave the channel on its previous program.
+            let mut select = |program| {
+                if setup.page(channel, program).is_some() {
+                    *current = program;
+                }
+            };
+            let kind = match kind {
+                Original::Pattern { program, volume } => {
+                    if let Some(program) = program {
+                        select(program);
+                    }
+                    let Some(value) = volume else {
+                        continue;
+                    };
+                    EventKind::Volume { value }
+                }
+                Original::Command { command, value } => match command {
+                    0 => {
+                        select(value);
+                        continue;
+                    }
+                    135 => EventKind::Volume { value },
+                    138 => EventKind::Pan { value },
+                    139 => EventKind::Expression { value },
+                    219 | 221 => EventKind::Auxiliary {
+                        bus: u8::from(command == 221),
+                        value,
+                    },
+                    _ => bail!("unsupported score command {command} at tick {tick}"),
+                },
+                Original::PitchBend(value) => EventKind::PitchBend { value },
+                Original::Modulation(value) => EventKind::Modulation { value },
+                Original::Note {
+                    key,
+                    velocity,
+                    length,
+                } => {
+                    let voices = resolve(setup.page(channel, *current), key, velocity)?;
+                    let source = data::VoiceSource::Sequence {
+                        group: setup.group,
+                        program: *current,
+                        drums: channel == 9,
+                    };
+                    EventKind::Notes {
+                        source,
+                        voices,
+                        length,
+                    }
+                }
+            };
+            output.push(Event {
+                tick,
+                channel,
+                kind,
+            });
+        }
+        Ok(output)
+    };
     Ok(Score {
         origin: data::ScoreOrigin::Sequence,
         initial_bpm_1024: song.initial_bpm_1024,
@@ -63,80 +131,9 @@ pub fn score(
             controls.post = [c.reverb, c.chorus];
             controls
         }),
-        first_events,
-        loop_events,
+        first_events: bind(false)?,
+        loop_events: bind(true)?,
     })
-}
-
-fn events(
-    setup: &MusicSetup,
-    events: &[song::Event],
-    programs: &mut [u8; 16],
-    resolve: &mut impl FnMut(Option<Page>, u8, u8) -> Result<Vec<Note>>,
-) -> Result<Vec<Event>> {
-    let mut output = Vec::new();
-    for event in events {
-        use song::EventKind as Original;
-        let current_program = programs
-            .get_mut(usize::from(event.channel))
-            .with_context(|| {
-                format!(
-                    "invalid song channel {} at tick {}",
-                    event.channel, event.tick
-                )
-            })?;
-        let kind = match event.kind {
-            Original::Pattern { program, volume } => {
-                if let Some(program) = program
-                    && setup.page(event.channel, program).is_some()
-                {
-                    *current_program = program;
-                }
-                let Some(value) = volume else {
-                    continue;
-                };
-                EventKind::Volume { value }
-            }
-            Original::Command { command: 0, value } => {
-                if setup.page(event.channel, value).is_some() {
-                    *current_program = value;
-                }
-                continue;
-            }
-            Original::Command { command, value } => match command {
-                135 => EventKind::Volume { value },
-                138 => EventKind::Pan { value },
-                139 => EventKind::Expression { value },
-                219 => EventKind::Auxiliary { bus: 0, value },
-                221 => EventKind::Auxiliary { bus: 1, value },
-                _ => bail!("unsupported score command {command} at tick {}", event.tick),
-            },
-            Original::PitchBend(value) => EventKind::PitchBend { value },
-            Original::Modulation(value) => EventKind::Modulation { value },
-            Original::Note {
-                key,
-                velocity,
-                length,
-            } => {
-                let voices = resolve(setup.page(event.channel, *current_program), key, velocity)?;
-                EventKind::Notes {
-                    source: data::VoiceSource::Sequence {
-                        group: setup.group,
-                        program: *current_program,
-                        drums: event.channel == 9,
-                    },
-                    voices,
-                    length,
-                }
-            }
-        };
-        output.push(Event {
-            tick: event.tick,
-            channel: event.channel,
-            kind,
-        });
-    }
-    Ok(output)
 }
 
 #[cfg(test)]
@@ -201,11 +198,9 @@ mod tests {
                 EventKind::Notes { source, .. } => Some(source),
                 _ => None,
             });
-            let expected = programs.iter().map(|&program| data::VoiceSource::Sequence {
-                group: setup.group,
-                program,
-                drums: false,
-            });
+            let expected = programs
+                .iter()
+                .map(|&id| crate::fixtures::channel(setup.group, id));
             assert_eq!(voices.collect::<Vec<_>>(), expected.collect::<Vec<_>>());
         }
         Ok(())

@@ -1,7 +1,7 @@
 //! Checkpoint handoff: captured graphics begin loading before CPU preparation ends.
 use super::*;
 use resonance_content::{ScenePart, field::FieldAssets, library::Snapshot};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Resource)]
 pub(crate) struct FieldPrefetch {
@@ -10,13 +10,12 @@ pub(crate) struct FieldPrefetch {
     pub toon_ramp: Handle<Image>,
     pub _loads: LoadTasks,
     pub disabled: bool,
-    pub changed: BTreeSet<(u32, usize)>,
 }
 impl FieldPrefetch {
-    fn capture(
+    fn capture<'a>(
         snapshot: &Snapshot,
         field: &FieldAssets,
-        selected: &BTreeSet<u32>,
+        selected: impl IntoIterator<Item = &'a resonance_content::field::document::ModelKey>,
         resident: &Resident,
         server: &AssetServer,
     ) -> Result<Self> {
@@ -31,12 +30,11 @@ impl FieldPrefetch {
             spec.validate(|_| true)?;
             Ok(crate::field_view::Part::load(spec, server, &loads))
         };
-        let deferred = crate::field_view::deferred_costumes(snapshot.library())?;
-        let models = crate::field_view::model_parts(field, |resource| {
-            !deferred.contains(&resource) || selected.contains(&resource)
-        })
-        .map(|(id, parts)| Ok((id, parts.iter().map(&geometry).collect::<Result<_>>()?)))
-        .collect::<Result<_>>()?;
+        let costumes = crate::field_view::Costumes::for_party(snapshot.library(), selected)?;
+        let models = costumes
+            .parts(field)
+            .map(|(id, parts)| Ok((id, parts.iter().map(&geometry).collect::<Result<_>>()?)))
+            .collect::<Result<_>>()?;
         let toon_ramp = crate::field_view::load_toon_ramp(field, server, &loads);
         Ok(Self {
             map: field.key.clone(),
@@ -44,7 +42,6 @@ impl FieldPrefetch {
             toon_ramp,
             _loads: loads,
             disabled: false,
-            changed: Default::default(),
         })
     }
 }
@@ -80,29 +77,18 @@ impl FieldPending {
         let selected_field = map.clone();
         let task = Task::spawn(format!("field {map}"), move |stop| {
             let mut cache = cache.lock().unwrap();
-            let selected = match &party {
-                Some(party) => crate::field_view::party_costume_keys(party, &library)?
-                    .iter()
-                    .map(|key| {
-                        Ok(u32::try_from(
-                            library
-                                .catalogue::<resonance_content::field::document::Model>()?
-                                .resolve(key)?,
-                        )?)
-                    })
-                    .collect::<Result<BTreeSet<_>>>()?,
-                None => BTreeSet::new(),
-            };
+
             crate::new_game::FieldPackage::capture_publishing(
                 &library,
                 &selected_field,
                 &mut cache,
-                || stop.load(Ordering::Relaxed),
+                stop,
                 resident.diagnostics.clone(),
-                &mut |snapshot, field| {
+                |snapshot, field, costumes| {
                     if let Some(server) = &server {
+                        let selected = costumes.iter().filter(|_| party.is_some());
                         *published.lock().unwrap() = Some(FieldPrefetch::capture(
-                            snapshot, field, &selected, &resident, server,
+                            snapshot, field, selected, &resident, server,
                         )?);
                     }
                     Ok(())

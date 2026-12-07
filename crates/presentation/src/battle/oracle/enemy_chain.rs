@@ -5,6 +5,7 @@ use resonance_battle::EnemyChoiceId;
 use resonance_battle::{
     ActionId, ActionRequest, ActorId, Battle, BattleInput, Cue, FixtureEnemyChainInput,
 };
+use resonance_content::requirements;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -69,27 +70,22 @@ impl Plan {
         };
         let pin: Pin = serde_json::from_value(pin.clone())?;
         let proof: Proof = serde_json::from_slice(&pin.read_bytes()?)?;
-        ensure!(
-            proof.format == "source-enemy-chain-inputs-v1"
-                && proof.case == case.id
-                && proof.capture == source.setup["capture"],
-            "enemy chain proof belongs to another capture"
+        requirements!("enemy chain proof belongs to another capture" =>
+            proof.format == "source-enemy-chain-inputs-v1", proof.case == case.id,
+            proof.capture == source.setup["capture"]
         );
         let owner = ActorId::from_index(source.setup.read("owner")?)?;
-        ensure!(
-            !proof.requests.is_empty() && proof.admissions.len() > proof.requests.len(),
-            "enemy chain proof contains no predecessor and successor"
+        requirements!("enemy chain proof contains no predecessor and successor" =>
+            !proof.requests.is_empty(), proof.admissions.len() > proof.requests.len()
         );
         let target = proof
             .admissions
             .iter()
             .filter(|entry| entry.row == target_row)
-            .only()
-            .context("missing or duplicate enemy chain target admission")?;
-        ensure!(
+            .witness("missing or duplicate enemy chain target admission")?;
+        requirements!("enemy chain target admission differs" =>
             target.after_updates
-                == source.setup["input"].read::<u32>("bound_admission_after_updates")?,
-            "enemy chain target admission differs"
+                == source.setup["input"].read::<u32>("bound_admission_after_updates")?
         );
         let mut previous = 0;
         for admission in &proof.admissions {
@@ -101,30 +97,27 @@ impl Plan {
         }
         previous = 0;
         for request in &proof.requests {
-            ensure!(
-                request.after_updates > previous
-                    && request.after_updates <= request.bound_after_updates
-                    && (request.approach || request.after_updates == request.bound_after_updates)
-                    && proof.admissions.iter().any(|entry| entry.row == request.row
-                        && entry.after_updates == request.bound_after_updates),
-                "unwitnessed enemy chain start"
+            requirements!("unwitnessed enemy chain start" =>
+                request.after_updates > previous,
+                request.after_updates <= request.bound_after_updates,
+                (request.approach || request.after_updates == request.bound_after_updates),
+                proof.admissions.iter().any(|entry| entry.row == request.row
+                    && entry.after_updates == request.bound_after_updates)
             );
             previous = request.after_updates;
         }
         let mut branches = Vec::new();
         for branch in proof.branches {
-            ensure!(
-                !branch.values.is_empty() && branch.values.len() <= 128,
-                "unbounded chain RNG interval"
+            requirements!("unbounded chain RNG interval" =>
+                !branch.values.is_empty(), branch.values.len() <= 128
             );
             let state = super::random_inputs::verified_state(branch.before, &branch.values)
                 .context("chain RNG interval has a different draw")?;
-            ensure!(
-                state == branch.after
-                    && branch
-                        .selection_index
-                        .is_none_or(|index| index > branch.chance_index),
-                "chain RNG endpoint or call order differs"
+            requirements!("chain RNG endpoint or call order differs" =>
+                state == branch.after,
+                branch
+                    .selection_index
+                    .is_none_or(|index| index > branch.chance_index)
             );
             let chance = *branch
                 .values
@@ -174,10 +167,7 @@ impl Plan {
         let Some(request) = self.requests.front() else {
             return Ok(());
         };
-        ensure!(
-            request.after_updates >= elapsed,
-            "observed enemy start was not submitted"
-        );
+        requirements!("observed enemy start was not submitted" => request.after_updates >= elapsed);
         if request.after_updates != elapsed {
             return Ok(());
         }
@@ -281,9 +271,8 @@ impl Plan {
     }
 
     pub(super) fn finish(&self, core: &Battle) -> Result<()> {
-        ensure!(
-            self.requests.is_empty() && self.admissions.is_empty() && self.pending_start.is_none(),
-            "unused enemy chain history"
+        requirements!("unused enemy chain history" =>
+            self.requests.is_empty(), self.admissions.is_empty(), self.pending_start.is_none()
         );
         core.finish_fixture_enemy_chains()
     }

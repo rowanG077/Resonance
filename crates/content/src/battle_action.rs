@@ -2,6 +2,9 @@
 use crate::menu_data::Element;
 use serde::Deserialize;
 
+mod command;
+pub use command::{Command, WeaponTrailDuration, finite, nonnegative, positive};
+
 /// Zero holds a pose. These limits let the playback clock advance in either direction.
 pub fn valid_animation_rate(rate: f32) -> bool {
     rate == 0. || (0.005..=4.).contains(&rate.abs())
@@ -109,8 +112,27 @@ pub struct AffinityNormalization {
     pub neutral: bool,
 }
 
+/// A choice in the owning enemy's action list, distinct from an executable action.
+#[symphonia_script::asset(Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(transparent)]
+pub struct EnemyChoiceId(pub usize);
+
+impl std::fmt::Display for EnemyChoiceId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// Encounter preparation resolves only motion aliases, bones and equipment.
+/// Choice indices, thresholds and combat timing pass through unchanged.
 #[symphonia_script::asset(sparse(airborne_recover_in_air), omit_none, snake_case)]
-pub enum EnemyBehavior {
+#[derive(symphonia_script::TryMap)]
+pub enum EnemyBehavior<
+    Clip = u16,
+    Scales = Vec<(String, f32)>,
+    Reveal = Vec<String>,
+    Weapons = EnemyWeapons,
+> {
     /// Adopt recoil traits permanently after crossing the health threshold.
     HealthRecoil {
         hp_percent: u8,
@@ -125,12 +147,15 @@ pub enum EnemyBehavior {
     /// Switch choices permanently and clear selected restrictions.
     HealthStage {
         hp_percent: u8,
-        #[serde(with = "crate::battle_motion::pairs")]
-        motion_aliases: Vec<(u16, u16)>,
+        #[serde(
+            with = "crate::battle_motion::pairs",
+            bound = "Clip: Copy + Into<u16> + From<u16>"
+        )]
+        motion_aliases: Vec<(u16, Clip)>,
         release: StageRelease,
         initial_station: EnemyStation,
-        initial_actions: std::ops::Range<u8>,
-        final_actions: std::ops::Range<u8>,
+        initial_actions: std::ops::Range<EnemyChoiceId>,
+        final_actions: std::ops::Range<EnemyChoiceId>,
     },
     CarriedAnimationRate {
         slot: WeaponSlot,
@@ -138,48 +163,56 @@ pub enum EnemyBehavior {
     },
     /// Break the equipped weapon, then move the carried spare into its slot.
     ReplaceWeapon {
-        action: u8,
+        action: EnemyChoiceId,
         hide_at: u16,
         replace_at: u16,
         source: WeaponSlot,
         destination: WeaponSlot,
-        disabled_action: u8,
+        disabled_action: EnemyChoiceId,
     },
-    ActionWeapons {
-        /// Model identity and destination attachment slot for each equipped group.
-        groups: Vec<Vec<(u8, WeaponSlot)>>,
-        actions: Vec<Option<u8>>,
-        /// Restore this group outside attacks; absent means the weapons stay hidden.
-        idle_group: Option<u8>,
-        effect: u16,
-        /// Body attachment slots at which equipment changes emit their effect.
-        anchors: Vec<u8>,
-        drop_on_hurt: Option<WeaponDrop>,
-    },
+    /// Select visible weapons by attack, restoring the idle group on exit.
+    ActionWeapons(Weapons),
     ThreeStations {
         /// Choice that changes stations and the interval for clearing its used flag.
-        action: u8,
+        action: EnemyChoiceId,
         rearm_ticks: u32,
         stations: [EnemyStation; 3],
         /// Elapsed action time, including animation blend holds.
         change_at: u16,
     },
     ModelParts {
-        bone_scales: Vec<(String, f32)>,
+        bone_scales: Scales,
     },
     Transformation {
         reveal_hp_percent: u8,
-        revealed_bones: Vec<String>,
+        revealed_bones: Reveal,
         reveal_armor: Option<u8>,
         airborne_hp_percent: u8,
         airborne_recover_in_air: bool,
         airborne_walk_speed: f32,
-        #[serde(with = "crate::battle_motion::pairs")]
-        airborne_motions: Vec<(u16, u16)>,
+        #[serde(
+            with = "crate::battle_motion::pairs",
+            bound = "Clip: Copy + Into<u16> + From<u16>"
+        )]
+        airborne_motions: Vec<(u16, Clip)>,
         hover_height: f32,
-        initial_actions: std::ops::Range<u8>,
-        final_actions: std::ops::Range<u8>,
+        initial_actions: std::ops::Range<EnemyChoiceId>,
+        final_actions: std::ops::Range<EnemyChoiceId>,
     },
+}
+
+#[symphonia_script::asset(omit_none)]
+pub struct EnemyWeapons<Weapon = (u8, WeaponSlot), Effect = u16, Anchor = u8, Drop = WeaponDrop> {
+    /// Model identity and destination attachment slot for each equipped group.
+    pub groups: Vec<Vec<Weapon>>,
+    pub actions: Vec<Option<u8>>,
+    /// Restore this group outside attacks; absent means the weapons stay hidden.
+    pub idle_group: Option<u8>,
+    pub effect: Effect,
+    /// Body attachment slots at which equipment changes emit their effect.
+    pub anchors: Vec<Anchor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drop_on_hurt: Option<Drop>,
 }
 
 #[symphonia_script::asset(Copy)]
@@ -375,7 +408,7 @@ pub struct EnemyContactRecovery {
 pub(crate) const POSE_RATE: f32 = 0.5;
 pub(crate) const POSE_BLEND: u8 = 4;
 
-#[symphonia_script::asset(sparse, Copy, PartialEq)]
+#[symphonia_script::asset(sparse, strict, Copy, PartialEq)]
 #[serde(bound = "M: crate::battle_motion::Label")]
 #[derive(symphonia_script::TryMap)]
 pub struct ActionPose<M = u16> {
@@ -402,10 +435,14 @@ pub enum ContactAttachments {
 }
 
 #[symphonia_script::asset(PartialEq, symphonia_script::TryMap)]
-pub struct MeleeContact<H = ActionHit> {
+pub struct MeleeContact<H = ActionHit, A = ContactAttachments> {
+    /// Number of active gameplay updates, including the opening update.
     pub duration: u16,
     #[serde(flatten)]
-    pub attachments: ContactAttachments,
+    pub attachments: A,
+    /// Sample this ribbon on each active update, preserving any longer request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail: Option<WeaponSlot>,
     pub shape: crate::battle_projectile::HitShape,
     pub radius: f32,
     pub height: f32,
@@ -435,28 +472,10 @@ pub enum EnemyEvent {
     },
     /// Shared effect attached to the actor's body center.
     CommonEffect(u16),
-    /// Hold gameplay while the acting model and its activation effects animate.
-    BattlePause(u16),
-    /// Temporary RGB tint, returning to the stage color one unit per update.
-    Tint([u8; 3]),
-    /// End the actor's participation without dealing damage to it.
-    Defeat {
-        rewards: bool,
-    },
     /// Pause pending action events until contact; a miss still reaches this action age.
     WaitForHit {
         deadline: u16,
     },
-    /// Pause pending action events until an unguarded hit overcomes reaction protection.
-    WaitForEffectiveHit {
-        deadline: u16,
-    },
-    ReleaseCaptured {
-        hitstun: u16,
-    },
-    CapturedVisibility(bool),
-    CapturedForward(f32),
-    CapturedVertical(f32),
     Pose(ActionPose),
     /// Earlier partial poses take precedence over later overlapping parts.
     PartialPose {
@@ -470,7 +489,6 @@ pub enum EnemyEvent {
         rate: f32,
         repeat: bool,
     },
-    AnimationRate(f32),
     Contact(MeleeContact),
     /// Update an overlapping row without resetting the current window's victims.
     ContinueContact(MeleeContact),
@@ -494,71 +512,22 @@ pub enum EnemyEvent {
         item: crate::items::Key,
         party: bool,
     },
-    Forward(f32),
-    Vertical(f32),
-    Acceleration(f32),
-    Gravity(f32),
-    Braking(f32),
-    /// Replace world position without changing velocity.
-    SetPosition([i16; 3]),
-    /// Start at the selected target, retreat along its cached bearing, then set height.
-    PositionFromTarget {
-        height: i16,
-        retreat: i16,
-    },
-    /// Retreat from the current position along the cached target bearing, then set height.
-    OffsetPosition {
-        height: i16,
-        retreat: i16,
-    },
-    /// Turn movement from its retained action direction and add degrees to facing.
-    TurnMotion(f32),
-    /// Align facing and action movement with the current target bearing.
-    FaceTarget,
-    /// Suppress ordinary hit reactions for this many common updates.
-    ReactionArmor(u16),
-    SecondaryWind {
-        enabled: bool,
-        duration: u16,
-    },
-    /// Apply a temporary percentage increase to the owner.
-    StatUp {
-        condition: Condition,
-        amount: i16,
-    },
-    /// Apply one random condition from each group to every living opponent.
-    AfflictOpponents {
-        groups: Vec<Vec<Condition>>,
-        /// Magnitude for stat changes. Ordinary ailments ignore this.
-        value: i8,
-        dispel: bool,
-    },
-    Stun,
-    WeaponVisibility {
-        slot: WeaponSlot,
-        visible: bool,
-    },
-    PassThrough {
-        enabled: bool,
-        /// Zero lasts until the action ends; otherwise shared actor updates count down.
-        duration: u8,
-    },
-    Trail {
-        slot: WeaponSlot,
-        duration: u16,
-    },
     Sound(u16),
     Voice {
         sound: Option<crate::battle_voice::Sound>,
         announcement: bool,
     },
+    #[serde(untagged)]
+    Command(Command),
 }
 
 impl EnemyExecution {
     /// The attack's own opening and melee artwork is independent of its event list.
     pub fn effect_skill(&self) -> Option<&crate::arte::document::Key> {
         match self {
-            Self::Physical { physical, .. } if physical.skill_effects => Some(&physical.arte),
+            Self::Physical { physical, .. } if physical.callbacks.skill_effects => {
+                Some(&physical.arte)
+            }
             _ => None,
         }
     }
@@ -595,26 +564,21 @@ impl EnemyExecution {
             Self::LeaveArena => return Ok(None),
             Self::Attack(attack) => attack,
             Self::Physical { attack, physical } => {
-                ensure!(
-                    physical.landing.is_none_or(|landing| matches!(
+                requirements!("enemy landing must open a chain window" =>
+                    physical.callbacks.landing.is_none_or(|landing| matches!(
                         landing.kind,
                         crate::battle_martial::LandingKind::Chain { .. }
-                    )),
-                    "enemy landing must open a chain window"
+                    ))
                 );
-                crate::battle_martial::validate_launches(
-                    "execution.track.physical.callbacks",
-                    &physical.launches,
-                    None,
-                    None,
-                    physical.seal,
-                    physical.contact_burst.is_some(),
-                )?;
+                physical
+                    .callbacks
+                    .validate("execution.track.physical.callbacks", None, None)?;
                 for tick in physical
+                    .callbacks
                     .launches
                     .iter()
                     .map(|launch| launch.at)
-                    .chain(physical.shockwaves.iter().map(|wave| wave.at))
+                    .chain(physical.callbacks.shockwaves.iter().map(|wave| wave.at))
                 {
                     ensure!(
                         tick <= attack.duration,
@@ -632,11 +596,9 @@ impl EnemyExecution {
                 attack.duration
             );
         }
-        ensure!(
-            attack.duration > 0
-                && attack.chain_at.is_none_or(|at| at <= attack.duration)
-                && attack.events.windows(2).all(|p| p[0].0 <= p[1].0),
-            "invalid enemy attack timeline"
+        requirements!("invalid enemy attack timeline" =>
+            attack.duration > 0, attack.chain_at.is_none_or(|at| at <= attack.duration),
+            attack.events.windows(2).all(|p| p[0].0 <= p[1].0)
         );
         Ok(Some(attack))
     }
@@ -652,7 +614,7 @@ impl EnemyExecution {
         use crate::battle_voice::Sound;
         let mut sounds = std::collections::BTreeSet::new();
         if let Self::Physical { physical, .. } = self {
-            sounds.extend(physical.sounds());
+            sounds.extend(physical.callbacks.sounds());
         }
         if let Self::Attack(attack) | Self::Physical { attack, .. } = self {
             sounds.extend(
@@ -692,29 +654,62 @@ impl EnemyExecution {
     }
 }
 
-#[symphonia_script::asset(sparse, Copy, PartialEq, Eq)]
-#[serde(bound(deserialize = "E: Deserialize<'de>, S: Deserialize<'de>"))]
-pub struct ActionHit<E = u16, S = u16> {
+/// Steam's hit table selects an impulse by index. The omitted request selects the
+/// ordinary recoil (1). Zero is an explicit request for the first impulse.
+#[symphonia_script::asset(Copy, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct RecoilRequest(pub u8);
+
+impl Default for RecoilRequest {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+impl From<RecoilRequest> for usize {
+    fn from(request: RecoilRequest) -> Self {
+        usize::from(request.0)
+    }
+}
+
+/// A contact keeps its authored combat fields throughout preparation and play.
+/// Only its artwork, sound and recoil reference require binding.
+#[symphonia_script::asset(sparse, Copy, PartialEq, Eq, Default, symphonia_script::TryMap)]
+#[serde(bound(
+    serialize = "E: serde::Serialize + PartialEq + Default, S: serde::Serialize + PartialEq + Default, R: serde::Serialize + PartialEq + Default",
+    deserialize = "E: Deserialize<'de> + Default, S: Deserialize<'de> + Default, R: Deserialize<'de> + Default"
+))]
+pub struct ActionHit<E = Option<u16>, S = Option<u16>, R = RecoilRequest> {
     #[required]
     pub kind: crate::battle_projectile::DamageKind,
-    /// Additional contact program in the attacking enemy's effect bank.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub effect: Option<E>,
+    /// Additional artwork emitted at the accepted contact point.
+    pub effect: E,
+    /// Permit the artwork when the accepted hit is guarded.
     pub effect_on_guard: bool,
     /// Omit the default blocking sound while retaining the authored contact cue.
     pub suppress_guard_sound: bool,
+    /// Attach a successfully hurt victim to this melee contact's body bone.
     pub capture: bool,
-    pub sound: Option<S>,
+    #[asset_schema(as = "crate::sound::EffectKey<S>")]
+    pub sound: S,
     #[required]
     pub power: Power,
+    /// Inherited elements are resolved from the live owner at each contact.
     pub element: HitElement,
+    /// Arte contacts do not restore the attacker's TP. The physical damage
+    /// branch also uses this classification for the prepared EX bonus.
     pub arte: bool,
+    /// Permit attacker pause against the active target independently of arte cost.
+    #[initial(true)]
+    pub overlimit_pause: bool,
     pub prevents_defeat: bool,
     /// Award the finisher grade bonus when this contact defeats an enemy.
     pub finisher_grade: bool,
     /// Restore nominal contact damage to the attacker on an unguarded, unsuppressed hit.
     pub hp_drain: bool,
+    /// Deal damage without ordinary guard or hit reactions.
     pub suppress_reaction: bool,
+    /// Override ordinary reaction defenses after resolving damage and conditions.
     pub force_reaction: bool,
     pub alternate_motion: bool,
     pub knock_down: bool,
@@ -735,8 +730,8 @@ pub struct ActionHit<E = u16, S = u16> {
     #[initial(1)]
     pub stagger: u8,
     pub armor_damage: u8,
-    #[initial(1)]
-    pub recoil: u8,
+    pub recoil: R,
+    pub recoil_direction: crate::battle_projectile::RecoilDirection,
     pub recoil_delay: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition: Option<HitCondition>,

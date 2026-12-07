@@ -1,5 +1,6 @@
 //! Extract one native CAB member when a world resource is compressed.
-use crate::prelude::lookup;
+use crate::prelude::native;
+use crate::prelude::{lookup, requirements};
 use anyhow::{Context, Result, ensure};
 use std::io::{Cursor, Read};
 
@@ -16,10 +17,7 @@ pub(crate) fn cabinet(bytes: &[u8]) -> Result<Vec<u8>> {
         .read_file(&names[0])?
         .take(64 * 1024 * 1024 + 1)
         .read_to_end(&mut expanded)?;
-    ensure!(
-        expanded.len() <= 64 * 1024 * 1024,
-        "world cabinet exceeds 64 MiB"
-    );
+    requirements!("world cabinet exceeds 64 MiB" => expanded.len() <= 64 * 1024 * 1024);
     Ok(expanded)
 }
 
@@ -27,11 +25,8 @@ pub(crate) fn cabinet(bytes: &[u8]) -> Result<Vec<u8>> {
 pub fn decode(data: &[u8]) -> Result<Vec<u8>> {
     let header = lookup!(data[..9] => "truncated compressed resource")?;
     let packed = u32::from_le_bytes(header[1..5].try_into()?) as usize;
-    let size = u32::from_le_bytes(header[5..9].try_into()?) as usize;
-    ensure!(
-        (1..=16 * 1024 * 1024).contains(&size),
-        "invalid expanded resource size"
-    );
+    native!(size = u32::from_le_bytes(header[5..9].try_into()?) as usize =>
+        (1..=16 * 1024 * 1024).contains(&size), "invalid expanded resource size");
     let input = lookup!(data[9..9 + packed] => "compressed resource exceeds container")?;
     if header[0] == 0 {
         ensure!(packed == size, "stored resource size mismatch");
@@ -91,10 +86,7 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>> {
                 (start, length, None)
             }
         };
-        ensure!(
-            output.len() + length <= size,
-            "compressed token exceeds expanded size"
-        );
+        requirements!("compressed token exceeds expanded size" => output.len() + length <= size);
         for i in 0..length {
             let value = if let Some(value) = repeated {
                 value
@@ -135,12 +127,11 @@ mod tests {
     }
     #[test]
     fn variant_three_expands_both_repeated_byte_forms_and_checks_sizes() {
-        assert_eq!(
-            decode(&resource(3, &[0, 0, 15, 7], 19)).unwrap(),
-            vec![7; 19]
+        resonance_content::observe!(
+            decode(&resource(3, &[0, 0, 15, 7], 19)).unwrap() => vec![7; 19],
+            decode(&resource(3, &[0, 9, 31], 4)).unwrap() => vec![9; 4],
+            decode(&resource(3, &[0, 0, 15, 7], 18)).is_err(),
+            decode(&resource(1, &[0, 0], 3)).is_err(),
         );
-        assert_eq!(decode(&resource(3, &[0, 9, 31], 4)).unwrap(), vec![9; 4]);
-        assert!(decode(&resource(3, &[0, 0, 15, 7], 18)).is_err());
-        assert!(decode(&resource(1, &[0, 0], 3)).is_err());
     }
 }

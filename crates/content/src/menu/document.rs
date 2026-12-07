@@ -42,36 +42,28 @@ pub const EDGES: [&str; 11] = [
 #[symphonia_script::asset(sparse(repeat, opaque), strict, PartialEq)]
 pub struct Image {
     #[asset_schema(as = "crate::media::links::ImageFile")]
-    pub image: String,
+    #[serde(rename = "image")]
+    pub path: String,
     pub size: [u32; 2],
     pub repeat: bool,
+    /// Window patterns take opacity from their vertex color.
     pub opaque: bool,
 }
-impl From<Image> for MenuTexture {
-    fn from(value: Image) -> Self {
-        Self {
-            path: value.image,
-            width: value.size[0],
-            height: value.size[1],
-            repeat: value.repeat,
-            opaque: value.opaque,
-        }
-    }
-}
-
-#[symphonia_script::asset(sparse, strict)]
-pub struct Window {
+#[symphonia_script::asset(sparse, strict, symphonia_script::TryMap)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+pub struct Window<T = Image> {
     #[required]
-    pub fill: Image,
+    pub fill: T,
     /// Normally all styles use the shared background choices.
-    pub patterns: Option<[Image; 5]>,
-    pub frame: Option<BTreeMap<String, Image>>,
-    pub heading: Option<Image>,
-    pub cursor: Option<Image>,
+    pub patterns: Option<[T; 5]>,
+    pub frame: Option<[T; 11]>,
+    pub heading: Option<T>,
+    pub cursor: Option<T>,
     #[required]
     pub cursor_motion: [f32; 2],
     /// Opacity at the cursor end of the trail, before fading over eight steps.
-    pub cursor_trail_alpha: Option<u8>,
+    #[initial(128)]
+    pub cursor_trail_alpha: u8,
     #[required]
     pub outset: u8,
     /// Distance from the upper-left corner to the ornament's origin.
@@ -81,6 +73,45 @@ pub struct Window {
     pub foot_outset: u8,
     pub left_joins: [u8; 2],
     pub left_strip: [u8; 2],
+}
+
+const BACKGROUNDS: [usize; 5] = [45, 46, 47, 48, 49];
+
+impl Window<usize> {
+    pub fn patterns(&self) -> [usize; 6] {
+        let [a, b, c, d, e] = self.patterns.unwrap_or(BACKGROUNDS);
+        [a, b, c, d, e, self.fill]
+    }
+}
+
+impl Window {
+    /// Bind one slot for each image, in the declaration order of Window.
+    /// Slots remain stable when a different style or optional role is absent.
+    fn bind(self, style: usize, textures: &mut BTreeMap<usize, MenuTexture>) -> WindowArt {
+        let edge = [53, 1, 32][style];
+        let first = 64 + style * BACKGROUNDS.len();
+        let mut slots = std::iter::once([30, 0, 31][style])
+            .chain(
+                (self.patterns.is_some())
+                    .then_some(first..first + 5)
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(
+                (self.frame.is_some())
+                    .then_some(edge..edge + EDGES.len())
+                    .into_iter()
+                    .flatten(),
+            )
+            .chain(self.heading.is_some().then_some([52, 12, 43][style]))
+            .chain(self.cursor.is_some().then_some([50, 51, 44][style]));
+        self.try_map(|image| {
+            let slot = slots.next().expect("unbound window image");
+            textures.insert(slot, image);
+            Ok::<_, std::convert::Infallible>(slot)
+        })
+        .unwrap()
+    }
 }
 
 #[symphonia_script::asset(strict)]
@@ -132,15 +163,14 @@ impl MenuArt {
     pub fn decode(bytes: &[u8], diagnostics: &Diagnostics) -> Result<Self> {
         let raw: Source = serde_json::from_slice(bytes)?;
         let patterns: Vec<serde_json::Value> =
-            decode_art_group(raw.patterns, diagnostics, "menu background patterns")?;
+            diagnostics.section("menu background patterns", raw.patterns)?;
         check_pattern_count(patterns.len(), diagnostics)?;
         let mut slots = Vec::new();
         let mut images = Vec::new();
         for (slot, value) in patterns.into_iter().take(5).enumerate() {
-            if let Some(image) = diagnostics.attempt(
-                &format!("menu background {}", slot + 1),
-                serde_json::from_value::<Image>(value).map_err(Into::into),
-            )? {
+            if let Some(image) =
+                diagnostics.decode(&format!("menu background {}", slot + 1), value)?
+            {
                 slots.push(slot);
                 images.push(image);
             }
@@ -150,9 +180,9 @@ impl MenuArt {
             popup_fill: raw.popup_fill,
             shade: raw.shade,
             palette: raw.palette,
-            images: decode_art_rows(raw.images, diagnostics, "menu image")?,
+            images: diagnostics.art_rows("menu image", raw.images)?,
             patterns: images,
-            windows: decode_art_rows(raw.windows, diagnostics, "menu window")?,
+            windows: diagnostics.art_rows("menu window", raw.windows)?,
             sprites: sprites::SpriteDocument::tolerant(raw.sprites, diagnostics)?,
             labels: decode_labels(raw.labels, diagnostics, "menu artwork label")?,
         };
@@ -182,7 +212,7 @@ impl MenuArt {
         let mut textures = BTreeMap::new();
         for (name, image) in source.images {
             if let Some(index) = casino::SHEETS.iter().position(|(role, _)| *role == name) {
-                textures.insert(casino::FIRST_TEXTURE + index, image.into());
+                textures.insert(casino::FIRST_TEXTURE + index, image);
                 continue;
             }
             if let Some(index) = diagnostics.attempt(
@@ -192,80 +222,20 @@ impl MenuArt {
                     .position(|&role| role == name)
                     .context("unknown menu image role"),
             )? {
-                textures.insert(index + 13, image.into());
+                textures.insert(index + 13, image);
             }
         }
         for (slot, image) in pattern_slots.into_iter().zip(source.patterns) {
-            textures.insert(45 + slot, image.into());
+            textures.insert(BACKGROUNDS[slot], image);
         }
         let mut windows = BTreeMap::new();
         for (name, window) in source.windows {
-            let result = (|| {
-                let index = STYLES
-                    .iter()
-                    .position(|&style| style == name)
-                    .context("unknown window style")?;
-                let mut images = BTreeMap::new();
-                let fill = [30, 0, 31][index];
-                images.insert(fill, window.fill.into());
-                let mut patterns = [45, 46, 47, 48, 49, fill];
-                if let Some(overrides) = window.patterns {
-                    for (i, image) in overrides.into_iter().enumerate() {
-                        let slot = 64 + index * 5 + i;
-                        patterns[i] = slot;
-                        images.insert(slot, image.into());
-                    }
-                }
-                let slices = window
-                    .frame
-                    .map(|mut frame| -> Result<_> {
-                        let mut slices = [fill; 12];
-                        for (i, name) in EDGES.into_iter().enumerate() {
-                            let image = frame
-                                .remove(name)
-                                .with_context(|| format!("missing frame {name}"))?;
-                            let slot = [53, 1, 32][index] + i;
-                            images.insert(slot, image.into());
-                            slices[i + 1] = slot;
-                        }
-                        ensure!(frame.is_empty(), "unknown frame piece");
-                        Ok(slices)
-                    })
-                    .transpose()?;
-                let heading = window.heading.map(|image| {
-                    let slot = [52, 12, 43][index];
-                    images.insert(slot, image.into());
-                    slot
-                });
-                let cursor = window.cursor.map(|image| {
-                    let slot = [50, 51, 44][index];
-                    images.insert(slot, image.into());
-                    slot
-                });
-                Ok((
-                    index,
-                    WindowArt {
-                        patterns,
-                        slices,
-                        heading,
-                        cursor,
-                        cursor_motion: window.cursor_motion,
-                        cursor_trail_alpha: window.cursor_trail_alpha.unwrap_or(128),
-                        outset: window.outset,
-                        flourish_outset: window.flourish_outset,
-                        right_flourish_inset: window.right_flourish_inset,
-                        foot_outset: window.foot_outset,
-                        left_joins: window.left_joins,
-                        left_strip: window.left_strip,
-                    },
-                    images,
-                ))
-            })();
-            if let Some((index, window, images)) =
-                diagnostics.attempt(&format!("menu window {name}"), result)?
-            {
-                windows.insert(index, window);
-                textures.extend(images);
+            let style = STYLES
+                .iter()
+                .position(|&style| style == name)
+                .context("unknown window style");
+            if let Some(index) = diagnostics.attempt(&format!("menu window {name}"), style)? {
+                windows.insert(index, window.bind(index, &mut textures));
             }
         }
         Ok(Self {
@@ -294,11 +264,7 @@ impl MenuArt {
         let images = self.sprites.prepare_catalogues(library)?;
         let screens = library.catalogue::<crate::menu_screen::Screen>()?;
         let font = if library.contains_key(Self::FONT_PATH) {
-            Some(
-                library
-                    .catalogue::<crate::font::BitmapFont>()?
-                    .get(&crate::font::Key::from_entry_path(Self::FONT_PATH)?)?,
-            )
+            Some(library.entry(&crate::font::Key::from_entry_path(Self::FONT_PATH)?)?)
         } else {
             None
         };
@@ -319,7 +285,18 @@ impl MenuArt {
     }
     /// Independent image verification requires no gameplay catalogue.
     pub fn prepare_images<B: AsRef<[u8]>>(&mut self, mut read: impl FnMut(&str) -> Result<B>) {
-        self.validate_images(&mut read);
+        for texture in self.textures.values_mut() {
+            let result = (|| {
+                crate::validate_asset_path(&texture.path)?;
+                anyhow::ensure!(!texture.size.contains(&0), "empty menu image coordinates");
+                resonance_formats::texture::dimensions(read(&texture.path)?.as_ref())
+            })();
+            // Selection validates the image. An unused broken portrait must not
+            // prevent another page from opening, even in strict diagnostic mode.
+            if result.is_err() {
+                texture.size = [0; 2];
+            }
+        }
     }
     fn bind_catalogue_images<'a>(
         &mut self,
@@ -334,7 +311,7 @@ impl MenuArt {
                 slots
                     .entry(texture.path.clone())
                     .or_default()
-                    .entry([texture.width, texture.height])
+                    .entry(texture.size)
                     .or_insert(index);
             }
         }
@@ -366,8 +343,7 @@ impl MenuArt {
                     index,
                     MenuTexture {
                         path,
-                        width: size[0],
-                        height: size[1],
+                        size,
                         repeat: false,
                         opaque: false,
                     },
@@ -442,33 +418,13 @@ impl MenuArt {
             .take_if(|(slot, _)| !self.textures.contains_key(slot));
         Ok(())
     }
-
-    fn validate_images<B: AsRef<[u8]>>(&mut self, read: &mut impl FnMut(&str) -> Result<B>) {
-        for texture in self.textures.values_mut() {
-            let result = (|| {
-                crate::validate_asset_path(&texture.path)?;
-                anyhow::ensure!(
-                    texture.width > 0 && texture.height > 0,
-                    "empty menu image coordinates"
-                );
-                resonance_formats::texture::dimensions(read(&texture.path)?.as_ref())
-            })();
-            // Selection validates the image. An unused broken portrait must not
-            // prevent another page from opening, even in strict diagnostic mode.
-            if result.is_err() {
-                texture.width = 0;
-                texture.height = 0;
-            }
-        }
-    }
 }
 
 pub fn validate_labels(labels: &BTreeMap<String, String>) -> Result<()> {
-    ensure!(
+    requirements!("invalid menu artwork label" =>
         labels.values().all(|text| !text.is_empty()
             && text.len() <= 4096
-            && text.chars().all(|c| !c.is_control() || c == '\n')),
-        "invalid menu artwork label"
+            && text.chars().all(|c| !c.is_control() || c == '\n'))
     );
     Ok(())
 }

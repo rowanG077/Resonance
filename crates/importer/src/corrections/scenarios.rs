@@ -202,10 +202,7 @@ fn anchor_fragments(lines: &mut [String], tests: usize, assignments: usize) -> R
             set += 1;
         }
     }
-    ensure!(
-        (checked, set) == (tests, assignments),
-        "unexpected fragment behaviors"
-    );
+    requirements!("unexpected fragment behaviors" => (checked, set) == (tests, assignments));
     Ok(())
 }
 
@@ -214,14 +211,10 @@ fn niflheim(lines: &mut [String]) -> Result<()> {
     let mut changes = 0;
     for i in 0..scene.len() {
         if scene[i].contains("::HideModel)") {
-            let block = scene
-                .get_mut(i..i + 6)
-                .context("incomplete visibility change")?;
-            ensure!(
-                block[1].contains("::set_actor_property(")
-                    && block[3].contains("::HideModel,")
-                    && block[5].trim() == ");",
-                "unexpected visibility change"
+            let block = lookup!(mut scene[i..i + 6] => "incomplete visibility change")?;
+            requirements!("unexpected visibility change" =>
+                block[1].contains("::set_actor_property("), block[3].contains("::HideModel,"),
+                block[5].trim() == ");"
             );
             block[0] = block[0].replace("HideModel", "DisableRingContact");
             block[1..].fill(String::new());

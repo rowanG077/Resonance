@@ -9,12 +9,10 @@ pub(super) fn read(image: &pe::Image) -> Result<MovementParameters> {
     let f = |at| float(image, at);
     let d = |at| double(image, at);
     // The shoulders write opposite signed inputs into the yaw controller.
-    let right = image.word(0x4b969d)? as i32;
-    let left = image.word(0x4b9652)? as i32;
-    ensure!(
-        right > 0 && left == -right,
-        "inconsistent world camera shoulder inputs"
-    );
+    native! { pe image;
+        i32 { right: 0x4b969d, left: 0x4b9652 };
+        check right > 0 && left == -right, "inconsistent world camera shoulder inputs";
+    }
     let circle = |x, z, radius, height| -> Result<FlightZone> {
         let [x, y, _] = Position::from_plane([f(x)?, f(z)?, 0.])?.map();
         Ok(FlightZone {

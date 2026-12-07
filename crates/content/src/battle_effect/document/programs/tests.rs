@@ -10,18 +10,19 @@ fn read(program: Value) -> Result<Vec<ScheduledEvent>> {
 }
 
 fn write(program: Vec<ScheduledEvent>) -> Result<Value> {
-    let definition = Definition {
+    let definition: Definition = Definition {
         programs: vec![program],
-        templates: vec![
+        document: None,
+        actors: vec![
             crate::battle_effect::declaration::Declaration::Unsupported {
                 reason: "test".into()
             };
             2
         ],
         template_names: vec!["first".into(), "second".into()],
-        artwork: None,
+        art: None,
     };
-    let value: Value = serde_json::from_slice(&serde_json::to_vec(&definition)?)?;
+    let value = crate::check::wire(&definition)?;
     Ok(value["programs"][0].clone())
 }
 
@@ -51,13 +52,12 @@ fn repetitions_keep_fresh_and_shared_randomness_and_previous_particle_targets() 
             let EffectOperation::Spawn { birth: next, .. } = &group[1].operation else {
                 panic!()
             };
-            assert_eq!(
-                first.offset[0].unwrap().draw,
-                Some(iteration as i64 * 2 + 1)
+            crate::observe!("random draws for repeated spawns";
+                first.offset[0].as_ref().unwrap().terms()[0].draw => Some(iteration as i64 * 2 + 1);
+                first.offset[0].as_ref().unwrap().terms()[0].draw => first.size[0].as_ref().unwrap().terms()[0].draw;
+                next.velocity[0].as_ref().unwrap().terms()[0].draw => Some(iteration as i64 * 2);
+                next.model_parent.unwrap().spawn => iteration * 2;
             );
-            assert_eq!(first.offset[0].unwrap().draw, first.size[0].unwrap().draw);
-            assert_eq!(next.velocity[0].unwrap().draw, Some(iteration as i64 * 2));
-            assert_eq!(next.model_parent.unwrap().spawn, iteration * 2);
             let EffectOperation::SetMotion { spawn, .. } = group[2].operation else {
                 panic!()
             };
@@ -88,26 +88,17 @@ fn simultaneous_bursts_and_interleaved_groups_keep_authored_order() -> Result<()
             _ => panic!(),
         })
         .collect();
-    assert_eq!(
-        texts,
-        [
-            (0, "A"),
-            (0, "A"),
-            (0, "A"),
-            (1, "B"),
-            (2, "A"),
-            (2, "A"),
-            (2, "A"),
-            (2, "C"),
-            (2, "D"),
-            (2, "D"),
-            (3, "B"),
-            (4, "A"),
-            (4, "A"),
-            (4, "A"),
-            (5, "B")
-        ]
-    );
+    let names = |tick| [(tick, "A"); 3];
+    let expected = [
+        names(0).as_slice(),
+        &[(1, "B")],
+        &names(2),
+        &[(2, "C"), (2, "D"), (2, "D"), (3, "B")],
+        &names(4),
+        &[(5, "B")],
+    ]
+    .concat();
+    assert_eq!(texts, expected);
     assert_eq!(read(write(events.clone())?)?, events);
     Ok(())
 }

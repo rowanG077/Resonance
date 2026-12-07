@@ -1,8 +1,9 @@
-use super::catalog::Spelling;
 use super::provenance::Origin;
 use super::{
-    Context, Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, domains, error, literal_width,
+    Context, Definitions, Labels, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, domains, error,
+    literal_width,
 };
+use super::{catalog::Spelling, operand_profiles::OperandProfiles};
 use crate::Checked;
 use std::{
     borrow::Cow,
@@ -10,6 +11,7 @@ use std::{
     fmt::Write,
 };
 use symphonia_constants::{ActorSelector, TreasureRewardEncoding};
+use symphonia_script::message::TextEncoding;
 use symphonia_script::{
     NativeCall, Op, Width,
     scenario::{self, Instruction},
@@ -35,12 +37,8 @@ pub struct Decompilation {
 pub struct MessageIdentityUse {
     pub byte_offset: usize,
     pub control: u8,
-    pub native: String,
-    pub parameter: String,
-    pub domain: String,
-    pub value: i32,
-    pub symbolic: bool,
-    pub partial_mask: bool,
+    /// The PC is relative to this control's expression.
+    pub identity: IdentityUse,
 }
 
 #[derive(Debug, Clone)]
@@ -92,7 +90,7 @@ fn known(domain: &str, value: i32, named: bool) -> Annotation<'_> {
 
 struct Rendering<'a> {
     analysis: &'a scenario::Analysis,
-    labels: &'a BTreeMap<usize, String>,
+    labels: &'a Labels,
     definitions: &'a Definitions,
     imports: BTreeSet<String>,
     identities: Vec<IdentityUse>,
@@ -101,34 +99,26 @@ struct Rendering<'a> {
     snapshots: BTreeMap<u32, Origin>,
     reset_slots: BTreeMap<u32, super::bank_reset::Slot>,
     message_count: usize,
-    operand_profiles: super::operand_profiles::OperandProfiles,
+    intrinsic: usize,
+    operand_profiles: OperandProfiles,
     context: Context,
 }
 
 impl<'a> Rendering<'a> {
     fn analyze(
         analysis: &'a scenario::Analysis,
-        labels: &'a BTreeMap<usize, String>,
-        tasks: &BTreeSet<usize>,
+        labels: &'a Labels,
         definitions: &'a Definitions,
         context: Context,
-        operand_profiles: super::operand_profiles::OperandProfiles,
-    ) -> Checked<Self> {
-        let profiled = || {
-            operand_profiles
-                .pcs()
-                .filter_map(|pc| analysis.instructions.get(pc))
-        };
-        let roles = profiled()
+        operand_profiles: OperandProfiles,
+    ) -> Self {
+        let roles = operand_profiles
+            .pcs()
+            .filter_map(|pc| analysis.instructions.get(pc))
             .filter_map(|i| operand_profiles.global_role(i).map(|domain| (i.pc, domain)))
             .collect();
-        let (snapshots, copies) = super::provenance::analyze(
-            analysis,
-            labels,
-            tasks,
-            &definitions.global_domains,
-            &roles,
-        );
+        let (snapshots, copies) =
+            super::provenance::analyze(analysis, labels, &definitions.global_domains, &roles);
         let mut rendering = Self {
             analysis,
             labels,
@@ -142,6 +132,7 @@ impl<'a> Rendering<'a> {
             constant_domains: BTreeMap::new(),
             reset_slots: super::bank_reset::analyze(analysis, labels, definitions),
             message_count: 0,
+            intrinsic: 0,
         };
         // Keep audit order stable: comparison proofs, profile-specific roles, then copies.
         for load in analysis.instructions.values() {
@@ -163,24 +154,20 @@ impl<'a> Rendering<'a> {
                     .insert(literal.pc, (domain, false));
                 let parameter = format!("{:#x}/0x10", i.operand);
                 let proof = known(domain, literal.operand, true);
-                rendering.identities.push(identity(
-                    i.pc,
-                    "memory::flag_constant32",
-                    &parameter,
-                    proof,
-                ));
+                let native = "memory::flag_constant32";
+                rendering
+                    .identities
+                    .push(identity(i.pc, native, &parameter, proof));
             }
             if let Some(&domain) = rendering.roles.get(&i.pc) {
                 let value = scenario::global_index(i.operand).expect("profiled global address");
                 if definitions.name(domain, value).is_some() {
                     let parameter = format!("{:#x}", i.operand);
                     let proof = known(domain, value, true);
-                    rendering.identities.push(identity(
-                        i.pc,
-                        "memory::global_alias",
-                        &parameter,
-                        proof,
-                    ));
+                    let native = "memory::global_alias";
+                    rendering
+                        .identities
+                        .push(identity(i.pc, native, &parameter, proof));
                 }
             }
         }
@@ -193,7 +180,6 @@ impl<'a> Rendering<'a> {
             } else {
                 usage.domain
             };
-            definitions.require(domain)?;
             let proof = known(domain, value, definitions.name(domain, value).is_some());
             let pc = usage.constant_pc;
             rendering.constant_domains.insert(pc, (domain, false));
@@ -205,7 +191,7 @@ impl<'a> Rendering<'a> {
                 .identities
                 .push(identity(pc, "memory::copy", &parameter, proof));
         }
-        Ok(rendering)
+        rendering
     }
 
     fn following_pair(&self, i: &Instruction) -> Option<(&'a Instruction, &'a Instruction)> {
@@ -276,206 +262,49 @@ impl<'a> Rendering<'a> {
 
 /// Lift every reachable instruction and preserve the resource's remaining data.
 /// Every result is compiled and compared to the input before being returned.
-pub fn decompile(bytes: &[u8], definitions: &Definitions) -> Checked<Decompilation> {
-    decompile_with_context(bytes, definitions, Context::Unspecified)
-}
-
-pub fn decompile_with_context(
+/// The original header does not record whether the text has been normalized.
+pub fn decompile(
     bytes: &[u8],
     definitions: &Definitions,
     context: Context,
+    encoding: TextEncoding,
 ) -> Checked<Decompilation> {
-    decompile_with_profiles(
-        bytes,
-        definitions,
-        context,
-        super::operand_profiles::OperandProfiles::for_bytes(bytes, context),
-        symphonia_script::message::TextEncoding::ShiftJis,
-    )
-}
-
-/// Lift normalized UTF-8 scenarios to editable Unicode message literals.
-/// The script compiler verifies the same byte-for-byte round trip as for native binaries.
-pub fn decompile_utf8_with_context(
-    bytes: &[u8],
-    definitions: &Definitions,
-    context: Context,
-) -> Checked<Decompilation> {
-    decompile_with_profiles(
-        bytes,
-        definitions,
-        context,
-        super::operand_profiles::OperandProfiles::for_bytes(bytes, context),
-        symphonia_script::message::TextEncoding::Utf8,
-    )
+    let profiles = OperandProfiles::for_bytes(bytes, context);
+    decompile_with_profiles(bytes, definitions, context, profiles, encoding)
 }
 
 pub(super) fn decompile_with_profiles(
     bytes: &[u8],
     definitions: &Definitions,
     context: Context,
-    operand_profiles: super::operand_profiles::OperandProfiles,
-    encoding: symphonia_script::message::TextEncoding,
+    operand_profiles: OperandProfiles,
+    encoding: TextEncoding,
 ) -> Checked<Decompilation> {
     let mut analysis = scenario::Analysis::decode(bytes).map_err(|e| error(e.to_string()))?;
     analysis.text_encoding = encoding;
-    let header = analysis.header;
-    let base = header.code_base();
-    let offset_of = |pc: u32| base + pc as usize * 2;
-    let retained = analysis.recover_retained();
-    let mut labels = BTreeMap::new();
-    let mut tasks = BTreeSet::new();
-    let mut target = |pc, task, name| {
-        let offset = offset_of(pc);
-        labels.entry(offset).or_insert(name);
-        if task {
-            tasks.insert(offset);
-        }
-    };
-    let default = u32::from(header.default_pc);
-    let entry = offset_of(default);
-    target(default, true, "entry".to_owned());
-    let mut event_keys = BTreeSet::new();
-    for record in analysis.records.iter().filter(|r| r.active()) {
-        let kind = match record.kind {
-            0 => "actor",
-            1 => "region",
-            _ => "spawned",
-        };
-        let mut name = format!("{kind}_{}", record.key);
-        if !event_keys.insert((record.kind, record.key)) {
-            write!(name, "_r{}", record.index).unwrap();
-        }
-        target(record.pc, true, name);
-    }
-    for &pc in &retained {
-        // An unreachable jump after an early return often closes the true
-        // arm of an if/else. Splitting it into a task hides the enclosing branch.
-        if analysis.instructions[&pc].encoding.mnemonic != "jump"
-            && let Some((&previous, before)) = analysis.instructions.range(..pc).next_back()
-            && !retained.contains(&previous)
-            && before.end_pc() == pc
-            && matches!(before.encoding.mnemonic, "ret" | "end")
-        {
-            target(pc, true, format!("unused_{pc:04X}"));
-        }
-    }
-    for i in analysis.instructions.values() {
-        if let Some(pc) = i.target() {
-            let call = i.encoding.mnemonic == "call";
-            let prefix = if call { "sub" } else { "L" };
-            target(pc, call, format!("{prefix}_{pc:04X}"));
-        }
-    }
-    let auxiliary = header.auxiliary_offset();
-    if header.auxiliary_words != 0 && auxiliary <= bytes.len() {
-        labels
-            .entry(auxiliary)
-            .or_insert_with(|| "auxiliary".into());
-    }
-    // Normal resources have a header followed by ordered event records, then
-    // code. Overlapping headers and unknown inactive PCs retain explicit data.
-    let structured_events = base == 8 + analysis.records.len() * 12
-        && labels.range(..base).next().is_none()
-        && analysis
-            .records
-            .iter()
-            .all(|r| labels.contains_key(&offset_of(r.pc)));
-    let mut data = super::auxiliary::Data::new();
-    let mut scalar = |at, size, text| {
-        if !analysis.overlaps_code(at..at + size) {
-            data.insert(at, (size, text));
-        }
-    };
-    let mut reference = |offset, size, kind: &str, target: usize| {
-        if let Some(label) = labels.get(&target) {
-            scalar(offset, size, format!("{kind}({label});"));
-        }
-    };
-    reference(2, 2, "pc", entry);
-    if header.auxiliary_words != 0 {
-        reference(4, 2, "offset", auxiliary);
-    }
-    for record in &analysis.records {
-        reference(record.offset + 8, 4, "pc32", offset_of(record.pc));
-    }
-    let base_words = header.code_base_words;
-    let count = header.registry_count;
-    scalar(0, 2, format!("word({base_words}); // code base"));
-    scalar(6, 2, format!("word({count}); // event registry count"));
-    let mut imports = BTreeSet::new();
-    let mut events = String::new();
-    if structured_events {
-        writeln!(events, "events {{\n    entry {};", labels[&entry]).unwrap();
-        if analysis.header.auxiliary_words != 0 {
-            writeln!(events, "    auxiliary {};", labels[&auxiliary]).unwrap();
-        }
-    }
-    for record in &analysis.records {
-        let mut symbol = |domain: &str, value: u32| -> Checked<String> {
-            definitions.require(domain)?;
-            Ok(definitions.name(domain, value as i32).map_or_else(
-                || value.to_string(),
-                |name| {
-                    imports.insert(domain.split("::").next().unwrap().to_owned());
-                    name.to_owned()
-                },
-            ))
-        };
-        let kind = symbol("scenario::EventKind", record.kind)?;
-        let key = if context.is_field() && record.kind == 0 && (1..=10).contains(&record.key) {
-            symbol("characters::CharacterId", record.key)?
-        } else {
-            record.key.to_string()
-        };
-        if structured_events {
-            writeln!(
-                events,
-                "    on {kind}({key}) => {};",
-                labels[&offset_of(record.pc)]
-            )
-            .unwrap();
-        } else {
-            scalar(record.offset, 4, format!("dword({kind}); // event kind"));
-            scalar(record.offset + 4, 4, format!("dword({key}); // event key"));
-        }
-    }
-    if structured_events {
-        events.push_str("}\n\n");
-    }
-    let auxiliary_text = if analysis.header.auxiliary_words != 0 {
-        super::auxiliary::prepare(
-            bytes,
-            auxiliary,
-            &analysis,
-            &labels,
-            &data,
-            (definitions, context),
-        )?
+    let labels = registry::targets(&mut analysis);
+    let mut rendering =
+        Rendering::analyze(&analysis, &labels, definitions, context, operand_profiles);
+    let mut body = String::new();
+    let data = rendering.registry(&mut body)?;
+    let auxiliary_text =
+        super::auxiliary::prepare(&analysis, &labels, &data, (definitions, context))?;
+    let auxiliary = analysis.header.auxiliary_offset();
+    let structured_events = !body.is_empty();
+    let mut offset = if structured_events {
+        analysis.header.code_base()
     } else {
-        super::auxiliary::Plan::default()
+        0
     };
-    imports.extend(auxiliary_text.imports);
-    let mut body = events;
-    let mut offset = if structured_events { base } else { 0 };
-    let mut intrinsic = 0;
     #[derive(PartialEq)]
     enum Section {
         Task,
         Data,
     }
     let mut section = None;
-    let mut rendering = Rendering::analyze(
-        &analysis,
-        &labels,
-        &tasks,
-        definitions,
-        context,
-        operand_profiles,
-    )?;
-    rendering.imports.extend(imports);
+    rendering.imports.extend(auxiliary_text.imports);
     rendering.message_count = auxiliary_text.count;
-    let mut regions = regions::Regions::new(&analysis, &tasks);
+    let mut regions = regions::Regions::new(&analysis, &labels);
     while offset < bytes.len() {
         regions.close(&mut body, offset, false);
         if let Some(first) = regions.open_case(&mut body, offset)
@@ -486,7 +315,7 @@ pub(super) fn decompile_with_profiles(
         }
         let instruction = analysis.at_offset(offset);
         let label = labels.get(&offset);
-        let task = tasks.contains(&offset);
+        let task = label.is_some_and(|l| l.task);
         let close = match section {
             Some(Section::Task) => task || instruction.is_none(),
             Some(Section::Data) => label.is_some() || instruction.is_some(),
@@ -496,7 +325,7 @@ pub(super) fn decompile_with_profiles(
             body.push_str("}\n\n");
             section = None;
         }
-        if let Some(label) = label {
+        if let Some(label) = label.map(|l| &l.name) {
             if instruction.is_none() {
                 writeln!(body, "{label}:").unwrap();
             } else if task {
@@ -516,123 +345,7 @@ pub(super) fn decompile_with_profiles(
                 writeln!(body, "task code_{:04X}() {{", i.pc).unwrap();
                 section = Some(Section::Task);
             }
-            if regions.close(&mut body, offset, true) {
-                // The loop or else clause already emits this jump.
-                offset += i.encoding.size();
-                continue;
-            }
-            if i.encoding.mnemonic == "jump"
-                && let Some(first) = regions.shared_exit(offset, offset, false)
-            {
-                let switch = rendering.attempt(|render| {
-                    regions.switch(first, |at, guard| {
-                        let pc = analysis.at_offset(at)?.pc;
-                        render.attempt(|render| {
-                            let (after, Lifted::Branch(test, target)) = render.lift(pc)? else {
-                                return None;
-                            };
-                            guard
-                                .is_none_or(|next| target == next && after <= next)
-                                .then_some((after, test, target))
-                        })
-                    })
-                });
-                let keyword = if switch.is_some() { "switch" } else { "block" };
-                writeln!(body, "{}{keyword} {{", regions.parent_indent()).unwrap();
-                offset = first;
-                continue;
-            }
-            let start = offset;
-            let statement = if let Some((end, statement)) = rendering.attempt(|r| r.lift(i.pc)) {
-                offset = end;
-                statement
-            } else {
-                offset += i.encoding.size();
-                let target = || offset_of(i.operand as u32);
-                match i.encoding.mnemonic {
-                    "branch_false" => Lifted::Branch("result".into(), target()),
-                    "jump" => Lifted::Statement(regions.jump_text(target(), &labels[&target()])),
-                    "call" => Lifted::Statement(format!("call {};", labels[&target()])),
-                    "ret" => Lifted::Statement("return;".into()),
-                    "end" => Lifted::Statement("end;".into()),
-                    "arg" => Lifted::Statement("argument result;".into()),
-                    mnemonic => {
-                        intrinsic += 1;
-                        let opcode = i.operand as u8;
-                        let text = match mnemonic {
-                            "calc" => format!(
-                                "vm::calculate({});",
-                                semantics::calculator_name(opcode).unwrap()
-                            ),
-                            "proc" => match NativeProcedure::get(opcode) {
-                                Some(n) => format!("vm::native({});", n.name),
-                                None => format!("vm::native(0x{opcode:02X});"),
-                            },
-                            _ => {
-                                let expr = i
-                                    .operation()
-                                    .ok()
-                                    .and_then(|op| rendering.operand(i, op))
-                                    .ok_or_else(|| {
-                                        error(format!("unsupported instruction {mnemonic}"))
-                                    })?;
-                                format!("push {};", expr.text)
-                            }
-                        };
-                        Lifted::Statement(text)
-                    }
-                }
-            };
-            let indent = regions.indent();
-            match statement {
-                Lifted::Eval(expression) => {
-                    let writes = expression.operator.is_some_and(|op| op.writes_reference);
-                    if let Some(first) = regions.shared_exit(start, offset, true) {
-                        if expression.text == "1" {
-                            writeln!(body, "{indent}loop {{").unwrap();
-                        } else {
-                            writeln!(body, "{indent}loop while ({}) {{", expression.text).unwrap();
-                        }
-                        offset = first;
-                        continue;
-                    }
-                    if writes
-                        && let Some((first, test, update)) = rendering
-                            .attempt(|r| regions.counted_loop(start, offset, |pc| r.lift(pc)))
-                    {
-                        writeln!(
-                            body,
-                            "{indent}for ({}; {test}; {update}) {{",
-                            expression.text
-                        )
-                        .unwrap();
-                        offset = first;
-                        continue;
-                    }
-                    // Assignments and increments already finish a calculation.
-                    // Bare native calls leave the return value on the stack.
-                    let prefix = if writes && !expression.text.starts_with("native::") {
-                        ""
-                    } else {
-                        "result = "
-                    };
-                    writeln!(body, "{indent}{prefix}{};", expression.text)
-                }
-                Lifted::Statement(text) => writeln!(body, "{indent}{text}"),
-                Lifted::Branch(condition, target) => {
-                    if let Some(keyword) = regions.branch(start, target) {
-                        writeln!(body, "{indent}{keyword} ({condition}) {{")
-                    } else {
-                        regions.target(target);
-                        writeln!(
-                            body,
-                            "{indent}if_false ({condition}) goto {};",
-                            labels[&target]
-                        )
-                    }
-                }
-            }
-            .unwrap();
+            offset = rendering.statement(i, &mut regions, &mut body)?;
         } else {
             if section.is_none() {
                 body.push_str("data {\n");
@@ -642,32 +355,7 @@ pub(super) fn decompile_with_profiles(
                 writeln!(body, "    {text}").unwrap();
                 offset += size;
             } else {
-                let start = offset;
-                let padding = bytes[offset..].starts_with(&[0; 4]);
-                offset += 1;
-                while offset < bytes.len()
-                    && analysis.at_offset(offset).is_none()
-                    && !data.contains_key(&offset)
-                    && !labels.contains_key(&offset)
-                {
-                    if padding {
-                        if bytes[offset] != 0 {
-                            break;
-                        }
-                    } else if offset - start >= 32 || bytes[offset..].starts_with(&[0; 4]) {
-                        break;
-                    }
-                    offset += 1;
-                }
-                if bytes[start..offset].iter().all(|&b| b == 0) {
-                    writeln!(body, "    zeros({});", offset - start).unwrap();
-                    continue;
-                }
-                let mut hex = String::new();
-                for b in &bytes[start..offset] {
-                    write!(hex, "{b:02X}").unwrap();
-                }
-                writeln!(body, "    hex(\"{hex}\");").unwrap();
+                offset = rendering.raw(&data, offset, &mut body);
             }
         }
     }
@@ -675,7 +363,7 @@ pub(super) fn decompile_with_profiles(
     if section.is_some() {
         body.push_str("}\n");
     }
-    if let Some(label) = labels.get(&bytes.len()) {
+    if let Some(label) = labels.get(&bytes.len()).map(|l| &l.name) {
         writeln!(body, "{label}:").unwrap();
     }
     rendering.check_definitions()?;
@@ -704,6 +392,7 @@ pub(super) fn decompile_with_profiles(
             bytes.len()
         )));
     }
+    let intrinsic = rendering.intrinsic;
     Ok(Decompilation {
         source,
         instructions: analysis.instructions.len(),
@@ -758,19 +447,18 @@ impl Expression {
         let right = right.operand(precedence + u8::from(precedence != 1));
         format!("{left} {symbol} {right}")
     }
-    fn binary(opcode: u8, symbol: &'static str, left: Self, right: Self) -> Self {
+    fn binary(spec: CalculatorSpec, left: Self, right: Self) -> Self {
+        let symbol = spec.symbol;
         Self {
             text: Self::infix(symbol, &left, &right),
-            constant: left
-                .constant
-                .zip(right.constant)
-                .and_then(|(a, b)| super::constant::binary(opcode, a, b)),
-            binary: matches!(opcode, 0x31 | 0x37)
+            constant: spec.fold(left.constant, right.constant),
+            binary: matches!(spec.opcode, 0x31 | 0x37)
                 .then(|| (symbol, Box::new(left), Box::new(right))),
             ..Self::default()
         }
     }
-    fn prefix(opcode: u8, symbol: &str, value: Self) -> Self {
+    fn prefix(spec: CalculatorSpec, value: Self) -> Self {
+        let symbol = spec.spelling();
         // A leading minus followed by a number is a single signed push.
         // Adjacent signs can also lex as increment or decrement.
         let grouped = (symbol == "-" && value.text.starts_with(|c: char| c.is_ascii_digit()))
@@ -781,9 +469,7 @@ impl Expression {
             } else {
                 format!("{symbol}{}", value.operand(PREFIX_PRECEDENCE))
             },
-            constant: value
-                .constant
-                .and_then(|n| super::constant::unary(opcode, n)),
+            constant: spec.fold(value.constant, None),
             ..Self::default()
         }
     }
@@ -815,6 +501,11 @@ impl<'a> Rendering<'a> {
         Some(proof)
     }
 
+    fn use_domain(&mut self, domain: &str) {
+        self.imports
+            .insert(domain.split("::").next().unwrap().into());
+    }
+
     fn annotate(
         &mut self,
         expr: &mut Expression,
@@ -825,8 +516,7 @@ impl<'a> Rendering<'a> {
         let Some((name, spelling)) = self.definitions.spelling(domain, value, bound) else {
             return Some((domain, value, Spelling::Numeric));
         };
-        self.imports
-            .insert(domain.split("::").next().unwrap().into());
+        self.use_domain(domain);
         if let Some(width) = expr.literal_width {
             expr.text = spell_literal(width, value, name);
         } else if matches!(domain, "scenario::DialogueFlag" | "scenario::AnimationFlag")
@@ -967,6 +657,153 @@ enum Lifted {
 }
 
 impl Rendering<'_> {
+    /// Emit one expression, region opener, or explicit stack instruction.
+    /// The caller resumes at the first unconsumed byte.
+    fn statement(
+        &mut self,
+        i: &Instruction,
+        regions: &mut regions::Regions<'_>,
+        body: &mut String,
+    ) -> Checked<usize> {
+        let start = i.offset;
+        if regions.close(body, start, true) {
+            // The loop or else clause already emits this jump.
+            return Ok(i.end_offset());
+        }
+        let indent = regions.indent();
+        if i.encoding.mnemonic == "jump"
+            && let Some(first) = regions.shared_exit(start, start, false)
+        {
+            let switch = self.attempt(|r| {
+                regions.switch(first, |at, guard| {
+                    let pc = r.analysis.at_offset(at)?.pc;
+                    r.attempt(|r| {
+                        let (end, Lifted::Branch(test, target)) = r.lift(pc)? else {
+                            return None;
+                        };
+                        guard
+                            .is_none_or(|next| target == next && end <= next)
+                            .then_some((end, test, target))
+                    })
+                })
+            });
+            let keyword = if switch.is_some() { "switch" } else { "block" };
+            writeln!(body, "{indent}{keyword} {{").unwrap();
+            return Ok(first);
+        }
+        let (end, line) = if let Some(lifted) = self.attempt(|r| r.lift(i.pc)) {
+            lifted
+        } else {
+            (i.end_offset(), self.single(i, regions)?)
+        };
+        match line {
+            Lifted::Eval(expr) => {
+                let text = expr.text;
+                let writes = expr.operator.is_some_and(|op| op.writes_reference);
+                if let Some(first) = regions.shared_exit(start, end, true) {
+                    if text == "1" {
+                        writeln!(body, "{indent}loop {{").unwrap();
+                    } else {
+                        writeln!(body, "{indent}loop while ({text}) {{").unwrap();
+                    }
+                    return Ok(first);
+                }
+                if writes
+                    && let Some((first, test, update)) =
+                        self.attempt(|r| regions.counted_loop(start, end, |pc| r.lift(pc)))
+                {
+                    writeln!(body, "{indent}for ({text}; {test}; {update}) {{").unwrap();
+                    return Ok(first);
+                }
+                // Bare native calls leave the return value on the stack.
+                let prefix = if writes && !text.starts_with("native::") {
+                    ""
+                } else {
+                    "result = "
+                };
+                writeln!(body, "{indent}{prefix}{text};")
+            }
+            Lifted::Statement(text) => writeln!(body, "{indent}{text}"),
+            Lifted::Branch(condition, target) => {
+                if let Some(keyword) = regions.branch(start, target) {
+                    writeln!(body, "{indent}{keyword} ({condition}) {{")
+                } else {
+                    regions.target(target);
+                    let label = &self.labels[&target].name;
+                    writeln!(body, "{indent}if_false ({condition}) goto {label};")
+                }
+            }
+        }
+        .unwrap();
+        Ok(end)
+    }
+
+    fn single(&mut self, i: &Instruction, regions: &mut regions::Regions<'_>) -> Checked<Lifted> {
+        let target = || self.analysis.header.offset(i.operand as u32);
+        let op = i
+            .operation()
+            .map_err(|_| error(format!("unsupported instruction {}", i.encoding.mnemonic)))?;
+        let text = match op {
+            Op::BranchFalse(_) => return Ok(Lifted::Branch("result".into(), target())),
+            Op::Jump(_) => regions.jump_text(target(), &self.labels[&target()].name),
+            Op::Call(_) => format!("call {};", self.labels[&target()].name),
+            Op::Return => "return;".into(),
+            Op::End => "end;".into(),
+            Op::Argument => "argument result;".into(),
+            _ => {
+                self.intrinsic += 1;
+                match op {
+                    Op::Calculate(op) => format!(
+                        "vm::calculate({});",
+                        semantics::calculator_name(op).unwrap()
+                    ),
+                    Op::Native(op) => match NativeProcedure::get(op) {
+                        Some(n) => format!("vm::native({});", n.name),
+                        None => format!("vm::native(0x{op:02X});"),
+                    },
+                    _ => {
+                        let expr = self.operand(i, op).ok_or_else(|| {
+                            error(format!("unsupported instruction {}", i.encoding.mnemonic))
+                        })?;
+                        format!("push {};", expr.text)
+                    }
+                }
+            }
+        };
+        Ok(Lifted::Statement(text))
+    }
+
+    /// Keep long zero runs separate from retained data and never consume
+    /// another label, instruction or relocatable word.
+    fn raw(&self, data: &super::auxiliary::Data, start: usize, body: &mut String) -> usize {
+        let bytes = &self.analysis.data;
+        let padding = bytes[start..].starts_with(&[0; 4]);
+        let mut end = start + 1;
+        while end < bytes.len()
+            && self.analysis.at_offset(end).is_none()
+            && !data.contains_key(&end)
+            && !self.labels.contains_key(&end)
+        {
+            if padding && bytes[end] != 0
+                || !padding && (end - start >= 32 || bytes[end..].starts_with(&[0; 4]))
+            {
+                break;
+            }
+            end += 1;
+        }
+        let raw = &bytes[start..end];
+        if raw.iter().all(|&b| b == 0) {
+            writeln!(body, "    zeros({});", raw.len()).unwrap();
+        } else {
+            body.push_str("    hex(\"");
+            for b in raw {
+                write!(body, "{b:02X}").unwrap();
+            }
+            body.push_str("\");\n");
+        }
+        end
+    }
+
     /// Speculation about a structured control-flow region must leave no identity
     /// observations behind if we have to print the underlying VM instructions.
     fn attempt<T>(&mut self, lift: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
@@ -1026,7 +863,7 @@ impl Rendering<'_> {
                             line.next_if(|i| i.encoding.mnemonic == "branch_false")
                         {
                             // PC targets are relative to the same code base as i.
-                            let target = analysis.header.code_base() + branch.operand as usize * 2;
+                            let target = analysis.header.offset(branch.operand as u32);
                             return Some((
                                 branch.end_offset(),
                                 Lifted::Branch(expression.text, target),
@@ -1084,17 +921,13 @@ impl Rendering<'_> {
     ) -> Option<Expression> {
         let mut right = stack.pop()?;
         let op = spec.opcode;
-        let symbol = match op {
-            3 => "++",
-            4 => "--",
-            _ => spec.symbol,
-        };
         Some(match spec.form {
-            OperatorForm::Prefix | OperatorForm::Noop => Expression::prefix(op, symbol, right),
-            OperatorForm::Postfix => {
-                let sign = if op == 1 { "++" } else { "--" };
-                Expression::text(format!("{}{sign}", right.operand(POSTFIX_PRECEDENCE)))
-            }
+            OperatorForm::Prefix | OperatorForm::Noop => Expression::prefix(spec, right),
+            OperatorForm::Postfix => Expression::text(format!(
+                "{}{}",
+                right.operand(POSTFIX_PRECEDENCE),
+                spec.spelling()
+            )),
             OperatorForm::Index => Expression::text(format!(
                 "{}[{}]",
                 stack.pop()?.operand(POSTFIX_PRECEDENCE),
@@ -1122,7 +955,7 @@ impl Rendering<'_> {
                     name(&mut right, &left, op == 0x22);
                     name(&mut left, &right, op == 0x23);
                 }
-                Expression::binary(op, symbol, left, right)
+                Expression::binary(spec, left, right)
             }
             _ => return None,
         })
@@ -1212,6 +1045,7 @@ impl Rendering<'_> {
 }
 
 mod regions;
+mod registry;
 
 /// Keep the large native configuration calls useful to edit one parameter at a
 /// time. Nested calls stay intact; splitting does not change token order.
@@ -1291,14 +1125,8 @@ pub(super) fn message_expression(
 ) -> Checked<Option<MessageExpression>> {
     let analysis = scenario::analyze_message(bytes).map_err(error)?;
     let labels = BTreeMap::new();
-    let mut rendering = Rendering::analyze(
-        &analysis,
-        &labels,
-        &BTreeSet::from([0]),
-        definitions,
-        context,
-        Default::default(),
-    )?;
+    let mut rendering =
+        Rendering::analyze(&analysis, &labels, definitions, context, Default::default());
     let Some((end, Lifted::Eval(mut expression))) = rendering.lift(0) else {
         return Ok(None);
     };

@@ -1,6 +1,6 @@
 //! Prepared menu artwork; slots themselves belong to the persistence service.
 use anyhow::{Context, Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 pub mod casino;
 pub mod document;
@@ -139,22 +139,7 @@ pub struct MenuArt {
     pub labels: BTreeMap<String, String>,
     pub sprites: MenuSprites,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct WindowArt {
-    pub patterns: [usize; 6],
-    pub heading: Option<usize>,
-    pub cursor: Option<usize>,
-    pub cursor_motion: [f32; 2],
-    pub cursor_trail_alpha: u8,
-    /// A plain beveled window has no decorative slices.
-    pub slices: Option<[usize; 12]>,
-    pub outset: u8,
-    pub flourish_outset: [u8; 2],
-    pub right_flourish_inset: [u8; 2],
-    pub foot_outset: u8,
-    pub left_joins: [u8; 2],
-    pub left_strip: [u8; 2],
-}
+pub type WindowArt = document::Window<usize>;
 asset_choices! {
     script;
     #[derive(PartialOrd, Ord)]
@@ -207,52 +192,11 @@ impl MenuSprites {
     }
 }
 
-fn decode_art_group<T: serde::de::DeserializeOwned + Default>(
-    value: serde_json::Value,
-    diagnostics: &crate::diagnostics::Diagnostics,
-    scope: &str,
-) -> Result<T> {
-    if value.is_null() {
-        return Ok(T::default());
-    }
-    Ok(diagnostics
-        .attempt(
-            scope,
-            serde_json::from_value(value).map_err(anyhow::Error::from),
-        )?
-        .unwrap_or_default())
-}
-fn decode_art_rows<K: serde::de::DeserializeOwned + Ord, V: serde::de::DeserializeOwned>(
-    value: serde_json::Value,
-    diagnostics: &crate::diagnostics::Diagnostics,
-    scope: &str,
-) -> Result<BTreeMap<K, V>> {
-    let rows: BTreeMap<String, serde_json::Value> = decode_art_group(value, diagnostics, scope)?;
-    let mut accepted = BTreeMap::new();
-    for (key, value) in rows {
-        let row = serde_json::Value::Object([(key.clone(), value)].into_iter().collect());
-        if let Some(row) = diagnostics.attempt(
-            &format!("{scope} {key}"),
-            serde_json::from_value::<BTreeMap<K, V>>(row).map_err(anyhow::Error::from),
-        )? {
-            accepted.extend(row);
-        }
-    }
-    Ok(accepted)
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MenuTexture {
-    pub path: String,
-    pub width: u32,
-    pub height: u32,
-    pub repeat: bool,
-    /// Window patterns take opacity from their vertex color, not the image.
-    pub opaque: bool,
-}
+pub use document::Image as MenuTexture;
 
 impl MenuTexture {
     fn contains(&self, rect: [u32; 4]) -> bool {
-        crate::contains_rect([self.width, self.height], rect)
+        crate::contains_rect(self.size, rect)
     }
 }
 impl MenuArt {
@@ -282,12 +226,13 @@ impl MenuArt {
             .windows
             .get(&index)
             .context("missing menu window style")?;
-        let pattern = window
-            .patterns
+        let pattern = *window
+            .patterns()
             .get(background)
             .context("invalid menu background selection")?;
-        for &index in std::iter::once(pattern)
-            .chain(window.slices.iter().flatten())
+        for &index in std::iter::once(&pattern)
+            .chain(window.frame.as_ref().map(|_| &window.fill))
+            .chain(window.frame.iter().flatten())
             .chain(&window.heading)
             .chain(&window.cursor)
         {
@@ -303,7 +248,7 @@ impl MenuArt {
             .context("missing selected menu texture")?;
         crate::validate_asset_path(&texture.path)?;
         ensure!(
-            texture.width > 0 && texture.height > 0,
+            !texture.size.contains(&0),
             "unavailable menu image dimensions: {}",
             texture.path
         );
@@ -372,7 +317,7 @@ impl MenuArt {
     ) -> Result<()> {
         self.validate_structure()?;
         for (&index, window) in &self.windows {
-            for background in 0..window.patterns.len() {
+            for background in 0..window.patterns().len() {
                 self.validate_window(index, background)?;
             }
         }
@@ -405,9 +350,8 @@ impl MenuArt {
             (Sprite::Leader, 1),
             (Sprite::WorldHud, 7),
         ] {
-            ensure!(
-                self.sprites.group(group)?.len() == count,
-                "invalid menu sprite group {group:?}"
+            requirements!("invalid menu sprite group {group:?}" =>
+                self.sprites.group(group)?.len() == count
             );
         }
         for (&group, rects) in &self.sprites.rects {
@@ -415,12 +359,10 @@ impl MenuArt {
                 self.sprite_with_texture(group, index)?;
             }
         }
-        ensure!(
-            self.sprites.number_colors.len() == 18
-                && self.sprites.bar_colors.len() == 3
-                && self.sprites.names.len() == character_count
-                && self.sprites.names.iter().all(|name| !name.is_empty()),
-            "incomplete menu glyph styles"
+        requirements!("incomplete menu glyph styles" =>
+            self.sprites.number_colors.len() == 18, self.sprites.bar_colors.len() == 3,
+            self.sprites.names.len() == character_count,
+            self.sprites.names.iter().all(|name| !name.is_empty())
         );
         Ok(())
     }

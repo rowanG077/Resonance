@@ -15,7 +15,6 @@ impl ActionResources {
         files: &Files,
         row: &battle_projectile::Projectile,
         hit: resonance_battle::HitRule,
-        cooldown: u8,
         banks: &[(u8, &EffectResource)],
     ) -> Result<Arc<ProjectileDefinition>> {
         if let Some(reason) = &row.bindings.unsupported_reason {
@@ -64,14 +63,8 @@ impl ActionResources {
             clash,
             ..Default::default()
         };
-        let definition = ProjectileDefinition::from_document(
-            row,
-            bindings.spawn_offset,
-            hit,
-            cooldown,
-            birth,
-            effects,
-        );
+        let definition =
+            ProjectileDefinition::from_document(row, bindings.spawn_offset, hit, birth, effects);
         definition.validate()?;
         Ok(Arc::new(definition))
     }
@@ -85,25 +78,21 @@ pub(super) fn stationary_contact(
     shape: HitShape,
     [radius, height]: [f32; 2],
 ) -> anyhow::Result<ProjectileDefinition> {
+    let hit = resources.prepared.native_hit(
+        hit,
+        &resources.rules.recoil,
+        resources.sound,
+        Some(&resources.techniques),
+    )?;
     Ok(ProjectileDefinition {
         lifetime: Some(lifetime),
         contact: Some(ProjectileContact {
-            hit: resources.prepared.native_hit(
-                hit,
-                resources.recoil,
-                resources.sound,
-                Some(&resources.techniques),
-            )?,
-            cooldown: hit.cooldown,
-            repeat_limit: 0,
+            hit,
             radius,
             height,
             shape,
-            offset: [0.; 3],
-            radius_growth: 0.,
-            height_growth: 0.,
             survives_contact: true,
-            clashes: false,
+            ..Default::default()
         }),
         ..Default::default()
     })

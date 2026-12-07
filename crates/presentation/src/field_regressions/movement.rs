@@ -292,14 +292,15 @@ fn stacked_blocks_can_be_moved_in_martel_triet_and_palmacosta() -> Result<()> {
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
 fn asgard_crates_can_be_pushed_and_pulled_to_reach_the_backdoor() -> Result<()> {
-    let mut field = ASGARD_RANCH.configured(208, |entry| {
+    let install = Install::new()?;
+    let mut field = ASGARD_RANCH.prepared(&install.field(208)?, |entry| {
         set_mission(entry, 0xe0, 3200)?;
         let party = entry.persistent.party.as_mut().unwrap();
         party.formation = [5, 2, 3]
             .into_iter()
-            .map(native::<resonance_content::characters::Entry>)
+            .map(|id| install.base.native_key(id))
             .collect::<Result<_>>()?;
-        party.field_leader = Some(native(5)?);
+        party.field_leader = Some(install.base.native_key(5)?);
         Ok(())
     })?;
     field.regain_control()?;
@@ -317,7 +318,6 @@ fn asgard_crates_can_be_pushed_and_pulled_to_reach_the_backdoor() -> Result<()> 
             assert!((end[axis] - start[axis] - movement[axis] * 150. * cells as f32).abs() < 1.);
         }
     }
-    let player = field.events.world.controlled_actor;
     for target in [
         [1425., 750.],
         [1425., 1030.],
@@ -325,13 +325,10 @@ fn asgard_crates_can_be_pushed_and_pulled_to_reach_the_backdoor() -> Result<()> 
         [1575., 1500.],
     ] {
         for _ in 0..240 {
-            let position = field.actor(player).position;
-            let delta = [target[0] - position[0], target[1] - position[1]];
-            let distance = delta[0].hypot(delta[1]);
-            if distance < 5. || field.events.world.field_transition.is_some() {
+            let Some(input) = field.approach(target, 5.) else {
                 break;
-            }
-            field.step(field.walking(delta.map(|v| v / distance)))?;
+            };
+            field.step(input)?;
         }
     }
     field.check_field(215)
@@ -339,14 +336,8 @@ fn asgard_crates_can_be_pushed_and_pulled_to_reach_the_backdoor() -> Result<()> 
 
 fn block_input(field: &Scene, direction: [f32; 2]) -> FieldInput {
     use resonance_events::input::{Button, Buttons};
-    let camera = field.camera();
-    let angle =
-        -(camera.target[0] - camera.position[0]).atan2(camera.target[1] - camera.position[1]);
-    let angle = (angle / std::f32::consts::FRAC_PI_2).round() * std::f32::consts::FRAC_PI_2;
-    let direction = [
-        angle.cos() * direction[0] + angle.sin() * direction[1],
-        -angle.sin() * direction[0] + angle.cos() * direction[1],
-    ];
+    use std::f32::consts::FRAC_PI_2;
+    let direction = field.relative_to_camera(direction, |a| (a / FRAC_PI_2).round() * FRAC_PI_2);
     FieldInput {
         direction,
         held_buttons: [

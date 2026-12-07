@@ -1,46 +1,36 @@
 //! Each recipe ingredient supplies one action or a choice of scene phases.
 use crate::{battle_normal::Event, battle_voice::Sound, characters};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::BTreeMap;
-use symphonia_script::{AssetSchema, TryMap};
+use symphonia_script::TryMap;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema, TryMap)]
-#[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
+#[symphonia_script::asset(strict, sparse(voices), omit_none, PartialEq, TryMap)]
+#[serde(bound(deserialize = "V: Deserialize<'de>"))]
 pub struct Execution<V = Sound> {
     pub roles: [Role<V>; 2],
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<[u8; 3]>,
     /// Used when neither the recipe nor its scene sets a stage color.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_color: Option<[u8; 3]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub voices: Vec<PairVoice<V>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema, TryMap)]
-#[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
+#[symphonia_script::asset(strict, sparse(events), omit_none, PartialEq, TryMap)]
+#[serde(bound(deserialize = "V: Deserialize<'de>"))]
 pub struct Role<V = Sound> {
     pub source: RoleSource,
     /// Allow interchangeable form participants to use this lane's phase.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub form_phase: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<RolePlacement>,
     pub visible: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temporary_weapons: Option<TemporaryWeapons>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opening_voice: Option<V>,
     /// Start at the first positive forward movement or target traversal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward_feedback: Option<Feedback>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<(u16, Callback)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict, PartialEq)]
 pub enum RoleSource {
     /// Any owner of the matching ingredient can perform this local martial action.
     Action(crate::action::Key),
@@ -64,8 +54,7 @@ impl RoleSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, PartialEq)]
 pub struct TemporaryWeapons {
     /// Equip the scene's first part in both hands on the original rig.
     #[serde(default)]
@@ -75,47 +64,56 @@ pub struct TemporaryWeapons {
     pub release_sound: Sound,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct Feedback {
     pub duration: u16,
     pub limit: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, AssetSchema)]
-#[serde(deny_unknown_fields)]
+#[symphonia_script::asset(strict, Copy, PartialEq)]
 pub struct RolePlacement {
     pub direction: [f32; 3],
     pub distance: f32,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema, TryMap)]
-#[serde(deny_unknown_fields, bound(deserialize = "V: Deserialize<'de>"))]
+#[symphonia_script::asset(strict, omit_none, PartialEq, TryMap)]
+#[serde(bound(deserialize = "V: Deserialize<'de>"))]
 pub struct PairVoice<V = Sound> {
     /// Omit for a line shared by all eligible pairs.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub characters: Option<[characters::Key; 2]>,
     /// Index of the speaking role in this ordered pair.
     pub speaker: u8,
     pub sound: V,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, AssetSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum Origin {
+#[symphonia_script::asset(snake_case, strict, Copy, PartialEq, TryMap)]
+pub enum Origin<B = ()> {
     World([f32; 3]),
     ActorRoot,
     ActorAim,
     TargetRoot,
     TargetAim,
-    TargetAimHeight { minimum_height: f32 },
-    TargetRootOffset { offset: [f32; 3], rotated: bool },
-    TargetAimOffset { offset: [f32; 3], rotated: bool },
-    WorldOffset { offset: [f32; 3], rotated: bool },
+    TargetAimHeight {
+        minimum_height: f32,
+    },
+    TargetRootOffset {
+        offset: [f32; 3],
+        rotated: bool,
+    },
+    TargetAimOffset {
+        offset: [f32; 3],
+        rotated: bool,
+    },
+    WorldOffset {
+        offset: [f32; 3],
+        rotated: bool,
+    },
+    /// A bound joint lives on the prepared actor, never in authored scene coordinates.
+    #[serde(skip)]
+    Bone(B),
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, AssetSchema)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
+#[symphonia_script::asset(snake_case, strict, PartialEq)]
 pub enum Callback {
     Effect {
         member: u16,
@@ -180,9 +178,8 @@ impl<V> Execution<V> {
                 ),
             }
             if let Some(weapons) = &role.temporary_weapons {
-                ensure!(
-                    weapons.release_bones.iter().all(|bone| !bone.is_empty()),
-                    "empty Unison weapon release bone"
+                requirements!("empty Unison weapon release bone" =>
+                    weapons.release_bones.iter().all(|bone| !bone.is_empty())
                 );
             }
             for (index, (tick, event)) in role.events.iter().enumerate() {
@@ -228,23 +225,20 @@ impl<V> Execution<V> {
                 }
             }
             if let Some(placement) = role.placement {
-                ensure!(
-                    super::Host::valid_direction(&placement.direction)
-                        && placement.distance.is_finite()
-                        && placement.distance >= 0.,
-                    "invalid authored Unison placement"
+                requirements!("invalid authored Unison placement" =>
+                    super::Host::valid_direction(&placement.direction),
+                    placement.distance.is_finite(), placement.distance >= 0.
                 );
             }
         }
         for voice in &self.voices {
-            ensure!(
-                voice.speaker < 2
-                    && voice.characters.as_ref().is_none_or(|[first, second]| {
-                        first != second
-                            && self.roles[0].source.accepts(first)
-                            && self.roles[1].source.accepts(second)
-                    }),
-                "invalid authored Unison pair voice"
+            requirements!("invalid authored Unison pair voice" =>
+                voice.speaker < 2,
+                voice.characters.as_ref().is_none_or(|[first, second]| {
+                    first != second
+                        && self.roles[0].source.accepts(first)
+                        && self.roles[1].source.accepts(second)
+                })
             );
         }
         Ok(())
