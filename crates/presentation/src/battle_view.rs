@@ -520,9 +520,10 @@ impl View {
         let scenery = stage
             .layers
             .iter()
+            .enumerate()
             .filter(|_| stage_valid)
-            .map(|(&slot, part)| (slot, Part::load(part.clone(), server)))
-            .collect();
+            .map(|(slot, layer)| Ok((u8::try_from(slot)?, Part::load(layer.model.clone(), server))))
+            .collect::<Result<_>>()?;
         let mut prepared = BTreeMap::new();
         let mut model_particles = model_particles::Pool::default();
         for model in models {
@@ -852,15 +853,17 @@ impl View {
             battle_projection(),
             -4,
         );
+        let mut foreground_order = 0;
         for (slot, part) in &self.scenery {
             part.visible(commands, true);
 
-            let layer = self
-                .stage
-                .foreground_layers
-                .iter()
-                .position(|entry| entry == slot)
-                .map_or(Layer::Scene(0), |order| Layer::Foreground(order as u8));
+            let layer = if self.stage.layers[usize::from(*slot)].foreground {
+                let order = foreground_order;
+                foreground_order += 1;
+                Layer::Foreground(order)
+            } else {
+                Layer::Scene(0)
+            };
             for &(draw, index) in &part.draws {
                 commands.entity(draw).insert(DrawOrder(
                     layer,
@@ -987,8 +990,9 @@ impl View {
         let order = ActorOrder::new(frame, &sampling.independent)?;
         for (slot, part) in &self.scenery {
             let result = (|| -> Result<()> {
-                let attachment = match self.stage.scenery_bones.get(slot) {
-                    Some(&bone) => Mat4::from_cols_array_2d(&scenery_poses[&0][usize::from(bone)]),
+                let layer = &self.stage.layers[usize::from(*slot)];
+                let attachment = match layer.joint {
+                    Some(bone) => Mat4::from_cols_array_2d(&scenery_poses[&0][usize::from(bone)]),
                     None => Mat4::IDENTITY,
                 };
                 let world = stage_world
@@ -1012,10 +1016,7 @@ impl View {
                     surfaces,
                 )?;
                 part.stage_materials(
-                    self.stage
-                        .texture_animations
-                        .get(slot)
-                        .map_or(&[], Vec::as_slice),
+                    &layer.texture_animations,
                     (
                         self.scenery_tick,
                         (sampling.next_tick, sampling_input.alpha),
@@ -1539,7 +1540,6 @@ impl Part {
                 server
                     .load_builder()
                     .with_settings(|s: &mut ImageLoaderSettings| {
-                        s.is_srgb = false;
                         s.sampler = ImageSampler::linear();
                     })
                     .load(path.clone())
@@ -2304,7 +2304,7 @@ mod tests {
             },
         ))
         .init_asset::<Image>()
-        .register_asset_loader(bevy::image::ImageLoader::new(
+        .register_asset_loader(crate::texture::Loader(
             bevy::image::CompressedImageFormats::NONE,
         ));
         let server = app.world().resource::<AssetServer>().clone();

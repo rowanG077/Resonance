@@ -59,7 +59,13 @@ fn command_view(view: &View) -> Value {
 }
 
 impl Owner {
-    pub(crate) fn replay_phase(&self) -> Option<(u16, BattlePhase, u32)> {
+    pub(crate) fn replay_phase(
+        &self,
+    ) -> Option<(
+        &resonance_content::battle_rules::FormationKey,
+        BattlePhase,
+        u32,
+    )> {
         let Phase::Scene(scene) = &self.phase else {
             return None;
         };
@@ -148,7 +154,7 @@ impl Owner {
                 });
                 json!({
                     "actor": index, "side": if actor.side == Side::Party { 0 } else { 1 },
-                    "character": scene.characters.get(index).map(|&character| character as u8),
+                    "character": scene.characters.get(index),
                     "companion_policy": ActorId::from_index(index).ok()
                         .and_then(|actor| scene.core.companion_choices(actor))
                         .map(|policy| json!({"raw": policy})),
@@ -353,7 +359,7 @@ impl Owner {
                 .enumerate()
                 .map(|(index, actor)| json!({
                     "actor": index,
-                    "character": scene.characters.get(index).map(|&character| character as u8),
+                    "character": scene.characters.get(index),
                     "availability": format!("{:?}", actor.availability),
                     "hp": actor.hp, "max_hp": actor.equipment.max_hp,
                     "tp": actor.tp, "max_tp": actor.equipment.max_tp,
@@ -369,7 +375,7 @@ impl Owner {
             scene
                 .candidate
                 .as_ref()
-                .map(|candidate| candidate.items().counts)
+                .map(|candidate| &candidate.persistent_party().items)
         );
         // This is the candidate's actual persistent snapshot, not an export
         // synthesized by the recorder from live or retained actor/model state.
@@ -379,8 +385,8 @@ impl Owner {
             let party = candidate.persistent_party();
             json!({
                 "formation": party.formation,
-                "members": party.members.iter().enumerate().map(|(index, member)| json!({
-                    "character": index + 1,
+                "members": party.members.iter().map(|member| json!({
+                    "character": member.character,
                     "hp": member.hp, "tp": member.tp,
                     "ailments": member.ailments, "queued_buffs": member.queued_buffs,
                 })).collect::<Vec<_>>(),
@@ -393,35 +399,35 @@ impl Owner {
         {
             use resonance_game::battle::results::ResultNotice;
             let notices: Vec<_> = pending.results.notices.iter().map(|notice| match notice {
-                ResultNotice::Level { character, level } => json!({"kind": "level", "character": *character as u8, "level": level}),
-                ResultNotice::TpRecovery { character, amount } => json!({"kind": "tp_recovery", "character": *character as u8, "amount": amount}),
+                ResultNotice::Level { character, level } => json!({"kind": "level", "character": character, "level": level}),
+                ResultNotice::TpRecovery { character, amount } => json!({"kind": "tp_recovery", "character": character, "amount": amount}),
                 ResultNotice::MaximumVital { character, vital, amount } =>
-                    json!({"kind": "maximum_vital", "character": *character as u8,
+                    json!({"kind": "maximum_vital", "character": character,
                         "vital": format!("{vital:?}"), "amount": amount}),
                 ResultNotice::HappinessExperience { character, amount } =>
-                    json!({"kind": "happiness_experience", "character": *character as u8, "amount": amount}),
+                    json!({"kind": "happiness_experience", "character": character, "amount": amount}),
                 ResultNotice::HappinessGald { character, amount } =>
-                    json!({"kind": "happiness_gald", "character": *character as u8, "amount": amount}),
+                    json!({"kind": "happiness_gald", "character": character, "amount": amount}),
                 ResultNotice::Technique { character, technique } =>
-                    json!({"kind": "technique", "character": *character as u8, "technique": technique.0}),
+                    json!({"kind": "technique", "character": character, "technique": technique}),
                 ResultNotice::CompoundEx { character } =>
-                    json!({"kind": "compound_ex", "character": *character as u8}),
+                    json!({"kind": "compound_ex", "character": character}),
                 ResultNotice::Title { character, title } =>
-                    json!({"kind": "title", "character": *character as u8, "title": title}),
+                    json!({"kind": "title", "character": character, "title": title}),
                 ResultNotice::Cooking { character, recipe, success } =>
-                    json!({"kind": "cooking", "character": *character as u8, "recipe": recipe, "success": success}),
+                    json!({"kind": "cooking", "character": character, "recipe": recipe, "success": success}),
             }).collect();
             diagnostic["results"] = json!({
                 "pending_party": pending.party,
                 "gameplay_random": pending.gameplay_random,
                 "accepted": pending.accepted,
-                "cook_prompt": pending.results.cook_prompt.map(|character| character as u8),
+                "cook_prompt": pending.results.cook_prompt.as_ref().map(|chef| &chef.character),
                 "notices": notices,
                 "cards": scene.hud.results_diagnostic(),
                 "live_actors": scene.core.actors().iter().enumerate()
                     .filter(|(_, actor)| actor.side == Side::Party)
                     .map(|(index, actor)| json!({
-                        "actor": index, "character": scene.characters.get(index).map(|&character| character as u8),
+                        "actor": index, "character": scene.characters.get(index),
                         "hp": actor.hp, "max_hp": actor.equipment.max_hp,
                         "tp": actor.tp, "max_tp": actor.equipment.max_tp,
                         "overlimit_charge": actor.overlimit.charge(), "overlimit_remaining": actor.overlimit.remaining(),

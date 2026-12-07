@@ -356,7 +356,7 @@ impl ControllerSample {
 pub(crate) struct Frame {
     slots: [ControllerSample; 4],
     connected: [bool; 4],
-    assigned_artes: Vec<(ActorId, resonance_battle::TechniqueId)>,
+    assigned_artes: Vec<(ActorId, resonance_content::arte::document::Key)>,
 }
 impl Frame {
     pub fn unison_input(
@@ -449,25 +449,35 @@ impl Frame {
     pub fn actor_inputs<'a>(
         &self,
         actors: impl IntoIterator<Item = (ActorId, &'a Actor, resonance_battle::Activity)>,
-    ) -> Vec<ControlInput> {
+        resolve: impl Fn(
+            &resonance_content::arte::document::Key,
+        ) -> anyhow::Result<resonance_battle::TechniqueId>,
+    ) -> anyhow::Result<Vec<ControlInput>> {
         actors
             .into_iter()
-            .filter_map(|(id, actor, activity)| {
-                let assigned = self
-                    .assigned_artes
-                    .iter()
-                    .find(|(target, _)| *target == id)
-                    .map(|(_, arte)| *arte);
-                let mut input = self.slots[actor.control_slot.index()]
-                    .actor_input(id, actor, activity)
-                    .or_else(|| assigned.map(|_| ControlInput::neutral(id)))?;
-                input.assigned_arte = assigned;
-                // Physical arte assignments replace the old direction-slot command.
-                input.technique = Default::default();
-                input.assist = Default::default();
-                Some(input)
-            })
-            .collect()
+            .map(
+                |(id, actor, activity)| -> anyhow::Result<Option<ControlInput>> {
+                    let assigned = self
+                        .assigned_artes
+                        .iter()
+                        .find(|(target, _)| *target == id)
+                        .map(|(_, arte)| resolve(arte))
+                        .transpose()?;
+                    let Some(mut input) = self.slots[actor.control_slot.index()]
+                        .actor_input(id, actor, activity)
+                        .or_else(|| assigned.map(|_| ControlInput::neutral(id)))
+                    else {
+                        return Ok(None);
+                    };
+                    input.assigned_arte = assigned;
+                    // Physical arte assignments replace the old direction-slot command.
+                    input.technique = Default::default();
+                    input.assist = Default::default();
+                    Ok(Some(input))
+                },
+            )
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map(|rows| rows.into_iter().flatten().collect())
     }
 }
 
@@ -480,7 +490,7 @@ pub(super) struct Controls {
     slots: [LocalControls; 4],
     pads: [Option<Entity>; 4],
     keyboard: LocalControls,
-    assigned_artes: Vec<(ActorId, resonance_battle::TechniqueId)>,
+    assigned_artes: Vec<(ActorId, resonance_content::arte::document::Key)>,
     held_bindings: BTreeSet<(usize, usize)>,
     consumed_inputs: [BTreeSet<PhysicalInput>; 4],
     keyboard_presses: BTreeMap<PhysicalInput, bool>,
@@ -555,10 +565,8 @@ impl Controls {
                     .iter()
                     .any(|(target, _)| *target == selected.actor)
             {
-                self.assigned_artes.push((
-                    selected.actor,
-                    resonance_battle::TechniqueId(selected.binding.technique),
-                ));
+                self.assigned_artes
+                    .push((selected.actor, selected.binding.technique.clone()));
             }
         }
         // Arte chords use the dominant direction of each stick. A diagonal
@@ -826,7 +834,7 @@ pub(super) fn gather(
                     .enumerate()
                     .filter_map(|(actor_index, actor)| {
                         let character = scene.characters.get(actor_index)?;
-                        let member = character.index();
+                        let member = party.member_index(character).ok()?;
                         Some((
                             ActorId::from_index(actor_index).ok()?,
                             actor,
@@ -884,11 +892,16 @@ mod tests {
         assert_eq!(controls.devices(), [Some(controller), None, None, None]);
         let frame = controls.sample(&CustomizeSettings::default());
         let leader = actor(ControllerPort::One, Control::Manual);
-        let inputs = frame.actor_inputs([(
-            ActorId::from_index(0).unwrap(),
-            &leader,
-            resonance_battle::Activity::Idle,
-        )]);
+        let inputs = frame
+            .actor_inputs(
+                [(
+                    ActorId::from_index(0).unwrap(),
+                    &leader,
+                    resonance_battle::Activity::Idle,
+                )],
+                resolve_arte,
+            )
+            .unwrap();
         assert_eq!(inputs[0].stick, [70, 0]);
         assert!(inputs[0].attack.pressed);
 
@@ -921,13 +934,28 @@ mod tests {
     }
 
     fn inputs(frame: &Frame, actors: &[Actor]) -> Vec<ControlInput> {
-        frame.actor_inputs(actors.iter().enumerate().map(|(index, actor)| {
-            (
-                ActorId::from_index(index).unwrap(),
-                actor,
-                resonance_battle::Activity::Idle,
+        frame
+            .actor_inputs(
+                actors.iter().enumerate().map(|(index, actor)| {
+                    (
+                        ActorId::from_index(index).unwrap(),
+                        actor,
+                        resonance_battle::Activity::Idle,
+                    )
+                }),
+                resolve_arte,
             )
-        }))
+            .unwrap()
+    }
+
+    fn resolve_arte(
+        key: &resonance_content::arte::document::Key,
+    ) -> anyhow::Result<resonance_battle::TechniqueId> {
+        anyhow::ensure!(
+            key.as_str() == "battle/artes/assigned",
+            "unknown fixture arte"
+        );
+        Ok(resonance_battle::TechniqueId(0))
     }
 
     fn routed_frame(
@@ -998,7 +1026,8 @@ mod tests {
     fn binding(keys: &[&str]) -> resonance_content::input::ArteBinding {
         use resonance_content::input::{ArteBinding, InputChord, PhysicalInput};
         ArteBinding {
-            technique: 66,
+            technique: resonance_content::arte::document::Key::new("battle/artes/assigned")
+                .unwrap(),
             chord: InputChord(
                 keys.iter()
                     .map(|key| PhysicalInput::Key((*key).into()))
@@ -1112,7 +1141,10 @@ mod tests {
         let bindings =
             [(66, vec![button.clone()]), (67, vec![button, right])].map(|(technique, inputs)| {
                 ArteBinding {
-                    technique,
+                    technique: resonance_content::arte::document::Key::new(format!(
+                        "battle/artes/test-{technique}"
+                    ))
+                    .unwrap(),
                     chord: InputChord(inputs),
                 }
             });
@@ -1162,8 +1194,11 @@ mod tests {
                 frame
                     .assigned_artes
                     .first()
-                    .map(|(_, technique)| technique.0),
-                expected,
+                    .map(|(_, technique)| technique.clone()),
+                expected.map(|id| resonance_content::arte::document::Key::new(format!(
+                    "battle/artes/test-{id}"
+                ))
+                .unwrap()),
                 "tilt {tilt}"
             );
         }
@@ -1296,7 +1331,8 @@ mod tests {
             (RightStickX, None, RightRight, 0.4, -1),
         ] {
             let bindings = [ArteBinding {
-                technique: 66,
+                technique: resonance_content::arte::document::Key::new("battle/artes/assigned")
+                    .unwrap(),
                 chord: InputChord(vec![
                     PhysicalInput::Button("East".into()),
                     PhysicalInput::Axis(direction),
@@ -1332,7 +1368,7 @@ mod tests {
             let inputs = inputs(&frame, &party);
             assert_eq!(
                 inputs[1].assigned_arte,
-                Some(resonance_battle::TechniqueId(66))
+                Some(resonance_battle::TechniqueId(0))
             );
             assert_eq!(
                 inputs[0].cast_target_step, other_tap,
@@ -1841,7 +1877,7 @@ mod tests {
             if reverse {
                 readers.reverse();
             }
-            let mut routed = frame.actor_inputs(readers);
+            let mut routed = frame.actor_inputs(readers, resolve_arte).unwrap();
             routed.sort_by_key(|input| input.actor.index());
             assert_eq!(routed.len(), actors.len());
             assert!(routed.iter().all(|input| input.delay_spell.held));
