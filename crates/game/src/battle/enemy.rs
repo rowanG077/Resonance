@@ -412,6 +412,7 @@ impl super::encounter::resources::Resources<'_> {
                             appearance: self.enemy_effect(enemy, *member)?,
                             origin: resonance_battle::AttackOrigin::Bone(
                                 resonance_battle::MeleeAnchor {
+                                    group: None,
                                     resource: weapon.primary_resource(),
                                     bone: *bone,
                                 },

@@ -314,6 +314,8 @@ impl State {
                     effect_center: actor.template.effect_origin(),
                     state: actor.template.clone(),
                     activity: resonance_battle::Activity::Idle,
+                    paralysis_recoil: false,
+                    normal_landing_attack: false,
                     cast_releasing: false,
                     cast_target: None,
                     stun_remaining: 0,

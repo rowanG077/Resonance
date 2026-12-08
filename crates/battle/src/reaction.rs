@@ -106,6 +106,11 @@ impl Reaction {
         const IMPACT_INTERVAL: u8 = 4;
         let repeated = self.impact_ticks != 0;
         self.impact_ticks = IMPACT_INTERVAL;
+        self.start_hit_shake(guard);
+        repeated
+    }
+
+    pub(crate) fn start_hit_shake(&mut self, guard: crate::GuardResult) {
         if !self.hit_shake_disabled {
             self.hit_shake_ticks = match guard {
                 crate::GuardResult::Broken => 14,
@@ -113,7 +118,6 @@ impl Reaction {
                 crate::GuardResult::None => 10,
             };
         }
-        repeated
     }
 
     pub(crate) fn hit_shake_offset(&self) -> [f32; 3] {
@@ -276,6 +280,7 @@ pub(crate) fn enter_hurt(target: &mut Actor) {
     target.guard.recovery = 0;
     target.guard.recent_hurt_ticks = 60;
     target.movement.direction = target.facing_direction;
+    target.movement.ground_turn_origin = None;
     target.hit_stop = 0;
     target.movement.acceleration = 0.;
     target.movement.gravity = crate::movement::GRAVITY;
@@ -297,14 +302,17 @@ impl Battle {
     }
 
     /// A failed paralysis check stalls this command without paying its cost.
-    pub(crate) fn begin_paralysis(&mut self, actor: ActorId, cues: &mut Vec<crate::Cue>) {
+    pub(crate) fn begin_paralysis(&mut self, actor: ActorId, cues: &mut Vec<crate::Cue>) -> u8 {
         const PARALYSIS_TICKS: u8 = 60;
         let index = actor.index();
         self.interrupt_actor(actor, cues);
         let owner = &mut self.actors[index];
         owner.reaction.recoil = Default::default();
         owner.guard.active = false;
-        owner.movement.forward = 0.;
+        owner.reaction.direction = owner.facing_direction.map(|v| -v);
+        owner.reaction.start_hit_shake(crate::GuardResult::None);
+        owner.movement.forward = 3.;
+        owner.movement.braking = 0.275;
         owner.movement.acceleration = 0.;
         owner.movement.gravity = if owner.movement.flying {
             0.
@@ -322,6 +330,7 @@ impl Battle {
             actor,
             alternate: true,
         });
+        PARALYSIS_TICKS
     }
 
     pub(crate) fn advance_paralysis(&mut self, actor: ActorId, remaining: u8) -> bool {
@@ -330,10 +339,24 @@ impl Battle {
             return true;
         }
         let owner = &mut self.actors[index];
-        owner.movement.integrate(&mut owner.position);
+        owner
+            .movement
+            .integrate_along(&mut owner.position, owner.reaction.direction);
+        owner.movement.brake(owner.position[1], Activity::Hurt);
         crate::movement::floor(owner);
-        if remaining <= 1 {
-            self.enter_idle(actor);
+        if remaining == 0 {
+            self.model_requests.push(crate::ModelRequest::Common {
+                actor,
+                pose: crate::CommonPose::Idle,
+            });
+            self.set_task(
+                index,
+                ActorTask::Recovering {
+                    remaining: 0,
+                    after_hit: true,
+                    idle_pose: None,
+                },
+            );
         } else {
             self.set_task(
                 index,

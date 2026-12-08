@@ -286,6 +286,7 @@ pub(crate) struct Controller {
     last_horizontal: i8,
     pub(crate) horizontal_delta: i16,
     pub(crate) run_ticks: u8,
+    pub(crate) guard_hold: u8,
     target_ticks: u16,
     pub(crate) running_left: bool,
     pub(crate) selector_turn_pending: bool,
@@ -294,6 +295,7 @@ pub(crate) struct Controller {
 impl Controller {
     pub(crate) fn cancel_action(&mut self) {
         self.run_ticks = 0;
+        self.guard_hold = 0;
     }
 
     pub(crate) fn resume_ground_input(&mut self) {
@@ -318,6 +320,7 @@ impl Controller {
             last_horizontal: 0,
             horizontal_delta: 0,
             run_ticks: 0,
+            guard_hold: 0,
             target_ticks: 0,
             running_left: false,
             selector_turn_pending: false,
@@ -1097,7 +1100,12 @@ impl Battle {
                 );
         if (stopping || moving) && replaces_movement {
             self.set_task(index, ActorTask::None);
-            self.actors[index].movement.locomotion = Locomotion::Idle;
+            if !intent
+                .action
+                .is_some_and(|candidate| self.player_ground_attack(actor, candidate.action))
+            {
+                self.actors[index].movement.locomotion = Locomotion::Idle;
+            }
         }
         if ordinary || (stopping || moving) && replaces_movement {
             self.execute_ground_command(actor, &definition, cues)?;
@@ -1737,6 +1745,8 @@ impl Battle {
         let direction =
             crate::distance::planar_direction(target, owner.position, owner.facing_direction);
         owner.facing_direction = direction;
+        owner.movement.direction = direction;
+        owner.movement.ground_turn_origin = None;
         if let Some(control) = &mut self.runtime[actor.index()].control {
             control.selector_turn_pending = true;
         }
@@ -1781,7 +1791,13 @@ pub fn direction_from_heading(heading: f32) -> [f32; 3] {
     [sin, 0., cos]
 }
 
-fn turn_heading(heading: f32, wanted: f32, step: f32, running: bool) -> (f32, bool) {
+fn turn_heading(
+    heading: f32,
+    wanted: f32,
+    step: f32,
+    running: bool,
+    ground_origin: Option<f32>,
+) -> (f32, bool) {
     // Wrapping an already-normalized angle discards small differences at a turn boundary.
     let wrap = |angle: f32| {
         if (-180. ..180.).contains(&angle) {
@@ -1790,12 +1806,30 @@ fn turn_heading(heading: f32, wanted: f32, step: f32, running: bool) -> (f32, bo
             (angle + 180.).rem_euclid(360.) - 180.
         }
     };
-    let mut delta = wrap(wanted - heading);
+    let difference = wanted - heading;
+    // At an exact half-turn, the heading where a ground turn began distinguishes
+    // a fighter still finishing the previous step from one already facing away.
+    let mut delta = match ground_origin {
+        Some(origin) if difference.abs() == 180. => {
+            if difference * (wanted - origin) > 0. {
+                -difference
+            } else {
+                difference
+            }
+        }
+        _ => wrap(difference),
+    };
     if running && delta > RUN_REVERSE_ANGLE {
         delta -= 360.;
     }
     // Angle wrapping can round the final step just beyond its boundary.
-    let ready = step == 0. || delta.abs() <= step + 180. * f32::EPSILON;
+    let ready = step == 0.
+        || match ground_origin {
+            Some(origin) => {
+                delta.abs() < step || delta.abs() == step && delta * (wanted - origin) <= 0.
+            }
+            None => delta.abs() <= step + 180. * f32::EPSILON,
+        };
     let turn = if ready { delta } else { delta.signum() * step };
     (wrap(heading + turn), ready)
 }
@@ -1858,7 +1892,7 @@ impl Battle {
             state.facing_direction = direction;
             // Manual flight turns even while its ordinary hover is settling.
             let heading = direction[0].atan2(direction[2]).to_degrees();
-            state.heading = turn_heading(state.heading, heading, turn, false).0;
+            state.heading = turn_heading(state.heading, heading, turn, false, None).0;
         }
         // Physical enemy input also selects its ordinary movement pose. Without
         // these transitions an action blends from an uninterrupted idle clock,
@@ -1893,15 +1927,27 @@ pub(crate) fn snap_heading(actor: &mut crate::Actor, direction: [f32; 3]) {
 
 /// Advance rendered heading toward desired facing without changing movement direction.
 pub(crate) fn face(actor: &mut crate::Actor, direction: [f32; 3], step: f32) -> bool {
-    face_toward(actor, direction, step, false)
+    face_toward(actor, direction, step, false, None)
 }
 
-/// A running reversal turns consistently through the rearward arc.
-pub(crate) fn face_running(actor: &mut crate::Actor, direction: [f32; 3], step: f32) -> bool {
-    face_toward(actor, direction, step, true)
+/// Ground movement and its selected normal share the turn already in progress.
+pub(crate) fn face_ground(
+    actor: &mut crate::Actor,
+    direction: [f32; 3],
+    step: f32,
+    locomotion: bool,
+) -> bool {
+    let origin = actor.movement.ground_turn_origin.unwrap_or(actor.heading);
+    face_toward(actor, direction, step, locomotion, Some(origin))
 }
 
-fn face_toward(actor: &mut crate::Actor, direction: [f32; 3], step: f32, running: bool) -> bool {
+fn face_toward(
+    actor: &mut crate::Actor,
+    direction: [f32; 3],
+    step: f32,
+    running: bool,
+    ground_origin: Option<f32>,
+) -> bool {
     if direction[0].hypot(direction[2]) <= f32::EPSILON {
         return true;
     }
@@ -1910,7 +1956,8 @@ fn face_toward(actor: &mut crate::Actor, direction: [f32; 3], step: f32, running
         return false;
     }
     let wanted = direction[0].atan2(direction[2]).to_degrees();
-    let (heading, ready) = turn_heading(actor.heading, wanted, step, running);
+    let (heading, ready) = turn_heading(actor.heading, wanted, step, running, ground_origin);
+    actor.movement.ground_turn_origin = ground_origin.filter(|_| !ready);
     actor.heading = heading;
     ready
 }

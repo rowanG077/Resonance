@@ -303,6 +303,7 @@ mod tests {
                     definition: Arc::new(crate::MeleeDefinition {
                         volume: crate::MeleeVolume::Attached {
                             anchors: vec![MeleeAnchor {
+                                group: None,
                                 resource: ResourceId(7),
                                 bone: 1,
                             }],
@@ -414,6 +415,7 @@ mod tests {
             battle.actors[victim.index()].hit_stop = 4;
             battle.captured_velocity(captor, Some(6.), Some(16.));
             let anchor = MeleeAnchor {
+                group: None,
                 resource: ResourceId(7),
                 bone: 1,
             };
@@ -492,6 +494,7 @@ mod tests {
                 victim,
                 action,
                 MeleeAnchor {
+                    group: None,
                     resource: ResourceId(7),
                     bone: 1,
                 },
