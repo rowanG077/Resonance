@@ -475,6 +475,35 @@ fn fire_seal_skipped_battles_preserve_field_control() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires RESONANCE_TEST_ASSETS"]
+fn gaoracchia_enemy_encounters_the_party_while_sunlight_is_held() -> Result<()> {
+    use resonance_events::ring::{ITEM, SorcerersRing};
+
+    let mut field = Scene::story(&root()?, 516, 11_203_000, |entry| {
+        // Stand in the path of the approaching enemy.
+        entry.position = [308., -1650., -35.];
+        let party = entry.persistent.party.as_mut().unwrap();
+        party.formation = vec![1];
+        party.items.insert(ITEM, 1);
+        party.travel.sorcerers_ring = SorcerersRing::Sunlight;
+        party.travel.ring_timer = 1000;
+        Ok(())
+    })?;
+    field.advance_until(FieldSession::player_has_control)?;
+    let beam = FieldInput {
+        held_buttons: [Button::Ring].into(),
+        ..Default::default()
+    };
+    field.ticks(10, beam)?;
+    assert!(!field.events.world.model_particles.is_empty());
+    assert!(!field.events.battle_pending());
+    assert!(!field.player_has_control());
+    field.ticks(120, beam)?;
+    assert!(field.events.battle_pending());
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; cooked Thoda props and ambient audio"]
 fn thoda_rocks_stay_paused_and_entrance_ambience_is_prepared() -> Result<()> {
     let root = root()?;

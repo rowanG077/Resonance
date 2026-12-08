@@ -7036,13 +7036,23 @@ fn sheena_personal_delays_contact_without_stunning_or_dispatching_the_enemy() {
     world.party = Some(party);
     let mut resources = enemy_resources();
     resources.session_data = Some(Arc::new(data));
-    let main = script(&[(
-        Call::SpawnEnemyActor,
-        &[90, 0, 0, 50, 0, 0, 0, 2, 4, 42, 1, 0, 1, 1, 600, 0],
-    )]);
+    resources.movies.insert(1);
+    let main = script(&[
+        (
+            Call::SpawnEnemyActor,
+            &[90, 0, 0, 50, 0, 0, 0, 2, 4, 42, 1, 0, 1, 1, 600, 0],
+        ),
+        (Call::PlayMovieBlocking, &[1]),
+    ]);
     let child = script(&[(Call::SetEventBit, &[123]), (Call::YieldCommand, &[0, 2])]);
     let mut events = runtime(program_kind(&main, &child, 0), resources, world);
     let contact_position = events.world.actors[&90].position;
+    let rng = events.world.random_state;
+    assert!(events.world.blocked_by_movie());
+    assert!(!events.contact_enemy(90).unwrap());
+    assert_eq!(events.world.random_state, rng);
+    let movie = events.world.movie.as_ref().unwrap();
+    movie.operation.complete(None).unwrap();
     assert!(!events.contact_enemy(90).unwrap());
     assert!(events.player_has_control());
     let enemy = events.world.actors[&90].enemy.as_ref().unwrap();

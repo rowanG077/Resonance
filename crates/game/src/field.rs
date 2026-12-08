@@ -676,7 +676,7 @@ impl FieldSession {
                 ..input
             },
         );
-        if self.events.player_has_control() && !talking {
+        if !talking && self.events.world.input_enabled {
             let world = &self.events.world;
             let contact = world
                 .actors
