@@ -72,7 +72,7 @@ impl Sequence {
 
     pub(crate) fn accepts_combo_input(&self) -> bool {
         self.player_combo_window()
-            .is_some_and(|window| self.age <= window.player_input_until)
+            .is_some_and(|window| window.ends_at - self.age >= window.closed_input_ticks)
     }
 
     pub(crate) fn begin_pose_blend(&mut self, ticks: u8) {
@@ -109,9 +109,9 @@ impl Sequence {
                         opens_at: u32::from(at),
                         retry_at: attack.chain_retry_at.map(u32::from),
                         ends_at: u32::from(attack.end_at),
-                        player_input_until: u32::from(
-                            attack.combo_input_until.unwrap_or(attack.end_at),
-                        ),
+                        closed_input_ticks: attack
+                            .combo_input_until
+                            .map_or(0, |until| u32::from(attack.end_at - until)),
                     })
                 }
                 _ => None,

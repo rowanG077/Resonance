@@ -257,14 +257,17 @@ fn menu_holds_release_and_interrupting_the_parent_preserves_its_resident() -> Re
 
 #[test]
 fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
-    for (mode, airborne_cutoff) in [
+    for (mode, closed_input_ticks) in [
         (Control::Manual, None),
         (Control::SemiAuto, None),
-        (Control::Manual, Some(0)),
+        (Control::Manual, Some(12)),
+        (Control::Manual, Some(90)),
     ] {
         for (input_at, finishes_airborne) in [
             (0, false),
             (2, false),
+            (10, false),
+            (11, false),
             (12, false),
             (22, false),
             (23, false),
@@ -274,12 +277,16 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
             let mut prepared = prepared_fixture(mode, false);
             let attack =
                 crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[5]));
-            attack.chain_at = airborne_cutoff.map(|_| 1);
-            attack.combo_input_until = airborne_cutoff;
             attack.recovery = 10;
             if finishes_airborne {
                 attack.end_at = 1;
             }
+            attack.chain_at = closed_input_ticks.map(|_| 1);
+            attack.combo_input_until =
+                closed_input_ticks.map(|tail| attack.end_at.saturating_sub(tail));
+            let closed = attack
+                .combo_input_until
+                .map_or(0, |until| attack.end_at - until);
             Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).motions =
                 Some(missing_motions());
             let mut battle = prepared.finish()?;
@@ -302,7 +309,7 @@ fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
             battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
             assert_eq!(frame.actors[0].activity, Activity::Recovering);
             assert_eq!(battle.action_definition(parent), Some(crate::ActionKey(5)));
-            let expected = (input_at <= 22).then_some(input_at.max(6));
+            let expected = (input_at.max(6) + i32::from(closed) <= 22).then_some(input_at.max(6));
             let mut started = None;
             for update in 1..=34 {
                 let mut frame =
