@@ -188,6 +188,50 @@ fn buffered_shortcut_keeps_its_action_when_mapping_changes_and_pays_once() -> Re
 }
 
 #[test]
+fn recovery_discards_player_combo_edges_until_a_fresh_attack_can_start() -> Result<()> {
+    for (mode, opener, technique, press_remaining) in [
+        (Control::Manual, 0, false, 5),
+        (Control::Manual, 0, true, 0),
+        (Control::Manual, 7, true, 5),
+        (Control::SemiAuto, 0, true, 5),
+        (Control::SemiAuto, 0, false, 0),
+    ] {
+        let mut prepared = shared_prepared(mode);
+        let attack = crate::tests::attack_mut(Arc::make_mut(
+            &mut prepared.resources.actions.entries[opener],
+        ));
+        attack.end_at = 17;
+        attack.recovery = 5;
+        let mut battle = prepared.finish()?;
+        let parent = if opener == 0 {
+            normal(&mut battle)?
+        } else {
+            martial(&mut battle, crate::ActionKey(opener))?
+        };
+        until_age(&mut battle, 17)?;
+        battle.step(BattleInput::default())?;
+        let next_action = battle.next_action;
+        for remaining in (0..=5).rev() {
+            assert_eq!(battle.action_recovery_remaining(parent), Some(remaining));
+            let pressed = remaining == press_remaining;
+            battle.step(player_buttons(
+                pressed && !technique,
+                pressed && technique,
+                false,
+                [0, 80],
+            ))?;
+            assert!(battle.runtime[0].combo.buffered.is_none());
+        }
+        assert!(battle.sequence(&parent).is_none());
+        assert_eq!(battle.next_action, next_action);
+        battle.step(BattleInput::default())?;
+        battle.step(player_buttons(true, false, false, [0; 2]))?;
+        wait_for_action(&mut battle, crate::ActionKey(0))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn normal_combo_accepts_immediate_technique_input_and_chains_families() -> Result<()> {
     let mut battle = shared_fixture(Control::Manual);
     let selected = battle.step(player_buttons(true, false, false, [0; 2]))?;

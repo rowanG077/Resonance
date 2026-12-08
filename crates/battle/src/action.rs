@@ -63,6 +63,13 @@ impl Sequence {
             Execution::Recovering { .. } | Execution::Finished | Execution::Cancelled
         )
     }
+    pub(crate) fn player_combo_window(&self) -> Option<crate::control::ComboWindow> {
+        self.combo.filter(|window| {
+            self.age <= window.buffer_until
+                && (self.running() || self.normal == Some(crate::control::NormalState::Landing))
+        })
+    }
+
     /// The landed normal still owns the attack phase through its final chain visit.
     pub(crate) fn in_normal_landing_window(&self) -> bool {
         self.normal == Some(crate::control::NormalState::Landing)
