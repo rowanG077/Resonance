@@ -251,7 +251,7 @@ impl Owner {
             "models": models,
             "weapons": frame.weapons.iter().map(|weapon| json!({
                 "actor": weapon.owner.index(), "slot": weapon.slot.map_or(u8::MAX, |slot| slot.0),
-                "resource": weapon.resource.0, "visible": weapon.visible,
+                "resource": weapon.resource.0, "visible": weapon.visible, "draw_visible": weapon.draw_visible(),
                 "clip": weapon.clip, "frame": weapon.frame,
                 "texture_offset": weapon.texture.as_ref().map(|t| (t.texture, t.offset)),
                 "world": weapon.world, "bones": &weapon.bones.global,

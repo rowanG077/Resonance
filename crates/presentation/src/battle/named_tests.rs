@@ -304,6 +304,7 @@ fn victory_definition(
             .map(|(clip, motion)| (clip, Arc::new(motion)))
             .collect(),
         secondary_motion: vec![],
+        pose_attractions: Default::default(),
         initial: resonance_battle::Playback {
             clip: 0,
             frame: 0.,

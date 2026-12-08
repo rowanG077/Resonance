@@ -159,9 +159,9 @@ pub use model::{
     ActorShadowFrame, BodySphere, CommonPose, EffectModelAttachment, EffectModelDefinition,
     EffectModelFrame, EffectModelParent, MainMotionObservation, ModelDefinition, ModelFrame,
     ModelMaterial, ModelRequest, ModelSample, ModelSampler, Models, MotionBinding, Playback, Pose,
-    PreparedEffectModel, ReactionMotions, ShadowDefinition, WeaponAttachment, WeaponDefinition,
-    WeaponFrame, WeaponLayerDefinition, WeaponPlayback, WeaponSlot, WeaponTextureAnimation,
-    WeaponTextureFrame,
+    PoseAttraction, PreparedEffectModel, ReactionMotions, ShadowDefinition, WeaponAttachment,
+    WeaponDefinition, WeaponFrame, WeaponLayerDefinition, WeaponPlayback, WeaponSlot,
+    WeaponTextureAnimation, WeaponTextureFrame,
 };
 #[cfg(feature = "test-support")]
 pub use movement::FixtureMotion;

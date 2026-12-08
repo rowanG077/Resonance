@@ -192,7 +192,11 @@ impl PreparedEffectModel {
         if let Some((requested, animation, motion_source)) = &mut self.animation {
             if playback.blend_ticks > 1 {
                 // Capture the outgoing effect pose from this update before blending.
-                animation.advance(&self.definition.skeleton, &motion_source.motions[requested])?;
+                animation.advance(
+                    &self.definition.skeleton,
+                    &motion_source.motions[requested],
+                    None,
+                )?;
             }
             *requested = clip;
             *motion_source = source.clone();
@@ -239,7 +243,7 @@ impl PreparedEffectModel {
         if let Some((clip, animation, source)) = &mut self.animation {
             let skeleton = &self.definition.skeleton;
             let motion = &source.motions[clip];
-            animation.advance(skeleton, motion)?;
+            animation.advance(skeleton, motion, None)?;
         }
         for layer in &mut self.layers {
             layer.advance()?;
@@ -347,9 +351,10 @@ impl PreparedEffectModel {
                 secondary::Placement {
                     world: world.to_cols_array_2d(),
                     acceleration: Vec3::ZERO,
-                    rotation,
+                    rotation: secondary::Rotation::Transported(rotation),
                 },
                 advance,
+                None,
             )?;
         }
         Ok(pose)

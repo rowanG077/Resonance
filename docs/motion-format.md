@@ -45,11 +45,11 @@ TRS channels retain the model's rest values. Affine helper nodes remain part of
 the shared performance. Changing a reference rig's rest pose alone does not
 change the target models' rest poses.
 
-A clip's optional `pose_chains` names only the hair or cloth chains whose pose
-attraction should change during field or model-preview playback. Battle dynamics
-use the chain's normal attraction. Chain definitions and their GLB joint
-references live on the model, with one gravity/damping value or an explicit
-per-joint array. Ordinary animated limbs and facial joints need no such metadata.
+A clip's optional `pose_chains` selects hair or cloth chains that use the
+displayed model's `pose_attraction` during field, model-preview and battle body
+playback. Battle equipment uses ordinary attraction. Chain definitions and
+their GLB joint references live on the model, with one gravity/damping value or
+an explicit per-joint array. Ordinary animated limbs and facial joints need no such metadata.
 
 The owning model's small JSON bindings select a clip for a gameplay ID. IDs
 remain scoped to their model or animation bank. Dynamic animation resource IDs
