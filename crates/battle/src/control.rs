@@ -1335,8 +1335,8 @@ impl Battle {
         };
         let started = match pending {
             BufferedAction::Technique(action) => {
-                if self.can_use_aerial_spell(actor, action) {
-                    self.try_aerial_spell_selection(actor, action, Some(id), cues)?;
+                if self.can_use_aerial_spell(actor, action, height) {
+                    self.try_aerial_spell_selection(actor, action, height, Some(id), cues)?;
                     return Ok(false);
                 }
                 if self.actors[index].control != Control::Auto
