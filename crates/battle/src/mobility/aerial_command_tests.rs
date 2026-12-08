@@ -155,17 +155,20 @@ fn queued_dive_waits_for_descent_and_respects_menu_pause() -> Result<()> {
 }
 
 #[test]
-fn fresh_aerial_technique_takes_priority_and_is_paid_once() -> Result<()> {
+fn fresh_aerial_technique_starts_on_the_next_update_and_keeps_falling() -> Result<()> {
     let mut battle = fixture(Control::Manual);
     battle.actors[0].position[1] = 175.001;
-    battle.step(buttons(true, true))?;
-    step_idle(&mut battle, 3)?;
-    assert!(
-        battle
-            .sequences()
-            .map(|(_, sequence)| sequence)
-            .any(|row| row.action == DIVE)
-    );
+    let selected = battle.step(buttons(true, true))?;
+    assert_eq!(selected.actors[0].activity, Activity::Approaching);
+    assert_command(&battle, None, 20, 49);
+
+    let first = battle.step(BattleInput::default())?;
+    let (_, sequence) = battle.runtime[0].task().action().unwrap();
+    assert_eq!((sequence.action, sequence.age), (DIVE, 1));
+    assert!(first.actors[0].position[1] < selected.actors[0].position[1]);
+    assert_command(&battle, None, 12, 50);
+
+    battle.step(BattleInput::default())?;
     assert_command(&battle, None, 12, 50);
     Ok(())
 }
