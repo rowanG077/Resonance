@@ -21,12 +21,14 @@ struct Loading(loading::Pending);
 
 pub(super) fn loading(world: &World) -> bool {
     world.contains_resource::<Loading>()
+        || world.contains_resource::<crate::overworld::warm::Candidate>()
 }
 
 pub(super) fn preparing(world: &World) -> bool {
-    world
-        .get_resource::<Pending>()
-        .is_some_and(|task| task.0.is_running())
+    world.contains_resource::<crate::overworld::warm::Candidate>()
+        || world
+            .get_resource::<Pending>()
+            .is_some_and(|task| task.0.is_running())
         || world
             .get_resource::<Loading>()
             .is_some_and(|task| task.0.is_running())
@@ -59,6 +61,9 @@ pub(super) fn update(world: &mut World) {
         }
     }
     if let Some(pending) = world.get_resource::<Loading>() {
+        if !loading::startup::ready(world) {
+            return;
+        }
         let result = match pending.0.poll() {
             Ok(None) => return,
             Ok(Some(result)) => result,
@@ -104,7 +109,7 @@ fn current(world: &mut World) -> Option<Mut<'_, Menu>> {
         .get_resource_mut::<new_game::Session>()?
         .filter_map_unchanged(|session| session.menu_mut())
 }
-fn failed(world: &mut World, error: anyhow::Error) {
+pub(super) fn failed(world: &mut World, error: anyhow::Error) {
     warn!("Save menu operation failed: {error:#}");
     if let Some(mut menu) = current(world) {
         menu.finish(Some(
@@ -138,7 +143,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
                 .checkpoint
                 .clone()
                 .context("save menu has no checkpoint")?;
-            let location = checkpoint.location();
+            let location = checkpoint.location()?;
             let played_ticks = checkpoint.played_ticks();
             let header = Header {
                 version: resonance_persistence::VERSION,
@@ -150,11 +155,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             let bytes = resonance_persistence::encode(&header, &checkpoint)?;
             let slot = slot_id(index)?;
             let party = checkpoint.into_progress().party;
-            let vitals = party
-                .formation
-                .iter()
-                .map(|&id| (id, party.members[usize::from(id - 1)].maximum_vitals()))
-                .collect();
+            let vitals = party_vitals(&party)?;
             world.insert_resource(Pending(loading::Task::spawn(
                 format!("write save slot {index}"),
                 move |_| {
@@ -178,10 +179,6 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             let bytes = store.read(Kind::Save, &slot)?;
             let pending = loading::Pending::start(
                 world.resource::<super::super::RunOptions>().assets.clone(),
-                world
-                    .resource::<super::super::RunOptions>()
-                    .script_root
-                    .clone(),
                 Some(bytes),
                 None,
                 world.resource::<loading::Resident>(),
@@ -210,25 +207,37 @@ fn slot_id(index: usize) -> Result<SlotId> {
         index % SLOTS_PER_BANK + 1
     ))
 }
+fn party_vitals(
+    party: &resonance_events::party::Party,
+) -> Result<std::collections::BTreeMap<resonance_content::characters::Key, [u16; 2]>> {
+    party
+        .formation
+        .iter()
+        .map(|key| {
+            Ok((
+                key.clone(),
+                party
+                    .member(key)
+                    .context("saved formation member is missing")?
+                    .maximum_vitals(),
+            ))
+        })
+        .collect()
+}
+
 fn read_slots(store: &Store, library: &resonance_content::library::Library) -> Result<Vec<Slot>> {
     let existing = store.list(Kind::Save)?;
-    let rules = if existing.is_empty() {
+    let data = if existing.is_empty() {
         None
     } else {
         let mut snapshot = library.snapshot();
-        let items = snapshot
-            .json::<resonance_content::items::Document>(
-                resonance_content::items::PATH,
-                resonance_content::preparation::JSON_LIMIT,
-            )?
-            .prepare()?;
-        let ex = snapshot
-            .json::<resonance_content::ex_skills::Document>(
-                resonance_content::ex_skills::PATH,
-                resonance_content::preparation::JSON_LIMIT,
-            )?
-            .prepare(&items.mappings)?;
-        Some((items.menu, ex))
+        resonance_content::preparation::records(&mut snapshot, &|| false)?;
+        let files = resonance_content::prepared::Files::from_snapshot(
+            snapshot,
+            || false,
+            resonance_content::diagnostics::Diagnostics::new(true),
+        )?;
+        Some(resonance_content::session::SessionData::load(&files)?)
     };
     (0..SLOTS_PER_BANK * 2)
         .map(|index| {
@@ -242,36 +251,14 @@ fn read_slots(store: &Store, library: &resonance_content::library::Library) -> R
                     Ok(resonance_persistence::decode::<SceneCheckpoint>(&bytes)?.into_parts())
                 })
                 .and_then(|(header, checkpoint)| {
-                    let party = checkpoint.into_progress().party;
+                    let state = checkpoint
+                        .validate(data.as_ref().context("missing slot preview rules")?)?;
+                    let party = state.party.context("saved party is missing")?;
                     ensure!(
-                        (1..=8).contains(&party.formation.len())
-                            && party.formation.iter().all(|&id| {
-                                id > 0 && usize::from(id) <= party.members.len() && id <= 9
-                            }),
-                        "invalid slot party formation"
-                    );
-                    ensure!(
-                        header
-                            .location
-                            .chars()
-                            .all(|c| c.is_ascii_graphic() || c == ' '),
+                        header.location.chars().all(|c| !c.is_control()),
                         "invalid slot location label"
                     );
-                    let (items, ex) = rules.as_ref().context("missing slot preview rules")?;
-                    let vitals = party
-                        .formation
-                        .iter()
-                        .map(|&id| {
-                            Ok((
-                                id,
-                                party.members[usize::from(id - 1)].maximum_vitals_for(
-                                    items,
-                                    ex,
-                                    usize::from(id - 1),
-                                )?,
-                            ))
-                        })
-                        .collect::<Result<_>>()?;
+                    let vitals = party_vitals(&party)?;
                     Ok((header, party, vitals))
                 });
             Ok(match result {
@@ -319,3 +306,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "keyed_worker.rs"]
+mod keyed_worker;

@@ -17,12 +17,10 @@ impl TitleMenu {
     }
 
     pub fn customize(preferences: &CustomizeSettings, library: &Library) -> Result<Self> {
-        let document: resonance_content::options::Document = library.snapshot().json(
+        let document = library.document_arc::<resonance_content::options::Document>(
             resonance_content::options::PATH,
-            resonance_content::preparation::JSON_LIMIT,
         )?;
-        let data = document.prepare()?;
-        Ok(Self(Menu::title_customize(preferences.clone(), data)?))
+        Ok(Self(Menu::title_customize(preferences.clone(), document)?))
     }
 }
 
@@ -63,6 +61,9 @@ fn prepare(world: &mut World) {
         let files = files.context("title menu needs prepared UI resources")?;
         MenuOverlay::load_with(
             |path| Ok(files.read(path)?.to_vec()),
+            files
+                .library()
+                .context("title menu needs a captured library")?,
             &server,
             &mut world.resource_mut::<Assets<Surface>>(),
             &diagnostics,
@@ -237,8 +238,9 @@ mod tests {
             PathBuf::from,
         );
         let view = std::cell::RefCell::new(
-            resonance_content::library::Library::open_paths(&root, &[])?.snapshot(),
+            resonance_content::library::Library::open(&root, &[])?.snapshot(),
         );
+        let library = view.borrow().library().clone();
         for paranoid in [false, true] {
             let diagnostics = resonance_content::diagnostics::Diagnostics::new(paranoid);
             let (source, control) =
@@ -253,7 +255,7 @@ mod tests {
                     ..Default::default()
                 },
             ))
-            .register_asset_loader(bevy::image::ImageLoader::new(
+            .register_asset_loader(crate::texture::Loader(
                 bevy::image::CompressedImageFormats::NONE,
             ))
             .init_asset::<Image>()
@@ -280,7 +282,7 @@ mod tests {
                         .borrow_mut()
                         .read(path, resonance_content::preparation::ASSET_LIMIT)?
                         .to_vec();
-                    if path == "ui/menu.json" {
+                    if path == "ui/menu.jsonc" {
                         let mut document: serde_json::Value = serde_json::from_slice(&bytes)?;
                         document["sprites"]["rects"]
                             .as_object_mut()
@@ -293,6 +295,7 @@ mod tests {
                     }
                     Ok(bytes)
                 },
+                &library,
                 app.world().resource::<AssetServer>(),
                 &mut materials,
                 &diagnostics,
@@ -381,17 +384,10 @@ mod tests {
             || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
             PathBuf::from,
         );
-        let view = std::cell::RefCell::new(
-            resonance_content::library::Library::open_paths(&root, &[])?.snapshot(),
-        );
-        let read = |path: &str| -> Result<Vec<u8>> {
-            Ok(view
-                .borrow_mut()
-                .read(path, resonance_content::preparation::ASSET_LIMIT)?
-                .to_vec())
-        };
-        let dialogue: resonance_content::font::DialogueArt =
-            serde_json::from_slice(&read("ui/dialogue.json")?)?;
+        let base = resonance_content::library::Library::open(&root, &[])?;
+        let dialogue = base.document::<resonance_content::font::DialogueArt>(
+            resonance_content::font::DialogueArt::PATH,
+        )?;
         let directory = std::env::temp_dir().join(format!(
             "resonance-menu-images-{}-{}",
             std::process::id(),
@@ -413,6 +409,37 @@ mod tests {
         fs::create_dir_all(directory.join(prompt_path).parent().unwrap())?;
         fs::copy(root.join(prompt_path), directory.join(prompt_path))?;
         fs::write(directory.join("broken.ktx2"), b"not a KTX2 texture")?;
+        let mut dialogue = dialogue.clone();
+        dialogue.cursor.path = ready.clone();
+        let mut font = base
+            .catalogue::<resonance_content::font::BitmapFont>()?
+            .get(&resonance_content::font::Key::from_entry_path(
+                &dialogue.font,
+            )?)?
+            .clone();
+        font.texture = ready.clone();
+        for (path, bytes) in [
+            (
+                resonance_content::font::DialogueArt::PATH,
+                serde_json::to_vec(&dialogue)?,
+            ),
+            (dialogue.font.as_str(), serde_json::to_vec(&font)?),
+        ] {
+            let path = directory.join(path);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::write(path, bytes)?;
+        }
+        let library = resonance_content::library::Library::open_paths(
+            &root,
+            std::slice::from_ref(&directory),
+        )?;
+        let view = std::cell::RefCell::new(library.snapshot());
+        let read = |path: &str| -> Result<Vec<u8>> {
+            Ok(view
+                .borrow_mut()
+                .read(path, resonance_content::preparation::ASSET_LIMIT)?
+                .to_vec())
+        };
         for paranoid in [false, true] {
             for image_path in ["missing.ktx2", "broken.ktx2"] {
                 let mut app = App::new();
@@ -425,7 +452,7 @@ mod tests {
                         ..Default::default()
                     },
                 ))
-                .register_asset_loader(bevy::image::ImageLoader::new(
+                .register_asset_loader(crate::texture::Loader(
                     bevy::image::CompressedImageFormats::NONE,
                 ))
                 .init_asset::<Image>()
@@ -450,25 +477,30 @@ mod tests {
                         if path.ends_with(".ktx2") {
                             return read(path);
                         }
-                        if path == "ui/menu.json" {
-                            let mut menu = resonance_content::menu::MenuArt::decode(
-                                &read(path)?,
-                                &diagnostics,
-                            )?;
-                            menu.prepare_resources(&read);
-                            for texture in menu.textures.values_mut() {
-                                texture.path = image_path.into();
+                        if path == "ui/menu.jsonc" {
+                            let mut menu: resonance_content::menu::document::Definition =
+                                serde_json::from_slice(&read(path)?)?;
+                            for image in menu.images.values_mut().chain(&mut menu.patterns).chain(
+                                menu.windows.values_mut().flat_map(|window| {
+                                    std::iter::once(&mut window.fill)
+                                        .chain(window.patterns.iter_mut().flatten())
+                                        .chain(
+                                            window
+                                                .frame
+                                                .iter_mut()
+                                                .flat_map(|frame| frame.values_mut()),
+                                        )
+                                        .chain(&mut window.heading)
+                                        .chain(&mut window.cursor)
+                                }),
+                            ) {
+                                image.image = image_path.into();
                             }
                             return Ok(serde_json::to_vec(&menu)?);
                         }
-                        let mut metadata: serde_json::Value = serde_json::from_slice(&read(path)?)?;
-                        if path == "ui/dialogue.json" {
-                            metadata["cursor"]["image"] = ready.clone().into();
-                        } else if path == dialogue.font {
-                            metadata["texture"] = ready.clone().into();
-                        }
-                        Ok(serde_json::to_vec(&metadata)?)
+                        read(path)
                     },
+                    &library,
                     &server,
                     &mut materials,
                     &diagnostics,
@@ -556,11 +588,9 @@ mod options_tests {
         doc.confirmations
             .insert("forget_arte_paths".into(), "Forget the other path?".into());
         let output = tempfile::tempdir()?;
-        resonance_content::authoring::publish(
-            output.path(),
-            options::PATH,
-            &serde_json::to_value(&doc)?,
-        )?;
+        let physical = output.path().join(options::PATH);
+        fs::create_dir_all(physical.parent().unwrap())?;
+        fs::write(physical, serde_json::to_vec_pretty(&doc)?)?;
         let library = Library::open_paths(root, &[output.path().to_owned()])?;
         let mut snapshot = library.snapshot();
         snapshot.read(options::PATH, resonance_content::preparation::JSON_LIMIT)?;
@@ -583,13 +613,19 @@ mod options_tests {
         let title = TitleMenu::customize(&preferences, &resident.library(root)?)?;
         let field = options::load(&files)?;
         assert_eq!(
-            serde_json::to_value(title.0.customize_data()?)?,
-            serde_json::to_value(&field)?
+            serde_json::to_value(&title.0.customize_data()?.document)?,
+            serde_json::to_value(&field.document)?
         );
+        assert_eq!(title.0.customize_data()?.defaults, field.defaults);
+        assert!(Arc::ptr_eq(
+            &title.0.customize_data()?.document,
+            &field.document
+        ));
         assert_eq!(
             title
                 .0
                 .customize_data()?
+                .document
                 .option_name(resonance_content::menu_data::COMBINED_BATTLES_OPTION),
             "Nearby Battles"
         );
@@ -597,6 +633,7 @@ mod options_tests {
             title
                 .0
                 .customize_data()?
+                .document
                 .confirmation("forget_arte_paths")?,
             "Forget the other path?"
         );
