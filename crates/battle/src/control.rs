@@ -1201,10 +1201,7 @@ impl Battle {
         ) {
             return;
         }
-        if sequence
-            .combo
-            .is_none_or(|window| sequence.age > window.buffer_until)
-        {
+        if sequence.player_combo_window().is_none() {
             return;
         }
         let Some(control) = self.runtime[index].control.as_ref() else {
@@ -1273,7 +1270,12 @@ impl Battle {
         {
             return Ok(false);
         }
-        let Some(window) = sequence.combo else {
+        let window = if self.actors[index].control == Control::Auto {
+            sequence.combo
+        } else {
+            sequence.player_combo_window()
+        };
+        let Some(window) = window else {
             return Ok(false);
         };
         if sequence.started_at == self.update || sequence.age < window.opens_at {
@@ -1618,17 +1620,16 @@ impl Battle {
     }
 
     pub(crate) fn finish_normal_landing(&mut self, sequence: &mut crate::action::Sequence) {
+        let could_sample_before_landing = sequence.player_combo_window().is_some();
         sequence.normal = Some(NormalState::Landing);
-        let previous = sequence.combo.replace(ComboWindow {
+        sequence.combo = Some(ComboWindow {
             opens_at: sequence.age,
             retry_at: None,
             buffer_until: sequence.age + NORMAL_LANDING_TICKS,
         });
         // Movement crosses the floor after the attack's input visit. Capture that
         // update's shortcut if the airborne window could not sample it.
-        if sequence.started_at != self.update
-            && previous.is_none_or(|window| sequence.age > window.buffer_until)
-        {
+        if sequence.started_at != self.update && !could_sample_before_landing {
             self.sample_action_combo(sequence);
         }
         let combo = &mut self.runtime[sequence.actor.index()].combo;
