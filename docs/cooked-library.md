@@ -1765,11 +1765,11 @@ Grounded up selects `rising`, down selects `thrust`, and side input selects
 `aerial-slash`. `directions` lists allowed successors; `fallback` is the choice
 for other input. An omitted continuation ends the normal combo. An omitted
 `chain_at` means no chaining timestamp, rather than tick zero. `chain_retry_at`
-adds an optional second autonomous combo decision. Automatic actors check these
-authored ages once instead of rolling again on every later recovery update.
+adds a second link. A player input received between links waits for this second
+link. Automatic actors check each authored age once.
 The imported secondary ages are 71 for Colette's thrust and 43 for Sheena's
 finisher, including pose holds. Keep a retry at or after `chain_at` and within
-`duration`. Manual input retains its ordinary buffering window.
+`duration`.
 
 For the first party `neutral`, `thrust` or `low` normal, a `forward` event supplies
 a minimum speed and preserves a faster approach. Other normals and later links
