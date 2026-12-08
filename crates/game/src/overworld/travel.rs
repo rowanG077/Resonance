@@ -402,7 +402,7 @@ impl Travel {
         if forced_dismount {
             // Apply this update's selected Noishe motion once, then stop and
             // use the ordinary dismount animation and zoom.
-            self.dismount_noishe(&mut cues)?;
+            self.begin(Mount::Foot, Phase::Noishe, &mut cues)?;
             self.advance_transition(&mut cues);
         }
         Ok(cues)
@@ -492,8 +492,30 @@ impl Travel {
         Ok(())
     }
 
-    pub(super) fn dismount_noishe(&mut self, cues: &mut Vec<Cue>) -> Result<()> {
-        self.begin(Mount::Foot, Phase::Noishe, cues)
+    pub(super) fn dismount_at_field(
+        &mut self,
+        landing_requested: bool,
+        terrain: &collision::Terrain,
+        cues: &mut Vec<Cue>,
+    ) -> Result<bool> {
+        let phase = match self.state.mount {
+            Mount::Noishe => Phase::Noishe,
+            Mount::Rheairds if landing_requested => {
+                let position = self.state.position;
+                let query = terrain.query(position, self.parameters.collision.radius)?;
+                // Field entry can interrupt descent above a slope or a flight obstacle.
+                // Keep the foot return pose on the surface directly below the rider.
+                let height = query
+                    .surface(collision::Mode::Ground)
+                    .map_or_else(|| query.flight_floor(), |surface| surface.height);
+                let [x, z, _] = position.map();
+                self.state.position = Position::from_map([x, z, height])?;
+                Phase::Flight
+            }
+            _ => return Ok(false),
+        };
+        self.begin(Mount::Foot, phase, cues)?;
+        Ok(true)
     }
 
     fn begin(&mut self, target: Mount, phase: Phase, cues: &mut Vec<Cue>) -> Result<()> {
