@@ -2101,7 +2101,9 @@ impl Battle {
             let Some(mut sequence) = self.take_sequence(&id) else {
                 continue;
             };
-            match self.commit_action_transition(id, &mut sequence, transition, cues) {
+            // Player input selects by height before this update moves the actor.
+            let height = body_positions[sequence.actor.index()][1];
+            match self.commit_action_transition(id, &mut sequence, transition, height, cues) {
                 Ok(true) => {
                     self.put_sequence(id, sequence);
                 }
@@ -2687,6 +2689,7 @@ impl Battle {
         id: ActionId,
         sequence: &mut Sequence,
         mut transition: ActionTransition,
+        height: f32,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         if let ActionTransition::Recover {
@@ -2709,7 +2712,8 @@ impl Battle {
             crate::ActionExecution::Attack(_)
         ) && (sequence.normal != Some(crate::control::NormalState::Landing)
             || matches!(transition, ActionTransition::Advance))
-            && (self.chain_enemy(id, sequence, cues)? || self.chain_normal(id, sequence, cues)?)
+            && (self.chain_enemy(id, sequence, cues)?
+                || self.chain_normal(id, sequence, height, cues)?)
         {
             return Ok(false);
         }
@@ -2876,6 +2880,8 @@ impl Battle {
             });
         }
         let contact_recovery = sequence.contact_recovery_requested();
+        let previous_vertical = self.actors[index].movement.vertical;
+        let contacts_before_step = contacts.0.len();
         let recovery = step_sequence(self, id, sequence, contacts, items, cues)?;
         if !self.actors[index].available() {
             cues.push(Cue::Interrupted { action: id });
@@ -2900,6 +2906,29 @@ impl Battle {
             return Ok(SequenceStep::Continue);
         }
         if actor_action {
+            let actor = &self.actors[index];
+            // A grounded martial link cancels the lift but keeps the forward step.
+            // A strike submitted on this visit keeps the usual post-contact link.
+            if contacts.0.len() == contacts_before_step
+                && sequence.normal.is_none()
+                && matches!(
+                    actor.control,
+                    crate::Control::Manual | crate::Control::SemiAuto
+                )
+                && !actor.airborne()
+                && previous_vertical <= 0.
+                && actor.movement.vertical > crate::movement::GROUND_TOLERANCE
+                && let Some(crate::action_selection::BufferedAction::Technique(action)) =
+                    self.runtime[index].combo.buffered
+                && matches!(
+                    self.prepared.actions[action].execution,
+                    crate::ActionExecution::Attack(_)
+                )
+                && self.chain_normal(id, sequence, actor.position[1], cues)?
+            {
+                self.actors[index].movement.vertical = previous_vertical;
+                return Ok(SequenceStep::Finished);
+            }
             return Ok(SequenceStep::Transition(recovery.map_or(
                 ActionTransition::Advance,
                 |remaining| ActionTransition::Recover {
