@@ -242,6 +242,18 @@ impl Battle {
             180. / f32::from(setup.control.as_ref().unwrap().turn_ticks)
         };
         let mut next = mobility;
+        let started_on_floor =
+            !self.actors[index].airborne() && self.actors[index].movement.vertical <= 0.;
+        // A fresh Double Jump can lift the actor on the visit that selects landing.
+        // Both the jump and its recovery check the floor before applying that visit's movement.
+        let jump_landed = matches!(mobility, Mobility::Jump { launched: true }) && started_on_floor;
+        let finish_jump_recovery = matches!(
+            mobility,
+            Mobility::Landing {
+                ticks: 0,
+                breakfall: false
+            }
+        ) && started_on_floor;
         match mobility {
             Mobility::Jump { launched } => {
                 if !launched {
@@ -281,6 +293,10 @@ impl Battle {
                     self.actors[index].movement.vertical = JUMP_SPEED;
                     self.actors[index].movement.gravity = crate::movement::GRAVITY;
                 } else {
+                    if jump_landed {
+                        // Landing takes precedence over a fresh attack on this visit.
+                        self.actors[index].input.action = None;
+                    }
                     self.consume_jump_command(actor, cues)?;
                 }
             }
@@ -329,6 +345,11 @@ impl Battle {
                     self.consume_jump_command(actor, cues)?;
                 }
             }
+            Mobility::Landing { .. } if finish_jump_recovery => {
+                let owner = &mut self.actors[index];
+                owner.movement.vertical = 0.;
+                owner.control_ex_state.recover();
+            }
             Mobility::Backstep { launched: true, .. } | Mobility::Landing { .. } => {}
         }
 
@@ -364,7 +385,7 @@ impl Battle {
 
         let finished = match next {
             Mobility::Jump { .. } | Mobility::Breakfall
-                if (next == Mobility::Breakfall && breakfall_landed) || landed =>
+                if jump_landed || next == Mobility::Breakfall && breakfall_landed =>
             {
                 let breakfall = next == Mobility::Breakfall;
                 self.model_requests.push(ModelRequest::Common {
@@ -385,12 +406,14 @@ impl Battle {
                     self.clear_special_guard(actor);
                     self.clear_special_guard_pending(actor);
                 }
+                let recovery = if self.actors[index].equipment.combo_traits.landing {
+                    QUICK_LANDING_TICKS
+                } else {
+                    LANDING_TICKS
+                };
+                // A free jump spends one extra update in landing recovery.
                 next = Mobility::Landing {
-                    ticks: if self.actors[index].equipment.combo_traits.landing {
-                        QUICK_LANDING_TICKS
-                    } else {
-                        LANDING_TICKS
-                    },
+                    ticks: recovery + u8::from(!breakfall),
                     breakfall,
                 };
                 false
@@ -416,7 +439,24 @@ impl Battle {
                     ticks: ticks.saturating_sub(1),
                     breakfall,
                 };
-                ticks <= 1 && (landed || breakfall && breakfall_landed)
+                if finish_jump_recovery {
+                    self.actors[index].movement.direction = self.actors[index].facing_direction;
+                    // Bind the idle pose, then initialize ground control on its own visit.
+                    self.model_requests.push(ModelRequest::Common {
+                        actor,
+                        pose: CommonPose::Idle,
+                    });
+                    self.set_task(
+                        index,
+                        ActorTask::Recovering {
+                            remaining: 0,
+                            after_hit: false,
+                            idle_pose: None,
+                        },
+                    );
+                    return Ok(true);
+                }
+                breakfall && ticks <= 1 && breakfall_landed
             }
             _ => false,
         };
