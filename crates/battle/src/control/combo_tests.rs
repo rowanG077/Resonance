@@ -744,7 +744,7 @@ fn buffered_normal_chain_starts_once_without_payment() -> Result<()> {
 }
 
 #[test]
-fn rising_normal_links_on_the_last_airborne_update() -> Result<()> {
+fn rising_normal_links_before_touchdown_and_counts_an_interrupted_link_on_landing() -> Result<()> {
     let mut battle = shared_fixture(Control::Manual);
     battle.step(player_buttons(true, false, false, [0, 80]))?;
     wait_for_action(&mut battle, crate::ActionKey(NormalAttack::Rising as usize))?;
@@ -753,6 +753,22 @@ fn rising_normal_links_on_the_last_airborne_update() -> Result<()> {
     owner.position[1] = 37.;
     owner.movement.vertical = -18.;
     owner.movement.airborne_action = true;
+
+    let parent = actor_sequence(&battle).0;
+    for (attack, recovery) in [(false, 17), (true, 21)] {
+        let mut landing = battle.clone();
+        landing.actors[0].position[1] = 1.;
+        let frame = landing.step(player_buttons(attack, false, false, [0, -80]))?;
+        assert_eq!(frame.actors[0].position[1], 0.);
+        assert_eq!(landing.action_recovery_remaining(parent), Some(recovery));
+        assert!(!frame.cues.iter().any(|cue| matches!(
+            cue,
+            Cue::Started {
+                actor: ActorId(0),
+                ..
+            }
+        )));
+    }
 
     battle.step(player_buttons(true, false, false, [0, -80]))?;
     let (id, successor) = actor_sequence(&battle);
