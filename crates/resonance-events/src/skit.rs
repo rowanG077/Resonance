@@ -81,6 +81,8 @@ pub struct Portrait {
     pub id: i32,
     pub resource: u32,
     pub position: [f32; 3],
+    /// Sampled after travel, before the next script writes to the position.
+    pub drawn_position: [f32; 2],
     pub(crate) motion: Option<crate::ActorMotion>,
     pub size: [f32; 2],
     pub angle: f32,
@@ -122,6 +124,7 @@ impl Portrait {
                 self.position[1] += dy * fraction;
             }
         }
+        self.drawn_position = [self.position[0], self.position[1]];
         self.opacity = (self.opacity + self.fade_step).clamp(0., self.color[3]);
         if (self.scale - self.scale_target).abs() <= self.scale_step.abs() {
             self.scale = self.scale_target;
@@ -256,6 +259,7 @@ mod tests {
             id: 0,
             resource: 0,
             position: [0.; 3],
+            drawn_position: [0.; 2],
             motion: None,
             size: [16.; 2],
             angle: 0.,

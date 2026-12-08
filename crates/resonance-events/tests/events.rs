@@ -121,8 +121,9 @@ fn skit_portraits_move_independently_until_the_scripted_actor_arrives() {
         ),
         (
             Call::CreatePortrait,
-            &[2, 1, 420, 200, -1, -1, 0, 255, 255, 255, 255, 1, -1],
+            &[2, 1, 320, 180, -1, -1, 0, 255, 255, 255, 255, 1, -1],
         ),
+        (Call::SetActorPosition, &[2, 420, 200, 0]),
         // The 375-unit spatial distance sets the speed for a 300-unit planar slide.
         (Call::MoveActor, &[1, -100, 200, 225, i32::MIN | 100]),
         (Call::MoveActor, &[2, 420, 420, 0, 2]),
@@ -141,19 +142,24 @@ fn skit_portraits_move_independently_until_the_scripted_actor_arrives() {
             world
         },
     );
-    let position =
-        |events: &EventRuntime, slot| events.world.skit.as_ref().unwrap().portraits[&slot].position;
+    fn portrait(events: &EventRuntime, slot: u8) -> &skit::Portrait {
+        &events.world.skit.as_ref().unwrap().portraits[&slot]
+    }
+    assert_eq!(portrait(&events, 1).position, [420., 200., 0.]);
+    assert_eq!(portrait(&events, 1).drawn_position, [320., 180.]);
+    steps(&mut events, 1);
+    assert_eq!(portrait(&events, 1).drawn_position, [420., 202.]);
+    steps(&mut events, 39);
+    assert_eq!(portrait(&events, 0).drawn_position, [50., 200.]);
+    assert_eq!(portrait(&events, 1).drawn_position, [420., 280.]);
     steps(&mut events, 40);
-    assert_eq!(position(&events, 0), [50., 200., 0.]);
-    assert_eq!(position(&events, 1), [420., 280., 0.]);
-    steps(&mut events, 40);
-    assert_eq!(position(&events, 0), [-100., 200., 0.]);
+    assert_eq!(portrait(&events, 0).position, [-100., 200., 0.]);
     steps(&mut events, 1);
     assert!(!events.main_finished());
     steps(&mut events, 1);
     assert!(events.main_finished());
     assert_eq!(events.world.skit.as_ref().unwrap().portraits.len(), 1);
-    assert_eq!(position(&events, 1), [420., 364., 0.]);
+    assert_eq!(portrait(&events, 1).drawn_position, [420., 364.]);
 }
 
 fn preparing_skit_voice() -> EventRuntime {
