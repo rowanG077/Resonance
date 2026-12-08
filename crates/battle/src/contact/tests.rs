@@ -166,6 +166,7 @@ fn contact_uses_the_first_overlapping_marker_once_for_damage_and_feedback() -> R
         let mut contacts = Contacts::default();
         contacts.push(Contact {
             origin: Origin::Bone(crate::MeleeAnchor {
+                group: None,
                 resource: crate::ResourceId(8),
                 bone: 1,
             }),

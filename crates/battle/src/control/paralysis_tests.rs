@@ -17,10 +17,8 @@ fn paralyzed_player() -> Battle {
 
 fn enter(battle: &mut Battle) -> Result<()> {
     let frame = battle.step(input([0, 0], true))?;
-    assert_eq!(frame.actors[0].activity, Activity::Approaching);
-    assert!(frame.actions.is_empty());
-    let frame = battle.step(BattleInput::default())?;
     assert_eq!(frame.actors[0].activity, Activity::Hurt);
+    assert!(frame.actors[0].paralysis_recoil);
     assert!(frame.actions.is_empty());
     Ok(())
 }
@@ -65,7 +63,8 @@ fn arm_enemy_hit(battle: &mut PreparedBattle, amount: u16) {
 
 #[test]
 fn paralysis_blocks_commands_without_payment_and_recovers_without_artwork() -> Result<()> {
-    for (guard, technique) in [(false, false), (true, true)] {
+    for (guard, technique, first_step) in [(false, false, 3.), (false, true, 3.), (true, true, -3.)]
+    {
         let mut battle = paralyzed_player();
         if guard {
             battle.step(player_buttons(false, false, true, [0; 2]))?;
@@ -73,8 +72,10 @@ fn paralysis_blocks_commands_without_payment_and_recovers_without_artwork() -> R
         }
         let tp = battle.actors[0].tp;
         let uses = battle.technique_uses(ActorId(0), TechniqueId(1));
+        let x = battle.actors[0].position[0];
         let frame = battle.step(player_buttons(!technique, technique, guard, [0; 2]))?;
-        assert_eq!(frame.actors[0].activity, Activity::Approaching);
+        assert_eq!(frame.actors[0].position[0], x + first_step);
+        assert_eq!(frame.actors[0].activity, Activity::Hurt);
         assert!(frame.actions.is_empty());
         assert_eq!(battle.actors[0].tp, tp);
         assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), uses);
@@ -114,6 +115,7 @@ fn paralysis_blocks_commands_without_payment_and_recovers_without_artwork() -> R
 fn paralysis_checks_action_admission_after_approaching_the_target() -> Result<()> {
     let mut battle = paralyzed_player();
     battle.actors[0].control = Control::SemiAuto;
+    let mut discount = battle.clone();
     battle.actors[1].position[0] = 400.;
 
     let frame = battle.step(input([0, 0], true))?;
@@ -122,11 +124,52 @@ fn paralysis_checks_action_admission_after_approaching_the_target() -> Result<()
     assert_eq!(battle.target(ActorId(0)), Some(ActorId(1)));
 
     battle.actors[1].position[0] = 100.;
+    let mut admitted = battle.clone();
+    admitted.actors[0].equipment.luck = 400;
+    let mut expected = admitted.random;
+    expected.next_u16();
 
     let frame = battle.step(BattleInput::default())?;
 
     assert_eq!(frame.actors[0].activity, Activity::Hurt);
     assert!(frame.actions.is_empty());
+    let arrival = admitted.step(BattleInput::default())?;
+    assert_eq!(arrival.actors[0].activity, Activity::Approaching);
+    assert!(arrival.actions.is_empty());
+    assert_eq!(admitted.random_state(), expected.state());
+    // The target leaves reach after selection and before the attack pose binds.
+    admitted.actors[1].position[0] = -900.;
+    let bound = admitted.step(BattleInput::default())?;
+    assert_eq!(bound.actors[0].activity, Activity::Action);
+    assert_eq!(admitted.random_state(), expected.state());
+
+    // Removing a TP discount during pursuit makes the arte ineligible before the paralysis roll.
+    let owner = ActorId(0);
+    let ordinary = discount.actors[0].conditions.layers();
+    discount.actors[0]
+        .conditions
+        .reload_layers(crate::conditions::Layers {
+            intrinsic: Condition::TpHalf.into(),
+            ..ordinary
+        });
+    discount.actors[0].tp = 3;
+    discount.actors[1].position[0] = 1000.;
+    let pursuit = discount.step(player_buttons(false, true, false, [0; 2]))?;
+    assert_eq!(pursuit.actors[0].activity, Activity::Approaching);
+    discount.actors[0].conditions.reload_layers(ordinary);
+    discount.actors[1].position[0] = 100.;
+    let mut expected = discount.random;
+    expected.next_u16(); // Returning to idle refreshes the automatic guard chance.
+    let rejected = discount.step(BattleInput::default())?;
+    assert!(rejected.cues.contains(&Cue::Rejected {
+        actor: owner,
+        reason: crate::Rejection::InsufficientTp,
+    }));
+    assert!(!rejected.cues.contains(&Cue::Paralyzed { actor: owner }));
+    assert_eq!(rejected.actors[0].activity, Activity::Idle);
+    assert_eq!(discount.random_state(), expected.state());
+    assert_eq!(discount.actors[0].tp, 3);
+    assert_eq!(discount.technique_uses(owner, TechniqueId(1)), Some(49));
     Ok(())
 }
 
@@ -157,6 +200,7 @@ fn new_contact_or_death_replaces_the_paralysis_task() -> Result<()> {
                 ..
             }
         )));
+        assert!(!frame.actors[0].paralysis_recoil);
         if lethal {
             assert_eq!(frame.actors[0].availability, crate::ActorAvailability::Dead);
             assert_eq!(frame.actors[0].activity, Activity::Defeated);

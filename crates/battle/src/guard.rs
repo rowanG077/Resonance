@@ -192,6 +192,20 @@ impl crate::Battle {
         if self.activity(crate::ActorId(index as u8)) != Activity::Guarding {
             return false;
         }
+        if matches!(
+            self.runtime[index].task(),
+            crate::state::ActorTask::EnteringGuard
+        ) {
+            // Selection finishes the outgoing stride. Guard braking starts on the next visit.
+            let actor = &mut self.actors[index];
+            if actor.hit_stop == 0 {
+                actor
+                    .movement
+                    .integrate_along(&mut actor.position, actor.reaction.direction);
+            }
+            crate::movement::floor(actor);
+            return true;
+        }
         let id = crate::ActorId(index as u8);
         self.advance_guard_ex(id, cues);
         let actor = &mut self.actors[index];
@@ -200,6 +214,9 @@ impl crate::Battle {
             {
                 self.enter_idle(id);
                 return true;
+            }
+            if let Some(control) = &mut self.runtime[index].control {
+                control.guard_hold = control.guard_hold.saturating_sub(1);
             }
             actor.guard.recovery = actor.guard.recovery.saturating_sub(1);
             actor.movement.gravity = if actor.movement.flying {
@@ -216,6 +233,13 @@ impl crate::Battle {
         crate::movement::floor(actor);
         if let Some(turn_ticks) = self.prepared.actor_setup[index].turn_ticks() {
             crate::control::face(actor, actor.facing_direction, 180. / f32::from(turn_ticks));
+            if self.runtime[index]
+                .control
+                .as_ref()
+                .is_some_and(|control| control.guard_hold > 0)
+            {
+                actor.facing_direction = crate::control::direction_from_heading(actor.heading);
+            }
         }
         true
     }

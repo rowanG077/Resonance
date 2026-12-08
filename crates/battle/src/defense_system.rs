@@ -434,6 +434,7 @@ mod tests {
                 arms: std::array::from_fn(|index| DefenseArm {
                     actor: ActorId(index as u8 + 2),
                     anchor: MeleeAnchor {
+                        group: None,
                         resource: ResourceId(7),
                         bone: index as u16,
                     },
@@ -484,6 +485,7 @@ mod tests {
         participants[core.index()].0.heading = -90.;
         participants[core.index()].0.hp = 67;
         let anchor = MeleeAnchor {
+            group: None,
             resource: ResourceId(7),
             bone: 0,
         };
@@ -805,6 +807,7 @@ mod tests {
             arms: std::array::from_fn(|index| DefenseArm {
                 actor: ActorId(index as u8 + 2),
                 anchor: MeleeAnchor {
+                    group: None,
                     resource: ResourceId(7),
                     bone: index as u16,
                 },

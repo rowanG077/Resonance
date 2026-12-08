@@ -731,10 +731,10 @@ fn advance_contact(
                 id,
                 &window.definition,
                 &window.struck,
-                Some(&window.positions),
+                Some(&window.origins),
             )?;
         } else {
-            window.positions.clear();
+            window.origins.clear();
             contacts.melee(actor, id, &window.definition, &window.struck)?;
         }
         if !waiting {
@@ -1068,7 +1068,7 @@ pub(crate) fn step(
                 sequence.melee = Some(crate::melee::Window {
                     definition: Arc::clone(contact),
                     remaining: *duration,
-                    positions: Vec::new(),
+                    origins: Vec::new(),
                     struck: Vec::new(),
                 });
             }

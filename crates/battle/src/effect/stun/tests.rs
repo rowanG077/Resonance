@@ -20,6 +20,8 @@ fn fixture() -> Result<(Effects, BattleFrame)> {
             effect_center: actor.effect_origin(),
             state: actor,
             activity: crate::Activity::Stunned,
+            paralysis_recoil: false,
+            normal_landing_attack: false,
             cast_releasing: false,
             cast_target: None,
             stun_remaining: 180,

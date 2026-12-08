@@ -160,11 +160,15 @@ pub(super) fn portrait(
     }
     let shake = actor.reaction.hit_shake_remaining();
     Portrait {
-        row: if actor.hp > 0 && actor.available() && showing_results {
+        row: if actor.neutral_portrait {
+            0
+        } else if actor.hp > 0 && actor.available() && showing_results {
             3
         } else {
             match activity {
                 Activity::Action => 1,
+                Activity::Recovering if actor.normal_landing_attack => 1,
+                Activity::Hurt if actor.paralysis_recoil => 0,
                 Activity::Hurt | Activity::Defeated => 2,
                 _ => 0,
             }
@@ -637,7 +641,21 @@ mod tests {
         actor.activity = Activity::Action;
         assert_eq!(fixed(&actor, false, 0).row, 1);
         assert_eq!(fixed(&actor, true, 0).row, 3);
+        actor.neutral_portrait = true;
+        assert_eq!(fixed(&actor, false, 0).row, 0);
+        assert_eq!(fixed(&actor, true, 0).row, 0);
         actor.activity = Activity::Hurt;
+        assert_eq!(fixed(&actor, false, 0).row, 0);
+        actor.neutral_portrait = false;
+        actor.activity = Activity::Recovering;
+        actor.normal_landing_attack = true;
+        assert_eq!(fixed(&actor, false, 0).row, 1);
+        actor.normal_landing_attack = false;
+        assert_eq!(fixed(&actor, false, 0).row, 0);
+        actor.activity = Activity::Hurt;
+        actor.paralysis_recoil = true;
+        assert_eq!(fixed(&actor, false, 0).row, 0);
+        actor.paralysis_recoil = false;
         assert_eq!(fixed(&actor, false, 0).row, 2);
         actor.activity = Activity::Idle;
         actor.hp = 0;
@@ -645,6 +663,10 @@ mod tests {
         assert_eq!(fixed(&actor, false, 0).color, [0.75, 0.75, 0.75, 1.]);
         actor.activity = Activity::Defeated;
         assert_eq!(fixed(&actor, false, 0).row, 2);
+        let defeated = fixed(&actor, false, 0);
+        actor.neutral_portrait = true;
+        assert_eq!(fixed(&actor, false, 0), Portrait { row: 0, ..defeated });
+        actor.neutral_portrait = false;
         let normal = [[128; 4]; 2];
         assert_eq!(hp_colors(&actor, normal), HP_CRITICAL);
         actor.hp = actor.equipment.max_hp / 4;

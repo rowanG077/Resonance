@@ -37,15 +37,28 @@ impl Battle {
             ) {
                 intent.action = Some(candidate);
             }
-            if intent.action.is_some() {
-                if self.actors[index].control == Control::SemiAuto
-                    && self.actors[index].movement.locomotion == crate::control::Locomotion::Run
-                    && crate::distance::dot(
-                        self.actors[index].facing_direction,
-                        self.actors[index].movement.target_direction,
-                    ) < 0.
-                {
-                    intent.motion = GroundMotion::Stop;
+            if let Some(candidate) = intent.action {
+                let owner = &self.actors[index];
+                if owner.control == Control::SemiAuto {
+                    if stopping && self.prepared.actions[candidate.action].normal.is_some() {
+                        let target = self.actors[self.runtime[index].target.index()].position;
+                        let direction = crate::distance::planar_direction(
+                            target,
+                            owner.position,
+                            owner.movement.target_direction,
+                        );
+                        if crate::distance::dot(owner.facing_direction, direction) <= 0. {
+                            intent.action = None;
+                        }
+                    } else if self.prepared.actions[candidate.action].normal.is_none()
+                        && owner.movement.locomotion == Locomotion::Run
+                        && crate::distance::dot(
+                            owner.facing_direction,
+                            owner.movement.target_direction,
+                        ) < 0.
+                    {
+                        intent.motion = GroundMotion::Stop;
+                    }
                 }
             } else if input.guard.held {
                 intent.motion = GroundMotion::Guard;
@@ -84,7 +97,11 @@ impl Battle {
                 .shortcut_action(actor, id)
                 .and_then(|action| self.project_local_technique(actor, action, cues));
         } else if input.guard.held {
-            intent.motion = GroundMotion::Guard;
+            intent.motion = if self.pursuing_ground_normal(index) {
+                GroundMotion::Stop
+            } else {
+                GroundMotion::Guard
+            };
         } else if away {
             intent.motion = GroundMotion::Stop;
         } else if input.technique.pressed {

@@ -15,6 +15,7 @@ pub struct WeaponFlightDefinition {
     pub return_speed: f32,
     pub direction_y: f32,
     pub hit: HitRule,
+    /// Half-extent of the weapon's contact box along each world axis.
     pub radius: f32,
 }
 

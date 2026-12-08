@@ -129,7 +129,15 @@ impl Battle {
                     crate::mobility::Mobility::backstep()
                 }),
             );
-        } else if !(commands && input.guard.held) && self.actors[index].guard.recovery == 0 {
+        } else if !(commands && input.guard.held)
+            && self.actors[index].guard.recovery == 0
+            && (!commands
+                || self.runtime[index].control.as_ref().unwrap().guard_hold == 0
+                || input
+                    .stick
+                    .iter()
+                    .any(|axis| axis.unsigned_abs() >= crate::control::MOVEMENT_STICK_THRESHOLD))
+        {
             self.enter_idle(actor);
         }
         Ok(())
@@ -163,6 +171,8 @@ impl Battle {
         }
         if intent.motion == GroundMotion::Guard && intent.action.is_none() && !intent.jump {
             self.enter_player_guard(index);
+            self.runtime[index].control.as_mut().unwrap().guard_hold =
+                crate::guard::BLOCK_RECOVERY_TICKS;
             // The pose starts at selection; blocking starts on the next visit.
             self.actors[index].guard.active = false;
             self.set_task(index, ActorTask::EnteringGuard);
@@ -224,27 +234,38 @@ impl Battle {
             self.begin_taunt(actor, cues);
             return Ok(());
         }
+        let normal = intent
+            .action
+            .is_some_and(|candidate| self.prepared.actions[candidate.action].normal.is_some())
+            && self.player_ground_approach(index);
+        let settling = intent.motion == GroundMotion::Idle
+            && intent.action.is_none()
+            && self.actors[index].movement.ground_turn_origin.is_some();
         let control = self.runtime[index].control.as_mut().unwrap();
         if intent.action.is_some() || intent.motion != GroundMotion::Idle {
             control.selector_turn_pending = false;
         }
-        let turns = intent.action.is_some()
-            || intent.motion != GroundMotion::Idle
-            || control.selector_turn_pending;
-        // Idle preserves heading unless a target selection requested a turn.
-        // An immediately usable action starts facing on its next visit.
-        if turns && (intent.action.is_none() || !self.approach_within_range(index)) {
+        // A manual normal continues its outgoing turn. Semi-Auto starts turning
+        // toward the selected opponent on the following visit.
+        let turns = if intent.action.is_none() {
+            intent.motion != GroundMotion::Idle || control.selector_turn_pending || settling
+        } else if normal {
+            self.actors[index].control == crate::Control::Manual
+        } else {
+            !self.approach_within_range(index)
+        };
+        if turns {
             let direction = self.actors[index].facing_direction;
-            let face = if intent.motion == GroundMotion::Run && intent.action.is_none() {
-                crate::control::face_running
+            let step = 180. / f32::from(definition.turn_ticks);
+            let finished = if normal
+                || settling
+                || matches!(intent.motion, GroundMotion::Walk | GroundMotion::Run)
+            {
+                crate::control::face_ground(&mut self.actors[index], direction, step, true)
             } else {
-                crate::control::face
+                crate::control::face(&mut self.actors[index], direction, step)
             };
-            if face(
-                &mut self.actors[index],
-                direction,
-                180. / f32::from(definition.turn_ticks),
-            ) {
+            if finished {
                 self.runtime[index]
                     .control
                     .as_mut()
