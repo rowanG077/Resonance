@@ -4742,7 +4742,10 @@ fn rotation_lock_retains_the_displayed_pose_while_script_angles_change() {
         (Call::SetActorProperty, &[1, 35, 60]),
         (Call::SetActorProperty, &[1, 36, -30]),
         (Call::GetActorProperty, &[1, 35]),
-        (Call::YieldCommand, &[0, 2]),
+        (Call::YieldCommand, &[0, 1]),
+        (Call::MoveActorRelative, &[1, 0, -8, 4, 1]),
+        (Call::MoveActorRelative, &[1, 0, -4, 4, 0]),
+        (Call::YieldCommand, &[0, 1]),
         (Call::SetActorProperty, &[1, 7, 0]),
     ]);
     let mut events = runtime(program(&code, &[0x20ff]), Default::default(), world);
@@ -4758,6 +4761,56 @@ fn rotation_lock_retains_the_displayed_pose_while_script_angles_change() {
     events.step().unwrap();
     assert_eq!(events.world.actors[&1].model_heading(), 180.);
     assert_eq!(events.world.actors[&1].tilt_degrees(), [60., -30.]);
+}
+
+#[test]
+fn backwards_movement_keeps_the_pose_until_arrival_then_allows_turns() {
+    for (grounded, scene_locked) in [(true, false), (true, true), (false, false), (false, true)] {
+        let mut actor = Actor::new(1, [0.; 3]);
+        actor.face(90.);
+        actor.grounded = grounded;
+        let mut world = GameWorld::default();
+        world.actors.insert(1, actor);
+        let code = script(&[
+            (Call::SetActorOrientation, &[1, 2, 180]),
+            (Call::MoveActorRelative, &[1, 0, 20, 4, 1]),
+            (Call::YieldCommand, &[0, 1]),
+            (Call::SetActorProperty, &[1, 7, 1]),
+            (Call::SetActorProperty, &[1, 7, i32::from(scene_locked)]),
+            (Call::SetActorProperty, &[1, 35, 40]),
+            (Call::MoveActorRelative, &[1, 0, 0, 0, 0]),
+            (Call::MoveActor, &[1, 0, -8, 0, 4]),
+            (Call::YieldCommand, &[4, 1]),
+            (Call::SetActorHeading, &[1, 120]),
+            (Call::YieldCommand, &[0, 10]),
+            (Call::SetActorProperty, &[1, 7, 0]),
+        ]);
+        let mut events = runtime(program(&code, &[0x20ff]), Default::default(), world);
+        for _ in 0..3 {
+            let actor = &events.world.actors[&1];
+            assert_eq!(actor.model_heading(), 90.);
+            assert_eq!(actor.tilt_degrees(), [0., 0.]);
+            events.step().unwrap();
+        }
+        let actor = &events.world.actors[&1];
+        assert!(actor.motion.is_none());
+        assert_eq!(actor.position, [0., -8., 0.]);
+        assert_eq!(actor.heading, 90.);
+        assert_eq!(actor.tilt, [if grounded { 40 } else { 0 }, 0]);
+        assert_eq!(
+            actor.tilt_degrees(),
+            [if grounded && !scene_locked { 40. } else { 0. }, 0.]
+        );
+        steps(&mut events, 8);
+        assert_eq!(
+            events.world.actors[&1].model_heading(),
+            if scene_locked { 90. } else { 120. }
+        );
+        steps(&mut events, 8);
+        let actor = &events.world.actors[&1];
+        assert_eq!(actor.model_heading(), 120.);
+        assert_eq!(actor.tilt_degrees(), actor.tilt.map(|angle| angle as f32));
+    }
 }
 
 #[test]
