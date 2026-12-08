@@ -35,7 +35,7 @@ fn sound(encoded: u16) -> Result<Option<Sound>> {
     })
 }
 
-fn convert(root: &Path) -> Result<Vec<NamedGroup>> {
+fn groups(module: &Rel) -> Result<Vec<NamedGroup>> {
     let recipes: BTreeMap<u8, Recipe> =
         serde_json::from_str(include_str!("battle-victory-groups.json"))?;
     ensure!(
@@ -49,7 +49,6 @@ fn convert(root: &Path) -> Result<Vec<NamedGroup>> {
             .map(|(index, name)| ((index + 1) as u32, (*name).to_owned()))
             .collect(),
     )?;
-    let module = Rel::read(fs::read(root.join("disc1/files/US_r_Top2Btl.rel"))?)?;
     let mut decoded = Vec::new();
     let mut groups = Vec::new();
     for (id, recipe) in recipes {
@@ -91,7 +90,31 @@ fn convert(root: &Path) -> Result<Vec<NamedGroup>> {
 }
 
 pub fn cook_battle_victory_groups(root: &Path, library: &Path) -> Result<()> {
-    let groups = convert(root)?;
+    use resonance_content::battle_victory::{LINEUPS, Lineups};
+    let module = Rel::read(fs::read(root.join("disc1/files/US_r_Top2Btl.rel"))?)?;
+    let groups = groups(&module)?;
+    let positions = |row: usize| -> Result<[[f32; 2]; 4]> {
+        let bytes = module.slice(4, 0x2cd4 + row * 48, 48)?;
+        let mut positions = [[0.; 2]; 4];
+        for (xyz, position) in bytes.chunks_exact(12).zip(&mut positions) {
+            let at = |i| -> Result<f32> { Ok(f32::from_bits(dol::u32(xyz, i)?)) };
+            let [x, y, z] = [at(0)?, at(4)?, at(8)?];
+            ensure!(
+                x.is_finite() && y == 0. && z.is_finite(),
+                "invalid victory lineup"
+            );
+            *position = [x, z];
+        }
+        Ok(positions)
+    };
+    crate::output::json(
+        &library.join(LINEUPS),
+        &Lineups {
+            two: positions(0)?,
+            three: positions(1)?,
+            four: positions(2)?,
+        },
+    )?;
     let output = library.join("battle/victory/groups.json");
     crate::output::json(&output, &groups)?;
     Ok(())

@@ -53,6 +53,8 @@ pub fn definition(
     }
     Ok(DefenseSystemDefinition {
         core: cores[0],
+        core_position: content.core.position,
+        core_heading: content.core.heading,
         repair: (
             instances(content.repair.enemy).next().unwrap(),
             content.repair.position,

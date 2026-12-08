@@ -1,6 +1,17 @@
 use crate::{ActorId, Cue, Sound};
 use anyhow::{Result, ensure};
 
+/// When the recording should become audible after the actor reserves its channel.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceTiming {
+    #[default]
+    Immediate,
+    Victory,
+    EnemyDefeat {
+        final_enemy: bool,
+    },
+}
+
 /// The audio owner arbitrates these requests independently of gameplay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VoicePriority {
@@ -10,6 +21,7 @@ pub enum VoicePriority {
     Reaction,
     Action,
     Announcement,
+    Conversation,
 }
 
 #[cfg(test)]
@@ -75,6 +87,7 @@ impl crate::Battle {
             priority,
             position: self.actors[actor.index()].audio_position(),
             centered: false,
+            timing: Default::default(),
         };
         self.record_voice_requests(std::slice::from_ref(&cue));
         cue
@@ -125,7 +138,7 @@ impl crate::Battle {
         let mut cues = Vec::new();
         for index in 0..self.actors.len() {
             if self.actors[index].side == crate::Side::Party {
-                self.stop_voice(ActorId(index as u8), VoicePriority::Announcement, &mut cues);
+                self.stop_voice(ActorId(index as u8), VoicePriority::Conversation, &mut cues);
             }
         }
         Ok(cues)
@@ -136,8 +149,16 @@ impl crate::Battle {
             self.phase() == crate::BattlePhase::Results,
             "result voice outside results"
         );
-        self.actor(actor)?;
-        self.request_voice(actor, line, VoicePriority::Announcement);
+        let position = self.actor(actor)?.audio_position();
+        self.pending_cues.push(Cue::Voice {
+            actor,
+            action: None,
+            sound: line,
+            priority: VoicePriority::Announcement,
+            position,
+            centered: false,
+            timing: VoiceTiming::Victory,
+        });
         Ok(())
     }
 }

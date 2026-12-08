@@ -37,6 +37,7 @@ pub struct Assets {
     pub(super) effect_models: model::EffectModels,
     pub(super) effect_programs: crate::battle::effect_program::cache::Programs,
     pub stage: Stage,
+    pub(super) lineups: Option<resonance_content::battle_victory::Lineups>,
     pub ui: Art,
     pub catalogue: Arc<arte::Catalogue>,
     pub unison: Arc<resonance_content::battle_unison::Catalogue>,

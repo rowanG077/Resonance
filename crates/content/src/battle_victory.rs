@@ -6,6 +6,30 @@ use serde::{Deserialize, Serialize};
 pub mod document;
 
 pub const GROUP_COUNT: u8 = 54;
+pub const LINEUPS: &str = "battle/victory/lineups.json";
+
+/// Ground-plane [x, z] positions in foreground order, followed by spectators.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lineups {
+    pub two: [[f32; 2]; 4],
+    pub three: [[f32; 2]; 4],
+    pub four: [[f32; 2]; 4],
+}
+
+impl Lineups {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            [&self.two, &self.three, &self.four]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .all(|v| v.is_finite()),
+            "invalid victory lineup position"
+        );
+        Ok(())
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Performances {

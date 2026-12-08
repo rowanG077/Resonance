@@ -1145,6 +1145,45 @@ fn dead_and_petrified_targets_are_skipped() {
 }
 
 #[test]
+fn results_interrupt_a_martial_sequence_between_projectile_releases() -> anyhow::Result<()> {
+    let projectile = Arc::new(projectile_definition());
+    let mut setup = prepared(vec![actor(Side::Party), vulnerable(Side::Enemy)], 60);
+    attack_mut(Arc::make_mut(&mut setup.resources.actions.entries[0])).events = vec![
+        (1, AttackEvent::Projectile(projectile.clone())),
+        (3, AttackEvent::Projectile(projectile)),
+    ];
+    let mut battle = setup.finish()?;
+    let action = started(&battle.step(request(0))?);
+    battle.enter_death(ActorId(1), &mut Vec::new());
+    assert_eq!(battle.recognize_result(), Some(BattleResult::Victory));
+    battle.begin_transition(crate::TransitionKind::FadeOut, [255; 3], 255)?;
+    let white = battle.step(BattleInput::default())?;
+    assert_eq!(white.projectiles.len(), 1);
+    assert!(!battle.advance_victory_fade()?);
+    assert_eq!(battle.transition().unwrap().alpha, 255);
+    assert_eq!(battle.phase(), crate::BattlePhase::Ending);
+
+    battle.step(BattleInput::default())?;
+    assert!(battle.advance_victory_fade()?);
+    assert_eq!(
+        battle.retire_combat()?,
+        [Cue::Interrupted { action }, Cue::CombatRetired]
+    );
+    assert!(battle.snapshot().victory_results_active);
+    let next = battle.step(BattleInput::default())?;
+    assert!(next.actions.is_empty() && next.projectiles.is_empty());
+    assert!(
+        !next
+            .cues
+            .iter()
+            .any(|cue| matches!(cue, Cue::ProjectileStarted { .. }))
+    );
+    assert!(battle.reset_result_actor(ActorId(0))?.is_empty());
+    assert!(battle.retire_combat().is_err());
+    Ok(())
+}
+
+#[test]
 fn death_cancels_pending_attack_events_before_their_next_emission_and_delivers_one_outcome() {
     let mut projectile = contact_projectile(false, true);
     projectile.contact.as_mut().unwrap().hit.power = Power::Fixed(100);

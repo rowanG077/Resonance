@@ -569,16 +569,16 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
         resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| false)?;
     let mut cache = crate::loading::Cache::default();
     for (formation, stream, ticks) in [
-        (19, Some(1056), 247), // Kilia
+        (19, Some(1056), 279), // Kilia
         (34, Some(1223), 0),   // Yggdrasill retreats without his defeat cry
         (66, Some(1223), 0),
-        (76, None, 43), // Silent guardians
-        (77, None, 43),
-        (78, None, 43),
-        (73, Some(1223), 356), // Yggdrasill
-        (79, Some(1203), 302), // Mithos
-        (81, Some(1244), 101), // Final Mithos
-        (4, Some(1027), 256),  // Vidarr
+        (76, None, 75), // Silent guardians
+        (77, None, 75),
+        (78, None, 75),
+        (73, Some(1223), 388), // Yggdrasill
+        (79, Some(1203), 334), // Mithos
+        (81, Some(1244), 133), // Final Mithos
+        (4, Some(1027), 288),  // Vidarr
     ] {
         party.formation = if formation == 4 {
             vec![1, 2, 3, 9]
@@ -623,29 +623,18 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
         let mut channel = Vec::new();
         let mut finished = false;
         for update in 0_u32..1800 {
-            if let Some(result) = battle.recognize_result() {
+            let result = battle.recognize_result();
+            if retreat && result.is_some() {
+                assert_eq!(result, Some(BattleResult::Escaped));
+                assert!(defeat.is_none());
+                assert!(defeat_requests.is_empty());
                 finished = true;
-                let expected = defeat
-                    .zip(defeat_cry)
-                    .map(|(update, sound)| (update, sound, VoicePriority::Announcement));
-                assert_eq!(
-                    defeat_requests,
-                    expected.as_slice(),
-                    "formation {formation}"
-                );
-                if retreat {
-                    assert_eq!(result, BattleResult::Escaped);
-                    assert!(defeat.is_none());
-                    break;
-                }
-                assert_eq!(result, BattleResult::Victory, "formation {formation}");
-                let elapsed = update - defeat.context("victory without a defeat cue")?;
-                assert_eq!(elapsed, ticks, "formation {formation}");
-                audio.check_defeat_voice_pcm(&channel, defeat_cry.is_some())?;
-                eprintln!(
-                    "Formation {formation}: stream {stream:?}, victory {elapsed} updates after KO"
-                );
                 break;
+            }
+            let victory_fade = battle.victory_pending() || result == Some(BattleResult::Victory);
+            let start_fade = victory_fade && battle.transition().is_none();
+            if start_fade {
+                battle.begin_transition(resonance_battle::TransitionKind::FadeOut, [255; 3], 6)?;
             }
             let mut input = BattleInput::default();
             if !retreat
@@ -664,9 +653,12 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
                 });
             }
             let mut frame = battle.step(input)?;
+            let fade_complete = victory_fade && !start_fade && battle.advance_victory_fade()?;
             let clock = frame.clock;
+            let settle = clock == resonance_battle::BattleClock::Running
+                && matches!(battle.phase(), BattlePhase::Entry | BattlePhase::Combat);
             feedback.resolve(&mut frame, |_| {});
-            battle.advance_models(&mut frame, clock, true)?;
+            battle.advance_models(&mut frame, clock, settle)?;
             if frame
                 .cues
                 .iter()
@@ -696,6 +688,21 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
                     Cue::Voice { actor, .. } | Cue::StopVoice { actor, .. } |
                     Cue::VoiceVolume { actor, .. } | Cue::Defeated { actor } if *actor == enemy
                 )).collect());
+            }
+            if fade_complete {
+                let elapsed = update - defeat.context("victory without a defeat cue")?;
+                assert_eq!(elapsed, ticks, "formation {formation}");
+                let expected = defeat
+                    .zip(defeat_cry)
+                    .map(|(update, sound)| (update, sound, VoicePriority::Announcement));
+                assert_eq!(
+                    defeat_requests,
+                    expected.as_slice(),
+                    "formation {formation}"
+                );
+                audio.check_defeat_voice_pcm(&channel, defeat_cry.is_some())?;
+                finished = true;
+                break;
             }
         }
         ensure!(

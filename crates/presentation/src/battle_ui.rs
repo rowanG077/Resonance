@@ -5,6 +5,14 @@ use resonance_battle::{Activity, ActorId, BattleFrame, Character, Side};
 use resonance_content::battle_ui::Art;
 use std::collections::BTreeMap;
 
+fn show_combat_indicators(frame: &BattleFrame) -> bool {
+    frame.recognized_result.is_none()
+        && frame
+            .enemy_presentation
+            .as_ref()
+            .is_none_or(|scene| !scene.hide_combat_indicators)
+}
+
 const CONTROLLER_COLORS: [[u8; 4]; 4] = [
     [128, 64, 64, 255],
     [64, 64, 128, 255],
@@ -354,6 +362,7 @@ impl Artwork {
                     LayerDefinition::new(prompt_image, input_atlas.size, Depth::Results)
                         .offset_depth(2.),
                 ),
+                make(solid(Depth::Results).offset_depth(2.)),
             ],
             portraits: palette.layers(portraits, materials),
             petrified_portraits: palette.layers(petrified_portraits, materials),
@@ -750,6 +759,7 @@ impl Artwork {
     pub fn render_transition(
         &mut self,
         frame: Option<&resonance_battle::TransitionFrame>,
+        victory_fade: bool,
         letterbox: u16,
         prediction: Option<TransitionPrediction<'_>>,
         commands: &mut Commands,
@@ -816,6 +826,13 @@ impl Artwork {
             letterbox += (f32::from(next.letterbox) - letterbox) * next.alpha;
         }
         let layer = &mut self.ui.transition;
+        // Technical Smash keeps its own fade over the white victory transition.
+        let depth = if victory_fade {
+            Depth::VictoryFade
+        } else {
+            Depth::Transition
+        };
+        layer.set_depth(depth.value(), commands);
         let mut batch = Batch::default();
         if letterbox != 0. {
             let [left, top, right, bottom] = self.resolution.ui_rect();

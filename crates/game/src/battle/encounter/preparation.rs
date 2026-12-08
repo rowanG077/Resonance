@@ -1535,12 +1535,6 @@ impl Assets {
         {
             row.actor.position[0] = x;
             row.actor.position[2] = z;
-            if let model::ModelSource::Enemy(enemy) = row.source
-                && let Some(member) = self.defense_system.fixed_member(enemy)
-            {
-                row.actor.position = member.position;
-                row.actor.heading = member.heading;
-            }
         }
         for row in &mut rows {
             if let Some(model) = &mut row.model {
@@ -2449,6 +2443,8 @@ impl Assets {
             formation_count: self.setup.formations()?.len(),
             hunting_symbol: options.hunting_symbol,
             style,
+            lineups: self.lineups.clone(),
+            fixed_result_view: self.stage.fixed_result_view,
             story: options
                 .story
                 .try_into()

@@ -207,6 +207,76 @@ fn changed_enemy_families_prepare_their_linked_models_and_actions() -> Result<()
 }
 
 #[test]
+#[ignore = "requires cooked Celsius, Gnome and Sword Dancer encounters; CPU only"]
+fn boss_entrances_show_their_models_and_combat_indicators_on_cue() -> Result<()> {
+    use symphonia_constants::MonsterId;
+
+    let mut fixture = ColdEncounter::load()?;
+    let party = Party::new(&fixture.session, Default::default())?;
+    for (formation, boss, reveal, end, hide_indicators) in [
+        (50, MonsterId::Celsius, 240, 570, true),
+        (49, MonsterId::Gnome, 0, 300, true),
+        (87, MonsterId::SwordDancer, 0, 360, false),
+    ] {
+        let (_, prepared) = fixture.prepare_formation(&party, formation)?;
+        let owner = prepared.results.enemies[0].actor;
+        assert_eq!(prepared.results.enemies[0].reward.monster, boss.raw());
+        let mut battle = prepared.core;
+        let mut frame = battle.snapshot();
+        battle.advance_models(&mut frame, resonance_battle::BattleClock::Held, false)?;
+        for update in 0_u16..=end + 1 {
+            if update > 0 {
+                frame = battle.step(BattleInput::default())?;
+                let clock = frame.clock;
+                battle.advance_models(&mut frame, clock, true)?;
+            }
+            let scene = frame.enemy_presentation.as_ref().unwrap();
+            assert!(!scene.hide_party && !scene.hide_hud);
+            assert_eq!(
+                frame.combat_active,
+                update > end,
+                "{boss:?} update {update}"
+            );
+            assert_eq!(
+                scene.hide_combat_indicators,
+                hide_indicators && update <= end
+            );
+            assert_eq!(frame.models.len(), frame.actors.len());
+            for model in &frame.models {
+                assert_eq!(
+                    model.visible,
+                    model.actor != owner || update >= reveal,
+                    "{boss:?} update {update}, actor {:?}",
+                    model.actor
+                );
+                if boss == MonsterId::Gnome && model.actor == owner {
+                    match update {
+                        12..=85 => assert_eq!((model.clip, model.frame), (36, 3.)),
+                        121..=133 => assert_eq!((model.clip, model.frame), (37, 12.)),
+                        134 => assert_eq!(model.clip, 27),
+                        _ => {}
+                    }
+                }
+                if boss == MonsterId::SwordDancer && model.actor == owner {
+                    let expected = match update {
+                        1..=62 => (24, 1.0),
+                        63..=358 => (24, 1.0 + f32::from(update - 62) * 0.5),
+                        360 => (0, 0.0),
+                        _ => continue,
+                    };
+                    assert_eq!((model.clip, model.frame), expected, "update {update}");
+                }
+            }
+            if boss == MonsterId::Celsius && update == reveal {
+                let flash = scene.flash.as_ref().unwrap();
+                assert_eq!((flash.color, flash.alpha), ([255; 3], 255));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires current Volt body and carried-model publications; CPU only"]
 fn volt_body_and_corona_animate_in_prepared_encounter() -> Result<()> {
     let mut fixture = ColdEncounter::load()?;

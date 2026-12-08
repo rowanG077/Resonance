@@ -129,6 +129,8 @@ pub(crate) fn native_fixture(
         formation: 1,
         formation_count: 1,
         hunting_symbol: None,
+        lineups: None,
+        fixed_result_view: false,
         style: ResultStyle {
             play_music: false,
             celebrate: false,

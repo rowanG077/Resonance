@@ -40,6 +40,7 @@ impl Feedback {
             priority: VoicePriority::Reaction,
             position: frame.actors[actor.index()].audio_position(),
             centered: true,
+            timing: Default::default(),
         })
     }
 
@@ -84,6 +85,7 @@ impl Feedback {
                             priority: VoicePriority::Action,
                             position,
                             centered: false,
+                            timing: Default::default(),
                         }));
                     }
                 }
@@ -179,6 +181,7 @@ impl Feedback {
                             priority: VoicePriority::Announcement,
                             position: owner.audio_position(),
                             centered: false,
+                            timing: Default::default(),
                         });
                     }
                 }
@@ -281,6 +284,7 @@ impl Feedback {
                         position: owner.audio_position(),
                         priority: VoicePriority::Action,
                         centered: false,
+                        timing: Default::default(),
                     }));
                     if phase == CastPhase::SceneOpening
                         || (phase == CastPhase::Released && cast.opening_effect.is_none())
@@ -312,6 +316,7 @@ impl Feedback {
                                 position,
                                 priority: VoicePriority::Announcement,
                                 centered: false,
+                                timing: Default::default(),
                             }),
                     );
                 }
@@ -345,6 +350,7 @@ impl Feedback {
                                 priority: VoicePriority::Announcement,
                                 position: frame.actors[actor.index()].audio_position(),
                                 centered: false,
+                                timing: Default::default(),
                             }),
                     );
                 }
@@ -401,6 +407,7 @@ impl Feedback {
                                     priority: VoicePriority::Action,
                                     position: owner.audio_position(),
                                     centered: false,
+                                    timing: Default::default(),
                                 });
                             }
                         }
@@ -514,6 +521,7 @@ impl Feedback {
                                     priority: VoicePriority::Action,
                                     position: owner.audio_position(),
                                     centered: false,
+                                    timing: Default::default(),
                                 }),
                         );
                     }
@@ -546,6 +554,7 @@ impl Feedback {
                                 priority: VoicePriority::Reaction,
                                 position: owner.audio_position(),
                                 centered: false,
+                                timing: Default::default(),
                             });
                         }
                     }
@@ -599,6 +608,7 @@ impl Feedback {
                             priority: VoicePriority::AfterSpeech,
                             position: frame.actors[actor.index()].audio_position(),
                             centered: false,
+                            timing: Default::default(),
                         });
                     }
                 }
@@ -632,6 +642,17 @@ impl Feedback {
                             priority: VoicePriority::Announcement,
                             position: target.audio_position(),
                             centered: false,
+                            timing: if target.side == Side::Enemy
+                                && matches!(sound, resonance_battle::Sound::Stream(_))
+                            {
+                                resonance_battle::VoiceTiming::EnemyDefeat {
+                                    final_enemy: !frame.actors.iter().any(|other| {
+                                        other.side == Side::Enemy && other.available()
+                                    }),
+                                }
+                            } else {
+                                Default::default()
+                            },
                         });
                     }
                     if let Some(death) = &self.resources.death {
@@ -669,6 +690,7 @@ impl Feedback {
                                         priority: VoicePriority::Announcement,
                                         position: recipient.audio_position(),
                                         centered: false,
+                                        timing: Default::default(),
                                     });
                                 }
                             }
@@ -911,6 +933,7 @@ impl Feedback {
             priority,
             position: frame.actors[actor.index()].audio_position(),
             centered: false,
+            timing: Default::default(),
         })
     }
 
@@ -1413,6 +1436,7 @@ mod tests {
             sound: Sound::Stream(9),
             position: [0.; 3],
             centered: true,
+            timing: Default::default(),
         };
         // Contact reactions and the summon's explicit stop and announcement share one channel.
         for (events, expected, resolved) in [

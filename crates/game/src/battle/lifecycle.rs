@@ -54,8 +54,9 @@ pub struct Input {
 #[derive(Clone, Copy)]
 enum Phase {
     Combat,
+    BossDefeat,
     VictoryFade,
-    VictoryPrepare,
+    StageResults,
     Results { age: u16 },
     Defeat { age: u8 },
     EscapeNotice { age: u8, forced: bool },
@@ -71,6 +72,7 @@ pub(crate) const DEFEAT_MUSIC: u16 = 96;
 const VICTORY_FADE_OUT_STEP: u8 = 6;
 const VICTORY_FADE_IN_STEP: u8 = 5;
 const RESULT_FADE_HOLD: u16 = 11;
+const RESULT_PERFORMANCE_AGE: u16 = 40;
 const RESULT_CONFIRM_DELAY: u16 = 120;
 const COMPOUND_EX_CONFIRM_DELAY: u16 = 100;
 const DEFEAT_NOTICE_DELAY: u8 = 90;
@@ -433,27 +435,34 @@ impl Lifecycle {
         candidate: &mut Candidate,
         presentation: &mut impl Presentation,
     ) -> Result<Vec<resonance_battle::Cue>> {
-        let mut entered = false;
-        if matches!(self.phase, Phase::Combat)
-            && let Some(result) = battle.recognize_update()
+        let result = match self.phase {
+            Phase::Combat | Phase::BossDefeat => battle.recognize_update(),
+            _ => None,
+        };
+        let pending = battle.victory_pending();
+        if matches!(self.phase, Phase::BossDefeat)
+            && !pending
+            && result != Some(BattleResult::Victory)
         {
+            self.phase = Phase::Combat;
+        }
+        let entered = matches!(self.phase, Phase::Combat) && (pending || result.is_some());
+        if entered {
             self.phase = match result {
-                BattleResult::Victory => {
-                    candidate.choose_victory(battle)?;
-                    presentation.request(Request::VictoryBanner, None, battle)?;
+                None | Some(BattleResult::Victory) => {
                     battle.begin_transition(
                         TransitionKind::FadeOut,
                         [255; 3],
                         VICTORY_FADE_OUT_STEP,
                     )?;
-                    Phase::VictoryFade
+                    Phase::BossDefeat
                 }
-                BattleResult::Defeat => {
+                Some(BattleResult::Defeat) => {
                     presentation.request(Request::DefeatNotice, None, battle)?;
                     presentation.request(Request::StopMusic { fade_ms: 1_500 }, None, battle)?;
                     Phase::Defeat { age: 0 }
                 }
-                BattleResult::Escaped => match battle.departure_reason() {
+                Some(BattleResult::Escaped) => match battle.departure_reason() {
                     Some(DepartureReason::EnemyRetreat) => {
                         battle.begin_transition(
                             TransitionKind::WipeOut,
@@ -471,22 +480,22 @@ impl Lifecycle {
                     }
                 },
             };
-            entered = true;
+        }
+        if result == Some(BattleResult::Victory) {
+            candidate.choose_victory(battle)?;
+            presentation.request(Request::VictoryBanner, None, battle)?;
+            self.phase = Phase::VictoryFade;
         }
 
-        let victory_ready = battle.victory_animation_finished();
+        let voice_busy = input.battle.voice_busy;
         let mut cues = candidate.world_update(battle, input.battle)?;
         if !entered {
             self.phase = match self.phase {
-                Phase::VictoryFade => {
-                    if victory_ready && battle.advance_transition()? {
-                        Phase::VictoryPrepare
-                    } else {
-                        Phase::VictoryFade
-                    }
-                }
-                Phase::VictoryPrepare => {
+                Phase::BossDefeat | Phase::VictoryFade if battle.advance_victory_fade()? => {
                     cues.extend(battle.retire_combat()?);
+                    Phase::StageResults
+                }
+                Phase::StageResults => {
                     cues.extend(battle.stop_result_voices()?);
                     cues.extend(candidate.prepare_results(battle)?);
                     presentation.request(
@@ -512,7 +521,10 @@ impl Lifecycle {
                     Phase::Results { age: 0 }
                 }
                 Phase::Results { age } => {
-                    cues.extend(candidate.result_advancement(age));
+                    if age == RESULT_PERFORMANCE_AGE && candidate.result_style().celebrate {
+                        candidate.start_victory_performance(battle)?;
+                    }
+                    cues.extend(candidate.result_advancement(battle, age));
                     let visible = age >= RESULT_FADE_HOLD && battle.advance_transition()?;
                     let next = Phase::Results {
                         age: age.saturating_add(1),
@@ -540,6 +552,7 @@ impl Lifecycle {
                                         0
                                     }
                                 })
+                            && !candidate.first_victory_exchange_playing(voice_busy)
                         {
                             candidate.accept_victory()?;
                             battle.begin_transition(

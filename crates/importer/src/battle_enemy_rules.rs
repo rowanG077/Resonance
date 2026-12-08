@@ -1686,7 +1686,10 @@ fn enemy_entrance(
             entrance["ticks"] = json!(360);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
-            entrance["cues"] = json!([[280,{"feedback":{"duration":175,"limit":8,"alpha":160}}]]);
+            entrance["cues"] = json!([
+                [2,{"animation_rate":0.0}], [63,{"animation_rate":0.5}],
+                [280,{"feedback":{"duration":175,"limit":8,"alpha":160}}]
+            ]);
             let mut cam = camera(2000., 80., 0., 70.);
             cam["height_radius"] = json!(1000.);
             cam["yaw_step"] = json!(0.46);
@@ -1699,7 +1702,9 @@ fn enemy_entrance(
             entrance["ticks"] = json!(570);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
-            entrance["flash"] = json!({"tick":220,"color":[128,128,128],"step":16,"hold":4});
+            entrance["hide_combat_indicators"] = json!(true);
+            entrance["reveal_at"] = json!(240);
+            entrance["flash"] = json!({"tick":220,"color":[255,255,255],"step":16,"hold":4});
             entrance["cues"] = json!([
                 [1,{"height":100.}],[10,{"stage_tint":{"color":[28,28,28],"duration":540,"step":2}}],
                 [10,{"effect":1}],[220,{"shake":{"duration":30,"amplitude":24}}],
@@ -1720,6 +1725,7 @@ fn enemy_entrance(
             entrance["gravity"] = json!(-1.);
             entrance["show_party"] = json!(true);
             entrance["show_hud"] = json!(true);
+            entrance["hide_combat_indicators"] = json!(true);
             let commands = section(data, 14)?;
             let mut cursor = usize::from(half(metadata, 0xf2)?) * 2;
             let mut launches = Vec::new();
@@ -1825,7 +1831,7 @@ fn enemy_entrance(
             }
             entrance["staging"] = json!({"character":1,
                 "party_positions":if duel {vec![[-300.,0.,0.]]} else {vec![[-300.,0.,0.],[-450.,0.,200.],[-450.,0.,100.],[-600.,0.,-200.]]},
-                "enemy_position":[300.,0.,0.],"hide_party_at":if duel {Value::Null} else {json!(330)},
+                "enemy_position":[300.,0.,0.],"enemy_heading":(!duel).then_some(-90.),"hide_party_at":if duel {Value::Null} else {json!(330)},
                 "fallback":(!duel).then_some(fallback),"shots":shots
             });
         }

@@ -6,6 +6,7 @@ use resonance_content::menu_data::MenuData;
 #[ignore = "requires current opening battle publications; CPU preparation only"]
 fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generation() -> Result<()> {
     use resonance_battle::Sound;
+    use resonance_content::battle_victory::LINEUPS;
     use resonance_events::{battle::DefeatPolicy, party::Party};
     use resonance_game::battle::{encounter::PrepareOptions, party::Character};
     use std::sync::Arc;
@@ -222,29 +223,47 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
                 .is_ok()
         );
     }
-    // A fresh capture still rejects a broken required document.
-    let modification = tempfile::tempdir()?;
-    let owner = modification.path().join("battle/projectiles");
-    std::fs::create_dir_all(&owner)?;
-    std::fs::write(owner.join("fire_ball.json"), b"false")?;
-    let library = resonance_content::library::Library::open(
-        &root,
-        &[resonance_content::library::Mod {
-            name: "broken projectiles".into(),
-            root: modification.path().into(),
-        }],
-    )?;
-    let error = resonance_game::battle::encounter::Assets::capture(
-        &mut library.snapshot(),
-        &menus,
-        &data,
-        &party,
-        opening_setup(1, DefeatPolicy::GameOver),
-        resonance_content::diagnostics::Diagnostics::new(true),
-        &|| false,
-    )
-    .err()
-    .context("fresh capture accepted broken projectile rules")?;
-    assert!(format!("{error:#}").contains(resonance_content::battle_projectile::PATH));
+    for (path, optional) in [
+        (LINEUPS, true),
+        ("battle/projectiles/fire_ball.json", false),
+    ] {
+        let modification = tempfile::tempdir()?;
+        let owner = modification.path().join(path);
+        std::fs::create_dir_all(owner.parent().unwrap())?;
+        std::fs::write(owner, b"false")?;
+        let library = resonance_content::library::Library::open(
+            &root,
+            &[resonance_content::library::Mod {
+                name: "battle overrides".into(),
+                root: modification.path().into(),
+            }],
+        )?;
+        for paranoid in [false, true] {
+            let diagnostics = resonance_content::diagnostics::Diagnostics::new(paranoid);
+            let captured = resonance_game::battle::encounter::Assets::capture(
+                &mut library.snapshot(),
+                &menus,
+                &data,
+                &party,
+                opening_setup(1, DefeatPolicy::GameOver),
+                diagnostics.clone(),
+                &|| false,
+            );
+            if optional {
+                assert_eq!(captured.is_err(), paranoid);
+                assert!(
+                    diagnostics
+                        .entries()
+                        .iter()
+                        .any(|entry| entry.scope == LINEUPS)
+                );
+            } else {
+                let error = captured
+                    .err()
+                    .context("fresh capture accepted broken projectile rules")?;
+                assert!(format!("{error:#}").contains(resonance_content::battle_projectile::PATH));
+            }
+        }
+    }
     Ok(())
 }

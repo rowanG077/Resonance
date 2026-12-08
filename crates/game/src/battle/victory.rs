@@ -223,6 +223,9 @@ pub fn construct_result_actors(
             .actors()
             .get(id.index())
             .context("missing result actor")?;
+        if actor.availability == ActorAvailability::Absent {
+            continue;
+        }
         let petrified = actor.availability == ActorAvailability::Petrified;
         let weak = !petrified
             && (!actor.available()
@@ -520,6 +523,8 @@ mod tests {
             crate::battle::lifecycle::victory_selection::Selection::Solo(0),
         )?;
         candidate.prepare_results(battle)?;
+        battle.publish(Vec::new());
+        candidate.start_victory_performance(battle)?;
         let opening = battle.publish(Vec::new());
         assert!(opening.model_requests.iter().any(|request| matches!(
             request,
