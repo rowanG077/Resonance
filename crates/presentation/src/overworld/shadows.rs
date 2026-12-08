@@ -8,18 +8,19 @@ use symphonia_constants::WorldActorId;
 
 const LAYER: usize = 33;
 const RHEAIRD: Model = Model::Actor(WorldActorId::Rheaird.raw());
+const SHIP: Model = Model::Actor(WorldActorId::Ship.raw());
 const NOISHE: Model = Model::Actor(WorldActorId::Noishe.raw());
 
 #[derive(Component)]
 pub(super) struct Anchor;
 
 pub(super) fn is_anchor(model: Model, flight: Option<usize>) -> bool {
-    matches!(model, Model::Actor(1..=9)) || (model == RHEAIRD && flight == Some(0))
+    matches!(model, Model::Actor(1..=9) | SHIP) || (model == RHEAIRD && flight == Some(0))
 }
 
 pub(super) fn casts(instance: &Instance) -> bool {
     instance.enemy.is_some()
-        || matches!(instance.model, Model::Actor(1..=9 | 204..=212) | RHEAIRD | NOISHE)
+        || matches!(instance.model, Model::Actor(1..=9 | 204..=212) | RHEAIRD | SHIP | NOISHE)
 }
 
 pub(super) fn caster_layers() -> RenderLayers {
@@ -109,7 +110,7 @@ fn follow(
         let model = match scene.session.travel.displayed_mount() {
             Mount::Foot | Mount::Noishe => Model::Actor(scene.leader()),
             Mount::Rheairds => RHEAIRD,
-            Mount::Ship => return None,
+            Mount::Ship => SHIP,
         };
         anchors
             .iter()
