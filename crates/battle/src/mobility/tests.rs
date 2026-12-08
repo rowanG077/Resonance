@@ -282,6 +282,25 @@ fn aerial_normals_preserve_jump_momentum_until_landing() -> anyhow::Result<()> {
 }
 
 #[test]
+fn last_airborne_normal_shows_one_attack_update_before_landing() -> Result<()> {
+    let mut battle = battle();
+    let actor = ActorId(0);
+    battle.set_task(0, ActorTask::Mobility(Mobility::Jump { launched: true }));
+    battle.actors[0].position[1] = JUMP_SPEED;
+    battle.actors[0].movement.vertical = -JUMP_SPEED;
+    let mut attack = ControlInput::neutral(actor);
+    attack.attack.pressed = true;
+    battle.step(BattleInput::from(attack))?;
+    assert_eq!(battle.actors[0].position[1], 0.);
+    assert_eq!(battle.activity(actor), Activity::Approaching);
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.activity(actor), Activity::Action);
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.activity(actor), Activity::Recovering);
+    Ok(())
+}
+
+#[test]
 fn heavy_condition_blocks_jump_and_backstep() {
     let mut battle = battle();
     battle.actors[0].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {

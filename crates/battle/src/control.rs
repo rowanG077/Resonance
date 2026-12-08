@@ -1624,7 +1624,12 @@ impl Battle {
             if actor.movement.vertical > 0. && actor.airborne() {
                 actor.movement.airborne_action = true;
             }
-            if actor.movement.airborne_action && !actor.airborne() {
+            // A jump can reach the floor on the selection update. Its first
+            // swing still owns a pose before the next movement visit lands it.
+            if !actor.airborne()
+                && (actor.movement.airborne_action
+                    || sequence.normal.is_some_and(NormalState::airborne))
+            {
                 if sequence.running() {
                     sequence.cancel_attack_events();
                 }
