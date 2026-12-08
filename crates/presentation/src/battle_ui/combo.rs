@@ -1,8 +1,7 @@
 //! Hit counts stay in the corner; completed damage totals travel there from the victim.
-use super::{Batch, BattleFrame, BitmapFont, Side, party, text};
+use super::{Art, Batch, BattleFrame, BitmapFont, Side, party, text};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::ActorId;
-use resonance_content::battle_ui::ComboArt;
 
 const TOP: f32 = 48.;
 const DAMAGE_ROW: f32 = 40.;
@@ -86,14 +85,9 @@ impl Combos {
         Ok(())
     }
 
-    pub fn draw(
-        &self,
-        font: &BitmapFont,
-        art: &ComboArt,
-        fraction: f32,
-        bars: &mut Batch,
-        text: &mut Batch,
-    ) -> Result<()> {
+    pub fn draw(&self, hud: &Art, fraction: f32, bars: &mut Batch, text: &mut Batch) -> Result<()> {
+        let font = &hud.font;
+        let art = &hud.combo;
         for (side, summary) in self.displayed.iter().enumerate() {
             let Some(summary) = summary else { continue };
             let finish_age = summary.finish_age.map(|age| age as f32 + fraction);
@@ -122,9 +116,9 @@ impl Combos {
             italic(
                 text,
                 font,
-                "HITS",
+                &hud.captions.hits,
                 [x + 24., TOP + 16.],
-                [12., 24.],
+                [12. * text::fit_columns(&hud.captions.hits, 4), 24.],
                 8.,
                 art.number_colors,
                 opacity,
@@ -175,7 +169,7 @@ impl Combos {
                 italic(
                     text,
                     font,
-                    "DAMAGE",
+                    &hud.captions.damage,
                     point,
                     [12., 24.],
                     8.,

@@ -99,7 +99,9 @@ impl Artwork {
             self.unison.phase = Some(frame.phase);
             if let Some(combination) = &frame.combination {
                 let notice = match frame.phase {
-                    UnisonPhase::CombinationPose => Some(("-Compound Special Attack-".into(), 60)),
+                    UnisonPhase::CombinationPose => {
+                        Some((self.art.captions.compound_attack.clone(), 60))
+                    }
                     UnisonPhase::Combined => Some((
                         self.unison
                             .combination_names

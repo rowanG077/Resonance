@@ -5,38 +5,42 @@ use super::*;
 pub(super) fn draw(
     state: &Results,
     age: f32,
-    font: &BitmapFont,
-    [red, blue, _]: [[[u8; 4]; 2]; 3],
+    art: &Art,
     bars: &mut Batch,
     lettering: &mut Batch,
     shine: &mut Batch,
 ) -> Result<()> {
     let model = &state.model;
+    let font = &art.font;
+    let [red, blue, _] = art.result_colors;
+    let captions = &art.captions;
+    let [maximum, hits] = &captions.maximum_combo;
     let ticks = model.combat_ticks;
     let grade = state.grade.unsigned_abs();
     let left = [
         (
             model.rewards.experience != 0,
-            format!("EXP   {:7}", state.experience()),
+            format!("{:6}{:7}", captions.experience, state.experience()),
         ),
         (
             model.rewards.combo_experience != 0,
-            format!("BONUS +{:6}", state.remaining_bonus),
+            format!("{:6}+{:6}", captions.bonus, state.remaining_bonus),
         ),
         (
             model.maximum_combo >= 2,
-            format!("MAX  {:4} HIT", model.maximum_combo),
+            format!("{maximum:4} {:4} {hits}", model.maximum_combo),
         ),
     ];
     let right = [
         (
             model.rewards.gald != 0,
-            format!("GALD  {:8}", model.rewards.gald),
+            format!("{:6}{:8}", captions.gald, model.rewards.gald),
         ),
         (
             true,
             format!(
-                "TIME  {:02}'{:02}\"{:02}",
+                "{:5} {:02}'{:02}\"{:02}",
+                captions.time,
                 ticks / 3600 % 100,
                 ticks / 60 % 60,
                 ticks % 60 * 100 / 60
@@ -45,9 +49,11 @@ pub(super) fn draw(
         (
             true,
             format!(
-                "GRADE   {}{:2}.{:02}",
+                "{:8}{}{:2}{}{:02}",
+                captions.grade,
                 if state.grade < 0 { '-' } else { '+' },
                 grade / 100,
+                captions.decimal_separator,
                 grade % 100
             ),
         ),
@@ -113,17 +119,27 @@ fn stat_text(
     }
     let shadow = [[32, 32, 32, alpha / 2 + 32], [0, 0, 0, alpha / 2 + 32]];
     let colors = colors.map(|[r, g, b, _]| [r, g, b, alpha]);
+    let scale = text::fit_columns(text, 14);
     text::italic(
         batch,
         font,
         text,
         [x, y + 10.],
-        [20., 16.],
-        18.,
+        [20. * scale, 16.],
+        18. * scale,
         40.,
         shadow,
     )?;
-    text::italic(batch, font, text, [x, y], [20., 28.], 18., 14., colors)
+    text::italic(
+        batch,
+        font,
+        text,
+        [x, y],
+        [20. * scale, 28.],
+        18. * scale,
+        14.,
+        colors,
+    )
 }
 
 fn glow(batch: &mut Batch, centers: [f32; 2], y: f32, viewport: [f32; 2]) {

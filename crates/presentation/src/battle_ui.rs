@@ -134,6 +134,7 @@ pub(crate) struct Artwork {
     windows: menu::MenuArtwork,
     settings: resonance_content::menu_data::CustomizeSettings,
     results: Option<results::Results>,
+    spoken_line: Option<resonance_content::sound::Key>,
     notices: notice::Notices,
     labels: BTreeMap<ActorId, overlays::ActorLabel>,
     tp_warnings: BTreeMap<ActorId, overlays::TpWarning>,
@@ -245,12 +246,10 @@ impl Artwork {
         let (dialogue, font) = dialogue_art(library, &read)?;
         art.validate_required_dialogue(&font)?;
         command_strip::validate_font(&art.commands, &font)?;
-        font.validate_text("Cancel orders")?;
         for enemy in enemies {
             font.validate_text(&enemy.name)?;
         }
-        art.font
-            .validate_text("HP TP XX +0123456789. RESERVE. FORMATION DEFAULT REVERSE")?;
+        art.font.validate_text("XX +0123456789.")?;
         let inputs = crate::input_icons::prepare(&read, server)?;
         let mut textures = BTreeMap::new();
         let mut load_image = |path: String, repeat, required| {
@@ -414,6 +413,7 @@ impl Artwork {
             windows,
             settings: Default::default(),
             results: None,
+            spoken_line: None,
             notices: Default::default(),
             labels: BTreeMap::new(),
             tp_warnings: BTreeMap::new(),
@@ -590,6 +590,11 @@ impl Artwork {
                 .is_some_and(|scene| scene.hide_hud)
         {
             self.hide_for_event(commands);
+            // Boss introductions hide the combat HUD, but keep the spoken line.
+            // Without a results page these layers contain only its caption.
+            if self.spoken_line.is_some() && self.results.is_none() {
+                self.render_results(time.feedback, commands)?;
+            }
             return Ok(());
         }
         self.render_party(frame, party, time, commands)?;
@@ -655,8 +660,8 @@ impl Artwork {
     pub(crate) fn render_ribbons(
         &mut self,
         frame: &BattleFrame,
-        input: RibbonInput<'_>,
-        opening_fraction: f32,
+        input: RibbonInput,
+        preset_name: Option<&str>,
         commands: &mut Commands,
     ) -> Result<()> {
         let batches = if frame.summon.as_ref().is_some_and(|summon| summon.hide_hud)
@@ -672,7 +677,7 @@ impl Artwork {
                 &self.font,
                 &self.combat.enemies,
                 frame,
-                opening_fraction,
+                preset_name.unwrap_or(&self.art.captions.cancel_orders),
                 self.resolution.ui_rect(),
             )?
         };
@@ -943,6 +948,7 @@ impl Artwork {
                     let position = target.condition_label_origin();
                     overlays::request_at(
                         &mut self.labels,
+                        &self.art.captions,
                         *actor,
                         overlays::LabelKind::GuardBreak,
                         position,
@@ -957,7 +963,13 @@ impl Artwork {
                         actor.index() < frame.actors.len(),
                         "unknown condition label actor"
                     );
-                    overlays::condition(&mut self.labels, *actor, *kind, *position);
+                    overlays::condition(
+                        &mut self.labels,
+                        &self.art.captions,
+                        *actor,
+                        *kind,
+                        *position,
+                    );
                 }
                 resonance_battle::Cue::OverLimitEntered { actor, position } => {
                     ensure!(
@@ -966,6 +978,7 @@ impl Artwork {
                     );
                     overlays::request_at(
                         &mut self.labels,
+                        &self.art.captions,
                         *actor,
                         overlays::LabelKind::OverLimit,
                         *position,
@@ -978,6 +991,7 @@ impl Artwork {
                     );
                     overlays::request_at(
                         &mut self.labels,
+                        &self.art.captions,
                         *actor,
                         overlays::LabelKind::ExSkill,
                         *position,
@@ -1056,7 +1070,7 @@ impl Artwork {
             let projected = overlays::project_anchor(frames, next, |frame| {
                 Some(frame.actors.get(actor.index())?.condition_label_origin())
             })?;
-            warning.draw(&self.art.font, projected, &mut text)?;
+            warning.draw(&self.art.font, &self.art.captions.tp, projected, &mut text)?;
         }
         for (layer, batch) in self.ui.labels.iter_mut().zip([panel, text]) {
             layer.upload(batch, commands)?;

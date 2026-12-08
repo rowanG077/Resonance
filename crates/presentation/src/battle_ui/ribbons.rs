@@ -20,15 +20,15 @@ const ENEMY_BACKDROP: [[u8; 4]; 4] = [
 ];
 
 #[derive(Clone, Copy)]
-pub(crate) struct Input<'a> {
+pub(crate) struct Input {
     pub tick: u32,
     pub fraction: f32,
+    pub opening_fraction: f32,
     pub menu_open: bool,
     /// A selected enemy, rather than the actor owning the target selector.
     pub target: Option<ActorId>,
     pub order: QuickOrder,
     pub order_revision: u32,
-    pub order_label: &'a str,
 }
 
 #[derive(Default)]
@@ -42,7 +42,7 @@ pub(super) struct State {
 }
 
 impl State {
-    fn advance(&mut self, input: Input<'_>, order_characters: usize) {
+    fn advance(&mut self, input: Input, order_characters: usize) {
         if self.tick == Some(input.tick) {
             return;
         }
@@ -102,11 +102,11 @@ impl State {
     /// Batches use the solid surface, dialogue font, and existing battle font atlas.
     pub(super) fn draw(
         &mut self,
-        input: Input<'_>,
+        input: Input,
         font: &BitmapFont,
         enemies: &[EnemyHud],
         frame: &BattleFrame,
-        opening_fraction: f32,
+        order_label: &str,
         bounds: [f32; 4],
     ) -> Result<[Batch; 3]> {
         let [mut panels, mut labels, mut arrows] = std::array::from_fn(|_| Batch::default());
@@ -120,17 +120,17 @@ impl State {
             font,
             enemies,
             frame,
-            opening_fraction,
+            input.opening_fraction,
             bounds,
         )?;
-        let width = input.order_label.chars().try_fold(0., |width, character| {
+        let width = order_label.chars().try_fold(0., |width, character| {
             let glyph = font
                 .glyphs
                 .get(&character)
                 .context("missing quick order glyph")?;
             Ok::<_, anyhow::Error>(width + glyph.advance as f32)
         })?;
-        self.advance(input, input.order_label.chars().count());
+        self.advance(input, order_label.chars().count());
         let [orders_x, enemies_x] = self.sample(input.fraction);
         if orders_x + width + 24. > 0. {
             let x = orders_x;
@@ -143,7 +143,7 @@ impl State {
             label(
                 &mut labels,
                 font,
-                input.order_label,
+                order_label,
                 [x + 22., 334.],
                 [20., 26.],
                 WHITE,
@@ -391,8 +391,10 @@ mod tests {
         assert!(initial.uv.iter().step_by(4).copied().eq(glyphs));
         let glyph_x = |index: usize| initial.positions[index * 4 + 3][0] + 320.;
         let second_row = "Black Bat2".len();
-        assert_eq!(glyph_x(second_row - 1), 497.);
-        assert_eq!(glyph_x(second_row + "Cardinal Knight".len()), 571.);
+        for (start, name) in [(0, "Black Bat"), (second_row, "Cardinal Knight")] {
+            let width = bitmap_text::width(&font, name, 20., bitmap_text::Spacing::Font)?;
+            assert_eq!(glyph_x(start + name.len()), 320. + width + 56.);
+        }
         frame.actors[0].hp = 0;
         assert!(
             initial == draw(&frame)?.1,
@@ -420,11 +422,11 @@ mod tests {
         let mut input = Input {
             tick: 1,
             fraction: 0.,
+            opening_fraction: 0.,
             menu_open: false,
             target: None,
             order: QuickOrder::Cancel,
             order_revision: 0,
-            order_label: "Cancel orders",
         };
         state.advance(input, 13);
         assert_eq!(state.presented, [-368., ENEMY_HIDDEN]);
