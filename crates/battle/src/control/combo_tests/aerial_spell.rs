@@ -243,8 +243,12 @@ fn menu_holds_release_and_interrupting_the_parent_preserves_its_resident() -> Re
 }
 
 #[test]
-fn landing_without_an_aerial_chain_window_accepts_spells_after_its_pose_blend() -> Result<()> {
-    for mode in [Control::Manual, Control::SemiAuto] {
+fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
+    for (mode, airborne_cutoff) in [
+        (Control::Manual, None),
+        (Control::SemiAuto, None),
+        (Control::Manual, Some(0)),
+    ] {
         for (input_at, finishes_airborne) in [
             (0, false),
             (2, false),
@@ -257,7 +261,8 @@ fn landing_without_an_aerial_chain_window_accepts_spells_after_its_pose_blend() 
             let mut prepared = prepared_fixture(mode, false);
             let attack =
                 crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[5]));
-            attack.chain_at = None;
+            attack.chain_at = airborne_cutoff.map(|_| 1);
+            attack.combo_input_until = airborne_cutoff;
             attack.recovery = 10;
             if finishes_airborne {
                 attack.end_at = 1;

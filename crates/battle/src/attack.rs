@@ -336,6 +336,8 @@ pub struct PreparedAttack {
     /// Technique chaining opens at this age; ordinary combos come from the controller.
     pub chain_at: Option<u16>,
     pub chain_retry_at: Option<u16>,
+    /// Last gameplay age for a player to request a follow-up. Omission uses the attack end.
+    pub combo_input_until: Option<u16>,
     /// Gameplay age at which recovery may begin, after the last event.
     pub end_at: u16,
     /// None keeps the actor's current pose.
@@ -354,6 +356,7 @@ impl PreparedAttack {
             contact_recovery: None,
             chain_at: None,
             chain_retry_at: None,
+            combo_input_until: None,
             end_at,
             opening: None,
             recovery_pose: None,
@@ -379,6 +382,11 @@ impl PreparedAttack {
                 |retry| self.chain_at.is_some_and(|at| retry >= at) && retry <= self.end_at
             ),
             "attack combo retry is outside its chaining timeline"
+        );
+        ensure!(
+            self.combo_input_until
+                .is_none_or(|until| self.chain_at.is_some() && until <= self.end_at),
+            "attack combo input deadline is outside its chaining timeline"
         );
         let mut contact_end = None;
         for (index, (at, event)) in self.events.iter().enumerate() {

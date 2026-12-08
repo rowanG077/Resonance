@@ -188,21 +188,40 @@ fn buffered_shortcut_keeps_its_action_when_mapping_changes_and_pays_once() -> Re
 }
 
 #[test]
-fn normal_with_two_link_points_keeps_input_for_the_next_link() -> Result<()> {
-    for (pressed_at, chained_at) in [(1, 15), (15, 15), (16, 20), (20, 20), (21, 21)] {
+fn normal_input_chains_at_the_next_eligible_link() -> Result<()> {
+    for (retry, cutoff, pressed_at, chained_at) in [
+        (None, Some(9), 9, Some(15)),
+        (None, Some(9), 10, None),
+        (None, Some(9), 15, None),
+        (Some(20), None, 1, Some(15)),
+        (Some(20), None, 15, Some(15)),
+        (Some(20), None, 16, Some(20)),
+        (Some(20), Some(17), 17, Some(20)),
+        (Some(20), Some(17), 18, None),
+        (Some(20), None, 20, Some(20)),
+        (Some(20), None, 21, Some(21)),
+    ] {
         let mut prepared = shared_prepared(Control::Manual);
         let attack =
             crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
-        attack.chain_retry_at = Some(20);
+        attack.chain_retry_at = retry;
+        attack.combo_input_until = cutoff;
         let mut battle = prepared.finish()?;
         let parent = normal(&mut battle)?;
         until_age(&mut battle, pressed_at)?;
+        let Some(chained_at) = chained_at else {
+            battle.step(player_buttons(true, false, false, [0; 2]))?;
+            assert!(battle.runtime[0].combo.buffered.is_none());
+            assert!(battle.sequence(&parent).is_some());
+            continue;
+        };
         for age in pressed_at..=chained_at {
             assert_eq!(battle.action_age(parent), Some(age));
             battle.step(player_buttons(age == pressed_at, false, false, [0; 2]))?;
         }
         assert!(battle.sequence(&parent).is_none());
-        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(4));
+        let (_, next) = actor_sequence(&battle);
+        assert_eq!((next.action, next.age), (crate::ActionKey(4), 0));
     }
     Ok(())
 }
