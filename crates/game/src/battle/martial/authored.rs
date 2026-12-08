@@ -179,6 +179,18 @@ impl Technique {
             (0, AttackEvent::Notice { duration: 90 }),
             (0, AttackEvent::Braking(GROUND_BRAKING)),
         ];
+        if (self.sequence, self.character, self.catalogue)
+            == (Sequence::Authored, Character::Lloyd, 14)
+        {
+            // Sword Rain: Alpha can link before takeoff starting with its 200th use.
+            events.push((
+                0,
+                AttackEvent::DelayChainBelowProficiency {
+                    minimum: 4,
+                    ticks: 22,
+                },
+            ));
+        }
         if let Some(member) = attack.effect {
             let appearance = resources.prepared.effect_member(&effect_bank, member)?;
             events.push((
@@ -212,7 +224,8 @@ impl Technique {
                     if let Some(member) = contact.hit.effect {
                         hit.effect = Some(resources.prepared.effect_member(&effect_bank, member)?);
                     }
-                    if matches!(self.sequence, Sequence::FierceDemonFang)
+                    // Named asset actions supply their own ribbon commands.
+                    if self.sequence != Sequence::Asset
                         && let Some(trail) = crate::battle::normal::contact_trail(contact)?
                     {
                         events.push((*at, trail));

@@ -161,7 +161,18 @@ fn buffered_shortcut_keeps_its_action_when_mapping_changes_and_pays_once() -> Re
 
         until_age(&mut battle, 15)?;
         let before = battle.actors[0].tp;
-        battle.step(BattleInput::default())?;
+        let decision = battle.step(BattleInput::default())?;
+        assert_eq!(
+            decision.highlighted_weapon_trails.contains(ActorId(0)),
+            !cursed
+        );
+        assert_eq!(
+            decision.cues.contains(&Cue::TechniqueLinked {
+                actor: ActorId(0),
+                action: crate::ActionKey(8),
+            }),
+            !cursed
+        );
         if cursed {
             assert!(battle.sequence(&old).is_some());
             assert_eq!(battle.actors[0].tp, before);
@@ -173,7 +184,7 @@ fn buffered_shortcut_keeps_its_action_when_mapping_changes_and_pays_once() -> Re
         assert_eq!(actor_sequence(&battle).1.age, 0);
         assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(34)), Some(49));
         assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(35)), Some(50));
-        assert_eq!(battle.actors[0].tp, before - 4);
+        assert_eq!(battle.actors[0].tp, before);
         assert_eq!(
             battle.actors[0].reaction.protection.mode,
             crate::ProtectionMode::Armor
@@ -331,7 +342,7 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
     assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(8));
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(35)), Some(50));
-    assert_eq!(battle.actors[0].tp, 32);
+    assert_eq!(battle.actors[0].tp, 36);
     battle.step(BattleInput::default())?;
     assert_eq!(battle.actors[0].tp, 32);
     Ok(())
@@ -440,16 +451,7 @@ fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()>
                 crate::ActionKey(0)
             }
         );
-        assert_eq!(
-            battle.actors[0].tp,
-            if starts {
-                36
-            } else if affordable {
-                40
-            } else {
-                1
-            }
-        );
+        assert_eq!(battle.actors[0].tp, if affordable { 40 } else { 1 });
         if starts {
             assert_eq!(actor_sequence(&battle).1.target, ActorId(2));
             let next = battle.step(BattleInput::default())?;
@@ -457,6 +459,7 @@ fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()>
             if pause {
                 assert_eq!(next.actions, frame.actions);
             }
+            until_age(&mut battle, 1)?;
             assert_eq!(battle.actors[0].tp, 36);
             assert_eq!(battle.pending_technique(ActorId(0)), None);
         } else if !survives {
@@ -468,6 +471,65 @@ fn queued_combo_revalidates_target_and_cost_after_final_contacts() -> Result<()>
                 Some(crate::ActionKey(7))
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn martial_follow_up_uses_the_proficiency_of_the_current_use() -> Result<()> {
+    // A late takeoff isolates the opening age. An earlier takeoff puts the same
+    // grounded successor on either side of the movement update.
+    for (prior_uses, takeoff, input_at, decision_at, links) in [
+        (198, 9, 1, 8, true),
+        (199, 9, 1, 3, true),
+        (198, 5, 5, 8, false),
+        (199, 5, 5, 5, true),
+        (199, 5, 6, 6, false),
+    ] {
+        let mut prepared =
+            shared_prepared(Control::Manual).with_technique_learning_members(vec![
+                crate::tests::counted_techniques(ActorId(0), &[1, 35, 34, 4], &[(1, prior_uses)]),
+            ])?;
+        let opener = crate::ActionKey(7);
+        let attack = crate::tests::attack_mut(Arc::make_mut(
+            &mut prepared.resources.actions.entries[opener.0],
+        ));
+        attack.events.push((0, crate::AttackEvent::Braking(0.55)));
+        attack.events.push((
+            0,
+            crate::AttackEvent::DelayChainBelowProficiency {
+                minimum: 4,
+                ticks: 5,
+            },
+        ));
+        attack.events.push((
+            takeoff,
+            crate::AttackEvent::Move {
+                forward: Some(1.5),
+                vertical: Some(24.),
+            },
+        ));
+        let mut battle = prepared.finish()?;
+        let parent = martial(&mut battle, opener)?;
+        let tp = battle.actors[0].tp;
+        for age in 1..=decision_at {
+            assert_eq!(actor_sequence(&battle).0, parent);
+            battle.step(player_buttons(false, age == input_at, false, [0, 80]))?;
+        }
+        let expected = if links { crate::ActionKey(8) } else { opener };
+        assert_eq!(actor_sequence(&battle).1.action, expected);
+        assert_eq!(battle.actors[0].airborne(), !links);
+        assert_eq!(battle.actors[0].tp, tp);
+        let decision_x = battle.actors[0].position[0];
+        battle.step(BattleInput::default())?;
+        if links && decision_at == takeoff {
+            assert_eq!((decision_x, battle.actors[0].position[0]), (1.5, 2.45));
+        }
+        assert_eq!(battle.actors[0].tp, if links { tp - 4 } else { tp });
+        assert_eq!(
+            battle.technique_uses(ActorId(0), TechniqueId(1)),
+            Some(prior_uses + 1)
+        );
     }
     Ok(())
 }
@@ -600,6 +662,10 @@ fn add_chain_learning(
         learning: vec![vec![1, 34]],
     };
     table.definitions[1].required_level = 1;
+    table.definitions[1].learning.technical_successor = Some(34);
+    table.definitions[34].required_level = 1;
+    table.definitions[34].learning.parent = Some(1);
+    table.definitions[34].learning.parent_uses = 50;
     let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table));
     prepared.random_seed = seed;
     Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).shortcuts =
@@ -631,6 +697,35 @@ fn learning_chain_fixture(mode: Control, seed: u64) -> Result<Battle> {
 }
 
 #[test]
+fn adjacent_arte_grades_skip_their_direct_upgrade() -> Result<()> {
+    use crate::ArteFamily::{Advanced, Arcane, Basic};
+    let actor = ActorId(0);
+    let opener = crate::ActionKey(7);
+    let upgrade = crate::ActionKey(9);
+    for (from, to, allowed) in [
+        (Basic, Advanced, false),
+        (Advanced, Arcane, false),
+        (Basic, Arcane, true),
+        (Arcane, Advanced, true),
+    ] {
+        let mut prepared =
+            add_chain_learning(shared_prepared(Control::Manual), opener, 0, &[1, 34])?;
+        for technique in &mut prepared.resources.actor_setup[0].techniques {
+            if technique.action == opener {
+                technique.capabilities.family = Some(from);
+            } else if technique.action == upgrade {
+                technique.capabilities.family = Some(to);
+            }
+        }
+        let mut battle = prepared.finish()?;
+        battle.actors[0].equipment.combo_traits.super_chain = true;
+        martial(&mut battle, opener)?;
+        assert_eq!(battle.chain_descriptor_available(actor, upgrade), allowed);
+    }
+    Ok(())
+}
+
+#[test]
 fn initial_shortcut_and_assist_reject_dormant_techniques() -> Result<()> {
     for assist in [false, true] {
         let mut prepared = add_chain_learning(
@@ -654,6 +749,33 @@ fn initial_shortcut_and_assist_reject_dormant_techniques() -> Result<()> {
                 .contains("not learned")
         );
     }
+    Ok(())
+}
+
+#[test]
+fn learning_on_a_link_keeps_the_requested_technique_for_its_flash() -> Result<()> {
+    let actor = ActorId(0);
+    let requested = crate::ActionKey(7);
+    let learned = crate::ActionKey(9);
+    let mut battle =
+        add_chain_learning(shared_prepared(Control::Manual), requested, 0, &[1])?.finish()?;
+    battle
+        .prepare_shortcut(actor, crate::ShortcutSlot::Neutral, Some(requested))?
+        .commit();
+    normal(&mut battle)?;
+    battle.step(player_buttons(false, true, false, [0; 2]))?;
+    until_age(&mut battle, 15)?;
+    // The next learning roll succeeds after this fiftieth use.
+    battle.random = crate::Random::new(17);
+    let frame = battle.step(Default::default())?;
+    assert_eq!(battle.technique_acquisitions()[0].action, learned);
+    assert!(frame.cues.contains(&Cue::TechniqueLinked {
+        actor,
+        action: requested
+    }));
+    assert!(frame.cues.iter().any(|cue| matches!(cue,
+        Cue::Started { actor: owner, definition: Some(action), .. } if *owner == actor && *action == learned
+    )));
     Ok(())
 }
 
@@ -1083,7 +1205,11 @@ fn committed_family_chains_obey_ability_plus_and_super_chain() -> Result<()> {
             battle.step(BattleInput::default())?;
             let allowed = index + 1 < actions.len() || last_allowed;
             assert_eq!(battle.sequence(&old).is_none(), allowed, "{actions:?}");
-            assert_eq!(battle.actors[0].tp, tp - if allowed { 4 } else { 0 });
+            assert_eq!(battle.actors[0].tp, tp);
+            if allowed {
+                until_age(&mut battle, 1)?;
+                assert_eq!(battle.actors[0].tp, tp - 4);
+            }
         }
     }
     Ok(())

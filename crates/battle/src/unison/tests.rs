@@ -1046,6 +1046,120 @@ fn surviving_target_keeps_combo_through_unison_and_ordinary_recovery() {
 }
 
 #[test]
+fn selected_unison_movers_separate_unless_the_move_passes_through() {
+    for pass_through in [false, true] {
+        let mut battle = fixture(false);
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0]));
+        attack.events = vec![
+            (
+                4,
+                AttackEvent::Move {
+                    forward: Some(3.),
+                    vertical: None,
+                },
+            ),
+            (
+                4,
+                AttackEvent::PassThrough {
+                    enabled: pass_through,
+                    duration: 0,
+                },
+            ),
+        ];
+        let opener = opening(&mut battle);
+        contact(&mut battle, opener);
+        advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+        battle.step(select(1)).unwrap();
+        advance_to_phase(&mut battle, UnisonPhase::Executing, 4);
+
+        // Only the chosen fighter and target occupy the scene. The hidden ally's
+        // ordinary battle position can coincide with either staged position.
+        battle.actors[1].position = battle.actors[0].position;
+        for actor in &mut battle.actors {
+            actor.body.collider = Some(crate::Collider::sphere(100.));
+        }
+        let hidden = battle.actors[1].position;
+        let gap = |battle: &Battle| {
+            let from = battle.actors[0].position;
+            let to = battle.actors[2].position;
+            (to[0] - from[0]).hypot(to[2] - from[2])
+        };
+        let initial_gap = gap(&battle);
+        let target = ActorId(2);
+        assert_eq!(battle.target(ActorId(0)), Some(target));
+        assert!(!battle.suppress_recoil(ActorId(1), target, 400.));
+        battle.actors[2]
+            .reaction
+            .contact_feedback(crate::GuardResult::None);
+        battle.step(Default::default()).unwrap();
+        assert_eq!(battle.actors[2].reaction.hit_shake_remaining(), 9);
+        assert_eq!(battle.actors[2].reaction.impact_ticks, 3);
+        for _ in 0..8 {
+            battle.step(Default::default()).unwrap();
+            if battle.actors[0].movement.forward_step > 0. {
+                break;
+            }
+        }
+        crate::tests::assert_close(battle.actors[0].movement.forward_step, 3., 0.001);
+        crate::tests::assert_close(
+            gap(&battle) - initial_gap,
+            if pass_through { -3. } else { 6. },
+            0.001,
+        );
+        assert_eq!(battle.actors[1].position, hidden);
+    }
+}
+
+#[test]
+fn combined_attack_stops_ingredient_recoil_and_keeps_its_last_stride() {
+    let mut battle = fixture(true);
+    // The performer moves from the left to the far side of the target at entry.
+    // Its new body overlaps by two units, and its previous center directs the push along X.
+    let definition = Arc::make_mut(battle.unison.definition.as_mut().unwrap());
+    let execution = definition.recipes.as_mut().unwrap()[0]
+        .execution
+        .as_mut()
+        .unwrap();
+    execution.roles[0][0].placement = Some(UnisonPlacement {
+        direction: [0., 0., 1.],
+        distance: 10.,
+    });
+    battle.actors[2].body.collider = Some(crate::Collider::sphere(10.));
+    let mut strike = hit(1, false);
+    Arc::make_mut(&mut strike).hit.reaction.recoil.impulse = [10., 24.];
+    crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0])).events =
+        vec![(
+            10,
+            AttackEvent::Contact {
+                definition: strike,
+                duration: 1,
+            },
+        )];
+    let opener = opening(&mut battle);
+    contact(&mut battle, opener);
+    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+    battle.step(select(1)).unwrap();
+    battle.step(select(2)).unwrap();
+    advance_to_phase(&mut battle, UnisonPhase::CombinationPose, 40);
+    let target = &battle.actors[2];
+    assert!(target.movement.forward_step > 2.);
+    assert_eq!([target.movement.forward, target.movement.vertical], [0.; 2]);
+
+    advance_to_phase(&mut battle, UnisonPhase::Combined, 70);
+    assert_eq!(battle.actors[2].position, [2., 0., 0.]);
+    battle.step(Default::default()).unwrap();
+    assert_eq!(battle.actors[2].position, [2., 0., 0.]);
+
+    // The combined strike still launches a target whose defeat is deferred.
+    battle.actors[2].hp = 1;
+    crate::tests::step_idle(&mut battle, 12).unwrap();
+    let target = &battle.actors[2];
+    assert_eq!(target.hp, 0);
+    assert!(target.available() && target.position[1] > 0.);
+}
+
+#[test]
 fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
     for combination in [false, true] {
         let mut battle = fixture(combination);
@@ -1102,6 +1216,7 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
         battle.actors[1].reaction.protection.item();
         battle.actors[2].reaction.protection.recover();
         let positions: Vec<_> = battle.actors.iter().map(|actor| actor.position).collect();
+        crate::control::snap_heading(&mut battle.actors[2], [0., 0., 1.]);
         let staged = battle.step(select(0b11)).unwrap().unison.unwrap();
         assert_eq!(staged.phase, UnisonPhase::Staging);
         assert!(
@@ -1111,11 +1226,14 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
                 .all(|actor| actor.reaction.protection == crate::Protection::default())
         );
         assert_eq!(staged.selected, [ActorId(0)]);
+        assert_eq!(battle.actors[2].heading, 0.);
         assert_eq!(battle.actors[2].reaction.combo_hits, 4);
         assert_eq!(battle.actors[2].reaction.combo_damage, 31);
         assert_eq!(battle.actors[2].reaction.contributor_hits[0], 4);
         let running = battle.step(select(0b10)).unwrap().unison.unwrap();
         assert_eq!(running.selected, [ActorId(0), ActorId(1)]);
+        assert_eq!(battle.actors[2].heading, -90.);
+        assert_eq!(battle.actors[2].facing_direction, [-1., 0., 0.]);
         let mut saw_deferred = false;
         let mut saw_followup = false;
         let mut marked_defeat = false;
@@ -1161,6 +1279,7 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
                 combined_phases[1] |= unison.phase == UnisonPhase::Combined;
                 if unison.phase == UnisonPhase::CombinationPose {
                     assert_eq!(unison.hidden, [ActorId(2)]);
+                    assert!((0..3).all(|actor| !battle.unison.includes_body(ActorId(actor))));
                     for model in &frame.models[..2] {
                         assert_eq!(model.clip, 1, "charge pose reverted during the light scene");
                         assert!(model.frame >= charge_frames[model.actor.index()]);
@@ -1169,6 +1288,9 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
                 } else if unison.phase == UnisonPhase::Combined {
                     assert!(unison.hidden.contains(&ActorId(1)));
                     assert!(!unison.hidden.contains(&ActorId(2)));
+                    assert!(battle.unison.includes_body(ActorId(0)));
+                    assert!(!battle.unison.includes_body(ActorId(1)));
+                    assert!(battle.unison.includes_body(ActorId(2)));
                 }
             }
             for cue in &frame.cues {
@@ -1230,6 +1352,8 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
                 .collect::<Vec<_>>(),
             positions
         );
+        assert_eq!(battle.actors[2].heading, 0.);
+        assert_eq!(battle.actors[2].facing_direction, [0., 0., 1.]);
         for actor in [ActorId(0), ActorId(1)] {
             assert_eq!(battle.actors[actor.index()].tp, 0);
             assert_eq!(battle.technique_uses(actor, TechniqueId(1)), Some(1));

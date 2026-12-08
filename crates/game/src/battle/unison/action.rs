@@ -42,6 +42,9 @@ pub(super) fn prepare(
                 AttackEvent::Pose(pose)
             }
             Event::Contact(contact) => {
+                if let Some(trail) = crate::battle::normal::contact_trail(contact)? {
+                    events.push((at, trail));
+                }
                 let mut hit = crate::battle::hit::authored(&contact.hit, recoil)?;
                 if let Some(sound) = contact.hit.sound {
                     hit.sound = (resources.sound)(Sound::Cue(sound))?;

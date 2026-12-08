@@ -84,6 +84,7 @@ impl Battle {
         if actor.conditions.clear_base() {
             actor.elements.enchantment = None;
         }
+        actor.sample_gauge_trails();
         actor.availability = ActorAvailability::Dead;
         actor.time_stop = 0;
         actor.guard.active = false;

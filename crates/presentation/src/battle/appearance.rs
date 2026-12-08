@@ -13,22 +13,28 @@ pub(super) struct Appearance {
 struct ActorColors {
     flash: Option<[u8; 3]>,
     pending_flash: Option<[u8; 3]>,
+    pending_pulse: Option<([u8; 3], u8)>,
     pulse: Option<([u8; 3], u8)>,
 }
 
 impl Appearance {
-    pub fn advance(&mut self, frame: &mut BattleFrame, paused: bool, actor_ticks: &[u16]) {
+    pub fn advance(
+        &mut self,
+        frame: &mut BattleFrame,
+        paused: bool,
+        actor_ticks: &[u16],
+        link_colors: &std::collections::BTreeMap<resonance_battle::ActionKey, [u8; 3]>,
+    ) {
         let combat = frame.recognized_result.is_none() && frame.outcome.is_none();
         self.colors
             .resize(frame.actors.len(), ActorColors::default());
         if !paused {
             for model in &frame.models {
-                if frame.paused_actors.contains(&model.actor) {
-                    continue;
-                }
                 let index = model.actor.index();
                 let actor = &frame.actors[index];
-                let base = body_tint(actor, model.tint, actor_ticks.get(index).copied());
+                if actor.time_stop != 0 {
+                    continue;
+                }
                 let colors = &mut self.colors[index];
                 if let Some((_, remaining)) = &mut colors.pulse {
                     *remaining -= 1;
@@ -36,6 +42,13 @@ impl Appearance {
                         colors.pulse = None;
                     }
                 }
+                if let Some(pulse) = colors.pending_pulse.take() {
+                    colors.pulse = Some(pulse);
+                }
+                if frame.paused_actors.contains(&model.actor) {
+                    continue;
+                }
+                let base = body_tint(actor, model.tint, actor_ticks.get(index).copied());
                 let flash = &mut colors.flash;
                 if actor.conditions.effective().intersects(PHYSICAL_AILMENTS) {
                     *flash = None;
@@ -89,9 +102,24 @@ impl Appearance {
                         }
                         self.colors[actor.index()].pending_flash = Some(color);
                     }
-                    Cue::ActorPulse { actor, color } => {
-                        const PULSE_TICKS: u8 = 2;
-                        self.colors[actor.index()].pulse = Some((color, PULSE_TICKS));
+                    Cue::TechniqueLinked { actor, action } => {
+                        if let Some(&color) = link_colors.get(&action) {
+                            self.colors[actor.index()].pending_pulse = Some((color, 1));
+                        }
+                    }
+                    Cue::ActorPulse {
+                        actor,
+                        color,
+                        deferred,
+                    } => {
+                        let colors = &mut self.colors[actor.index()];
+                        let pulse = Some((color, 2));
+                        if deferred {
+                            colors.pending_pulse = pulse;
+                        } else {
+                            colors.pending_pulse = None;
+                            colors.pulse = pulse;
+                        }
                     }
                     _ => {}
                 }
@@ -256,6 +284,8 @@ mod tests {
         frame.actors[2].time_stop = 30;
         let actors = frame.actors.clone();
         let mut appearance = Appearance::default();
+        let action = resonance_battle::ActionKey(0);
+        let link_colors = std::collections::BTreeMap::from([(action, [40, 40, 112])]);
         let mut render = |frame: &mut BattleFrame, paused| {
             // Each publication arrives with fresh base colors from model playback.
             for model in &mut frame.models {
@@ -265,8 +295,43 @@ mod tests {
                     [64, 64, 64, 173]
                 };
             }
-            appearance.advance(frame, paused, &[31; 3]);
+            appearance.advance(frame, paused, &[31; 3], &link_colors);
         };
+        frame.cues.push(Cue::TechniqueLinked {
+            actor: ids[0],
+            action,
+        });
+        render(&mut frame, false);
+        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        frame.cues.clear();
+        render(&mut frame, true);
+        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        render(&mut frame, false);
+        assert_eq!(frame.models[0].tint, [40, 40, 112, 173]);
+        assert_eq!(frame.weapons[0].tint, frame.models[0].tint);
+        render(&mut frame, true);
+        assert_eq!(frame.models[0].tint, [40, 40, 112, 173]);
+        render(&mut frame, false);
+        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        frame.cues.push(Cue::ActorPulse {
+            actor: ids[0],
+            color: [192, 64, 64],
+            deferred: true,
+        });
+        render(&mut frame, false);
+        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        frame.cues.clear();
+        frame.paused_actors.push(ids[0]);
+        frame.actors[0].hit_stop = 6;
+        for _ in 0..2 {
+            render(&mut frame, false);
+            assert_eq!(frame.models[0].tint, [192, 64, 64, 173]);
+            assert_eq!(frame.weapons[0].tint, frame.models[0].tint);
+        }
+        render(&mut frame, false);
+        assert_eq!(frame.models[0].tint, [40, 50, 60, 173]);
+        frame.paused_actors.clear();
+        frame.actors[0].hit_stop = 0;
         frame.cues.push(Cue::ActorFlash {
             actor: ids[0],
             color: [192, 128, 128],

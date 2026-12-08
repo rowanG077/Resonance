@@ -2,7 +2,7 @@
 use crate::battle::{self, ActionResources, EffectResource};
 use anyhow::{Context, Result};
 use resonance_battle::{ModelDefinition, Sound};
-use resonance_content::{battle_effect, prepared::Files};
+use resonance_content::{arte::AdmissionFlash, battle_effect, prepared::Files};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -71,11 +71,9 @@ impl Resources<'_> {
         let mut techniques = BTreeMap::new();
         for (catalogue, technique) in party_techniques(self.catalogue, character)? {
             let descriptor = self.catalogue.definition(usize::from(catalogue))?;
-            let flash = (!technique.is_special_guard())
-                .then(|| {
-                    battle::contact_feedback::admission(self.tints, descriptor.admission_flash)
-                })
-                .flatten();
+            let admission = descriptor
+                .admission_flash
+                .filter(|_| !technique.is_special_guard());
             let action = if let Some(voice) = technique.casting_voice() {
                 let cost = u16::from(descriptor.tp_cost);
                 let (mut cast, feedback) = self
@@ -155,8 +153,25 @@ impl Resources<'_> {
                     format!("prepare arte {catalogue} for character {character:?}")
                 })?)
             };
-            if let Some(flash) = flash {
+            if let Some(flash) = battle::contact_feedback::admission(self.tints, admission) {
                 self.feedback.admission_flashes.insert(action, flash);
+            }
+            let ring = match admission {
+                Some(AdmissionFlash::Advanced) => Some(21),
+                Some(AdmissionFlash::Arcane) => Some(22),
+                _ => None,
+            };
+            if let Some(member) = ring
+                && self.common.bank.is_some()
+            {
+                self.effect(false, &[member])?;
+                self.feedback.admission_rings.insert(
+                    action,
+                    resonance_battle::EffectAppearance {
+                        resource: self.common.resource,
+                        member,
+                    },
+                );
             }
             techniques.insert(catalogue, action);
         }

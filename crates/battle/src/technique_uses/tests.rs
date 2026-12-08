@@ -86,6 +86,8 @@ fn learning_during_normal_attacks_holds_then_releases_the_acquired_action_for_fr
         battle.sequences().next().unwrap().1.action,
         crate::ActionKey(0)
     );
+    assert_eq!(battle.actors[0].tp, tp);
+    battle.step(BattleInput::default())?;
     assert_eq!(battle.actors[0].tp, tp - 7);
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
     Ok(())
@@ -451,7 +453,7 @@ fn acquired_action_keeps_its_proficiency_after_forgetting() -> Result<()> {
     battle.actors[0].hit_stop = 4;
     battle.start(request(), &mut vec![])?;
     let second = *battle.sequences().map(|(id, _)| id).next().unwrap();
-    assert_eq!(battle.actors[0].tp, 33);
+    assert_eq!(battle.actors[0].tp, 40);
     assert_eq!(battle.actors[0].proficiency, 1);
     battle.forget_technique(ActorId(0), crate::ActionKey(0))?;
     assert_eq!(

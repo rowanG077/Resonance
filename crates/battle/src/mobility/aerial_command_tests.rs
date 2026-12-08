@@ -165,6 +165,13 @@ fn fresh_aerial_technique_starts_on_the_next_update_and_keeps_falling() -> Resul
     let first = battle.step(BattleInput::default())?;
     let (_, sequence) = battle.runtime[0].task().action().unwrap();
     assert_eq!((sequence.action, sequence.age), (DIVE, 1));
+    assert!(
+        selected
+            .cues
+            .iter()
+            .chain(&first.cues)
+            .all(|cue| !matches!(cue, Cue::TechniqueLinked { .. }))
+    );
     assert!(first.actors[0].position[1] < selected.actors[0].position[1]);
     assert_command(&battle, None, 12, 50);
 
