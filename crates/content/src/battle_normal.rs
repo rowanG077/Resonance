@@ -21,9 +21,12 @@ pub struct Attack<E = Event, C = Continuation> {
     pub duration: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_at: Option<u16>,
-    /// A second autonomous combo decision on the same attack timeline.
+    /// A second combo decision on the same attack timeline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chain_retry_at: Option<u16>,
+    /// Inclusive input deadline for this attack when earlier than its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub combo_input_until: Option<u16>,
     pub recovery: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_pose: Option<ActionPose>,

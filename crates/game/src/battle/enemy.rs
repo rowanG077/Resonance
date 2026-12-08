@@ -729,6 +729,7 @@ impl super::encounter::resources::Resources<'_> {
                 events,
                 chain_at: attack.chain_at,
                 chain_retry_at: None,
+                combo_input_until: None,
                 recovery_pose: None,
                 end_at: attack.duration,
                 recovery: u16::from(attack.recovery_ticks),

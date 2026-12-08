@@ -163,6 +163,7 @@ pub fn prepare_resources(
                 events,
                 chain_at: attack.chain_at,
                 chain_retry_at: attack.chain_retry_at,
+                combo_input_until: attack.combo_input_until,
                 end_at: attack.duration,
                 recovery: attack.recovery,
             }),
