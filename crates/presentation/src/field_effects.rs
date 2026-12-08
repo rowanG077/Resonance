@@ -50,7 +50,11 @@ impl Shared {
     }
 
     pub(crate) fn images(&self) -> impl Iterator<Item = &Handle<Image>> {
-        self.0.textures.iter().chain(&self.0.refraction_texture)
+        self.0
+            .textures
+            .iter()
+            .chain(&self.0.refraction_texture)
+            .chain([&self.0.flashback_mask])
     }
 
     pub(crate) fn bindings(
@@ -101,6 +105,7 @@ pub(super) struct Artwork {
     draws: Vec<Vec<Draw>>,
     sprite_materials: BTreeMap<u16, SpriteMaterials>,
     overlay_materials: BTreeMap<u32, Vec<Option<SpriteMaterials>>>,
+    pub(super) flashback_mask: Handle<Image>,
     refraction_texture: [Handle<Image>; 2],
     heat_haze: Option<(HeatHaze, Handle<Image>)>,
     ambient: super::field_ambient::Ambient,
@@ -299,6 +304,16 @@ impl Artwork {
             [1.; 4],
             VerticalAnchor::Center,
         );
+        let flashback_mask = if let Some(base) =
+            base.filter(|base| base.spec.flashback_mask == spec.flashback_mask)
+        {
+            base.flashback_mask.clone()
+        } else if let Some(path) = &spec.flashback_mask {
+            load_image(server, path, false)
+        } else {
+            // Older field libraries predate the optional mask. Keep their soft border.
+            server.add(legacy_flashback_mask())
+        };
         Ok(Self {
             drawn: Default::default(),
             drawn_tick: None,
@@ -313,6 +328,7 @@ impl Artwork {
             draws: Vec::new(),
             sprite_materials,
             overlay_materials,
+            flashback_mask,
             refraction_texture,
             heat_haze,
             ambient,
@@ -331,6 +347,32 @@ impl Artwork {
             .iter()
             .map(|material| (self.warm_mesh.clone(), material.clone()))
     }
+}
+
+fn legacy_flashback_mask() -> Image {
+    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+    const SIZE: u32 = 64;
+    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let uv = (Vec2::new(x as f32, y as f32) + 0.5) * (2. / SIZE as f32) - 1.;
+            let corner = (uv.abs() - 0.48).max(Vec2::ZERO);
+            let edge = ((corner.length() - 0.17) / 0.35).clamp(0., 1.);
+            let opacity = edge * edge * (3. - 2. * edge);
+            pixels.extend([255, 255, 255, (opacity * 255.).round() as u8]);
+        }
+    }
+    Image::new(
+        Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        TextureDimension::D2,
+        pixels,
+        TextureFormat::Rgba8Unorm,
+        default(),
+    )
 }
 
 fn load_image(server: &AssetServer, path: &str, nearest: bool) -> Handle<Image> {
