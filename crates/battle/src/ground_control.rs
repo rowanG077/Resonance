@@ -180,8 +180,10 @@ impl Battle {
         action: crate::ActionKey,
         cues: &mut Vec<Cue>,
     ) -> Option<ActionCandidate> {
+        let height = self.actors[actor.index()].position[1];
         let result = self
             .learned_technique(actor, action)
+            .filter(|_| self.player_arte_height_allows(actor, action, height))
             .ok_or(Rejection::Unavailable)
             .and_then(|row| self.action_candidate(actor, action, row.player_range));
         match result {
