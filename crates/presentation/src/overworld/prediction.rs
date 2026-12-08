@@ -25,8 +25,7 @@ pub(super) fn update(
     if scene.session.events.battle_pending() {
         return;
     }
-    let mut input = controls.0;
-    input.menu = menu_controls.current();
+    let mut input = scene.player_input(controls.0, menu_controls.current());
     if scene.session.menu.is_some() {
         input.menu = input.menu.for_menu_prediction();
     }
