@@ -14,6 +14,7 @@ mod interpolation;
 mod particles;
 mod preparation;
 mod residency;
+mod shadows;
 pub(crate) use preparation::Inputs;
 pub(crate) use residency::Stats as ResidencyStats;
 pub(crate) mod warm;
@@ -246,6 +247,7 @@ pub(super) fn destination(
 
 pub(super) struct OverworldPlugin;
 pub(super) fn init_renderer_resources(app: &mut App) {
+    shadows::install(app);
     app.init_resource::<Retained>()
         .init_resource::<ResidencyStats>()
         .init_resource::<crate::field_view::Prediction>();
@@ -703,7 +705,9 @@ fn instances(
                             &mut s,
                         );
                     }
-                    records.add(WorldSurface::from(s), &mut materials)
+                    let mut surface = WorldSurface::from(s);
+                    surface.receives_shadow = matches!(model, Model::Tile(..));
+                    records.add(surface, &mut materials)
                 })
                 .collect();
             let root = commands
@@ -729,6 +733,9 @@ fn instances(
                     },
                 ))
                 .id();
+            if index == 0 && shadows::is_anchor(model, flight) {
+                commands.entity(root).insert(shadows::Anchor);
+            }
             crate::model_asset::instantiate(&mut commands, root, part.scene.clone());
         }
     };
@@ -873,6 +880,9 @@ fn bind(
                             order,
                             bevy::mesh::MeshTag::with_type::<Instance>(0),
                         ));
+                    if shadows::casts(&instance) {
+                        commands.entity(entity).insert(shadows::caster_layers());
+                    }
                     if let Model::Tile(tile, _) = instance.model {
                         let material = part.spec.materials[slot].draw_order;
                         anyhow::ensure!(material < 4096, "world tile draw order exceeds its span");
@@ -963,6 +973,7 @@ struct PosePublication<'w, 's> {
     >,
     surfaces: ResMut<'w, Assets<WorldSurface>>,
     records: Res<'w, WorldRecords>,
+    shadow_layers: Query<'w, 's, &'static mut bevy::camera::visibility::RenderLayers>,
     draws: Query<
         'w,
         's,
@@ -980,6 +991,7 @@ fn pose(
         mut roots,
         mut surfaces,
         records,
+        mut shadow_layers,
         mut draws,
     }: PosePublication,
     warming: Option<Res<warm::Draws>>,
@@ -1132,6 +1144,7 @@ fn pose(
         if !endpoints_changed {
             continue;
         }
+        shadows::update_range(scene, &instance, &mut shadow_layers);
         let session = &scene.session;
         let character = match instance.model {
             Model::Actor(id @ 1..=9) => Some(u32::from(id)),
@@ -1217,8 +1230,9 @@ fn model_pose(
         if let Some(wake) = &scene.effects.wakes[index] {
             let fraction = wake.age as f32 / wake.duration as f32;
             scale = Vec3::splat(0.6 * (1. + fraction));
-            let fade = (1. - fraction) * 1.25;
-            brightness = 64. / 255. * if fade <= 1. { fade } else { 4. * (1.25 - fade) };
+            let fade_in = fraction * 5.;
+            let fade_out = (1. - fraction) * 1.25;
+            brightness = fade_in.min(fade_out);
             uv_offset = (tick & 255) as f32 / 256.;
             slot = Some(0);
             wake.position
@@ -1355,7 +1369,7 @@ fn model_pose(
                     visible &= state.mount == Mount::Ship && session.travel.player_has_control();
                     let fraction = session.travel.speed_fraction();
                     scale = Vec3::splat(0.3 * (1. + fraction));
-                    brightness = 64. * fraction / 255.;
+                    brightness = fraction;
                     uv_offset = (tick & 63) as f32 / 64.;
                     slot = Some(0);
                     Position::from_map([state.position.map()[0], state.position.map()[1], 0.])
