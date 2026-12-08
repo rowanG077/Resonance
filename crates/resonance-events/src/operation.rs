@@ -363,9 +363,7 @@ impl Wait {
                         (a.sample(world.tick, 0, a.duration_ticks as f32) / 2.) as i32 == *frame
                     }));
             }
-            Self::ActorMotion(id) => {
-                return Ok(world.actors.get(id).is_none_or(|a| a.motion.is_none()));
-            }
+            Self::ActorMotion(id) => return Ok(!world.actor_is_moving(*id)),
             Self::DespawnAfterMotion(id) => {
                 if world.actors.get(id).is_some_and(|a| a.motion.is_some()) {
                     return Ok(false);
