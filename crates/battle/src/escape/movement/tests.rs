@@ -282,12 +282,14 @@ fn ordinary_departure_finishes_the_current_jump_and_accepts_raw_double_jump() ->
         0,
         ActorTask::Mobility(crate::mobility::Mobility::Jump { launched: true }),
     );
+    let mut combat = battle.clone();
     recognize(&mut battle)?;
 
     let mut input = ControlInput::neutral(ActorId(0));
     input.vertical_pressed = 1;
     input.stick[1] = 127;
     battle.step(BattleInput::from(input))?;
+    combat.step(BattleInput::from(input))?;
     assert_eq!(battle.activity(ActorId(0)), Activity::Jumping);
     assert!(battle.actors[0].position[1] > 50.);
     assert!(battle.actors[0].movement.vertical > 0.);
@@ -295,12 +297,15 @@ fn ordinary_departure_finishes_the_current_jump_and_accepts_raw_double_jump() ->
 
     for _ in 0..64 {
         battle.step(BattleInput::from(input))?;
-        if battle.activity(ActorId(0)) == Activity::Escaping {
-            assert_eq!(battle.actors[0].position[1], 0.);
-            return Ok(());
-        }
+        combat.step(BattleInput::from(input))?;
+        assert_eq!(battle.actors[0].position[1], combat.actors[0].position[1]);
+        assert_eq!(battle.activity(ActorId(0)), combat.activity(ActorId(0)));
     }
-    anyhow::bail!("ordinary Escape never finished jump and landing recovery")
+    assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.activity(ActorId(0)), Activity::Escaping);
+    assert_eq!(battle.actors[0].position[1], 0.);
+    Ok(())
 }
 
 #[test]
