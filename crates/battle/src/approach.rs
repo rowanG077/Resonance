@@ -20,6 +20,12 @@ pub struct ApproachParameters {
 #[derive(Debug, Clone, Copy)]
 enum Origin {
     Ordinary,
+    /// A target request can start a normal without selecting a controller arte.
+    TargetRequest,
+    /// A player ground command completes the outgoing locomotion visit.
+    PlayerGround(crate::Locomotion),
+    /// An admitted player ground command finishes facing without reopening pursuit.
+    SelectedPlayerGround,
     /// The live jump callback has already selected this airborne command.
     Jump,
 }
@@ -39,7 +45,55 @@ pub(crate) struct Approach {
     origin: Origin,
 }
 
+impl Approach {
+    fn integrate_stride(self, owner: &mut crate::Actor, gap: f32) {
+        let ApproachParameters {
+            minimum, maximum, ..
+        } = self.parameters;
+        // A short authored reach can fall entirely between two ground visits.
+        if matches!(self.origin, Origin::PlayerGround(_))
+            && self.range_required
+            && !(minimum..=maximum).contains(&gap)
+            && owner.movement.forward > (gap - minimum).abs().max((gap - maximum).abs())
+        {
+            owner.movement.forward = (gap - minimum.midpoint(maximum)).abs();
+        }
+        owner.movement.integrate(&mut owner.position);
+    }
+}
+
 impl Battle {
+    pub(crate) fn player_ground_attack(&self, actor: ActorId, action: crate::ActionKey) -> bool {
+        self.prepared.actions[action].normal.is_some()
+            || self.prepared.technique(actor, action).is_some()
+                && matches!(
+                    self.prepared.actions[action].execution,
+                    crate::ActionExecution::Attack(_)
+                )
+    }
+
+    pub(crate) fn player_ground_approach(&self, index: usize) -> bool {
+        self.runtime[index]
+            .task()
+            .approach()
+            .is_some_and(|approach| {
+                matches!(
+                    approach.origin,
+                    Origin::PlayerGround(_) | Origin::SelectedPlayerGround
+                )
+            })
+    }
+
+    pub(crate) fn pursuing_ground_normal(&self, index: usize) -> bool {
+        self.runtime[index]
+            .task()
+            .approach()
+            .is_some_and(|approach| {
+                matches!(approach.origin, Origin::PlayerGround(_))
+                    && self.prepared.actions[approach.action].normal.is_some()
+            })
+    }
+
     pub(crate) fn jump_approach(&self, index: usize) -> bool {
         self.runtime[index]
             .task()
@@ -72,7 +126,8 @@ impl Battle {
         // physical boundary constraint. It still completes ordinary braking.
         let retreat_edge = crate::distance::length([owner.position[0], 0., owner.position[2]])
             > RETREAT_STOP_RADIUS;
-        !approach.range_required
+        matches!(approach.origin, Origin::SelectedPlayerGround)
+            || !approach.range_required
             || approach.retreating
                 && (gap > approach.parameters.minimum - owner.movement.forward || retreat_edge)
             || gap >= approach.parameters.minimum && gap <= approach.parameters.maximum
@@ -97,7 +152,7 @@ impl Battle {
             return Ok(false);
         };
         let range_required = self.approach_range_required(actor);
-        self.begin_approach(
+        self.begin_approach_from(
             ActionRequest {
                 actor,
                 target: opponent,
@@ -110,6 +165,7 @@ impl Battle {
                 ..parameters
             },
             range_required,
+            Origin::TargetRequest,
         )
     }
 
@@ -182,6 +238,26 @@ impl Battle {
                 && parameters.turn_ticks > 0,
             "invalid approach parameters"
         );
+        let origin = if matches!(origin, Origin::Ordinary | Origin::TargetRequest)
+            && matches!(
+                owner.control,
+                crate::Control::Manual | crate::Control::SemiAuto
+            )
+            && (matches!(
+                owner.movement.locomotion,
+                crate::Locomotion::Idle
+                    | crate::Locomotion::Walk
+                    | crate::Locomotion::Stop
+                    | crate::Locomotion::Run
+            ) || self.activity(actor) == Activity::Guarding)
+            && !owner.airborne()
+            && (self.prepared.actions[action].normal.is_some()
+                || matches!(origin, Origin::Ordinary) && self.player_ground_attack(actor, action))
+        {
+            Origin::PlayerGround(owner.movement.locomotion)
+        } else {
+            origin
+        };
         let retreating = range_required
             && owner.control == crate::Control::Enemy
             && self.approach_body_gap(actor, target) < parameters.minimum;
@@ -322,9 +398,15 @@ impl Battle {
         if self.actors[index].hit_stop > 0 {
             return Ok(true);
         }
-        if self.has_pending_item(actor) || self.actors[index].input.motion == GroundMotion::Stop {
+        let item = self.has_pending_item(actor);
+        if item || self.actors[index].input.motion == GroundMotion::Stop {
+            let finishing_stride = !item && self.pursuing_ground_normal(index);
+            if finishing_stride {
+                let gap = self.approach_body_gap(actor, approach.target);
+                self.move_approach(actor, approach, gap)?;
+            }
             self.cancel_approach(index);
-            return Ok(false);
+            return Ok(finishing_stride);
         }
         if self.actors[index].side == crate::Side::Party
             && self.actors[index].control == crate::Control::Auto
@@ -440,16 +522,17 @@ impl Battle {
         let airborne_momentum =
             self.actors[index].airborne() && !self.actors[index].movement.flying;
         let airborne_selection = entry_pending && in_range && airborne_momentum;
-        let direction =
-            if enemy && !approach.retreating && (!approach.range_required || airborne_selection) {
-                self.actors[index].movement.direction
-            } else {
-                crate::distance::planar_direction(
-                    self.actors[approach.target.index()].position,
-                    self.actors[index].position,
-                    self.actors[index].movement.direction,
-                )
-            };
+        let direction = if matches!(approach.origin, Origin::SelectedPlayerGround)
+            || enemy && !approach.retreating && (!approach.range_required || airborne_selection)
+        {
+            self.actors[index].movement.direction
+        } else {
+            crate::distance::planar_direction(
+                self.actors[approach.target.index()].position,
+                self.actors[index].position,
+                self.actors[index].movement.direction,
+            )
+        };
         if matches!(
             self.actors[index].control,
             crate::Control::Auto | crate::Control::Enemy
@@ -459,6 +542,83 @@ impl Battle {
             approach.range_required = false;
         }
         self.set_task(index, ActorTask::Approach(approach));
+        let mut request = ActionRequest {
+            actor,
+            target: approach.action_target.unwrap_or(approach.target),
+            action: approach.action,
+        };
+        if let Origin::PlayerGround(outgoing) = approach.origin {
+            let arrived =
+                in_range && self.actors[index].movement.locomotion == crate::Locomotion::Run;
+            if entry_pending || arrived {
+                // A pursuit finishes its stride before selecting the attack. Direct
+                // input selects first, then finishes the outgoing locomotion visit.
+                if !entry_pending {
+                    let owner = &mut self.actors[index];
+                    owner.movement.integrate(&mut owner.position);
+                    if approach.parameters.minimum > 0. {
+                        // The last stride can be a retreat. Aim the selected attack at its target.
+                        owner.movement.direction = direction;
+                    }
+                }
+                // Equipment and conditions can change while the fighter runs into range.
+                if in_range && let Some(reason) = self.action_rejection(request)? {
+                    cues.push(Cue::Rejected { actor, reason });
+                    self.enter_idle(actor);
+                    return Ok(true);
+                }
+                let refused = in_range
+                    && crate::conditions::paralysis_controller_roll(
+                        &self.actors[index],
+                        &mut self.random,
+                    );
+                if refused {
+                    self.clear_technique_command(actor);
+                    let remaining = self.begin_paralysis(actor, cues);
+                    if entry_pending && outgoing == crate::Locomotion::Action {
+                        // Guard has no outstanding locomotion visit; recoil starts immediately.
+                        return Ok(self.advance_paralysis(actor, remaining));
+                    }
+                } else if in_range {
+                    approach.origin = Origin::SelectedPlayerGround;
+                    self.set_task(index, ActorTask::Approach(approach));
+                    self.actors[index].movement.locomotion = crate::Locomotion::Action;
+                }
+                if entry_pending {
+                    let owner = &mut self.actors[index];
+                    if !refused && owner.control == crate::Control::SemiAuto {
+                        owner.movement.direction =
+                            if approach.range_required && gap < approach.parameters.minimum {
+                                direction.map(|axis| -axis)
+                            } else {
+                                direction
+                            };
+                        owner.facing_direction = direction;
+                    }
+                    if outgoing == crate::Locomotion::Action
+                        && owner.control == crate::Control::SemiAuto
+                        && self.prepared.actions[approach.action].normal.is_some()
+                    {
+                        let step = 180. / f32::from(approach.parameters.turn_ticks);
+                        crate::control::face_ground(owner, owner.facing_direction, step, false);
+                        owner
+                            .movement
+                            .integrate_along(&mut owner.position, owner.reaction.direction);
+                        owner.movement.brake(owner.position[1], Activity::Guarding);
+                        return Ok(true);
+                    }
+                    if outgoing != crate::Locomotion::Stop && !in_range {
+                        owner.movement.forward = owner
+                            .run_limit(approach.parameters.speed, owner.conditions.effective());
+                    }
+                    approach.integrate_stride(owner, gap);
+                    if outgoing == crate::Locomotion::Stop {
+                        owner.movement.brake(owner.position[1], Activity::Idle);
+                    }
+                }
+                return Ok(true);
+            }
+        }
         if in_range {
             self.actors[index].movement.locomotion = crate::Locomotion::Action;
             if walking {
@@ -484,7 +644,14 @@ impl Battle {
                 && self.prepared.actions[approach.action].normal.is_some();
             // Jump commands carry their flight speed into the action. Authored
             // movement events may replace it once the attack starts.
-            if !enemy && !normal_momentum && !airborne_momentum {
+            if !enemy
+                && !normal_momentum
+                && !airborne_momentum
+                && !matches!(
+                    approach.origin,
+                    Origin::PlayerGround(_) | Origin::SelectedPlayerGround
+                )
+            {
                 self.actors[index].movement.forward = 0.;
             }
             if enemy && approach.retreating {
@@ -522,18 +689,21 @@ impl Battle {
                 return Ok(true);
             }
             let owner = &mut self.actors[index];
-            let ready = if owner.control == crate::Control::Manual
+            let selected_normal = matches!(approach.origin, Origin::SelectedPlayerGround)
+                && self.prepared.actions[approach.action].normal.is_some();
+            let ready = if owner.control == crate::Control::Manual && !selected_normal
                 || owner.movement.turning_disabled
                 || owner.side == crate::Side::Party && owner.airborne()
             {
                 true
             } else {
                 owner.movement.direction = direction;
-                crate::control::face(
-                    owner,
-                    direction,
-                    180. / f32::from(approach.parameters.turn_ticks),
-                )
+                let step = 180. / f32::from(approach.parameters.turn_ticks);
+                if selected_normal {
+                    crate::control::face_ground(owner, direction, step, false)
+                } else {
+                    crate::control::face(owner, direction, step)
+                }
             };
             if !ready || entry_pending {
                 return Ok(true);
@@ -551,14 +721,9 @@ impl Battle {
                     self.cancel_approach(index);
                     return Ok(false);
                 };
-                approach.action_target = Some(target);
+                request.target = target;
             }
             self.set_task(index, ActorTask::None);
-            let request = ActionRequest {
-                actor,
-                target: approach.action_target.unwrap_or(approach.target),
-                action: approach.action,
-            };
             if let Some(reason) = if escape_jump {
                 self.jump_action_rejection(request)?
             } else {
@@ -568,7 +733,12 @@ impl Battle {
                 self.enter_idle(actor);
                 return Ok(true);
             }
-            if crate::conditions::paralysis_controller_roll(&self.actors[index], &mut self.random) {
+            if !matches!(approach.origin, Origin::SelectedPlayerGround)
+                && crate::conditions::paralysis_controller_roll(
+                    &self.actors[index],
+                    &mut self.random,
+                )
+            {
                 self.clear_technique_command(actor);
                 self.begin_paralysis(actor, cues);
                 return Ok(true);
@@ -580,10 +750,14 @@ impl Battle {
             }
             self.start_admitted_action(request, cues)?;
             // A jump attack holds its height on the first swing sample.
-            return Ok(matches!(
-                self.prepared.actions[request.action].execution,
-                crate::ActionExecution::Attack(_)
-            ) && !self.enemy_physical_arte(actor, request.action)
+            let ground_arte = matches!(approach.origin, Origin::SelectedPlayerGround)
+                && self.prepared.actions[request.action].normal.is_none();
+            return Ok(!ground_arte
+                && matches!(
+                    self.prepared.actions[request.action].execution,
+                    crate::ActionExecution::Attack(_)
+                )
+                && !self.enemy_physical_arte(actor, request.action)
                 && (jump_normal
                     || !(self.actors[index].side == crate::Side::Party && airborne_momentum)));
         }
@@ -621,19 +795,33 @@ impl Battle {
         };
         let desired = crate::distance::planar_direction(destination, owner.position, direction);
         const DIRECTION_BLEND: f32 = 0.1;
-        owner.movement.direction = crate::distance::normalize(std::array::from_fn(|axis| {
-            owner.movement.direction[axis] * (1. - DIRECTION_BLEND)
-                + desired[axis] * DIRECTION_BLEND
-        }));
-        let movement = owner.movement.direction;
-        crate::control::face(
-            owner,
-            movement,
-            180. / f32::from(approach.parameters.turn_ticks),
-        );
+        let facing = if matches!(approach.origin, Origin::PlayerGround(_))
+            && owner.control == crate::Control::SemiAuto
+            && approach.parameters.minimum > 0.
+        {
+            // A moving target can reverse the required stride while the fighter keeps facing it.
+            owner.movement.direction = desired;
+            direction
+        } else {
+            owner.movement.direction = crate::distance::normalize(std::array::from_fn(|axis| {
+                owner.movement.direction[axis] * (1. - DIRECTION_BLEND)
+                    + desired[axis] * DIRECTION_BLEND
+            }));
+            owner.movement.direction
+        };
+        let step = 180. / f32::from(approach.parameters.turn_ticks);
+        if matches!(approach.origin, Origin::PlayerGround(_))
+            && self.prepared.actions[approach.action].normal.is_some()
+        {
+            crate::control::face_ground(owner, facing, step, false);
+        } else {
+            crate::control::face(owner, facing, step);
+        }
         let limit = owner.run_limit(speed, owner.conditions.effective());
-        if owner.control == crate::Control::Enemy {
-            owner.movement.integrate(&mut owner.position);
+        if owner.control == crate::Control::Enemy
+            || matches!(approach.origin, Origin::PlayerGround(_))
+        {
+            approach.integrate_stride(owner, gap);
             owner.movement.forward =
                 (owner.movement.forward + crate::movement::RUN_ACCELERATION).min(limit);
         } else {

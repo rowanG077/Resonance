@@ -107,6 +107,11 @@ fn decode(
                 row[3] == 1 && row[19] == 1 && half(row, 22)? == 0,
                 "unsupported thrown weapon contact"
             );
+            let radius = float(row, 8)?;
+            ensure!(
+                row[16] == 0 && float(row, 12)? == radius,
+                "unsupported thrown weapon contact shape"
+            );
             Event::Throw {
                 slot: WeaponSlot(row[4]),
                 flight: flights[match row[2] as i8 {
@@ -115,7 +120,7 @@ fn decode(
                     -5 => 2,
                     emission => anyhow::bail!("unsupported normal contact emission {emission}"),
                 }],
-                radius: float(row, 8)?,
+                radius,
                 hit: native::hit(rules, row)?,
             }
         };
