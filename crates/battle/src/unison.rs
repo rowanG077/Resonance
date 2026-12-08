@@ -1477,7 +1477,7 @@ impl Run {
                 |combined| combined.actors[0],
             );
             battle.record_technical_smash(target, true, finisher, cues);
-            battle.enter_death(target, cues);
+            battle.enter_contact_death(target, cues);
             if finisher {
                 battle.ledger.finisher();
             }

@@ -79,9 +79,18 @@ fn lethal_contact_brings_a_hovering_enemy_to_the_floor() -> Result<()> {
             crate::tests::actor(Side::Enemy),
         ];
         let mut battle = crate::tests::prepared(actors, 1).finish()?;
+        let mut body = crate::tests::model_definition(7, [(0, 30.), (3, 10.)]);
+        body.reactions.hurt[0] = Some(3);
+        let mut models = crate::tests::models(battle.actors(), [None, Some(Arc::new(body)), None])?;
+        // Guard release normally holds the outgoing pose through this update.
+        models.preserve_pose_through(ActorId(1), battle.update);
+        battle.set_models(models);
         let mut hit = rule(999);
         hit.reaction.recoil.impulse[1] = lift;
-        strike(&mut battle, hit)?;
+        let cues = strike(&mut battle, hit)?;
+        let mut frame = battle.publish(cues);
+        battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
+        assert_eq!(frame.models[0].clip, 3);
         assert_eq!(
             battle.actors[1].availability,
             crate::ActorAvailability::Dead

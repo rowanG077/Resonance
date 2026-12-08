@@ -218,7 +218,11 @@ pub(super) fn body(
     let mut model = ModelDefinition {
         pose_attractions: ModelDefinition::prepare_pose_attractions(&scene.secondary_motion),
         tint: [64, 64, 64, profile.body_alpha],
-        fade_on_defeat: profile.death_motion == 0 && !profile.traits.retain_defeated_body,
+        defeat_appearance: match (profile.death_motion, profile.traits.retain_defeated_body) {
+            (0, false) => resonance_battle::DefeatAppearance::Fade,
+            (0, true) if actor.side == Side::Enemy => resonance_battle::DefeatAppearance::Darken,
+            _ => resonance_battle::DefeatAppearance::Retain,
+        },
         secondary_motion: scene.secondary_motion.prepare(&scene.bone_names)?,
         resource: setup.resource,
         initial: setup.initial,
