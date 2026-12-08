@@ -926,10 +926,11 @@ pub(crate) fn step(
         }
     };
     if sequence
-        .contact_blend_ends
-        .is_some_and(|end| sequence.age >= end)
+        .pose_blend
+        .as_ref()
+        .is_some_and(|blend| sequence.age >= blend.end)
     {
-        sequence.contact_blend_ends = None;
+        sequence.pose_blend = None;
         if sequence.melee.is_some()
             || attack.events[next_event..].iter().any(|(_, event)| {
                 matches!(
@@ -1726,8 +1727,7 @@ pub(crate) fn step(
                 armor.received = 0;
             }
             AttackEvent::Pose(pose) => {
-                sequence.contact_blend_ends =
-                    (pose.blend != 0).then_some(sequence.age + u32::from(pose.blend));
+                sequence.begin_pose_blend(pose.blend);
                 pose.play(battle, index);
             }
             AttackEvent::PartialPose { pose, bones } => {
@@ -1741,8 +1741,7 @@ pub(crate) fn step(
                     });
             }
             AttackEvent::PoseKeepingParts(pose) => {
-                sequence.contact_blend_ends =
-                    (pose.blend != 0).then_some(sequence.age + u32::from(pose.blend));
+                sequence.begin_pose_blend(pose.blend);
                 battle
                     .model_requests
                     .push(crate::ModelRequest::PlayKeepingParts {
