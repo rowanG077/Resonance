@@ -262,6 +262,7 @@ impl Battle {
             && owner.control == crate::Control::Enemy
             && self.approach_body_gap(actor, target) < parameters.minimum;
         let index = actor.index();
+        self.select_weapon_trail_palette(actor, action);
         self.runtime[index].combo = Default::default();
         if let Some(control) = &mut self.runtime[index].control {
             control.attack_target = target;

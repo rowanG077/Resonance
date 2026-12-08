@@ -309,7 +309,7 @@ fn automatic_captured_action_is_not_reinterpreted_as_a_manual_slot() -> Result<(
             .any(|sequence| sequence.action == crate::ActionKey(7))
     );
     assert_eq!(battle.shortcuts(ActorId(0)).unwrap()[0], None);
-    assert_eq!(battle.actors[0].tp, 35);
+    assert_eq!(battle.actors[0].tp, 40);
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
     for _ in 0..3 {
         battle.step(BattleInput::default())?;

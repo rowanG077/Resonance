@@ -631,6 +631,7 @@ impl Contact {
                 result,
                 direction,
                 suppressed,
+                mode,
             )
         };
         let reaction = if let Some((movement, recoil)) = held_motion {

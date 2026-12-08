@@ -102,6 +102,11 @@ impl Reaction {
         self.hit_shake_ticks
     }
 
+    pub(crate) fn advance_contact_feedback(&mut self) {
+        self.hit_shake_ticks = self.hit_shake_ticks.saturating_sub(1);
+        self.impact_ticks = self.impact_ticks.saturating_sub(1);
+    }
+
     pub(crate) fn contact_feedback(&mut self, guard: crate::GuardResult) -> bool {
         const IMPACT_INTERVAL: u8 = 4;
         let repeated = self.impact_ticks != 0;
@@ -160,7 +165,9 @@ impl Battle {
         target: ActorId,
         suppression_distance: f32,
     ) -> bool {
-        if self.actors[target.index()].reaction.recoil.kind != RecoilKind::Normal {
+        if self.unison.staged()
+            || self.actors[target.index()].reaction.recoil.kind != RecoilKind::Normal
+        {
             return false;
         }
         let Some(leader) = self
@@ -194,6 +201,7 @@ pub(crate) fn respond(
     hit: crate::HitResult,
     direction: [f32; 3],
     suppressed: bool,
+    mode: crate::damage::ContactMode,
 ) -> Option<ContactReaction> {
     const GUARD_BREAK_TICKS: u32 = 45;
     if hit.suppresses_reaction() {
@@ -223,7 +231,10 @@ pub(crate) fn respond(
             .combo_damage
             .saturating_add(hit.amount.max(0));
     }
-    if target.hp <= 0
+    // A staged Unison victim can still recoil after its defeat has been deferred.
+    let defeat_ends_reaction =
+        target.hp <= 0 && !matches!(mode, crate::damage::ContactMode::Unison { held: true, .. });
+    if defeat_ends_reaction
         || target.time_stop != 0
         || matches!(hit.guard, crate::GuardResult::Blocked { special: true, .. })
     {
@@ -543,6 +554,7 @@ impl Battle {
         if !actor.movement.turning_disabled && actor.movement.hover_ready() {
             actor.facing_direction = crate::control::direction_from_heading(actor.heading);
         }
+        actor.sample_gauge_trails();
         actor.movement.reset_hover();
         actor.secondary_wind.set(false, 0);
         actor.control_ex_state.recover();

@@ -150,7 +150,13 @@ fn hurt_recovery_waits_for_movement_and_landing() {
         if after_hit {
             direct.set_task(1, ActorTask::Hurt { remaining: 0 });
         }
+        let owner = &mut reset.actors[1];
+        owner.hp /= 2;
+        owner.tp /= 2;
+        let restored = [owner.hp_percent(), owner.tp_percent()];
+        assert_eq!(owner.gauge_trail_targets, [0; 2]);
         reset.enter_idle(ActorId(1));
+        assert_eq!(reset.actors[1].gauge_trail_targets, restored);
         direct.enter_idle(ActorId(1));
         assert_eq!(reset.runtime[1].idle_timer, direct.runtime[1].idle_timer);
         assert_eq!(reset.random_state(), direct.random_state());
@@ -342,7 +348,8 @@ fn lethal_damage_preserves_leader_suppression_operands_until_response() {
             rule.reaction,
             hit,
             [1., 0., 0.],
-            suppressed
+            suppressed,
+            crate::damage::ContactMode::Ordinary
         ),
         None
     );
@@ -380,7 +387,8 @@ fn frozen_targets_take_no_guard_or_hurt_reaction() {
                 ReactionRule::default(),
                 hit,
                 [1., 0., 0.],
-                false
+                false,
+                crate::damage::ContactMode::Ordinary
             ),
             None
         );

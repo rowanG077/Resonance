@@ -304,6 +304,22 @@ impl crate::Battle {
             .map(|row| row.member.current())
     }
 
+    pub(crate) fn is_direct_arte_upgrade(
+        &self,
+        actor: crate::ActorId,
+        arte: TechniqueId,
+        next: TechniqueId,
+    ) -> bool {
+        self.learning_members
+            .iter()
+            .find(|row| row.actor == actor)
+            .and_then(|row| row.member.catalogue.data.definitions.get(arte.index()))
+            .is_some_and(|row| {
+                row.learning.technical_successor == Some(next.0)
+                    || row.learning.strike_successor == Some(next.0)
+            })
+    }
+
     pub fn technique_is_current(
         &self,
         actor: crate::ActorId,

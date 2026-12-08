@@ -143,6 +143,11 @@ pub enum AttackEvent {
     },
     /// Select the single hammer once on paid entry: plain, ice, or poison.
     ChooseHammer([Arc<crate::ActionDefinition>; 3]),
+    /// Postpone the first follow-up for an actor below the specified proficiency.
+    DelayChainBelowProficiency {
+        minimum: u8,
+        ticks: u16,
+    },
     /// Select Grave Blade once on paid entry with Earth and at least 200 uses.
     ChooseGraveBlade([Arc<crate::ActionDefinition>; 2]),
     /// Select ground or airborne entry once after payment.
@@ -612,6 +617,7 @@ impl PreparedAttack {
                 ),
                 AttackEvent::UseItem(item) => ensure!(*item != 0, "empty enemy item identity"),
                 AttackEvent::Voice { .. }
+                | AttackEvent::DelayChainBelowProficiency { .. }
                 | AttackEvent::FaceTarget
                 | AttackEvent::Notice { .. }
                 | AttackEvent::Trail { .. }
@@ -718,7 +724,6 @@ fn advance_contact(
     sequence: &mut crate::action::Sequence,
     contacts: &mut crate::contact::Contacts,
     cues: &mut Vec<Cue>,
-    highlighted_trail: bool,
     waiting: bool,
 ) -> Result<()> {
     let actor = sequence.actor;
@@ -729,7 +734,6 @@ fn advance_contact(
                 slot,
                 // The countdown consumes one tick before this contact's draw visit.
                 duration: crate::WeaponTrailDuration::AtLeast(2),
-                highlighted: highlighted_trail,
             });
         }
         if waiting {
@@ -854,10 +858,6 @@ pub(crate) fn step(
         sequence.definition = Arc::clone(&variants[choice as usize]);
         return step(battle, id, sequence, run, contacts, items, cues);
     }
-    let highlighted_trail = battle
-        .prepared
-        .technique(actor, sequence.action)
-        .is_some_and(|row| row.capabilities.spell || row.capabilities.family.is_some());
     let combo_recovery = if sequence.normal.is_some() && !battle.actors[index].airborne() {
         battle.runtime[index].combo.normal_recovery_ticks()
     } else {
@@ -911,7 +911,7 @@ pub(crate) fn step(
                 }
             }
             if sequence.age < recover_at {
-                advance_contact(id, sequence, contacts, cues, highlighted_trail, false)?;
+                advance_contact(id, sequence, contacts, cues, false)?;
                 return Ok(None);
             }
             if let AttackEvent::Land {
@@ -964,6 +964,13 @@ pub(crate) fn step(
             break;
         }
         match event {
+            AttackEvent::DelayChainBelowProficiency { minimum, ticks } => {
+                if battle.actors[index].proficiency < *minimum
+                    && let Some(window) = &mut sequence.combo
+                {
+                    window.opens_at += u32::from(*ticks);
+                }
+            }
             AttackEvent::UseItem(item) => {
                 battle.release_enemy_item(actor, sequence.target, *item, cues)?;
             }
@@ -1473,7 +1480,6 @@ pub(crate) fn step(
                     actor,
                     slot: *slot,
                     duration: *duration,
-                    highlighted: highlighted_trail,
                 });
             }
             AttackEvent::Voice { sound, priority } => {
@@ -1637,7 +1643,7 @@ pub(crate) fn step(
                 }
                 if let Some(settle) = settle {
                     // Landing changes the pose, not the lifetime of an active strike.
-                    advance_contact(id, sequence, contacts, cues, highlighted_trail, false)?;
+                    advance_contact(id, sequence, contacts, cues, false)?;
                     if battle.runtime[index].body_bypass_ticks == 0 {
                         battle.runtime[index].body_bypass &= attack.events[next_event + 1..]
                             .iter()
@@ -1830,7 +1836,7 @@ pub(crate) fn step(
     if waiting {
         cues.push(Cue::PauseActionEffects(id));
     }
-    advance_contact(id, sequence, contacts, cues, highlighted_trail, waiting)?;
+    advance_contact(id, sequence, contacts, cues, waiting)?;
     // Feedback and redundant cleanup cannot extend gameplay; contacts and landing can.
     if sequence.age >= u32::from(attack.end_at)
         && sequence.melee.is_none()

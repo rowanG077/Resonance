@@ -70,8 +70,8 @@ impl ActorNumbers {
         }
     }
 
-    fn advance(&mut self, current: [i16; 2], elapsed: u32, floating_elapsed: u32) {
-        for (trail, value) in self.trails.iter_mut().zip(current) {
+    fn advance(&mut self, trail_targets: [i16; 2], elapsed: u32, floating_elapsed: u32) {
+        for (trail, value) in self.trails.iter_mut().zip(trail_targets) {
             *trail = trail.saturating_sub(elapsed.min(100) as i16).max(value);
         }
         self.floating.retain_mut(|number| {
@@ -135,11 +135,7 @@ impl Numbers {
         for (numbers, actor) in self.actors.iter_mut().zip(&frame.actors) {
             // The displayed counters continue settling while menus hold combat.
             numbers.advance_vitals([actor.hp, i32::from(actor.tp)]);
-            numbers.advance(
-                [actor.hp_percent(), actor.tp_percent()],
-                elapsed,
-                floating_elapsed,
-            );
+            numbers.advance(actor.gauge_trail_targets, elapsed, floating_elapsed);
         }
         for cue in &frame.cues {
             match *cue {
@@ -398,6 +394,7 @@ mod tests {
         let mut numbers = Numbers::default();
         numbers.advance(&frame, 1);
         assert_eq!(numbers.actors[0].vitals, Some([800, 100]));
+        assert_eq!(numbers.actors[0].trails, [0; 2]);
         frame.actors[0].hp = 543;
         frame.actors[0].tp = 66;
         // Menu pause holds feedback lifetimes but permits the counters to settle.
@@ -406,6 +403,7 @@ mod tests {
         numbers.advance(&frame, 0);
         assert_eq!(numbers.actors[0].vitals, Some([689, 89]));
         assert_eq!(numbers.presentation_tick, 3);
+        assert_eq!(numbers.actors[0].trails, [0; 2]);
         for _ in 0..30 {
             numbers.advance(&frame, 0);
         }

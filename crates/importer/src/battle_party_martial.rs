@@ -518,7 +518,22 @@ fn attack(id: u16, variant: usize, bytes: &[u8], steal_success: bool) -> Result<
                 .context("martial animation rate exceeds timeline limit")?;
         }
     }
-    events.sort_by_key(|(at, _)| *at);
+    let opening_blend = events
+        .iter()
+        .find_map(|(at, event)| match event {
+            Event::Pose(pose) if *at == 0 => Some(u16::from(pose.blend)),
+            _ => None,
+        })
+        .unwrap_or(0);
+    let ribbon_age = |(at, event): &(u16, Event)| match event {
+        Event::Trail { .. } if *at == 0 => opening_blend,
+        _ => *at,
+    };
+    // Opening ribbons precede other commands due on the blend's last update.
+    events.sort_by_key(|row| (ribbon_age(row), row.0));
+    for row in &mut events {
+        row.0 = ribbon_age(row);
+    }
     // The success tail ends before the unused idle pose at the end of its stream.
     const STEAL_SUCCESS_END: u16 = 130;
     let duration = if steal_success {

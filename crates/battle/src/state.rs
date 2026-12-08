@@ -43,6 +43,10 @@ impl ActorSet {
     pub fn insert(&mut self, actor: ActorId) {
         self.0[actor.index() / 64] |= 1 << (actor.index() % 64);
     }
+
+    pub fn remove(&mut self, actor: ActorId) {
+        self.0[actor.index() / 64] &= !(1 << (actor.index() % 64));
+    }
 }
 
 /// Never reused within a battle, including after interruption or completion.
@@ -108,6 +112,8 @@ pub struct Actor {
     pub guard: crate::Guard,
     pub hp: i32,
     pub tp: u16,
+    /// HP and TP percentages last sampled for the portrait gauge trails.
+    pub gauge_trail_targets: [i16; 2],
     pub control_ex_state: crate::ControlExState,
     pub casting_state: crate::CastingState,
     /// Prepared casting action stored for a later release.
@@ -150,6 +156,7 @@ impl Actor {
             neutral_portrait: false,
             hp: equipment.max_hp,
             tp: equipment.max_tp,
+            gauge_trail_targets: [0; 2],
             equipment,
             combat_adjustments: Default::default(),
             availability: Default::default(),
@@ -190,6 +197,10 @@ impl Actor {
         } else {
             (u32::from(self.tp) * 100 / u32::from(self.equipment.max_tp)) as i16
         }
+    }
+
+    pub(crate) fn sample_gauge_trails(&mut self) {
+        self.gauge_trail_targets = [self.hp_percent(), self.tp_percent()];
     }
 
     pub fn airborne(&self) -> bool {
@@ -470,6 +481,11 @@ pub enum Cue {
         source: Option<ActionId>,
         phase: crate::CastPhase,
     },
+    /// An existing attack accepted this technique through its continuation window.
+    TechniqueLinked {
+        actor: ActorId,
+        action: crate::ActionKey,
+    },
     TechniqueQueued {
         actor: ActorId,
     },
@@ -506,8 +522,6 @@ pub enum Cue {
         actor: ActorId,
         slot: WeaponSlot,
         duration: WeaponTrailDuration,
-        /// Technique feedback uses the shared bright blade palette.
-        highlighted: bool,
     },
     /// Presentation owns the color and lifetime; this cannot change actor opacity.
     ActorFlash {
@@ -525,6 +539,8 @@ pub enum Cue {
     ActorPulse {
         actor: ActorId,
         color: [u8; 3],
+        /// Contacts arrive after the target's body has been published for this update.
+        deferred: bool,
     },
     /// Presentation owns camera displacement and controller pulse lifetimes.
     Shake {
@@ -847,6 +863,8 @@ pub struct BattleFrame {
     pub item_cooldown: u16,
     pub hourglass_remaining: u16,
     pub scanned_enemies: ActorSet,
+    /// A selected technique changes the material of every ribbon its owner is drawing.
+    pub highlighted_weapon_trails: ActorSet,
     pub update: u64,
     pub targets: Vec<Option<ActorId>>,
     pub target_selector: Option<ActorId>,
@@ -1045,6 +1063,7 @@ pub struct Battle {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) random_inputs: Option<crate::random_inputs::Inputs>,
     pub(crate) unison_gauge: i16,
+    pub(crate) highlighted_weapon_trails: ActorSet,
     pub(crate) unison: crate::unison::State,
     pub(crate) summon_entry: crate::summon_entry::State,
     pub(crate) enemy_presentation: crate::enemy_presentation::State,
@@ -1351,6 +1370,7 @@ impl Battle {
             defer_projectile_anchors: false,
             update: 0,
             unison_gauge: prepared.resources.unison_gauge,
+            highlighted_weapon_trails: ActorSet::default(),
             unison: Default::default(),
             summon_entry: Default::default(),
             enemy_presentation: Default::default(),
@@ -2026,9 +2046,7 @@ impl Battle {
         }
         // The introduction preserves the prepared formation.
         if resolve_contacts {
-            if !self.unison.staged() {
-                self.push_bodies(&body_positions, &body_steps, &body_placements);
-            }
+            self.push_bodies(&body_positions, &body_steps, &body_placements);
             // Attachment callbacks below already choose their pose's drawing position.
             if let Some(models) = &mut self.models {
                 models.finish_draw_movement(&self.actors);
@@ -2343,15 +2361,19 @@ impl Battle {
                 || (self.actors[index].available() && self.unison.holds_opening_combo(actor))
             {
                 let owner = &mut self.actors[index];
+                owner.reaction.advance_contact_feedback();
                 if owner.hit_stop != 0 {
                     owner.hit_stop -= 1;
-                } else {
+                } else if !self.unison.combined()
+                    || !matches!(self.runtime[index].task(), ActorTask::None)
+                {
                     owner
                         .movement
                         .integrate_along(&mut owner.position, owner.reaction.direction);
                     owner.movement.brake(owner.position[1], Activity::Hurt);
                 }
-                *body_step = self.actors[index].movement.forward_step;
+                // An idle combined target keeps its last stride for body separation.
+                *body_step = owner.movement.forward_step;
                 self.constrain_actor(index, Some(before));
                 continue;
             }
@@ -2845,6 +2867,16 @@ impl Battle {
                 return Ok(SequenceStep::Continue);
             }
             sequence.learning = false;
+        } else if !sequence.unison
+            && matches!(
+                sequence.execution,
+                Execution::Attack(crate::attack::AttackRun::Starting)
+            )
+        {
+            // A linked attack is selected one update before it plays its opening pose.
+            let cost = self.action_quote(sequence.actor, sequence.action);
+            let owner = &mut self.actors[index];
+            owner.tp = u32::from(owner.tp).saturating_sub(cost) as u16;
         }
         let landing_combo_visit = sequence.in_normal_landing_window();
         if let Execution::Recovering { remaining } = &mut sequence.execution {
@@ -2978,6 +3010,7 @@ impl Battle {
             item_cooldown: self.items.cooldown,
             hourglass_remaining: self.hourglass_remaining(),
             scanned_enemies: self.items.revealed,
+            highlighted_weapon_trails: self.highlighted_weapon_trails,
             update: self.update,
             targets: (0..self.actors.len())
                 .map(|index| {
@@ -3234,6 +3267,7 @@ impl Battle {
         self.clear_matching_technique_command(request.actor, request.action);
         self.actors[request.actor.index()].proficiency = 0;
         if arte {
+            self.select_weapon_trail_palette(request.actor, action);
             self.snapshot_technique_proficiency(request.actor, action);
         }
         let index = request.actor.index();
@@ -3250,6 +3284,18 @@ impl Battle {
         Ok(duration)
     }
 
+    pub(crate) fn select_weapon_trail_palette(&mut self, actor: ActorId, action: crate::ActionKey) {
+        if let Some(technique) = self.prepared.technique(actor, action) {
+            if technique.capabilities.spell || technique.capabilities.family.is_some() {
+                self.highlighted_weapon_trails.insert(actor);
+            } else {
+                self.highlighted_weapon_trails.remove(actor);
+            }
+        } else if self.prepared.actions[action].normal.is_some() {
+            self.highlighted_weapon_trails.remove(actor);
+        }
+    }
+
     /// Commit an action immediately after its admission check.
     pub(crate) fn start_admitted_action(
         &mut self,
@@ -3259,7 +3305,7 @@ impl Battle {
         let (mut action, variation) = self.elemental_action(request.actor, request.action, cues);
         let selected = action;
         let mut learning = false;
-        let debit = if matches!(
+        if matches!(
             &self.prepared.actions[action].execution,
             crate::ActionExecution::Attack(_)
         ) {
@@ -3275,30 +3321,26 @@ impl Battle {
             if let Some(learned) = acquired {
                 action = learned;
                 learning = true;
-                0
             } else {
-                self.action_quote(request.actor, action)
+                ensure!(
+                    self.action_quote(request.actor, action)
+                        <= u32::from(self.actors[request.actor.index()].tp),
+                    "admitted action exceeds available TP"
+                );
             }
-        } else {
-            0
-        };
-        // Commit payment before any action commands execute.
-        ensure!(
-            debit <= u32::from(self.actors[request.actor.index()].tp),
-            "admitted action exceeds available TP"
-        );
+        }
         let (id, mut sequence) = self.allocate_sequence(action, request.actor, request.target)?;
         if action == selected
             && let Some(definition) = variation
         {
             sequence.definition = definition;
         }
+        self.select_weapon_trail_palette(request.actor, action);
         sequence.learning = learning;
         if learning {
             self.request_timed_hold(crate::casting::LEARNING_HOLD_TICKS, None);
         }
         let index = request.actor.index();
-        self.actors[index].tp -= debit as u16;
         {
             self.set_task(index, ActorTask::None);
             let actor = &mut self.actors[index];
