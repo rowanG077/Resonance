@@ -348,10 +348,10 @@ impl State {
                 "battle event actor changed resource"
             );
             let pose = &mut frame.actors[actor.id.index()];
-            let lift = source.visual_position()[2] - source.position[2];
-            pose.position = source.position;
-            pose.position[1] += lift;
-            pose.heading = source.appearance.fixed_heading.unwrap_or(source.heading);
+            pose.position = resonance_events::battle_event::actor_position(source);
+            pose.heading = resonance_events::battle_event::battle_heading(
+                source.appearance.fixed_heading.unwrap_or(source.heading),
+            );
             let scale = source.model_scale();
             ensure!(
                 scale[0] == scale[1] && scale[1] == scale[2],

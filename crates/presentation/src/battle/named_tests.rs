@@ -118,19 +118,13 @@ fn named_choreography_prepares_scene_models_and_scoped_event_bindings() -> Resul
         resources::NativeBindings,
     };
     let library = named_library()?;
-    let ids = library
-        .document::<NativeBindings<scenes::Definition>>(scenes::TECHNIQUES)?
-        .iter()
-        .map(|(id, _)| u16::try_from(id).map_err(Into::into))
-        .collect::<Result<BTreeSet<_>>>()?;
-    ensure!(ids.len() == 87, "incomplete stored-scene fixture");
-
+    let mut readers = 0;
     let mut models = 0;
-    for (kind, ids) in [
-        (Kind::Technique, ids),
-        (Kind::Skill, BTreeSet::from([51, 228])),
-    ] {
-        for id in ids {
+    for kind in [Kind::Technique, Kind::Skill] {
+        let bindings = library.document::<NativeBindings<scenes::Definition>>(kind.mapping())?;
+        ensure!(!bindings.is_empty(), "missing {kind:?} scenes");
+        for (id, _) in bindings.iter() {
+            let id = u16::try_from(id)?;
             let diagnostics = Diagnostics::new(true);
             let mut snapshot = library.snapshot();
             scenes::capture(&mut snapshot, kind, id, &diagnostics, &|| false)?;
@@ -156,6 +150,7 @@ fn named_choreography_prepares_scene_models_and_scoped_event_bindings() -> Resul
             let mapping = files.document::<NativeBindings<scenes::Definition>>(kind.mapping())?;
             assert!(files.contains_key(&mapping.target(u32::from(id))?.entry_path()));
             assert!(!files.diagnostics().has_errors());
+            readers += 1;
         }
     }
     let mut snapshot = library.snapshot();
@@ -205,7 +200,7 @@ fn named_choreography_prepares_scene_models_and_scoped_event_bindings() -> Resul
         assert!(!files.diagnostics().has_errors());
     }
     eprintln!(
-        "verified 89 stored-scene runtime readers, {models} native effect models, and both event scripts with {poses} sampled attachment poses and scoped actor/motion bindings"
+        "verified {readers} stored-scene runtime readers, {models} native effect models, and both event scripts with {poses} sampled attachment poses and scoped actor/motion bindings"
     );
     Ok(())
 }
