@@ -425,6 +425,9 @@ mod tests {
                 .collect(),
         )?;
         assert_eq!(table.normal_attacks[1][2].chain_retry_at, Some(71));
+        assert_eq!(table.normal_attacks[1][5].chain_at, Some(4));
+        assert_eq!(table.normal_attacks[1][6].chain_at, None);
+        assert_eq!(table.normal_attacks[4][6].chain_at, None);
         assert_eq!(table.normal_attacks[1][0].combo_input_until, None);
         assert_eq!(table.normal_attacks[2][0].combo_input_until, Some(29));
         assert_eq!(table.normal_attacks[4][0].combo_input_until, Some(33));
