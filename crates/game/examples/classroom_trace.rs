@@ -1,21 +1,27 @@
 //! Device-free development probe of the original classroom event entry.
 use anyhow::Result;
-use std::{fs, path::Path};
+use std::{path::Path, sync::Arc};
 fn main() -> Result<()> {
     let root = Path::new("local/cooked");
     let library = resonance_content::library::Library::open(root, &[])?;
     let mut snapshot = library.snapshot();
-    let (_, field) =
-        resonance_content::field::document::capture_scene(&mut snapshot, 340, || false)?;
-    let files = resonance_content::prepared::Files::from_snapshot(
+    let key = library.native_key::<resonance_content::field::document::Definition>(340)?;
+    let (definition, field) =
+        resonance_content::field::document::capture_scene(&mut snapshot, &key, || false)?;
+    resonance_content::preparation::gameplay(
+        &mut snapshot,
+        &resonance_content::diagnostics::Diagnostics::new(true),
+        &|| false,
+    )?;
+    let files = Arc::new(resonance_content::prepared::Files::from_snapshot(
         snapshot,
         || false,
         resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
+    )?);
+    let program = resonance_content::scenario::program(&files, &field.script)?;
     let messages = files.json_or_default(field.messages.as_deref())?;
     if let Some(pc) = std::env::args().nth(1).filter(|a| !a.starts_with("--")) {
         let start = u32::from_str_radix(pc.trim_start_matches("0x"), 16)?;
-        let program = symphonia_script::Program::decode(&fs::read(root.join(&field.script))?)?;
         for pc in start..start + 200 {
             if let Some((op, _)) = program.instruction(pc) {
                 println!("{pc:04x} {op:?}");
@@ -23,8 +29,27 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    let mut events =
-        resonance_game::field::start(&fs::read(root.join(&field.script))?, messages, &field)?;
+    let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
+    let mut events = resonance_game::field::FieldSession::enter_prepared(
+        &resonance_game::field::PreparedProgram::new((*program).clone()),
+        messages,
+        &field,
+        resonance_game::field::FieldEntry {
+            persistent: resonance_events::PersistentState {
+                party: Some(resonance_events::party::Party::new(
+                    &data,
+                    Default::default(),
+                )?),
+                ..Default::default()
+            },
+            data: Some(data),
+            menu_files: files,
+            available_fields: library.catalogue()?.clone(),
+            available_movies: definition.movies,
+            ..Default::default()
+        },
+    )?
+    .events;
     let automatic = std::env::args().any(|a| a == "--auto");
     let interaction = std::env::args().any(|a| a == "--interact");
     let mut interacted = false;
@@ -36,7 +61,7 @@ fn main() -> Result<()> {
                 events.tick(),
                 events.world.actors.len(),
                 events.world.dialogue.len(),
-                events.world.movie.as_ref().map(|m| m.resource),
+                events.world.movie.as_ref().map(|m| &m.key),
                 events.world.input_enabled
             );
         }
@@ -44,7 +69,7 @@ fn main() -> Result<()> {
             if let Some(movie) = &events.world.movie
                 && movie.operation.is_pending()
             {
-                println!("probe completes movie {} without playback", movie.resource);
+                println!("probe completes movie {} without playback", movie.key);
                 movie.operation.complete(None).map_err(anyhow::Error::msg)?;
             }
             for dialogue in events.world.dialogue.values() {
@@ -86,7 +111,7 @@ fn main() -> Result<()> {
                 );
                 for (id, actor) in &events.world.actors {
                     println!(
-                        "actor {id}: position={:?} heading={} resource={:#x}",
+                        "actor {id}: position={:?} heading={} resource={:?}",
                         actor.position, actor.heading, actor.resource
                     );
                 }

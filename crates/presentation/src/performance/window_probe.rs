@@ -192,7 +192,6 @@ fn run(
             mods: std::env::var_os("RESONANCE_BENCH_MODS")
                 .map(|mods| std::env::split_paths(&mods).collect())
                 .unwrap_or_default(),
-            script_root: None,
             saves: crate::saves::SaveOptions {
                 load: encounter
                     .as_ref()
@@ -347,7 +346,12 @@ fn run(
             }
         });
     }
+    let library = resonance_content::library::Library::open(root, &[])?;
+    let entry_field = library.native_key::<resonance_content::field::document::Definition>(
+        symphonia_constants::FieldId::NewGameSettings.into(),
+    )?;
     app.insert_resource(Probe {
+        entry_field,
         started: Instant::now(),
         field: None,
         size: resolution,
@@ -443,6 +447,7 @@ fn capture_title_shots(
 
 #[derive(Resource)]
 struct Probe {
+    entry_field: resonance_content::field::document::Key,
     started: Instant,
     field: Option<Instant>,
     size: crate::Resolution,
@@ -603,7 +608,7 @@ fn drive(
     }
     let field = session.field();
     let tick = field.events.tick();
-    if session.map_id() == 5 {
+    if session.field_key() == Some(&probe.entry_field) {
         if tick >= 360
             && let Some(choice) = field.events.world.choices.get(&1)
         {
