@@ -2573,7 +2573,17 @@ impl Battle {
         let action = self.runtime[index].task.action();
         let entering_ground_arte = player_ground_approach
             && action.is_some_and(|(_, sequence)| sequence.definition.normal.is_none());
+        let linked_normal = self.runtime[index].combo.normal_links > 0
+            && action.is_some_and(|(_, sequence)| {
+                matches!(
+                    sequence.normal,
+                    Some(crate::control::NormalState::Attack(_))
+                )
+            });
         let entering_attack = action.is_some_and(|(_, sequence)| {
+            if linked_normal {
+                return sequence.age == 0;
+            }
             sequence.started_at == self.update
                 && !self.enemy_physical_arte(actor, sequence.action)
                 && !(self.actors[index].side == Side::Party && self.actors[index].airborne())
@@ -2582,8 +2592,8 @@ impl Battle {
                     crate::ActionExecution::Attack(_)
                 )
         });
-        // Ordinary admission binds before movement; airborne party input keeps its flight visit.
-        if entering_attack && !player_ground_approach {
+        // The linked opening holds translation and retains the last signed step for body push.
+        if entering_attack && !linked_normal && !player_ground_approach {
             self.actors[index].movement.forward_step = 0.;
         }
         let mut movement_handled = task_movement

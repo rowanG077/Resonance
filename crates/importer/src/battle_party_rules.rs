@@ -407,6 +407,17 @@ mod tests {
                 (50, 70, 8, 50),
             ]
         );
+        let finisher_contacts =
+            table.normal_attacks[0][4]
+                .events
+                .iter()
+                .filter_map(|(at, event)| match event {
+                    resonance_content::battle_normal::Event::Contact(contact) => {
+                        Some((*at, contact.duration))
+                    }
+                    _ => None,
+                });
+        assert!(finisher_contacts.eq([(14, 7), (22, 7)]));
         for normal in &table.normal_attacks[4] {
             use resonance_content::battle_normal::Event;
             let hide_ticks = normal.events.iter().filter_map(|(at, event)| match event {

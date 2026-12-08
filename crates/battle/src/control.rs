@@ -1947,7 +1947,7 @@ pub(crate) fn snap_heading(actor: &mut crate::Actor, direction: [f32; 3]) {
 
 /// Advance rendered heading toward desired facing without changing movement direction.
 pub(crate) fn face(actor: &mut crate::Actor, direction: [f32; 3], step: f32) -> bool {
-    face_toward(actor, direction, step, false, None)
+    face_toward(actor, direction, step, false, None, None)
 }
 
 /// Ground movement and its selected normal share the turn already in progress.
@@ -1958,7 +1958,23 @@ pub(crate) fn face_ground(
     locomotion: bool,
 ) -> bool {
     let origin = actor.movement.ground_turn_origin.unwrap_or(actor.heading);
-    face_toward(actor, direction, step, locomotion, Some(origin))
+    face_toward(actor, direction, step, locomotion, Some(origin), None)
+}
+
+pub(crate) fn face_selected_normal(
+    actor: &mut crate::Actor,
+    direction: [f32; 3],
+    step: f32,
+) -> bool {
+    if actor.control != Control::SemiAuto {
+        return face_ground(actor, direction, step, false);
+    }
+    // A selected normal can start one update earlier or later when its target
+    // lies on the final turn step. Use the measured ground attack bearing.
+    const DEGREES_PER_RADIAN: f32 = 57.295_79;
+    let goal = direction[0].atan2(direction[2]) * DEGREES_PER_RADIAN;
+    let origin = actor.movement.ground_turn_origin.unwrap_or(actor.heading);
+    face_toward(actor, direction, step, false, Some(origin), Some(goal))
 }
 
 fn face_toward(
@@ -1967,6 +1983,7 @@ fn face_toward(
     step: f32,
     running: bool,
     ground_origin: Option<f32>,
+    goal: Option<f32>,
 ) -> bool {
     if direction[0].hypot(direction[2]) <= f32::EPSILON {
         return true;
@@ -1975,7 +1992,7 @@ fn face_toward(
     if step != 0. && (actor.movement.turning_disabled || !actor.movement.hover_ready()) {
         return false;
     }
-    let wanted = direction[0].atan2(direction[2]).to_degrees();
+    let wanted = goal.unwrap_or_else(|| direction[0].atan2(direction[2]).to_degrees());
     let (heading, ready) = turn_heading(actor.heading, wanted, step, running, ground_origin);
     actor.movement.ground_turn_origin = ground_origin.filter(|_| !ready);
     actor.heading = heading;

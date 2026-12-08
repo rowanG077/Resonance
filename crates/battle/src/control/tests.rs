@@ -428,9 +428,9 @@ fn automatic_chain_requires_contact_then_initializes_once() -> Result<()> {
     Ok(())
 }
 
-fn colette_approach(control: Control) -> Battle {
+fn colette_approach(control: Control, normal: NormalAttack, target_x: f32) -> Battle {
     let mut prepared = prepared(control);
-    prepared.actors[1].position[0] = 600.;
+    prepared.actors[1].position[0] = target_x;
     prepared.actors[2].position[0] = 1000.;
 
     let setup = &mut prepared.resources.actor_setup[0];
@@ -447,6 +447,7 @@ fn colette_approach(control: Control) -> Battle {
         ],
         ..companion_policy(2)
     });
+    let action = setup.control.as_ref().unwrap().normals[normal as usize].action;
     prepared.resources.actor_setup[0].decision = Some(crate::DecisionDefinition {
         idle_ticks: 0,
         idle_variation: 0,
@@ -457,7 +458,7 @@ fn colette_approach(control: Control) -> Battle {
             crate::ActionRequest {
                 actor: ActorId(0),
                 target: ActorId(1),
-                action: crate::ActionKey(0),
+                action,
             },
             ActorId(1),
             crate::ApproachParameters {
@@ -474,13 +475,13 @@ fn colette_approach(control: Control) -> Battle {
 }
 
 #[test]
-fn auto_adapts_to_target_height_while_semi_auto_preserves_the_selected_attack() -> Result<()> {
+fn running_normals_adapt_to_target_height_in_auto_and_semi_auto() -> Result<()> {
     for (initial, mode) in [
         (Control::Auto, Control::Auto),
         (Control::SemiAuto, Control::SemiAuto),
         (Control::SemiAuto, Control::Auto),
     ] {
-        let mut battle = colette_approach(initial);
+        let mut battle = colette_approach(initial, NormalAttack::Neutral, 600.);
         battle.step(BattleInput::default())?;
         battle.set_control_mode(ActorId(0), mode)?;
         battle.actors[1].position[1] = 120.;
@@ -488,21 +489,13 @@ fn auto_adapts_to_target_height_while_semi_auto_preserves_the_selected_attack() 
         battle.step(BattleInput::default())?;
         assert_eq!(
             battle.approach_normal(ActorId(0)),
-            Some(if mode == Control::Auto {
-                NormalAttack::Rising
-            } else {
-                NormalAttack::Neutral
-            })
+            Some(NormalAttack::Rising)
         );
         battle.actors[1].position[1] = 0.;
         battle.step(BattleInput::default())?;
         assert_eq!(
             battle.approach_normal(ActorId(0)),
-            Some(if mode == Control::Auto {
-                NormalAttack::Thrust
-            } else {
-                NormalAttack::Neutral
-            })
+            Some(NormalAttack::Thrust)
         );
         // After the target lands to one side, all three pursuits turn gradually.
         let owner = &battle.actors[0];
@@ -517,8 +510,64 @@ fn auto_adapts_to_target_height_while_semi_auto_preserves_the_selected_attack() 
 }
 
 #[test]
+fn selected_semi_auto_normals_reach_oblique_targets_on_the_correct_turn() {
+    for (direction_x, start, updates) in [(0.9858558, -9.64804, 6), (-0.9858558, -170.35196, 5)] {
+        let mut battle = battle(Control::SemiAuto);
+        let owner = &mut battle.actors[0];
+        let direction = [direction_x, 0., 0.1675955];
+        owner.heading = start;
+        for update in 1..=updates {
+            assert_eq!(
+                face_selected_normal(owner, direction, 18.),
+                update == updates
+            );
+        }
+        assert!(face_selected_normal(owner, direction, 18.));
+        assert_eq!(owner.facing_direction, direction);
+    }
+
+    let mut battle = battle(Control::SemiAuto);
+    let owner = &mut battle.actors[0];
+    for (heading, direction) in [(0., [0., 0., 1.]), (90., [1., 0., 0.])] {
+        owner.heading = heading;
+        assert!(face_selected_normal(owner, direction, 18.));
+        assert_eq!(owner.facing_direction, direction);
+        crate::tests::assert_close(owner.heading, heading, 0.00003);
+    }
+}
+
+#[test]
+fn running_semi_auto_finishes_its_turn_when_the_new_normal_reaches() -> Result<()> {
+    let owner = ActorId(0);
+    let mut battle = colette_approach(Control::SemiAuto, NormalAttack::Rising, 300.);
+    battle.actors[0].heading = 0.;
+    battle.step(BattleInput::default())?;
+    let heading = battle.actors[0].heading;
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.approach_normal(owner), Some(NormalAttack::Thrust));
+    crate::tests::assert_close(battle.actors[0].heading, heading + 45., 0.001);
+    Ok(())
+}
+
+#[test]
+fn semi_auto_keeps_a_rising_attack_selected_in_range() -> Result<()> {
+    let owner = ActorId(0);
+    let mut battle = colette_approach(Control::SemiAuto, NormalAttack::Rising, 100.);
+    let action = battle.prepared.actor_setup[0]
+        .control
+        .as_ref()
+        .unwrap()
+        .normals[NormalAttack::Rising as usize]
+        .action;
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.approach_normal(owner), Some(NormalAttack::Rising));
+    wait_for_action(&mut battle, action)?;
+    Ok(())
+}
+
+#[test]
 fn manual_mode_excludes_moving_normal_reevaluation() -> Result<()> {
-    let mut battle = colette_approach(Control::SemiAuto);
+    let mut battle = colette_approach(Control::SemiAuto, NormalAttack::Neutral, 600.);
     battle.step(BattleInput::default())?;
     // Preserve an already-moving request across an ordinary control-mode change.
     battle.actors[0].control = Control::Manual;
