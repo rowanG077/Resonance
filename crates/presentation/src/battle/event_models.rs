@@ -144,7 +144,7 @@ impl State {
                         resonance_events::effect::NEUTRAL_TINT,
                         u8::MAX,
                     ],
-                    fade_on_defeat: false,
+                    defeat_appearance: resonance_battle::DefeatAppearance::Retain,
                     resource,
                     skeleton: source.skeleton.clone(),
                     body_spheres: vec![],
