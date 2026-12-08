@@ -199,6 +199,19 @@ fn recorded_music_volume_curve_survives_battle_entry_song_changes_and_return() -
         control.levels([level, 0, 0])?;
         let mut frames = source.decoder();
         frames.command(AudioCommand::Music(MusicCommand::Play(7)))?;
+        // A newly selected track fades up the configured controller curve.
+        for _ in 0..BLOCK_FRAMES * 10 {
+            frames.frame()?;
+        }
+        let midpoint = f32::from(level) * (BLOCK_FRAMES * 10) as f32 / RATE.div_ceil(10) as f32;
+        let low = midpoint as usize;
+        let expected = 0.5
+            * std::f32::consts::FRAC_1_SQRT_2
+            * (gains[low] + (gains[low + 1] - gains[low]) * midpoint.fract());
+        assert!((frames.frame()?.unwrap()[0] - expected).abs() < 1e-6);
+        for _ in 1..BLOCK_FRAMES {
+            frames.frame()?;
+        }
         for phase in 0..4 {
             match phase {
                 1 => frames.apply_battle_command(Command::Begin(
@@ -235,6 +248,30 @@ fn recorded_music_volume_curve_survives_battle_entry_song_changes_and_return() -
         }
         control.check()?;
     }
+    let (source, mut control) = mixer.session();
+    let mut frames = source.decoder();
+    control.send(AudioCommand::Music(MusicCommand::Play(7)))?;
+    for (level, request, expected) in [
+        (80, Some(100), 80),
+        (80, Some(35), 35),
+        (127, None, 35),
+        (40, Some(60), 40),
+        (127, None, 60),
+        (0, None, 0),
+    ] {
+        control.levels([level, 0, 0])?;
+        if let Some(volume) = request {
+            control.send(AudioCommand::MusicVolume {
+                volume,
+                duration_ticks: 0,
+            })?;
+        }
+        let expected = 0.5 * std::f32::consts::FRAC_1_SQRT_2 * gains[expected];
+        for _ in 0..BLOCK_FRAMES {
+            assert_eq!(frames.frame()?.unwrap(), [expected; 2]);
+        }
+    }
+    control.check()?;
     Ok(())
 }
 
