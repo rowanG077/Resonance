@@ -170,7 +170,7 @@ pub enum AttackEvent {
     },
     Trail {
         slot: WeaponSlot,
-        duration: u16,
+        duration: crate::WeaponTrailDuration,
     },
     Voice {
         sound: Sound,
@@ -720,7 +720,8 @@ fn advance_contact(
             cues.push(Cue::WeaponTrail {
                 actor,
                 slot,
-                duration: 1,
+                // The countdown consumes one tick before this contact's draw visit.
+                duration: crate::WeaponTrailDuration::AtLeast(2),
                 highlighted: highlighted_trail,
             });
         }
