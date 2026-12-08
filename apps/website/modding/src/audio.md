@@ -292,6 +292,8 @@ In `audio/mix.jsonc`, `field_reverbs` and `battle_reverbs` select named
 presets from `reverbs` for `auxiliary_a` and `auxiliary_b`. The same
 file sets `voice_gains` and `music_gains`. Each curve needs 128 values
 starting at 0 and ending at 1. Consecutive values may stay equal or rise.
+Field and battle music fades follow `music_gains` up to the player's Music
+setting. Setting Music to zero mutes the recording.
 Steam supplies a separate `battle_voice_gains` curve. Omit it to use
 `voice_gains` everywhere.
 

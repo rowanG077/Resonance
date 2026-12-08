@@ -1213,8 +1213,9 @@ impl Frames {
                     (u64::from(duration_ticks) * u64::from(RATE) * UPDATE_RATE_DENOMINATOR)
                         .div_ceil(UPDATE_RATE_NUMERATOR);
                 if let Some(music) = &mut self.music {
+                    let current = music.fade.with_ceiling(self.levels[0]);
                     music.fade =
-                        Fade::from_frames(music.fade.value(), f32::from(volume) / 127., duration)?;
+                        Fade::from_frames(current.value(), f32::from(volume) / 127., duration)?;
                 }
             }
             AudioCommand::Sound {
@@ -1497,7 +1498,7 @@ impl Frames {
         let voice_level = self.assets.voice_gains[usize::from(levels[2])];
         for sound in &mut self.sounds {
             sound.controls.mono = !self.stereo;
-            sound.prepare_shared(|| block_gains(master, None).map(|v| v * effects_level))?;
+            sound.prepare_shared(|| block_gains(master).map(|v| v * effects_level))?;
         }
         if let Some(FieldVoice {
             source: VoiceSource::Synthesized(player),
@@ -1505,7 +1506,7 @@ impl Frames {
         }) = &mut self.voice
         {
             player.controls.mono = !self.stereo;
-            player.prepare_shared(|| block_gains(master, None).map(|v| v * voice_level))?;
+            player.prepare_shared(|| block_gains(master).map(|v| v * voice_level))?;
         }
         if let Some(battle) = &mut self.battle {
             battle.prepare_shared()?;
@@ -1524,17 +1525,14 @@ impl Frames {
         {
             // Interpolate between points on the recording's gain curve. A scene
             // leaves the user level and the track's own transition untouched.
-            let mut gains = block_gains(master, Some(music.fade));
-            let full = music.player.gain(levels[0]);
+            let mut gains = music.player.gains(master, music.fade, levels[0]);
             if let Some((level, fade)) = self.battle.as_ref().and_then(|b| b.scene_music(levels[0]))
             {
-                let reduced = music.player.gain(level);
+                let reduced = music.player.gains(master, music.fade, level);
                 for (quantum, gain) in gains.iter_mut().enumerate() {
                     let mix = fade.value_at((quantum * CONTROL_FRAMES) as u64);
-                    *gain *= full + (reduced - full) * mix;
+                    *gain += (reduced[quantum] - *gain) * mix;
                 }
-            } else {
-                gains = gains.map(|v| v * full);
             }
             music
                 .player
@@ -1694,11 +1692,8 @@ impl Frames {
 }
 
 /// Preview the control updates in the next transport block.
-fn block_gains(master: Fade, music: Option<Fade>) -> [f32; CONTROLS_PER_BLOCK] {
-    std::array::from_fn(|quantum| {
-        let frames = quantum as u64 * CONTROL_FRAMES as u64;
-        master.value_at(frames) * music.as_ref().map_or(1., |fade| fade.value_at(frames))
-    })
+fn block_gains(fade: Fade) -> [f32; CONTROLS_PER_BLOCK] {
+    std::array::from_fn(|quantum| fade.value_at((quantum * CONTROL_FRAMES) as u64))
 }
 impl Iterator for Frames {
     type Item = f32;
@@ -3888,7 +3883,6 @@ pub(super) mod tests {
 
     #[test]
     fn score_block_gains_preview_elapsed_time_without_advancing_the_fade() {
-        let master = Fade::new(1., 1., 0).unwrap();
         let duration_ms = 10;
         let duration_frames = (duration_ms * u64::from(RATE)).div_ceil(1000);
         let mut fade = Fade::new(1., 0., duration_ms).unwrap();
@@ -3898,7 +3892,7 @@ pub(super) mod tests {
             let elapsed = elapsed_frames + quantum as u64 * CONTROL_FRAMES as u64;
             (1. - elapsed as f64 / duration_frames as f64) as f32
         });
-        assert_eq!(block_gains(master, Some(fade)), expected);
+        assert_eq!(block_gains(fade), expected);
         assert_eq!(
             fade.value(),
             expected[0],
@@ -3907,7 +3901,7 @@ pub(super) mod tests {
         fade.advance(duration_frames - elapsed_frames - 1);
         assert!(fade.value() > 0.);
         fade.advance(1);
-        assert_eq!(block_gains(master, Some(fade)), [0.; CONTROLS_PER_BLOCK]);
+        assert_eq!(block_gains(fade), [0.; CONTROLS_PER_BLOCK]);
     }
 
     #[test]
