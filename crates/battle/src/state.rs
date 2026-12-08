@@ -125,6 +125,8 @@ pub struct Actor {
     /// Profile scale for effects emitted on this actor, independent of body scale.
     pub effect_scale: f32,
     pub secondary_wind: crate::SecondaryWind,
+    /// Slots hidden only while this actor is performing a normal attack.
+    pub hidden_normal_weapons: BTreeSet<Option<WeaponSlot>>,
     pub body: crate::Body,
     pub movement: crate::Movement,
     pub reaction: crate::Reaction,
@@ -163,6 +165,7 @@ impl Actor {
             control_slot: crate::ControllerPort::One,
             stored_spell: None,
             attack_power: 100,
+            hidden_normal_weapons: BTreeSet::new(),
             proficiency: 0,
             position: [0.; 3],
             heading: 0.,
@@ -1438,6 +1441,17 @@ impl Battle {
     /// Publish pending feedback once, after all host mutations.
     pub fn publish(&mut self, mut cues: Vec<Cue>) -> BattleFrame {
         cues.append(&mut self.pending_cues);
+        // Keep the masks through recovery and across a linked normal's selection.
+        for (actor, runtime) in self.actors.iter_mut().zip(&self.runtime) {
+            if !actor.hidden_normal_weapons.is_empty()
+                && runtime
+                    .task()
+                    .action()
+                    .is_none_or(|(_, action)| action.definition.normal.is_none())
+            {
+                actor.hidden_normal_weapons.clear();
+            }
+        }
         let mut frame = self.frame(cues, None);
         frame.model_requests = std::mem::take(&mut self.model_requests);
         frame
@@ -1610,6 +1624,9 @@ impl Battle {
             "invalid battle event return"
         );
         let mut cues = Vec::new();
+        if let Some(models) = &mut self.models {
+            models.clear_draw_movement();
+        }
         for (index, &position) in formation.iter().enumerate() {
             let id = ActorId(index as u8);
             self.interrupt_actor(id, &mut cues);
@@ -1879,7 +1896,9 @@ impl Battle {
         let mut body_steps = vec![0.; self.actors.len()];
         if let Some(models) = &mut self.models {
             models.prepare_approach_geometry(&self.actors)?;
+            models.begin_draw_movement(&self.actors, self.update + 1);
         }
+        self.sample_weapon_return_hands();
         self.defer_projectile_anchors = true;
         let actor_result = self.advance_actors(
             &input.controllers,
@@ -1962,13 +1981,25 @@ impl Battle {
             }
         }
         // The introduction preserves the prepared formation.
-        if resolve_contacts && !self.unison.staged() {
-            self.push_bodies(&body_positions, &body_steps, &body_placements);
+        if resolve_contacts {
+            if !self.unison.staged() {
+                self.push_bodies(&body_positions, &body_steps, &body_placements);
+            }
+            // Attachment callbacks below already choose their pose's drawing position.
+            if let Some(models) = &mut self.models {
+                models.finish_draw_movement(&self.actors);
+            }
         }
         self.attach_defense_arms(defense_arm_positions);
         self.follow_hosted_participants(hosted_positions);
         for index in 0..self.actors.len() {
-            self.advance_weapon_flights(ActorId(index as u8), &mut contacts, cues)?;
+            // The hand uses the current pose at its placement before movement.
+            self.advance_weapon_flights(
+                ActorId(index as u8),
+                body_placements.get(index).copied().flatten(),
+                &mut contacts,
+                cues,
+            )?;
         }
 
         let ids: Vec<_> = self.projectiles.keys().rev().copied().collect();
@@ -2918,14 +2949,8 @@ impl Battle {
             model_requests: Vec::new(),
             weapon_flights: self
                 .weapon_flights
-                .iter()
-                .filter(|(_, flight)| !flight.caught)
-                .map(|(&(owner, slot), flight)| crate::WeaponFlightFrame {
-                    owner,
-                    slot,
-                    position: flight.position,
-                    direction: flight.direction,
-                })
+                .values()
+                .filter_map(|flight| flight.shown)
                 .collect(),
             actions: self
                 .sequences()

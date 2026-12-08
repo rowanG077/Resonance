@@ -71,6 +71,7 @@ fn thrown_weapon_uses_current_equipment_and_retains_existing_projectiles() -> Re
     )?;
     let mut frame = frame();
     frame.weapons.push(crate::WeaponFrame {
+        normal_draw_override: None,
         attachment: None,
         owner: ActorId(0),
         slot: Some(crate::WeaponSlot(0)),

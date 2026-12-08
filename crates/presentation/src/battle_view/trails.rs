@@ -738,6 +738,7 @@ mod tests {
             ready: false,
         };
         frame.weapons.push(WeaponFrame {
+            normal_draw_override: None,
             attachment: None,
             texture: None,
             owner: actor,

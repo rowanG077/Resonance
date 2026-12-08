@@ -293,6 +293,7 @@ pub(crate) fn model_definition(
             })
             .collect(),
         secondary_motion: vec![],
+        pose_attractions: Default::default(),
         reactions: Default::default(),
         idle_motions: [None; 2],
         idle_expression: [0; 4],

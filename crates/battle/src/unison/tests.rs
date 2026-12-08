@@ -1051,14 +1051,25 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
         let mut battle = fixture(combination);
         let mut model = crate::tests::model_definition(1, [(0, 100.), (1, 3.)]);
         model.idle_motions = [Some(0); 2];
+        model.body_spheres.push(crate::BodySphere {
+            bone: 0,
+            radius: 2.,
+        });
         let model = Arc::new(model);
-        let mut models = crate::Models::new(
+        let models = crate::tests::models(
             battle.actors(),
-            vec![Some(model.clone()), Some(model), None],
-            Default::default(),
-            resonance_content::diagnostics::Diagnostics::new(true),
+            [Some(model.clone()), Some(model.clone()), Some(model)],
         )
         .unwrap();
+        crate::tests::attack_mut(Arc::make_mut(&mut battle.prepared.actions.entries[0]))
+            .events
+            .push((
+                4,
+                AttackEvent::Move {
+                    forward: Some(3.),
+                    vertical: None,
+                },
+            ));
         battle
             .prepare_shortcut(ActorId(1), crate::ShortcutSlot::Neutral, None)
             .unwrap()
@@ -1087,6 +1098,7 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
         battle.actors[2].reaction.contributor_hits[0] = 3;
         contact(&mut battle, action);
         advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+        battle.set_models(models);
         battle.actors[1].reaction.protection.item();
         battle.actors[2].reaction.protection.recover();
         let positions: Vec<_> = battle.actors.iter().map(|actor| actor.position).collect();
@@ -1110,11 +1122,34 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
         let mut defeated = 0;
         let mut combined_phases = [false; 2];
         let mut charge_frames = [0.; 2];
+        let mut placed = battle.snapshot();
+        let clock = placed.clock;
+        battle.advance_models(&mut placed, clock, true).unwrap();
+        for model in &placed.models[..2] {
+            let position = placed.actors[model.actor.index()].position;
+            assert_ne!(position, positions[model.actor.index()]);
+            assert_eq!(model.world[3][..3], position);
+        }
+        let mut moving = [false; 2];
         let mut combo = (4, 31);
         for _ in 0..160 {
+            let previous = battle.actors[0].position;
             let mut frame = battle.step(Default::default()).unwrap();
             let clock = frame.clock;
-            models.advance(&mut frame, clock, true).unwrap();
+            battle.advance_models(&mut frame, clock, true).unwrap();
+            let phase = frame.unison.as_ref().map(|run| run.phase);
+            let current = frame.actors[0].position;
+            let shown = &frame.models[0].world[3][..3];
+            if matches!(phase, Some(UnisonPhase::Executing | UnisonPhase::Combined))
+                && current != previous
+            {
+                moving[usize::from(phase == Some(UnisonPhase::Combined))] = true;
+                for (coordinate, expected) in shown.iter().zip(previous) {
+                    crate::tests::assert_close(*coordinate, expected, 0.001);
+                }
+            } else if matches!(phase, Some(UnisonPhase::CombinationPose) | None) {
+                assert_eq!(shown, current);
+            }
             if battle.actors[2].available() {
                 let reaction = &battle.actors[2].reaction;
                 assert!(reaction.combo_hits >= combo.0);
@@ -1126,7 +1161,7 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
                 combined_phases[1] |= unison.phase == UnisonPhase::Combined;
                 if unison.phase == UnisonPhase::CombinationPose {
                     assert_eq!(unison.hidden, [ActorId(2)]);
-                    for model in &frame.models {
+                    for model in &frame.models[..2] {
                         assert_eq!(model.clip, 1, "charge pose reverted during the light scene");
                         assert!(model.frame >= charge_frames[model.actor.index()]);
                         charge_frames[model.actor.index()] = model.frame;
@@ -1164,6 +1199,7 @@ fn selected_artes_defer_defeat_then_restore_the_ordinary_battle() {
         assert_eq!(battle.ledger.maximum_combo_damage, combo.1 as u32);
         assert_eq!(battle.actors[2].reaction.combo_hits, 0);
         assert_eq!(combined_phases, [combination; 2]);
+        assert_eq!(moving, [true, combination]);
         assert_eq!(charge_frames, [if combination { 3. } else { 0. }; 2]);
         assert_eq!(
             battle.ledger.kills,

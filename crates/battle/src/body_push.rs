@@ -354,12 +354,13 @@ mod tests {
             .advance_models(&mut frame, crate::BattleClock::Running, true)
             .unwrap();
         assert_eq!(frame.models[0].frame, 1.);
-        assert_eq!(frame.models[0].world[3][0], 1.);
+        // Contacts use the corrected root. The displayed pose uses the root before movement.
+        assert_eq!(frame.models[0].world[3][0], 0.);
         let chain_root = resonance_content::animation::transform_point(
             frame.models[0].world,
             resonance_content::animation::transform_point(frame.models[0].bones[1], [0.; 3]),
         );
-        assert!((chain_root[0] - 15.).abs() < 0.0001);
+        assert!((chain_root[0] - 14.).abs() < 0.0001);
     }
 
     #[test]

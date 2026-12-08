@@ -985,9 +985,10 @@ The example joint names must be replaced with names from the model's GLB.
 The last joint is the terminal guide. A single gravity or damping value applies
 to every joint; an array supplies one value per joint in the same order. Damping
 is signed velocity feedback, so a negative value reverses the previous motion.
-`attraction` defaults to zero. In fields and model previews, a clip selecting this
-chain uses `pose_attraction` instead, which defaults to 0.2. It can be lower or
-higher than normal attraction. Battle dynamics use `attraction` throughout.
+`attraction` defaults to zero. In fields, model previews and battle actor bodies,
+a clip selects chains by name. Each selected chain uses the displayed model’s
+`pose_attraction`, which defaults to 0.2 and can be lower or higher than
+ordinary attraction. Battle equipment uses `attraction`.
 `preserve_rotation`, `lock_rotation_x` and `lock_rotation_y` default to false.
 An optional `collision_plane` names its GLB `anchor` and `normal`, with `offset`
 defaulting to zero and `strength` to one. Chain order is explicit and preserved.

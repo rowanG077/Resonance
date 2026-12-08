@@ -233,6 +233,14 @@ impl BonePose {
         }
     }
 
+    pub fn has_track(self) -> bool {
+        self.authored.is_some()
+    }
+
+    pub fn with_value(self, value: LocalPose) -> Self {
+        Self { value, ..self }
+    }
+
     pub fn value(self) -> LocalPose {
         self.value
     }
