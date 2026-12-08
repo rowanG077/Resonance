@@ -1715,14 +1715,16 @@ fn prepare(
                     .zip(&mut part.spec.materials)
                 {
                     // Translucent light panels must not occlude later scenery.
-                    // Cutout foliage keeps depth writes between overlapping leaves.
+                    // Solid meshes keep depth between faces even if vertex opacity
+                    // varies by one 4-bit alpha step, as on Flanoir’s statues.
                     if material.blend && material.vertex_color {
                         material.depth_write &= !primitives.iter().any(|primitive| {
                             let mesh = meshes.get(primitive).expect("resolved field primitive");
                             matches!(
                                 mesh.attribute(Mesh::ATTRIBUTE_COLOR),
                                 Some(bevy::mesh::VertexAttributeValues::Float32x4(colors))
-                                    if colors.iter().any(|color| color[3] < 1.)
+                                    if colors.iter().any(|color| color[3] < 14. / 15.)
+                                        || colors.iter().all(|color| color[3] < 1.)
                             )
                         });
                     }
