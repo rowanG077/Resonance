@@ -486,6 +486,18 @@ mod tests {
             )
         };
         let restored = prepare(json.clone())?;
+        for (catalogue, character, ages) in [(1, 1, &[4][..]), (41, 2, &[3, 3][..])] {
+            let attack = restored.martial_attack(catalogue, character)?;
+            let trails: Vec<_> = attack
+                .events
+                .iter()
+                .filter_map(|(at, event)| {
+                    matches!(event, resonance_content::battle_normal::Event::Trail { .. })
+                        .then_some(*at)
+                })
+                .collect();
+            assert_eq!(trails, ages, "opening ribbons for technique {catalogue}");
+        }
         let lloyd = restored.records[PartyCharacterId::Lloyd.index()]
             .voices
             .as_ref()

@@ -50,13 +50,21 @@ impl Models {
         Ok(())
     }
 
+    /// A combined Unison attack shows its initial placement before the body spacing adjustment.
+    pub(crate) fn set_next_draw_origin(&mut self, actor: ActorId, position: [f32; 3]) {
+        if let Some(model) = &mut self.models[actor.index()] {
+            model.next_draw_origin = Some(position);
+        }
+    }
+
     /// Draw the actor at its starting position and contact shake for this movement update.
     pub(crate) fn begin_draw_movement(&mut self, actors: &[Actor], update: u64) {
         self.draw_update = Some(update);
         for (slot, actor) in self.models.iter_mut().zip(actors) {
             if let Some(model) = slot {
                 let shake = actor.reaction.hit_shake_offset();
-                let origin = std::array::from_fn(|axis| actor.position[axis] + shake[axis]);
+                let start = model.next_draw_origin.take().unwrap_or(actor.position);
+                let origin = std::array::from_fn(|axis| start[axis] + shake[axis]);
                 model.draw_movement = Some((origin, actor.position));
                 for weapon in &mut model.weapons {
                     weapon.normal_draw_hidden = actor
@@ -81,6 +89,7 @@ impl Models {
         self.draw_update = None;
         for model in self.models.iter_mut().flatten() {
             model.draw_movement = None;
+            model.next_draw_origin = None;
         }
     }
 
@@ -1201,6 +1210,7 @@ pub(crate) struct Model {
     preserve_pose_update: Option<u64>,
     world_override: Option<Matrix>,
     draw_movement: Option<([f32; 3], [f32; 3])>,
+    next_draw_origin: Option<[f32; 3]>,
     released_hurt: Option<[Option<u16>; 2]>,
     idle_pose_delay: Option<u8>,
     /// The last composed body palette and the local values it came from. An
@@ -1337,6 +1347,7 @@ impl Model {
             preserve_pose_update: None,
             world_override: None,
             draw_movement: None,
+            next_draw_origin: None,
             palette: None,
             released_hurt: None,
             idle_pose_delay: Some(0),
@@ -2360,6 +2371,10 @@ impl ModelSampler {
 }
 
 fn world(actor: &Actor) -> Matrix {
+    world_at(actor, actor.position)
+}
+
+pub(crate) fn world_at(actor: &Actor, position: [f32; 3]) -> Matrix {
     let (sin, cos) = actor.heading.to_radians().sin_cos();
     let scale = actor.body.scale;
     // Model Z-up -> battle Y-up, then actor yaw and placement.
@@ -2367,7 +2382,7 @@ fn world(actor: &Actor) -> Matrix {
         [cos * scale, 0., -sin * scale, 0.],
         [-sin * scale, 0., -cos * scale, 0.],
         [0., scale, 0., 0.],
-        [actor.position[0], actor.position[1], actor.position[2], 1.],
+        [position[0], position[1], position[2], 1.],
     ]
 }
 

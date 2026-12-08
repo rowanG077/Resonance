@@ -1017,7 +1017,8 @@ mod tests {
                 rule.reaction,
                 hit,
                 [0.; 3],
-                false
+                false,
+                crate::damage::ContactMode::Ordinary
             )
             .is_none()
         );

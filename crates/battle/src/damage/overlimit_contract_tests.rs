@@ -94,7 +94,8 @@ fn active_contact_suppresses_automatic_guard_stagger_reaction_and_stun() {
             rule.reaction,
             hit,
             [0., 0., -1.],
-            false
+            false,
+            crate::damage::ContactMode::Ordinary
         )
         .is_none()
     );
@@ -155,7 +156,16 @@ fn large_absorption_heals_to_capacity_without_reaction_or_stun() {
     assert!(hit.suppresses_reaction());
     let before = target.reaction.clone();
     assert!(
-        crate::reaction::respond(&owner, &mut target, rule.reaction, hit, [0.; 3], false).is_none()
+        crate::reaction::respond(
+            &owner,
+            &mut target,
+            rule.reaction,
+            hit,
+            [0.; 3],
+            false,
+            crate::damage::ContactMode::Ordinary
+        )
+        .is_none()
     );
     assert_eq!(target.reaction, before);
 

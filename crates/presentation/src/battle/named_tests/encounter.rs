@@ -526,12 +526,11 @@ fn normal_attacks_activate_the_authored_weapon_ribbon() -> Result<()> {
                 actor,
                 slot,
                 duration,
-                highlighted,
             } = *cue
             {
                 assert_eq!(actor, owner);
                 assert!(
-                    !highlighted,
+                    !frame.highlighted_weapon_trails.contains(actor),
                     "normal attacks keep their weapon's ordinary palette"
                 );
                 assert!(

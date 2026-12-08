@@ -692,7 +692,13 @@ impl Models {
                 *offset = draw_offset;
             }
             let result = (|| {
+                // A staged Unison target keeps its last hit pose until another hit or release.
+                let held_target = actor.activity == Activity::Idle
+                    && frame.unison.as_ref().is_some_and(|scene| {
+                        !scene.selected.is_empty() && scene.target == Some(model.shown.actor)
+                    });
                 let settle = settle
+                    && !held_target
                     && (actor.activity != Activity::Recovering
                         || frame
                             .actions

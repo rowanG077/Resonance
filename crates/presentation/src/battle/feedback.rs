@@ -127,6 +127,15 @@ impl Feedback {
                         });
                     }
                 }
+                Cue::TechniqueLinked { actor, action } => {
+                    if let Some(&ring) = self.resources.admission_rings.get(&action) {
+                        let owner = &frame.actors[actor.index()];
+                        cues.push(Cue::DeferredEffect(EffectRequest {
+                            origin: owner.effect_center,
+                            ..attached_effect(actor, owner, ring)
+                        }));
+                    }
+                }
                 Cue::TechniqueAcquired { actor, spell, .. } => {
                     let owner = &frame.actors[actor.index()];
                     if let Some(appearance) = self.resources.acquisition {
@@ -354,15 +363,6 @@ impl Feedback {
                             }),
                     );
                 }
-                Cue::Started {
-                    actor,
-                    definition: Some(action),
-                    ..
-                } => {
-                    if let Some(&color) = self.resources.admission_flashes.get(&action) {
-                        cues.push(Cue::ActorPulse { actor, color });
-                    }
-                }
                 Cue::Recovered {
                     actor,
                     nominal: 1..,
@@ -529,11 +529,13 @@ impl Feedback {
                 Cue::Paralyzed { actor } => cues.push(Cue::ActorPulse {
                     actor,
                     color: [192, 192, 160],
+                    deferred: false,
                 }),
                 Cue::Breakfall { actor } => {
                     cues.push(Cue::ActorPulse {
                         actor,
                         color: [192; 3],
+                        deferred: false,
                     });
                     if let Some(Some(feedback)) = self.resources.breakfalls.get(actor.index()) {
                         let owner = &frame.actors[actor.index()];
@@ -846,6 +848,7 @@ impl Feedback {
                     cues.push(Cue::ActorPulse {
                         actor,
                         color: tint.color,
+                        deferred: true,
                     });
                 }
             }
@@ -939,7 +942,12 @@ impl Feedback {
 
     /// Called once with the completed simulation snapshot, never while drawing.
     pub fn advance(&mut self, frame: &mut BattleFrame, paused: bool, actor_ticks: &[u16]) {
-        self.appearance.advance(frame, paused, actor_ticks);
+        self.appearance.advance(
+            frame,
+            paused,
+            actor_ticks,
+            &self.resources.admission_flashes,
+        );
         if frame.recognized_result.is_some() || frame.outcome.is_some() {
             self.shake = None;
             self.motors.fill(0);
@@ -1324,6 +1332,66 @@ mod tests {
             action: resonance_battle::ActionKey(0),
         }))?;
         Ok((battle, admitted))
+    }
+
+    #[test]
+    fn only_linked_advanced_and_arcane_artes_request_a_deferred_ring() -> anyhow::Result<()> {
+        use resonance_battle::{ActionKey, EffectAppearance, EffectFollow};
+
+        let (_, mut frame) = contact_battle()?;
+        let (action, actor, _) = frame.actions[0];
+        let basic = ActionKey(0);
+        let advanced = ActionKey(1);
+        let arcane = ActionKey(2);
+        let ring = |member| EffectAppearance {
+            resource: ResourceId(1),
+            member,
+        };
+        let mut feedback = Feedback::new(
+            Resources {
+                admission_rings: [(advanced, ring(21)), (arcane, ring(22))].into(),
+                ..Default::default()
+            },
+            1,
+        );
+        let owner = &mut frame.actors[actor.index()];
+        let center = owner.effect_center;
+        // The link samples the center before the outgoing attack takes its last step.
+        owner.position[0] += 1.5;
+        for (technique, linked, member) in [
+            (advanced, false, None),
+            (basic, true, None),
+            (advanced, true, Some(21)),
+            (arcane, true, Some(22)),
+        ] {
+            frame.cues = vec![Cue::Started {
+                definition: Some(technique),
+                action,
+                actor,
+            }];
+            if linked {
+                frame.cues.push(Cue::TechniqueLinked {
+                    actor,
+                    action: technique,
+                });
+            }
+            let gameplay_cues = frame.cues.len();
+            feedback.resolve(&mut frame, |_| {});
+            let expected = member.map(|member| {
+                Cue::DeferredEffect(EffectRequest {
+                    owner: actor,
+                    target: actor,
+                    appearance: ring(member),
+                    origin: center,
+                    heading: frame.actors[actor.index()].heading,
+                    follow: Some(EffectFollow::Center(actor)),
+                    scale: frame.actors[actor.index()].effect_scale,
+                    tint: Default::default(),
+                })
+            });
+            assert_eq!(&frame.cues[gameplay_cues..], expected.as_slice());
+        }
+        Ok(())
     }
 
     fn contact_audio() -> resonance_game::battle::contact_audio::ContactAudio {
@@ -1716,10 +1784,6 @@ mod tests {
             }
         }
 
-        feedback
-            .resources
-            .admission_flashes
-            .insert(resonance_battle::ActionKey(0), [10, 20, 30]);
         feedback.resources.recovery_tint = Some([40, 112, 40]);
         for kind in [
             resonance_battle::RecoveryKind::Hp,
@@ -1793,10 +1857,6 @@ mod tests {
             .collect();
         assert_eq!(notices, [(ids[0], "Self Cure"), (ids[0], "Angel's Tear")]);
         feedback.resolve(&mut frame, |_| {});
-        assert!(frame.cues.contains(&Cue::ActorPulse {
-            actor: ids[0],
-            color: [10, 20, 30]
-        }));
         assert!(frame.cues.contains(&Cue::ActorFlash {
             actor: ids[0],
             color: [40, 112, 40]

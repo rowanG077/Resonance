@@ -343,7 +343,6 @@ fn released_weapon_survives_interruption_stops_and_owner_death_without_artwork()
                 actor: ActorId(0),
                 slot: WeaponSlot(0),
                 duration: crate::WeaponTrailDuration::RefreshAfterCountdown(30),
-                highlighted: false,
             }
         )));
     }

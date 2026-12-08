@@ -586,17 +586,14 @@ impl Trails {
                 actor,
                 slot,
                 duration,
-                highlighted,
             } = *cue
                 && let Some(weapon) = weapon(actor, slot)
             {
                 let trail = self.history.entry((actor, slot)).or_insert_with(|| Trail {
                     resource: weapon.resource,
-                    highlighted,
                     ..Default::default()
                 });
                 trail.remaining = apply_duration(duration, trail.remaining, counts_down(actor));
-                trail.highlighted = highlighted;
             }
         }
         // A visible flight can outlive a hit that cleared its ribbon, including on launch.
@@ -620,6 +617,7 @@ impl Trails {
             }
         }
         for (&(actor, slot), trail) in &mut self.history {
+            trail.highlighted = frame.highlighted_weapon_trails.contains(actor);
             let Some(weapon) = weapon(actor, slot).filter(|weapon| weapon.visible) else {
                 trail.remaining = 0;
                 trail.drained_head = None;
@@ -923,7 +921,6 @@ mod tests {
             actor,
             slot: WeaponSlot(0),
             duration,
-            highlighted: false,
         };
         let key = (actor, WeaponSlot(0));
         let request = cue(AtLeast(20));
@@ -999,17 +996,16 @@ mod tests {
         }
         trails.advance(&frame, true)?;
         assert_eq!(before, vertices(&trails)?);
-        frame.cues = vec![Cue::WeaponTrail {
-            actor,
-            slot: WeaponSlot(0),
-            duration: AtLeast(20),
-            highlighted: true,
-        }];
+        // Selecting an arte recolors an existing swing before another ribbon request.
+        frame.highlighted_weapon_trails.insert(actor);
         trails.advance(&frame, true)?;
         assert!(trails.history[&key].highlighted);
         assert_eq!(vertices(&trails)?[0].color[..3], [1.; 3]);
         assert_eq!(before[0].color[..3], [0.5, 0.25, 0.25]);
         assert_eq!(trails.history[&key].samples.len(), 3);
+        frame.highlighted_weapon_trails.remove(actor);
+        trails.advance(&frame, true)?;
+        assert_eq!(vertices(&trails)?, before);
         frame.cues.clear();
         // Finishing the swing must retain a visible arc across a held pose.
         for _ in 0..6 {

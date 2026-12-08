@@ -995,6 +995,7 @@ fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<(
 #[cfg(feature = "test-support")]
 #[ignore = "requires current cooked encounter assets; CPU only"]
 fn ghost_wolf_ability_plus_chains_lightning_tiger_into_sword_rain_alpha() -> Result<()> {
+    use resonance_battle::WeaponTrailDuration::{AtLeast, Set};
     use resonance_battle::{Activity, BattleInput, ButtonInput, ControlInput, Cue};
     let fixture = GhostWolfFixture::load(&[1], true)?;
     for initial_distance in [60., 80., 100.] {
@@ -1017,6 +1018,9 @@ fn ghost_wolf_ability_plus_chains_lightning_tiger_into_sword_rain_alpha() -> Res
         let initial_tp = battle.actors()[0].tp;
         let mut started = Vec::new();
         let mut hits = Vec::new();
+        let mut ghost_trails = Vec::new();
+        let mut alpha_trails = Vec::new();
+        // The last published age is the next action tick, even across hit-stop.
         let mut age = 0;
         let mut queued_stage = 0;
         for tick in 0..400 {
@@ -1048,6 +1052,18 @@ fn ghost_wolf_ability_plus_chains_lightning_tiger_into_sword_rain_alpha() -> Res
                         definition: Some(action),
                         ..
                     } if *actor == owner => started.push((tick, *action)),
+                    Cue::WeaponTrail {
+                        actor,
+                        slot,
+                        duration,
+                    } if *actor == owner => {
+                        let ribbon = (age, slot.0, *duration);
+                        match started.last().map(|(_, action)| *action) {
+                            Some(action) if action == ghost_wolf => ghost_trails.push(ribbon),
+                            Some(action) if action == alpha => alpha_trails.push(ribbon),
+                            _ => {}
+                        }
+                    }
                     Cue::Hit {
                         owner: source,
                         actor,
@@ -1083,6 +1099,20 @@ fn ghost_wolf_ability_plus_chains_lightning_tiger_into_sword_rain_alpha() -> Res
         assert_eq!(started[3].1, ghost_wolf);
         assert_eq!(started[4].1, lightning_tiger);
         assert_eq!(started[5].1, alpha);
+        assert_eq!(
+            ghost_trails,
+            [(13, 0, Set(14)), (28, 1, Set(10))],
+            "Ghost Wolf ribbons at distance {initial_distance}"
+        );
+        let mut expected: Vec<_> = (6..=48)
+            .step_by(6)
+            .map(|age| (age, 1, AtLeast(8)))
+            .collect();
+        expected.push((59, 1, AtLeast(48)));
+        assert_eq!(
+            alpha_trails, expected,
+            "Sword Rain: Alpha ribbons at distance {initial_distance}"
+        );
         assert_eq!(
             hits.iter().map(|(_, stage, _)| *stage).collect::<Vec<_>>(),
             [1, 2, 3, 4, 4, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6, 6]

@@ -529,12 +529,14 @@ impl Artwork {
                 .enumerate()
             {
                 let trail = numbers.map_or(current, |numbers| numbers.trails[row]);
-                let next_percent = time
+                let next_target = time
                     .next
                     .and_then(|next| next.frame.actors.get(id))
-                    .map_or(current, |a| [a.hp_percent(), a.tp_percent()][row]);
+                    .map_or(actor.gauge_trail_targets[row], |a| {
+                        a.gauge_trail_targets[row]
+                    });
                 // A refill is published on commit. Only the existing trailing edge decays.
-                let next_trail = (trail - 1).max(next_percent).min(trail);
+                let next_trail = (trail - 1).max(next_target).min(trail);
                 let trail_width = gauge_width(trail).lerp(gauge_width(next_trail), time.feedback);
                 let position = vital_position(slot, row);
                 bar(
