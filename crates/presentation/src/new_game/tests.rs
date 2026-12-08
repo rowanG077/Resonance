@@ -1131,6 +1131,9 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
         );
         let scenes = if id == 516 { vec![516, 517] } else { vec![id] };
         for expected in scenes {
+            if expected == 525 {
+                owner = crate::field_audio::tests::assert_cinematic_inherits_muted_music(owner)?;
+            }
             let scene = owner.overworld_mut().unwrap();
             assert_eq!(scene.session.cinematic.as_ref().unwrap().id, expected);
             assert!(scene.session.checkpoint().is_err());
