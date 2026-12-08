@@ -2697,7 +2697,9 @@ impl Battle {
             landed: true,
         } = &mut transition
         {
-            self.finish_normal_landing(sequence);
+            if self.land_normal(id, sequence, height, cues)? {
+                return Ok(false);
+            }
             *remaining += self.runtime[sequence.actor.index()]
                 .combo
                 .normal_recovery_ticks();

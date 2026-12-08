@@ -1654,21 +1654,35 @@ impl Battle {
         recovery
     }
 
-    pub(crate) fn finish_normal_landing(&mut self, sequence: &mut crate::action::Sequence) {
+    /// Returns true if the outgoing attack started its successor on the landing update.
+    pub(crate) fn land_normal(
+        &mut self,
+        id: ActionId,
+        sequence: &mut crate::action::Sequence,
+        height: f32,
+        cues: &mut Vec<Cue>,
+    ) -> Result<bool> {
         let index = sequence.actor.index();
-        // An eligible normal link consumes a combo slot and extends recovery
-        // even when landing interrupts it before the first swing pose.
         if matches!(
             self.actors[index].control,
             Control::Manual | Control::SemiAuto
-        ) && matches!(
-            self.runtime[index].combo.buffered,
-            Some(BufferedAction::Normal(_))
-        ) && self.ready_combo_window(sequence).is_some()
-        {
-            self.runtime[index].combo.normal_links += 1;
+        ) {
+            let buffered = self.runtime[index].combo.buffered;
+            match buffered {
+                // Landing interrupts the swing after it consumes a combo slot.
+                Some(BufferedAction::Normal(_)) if self.ready_combo_window(sequence).is_some() => {
+                    self.runtime[index].combo.normal_links += 1;
+                }
+                // Visit the technique at its airborne height. If its chain has
+                // yet to open, the buffer carries into the landing window.
+                Some(BufferedAction::Technique(_))
+                    if self.chain_normal(id, sequence, height, cues)? =>
+                {
+                    return Ok(true);
+                }
+                _ => {}
+            }
         }
-        let could_sample_before_landing = sequence.accepts_combo_input();
         sequence.normal = Some(NormalState::Landing);
         let ends_at = sequence.age + NORMAL_LANDING_TICKS;
         sequence.combo = Some(ComboWindow {
@@ -1678,15 +1692,11 @@ impl Battle {
             // Landing plays the final part of the move after the floor pose blends.
             closed_input_ticks: sequence.combo.map_or(0, |window| window.closed_input_ticks),
         });
-        // Movement crosses the floor after the attack's input visit. Capture that
-        // update's shortcut if the airborne window could not sample it.
-        if sequence.started_at != self.update && !could_sample_before_landing {
-            self.sample_action_combo(sequence);
-        }
-        let combo = &mut self.runtime[sequence.actor.index()].combo;
+        let combo = &mut self.runtime[index].combo;
         if matches!(combo.buffered, Some(BufferedAction::Normal(_))) {
             combo.buffered = None;
         }
+        Ok(false)
     }
 
     fn nearest_target(&self, actor: ActorId, avoid: Option<ActorId>) -> Option<ActorId> {
