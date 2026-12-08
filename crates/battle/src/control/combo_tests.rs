@@ -287,8 +287,14 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
         early.step(player_buttons(attack, technique, false, [0; 2]))?;
         assert!(early.runtime[0].combo.buffered.is_none());
     }
+    let entry = battle.actors[0].position;
+    battle.actors[0].movement.forward = 2.;
+    battle.actors[0].movement.forward_step = 3.;
     battle.step(BattleInput::default())?;
+    assert_eq!(battle.actors[0].position, entry);
+    assert_eq!(battle.actors[0].movement.forward_step, 3.);
     battle.step(player_buttons(false, true, false, [0; 2]))?;
+    crate::tests::assert_close(battle.actors[0].position[0], entry[0] + 2., 0.001);
     until_age(&mut battle, 15)?;
     battle.step(BattleInput::default())?;
     let first = actor_sequence(&battle).0;
@@ -717,6 +723,36 @@ fn buffered_normal_chain_starts_once_without_payment() -> Result<()> {
 }
 
 #[test]
+fn rising_normal_links_on_the_last_airborne_update() -> Result<()> {
+    let mut battle = shared_fixture(Control::Manual);
+    battle.step(player_buttons(true, false, false, [0, 80]))?;
+    wait_for_action(&mut battle, crate::ActionKey(NormalAttack::Rising as usize))?;
+    until_age(&mut battle, 15)?;
+    let owner = &mut battle.actors[0];
+    owner.position[1] = 37.;
+    owner.movement.vertical = -18.;
+    owner.movement.airborne_action = true;
+
+    battle.step(player_buttons(true, false, false, [0, -80]))?;
+    let (id, successor) = actor_sequence(&battle);
+    assert_eq!(
+        successor.normal,
+        Some(NormalState::Attack(NormalAttack::AerialThrust))
+    );
+    assert_eq!(successor.age, 0);
+    let entry = battle.actors[0].position;
+    assert_eq!(entry[1], 19.);
+
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.action_age(id), Some(1));
+    assert_eq!(battle.actors[0].position, entry);
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.activity(ActorId(0)), Activity::Recovering);
+    assert_eq!(battle.actors[0].position[1], 0.);
+    Ok(())
+}
+
+#[test]
 fn sky_combo_allows_airborne_normals_to_continue_rising() -> Result<()> {
     for (mode, enabled, contact_age, expect_chain) in [
         (Control::Manual, false, 14, false),
@@ -766,6 +802,8 @@ fn sky_combo_allows_airborne_normals_to_continue_rising() -> Result<()> {
         );
         if expect_chain {
             let height = battle.actors[0].position[1];
+            battle.step(BattleInput::default())?;
+            assert_eq!(battle.actors[0].position[1], height);
             battle.step(BattleInput::default())?;
             assert!(battle.actors[0].movement.vertical > 0.);
             assert!(battle.actors[0].position[1] > height);
