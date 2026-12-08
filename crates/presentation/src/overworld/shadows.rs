@@ -7,6 +7,7 @@ use bevy::{
 use symphonia_constants::WorldActorId;
 
 const LAYER: usize = 33;
+const TREASURE: Model = Model::Actor(WorldActorId::FieldPoint.raw());
 const RHEAIRD: Model = Model::Actor(WorldActorId::Rheaird.raw());
 const SHIP: Model = Model::Actor(WorldActorId::Ship.raw());
 const NOISHE: Model = Model::Actor(WorldActorId::Noishe.raw());
@@ -20,7 +21,10 @@ pub(super) fn is_anchor(model: Model, flight: Option<usize>) -> bool {
 
 pub(super) fn casts(instance: &Instance) -> bool {
     instance.enemy.is_some()
-        || matches!(instance.model, Model::Actor(1..=9 | 204..=212) | RHEAIRD | SHIP | NOISHE)
+        || matches!(
+            instance.model,
+            Model::Actor(1..=9 | 204..=212) | RHEAIRD | SHIP | NOISHE | TREASURE
+        )
 }
 
 pub(super) fn caster_layers() -> RenderLayers {
@@ -32,10 +36,16 @@ pub(super) fn update_range(
     instance: &Instance,
     layers: &mut Query<&mut RenderLayers>,
 ) {
-    let position = instance
-        .enemy
-        .and_then(|slot| scene.session.enemies.get(slot))
-        .map(|symbol| symbol.position);
+    let position = if instance.model == TREASURE {
+        instance
+            .landmark
+            .and_then(|id| scene.landmarks.get(&id).copied())
+    } else {
+        instance
+            .enemy
+            .and_then(|slot| scene.session.enemies.get(slot))
+            .map(|symbol| symbol.position)
+    };
     let Some(position) = position else { return };
     let target = if scene.session.travel.within_ground_shadow_range(position) {
         caster_layers()
