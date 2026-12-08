@@ -112,6 +112,11 @@ pub(crate) struct Combo {
 }
 
 impl Combo {
+    pub fn normal_recovery_ticks(&self) -> u32 {
+        const RECOVERY_PER_LINK: u32 = 4;
+        u32::from(self.normal_links) * RECOVERY_PER_LINK
+    }
+
     pub fn record(&mut self, action: crate::ActionKey, technique: Option<TechniqueCapabilities>) {
         if let Some(capabilities) = technique {
             if capabilities.family == Some(ArteFamily::Basic) && self.history.basic {

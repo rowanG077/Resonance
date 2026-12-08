@@ -16,7 +16,6 @@ pub use hammer::{HammerProjectile, HammerRing};
 pub use shot::{ProjectileScatter, ProjectileShot};
 
 const ATTACK_BRAKING: f32 = 0.4125;
-const RECOVERY_PER_LINK: u32 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AttackPose {
@@ -860,7 +859,7 @@ pub(crate) fn step(
         .technique(actor, sequence.action)
         .is_some_and(|row| row.capabilities.spell || row.capabilities.family.is_some());
     let combo_recovery = if sequence.normal.is_some() && !battle.actors[index].airborne() {
-        u32::from(battle.runtime[index].combo.normal_links) * RECOVERY_PER_LINK
+        battle.runtime[index].combo.normal_recovery_ticks()
     } else {
         0
     };

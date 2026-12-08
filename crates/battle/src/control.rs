@@ -1264,35 +1264,54 @@ impl Battle {
         }
     }
 
+    fn ready_combo_window(&self, sequence: &crate::action::Sequence) -> Option<ComboWindow> {
+        let owner = &self.actors[sequence.actor.index()];
+        if self.escape_ending_phase()
+            || owner.control == Control::Enemy
+            || owner.control_ex_state.counter_active && !owner.equipment.combo_traits.counter_combo
+            || sequence.started_at == self.update
+        {
+            return None;
+        }
+        let window = if owner.control == Control::Auto {
+            sequence.combo?
+        } else {
+            let window = sequence.player_combo_window()?;
+            // A missed first link holds the input until the second link opens.
+            if window
+                .retry_at
+                .is_some_and(|retry| window.opens_at < sequence.age && sequence.age < retry)
+            {
+                return None;
+            }
+            // The request and completion updates can link. Keep a press between them buffered.
+            if matches!(sequence.normal, Some(NormalState::Attack(_)))
+                && matches!(
+                    self.runtime[sequence.actor.index()].combo.buffered,
+                    Some(BufferedAction::Normal(_))
+                )
+                && sequence.pose_blend.as_ref().is_some_and(|blend| {
+                    blend.start > 0 && blend.start < sequence.age && sequence.age < blend.end
+                })
+            {
+                return None;
+            }
+            window
+        };
+        (sequence.age >= window.opens_at).then_some(window)
+    }
+
     pub(crate) fn chain_normal(
         &mut self,
         id: ActionId,
         sequence: &crate::action::Sequence,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        // Escape prevents the current action from chaining into another.
-        if self.escape_ending_phase() {
+        let Some(window) = self.ready_combo_window(sequence) else {
             return Ok(false);
-        }
+        };
         let actor = sequence.actor;
         let index = actor.index();
-        if self.actors[index].control_ex_state.counter_active
-            && !self.actors[index].equipment.combo_traits.counter_combo
-            || self.actors[index].control == Control::Enemy
-        {
-            return Ok(false);
-        }
-        let window = if self.actors[index].control == Control::Auto {
-            sequence.combo
-        } else {
-            sequence.player_combo_window()
-        };
-        let Some(window) = window else {
-            return Ok(false);
-        };
-        if sequence.started_at == self.update || sequence.age < window.opens_at {
-            return Ok(false);
-        }
         if self.actors[index].control == Control::Auto {
             // Landing advances its own clock after the pose blend. Ordinary
             // recovery holds the last attack age, so it cannot revisit a checkpoint.
@@ -1309,23 +1328,6 @@ impl Battle {
             {
                 return Ok(false);
             }
-        } else if window
-            .retry_at
-            .is_some_and(|retry| window.opens_at < sequence.age && sequence.age < retry)
-        {
-            // A missed first link holds the input until the second link opens.
-            return Ok(false);
-        } else if matches!(sequence.normal, Some(NormalState::Attack(_)))
-            && matches!(
-                self.runtime[index].combo.buffered,
-                Some(BufferedAction::Normal(_))
-            )
-            && sequence.pose_blend.as_ref().is_some_and(|blend| {
-                blend.start > 0 && blend.start < sequence.age && sequence.age < blend.end
-            })
-        {
-            // The request and completion updates can link. Keep a press between them buffered.
-            return Ok(false);
         }
         let Some(pending) = self.runtime[index].combo.buffered.take() else {
             return Ok(false);
@@ -1649,6 +1651,19 @@ impl Battle {
     }
 
     pub(crate) fn finish_normal_landing(&mut self, sequence: &mut crate::action::Sequence) {
+        let index = sequence.actor.index();
+        // An eligible normal link consumes a combo slot and extends recovery
+        // even when landing interrupts it before the first swing pose.
+        if matches!(
+            self.actors[index].control,
+            Control::Manual | Control::SemiAuto
+        ) && matches!(
+            self.runtime[index].combo.buffered,
+            Some(BufferedAction::Normal(_))
+        ) && self.ready_combo_window(sequence).is_some()
+        {
+            self.runtime[index].combo.normal_links += 1;
+        }
         let could_sample_before_landing = sequence.accepts_combo_input();
         sequence.normal = Some(NormalState::Landing);
         let ends_at = sequence.age + NORMAL_LANDING_TICKS;
