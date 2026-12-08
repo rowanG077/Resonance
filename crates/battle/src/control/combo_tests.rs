@@ -271,7 +271,7 @@ fn recovery_discards_player_combo_edges_until_a_fresh_attack_can_start() -> Resu
 }
 
 #[test]
-fn normal_combo_accepts_immediate_technique_input_and_chains_families() -> Result<()> {
+fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -> Result<()> {
     let mut battle = shared_fixture(Control::Manual);
     let selected = battle.step(player_buttons(true, false, false, [0; 2]))?;
     assert!(selected.actions.is_empty());
@@ -282,6 +282,12 @@ fn normal_combo_accepts_immediate_technique_input_and_chains_families() -> Resul
     battle.step(BattleInput::default())?;
     let normal = actor_sequence(&battle).0;
     assert_eq!(actor_sequence(&battle).1.age, 0);
+    for (attack, technique) in [(true, false), (false, true)] {
+        let mut early = battle.clone();
+        early.step(player_buttons(attack, technique, false, [0; 2]))?;
+        assert!(early.runtime[0].combo.buffered.is_none());
+    }
+    battle.step(BattleInput::default())?;
     battle.step(player_buttons(false, true, false, [0; 2]))?;
     until_age(&mut battle, 15)?;
     battle.step(BattleInput::default())?;

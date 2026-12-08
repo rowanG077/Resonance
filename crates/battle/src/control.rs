@@ -1211,6 +1211,16 @@ impl Battle {
         let owner = &self.actors[index];
         let input = control.combo_input;
         let combo = self.runtime[index].combo;
+        // The outgoing attack commits the link. Discard attack and arte edges
+        // on the update that actually starts the successor's pose.
+        if combo.normal_links != 0
+            && matches!(sequence.normal, Some(NormalState::Attack(_)))
+            && sequence.age == 0
+            && owner.hit_stop == 0
+            && (input.attack.pressed || input.technique.pressed || input.assigned_arte.is_some())
+        {
+            return;
+        }
         let buffered = if let Some(id) = input.assigned_arte {
             self.shortcut_action(actor, id)
                 .map(BufferedAction::Technique)
