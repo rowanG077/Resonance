@@ -144,6 +144,8 @@ fn effect_frame() -> BattleFrame {
                 effect_center: state.effect_origin(),
                 state,
                 activity: crate::Activity::Idle,
+                paralysis_recoil: false,
+                normal_landing_attack: false,
                 cast_releasing: false,
                 cast_target: None,
                 stun_remaining: 0,

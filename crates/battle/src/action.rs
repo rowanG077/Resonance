@@ -63,6 +63,14 @@ impl Sequence {
             Execution::Recovering { .. } | Execution::Finished | Execution::Cancelled
         )
     }
+    /// The landed normal still owns the attack phase through its final chain visit.
+    pub(crate) fn in_normal_landing_window(&self) -> bool {
+        self.normal == Some(crate::control::NormalState::Landing)
+            && self
+                .combo
+                .is_some_and(|window| self.age <= window.buffer_until)
+    }
+
     pub fn new(
         key: crate::ActionKey,
         action: &Arc<ActionDefinition>,

@@ -388,6 +388,117 @@ fn each_slot_hits_each_target_once_and_keeps_an_occupied_launch() -> Result<()> 
 }
 
 #[test]
+fn thrown_weapon_contacts_use_each_axis_of_the_authored_box() -> Result<()> {
+    for (offset, expected) in [
+        ([89., 70., 89.], true),
+        ([90.01, 70., 89.], false),
+        ([89., 90.01, 89.], false),
+        ([89., 70., 90.01], false),
+    ] {
+        let mut battle = battle(100, definition(0, 14, 0.));
+        let owner = ActorId(0);
+        battle.step(start())?;
+        let action = *battle.runtime[0].action_mut().unwrap().0;
+        battle.throw_weapon(owner, action, definition(0, 14, 0.));
+        let flight = &battle.weapon_flights[&(owner, WeaponSlot(0))];
+        let center = flight.position;
+        let mut contacts = crate::contact::Contacts::default();
+        contacts.weapon(owner, flight)?;
+        battle.actors[1].body.collider = Some(crate::Collider::sphere(50.));
+        battle.actors[1].position = std::array::from_fn(|i| center[i] + offset[i]);
+        let mut cues = Vec::new();
+        contacts.resolve(&mut battle, &mut cues, &[])?;
+        assert_eq!(
+            cues.iter().any(|cue| matches!(cue, crate::Cue::Hit { .. })),
+            expected,
+            "reception point offset {offset:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_chained_swing_only_hits_with_markers_still_carried() -> Result<()> {
+    let mut battle = battle(100, definition(0, 14, 0.));
+    let owner = ActorId(0);
+    let mut model = crate::tests::model_definition(7, [(0, 10.)]);
+    model.skeleton.bones[0].name = "at00_right".into();
+    let mut left = model.skeleton.bones[0].clone();
+    left.name = "at01_left".into();
+    left.parent = Some(0);
+    left.bind.translation = [100., 0., 0.];
+    model.skeleton.bones.push(left);
+    let anchors = model.contact_anchors(
+        &resonance_content::battle_action::ContactAttachments::Groups(vec![0, 1]),
+    )?;
+    battle.set_models(crate::tests::models(
+        battle.actors(),
+        [Some(Arc::new(model)), None],
+    )?);
+    let points = [
+        battle.models().unwrap().anchor(owner, anchors[0])?,
+        battle.models().unwrap().anchor(owner, anchors[1])?,
+    ];
+    let swing = crate::MeleeDefinition {
+        volume: crate::MeleeVolume::Attached {
+            anchors,
+            shape: crate::HitShape::Sphere,
+            radius: 2.,
+            half_height: 0.,
+        },
+        hit: crate::tests::hit(),
+        trail: None,
+    };
+    battle.actors[1].body.collider = Some(crate::Collider::sphere(2.));
+    battle.step(start())?;
+    let action = *battle.runtime[0].action_mut().unwrap().0;
+    battle.throw_weapon(owner, action, definition(0, 0, 0.));
+    // The carried left marker still hits. The right marker becomes eligible
+    // on the update after its catch, when the hand starts a carried swing.
+    for (phase, marker, advance, frozen, hits) in [
+        ("airborne hand", 0, false, false, false),
+        ("carried hand", 1, false, true, true),
+        ("returning hand", 0, true, false, false),
+        ("catch during the same swing", 0, true, true, false),
+        ("new swing after the catch", 0, false, false, true),
+    ] {
+        if advance {
+            battle.advance_weapon_flights(owner, None, &mut Default::default(), &mut vec![])?;
+        }
+        battle.actors[1].position = points[marker];
+        let mut contacts = crate::contact::Contacts::default();
+        let (_, sequence) = battle.runtime[0].action_mut().unwrap();
+        if !frozen {
+            sequence.melee = Some(crate::melee::Window {
+                definition: Arc::new(swing.clone()),
+                remaining: 5,
+                origins: vec![],
+                struck: vec![],
+            });
+        }
+        let window = sequence.melee.as_ref().unwrap();
+        if frozen {
+            assert_eq!(window.origins.len(), 1);
+        }
+        contacts.melee_at(
+            owner,
+            action,
+            &swing,
+            &window.struck,
+            frozen.then_some(&window.origins),
+        )?;
+        let mut cues = Vec::new();
+        contacts.resolve(&mut battle, &mut cues, &[])?;
+        assert_eq!(
+            cues.iter().any(|cue| matches!(cue, crate::Cue::Hit { .. })),
+            hits,
+            "{phase}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn finishing_a_battle_with_a_thrown_weapon_seals_the_outcome() -> Result<()> {
     let mut battle = battle(0, definition(0, 14, 0.));
     battle.step(start())?;

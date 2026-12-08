@@ -2065,6 +2065,8 @@ fn melee_uses_this_updates_pose_and_drawing_does_not_advance_it_twice() -> Resul
     let anchors = definition.contact_anchors(&ContactAttachments::Groups(vec![0, 0]))?;
     let direct = definition.contact_anchors(&ContactAttachments::BodyBone(1))?;
     assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].group, None);
+    assert!(anchors.iter().all(|anchor| anchor.group == Some(0)));
     assert_eq!(
         (direct[0].resource, direct[0].bone),
         (anchors[0].resource, anchors[0].bone)
@@ -2230,6 +2232,7 @@ fn bone_projectile_uses_current_pose_and_moves_on_its_authored_update() -> Resul
         models.anchor(
             ActorId(0),
             crate::MeleeAnchor {
+                group: None,
                 resource: ResourceId(7),
                 bone,
             },

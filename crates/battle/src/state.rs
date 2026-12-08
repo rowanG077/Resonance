@@ -100,6 +100,8 @@ pub struct Actor {
     pub control: crate::Control,
     /// Remaining actor updates that display the control mode above the portrait.
     pub control_label_ticks: u8,
+    /// The character's current story state keeps the HUD portrait neutral.
+    pub neutral_portrait: bool,
     /// Current formation/controller slot, independent of stable actor identity.
     pub control_slot: crate::ControllerPort,
     pub availability: crate::ActorAvailability,
@@ -145,6 +147,7 @@ impl Actor {
             resistance_known: false,
             control,
             control_label_ticks: 0,
+            neutral_portrait: false,
             hp: equipment.max_hp,
             tp: equipment.max_tp,
             equipment,
@@ -767,6 +770,10 @@ pub struct ActorFrame {
     /// Center sampled at the actor visit, before movement updates its root.
     pub effect_center: [f32; 3],
     pub activity: crate::Activity,
+    /// A command refused by paralysis is playing its recoil pose.
+    pub paralysis_recoil: bool,
+    /// The normal attack's landing phase is still drawing the attack portrait.
+    pub normal_landing_attack: bool,
     /// The paid spell release pose or its recovery, distinct from chanting.
     pub cast_releasing: bool,
     pub cast_target: Option<CastTarget>,
@@ -2482,6 +2489,7 @@ impl Battle {
         if self.advance_enemy_departure(actor, cues)? {
             return Ok(None);
         }
+        let player_ground_approach = self.player_ground_approach(index);
         let task_movement = match self.runtime[index].task {
             ActorTask::Approach(_) => self.update_approach(actor, cues)?,
             ActorTask::Returning(state) => self.update_recovery_return(actor, state, cues),
@@ -2562,20 +2570,20 @@ impl Battle {
             | ActorTask::EnteringGuard
             | ActorTask::Escaping => false,
         };
-        let entering_attack = self.runtime[index]
-            .task
-            .action()
-            .is_some_and(|(_, sequence)| {
-                sequence.started_at == self.update
-                    && !self.enemy_physical_arte(actor, sequence.action)
-                    && !(self.actors[index].side == Side::Party && self.actors[index].airborne())
-                    && matches!(
-                        sequence.definition.execution,
-                        crate::ActionExecution::Attack(_)
-                    )
-            });
+        let action = self.runtime[index].task.action();
+        let entering_ground_arte = player_ground_approach
+            && action.is_some_and(|(_, sequence)| sequence.definition.normal.is_none());
+        let entering_attack = action.is_some_and(|(_, sequence)| {
+            sequence.started_at == self.update
+                && !self.enemy_physical_arte(actor, sequence.action)
+                && !(self.actors[index].side == Side::Party && self.actors[index].airborne())
+                && matches!(
+                    sequence.definition.execution,
+                    crate::ActionExecution::Attack(_)
+                )
+        });
         // Ordinary admission binds before movement; airborne party input keeps its flight visit.
-        if entering_attack {
+        if entering_attack && !player_ground_approach {
             self.actors[index].movement.forward_step = 0.;
         }
         let mut movement_handled = task_movement
@@ -2605,6 +2613,7 @@ impl Battle {
         // Explicit traversal starts moving on its authored tick, including admission.
         // Other attacks retain their entry hold, and other movement gates still apply.
         movement_handled |= entering_attack
+            && !entering_ground_arte
             && self.runtime[index]
                 .task
                 .action()
@@ -2818,12 +2827,9 @@ impl Battle {
             }
             sequence.learning = false;
         }
+        let landing_combo_visit = sequence.in_normal_landing_window();
         if let Execution::Recovering { remaining } = &mut sequence.execution {
             let landing = sequence.normal == Some(crate::control::NormalState::Landing);
-            let landing_combo_visit = landing
-                && sequence
-                    .combo
-                    .is_some_and(|window| sequence.age <= window.buffer_until);
             if landing_combo_visit
                 && self
                     .models
@@ -2950,6 +2956,11 @@ impl Battle {
                     state: actor.clone(),
                     effect_center,
                     activity: runtime.task.activity(actor),
+                    paralysis_recoil: matches!(runtime.task, ActorTask::Paralysis { .. }),
+                    normal_landing_attack: runtime
+                        .task
+                        .action()
+                        .is_some_and(|(_, sequence)| sequence.in_normal_landing_window()),
                     cast_target: runtime.task.action().and_then(|(_, sequence)| {
                         match &sequence.execution {
                             Execution::Casting(crate::casting::CastingRun::Running(cast)) => {
@@ -3632,6 +3643,7 @@ impl Battle {
             models.anchor(
                 owner,
                 crate::MeleeAnchor {
+                    group: None,
                     resource: model.resource,
                     bone: u16::from(bone),
                 },

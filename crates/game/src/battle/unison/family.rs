@@ -341,6 +341,7 @@ fn decorate(
                 effect(
                     member,
                     AttackOrigin::Bone(resonance_battle::MeleeAnchor {
+                        group: None,
                         resource: actor.model.resource,
                         bone,
                     }),

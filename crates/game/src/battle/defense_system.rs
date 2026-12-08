@@ -46,6 +46,7 @@ pub fn definition(
         anchors.push(DefenseArm {
             actor,
             anchor: MeleeAnchor {
+                group: None,
                 resource: core_model.resource,
                 bone: u16::try_from(bones[0])?,
             },

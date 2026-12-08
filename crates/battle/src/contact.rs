@@ -27,7 +27,7 @@ pub(crate) struct Contact {
 }
 
 #[derive(Clone, Copy)]
-enum Origin {
+pub(crate) enum Origin {
     World([f32; 3]),
     /// Resolved from the owner after movement and body separation.
     Melee([f32; 3]),
@@ -51,8 +51,8 @@ impl Contacts {
             owner,
             origin: Origin::World(flight.position),
             radius: definition.radius,
-            height: 0.,
-            shape: HitShape::Sphere,
+            height: definition.radius,
+            shape: HitShape::Box,
             rule: definition.hit,
             clashes: false,
             struck: Vec::new(),
@@ -98,7 +98,7 @@ impl Contacts {
         action: ActionId,
         definition: &MeleeDefinition,
         struck: &[ActorId],
-        positions: Option<&[[f32; 3]]>,
+        frozen: Option<&[Origin]>,
     ) -> Result<()> {
         let (origins, radius, height, shape) = match &definition.volume {
             crate::MeleeVolume::Fixed {
@@ -130,19 +130,7 @@ impl Contacts {
                 *shape,
             ),
         };
-        let origins = if let Some(points) = positions {
-            points
-                .iter()
-                .enumerate()
-                .map(|(index, &point)| match origins.get(index) {
-                    Some(Origin::Bone(anchor)) => Origin::FrozenBone(point, *anchor),
-                    _ => Origin::World(point),
-                })
-                .collect()
-        } else {
-            origins
-        };
-        for origin in origins {
+        for &origin in frozen.unwrap_or(&origins) {
             self.push(Contact {
                 source: ContactSource::Melee { actor, action },
                 owner: actor,
@@ -182,6 +170,20 @@ impl Contacts {
         cues: &mut Vec<Cue>,
         placements: &[Option<resonance_content::animation::Matrix>],
     ) -> Result<()> {
+        // A hand's grouped swing is admitted before this update's catch. Store
+        // only eligible origins when the action holds this pose for a hit.
+        if !battle.weapon_flights.is_empty() {
+            self.0.retain(|contact| match contact.origin {
+                Origin::Bone(anchor) | Origin::FrozenBone(_, anchor) => {
+                    anchor.group.is_none_or(|group| {
+                        !battle
+                            .weapon_flights
+                            .contains_key(&(contact.owner, crate::WeaponSlot(group)))
+                    })
+                }
+                _ => true,
+            });
+        }
         for contact in &mut self.0 {
             if let ContactSource::Melee { actor, action } = contact.source
                 && !matches!(contact.origin, Origin::World(_) | Origin::FrozenBone(_, _))
@@ -190,16 +192,16 @@ impl Contacts {
                     battle,
                     placements.get(contact.owner.index()).copied().flatten(),
                 )?;
-                if let Some((id, sequence)) = battle.runtime[actor.index()].action_mut()
-                    && *id == action
-                    && let Some(window) = &mut sequence.melee
-                {
-                    window.positions.push(position);
-                }
                 contact.origin = match contact.origin {
                     Origin::Bone(anchor) => Origin::FrozenBone(position, anchor),
                     _ => Origin::World(position),
                 };
+                if let Some((id, sequence)) = battle.runtime[actor.index()].action_mut()
+                    && *id == action
+                    && let Some(window) = &mut sequence.melee
+                {
+                    window.origins.push(contact.origin);
+                }
             }
         }
         self.resolve_clashes(battle, cues)?;

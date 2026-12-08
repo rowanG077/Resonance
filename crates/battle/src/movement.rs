@@ -45,6 +45,8 @@ pub struct Movement {
     pub fixed_height: bool,
     /// Preserve facing; enemies also begin selected actions without approaching their target.
     pub turning_disabled: bool,
+    /// Heading at the start of an unfinished player ground turn.
+    pub(crate) ground_turn_origin: Option<f32>,
     pub hover_height: f32,
     pub hover: Hover,
     pub floor: Floor,
@@ -70,6 +72,8 @@ pub struct FixtureMotion {
     hover_settled: bool,
     hover_phase: u16,
     floor_armed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ground_turn_origin: Option<f32>,
 }
 
 #[cfg(feature = "test-support")]
@@ -90,6 +94,7 @@ impl FixtureMotion {
             hover_settled: motion.hover.settled,
             hover_phase: motion.hover.phase,
             floor_armed: motion.floor.armed,
+            ground_turn_origin: motion.ground_turn_origin,
         }
     }
 }
@@ -150,6 +155,7 @@ impl Battle {
         motion.target_direction = observed.target_direction;
         motion.forward = observed.forward;
         motion.forward_step = observed.forward_step;
+        motion.ground_turn_origin = observed.ground_turn_origin;
         motion.vertical = observed.vertical;
         motion.acceleration = observed.acceleration;
         motion.gravity = observed.gravity;
@@ -247,6 +253,7 @@ impl Movement {
             self.direction
                 .iter()
                 .chain(&self.target_direction)
+                .chain(&self.ground_turn_origin)
                 .chain([
                     &self.forward,
                     &self.vertical,

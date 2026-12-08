@@ -529,6 +529,7 @@ impl ModelDefinition {
                     "missing melee body bone {bone}"
                 );
                 return Ok(vec![crate::MeleeAnchor {
+                    group: None,
                     resource: self.resource,
                     bone: *bone,
                 }]);
@@ -573,6 +574,7 @@ impl ModelDefinition {
                         == Some(group)
                 {
                     anchors.push(crate::MeleeAnchor {
+                        group: Some(group),
                         resource,
                         bone: bone as u16,
                     });
