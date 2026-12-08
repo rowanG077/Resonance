@@ -2684,18 +2684,21 @@ impl Battle {
         &mut self,
         id: ActionId,
         sequence: &mut Sequence,
-        transition: ActionTransition,
+        mut transition: ActionTransition,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         if let ActionTransition::Recover {
             remaining,
             landed: true,
-        } = transition
+        } = &mut transition
         {
             self.finish_normal_landing(sequence);
+            *remaining += self.runtime[sequence.actor.index()]
+                .combo
+                .normal_recovery_ticks();
             if let Execution::Recovering { remaining: clock } = &mut sequence.execution {
                 // Recovery already began in midair. Only its landing clock changes.
-                *clock = remaining;
+                *clock = *remaining;
                 return Ok(true);
             }
         }
