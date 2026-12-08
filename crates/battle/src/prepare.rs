@@ -307,10 +307,8 @@ impl PreparedBattle {
                     setup
                         .techniques
                         .iter()
-                        .any(|command| command.capabilities.spell
-                            && command.capabilities.family == Some(crate::ArteFamily::Basic)
-                            && self.resources.casting(command.action).is_some()),
-                    "Aerial Spell has no prepared basic spell"
+                        .any(|command| self.resources.is_aerial_spell(command)),
+                    "Aerial Spell has no prepared offensive basic spell"
                 );
             }
         }
