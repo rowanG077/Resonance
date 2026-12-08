@@ -50,7 +50,6 @@ pub(super) fn app_with_target(
     let (mut app, _) = crate::build_app_with_display(
         crate::RunOptions {
             mods: Vec::new(),
-            script_root: None,
             assets: root.into(),
             reveal: saves.load.is_none(),
             saves,
