@@ -67,6 +67,8 @@ impl<Image: AsRef<str>> FlutterRecipe<Image> {
 pub struct FieldEffects<Image = String> {
     pub emote_texture: Image,
     pub status_texture: Image,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flashback_mask: Option<Image>,
     #[serde(with = "sprite::named")]
     pub sprites: BTreeMap<u16, SpriteRecipe<Image>>,
     #[serde(default)]
@@ -173,6 +175,7 @@ impl<Image: AsRef<str>> FieldEffects<Image> {
     pub fn references(&self) -> impl Iterator<Item = &str> {
         [self.emote_texture.as_ref(), self.status_texture.as_ref()]
             .into_iter()
+            .chain(self.flashback_mask.as_ref().map(AsRef::as_ref))
             .chain(
                 self.sprites
                     .values()
@@ -194,6 +197,9 @@ impl<Image: AsRef<str>> FieldEffects<Image> {
         );
         crate::validate_asset_path(self.emote_texture.as_ref())?;
         crate::validate_asset_path(self.status_texture.as_ref())?;
+        if let Some(path) = &self.flashback_mask {
+            crate::validate_asset_path(path.as_ref())?;
+        }
         for sprite in self
             .sprites
             .values()

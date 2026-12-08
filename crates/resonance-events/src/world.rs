@@ -866,7 +866,7 @@ pub struct GameWorld {
     pub camera: Option<CameraTrack>,
     pub fade: Option<Fade>,
     pub scene_dissolve: Option<SceneDissolve>,
-    /// Nonzero blends the preceding field tick's image into the displayed scene.
+    /// Nonzero applies the field's monochrome flashback treatment and border.
     pub frame_feedback: u8,
     pub next_transition_white: Option<bool>,
     pub overlays: BTreeMap<i32, Overlay>,

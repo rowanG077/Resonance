@@ -1716,7 +1716,13 @@ fn draw_pass(
         .capture
         .as_ref()
         .filter(|_| pass.depth && !pass.offscreen);
-    if dissolving.is_none()
+    let flashback = pass
+        .dissolve
+        .as_ref()
+        .and_then(|effect| effect.flashback)
+        .and_then(|mask| images.get(mask));
+    if flashback.is_none()
+        && dissolving.is_none()
         && menu_capture.is_none()
         && !sampling
         && refracting.is_none()
@@ -1936,6 +1942,19 @@ fn draw_pass(
             );
         }
         std::mem::swap(scene, scratch);
+    }
+    if let (Some(mask), Some(pipeline)) = (flashback, dissolve.as_deref()) {
+        let scratch = scratch_image.as_mut().unwrap();
+        if pipeline.apply_flashback(
+            cache,
+            device,
+            encoder,
+            &scene.view,
+            &mask.texture_view,
+            &scratch.view,
+        ) {
+            std::mem::swap(scene, scratch);
+        }
     }
     // Scripts may retire actors under a fade before requesting battle;
     // the shatter keeps the last visible scene.

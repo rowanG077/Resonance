@@ -37,7 +37,6 @@ pub(crate) struct FeedbackFrame {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Generation {
-    Field(u32),
     Enemy(u64),
     Unison(u64),
     Activation(u64),
@@ -219,12 +218,12 @@ fn field_keeps_history(world: &resonance_events::GameWorld) -> bool {
         .scene_dissolve
         .as_ref()
         .is_some_and(|d| d.alpha(world.tick) > 0.)
-        || world.frame_feedback != 0
         || world.fade.as_ref().is_some_and(|fade| fade.to > fade.from)
 }
 
 pub(super) fn install(app: &mut App) {
     bevy::asset::embedded_asset!(app, "field_dissolve.wesl");
+    bevy::asset::embedded_asset!(app, "field_flashback.wesl");
     app.add_systems(PostUpdate, sync);
     app.sub_app_mut(RenderApp)
         .init_resource::<SceneHistory>()
@@ -234,6 +233,7 @@ pub(super) fn install(app: &mut App) {
 fn sync(
     mut commands: Commands,
     art: Option<Res<super::field_view::Art>>,
+    effects: Option<Res<super::field_effects::Artwork>>,
     state: super::field_view::State,
     prediction: Option<Res<crate::field_view::Prediction>>,
     views: Query<Entity, With<super::FieldCamera>>,
@@ -243,7 +243,7 @@ fn sync(
         for view in &views {
             commands
                 .entity(view)
-                .remove::<(Settings, FadingOut, KeepHistory, FeedbackFrame)>();
+                .remove::<(Settings, FadingOut, KeepHistory, Flashback)>();
         }
         return;
     }
@@ -252,17 +252,19 @@ fn sync(
         .as_ref()
         .and_then(|p| p.field().map(|f| (&f.events.world, p.alpha)));
     for view in &views {
-        commands
-            .entity(view)
-            .insert(field_settings(field.map_id, &field.events.world, next));
+        commands.entity(view).insert(field_settings(
+            &field.events.world,
+            next,
+            effects.as_ref().map(|art| art.flashback_mask.id()),
+        ));
     }
 }
 
 pub(super) fn field_settings(
-    map: u32,
     world: &resonance_events::GameWorld,
     next: Option<(&resonance_events::GameWorld, f32)>,
-) -> (Settings, FadingOut, KeepHistory, FeedbackFrame) {
+    mask: Option<AssetId<Image>>,
+) -> (Settings, FadingOut, KeepHistory, Flashback) {
     // Keep the preceding scene when the next update's effects are unknown.
     let keep =
         field_keeps_history(world) || next.is_none_or(|(world, _)| field_keeps_history(world));
@@ -276,28 +278,22 @@ pub(super) fn field_settings(
     {
         alpha += (dissolve.alpha(next.tick) - alpha) * a;
     }
-    let feedback = alpha == 0. && world.frame_feedback != 0;
     let fading_out = world
         .fade
         .as_ref()
         .is_some_and(|fade| fade.to > fade.from && fade.alpha(world.tick) > 0.);
     (
         Settings {
-            opacity: Vec4::new(
-                if feedback { 128. / 255. } else { alpha / 255. },
-                0.,
-                1.,
-                1.,
-            ),
+            opacity: Vec4::new(alpha / 255., 0., 1., 1.),
         },
         FadingOut(fading_out),
         KeepHistory(keep),
-        FeedbackFrame {
-            update: u64::from(world.tick),
-            generation: (feedback && !fading_out).then_some(Generation::Field(map)),
-        },
+        Flashback(mask.filter(|_| world.frame_feedback != 0)),
     )
 }
+
+#[derive(Component, Clone, Copy)]
+pub(crate) struct Flashback(pub Option<AssetId<Image>>);
 
 #[derive(Resource)]
 pub(crate) struct Pipeline {
@@ -305,11 +301,47 @@ pub(crate) struct Pipeline {
     sampler: Sampler,
     dissolve: CachedRenderPipelineId,
     battle_trail: CachedRenderPipelineId,
+    mask_layout: BindGroupLayoutDescriptor,
+    flashback: CachedRenderPipelineId,
 }
 impl Pipeline {
+    pub(crate) fn apply_flashback(
+        &self,
+        cache: &PipelineCache,
+        device: &RenderDevice,
+        encoder: &mut CommandEncoder,
+        source: &TextureView,
+        mask: &TextureView,
+        target: &TextureView,
+    ) -> bool {
+        let Some(pipeline) = cache.get_render_pipeline(self.flashback) else {
+            return false;
+        };
+        let group = device.create_bind_group(
+            "resonance/flashback",
+            &cache.get_bind_group_layout(&self.mask_layout),
+            &BindGroupEntries::sequential((source, mask, &self.sampler)),
+        );
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("resonance/flashback"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Default::default(),
+            })],
+            ..default()
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+        true
+    }
+
     pub(crate) fn ready(&self, cache: &PipelineCache) -> bool {
         cache.get_render_pipeline(self.dissolve).is_some()
             && cache.get_render_pipeline(self.battle_trail).is_some()
+            && cache.get_render_pipeline(self.flashback).is_some()
     }
 }
 fn prepare(
@@ -331,13 +363,27 @@ fn prepare(
         ),
     );
     let shader = server.load("embedded://resonance_presentation/field_dissolve.wesl");
-    let queue = |entry: &'static str, blend| {
+    let mask_layout = BindGroupLayoutDescriptor::new(
+        "resonance/flashback",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+            ),
+        ),
+    );
+    let queue = |layout: &BindGroupLayoutDescriptor,
+                 fragment: Handle<Shader>,
+                 entry: &'static str,
+                 blend| {
         cache.queue_render_pipeline(RenderPipelineDescriptor {
             label: Some(entry.into()),
             layout: vec![layout.clone()],
             vertex: fullscreen.to_vertex_state(),
             fragment: Some(FragmentState {
-                shader: shader.clone(),
+                shader: fragment,
                 entry_point: Some(entry.into()),
                 targets: vec![Some(ColorTargetState {
                     format: crate::renderer::SCENE_COLOR_FORMAT,
@@ -349,9 +395,22 @@ fn prepare(
             ..default()
         })
     };
-    let dissolve = queue("dissolve", BlendState::ALPHA_BLENDING);
+    let dissolve = queue(
+        &layout,
+        shader.clone(),
+        "dissolve",
+        BlendState::ALPHA_BLENDING,
+    );
+    let flashback = queue(
+        &mask_layout,
+        server.load("embedded://resonance_presentation/field_flashback.wesl"),
+        "flashback",
+        BlendState::REPLACE,
+    );
     // The next trail sample reads the blended alpha as well as the color.
     let battle_trail = queue(
+        &layout,
+        shader,
         "battle_trail",
         BlendState {
             alpha: BlendState::ALPHA_BLENDING.color,
@@ -360,6 +419,8 @@ fn prepare(
     );
     commands.insert_resource(Pipeline {
         layout,
+        mask_layout,
+        flashback,
         dissolve,
         battle_trail,
         sampler: device.create_sampler(&SamplerDescriptor {
@@ -448,6 +509,7 @@ fn history_texture(device: &RenderDevice, label: &'static str, like: &Texture) -
 pub(crate) struct NativeDissolve {
     pub camera: Entity,
     pub opacity: Vec4,
+    pub flashback: Option<AssetId<Image>>,
     /// See [`KeepHistory`].
     pub keep: bool,
     fading_out: bool,
@@ -458,6 +520,7 @@ pub(crate) type NativeQuery = (
     Option<&'static FadingOut>,
     Option<&'static FeedbackFrame>,
     Option<&'static KeepHistory>,
+    Option<&'static Flashback>,
 );
 impl NativeDissolve {
     pub(crate) fn fading_out(&self) -> bool {
@@ -466,16 +529,18 @@ impl NativeDissolve {
 
     pub(crate) fn new(
         camera: Entity,
-        (settings, fade, feedback, keep): (
+        (settings, fade, feedback, keep, flashback): (
             &Settings,
             Option<&FadingOut>,
             Option<&FeedbackFrame>,
             Option<&KeepHistory>,
+            Option<&Flashback>,
         ),
     ) -> Self {
         Self {
             camera,
             opacity: settings.opacity,
+            flashback: flashback.and_then(|mask| mask.0),
             keep: keep.is_none_or(|keep| keep.0),
             fading_out: fade.is_some_and(|fade| fade.0),
             feedback: feedback.copied(),
@@ -580,8 +645,6 @@ impl SceneHistory {
             kept
         }
         let feedback = dissolve.feedback.filter(|frame| frame.generation.is_some());
-        let field_feedback =
-            feedback.is_some_and(|frame| matches!(frame.generation, Some(Generation::Field(_))));
         let mut capture_feedback = false;
         if let Some(frame) = feedback {
             let buffer = history.feedback.get_or_insert_with(|| FeedbackHistory {
@@ -589,30 +652,22 @@ impl SceneHistory {
                 binding: None,
                 cursor: Default::default(),
             });
-            if field_feedback && reset {
-                buffer.cursor.generation = None;
-                return keep(history, scene);
-            }
             let (changed, fresh) = buffer.cursor.advance(frame);
-            if changed && (field_feedback || !fresh) {
-                // Battle promotes its staged capture. Field puts the last
-                // displayed scene in the buffer as this tick's fixed source.
+            if changed && !fresh {
                 std::mem::swap(&mut history.texture, &mut buffer.texture);
                 std::mem::swap(&mut history.binding, &mut buffer.binding);
                 history.view = None;
             }
-            if !field_feedback {
-                capture_feedback = changed;
-                if buffer.cursor.capture_only {
-                    if changed {
-                        encoder.copy_texture_to_texture(
-                            scene.texture.as_image_copy(),
-                            buffer.texture.as_image_copy(),
-                            scene.texture.size(),
-                        );
-                    }
-                    return scene.view.clone();
+            capture_feedback = changed;
+            if buffer.cursor.capture_only {
+                if changed {
+                    encoder.copy_texture_to_texture(
+                        scene.texture.as_image_copy(),
+                        buffer.texture.as_image_copy(),
+                        scene.texture.size(),
+                    );
                 }
+                return scene.view.clone();
             }
         } else if let Some(feedback) = &mut history.feedback {
             feedback.cursor.generation = None;
@@ -623,24 +678,15 @@ impl SceneHistory {
             }
             return scene.view.clone();
         }
-        let id = if feedback.is_some() && !field_feedback {
+        let id = if feedback.is_some() {
             pipeline.battle_trail
         } else {
             pipeline.dissolve
         };
         let Some(gpu_pipeline) = cache.get_render_pipeline(id) else {
-            return if field_feedback {
-                keep(history, scene)
-            } else {
-                scene.view.clone()
-            };
+            return scene.view.clone();
         };
-        let (source, binding) = if field_feedback {
-            let feedback = history.feedback.as_mut().unwrap();
-            (&feedback.texture, &mut feedback.binding)
-        } else {
-            (&history.texture, &mut history.binding)
-        };
+        let (source, binding) = (&history.texture, &mut history.binding);
         if binding.as_ref().is_none_or(|(id, _)| *id != uniforms.id()) {
             let texture_view = source.create_view(&TextureViewDescriptor::default());
             *binding = Some((
@@ -684,8 +730,6 @@ impl SceneHistory {
                 history.feedback.as_ref().unwrap().texture.as_image_copy(),
                 scene.texture.size(),
             );
-        } else if field_feedback {
-            return keep(history, scene);
         }
         scene.view.clone()
     }
@@ -866,7 +910,7 @@ mod tests {
         assert!(field_keeps_history(&world));
         world.fade = None;
         world.frame_feedback = 1;
-        assert!(field_keeps_history(&world));
+        assert!(!field_keeps_history(&world));
 
         world.frame_feedback = 0;
         let dissolve = |start_tick| resonance_events::SceneDissolve {
@@ -884,12 +928,12 @@ mod tests {
             world.tick = tick;
             next.tick = tick + 1;
             next.scene_dissolve = Some(dissolve(next_start));
-            let (settings, _, history, _) = field_settings(0, &world, Some((&next, 0.5)));
+            let (settings, _, history, _) = field_settings(&world, Some((&next, 0.5)), None);
             assert_eq!(
                 (settings.opacity.x, history.0),
                 (expected_alpha / 255., keep)
             );
         }
-        assert!(field_settings(0, &world, None).2.0);
+        assert!(field_settings(&world, None, None).2.0);
     }
 }
