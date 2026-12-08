@@ -188,6 +188,26 @@ fn buffered_shortcut_keeps_its_action_when_mapping_changes_and_pays_once() -> Re
 }
 
 #[test]
+fn normal_with_two_link_points_keeps_input_for_the_next_link() -> Result<()> {
+    for (pressed_at, chained_at) in [(1, 15), (15, 15), (16, 20), (20, 20), (21, 21)] {
+        let mut prepared = shared_prepared(Control::Manual);
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
+        attack.chain_retry_at = Some(20);
+        let mut battle = prepared.finish()?;
+        let parent = normal(&mut battle)?;
+        until_age(&mut battle, pressed_at)?;
+        for age in pressed_at..=chained_at {
+            assert_eq!(battle.action_age(parent), Some(age));
+            battle.step(player_buttons(age == pressed_at, false, false, [0; 2]))?;
+        }
+        assert!(battle.sequence(&parent).is_none());
+        assert_eq!(actor_sequence(&battle).1.action, crate::ActionKey(4));
+    }
+    Ok(())
+}
+
+#[test]
 fn recovery_discards_player_combo_edges_until_a_fresh_attack_can_start() -> Result<()> {
     for (mode, opener, technique, press_remaining) in [
         (Control::Manual, 0, false, 5),

@@ -1297,6 +1297,12 @@ impl Battle {
             {
                 return Ok(false);
             }
+        } else if window
+            .retry_at
+            .is_some_and(|retry| window.opens_at < sequence.age && sequence.age < retry)
+        {
+            // A missed first link holds the input until the second link opens.
+            return Ok(false);
         }
         let Some(pending) = self.runtime[index].combo.buffered.take() else {
             return Ok(false);
