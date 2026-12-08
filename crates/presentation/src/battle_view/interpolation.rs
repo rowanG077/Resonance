@@ -137,7 +137,7 @@ impl Cache {
                         ),
                         None => Mat4::IDENTITY,
                     };
-                    (stage_world(&view.stage)
+                    (stage_world(&view.stage, if future { next } else { source })
                         * attachment
                         * Mat4::from_translation(Vec3::from_array(part.spec.scene.translation)))
                     .transform_point3(

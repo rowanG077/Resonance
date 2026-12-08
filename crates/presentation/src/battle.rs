@@ -238,6 +238,13 @@ impl Owner {
             && scene.menu_ready && scene.failure.is_none())
     }
 
+    pub(crate) fn event(&self) -> Option<&resonance_game::battle::event::Playback> {
+        match &self.phase {
+            Phase::Scene(scene) => scene.lifecycle.event(),
+            _ => None,
+        }
+    }
+
     #[cfg(all(test, feature = "preparation-trace"))]
     pub(crate) fn frame_update(&self) -> Option<u64> {
         match &self.phase {
@@ -721,7 +728,7 @@ fn enemy_hud(
     for (index, resource) in assets.enemies.resources.iter().enumerate() {
         let enemy = &resource.monster;
         let name = if resource.hidden_name {
-            "Unknown".into()
+            assets.ui.captions.unknown_enemy.clone()
         } else {
             enemy.name.clone()
         };
@@ -933,7 +940,7 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
 
             for (&catalogue, portrait) in &assets.authored_cutins {
                 hud.add_cutin(
-                    resonance_battle::TechniqueId(catalogue),
+                    (resonance_battle::TechniqueId(catalogue), 0),
                     portrait,
                     &mut materials,
                     &server,
@@ -1372,6 +1379,7 @@ fn advance(
             .context("battle lost its retained session")?;
         session.advance_play_time();
         let voice_busy = playback.busy_voices();
+        scene.feedback.occupied_voices = playback.occupied_voices();
         let mut frame = Simulation {
             core: &mut scene.core,
             lifecycle: &mut scene.lifecycle,
@@ -1422,9 +1430,11 @@ fn advance(
             playback.event_audio(event_audio)?;
         }
         let camera = audio_camera(&frame)?;
+        playback.update_scene_mix(scene.core.scene_owners())?;
         playback.dispatch(&frame.cues, |point| {
             Some(resonance_battle::project_screen_x(camera, point))
         })?;
+        scene.hud.update_spoken_line(playback.playing_lines());
         if let Some(outcome) = &frame.outcome {
             scene.completed = Some(
                 scene
@@ -1580,8 +1590,8 @@ fn update_hud(
         }
         if let Some((actor, text)) = feedback.notice(cue) {
             diagnostics.attempt(
-                "battle recovery notice",
-                hud.notice_request(actor, text, 90, frame),
+                "battle feedback notice",
+                hud.notice_request(actor, &text, 90, frame),
             )?;
         }
         if let resonance_battle::Cue::Notice {
@@ -1594,7 +1604,7 @@ fn update_hud(
                 let name = action_names
                     .get(action)
                     .with_context(|| format!("action {action} has no prepared notice text"))?;
-                hud.notice_request(*actor, name, *duration, frame)
+                hud.technique_notice_request(*actor, name, *duration, frame)
             })();
             diagnostics.attempt("battle technique notice", result)?;
         }
@@ -1807,9 +1817,9 @@ fn render_hud(
         ),
     )?;
     let order = scene.lifecycle.order_selection();
-    let order_label = match scene.candidate.as_ref() {
-        Some(candidate) => candidate.order_name(order)?,
-        None => "Cancel orders",
+    let preset_name = match scene.candidate.as_ref() {
+        Some(candidate) => candidate.preset_name(order)?,
+        None => None,
     };
     scene.diagnostics.attempt(
         "battle information ribbons",
@@ -1818,13 +1828,13 @@ fn render_hud(
             super::field_ui::RibbonInput {
                 tick: time.tick,
                 fraction: time.visit,
+                opening_fraction: time.update,
                 menu_open: command.is_some() || frame.target_selector.is_some(),
                 target,
                 order,
                 order_revision: scene.lifecycle.order_revision(),
-                order_label,
             },
-            time.update,
+            preset_name.as_deref(),
             commands,
         ),
     )?;
@@ -2087,7 +2097,7 @@ pub(crate) mod tests {
 
     pub(crate) fn regal_encounter() -> Result<Package> {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
             Into::into,
         );
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
@@ -2213,7 +2223,7 @@ pub(crate) mod tests {
         menus.presentation.strategy.as_mut().unwrap().groups[0][0]
             .as_mut()
             .unwrap()
-            .details
+            .description[0]
             .push('\u{e000}');
         menus.validate_gameplay()?;
         // Construct the same notice lookup before learning occurs.

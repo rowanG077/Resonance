@@ -50,7 +50,7 @@ struct Fixture {
 
 fn root() -> PathBuf {
     std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/steam-assets"),
         Into::into,
     )
 }
@@ -1068,7 +1068,7 @@ fn failed_battle_page_hides_stale_geometry_and_returns_input_to_commands() -> Re
                 .flatten()
                 .flatten()
             {
-                caption.description = "Uncooked \u{10ffff}".into();
+                caption.description = vec!["Uncooked \u{10ffff}".into()];
             }
         })?;
         fixture.open_commands(paranoid)?;
