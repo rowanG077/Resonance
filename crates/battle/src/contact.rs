@@ -590,14 +590,13 @@ impl Contact {
             }
         }
         battle.contact_retaliation(self.owner, actor, result, cues)?;
-        let effective_hit = result.amount > 0
-            && !matches!(
-                result.affinity,
-                crate::Affinity::Absorb | crate::Affinity::Immune
-            )
-            && result.protection == crate::HitProtection::None
-            && !result.reaction_suppressed
-            && result.guard == crate::GuardResult::None;
+        let unprotected_hit = !matches!(
+            result.affinity,
+            crate::Affinity::Absorb | crate::Affinity::Immune
+        ) && result.protection == crate::HitProtection::None
+            && !result.reaction_suppressed;
+        let effective_hit =
+            result.amount > 0 && unprotected_hit && result.guard == crate::GuardResult::None;
         if self.rule.hp_drain && effective_hit {
             let owner = &mut battle.actors[self.owner.index()];
             let before = owner.hp;
@@ -681,7 +680,7 @@ impl Contact {
         } else if let Some(reaction) = reaction {
             match reaction {
                 crate::reaction::ContactReaction::Hurt { remaining, .. } => {
-                    battle.begin_hurt(actor, remaining, cues)
+                    battle.begin_hurt(actor, remaining, cues);
                 }
                 crate::reaction::ContactReaction::Guard => {
                     battle.interrupt_actor(actor, cues);
@@ -698,6 +697,11 @@ impl Contact {
                     battle.capture_contact(self.owner, actor, source_action, anchor)?;
                 }
             }
+        }
+        // An authored forced reaction also overrides protection from newly applied stone.
+        let forced_reaction = self.rule.reaction.force && result.reaction_forced;
+        if unprotected_hit && (!petrifying || forced_reaction) {
+            cues.push(Cue::ClearWeaponTrails { actor });
         }
         // Unblocked party damage gains Unison, including armored and lethal hits.
         if result.is_unblocked_damage() && battle.actors[self.owner.index()].side == Side::Party {

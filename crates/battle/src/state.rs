@@ -352,6 +352,33 @@ pub enum Rejection {
     Unavailable,
 }
 
+/// Contacts can extend a ribbon. Explicit commands and flying weapons set its timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponTrailDuration {
+    AtLeast(u16),
+    Set(u16),
+    /// A moving weapon refreshes its trail after the action countdown.
+    RefreshAfterCountdown(u16),
+}
+
+impl WeaponTrailDuration {
+    pub fn apply(self, remaining: u16) -> u16 {
+        match self {
+            Self::AtLeast(duration) => remaining.max(duration),
+            Self::Set(duration) | Self::RefreshAfterCountdown(duration) => duration,
+        }
+    }
+
+    /// The duration available to draw on an update that consumed the action countdown.
+    pub fn after_countdown(self) -> Self {
+        match self {
+            Self::AtLeast(duration) => Self::AtLeast(duration.saturating_sub(1)),
+            Self::Set(duration) => Self::Set(duration.saturating_sub(1)),
+            Self::RefreshAfterCountdown(_) => self,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cue {
     TechnicalSmash {
@@ -467,11 +494,15 @@ pub enum Cue {
         actor: ActorId,
     },
     UnisonReady,
+    /// Clear the defender’s weapon ribbon paths on an unprotected incoming hit.
+    ClearWeaponTrails {
+        actor: ActorId,
+    },
     /// Optional weapon ribbon. Presentation owns sampling, lifetime and fading.
     WeaponTrail {
         actor: ActorId,
         slot: WeaponSlot,
-        duration: u16,
+        duration: WeaponTrailDuration,
         /// Technique feedback uses the shared bright blade palette.
         highlighted: bool,
     },
@@ -798,6 +829,8 @@ pub struct BattleFrame {
     pub combat_active: bool,
     /// Actor clocks held during this update, before contacts could start a new hold.
     pub paused_actors: Vec<ActorId>,
+    /// Actors whose own visit was stopped by an Hourglass on this update.
+    pub hourglass_actors: ActorSet,
     pub unison_gauge: i16,
     pub unison_available: bool,
     pub unison: Option<crate::UnisonFrame>,
@@ -1042,6 +1075,7 @@ pub struct Battle {
     pub(crate) event_boss: Option<ActorId>,
     pub(crate) clock: BattleClock,
     paused_actors: Vec<ActorId>,
+    pub(crate) hourglass_actors: ActorSet,
     pub(crate) next_action: u64,
     pub(crate) pending_cues: Vec<Cue>,
     pub(crate) next_projectile: u64,
@@ -1318,6 +1352,7 @@ impl Battle {
             event_boss: None,
             clock: BattleClock::Running,
             paused_actors: Vec::new(),
+            hourglass_actors: ActorSet::default(),
             next_action: 1,
             next_projectile: 1,
             terminal: Default::default(),
@@ -1714,6 +1749,7 @@ impl Battle {
         }
         self.sample_cast_inputs(&input.controllers);
         self.sample_target_holds(&input.controllers);
+        self.hourglass_actors = ActorSet::default();
         self.clock = BattleClock::Held;
         let result = if input.paused {
             Ok(Vec::new())
@@ -1917,6 +1953,7 @@ impl Battle {
         // contacts already collected by earlier actors must not escape into the scene.
         if self.summon_entry.active() {
             self.paused_actors.clear();
+            self.hourglass_actors = ActorSet::default();
             return Ok(());
         }
         let resolve_contacts = self.phase() != crate::BattlePhase::Entry;
@@ -2317,6 +2354,7 @@ impl Battle {
                 continue;
             }
             if self.actors[index].time_stop != 0 {
+                self.hourglass_actors.insert(actor);
                 continue;
             }
             if self.is_captured(actor) {
@@ -2880,6 +2918,7 @@ impl Battle {
             clock: self.clock,
             combat_active: self.phase() == crate::BattlePhase::Combat,
             paused_actors: self.paused_actors.clone(),
+            hourglass_actors: self.hourglass_actors,
             unison_gauge: self.unison_gauge,
             unison_available: self.prepared.unison_available,
             unison: self.unison.frame(self.actors.len()),

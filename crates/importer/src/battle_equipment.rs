@@ -403,7 +403,8 @@ pub(crate) fn convert_package(
                 }
                 if additive {
                     independent_layers.insert(scene.resource);
-                } else if !outline {
+                } else if !outline && !matches!(item, Some(205..=218 | 258..=273)) {
+                    // Stock cards and greaves use their attack effects without a carried ribbon.
                     ribbon = trail(&glb, metadata)?;
                 }
                 if outline {

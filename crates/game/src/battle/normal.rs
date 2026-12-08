@@ -1,8 +1,7 @@
 //! Bind authored normal attacks to the actor's model and encounter resources.
 use super::{ActionDefinition, voice::Sound};
 use anyhow::{Context, Result};
-use resonance_battle::WeaponSlot;
-use resonance_battle::{AttackEvent, NormalAttack};
+use resonance_battle::{AttackEvent, NormalAttack, WeaponSlot, WeaponTrailDuration};
 use resonance_content::battle_normal::{Attack, Event, WeaponFlight};
 use std::sync::Arc;
 
@@ -192,7 +191,7 @@ pub(super) fn contact_trail(
         .context("contact ribbon duration exceeds limit")?;
     Ok(Some(AttackEvent::Trail {
         slot: WeaponSlot(slot),
-        duration,
+        duration: WeaponTrailDuration::AtLeast(duration),
     }))
 }
 
@@ -257,7 +256,7 @@ pub(super) fn movement_event(event: &Event) -> Result<AttackEvent> {
         }
         Event::Trail { slot, duration } => AttackEvent::Trail {
             slot: *slot,
-            duration: *duration,
+            duration: WeaponTrailDuration::Set(*duration),
         },
         Event::Pose(_)
         | Event::Contact(_)
@@ -285,13 +284,11 @@ mod tests {
             "height": 10.,
             "hit": { "kind": "slash", "power": "normal" }
         }))?;
-        assert!(matches!(
-            contact_trail(&contact)?,
-            Some(AttackEvent::Trail {
-                slot: WeaponSlot(4),
-                duration: 40,
-            })
-        ));
+        let Some(AttackEvent::Trail { slot, duration }) = contact_trail(&contact)? else {
+            panic!("carried contact must request a ribbon");
+        };
+        assert_eq!(slot, WeaponSlot(4));
+        assert_eq!(duration, WeaponTrailDuration::AtLeast(40));
         Ok(())
     }
 }
