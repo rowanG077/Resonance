@@ -92,6 +92,7 @@ fn conditions(high: u32, low: u32, immunity: bool) -> Result<ConditionSet> {
 
 fn traits(flags: u32, body: u16) -> ProfileTraits {
     ProfileTraits {
+        one_damage_per_hit: Some(flags & 4 != 0),
         initial_weakness_known: flags & 0x20 != 0,
         initial_resistance_known: flags & 0x10000 != 0,
         hosts_participants: body & 1 != 0,
@@ -129,15 +130,18 @@ mod information_tests {
     use super::*;
 
     #[test]
-    fn authored_elemental_information_survives_named_profile_round_trip() {
-        let known = traits(0x10020, 0);
+    fn authored_traits_survive_named_profile_round_trip() {
+        let known = traits(0x10024, 0);
         let value = serde_json::to_value(known).unwrap();
         assert_eq!(value["initial_weakness_known"], true);
         assert_eq!(value["initial_resistance_known"], true);
         let decoded: ProfileTraits = serde_json::from_value(value).unwrap();
         assert!(decoded.initial_weakness_known && decoded.initial_resistance_known);
+        assert_eq!(decoded.one_damage_per_hit, Some(true));
+        assert_eq!(traits(0, 0).one_damage_per_hit, Some(false));
         let empty: ProfileTraits = serde_json::from_str("{}").unwrap();
         assert!(!empty.initial_weakness_known && !empty.initial_resistance_known);
+        assert_eq!(empty.one_damage_per_hit, None);
     }
 }
 
