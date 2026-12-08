@@ -4,9 +4,11 @@ use bevy::{
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
     image::ImageSampler,
 };
+use symphonia_constants::WorldActorId;
 
 const LAYER: usize = 33;
-const RHEAIRD: Model = Model::Actor(symphonia_constants::WorldActorId::Rheaird.raw());
+const RHEAIRD: Model = Model::Actor(WorldActorId::Rheaird.raw());
+const NOISHE: Model = Model::Actor(WorldActorId::Noishe.raw());
 
 #[derive(Component)]
 pub(super) struct Anchor;
@@ -16,7 +18,8 @@ pub(super) fn is_anchor(model: Model, flight: Option<usize>) -> bool {
 }
 
 pub(super) fn casts(instance: &Instance) -> bool {
-    instance.enemy.is_some() || matches!(instance.model, Model::Actor(1..=9 | 204..=212) | RHEAIRD)
+    instance.enemy.is_some()
+        || matches!(instance.model, Model::Actor(1..=9 | 204..=212) | RHEAIRD | NOISHE)
 }
 
 pub(super) fn caster_layers() -> RenderLayers {
@@ -108,9 +111,11 @@ fn follow(
             Mount::Rheairds => RHEAIRD,
             Mount::Ship => return None,
         };
-        anchors.iter().find_map(|(instance, transform, visibility)| {
-            (instance.model == model && *visibility != Visibility::Hidden).then_some(transform)
-        })
+        anchors
+            .iter()
+            .find_map(|(instance, transform, visibility)| {
+                (instance.model == model && *visibility != Visibility::Hidden).then_some(transform)
+            })
     });
     let active = anchor.is_some() && field.iter().any(|camera| camera.is_active);
     if camera.is_active != active {
