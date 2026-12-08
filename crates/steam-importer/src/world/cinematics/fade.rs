@@ -21,8 +21,11 @@ pub(super) fn read(image: &pe::Image, id: u16) -> Result<world::CinematicFade> {
     let end_rate = u8::try_from(word(levels + 6)? >> 16)?;
     let white = image.byte(mode + 9)? == 1;
 
-    // Only the ship crossing and flying dragon explosion fade in.
-    let intro_rate = matches!(id, 513 | 520).then_some(4);
+    let intro_rate = match id {
+        513 | 520 => Some(4), // Ship crossing and flying dragon explosion.
+        525 => Some(16),      // Otherworldly Gate beam over Sylvarant.
+        _ => None,
+    };
     let mut flashes = Vec::new();
     if super::update(image, id)? == Some(0x4afe86) {
         // Start on the lightning strike and hold full white for two ticks.
