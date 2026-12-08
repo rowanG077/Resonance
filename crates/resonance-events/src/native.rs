@@ -1614,6 +1614,7 @@ impl NativeHost<'_> {
             && matches!(
                 call,
                 NativeCall::DespawnActor
+                    | NativeCall::SetActorPosition
                     | NativeCall::MoveActor
                     | NativeCall::PlayVoice
                     | NativeCall::YieldCommand

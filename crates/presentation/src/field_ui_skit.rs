@@ -379,7 +379,9 @@ impl Artwork {
             let smooth = |v: f32, target: &dyn Fn(&resonance_events::skit::Portrait) -> f32| {
                 next.map_or(v, |(p, a)| v + (target(p) - v) * a)
             };
-            let [x, y] = std::array::from_fn(|i| smooth(portrait.position[i], &|p| p.position[i]));
+            let [x, y] = std::array::from_fn(|i| {
+                smooth(portrait.drawn_position[i], &|p| p.drawn_position[i])
+            });
             let [w, h] = std::array::from_fn(|i| {
                 smooth(portrait.size[i] * portrait.scale, &|p| p.size[i] * p.scale)
             });
