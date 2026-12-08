@@ -246,15 +246,6 @@ fn launched_weapon_keeps_direction_and_power_after_owner_changes() -> Result<()>
         let mut contacts = crate::contact::Contacts::default();
         let mut cues = vec![];
         battle.advance_weapon_flights(ActorId(0), None, &mut contacts, &mut cues)?;
-        assert!(cues.iter().any(|cue| matches!(
-            cue,
-            crate::Cue::WeaponTrail {
-                actor: ActorId(0),
-                slot: WeaponSlot(0),
-                duration: 1,
-                highlighted: false,
-            }
-        )));
         contacts.resolve(&mut battle, &mut cues, &[])?;
         let hit = cues
             .iter()
@@ -288,14 +279,53 @@ fn released_weapon_survives_interruption_stops_and_owner_death_without_artwork()
         .get(&(ActorId(0), WeaponSlot(0)))
         .context("scheduled weapon launch did not occur")?;
     let action = flight.action;
-    let position = flight.position;
     let age = battle.sequence(&action).unwrap().age;
-    battle.actors[0].hit_stop = 2;
+    let owner = ActorId(0);
+    let key = (owner, WeaponSlot(0));
+    // Hit stop holds the fighter's action, while the detached weapon keeps moving.
+    battle.actors[0].hit_stop = 7;
+    for _ in 0..7 {
+        let position = battle.weapon_flights[&key].position;
+        let frame = battle.step(Default::default())?;
+        assert_eq!(frame.weapon_flights[0].position, position);
+        assert!(battle.weapon_flights[&key].position[2] > position[2]);
+        assert_eq!(battle.sequence(&action).unwrap().age, age);
+    }
+
+    // An Hourglass holds the next flight step even with a target inside the box.
+    let position = battle.weapon_flights[&key].position;
+    let target_hp = battle.actors[1].hp;
+    battle.actors[1].body.collider = Some(crate::Collider::sphere(2.));
+    battle.actors[1].position = position;
     battle.actors[0].time_stop = 3;
-    battle.step(Default::default())?;
-    assert_eq!(battle.sequence(&action).unwrap().age, age);
-    assert!(battle.weapon_flights[&(ActorId(0), WeaponSlot(0))].position[2] > position[2]);
-    let position = battle.weapon_flights[&(ActorId(0), WeaponSlot(0))].position;
+    for (paused, remaining) in [(false, 2), (true, 2), (false, 1)] {
+        let frame = battle.step(BattleInput {
+            paused,
+            ..Default::default()
+        })?;
+        assert_eq!(frame.weapon_flights[0].position, position);
+        assert_eq!(battle.weapon_flights[&key].position, position);
+        assert_eq!(frame.actors[0].time_stop, remaining);
+        assert_eq!(frame.hourglass_actors.contains(owner), !paused);
+        assert_eq!(frame.actors[1].hp, target_hp);
+        assert!(
+            !frame
+                .cues
+                .iter()
+                .any(|cue| matches!(cue, crate::Cue::WeaponTrail { .. }))
+        );
+    }
+    let frame = battle.step(Default::default())?;
+    assert_eq!(frame.weapon_flights[0].position, position);
+    assert!(
+        frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue, crate::Cue::WeaponTrail { actor, .. } if *actor == owner))
+    );
+    assert!(frame.actors[1].hp < target_hp);
+    let position = battle.weapon_flights[&key].position;
+    assert!(position[2] > frame.weapon_flights[0].position[2]);
     battle.begin_hurt(ActorId(0), 20, &mut vec![]);
     battle.step(Default::default())?;
     assert!(battle.weapon_flights[&(ActorId(0), WeaponSlot(0))].position[2] > position[2]);
@@ -307,6 +337,15 @@ fn released_weapon_survives_interruption_stops_and_owner_death_without_artwork()
         if battle.weapon_flights.is_empty() {
             break;
         }
+        assert!(cues.iter().any(|cue| matches!(
+            cue,
+            crate::Cue::WeaponTrail {
+                actor: ActorId(0),
+                slot: WeaponSlot(0),
+                duration: crate::WeaponTrailDuration::RefreshAfterCountdown(30),
+                highlighted: false,
+            }
+        )));
     }
     assert!(battle.weapon_flights.is_empty());
     assert!(

@@ -685,7 +685,7 @@ impl super::encounter::resources::Resources<'_> {
                     },
                     EnemyEvent::Trail { slot, duration } => Event::Trail {
                         slot: *slot,
-                        duration: *duration,
+                        duration: resonance_battle::WeaponTrailDuration::Set(*duration),
                     },
                     EnemyEvent::Sound(cue) => {
                         Event::Sound((self.sound)(super::voice::Sound::Cue(*cue))?)
