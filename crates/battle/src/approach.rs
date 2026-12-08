@@ -284,7 +284,8 @@ impl Battle {
                 parameters,
                 range_required,
                 retreating,
-                entry_pending: true,
+                // The jump movement visit already selected its command.
+                entry_pending: !matches!(origin, Origin::Jump),
                 elapsed: 0,
                 origin,
             }),
@@ -455,10 +456,7 @@ impl Battle {
             .models
             .as_ref()
             .is_none_or(|models| models.motion_ready_this_update(actor));
-        // The jump already consumed the normal attack input on its movement visit.
-        let jump_normal = matches!(approach.origin, Origin::Jump)
-            && self.prepared.actions[approach.action].normal.is_some();
-        let entry_pending = approach.entry_pending && !jump_normal;
+        let entry_pending = approach.entry_pending;
         approach.entry_pending = false;
         let gap = self.approach_body_gap(actor, approach.target);
         // A moving enemy chooses retreat from this visit's gap. A changing pose
@@ -766,7 +764,10 @@ impl Battle {
                 self.runtime[index].combo = Default::default();
             }
             self.start_admitted_action(request, cues)?;
-            // A jump attack holds its height on the first swing sample.
+            // A jump normal holds its first swing at the selected height.
+            // Direct aerial artes continue their vertical motion on that visit.
+            let jump_normal = matches!(approach.origin, Origin::Jump)
+                && self.prepared.actions[request.action].normal.is_some();
             let ground_arte = matches!(approach.origin, Origin::SelectedPlayerGround)
                 && self.prepared.actions[request.action].normal.is_none();
             return Ok(!ground_arte
