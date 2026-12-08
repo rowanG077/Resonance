@@ -231,6 +231,8 @@ pub(crate) fn respond(
             .combo_damage
             .saturating_add(hit.amount.max(0));
     }
+    // Contact gravity also carries a fatal hit's vertical impulse through landing.
+    target.movement.gravity = crate::movement::GRAVITY;
     // A staged Unison victim can still recoil after its defeat has been deferred.
     let defeat_ends_reaction =
         target.hp <= 0 && !matches!(mode, crate::damage::ContactMode::Unison { held: true, .. });
@@ -244,7 +246,6 @@ pub(crate) fn respond(
         target.guard.auto_chance = 100;
         target.guard.recovery = crate::guard::BLOCK_RECOVERY_TICKS;
         target.movement.braking = 0.55;
-        target.movement.gravity = crate::movement::GRAVITY;
         return Some(ContactReaction::Guard);
     }
     Some(ContactReaction::Hurt {
