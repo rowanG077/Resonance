@@ -33,7 +33,7 @@ pub enum MeleeVolume {
 pub struct MeleeDefinition {
     pub hit: HitRule,
     pub volume: MeleeVolume,
-    /// Optional weapon ribbon sampled while this contact window is active.
+    /// Sample this ribbon on each active contact update, preserving any longer request.
     pub trail: Option<crate::WeaponSlot>,
 }
 

@@ -167,6 +167,9 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
         let mut releases = Vec::new();
         let mut residents = 0;
         let mut learning_start = None;
+        if available {
+            battle.actors[1].time_stop = 2;
+        }
         for tick in 0..180 {
             let frame = battle.step(BattleInput::default())?;
             releases.extend(frame.cues.iter().filter_map(|cue| match cue {
@@ -201,6 +204,9 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
                 }
             }
             if available && tick <= 60 {
+                // Learning holds the world after the enemy's first frozen visit.
+                assert_eq!(frame.hourglass_actors.contains(ActorId(1)), tick == 0);
+                assert_eq!(frame.actors[1].time_stop, 1);
                 assert!(releases.is_empty());
                 assert_eq!(residents, 0);
                 assert!(battle.projectiles.is_empty());

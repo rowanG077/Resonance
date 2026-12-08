@@ -230,27 +230,29 @@ impl crate::Battle {
             }
             let result = (|| {
                 let flight = self.weapon_flights.get_mut(&key).unwrap();
-                let hand = self
-                    .models
-                    .as_ref()
-                    .and_then(|models| models.weapon_hand(owner, slot, placement))
-                    .unwrap_or(flight.fallback_hand);
-                // The visible weapon keeps its incoming pose while contacts use its next position.
+                // Drawing can still consume the outstanding step on the first frozen update.
                 flight.shown = (flight.age > 0).then_some(WeaponFlightFrame {
                     owner,
                     slot,
                     position: flight.position,
                     direction: flight.direction,
                 });
-                flight.step(hand)?;
-                if !flight.caught {
-                    cues.push(crate::Cue::WeaponTrail {
-                        actor: owner,
-                        slot,
-                        duration: 1,
-                        highlighted: false,
-                    });
+                if self.hourglass_actors.contains(owner) {
+                    return Ok(());
                 }
+                let hand = self
+                    .models
+                    .as_ref()
+                    .and_then(|models| models.weapon_hand(owner, slot, placement))
+                    .unwrap_or(flight.fallback_hand);
+                flight.step(hand)?;
+                // Keep sampling through the catch and the following hand motion.
+                cues.push(crate::Cue::WeaponTrail {
+                    actor: owner,
+                    slot,
+                    duration: crate::WeaponTrailDuration::RefreshAfterCountdown(30),
+                    highlighted: false,
+                });
                 contacts.weapon(owner, flight)
             })();
             if let Err(error) = result {

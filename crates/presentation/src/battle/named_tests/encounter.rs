@@ -465,6 +465,7 @@ fn verify_encounters(library: Library, with_audio: bool) -> Result<()> {
 fn normal_attacks_activate_the_authored_weapon_ribbon() -> Result<()> {
     use resonance_battle::{
         ActorId, BattleInput, BattlePhase, ButtonInput, Control, ControlInput, Cue, WeaponSlot,
+        WeaponTrailDuration,
     };
     let library = named_library()?;
     let diagnostics = Diagnostics::new(true);
@@ -543,8 +544,8 @@ fn normal_attacks_activate_the_authored_weapon_ribbon() -> Result<()> {
             }
         }
     }
-    // Lloyd's neutral contact uses the first sword for ten authored ticks.
-    assert_eq!(trails, [(WeaponSlot(0), 40)]);
+    // The contact requests its full duration before presentation counts down the first update.
+    assert_eq!(trails, [(WeaponSlot(0), WeaponTrailDuration::AtLeast(40))]);
     assert!(!diagnostics.has_errors());
     Ok(())
 }
