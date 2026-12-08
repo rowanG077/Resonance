@@ -708,7 +708,7 @@ impl NativeHost<'_> {
                                 }
                                 actor.appearance.fixed_heading = None;
                             } else if previous == 0 {
-                                actor.appearance.fixed_heading = Some(actor.heading);
+                                actor.appearance.fixed_heading = Some(actor.model_heading());
                             }
                         }
                         4 => actor.target_heading = (a[2] as f32).rem_euclid(360.),
