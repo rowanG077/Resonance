@@ -13,7 +13,10 @@ mod weapon;
 use crate::{Actor, ActorId, ResourceId};
 use anyhow::{Context, Result, ensure};
 use resonance_content::animation::{Matrix, Motion, Skeleton, Track};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 pub use weapon::{
     WeaponAttachment, WeaponDefinition, WeaponFrame, WeaponLayerDefinition, WeaponPlayback,
     WeaponSlot, WeaponTextureAnimation, WeaponTextureFrame,
@@ -45,6 +48,40 @@ impl Models {
         model.released_hurt = Some(hurt.map(|binding| binding.map(|binding| binding.clip)));
         model.world_override = None;
         Ok(())
+    }
+
+    /// Draw the actor at its starting position and contact shake for this movement update.
+    pub(crate) fn begin_draw_movement(&mut self, actors: &[Actor], update: u64) {
+        self.draw_update = Some(update);
+        for (slot, actor) in self.models.iter_mut().zip(actors) {
+            if let Some(model) = slot {
+                let shake = actor.reaction.hit_shake_offset();
+                let origin = std::array::from_fn(|axis| actor.position[axis] + shake[axis]);
+                model.draw_movement = Some((origin, actor.position));
+                for weapon in &mut model.weapons {
+                    weapon.normal_draw_hidden = actor
+                        .hidden_normal_weapons
+                        .contains(&weapon.definition.slot);
+                }
+            }
+        }
+    }
+
+    /// Remember the completed simulation position so scene relocations apply immediately.
+    pub(crate) fn finish_draw_movement(&mut self, actors: &[Actor]) {
+        for (slot, actor) in self.models.iter_mut().zip(actors) {
+            if let Some((_, end)) = slot.as_mut().and_then(|model| model.draw_movement.as_mut()) {
+                *end = actor.position;
+            }
+        }
+    }
+
+    /// Scene-owned placements supersede the last ordinary movement visit.
+    pub(crate) fn clear_draw_movement(&mut self) {
+        self.draw_update = None;
+        for model in self.models.iter_mut().flatten() {
+            model.draw_movement = None;
+        }
     }
 
     pub(crate) fn body_placements(&self) -> Vec<Option<Matrix>> {
@@ -152,6 +189,27 @@ impl Models {
                 radius: sphere.radius / scale,
             }
         }))
+    }
+
+    pub(crate) fn weapon_hand(
+        &self,
+        actor: ActorId,
+        slot: WeaponSlot,
+        placement: Option<Matrix>,
+    ) -> Option<[f32; 3]> {
+        let model = self.models.get(actor.index())?.as_ref()?;
+        let weapon = model
+            .weapons
+            .iter()
+            .find(|weapon| weapon.slot() == Some(slot))?;
+        let local = weapon.definition.attachment.map_or([0.; 3], |bone| {
+            let [x, y, z, _] = model.shown.bones[usize::from(bone)][3];
+            [x, y, z]
+        });
+        Some(resonance_content::animation::transform_point(
+            placement.unwrap_or(model.shown.world),
+            local,
+        ))
     }
 
     pub(crate) fn anchor(&self, actor: ActorId, anchor: crate::MeleeAnchor) -> Result<[f32; 3]> {
@@ -335,6 +393,14 @@ pub struct MainMotionObservation {
     pub finished: bool,
 }
 
+/// A body's authored gain and the motion slots that select its chain.
+#[derive(Debug, Clone)]
+pub struct PoseAttraction {
+    name: String,
+    gain: f32,
+    clips: BTreeSet<u16>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelDefinition {
     pub tint: [u8; 4],
@@ -349,6 +415,8 @@ pub struct ModelDefinition {
     pub reception_spheres: Option<Vec<BodySphere>>,
     pub motions: BTreeMap<u16, Arc<Motion>>,
     pub secondary_motion: Vec<resonance_content::secondary_motion::Chain>,
+    /// Named selections in the same order as secondary_motion.
+    pub pose_attractions: Vec<PoseAttraction>,
     pub initial: Playback,
     /// Optional poses selected from native actor state.
     pub reactions: ReactionMotions,
@@ -408,6 +476,39 @@ pub struct ReactionMotions {
 }
 
 impl ModelDefinition {
+    pub fn prepare_pose_attractions(
+        source: &resonance_content::secondary_motion::Definition,
+    ) -> Vec<PoseAttraction> {
+        source
+            .chains
+            .iter()
+            .map(|chain| PoseAttraction {
+                name: chain.name.clone(),
+                gain: chain.pose_attraction,
+                clips: BTreeSet::new(),
+            })
+            .collect()
+    }
+
+    /// Bind the names selected by an imported motion to this body's chains.
+    pub fn bind_pose_attractions(
+        &mut self,
+        slot: u16,
+        selected: &[String],
+        source: &resonance_content::secondary_motion::Definition,
+    ) -> Result<()> {
+        source.validate_selection(selected)?;
+        // A shared event motion can target costumes with different secondary chains.
+        for chain in &mut self.pose_attractions {
+            if selected.contains(&chain.name) {
+                chain.clips.insert(slot);
+            } else {
+                chain.clips.remove(&slot);
+            }
+        }
+        Ok(())
+    }
+
     fn motion(&self, clip: u16) -> Result<&Motion> {
         self.motions
             .get(&clip)
@@ -506,6 +607,18 @@ impl ModelDefinition {
         for chain in &self.secondary_motion {
             chain.validate(self.skeleton.bones.len())?;
         }
+        ensure!(
+            (self.pose_attractions.is_empty()
+                || self.pose_attractions.len() == self.secondary_motion.len())
+                && self.pose_attractions.iter().all(|chain| {
+                    (0. ..=1.).contains(&chain.gain)
+                        && chain
+                            .clips
+                            .iter()
+                            .all(|clip| self.motions.contains_key(clip))
+                }),
+            "invalid body pose attraction"
+        );
         ensure!(
             self.reactions
                 .hurt
@@ -627,9 +740,13 @@ impl crate::Battle {
             model.visible &= !self.capture_hidden(model.actor);
         }
         for weapon in &mut frame.weapons {
-            weapon.visible &= !self.capture_hidden(weapon.owner)
-                && (!weapon.slot.is_some_and(WeaponSlot::is_primary)
-                    || !self.cast_hides_primary_weapons(weapon.owner));
+            if self.capture_hidden(weapon.owner)
+                || weapon.slot.is_some_and(WeaponSlot::is_primary)
+                    && self.cast_hides_primary_weapons(weapon.owner)
+            {
+                weapon.visible = false;
+                weapon.normal_draw_override = None;
+            }
         }
         Ok(())
     }
@@ -775,16 +892,27 @@ impl Clock {
     }
 }
 
+/// A buffered pose may retain chain roots supplied by different partial clips.
+#[derive(Debug, Clone)]
+enum SampledClips {
+    Single(u16),
+    ByChain(Vec<u16>),
+}
+
 /// A model's animation clock and retained local pose, independent of its owner.
 #[derive(Debug, Clone)]
 struct AnimatedPose {
     clock: Clock,
     /// Joints whose simulation uses the rest pose when a clip omits its track.
     secondary_bones: Arc<[bool]>,
+    /// An omitted body chain track displays its rest target but keeps its last authored blend source.
+    resume_secondary: Vec<bool>,
     /// Last unblended local pose; interrupted blends retain the same baseline.
     blend_from: Vec<pose::BonePose>,
     local: Vec<pose::BonePose>,
     pending_sample: bool,
+    /// Motion whose curves last supplied these local transforms.
+    sampled_clips: SampledClips,
 }
 
 impl AnimatedPose {
@@ -805,9 +933,11 @@ impl AnimatedPose {
         Ok(Self {
             clock,
             secondary_bones: secondary_bones.into(),
+            resume_secondary: vec![false; local.len()],
             blend_from: local.clone(),
             local,
             pending_sample: false,
+            sampled_clips: SampledClips::Single(play.clip),
         })
     }
 
@@ -816,18 +946,67 @@ impl AnimatedPose {
         self.pending_sample = true;
     }
 
-    fn advance(&mut self, skeleton: &Skeleton, motion: &Motion) -> Result<f32> {
+    fn uses_pose_target(&self, bone: usize, selected: Option<(&ModelDefinition, u16)>) -> bool {
+        self.secondary_bones[bone]
+            && !self.resume_secondary[bone]
+            && selected.is_some_and(|(definition, slot)| {
+                definition
+                    .pose_attractions
+                    .iter()
+                    .zip(&definition.secondary_motion)
+                    .any(|(selection, chain)| {
+                        selection.clips.contains(&slot)
+                            && chain
+                                .joints
+                                .iter()
+                                .any(|joint| usize::from(joint.node) == bone)
+                    })
+            })
+    }
+
+    fn advance(
+        &mut self,
+        skeleton: &Skeleton,
+        motion: &Motion,
+        selected: Option<(&ModelDefinition, u16)>,
+    ) -> Result<f32> {
         // Replacements retain the sample already produced by this update.
-        if let Some(weight) = self.sample_pending(skeleton, motion)? {
+        if let Some(weight) = self.sample_pending(skeleton, motion, selected)? {
             return Ok(weight);
         }
         let blending = self.clock.blending();
         let weight = self.clock.step();
-        self.sample(skeleton, motion, weight, blending)?;
+        self.sample(skeleton, motion, weight, blending, selected)?;
         Ok(weight)
     }
 
-    fn sample_pending(&mut self, skeleton: &Skeleton, motion: &Motion) -> Result<Option<f32>> {
+    fn sample_slot(
+        &mut self,
+        definition: &ModelDefinition,
+        slot: u16,
+        advance: bool,
+    ) -> Result<Option<f32>> {
+        let skeleton = &definition.skeleton;
+        let motion = definition.motion(slot)?;
+        let retaining = self.pending_sample && self.clock.blend != 1;
+        let selected = Some((definition, slot));
+        let weight = if advance {
+            Some(self.advance(skeleton, motion, selected)?)
+        } else {
+            self.sample_pending(skeleton, motion, selected)?
+        };
+        if !retaining && weight.is_some_and(|weight| weight > 0.) {
+            self.sampled_clips = SampledClips::Single(slot);
+        }
+        Ok(weight)
+    }
+
+    fn sample_pending(
+        &mut self,
+        skeleton: &Skeleton,
+        motion: &Motion,
+        selected: Option<(&ModelDefinition, u16)>,
+    ) -> Result<Option<f32>> {
         if !std::mem::take(&mut self.pending_sample) {
             return Ok(None);
         }
@@ -839,7 +1018,7 @@ impl AnimatedPose {
         };
         // A one-update transition explicitly replaces this update's sample.
         if self.clock.blend == 1 {
-            self.sample(skeleton, motion, 1., false)?;
+            self.sample(skeleton, motion, 1., false, selected)?;
         }
         Ok(Some(weight))
     }
@@ -850,6 +1029,7 @@ impl AnimatedPose {
         motion: &Motion,
         weight: f32,
         blending: bool,
+        selected: Option<(&ModelDefinition, u16)>,
     ) -> Result<()> {
         // A replacement keeps the outgoing pose until its blend advances.
         if blending && weight == 0. {
@@ -867,17 +1047,17 @@ impl AnimatedPose {
         }
         let mut sampled = Vec::with_capacity(bones);
         for (bone, track) in tracks.into_iter().enumerate() {
-            sampled.push(self.sampled_track(
-                skeleton,
-                track,
-                bone,
-                self.clock.frame,
-                weight,
-                blending,
-            )?);
-        }
-        if !blending {
-            self.blend_from.clone_from(&sampled);
+            // A returning chain track blends from its last authored sample across omitted clips.
+            let blend_bone = blending && !self.uses_pose_target(bone, selected);
+            let pose =
+                self.sampled_track(skeleton, track, bone, self.clock.frame, weight, blend_bone)?;
+            if selected.is_some() && self.secondary_bones[bone] && track.is_none() {
+                self.resume_secondary[bone] = true;
+            } else if !blending {
+                self.blend_from[bone] = pose;
+                self.resume_secondary[bone] = false;
+            }
+            sampled.push(pose);
         }
         self.local = sampled;
         self.pending_sample = false;
@@ -932,6 +1112,7 @@ impl AnimatedPose {
         motion: &Motion,
         bone: usize,
         advance: bool,
+        selected: Option<(&ModelDefinition, u16)>,
     ) -> Result<pose::BonePose> {
         if self.pending_sample {
             return if self.clock.blend == 1 {
@@ -949,7 +1130,14 @@ impl AnimatedPose {
         if weight == 0. {
             return Ok(self.local[bone]);
         }
-        self.sampled_bone(skeleton, motion, bone, clock.frame, weight, blending)
+        self.sampled_bone(
+            skeleton,
+            motion,
+            bone,
+            clock.frame,
+            weight,
+            blending && !self.uses_pose_target(bone, selected),
+        )
     }
 
     fn pose(
@@ -957,36 +1145,22 @@ impl AnimatedPose {
         skeleton: &Skeleton,
         suppress_root: [bool; 3],
     ) -> Result<(pose::Palette, [f32; 3])> {
-        Self::pose_from(&self.local, skeleton, suppress_root)
-    }
-
-    fn pose_from(
-        local: &[pose::BonePose],
-        skeleton: &Skeleton,
-        suppress_root: [bool; 3],
-    ) -> Result<(pose::Palette, [f32; 3])> {
-        let (local, root) = Self::local_values(local, suppress_root);
+        let mut local = Self::local_values(&self.local);
+        let root = Self::suppress_root(&mut local[0], suppress_root);
         Ok((pose::Palette::new(skeleton, local)?, root))
     }
 
-    /// The local values a palette is composed from, and the root translation.
-    fn local_values(
-        local: &[pose::BonePose],
-        suppress_root: [bool; 3],
-    ) -> (Vec<pose::LocalPose>, [f32; 3]) {
-        let root = local[0].translation();
-        let local = local
-            .iter()
-            .enumerate()
-            .map(|(index, &pose)| {
-                let mut pose = pose;
-                if index == 0 {
-                    pose.suppress_translation(suppress_root);
-                }
-                pose.value()
-            })
-            .collect();
-        (local, root)
+    fn local_values(sampled: &[pose::BonePose]) -> Vec<pose::LocalPose> {
+        sampled.iter().map(|bone| bone.value()).collect()
+    }
+
+    /// Retain the adjusted root motion before suppressing the axes used for placement.
+    fn suppress_root(local: &mut pose::LocalPose, axes: [bool; 3]) -> [f32; 3] {
+        let mut root = pose::BonePose::complete(*local);
+        let translation = root.translation();
+        root.suppress_translation(axes);
+        *local = root.value();
+        translation
     }
 }
 
@@ -1024,6 +1198,7 @@ pub(crate) struct Model {
     defeat_alpha: Option<u8>,
     preserve_pose_update: Option<u64>,
     world_override: Option<Matrix>,
+    draw_movement: Option<([f32; 3], [f32; 3])>,
     released_hurt: Option<[Option<u16>; 2]>,
     idle_pose_delay: Option<u8>,
     /// The last composed body palette and the local values it came from. An
@@ -1041,6 +1216,38 @@ pub(crate) struct PreparedPlay {
 }
 
 impl Model {
+    fn sampled_chain_clip(body: &AnimatedPose, parts: &[PosePart], index: usize, root: u16) -> u16 {
+        let source = parts
+            .iter()
+            .find(|part| part.bones.contains(&root))
+            .map_or(body, |part| &part.animation);
+        match &source.sampled_clips {
+            SampledClips::Single(clip) => *clip,
+            SampledClips::ByChain(clips) => clips[index],
+        }
+    }
+
+    fn composed_chain_clips(&self) -> SampledClips {
+        if self.parts.is_empty() {
+            return self.animation.sampled_clips.clone();
+        }
+        SampledClips::ByChain(
+            self.definition
+                .secondary_motion
+                .iter()
+                .enumerate()
+                .map(|(index, chain)| {
+                    Self::sampled_chain_clip(
+                        &self.animation,
+                        &self.parts,
+                        index,
+                        chain.joints[0].node,
+                    )
+                })
+                .collect(),
+        )
+    }
+
     fn projected_bone(&self, bone: u16, advance: bool) -> Result<Matrix> {
         let index = usize::from(bone);
         let (animation, clip) = self
@@ -1055,6 +1262,7 @@ impl Model {
             self.definition.motion(clip)?,
             index,
             advance,
+            Some((&self.definition, clip)),
         )?;
         if let Some((_, scale)) = self.bone_scales.iter().rev().find(|(id, _)| *id == bone) {
             local = pose::BonePose::complete(local.value().with_scale(*scale));
@@ -1126,6 +1334,7 @@ impl Model {
             defeat_alpha: None,
             preserve_pose_update: None,
             world_override: None,
+            draw_movement: None,
             palette: None,
             released_hurt: None,
             idle_pose_delay: Some(0),
@@ -1230,8 +1439,14 @@ impl Model {
 
     pub(crate) fn apply_play(&mut self, prepared: PreparedPlay) {
         if !self.parts.is_empty() {
+            self.animation.sampled_clips = self.composed_chain_clips();
             self.animation.local = self.composed_local();
-            Self::compose_parts(&self.parts, &mut self.animation.blend_from, true);
+            Self::compose_parts(&self.parts, &mut self.animation.blend_from, |part| {
+                &part.blend_from
+            });
+            Self::compose_parts(&self.parts, &mut self.animation.resume_secondary, |part| {
+                &part.resume_secondary
+            });
             self.parts.clear();
         }
         self.clip = prepared.clip;
@@ -1272,7 +1487,11 @@ impl Model {
         );
         let local = self.composed_local();
         let mut blend_from = self.animation.blend_from.clone();
-        Self::compose_parts(&self.parts, &mut blend_from, true);
+        Self::compose_parts(&self.parts, &mut blend_from, |part| &part.blend_from);
+        let mut resume_secondary = self.animation.resume_secondary.clone();
+        Self::compose_parts(&self.parts, &mut resume_secondary, |part| {
+            &part.resume_secondary
+        });
         let part = PosePart {
             clip: binding.clip,
             bound_clip: self
@@ -1281,10 +1500,12 @@ impl Model {
             bones,
             animation: AnimatedPose {
                 secondary_bones: self.animation.secondary_bones.clone(),
+                resume_secondary,
                 clock,
                 blend_from,
                 local,
                 pending_sample: true,
+                sampled_clips: self.composed_chain_clips(),
             },
         };
         if let Some(previous) = self
@@ -1299,24 +1520,29 @@ impl Model {
         Ok(())
     }
 
-    fn composed_local(&self) -> Vec<pose::BonePose> {
+    fn part_locals(&self) -> Vec<pose::BonePose> {
         let mut local = self.animation.local.clone();
-        Self::compose_parts(&self.parts, &mut local, false);
+        Self::compose_parts(&self.parts, &mut local, |part| &part.local);
+        local
+    }
+
+    fn composed_local(&self) -> Vec<pose::BonePose> {
+        let mut local = self.part_locals();
         for &(bone, scale) in &self.bone_scales {
             let value = &mut local[usize::from(bone)];
-            *value = pose::BonePose::complete(value.value().with_scale(scale));
+            *value = value.with_value(value.value().with_scale(scale));
         }
         local
     }
 
-    fn compose_parts(parts: &[PosePart], local: &mut [pose::BonePose], retained: bool) {
+    fn compose_parts<T: Copy>(
+        parts: &[PosePart],
+        local: &mut [T],
+        source: impl Fn(&AnimatedPose) -> &[T],
+    ) {
         // Earlier prepared parts have precedence on overlapping bones.
         for part in parts.iter().rev() {
-            let pose = if retained {
-                &part.animation.blend_from
-            } else {
-                &part.animation.local
-            };
+            let pose = source(&part.animation);
             for &bone in &part.bones {
                 local[usize::from(bone)] = pose[usize::from(bone)];
             }
@@ -1844,7 +2070,7 @@ impl Model {
         advance: bool,
         carried_advance: bool,
     ) -> Result<()> {
-        self.step_with_phases(actor, advance, advance, carried_advance, advance)
+        self.step_with_phases(actor, advance, advance, carried_advance, advance, [0.; 3])
     }
 
     fn step_with_phases(
@@ -1854,6 +2080,7 @@ impl Model {
         advance_presentation: bool,
         carried_advance: bool,
         secondary_advance: bool,
+        draw_offset: [f32; 3],
     ) -> Result<()> {
         if advance_presentation && actor.available() {
             self.blink_ticks = (self.blink_ticks + 1) % BLINK_PERIOD_TICKS;
@@ -1867,25 +2094,22 @@ impl Model {
             advance_presentation,
             carried_advance,
             secondary_advance,
+            draw_offset,
+            self.local_targets(true),
         )
     }
 
     fn sample_for_geometry(&mut self, actor: &Actor, advance: bool) -> Result<()> {
         // Secondary chains retain their history until final placement is known.
         self.sample_pose(advance)?;
-        self.present_body(actor, None)
+        self.present_body(actor, None, [0.; 3], self.local_targets(false))
     }
 
     fn sample_pose(&mut self, advance: bool) -> Result<()> {
         self.sample_main(advance)?;
         for part in &mut self.parts {
-            let motion = self.definition.motion(part.bound_clip)?;
-            if advance {
-                part.animation.advance(&self.definition.skeleton, motion)?;
-            } else {
-                part.animation
-                    .sample_pending(&self.definition.skeleton, motion)?;
-            }
+            part.animation
+                .sample_slot(&self.definition, part.bound_clip, advance)?;
         }
         Ok(())
     }
@@ -1895,18 +2119,17 @@ impl Model {
     fn advance_outgoing(&mut self, advance: &mut bool) -> Result<()> {
         if std::mem::take(advance) {
             self.sample_main(true)?;
+            for weapon in &mut self.weapons {
+                weapon.advance_outgoing_owner_pose()?;
+            }
         }
         Ok(())
     }
 
     fn sample_main(&mut self, advance: bool) -> Result<()> {
-        let motion = self.definition.motion(self.bound_clip)?;
-        let weight = if advance {
-            Some(self.animation.advance(&self.definition.skeleton, motion)?)
-        } else {
-            self.animation
-                .sample_pending(&self.definition.skeleton, motion)?
-        };
+        let weight = self
+            .animation
+            .sample_slot(&self.definition, self.bound_clip, advance)?;
         if let Some(weight) = weight {
             self.shown.clip = self.clip;
             self.shown.frame = self.animation.clock.frame;
@@ -1930,26 +2153,56 @@ impl Model {
         advance: bool,
         carried_advance: bool,
         secondary_advance: bool,
+        draw_offset: [f32; 3],
+        local: Vec<pose::LocalPose>,
     ) -> Result<()> {
-        self.present_body(actor, Some(secondary_advance))?;
+        self.present_body(actor, Some(secondary_advance), draw_offset, local)?;
         for weapon in &mut self.weapons {
-            weapon.step_with_clocks(&self.shown, advance, carried_advance)?;
+            weapon.step_with_clocks(&self.shown, advance, carried_advance, draw_offset)?;
         }
         Ok(())
     }
 
-    fn present_body(&mut self, actor: &Actor, secondary_advance: Option<bool>) -> Result<()> {
-        let (local, root) = if self.parts.is_empty() && self.bone_scales.is_empty() {
-            AnimatedPose::local_values(
-                &self.animation.local,
-                self.definition.suppress_root_translation,
-            )
+    fn local_targets(&self, use_rest_targets: bool) -> Vec<pose::LocalPose> {
+        let parts;
+        let sampled = if self.parts.is_empty() {
+            &self.animation.local
         } else {
-            AnimatedPose::local_values(
-                &self.composed_local(),
-                self.definition.suppress_root_translation,
-            )
+            parts = self.part_locals();
+            &parts
         };
+        let mut local = AnimatedPose::local_values(sampled);
+        if use_rest_targets {
+            // An unbound chain root selects resting child targets on the displayed body.
+            for chain in &self.definition.secondary_motion {
+                let (root, children) = chain.joints.split_first().expect("validated body chain");
+                if !sampled[usize::from(root.node)].has_track() {
+                    for child in children {
+                        let bone = usize::from(child.node);
+                        if sampled[bone].has_track() {
+                            local[bone] =
+                                pose::LocalPose::Trs(self.definition.skeleton.bones[bone].bind);
+                        }
+                    }
+                }
+            }
+        }
+        for &(bone, scale) in &self.bone_scales {
+            let value = &mut local[usize::from(bone)];
+            *value = value.with_scale(scale);
+        }
+        local
+    }
+
+    fn present_body(
+        &mut self,
+        actor: &Actor,
+        secondary_advance: Option<bool>,
+        draw_offset: [f32; 3],
+        mut local: Vec<pose::LocalPose>,
+    ) -> Result<()> {
+        let root =
+            AnimatedPose::suppress_root(&mut local[0], self.definition.suppress_root_translation);
         let definition = Arc::as_ptr(&self.definition) as usize;
         let cached = self.palette.as_ref().and_then(|(owner, key, palette)| {
             (*owner == definition
@@ -1979,12 +2232,29 @@ impl Model {
         let world = placement.world;
         let pose = if let Some(advance) = secondary_advance.filter(|_| !self.secondary.is_empty()) {
             let mut pose = pose::Palette::clone(&palette);
+            for (coordinate, delta) in placement.world[3].iter_mut().zip(draw_offset) {
+                *coordinate += delta;
+            }
+            let attraction = |index: usize, chain: &resonance_content::secondary_motion::Chain| {
+                let clip = Self::sampled_chain_clip(
+                    &self.animation,
+                    &self.parts,
+                    index,
+                    chain.joints[0].node,
+                );
+                self.definition
+                    .pose_attractions
+                    .get(index)
+                    .filter(|selection| selection.clips.contains(&clip))
+                    .map_or(chain.attraction, |selection| selection.gain)
+            };
             secondary::apply(
                 &self.definition.secondary_motion,
                 &mut self.secondary,
                 &mut pose,
                 placement,
                 advance,
+                Some(&attraction),
             )?;
             Arc::new(pose)
         } else {
@@ -2064,26 +2334,24 @@ impl ModelSampler {
             motion,
             sample.blend_weight,
             sample.blend_weight < 1.,
+            Some((&model.definition, model.bound_clip)),
         )?;
+        if sample.blend_weight > 0. {
+            model.animation.sampled_clips = SampledClips::Single(model.bound_clip);
+        }
         model.shown.clip = sample.clip;
         model.shown.frame = sample.frame;
         model.shown.blend_weight = sample.blend_weight;
-        // Controllers affect this displayed pose and its weapon attachments.
-        // Keep the authored pose for the next sample/cross-fade so relative
-        // adjustments cannot accumulate on paused frames.
-        let authored = model.animation.local.clone();
-        for (index, (local, bone)) in model
-            .animation
-            .local
+        // Apply scene controllers to the displayed targets, leaving the authored blend source intact.
+        let mut local = model.local_targets(true);
+        for (index, (value, bone)) in local
             .iter_mut()
             .zip(&model.definition.skeleton.bones)
             .enumerate()
         {
-            *local = pose::BonePose::complete(adjust(index as u16, bone, local.value()));
+            *value = adjust(index as u16, bone, *value);
         }
-        let result = model.present(actor, advance, advance, advance);
-        model.animation.local = authored;
-        result?;
+        model.present(actor, advance, advance, advance, [0.; 3], local)?;
         model.sample_shadow(actor);
         Ok((model.shown.clone(), model.weapon_frames()))
     }

@@ -407,6 +407,17 @@ mod tests {
                 (50, 70, 8, 50),
             ]
         );
+        for normal in &table.normal_attacks[4] {
+            use resonance_content::battle_normal::Event;
+            let hide_ticks = normal.events.iter().filter_map(|(at, event)| match event {
+                Event::WeaponVisibility { visible: false, .. } => Some(*at),
+                _ => None,
+            });
+            assert!(
+                hide_ticks.eq([3, 3]),
+                "Sheena hides two cards at the opening blend"
+            );
+        }
         let names = Mappings::new(
             PartyCharacterId::ALL
                 .into_iter()
@@ -423,7 +434,7 @@ mod tests {
                     start: 0.,
                     end: None,
                     rate,
-                    blend: 1,
+                    blend: 0,
                     repeat: false,
                 }),
             );

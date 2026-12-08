@@ -145,7 +145,21 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
             }
             let (mut voiced, mut sounded, mut recovered, mut completed) =
                 (false, false, false, false);
-            let (mut effect, mut hidden_cards, mut hit) = (false, false, false);
+            let (mut effect, mut hit) = (false, false);
+            let opening_clip = match &bindings[selection].execution {
+                resonance_battle::ActionExecution::Attack(attack) => {
+                    attack.events.iter().find_map(|(_, event)| {
+                        if let resonance_battle::AttackEvent::Pose(pose) = event {
+                            Some(pose.motion.clip)
+                        } else {
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+            let mut first_card_pose = None;
+            let mut card_changes = Vec::new();
             for update in 0..180 {
                 let mut frame = active.step(BattleInput {
                     actions: if update == 0 {
@@ -175,10 +189,44 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
                     }
                 }
                 effect |= crate::effects(&frame).next().is_some();
-                hidden_cards |= frame.weapons.iter().any(|weapon| !weapon.visible);
+                if character == battle::party::Character::Sheena as u8 {
+                    if first_card_pose.is_none()
+                        && frame
+                            .models
+                            .iter()
+                            .any(|model| model.actor == ids[0] && Some(model.clip) == opening_clip)
+                    {
+                        first_card_pose = Some(update);
+                    }
+                    let mut visible = [false; 4];
+                    for weapon in frame.weapons.iter().filter(|w| w.owner == ids[0]) {
+                        if let Some(slot) = weapon.slot {
+                            visible[usize::from(slot.0)] = weapon.visible;
+                        }
+                    }
+                    if card_changes
+                        .last()
+                        .is_none_or(|&(_, prior)| prior != visible)
+                    {
+                        card_changes.push((update, visible));
+                    }
+                }
                 recovered |= frame.actors[0].activity == Activity::Recovering;
                 if frame.actions.is_empty() {
                     completed = true;
+                    if character == battle::party::Character::Sheena as u8 {
+                        let opening = first_card_pose.context("missing Sheena opening pose")?;
+                        let cards = if matches!(selection, 0 | 2 | 6) {
+                            [true, false, true, false]
+                        } else {
+                            [false, true, false, true]
+                        };
+                        assert_eq!(
+                            card_changes,
+                            [(0, [true; 4]), (opening + 3, cards), (update, [true; 4])],
+                            "Sheena selector {selection}"
+                        );
+                    }
                     break;
                 }
             }
@@ -190,10 +238,6 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
                 missed_contacts.push(format!("{name} selector {selection}"));
             }
             if character == battle::party::Character::Sheena as u8 {
-                assert!(
-                    hidden_cards,
-                    "Sheena selector {selection} did not select a card hand"
-                );
                 assert_eq!(
                     effect,
                     !matches!(selection, 1 | 4),

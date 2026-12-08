@@ -1369,6 +1369,7 @@ fn passive_groups_repeat_per_owner_pause_and_retire() -> Result<()> {
     }])?;
     let mut frame = frame();
     frame.weapons.push(crate::WeaponFrame {
+        normal_draw_override: None,
         attachment: None,
         owner: ActorId(0),
         slot: Some(crate::WeaponSlot(0)),

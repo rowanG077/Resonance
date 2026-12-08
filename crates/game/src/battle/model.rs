@@ -215,7 +215,8 @@ pub(super) fn body(
         .diagnostics()
         .attempt("battle blink", profile.blinks())?
         .unwrap_or_default();
-    let model = ModelDefinition {
+    let mut model = ModelDefinition {
+        pose_attractions: ModelDefinition::prepare_pose_attractions(&scene.secondary_motion),
         tint: [64, 64, 64, profile.body_alpha],
         fade_on_defeat: profile.death_motion == 0 && !profile.traits.retain_defeated_body,
         secondary_motion: scene.secondary_motion.prepare(&scene.bone_names)?,
@@ -255,6 +256,15 @@ pub(super) fn body(
         )?),
         motions,
     };
+    for clip in &scene.clips {
+        if model.motions.contains_key(&clip.resource_slot) {
+            model.bind_pose_attractions(
+                clip.resource_slot,
+                &clip.pose_chains,
+                &scene.secondary_motion,
+            )?;
+        }
+    }
     Ok(Arc::new(model))
 }
 

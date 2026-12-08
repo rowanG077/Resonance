@@ -241,6 +241,7 @@ pub struct Models {
     equipment: BTreeMap<(ActorId, u16), Vec<Arc<WeaponDefinition>>>,
     diagnostics: Diagnostics,
     advanced_update: Option<u64>,
+    pub(super) draw_update: Option<u64>,
     hit_stopped: Vec<bool>,
     pub(super) approach_centers: Vec<Vec<[f32; 3]>>,
     pub(super) approach_geometry_active: bool,
@@ -299,6 +300,7 @@ impl Models {
             equipment,
             diagnostics,
             advanced_update: None,
+            draw_update: None,
             hit_stopped: vec![false; actors.len()],
             weapon_overrides: BTreeMap::new(),
         })
@@ -527,7 +529,7 @@ impl Models {
         });
     }
 
-    /// Requests are consumed once. Drawing always uses the completed native positions.
+    /// Consume requests once and publish the completed pose at its sampled placement.
     pub fn advance(
         &mut self,
         frame: &mut BattleFrame,
@@ -602,6 +604,12 @@ impl Models {
         let mut requests = std::mem::take(&mut frame.model_requests);
         frame.models.clear();
         frame.weapons.clear();
+        // Hosted children consume the host displacement during both simulation and drawing.
+        let mut hosted_offsets = if hosted.is_empty() {
+            Vec::new()
+        } else {
+            vec![[0.; 3]; self.models.len()]
+        };
         for (index, actor) in frame.actors.iter().enumerate().take(self.models.len()) {
             let ticking = !already_advanced
                 && (clock == BattleClock::Running
@@ -643,17 +651,15 @@ impl Models {
                         .bones
                         .get(usize::from(child.anchor.bone))
                         .context("hosted participant is missing its host bone")?;
-                    Ok::<_, anyhow::Error>(resonance_content::animation::multiply(
-                        host.shown.world,
-                        bone,
-                    ))
+                    let world = resonance_content::animation::multiply(host.shown.world, bone);
+                    Ok::<_, anyhow::Error>((world, hosted_offsets[child.host.index()]))
                 })
                 .transpose()?;
             if let Some(model) = &mut self.models[index] {
                 if !already_advanced && phase != UpdatePhase::FinishPose {
                     model.shown.particle_world = model.shown.world;
                 }
-                model.world_override = inherited_world;
+                model.world_override = inherited_world.map(|(world, _)| world);
             }
             for request in requests.extract_if(.., |request| {
                 request.actor().index() == index && (!pose_only || request.changes_body_pose())
@@ -667,6 +673,23 @@ impl Models {
             if model.fixture_defeated_hidden && actor.availability == ActorAvailability::Active {
                 model.fixture_defeated_hidden = false;
                 model.shown.visible = true;
+            }
+            let draw_offset = if frame.combat_active {
+                inherited_world
+                    .map(|(_, offset)| offset)
+                    .or_else(|| {
+                        let (start, end) = model.draw_movement?;
+                        (end == actor.position).then(|| {
+                            let shake = actor.reaction.hit_shake_offset();
+                            std::array::from_fn(|axis| start[axis] - (end[axis] + shake[axis]))
+                        })
+                    })
+                    .unwrap_or([0.; 3])
+            } else {
+                [0.; 3]
+            };
+            if let Some(offset) = hosted_offsets.get_mut(index) {
+                *offset = draw_offset;
             }
             let result = (|| {
                 let settle = settle
@@ -692,11 +715,12 @@ impl Models {
                     .iter()
                     .filter(|flight| flight.owner.index() == index)
                 {
+                    let [x, y, z] = flight.direction;
+                    let yaw = Quat::from_rotation_y(x.atan2(z));
+                    let pitch =
+                        Quat::from_rotation_x(std::f32::consts::PI + y.clamp(-1., 1.).acos());
                     let world = Mat4::from_rotation_translation(
-                        Quat::from_rotation_arc(
-                            Vec3::NEG_Y,
-                            Vec3::from_array(flight.direction).normalize_or(Vec3::Z),
-                        ),
+                        yaw * pitch,
                         Vec3::from_array(flight.position),
                     )
                     .to_cols_array_2d();
@@ -740,6 +764,7 @@ impl Models {
                     advance,
                     ticking,
                     advance || releasing,
+                    draw_offset,
                 )?;
                 let mut tint = model.definition.tint;
                 if let Some(flash) = &mut model.tint_flash {
@@ -792,6 +817,10 @@ impl Models {
                 *slot = None;
                 continue;
             }
+            // Contact passes consume the model's sampled geometry directly.
+            if phase != UpdatePhase::Complete {
+                continue;
+            }
             let visible = actor.availability != crate::ActorAvailability::Absent
                 && frame.enemy_presentation.as_ref().is_none_or(|scene| {
                     scene.hidden_enemy != Some(model.shown.actor)
@@ -809,13 +838,33 @@ impl Models {
                     .is_none_or(|scene| !scene.hidden.contains(&ActorId(index as u8)));
             let mut body = model.render_frame(actor);
             body.visible &= visible;
-            frame.models.push(body);
-            frame
-                .weapons
-                .extend(model.weapon_frames().into_iter().map(|mut weapon| {
+            for (coordinate, delta) in body.world[3].iter_mut().zip(draw_offset) {
+                *coordinate += delta;
+            }
+            for equipment in &model.weapons {
+                let hidden = actor
+                    .hidden_normal_weapons
+                    .contains(&equipment.definition.slot);
+                let draw_hidden = if self.draw_update == Some(frame.update) {
+                    equipment.normal_draw_hidden
+                } else {
+                    hidden
+                };
+                for mut weapon in equipment.frames().cloned() {
+                    if body.world[3] != model.shown.world[3]
+                        && let Some(attachment) = weapon.attachment
+                    {
+                        weapon.world = attachment.world(&body);
+                    }
                     weapon.visible &= visible;
-                    weapon
-                }));
+                    if weapon.visible && draw_hidden != hidden {
+                        weapon.normal_draw_override = Some(!draw_hidden);
+                    }
+                    weapon.visible &= !hidden;
+                    frame.weapons.push(weapon);
+                }
+            }
+            frame.models.push(body);
         }
         if pose_only {
             frame.model_requests = requests;
@@ -941,7 +990,9 @@ impl Models {
                     model.definition.motion(model.bound_clip)?,
                     1.,
                     false,
+                    Some((&model.definition, model.bound_clip)),
                 )?;
+                model.animation.sampled_clips = super::SampledClips::Single(model.bound_clip);
                 model.animation.pending_sample = pending;
                 if let Some((clip, pose)) = secondary {
                     model
