@@ -358,6 +358,11 @@ impl Selection<'_, '_> {
         let mut choices: Vec<_> = self
             .offensive_candidates(target)
             .filter(|row| {
+                battle
+                    .action_candidate(owner, row.action, row.ai_range)
+                    .is_ok()
+            })
+            .filter(|row| {
                 strategy
                     .opening_weapon
                     .is_none_or(|v| v == row.capabilities.uses_weapon_reach)

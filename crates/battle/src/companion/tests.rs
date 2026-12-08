@@ -612,6 +612,25 @@ fn opening_melee_rejection_happens_after_sampling_and_the_reserve_roll() -> Resu
 }
 
 #[test]
+fn grounded_companion_falls_back_to_normals_with_only_an_aerial_arte_enabled() -> Result<()> {
+    let owner = ActorId(2);
+    let mut prepared = prepared_combo_arte(true)?;
+    let setup = &mut prepared.resources.actor_setup[owner.index()];
+    let companion = setup.companion.as_mut().unwrap();
+    companion.character = crate::Character::Regal;
+    companion.initial_policy = [1, 1, 6];
+    setup.techniques[0].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
+    let battle = prepared.finish()?;
+    let mut random = battle.random;
+    let opening = selector(&battle, owner, &mut random, None).opening()?;
+    let OpeningAction::Action { request, .. } = opening.action else {
+        panic!("Regal should approach for a normal attack");
+    };
+    assert!(battle.prepared.actions[request.action].normal.is_some());
+    Ok(())
+}
+
+#[test]
 fn grounded_normal_opening_preserves_rising_until_an_approach_reselects_it() -> Result<()> {
     for expected in [
         NormalAttack::Neutral,
