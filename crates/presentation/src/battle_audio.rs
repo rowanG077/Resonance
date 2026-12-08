@@ -921,7 +921,8 @@ impl Frames {
                     )?)))?;
                     self.music.as_mut().unwrap().fade = Fade::new(0., 1., u64::from(fade))?;
                 } else if let Some(music) = &mut self.music {
-                    music.fade = Fade::new(music.fade.value(), 0., u64::from(fade))?;
+                    let current = music.fade.with_ceiling(self.levels[0]);
+                    music.fade = Fade::new(current.value(), 0., u64::from(fade))?;
                 }
                 self.battle.as_mut().unwrap().stop_music = track.is_none();
                 debug!(

@@ -979,8 +979,9 @@ impl Frames {
                     (u64::from(duration_ticks) * u64::from(RATE) * UPDATE_RATE_DENOMINATOR)
                         .div_ceil(UPDATE_RATE_NUMERATOR);
                 if let Some(music) = &mut self.music {
+                    let current = music.fade.with_ceiling(self.levels[0]);
                     music.fade =
-                        Fade::from_frames(music.fade.value(), f32::from(volume) / 127., duration)?;
+                        Fade::from_frames(current.value(), f32::from(volume) / 127., duration)?;
                 }
             }
             AudioCommand::Sound {
@@ -1155,15 +1156,15 @@ impl Frames {
         let effects_level = f32::from(levels[1]) / 127.;
         let voice_level = self.assets.voice_gains[usize::from(levels[2])];
         let diagnostics = self.assets.diagnostics.clone();
-        if let Some(music) = &mut self.music
+        if self.frame.is_multiple_of(BLOCK_FRAMES as u64)
+            && let Some(music) = &mut self.music
             && diagnostics
                 .attempt(
                     "music playback",
                     music
                         .player
                         .prepare(
-                            block_gains(master, Some(music.fade))
-                                .map(|v| v * music.player.gain(levels[0])),
+                            music.player.gains(master, music.fade, levels[0]),
                             self.frame,
                             &mut self.music_block,
                         )
@@ -1180,7 +1181,7 @@ impl Frames {
             if diagnostics
                 .attempt(
                     "sound playback",
-                    sound.prepare_shared(|| block_gains(master, None).map(|v| v * effects_level)),
+                    sound.prepare_shared(|| block_gains(master).map(|v| v * effects_level)),
                 )?
                 .is_some()
             {
@@ -1297,11 +1298,8 @@ impl Frames {
 }
 
 /// Preview the control updates in the next transport block.
-fn block_gains(master: Fade, music: Option<Fade>) -> [f32; CONTROLS_PER_BLOCK] {
-    std::array::from_fn(|quantum| {
-        let frames = quantum as u64 * CONTROL_FRAMES as u64;
-        master.value_at(frames) * music.as_ref().map_or(1., |fade| fade.value_at(frames))
-    })
+fn block_gains(fade: Fade) -> [f32; CONTROLS_PER_BLOCK] {
+    std::array::from_fn(|quantum| fade.value_at((quantum * CONTROL_FRAMES) as u64))
 }
 impl Iterator for Frames {
     type Item = f32;
@@ -3433,7 +3431,6 @@ pub(super) mod tests {
 
     #[test]
     fn score_block_gains_preview_elapsed_time_without_advancing_the_fade() {
-        let master = Fade::new(1., 1., 0).unwrap();
         let duration_ms = 10;
         let duration_frames = (duration_ms * u64::from(RATE)).div_ceil(1000);
         let mut fade = Fade::new(1., 0., duration_ms).unwrap();
@@ -3443,7 +3440,7 @@ pub(super) mod tests {
             let elapsed = elapsed_frames + quantum as u64 * CONTROL_FRAMES as u64;
             (1. - elapsed as f64 / duration_frames as f64) as f32
         });
-        assert_eq!(block_gains(master, Some(fade)), expected);
+        assert_eq!(block_gains(fade), expected);
         assert_eq!(
             fade.value(),
             expected[0],
@@ -3452,7 +3449,7 @@ pub(super) mod tests {
         fade.advance(duration_frames - elapsed_frames - 1);
         assert!(fade.value() > 0.);
         fade.advance(1);
-        assert_eq!(block_gains(master, Some(fade)), [0.; CONTROLS_PER_BLOCK]);
+        assert_eq!(block_gains(fade), [0.; CONTROLS_PER_BLOCK]);
     }
 
     #[test]

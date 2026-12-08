@@ -117,8 +117,13 @@ impl Playback {
             world,
             memory,
         )?;
+        let music_level = parent
+            .world
+            .party
+            .as_ref()
+            .map_or(127, |party| party.settings.preferences.volumes.music);
         parent.world.audio_commands.push(AudioCommand::MusicVolume {
-            volume: 127 / 2,
+            volume: music_level / 2,
             duration_ticks: 60,
         });
         parent
