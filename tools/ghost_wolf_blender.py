@@ -14,11 +14,12 @@ import tempfile
 
 
 def sources(assets):
-    body = json.loads((assets / 'meshes/characters/lloyd/model.json').read_text())
-    sword = json.loads((assets / 'meshes/equipment/wooden-blade/equipment.json').read_text())['parts']['0']['layers'][0]
+    body = json.loads((assets / 'models/field/characters/lloyd/model.jsonc').read_text())
+    weapon = json.loads((assets / 'meshes/equipment/wooden-blade/equipment.jsonc').read_text())['parts']['0']
+    body_part, sword = body['parts'][0], weapon['layers'][0]
     return [
-        ('body', body['parts'][0], body['shared']['textures']),
-        ('sword', sword, sword['textures']),
+        ('body', body_part, body_part.get('textures', body.get('shared', {}).get('textures', []))),
+        ('sword', sword, sword.get('textures', weapon.get('shared', {}).get('textures', []))),
     ]
 
 
@@ -615,10 +616,10 @@ def main():
                     '--assets', str(assets), '--preview', str(preview), '--source', str(source)], check=True)
     if args.operation == 'export':
         sanitize_blend_pose_cache(source)
-        reference = json.loads((source.parent.parent / 'example.json').read_text())['motion_reference']
+        skeleton = sources(assets)[0][1]['mesh']
         temporary = preview / 'delta.glb'
-        export_reference_motion(preview / 'absolute.glb', assets / reference['skeleton'],
-                                assets / reference['motion'], temporary, reference['frame'])
+        export_reference_motion(preview / 'absolute.glb', assets / skeleton,
+                                assets / IDLE_MOTION, temporary, 0.0)
         temporary.replace(args.destination)
         print(f'Exported authored reference-relative motion to {args.destination}')
 

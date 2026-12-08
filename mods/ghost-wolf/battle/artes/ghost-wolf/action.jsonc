@@ -1,15 +1,16 @@
+// Named motion and resource keys; all choreography is ordinary authored data.
 {
   "motions": {
-    "110": "battle/artes/ghost-wolf/ghost-wolf.glb"
+    "ghost-wolf": {
+      "file": "battle/artes/ghost-wolf/ghost-wolf.glb",
+      "reference": {
+        "file": "battle/party/lloyd/default/animations/idle.glb",
+        "frame": 0.0
+      }
+    }
   },
-  "effects": "battle/artes/ghost-wolf/effects.json",
-  "unison": {
-    "native_id": 1000,
-    "altitude": 0,
-    "distance": 80,
-    "duration": 62
-  },
-  "attack": {
+  "execution": {
+    "kind": "martial",
     "duration": 56,
     "recovery": 6,
     "chain_at": 48,
@@ -18,7 +19,7 @@
         0,
         {
           "pose": {
-            "clip": "slot-110",
+            "clip": "ghost-wolf",
             "end": 26.5,
             "rate": 0.5,
             "blend": 3
@@ -49,9 +50,7 @@
       [
         6,
         {
-          "voice": {
-            "stream": 104
-          }
+          "voice": "audio/sounds/speech/battle/lloyd/voice-0104"
         }
       ],
       [
@@ -82,13 +81,13 @@
       [
         16,
         {
-          "effect": 0
+          "effect": "battle/effects/ghost-wolf/launch"
         }
       ],
       [
         16,
         {
-          "sound": 60
+          "sound": "audio/sounds/effects/cue-0060"
         }
       ],
       [
@@ -113,7 +112,7 @@
               "hitstun": 40,
               "cooldown": 255,
               "recoil": 0,
-              "effect": 2
+              "effect": "battle/effects/ghost-wolf/impact"
             }
           }
         }
@@ -133,7 +132,7 @@
       [
         26,
         {
-          "effect": 1
+          "effect": "battle/effects/ghost-wolf/vapor"
         }
       ],
       [
@@ -172,7 +171,7 @@
       [
         30,
         {
-          "sound": 60
+          "sound": "audio/sounds/effects/cue-0060"
         }
       ],
       [
@@ -209,7 +208,7 @@
               "hitstun": 32,
               "cooldown": 255,
               "recoil": 1,
-              "effect": 4
+              "effect": "battle/effects/ghost-wolf/finisher"
             }
           }
         }
