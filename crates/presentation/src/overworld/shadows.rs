@@ -1,4 +1,4 @@
-//! Project the visible flight formation onto the terrain and water below it.
+//! Project overworld actors onto the terrain and water around the player.
 use super::*;
 use bevy::{
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
@@ -6,9 +6,18 @@ use bevy::{
 };
 
 const LAYER: usize = 33;
+const RHEAIRD: Model = Model::Actor(symphonia_constants::WorldActorId::Rheaird.raw());
 
 #[derive(Component)]
-pub(super) struct LeadCraft;
+pub(super) struct Anchor;
+
+pub(super) fn is_anchor(model: Model, flight: Option<usize>) -> bool {
+    matches!(model, Model::Actor(1..=9)) || (model == RHEAIRD && flight == Some(0))
+}
+
+pub(super) fn casts(model: Model) -> bool {
+    matches!(model, Model::Actor(1..=9 | 204..=212) | RHEAIRD)
+}
 
 pub(super) fn caster_layers() -> RenderLayers {
     RenderLayers::layer(0).with(LAYER)
@@ -54,13 +63,10 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 }
 
 fn follow(
-    lead: Query<
-        (&Transform, &Visibility),
-        (
-            With<LeadCraft>,
-            With<Instance>,
-            Without<crate::native::ShadowCamera>,
-        ),
+    owner: State,
+    anchors: Query<
+        (&Instance, &Transform, &Visibility),
+        (With<Anchor>, Without<crate::native::ShadowCamera>),
     >,
     field: Query<
         &Camera,
@@ -74,18 +80,23 @@ fn follow(
     let Ok((mut camera, mut transform)) = shadows.single_mut() else {
         return;
     };
-    let active = lead
-        .single()
-        .ok()
-        .filter(|(_, visibility)| **visibility != Visibility::Hidden)
-        .filter(|_| field.iter().any(|camera| camera.is_active));
-    if camera.is_active != active.is_some() {
-        camera.is_active = active.is_some();
+    let anchor = owner.get().and_then(|scene| {
+        let model = match scene.session.travel.displayed_mount() {
+            Mount::Foot | Mount::Noishe => Model::Actor(scene.leader()),
+            Mount::Rheairds => RHEAIRD,
+            Mount::Ship => return None,
+        };
+        anchors.iter().find_map(|(instance, transform, visibility)| {
+            (instance.model == model && *visibility != Visibility::Hidden).then_some(transform)
+        })
+    });
+    let active = anchor.is_some() && field.iter().any(|camera| camera.is_active);
+    if camera.is_active != active {
+        camera.is_active = active;
     }
-    if let Some((lead, _)) = active {
-        // Keep the projection centered on the craft between simulation ticks.
+    if let Some(anchor) = anchor {
         transform.set_if_neq(Transform::from_translation(
-            lead.translation + Vec3::Z * 512.,
+            anchor.translation + Vec3::Z * 512.,
         ));
     }
 }

@@ -715,8 +715,8 @@ fn instances(
                     },
                 ))
                 .id();
-            if model == Model::Actor(200) && flight == Some(0) && index == 0 {
-                commands.entity(root).insert(shadows::LeadCraft);
+            if index == 0 && shadows::is_anchor(model, flight) {
+                commands.entity(root).insert(shadows::Anchor);
             }
             crate::model_asset::instantiate(&mut commands, root, part.scene.clone());
         }
@@ -862,7 +862,7 @@ fn bind(
                             order,
                             bevy::mesh::MeshTag::with_type::<Instance>(0),
                         ));
-                    if matches!(instance.model, Model::Actor(200 | 204..=212)) {
+                    if shadows::casts(instance.model) {
                         commands.entity(entity).insert(shadows::caster_layers());
                     }
                     if let Model::Tile(tile, _) = instance.model {
