@@ -29,7 +29,9 @@ pub struct Environment {
     /// Acceleration in simulation coordinates, such as wind.
     pub acceleration: Vec3,
     /// Minimum height for free joints, applied after body-plane collision.
-    pub floor: Option<f32>,
+    pub floor: Option<(UpAxis, f32)>,
+    /// Retain the last relaxation pass and collision response on fighters and their equipped models.
+    pub relaxed_constraints: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -119,7 +121,9 @@ impl Simulation {
                     }
                 }
             }
-            self.positions[0] = targets[0];
+            if !environment.relaxed_constraints {
+                self.positions[0] = targets[0];
+            }
             if let Some((normal, offset, strength)) = plane {
                 let root = self.positions[0];
                 for position in self.positions.iter_mut().skip(1) {
@@ -129,18 +133,20 @@ impl Simulation {
                     }
                 }
             }
-            if let Some(floor) = environment.floor {
+            if let Some((axis, floor)) = environment.floor {
                 for position in self.positions.iter_mut().skip(1) {
-                    position[environment.up.index()] = position[environment.up.index()].max(floor);
+                    position[axis.index()] = position[axis.index()].max(floor);
                 }
             }
             // Collision projection can stretch a rotating chain after relaxation.
             // Keep each free joint within its segment's authored reach before
             // turning that corrected displacement into next tick's momentum.
-            for (index, &length) in lengths.iter().enumerate() {
-                let parent = self.positions[index];
-                let delta = self.positions[index + 1] - parent;
-                self.positions[index + 1] = parent + delta.clamp_length_max(length);
+            if !environment.relaxed_constraints {
+                for (index, &length) in lengths.iter().enumerate() {
+                    let parent = self.positions[index];
+                    let delta = self.positions[index + 1] - parent;
+                    self.positions[index + 1] = parent + delta.clamp_length_max(length);
+                }
             }
             for (index, joint) in chain.joints.iter().enumerate() {
                 self.velocity[index] = (self.positions[index] - previous[index]) * joint.damping;
@@ -187,7 +193,8 @@ mod tests {
                 Environment {
                     up,
                     acceleration: Vec3::X,
-                    floor: Some(25.),
+                    floor: Some((up, 25.)),
+                    ..Default::default()
                 },
             );
             assert_eq!(simulation.positions()[0], targets[0]);
@@ -287,7 +294,7 @@ mod tests {
                 1,
                 Environment {
                     up: UpAxis::Y,
-                    floor: Some(5.),
+                    floor: Some((UpAxis::Y, 5.)),
                     ..Default::default()
                 },
             );

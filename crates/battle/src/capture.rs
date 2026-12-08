@@ -376,15 +376,20 @@ mod tests {
             let visible = |battle: &mut Battle, expected: bool| -> Result<()> {
                 let mut frame = battle.snapshot();
                 battle.advance_models(&mut frame, crate::BattleClock::Held, false)?;
-                assert_eq!(
-                    frame
-                        .models
-                        .iter()
-                        .find(|model| model.actor == victim)
-                        .unwrap()
-                        .visible,
-                    expected
-                );
+                let body = frame
+                    .models
+                    .iter()
+                    .find(|model| model.actor == victim)
+                    .unwrap();
+                assert_eq!(body.visible, expected);
+                if battle.is_captured(victim) {
+                    let placement =
+                        battle.models().unwrap().body_placements()[victim.index()].unwrap();
+                    assert_eq!(
+                        body.world, placement,
+                        "the victim follows the current hand pose"
+                    );
+                }
                 assert_eq!(
                     frame
                         .weapons

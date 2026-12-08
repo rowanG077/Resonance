@@ -14,7 +14,7 @@ fn fixture_hidden_defeat_requires_death_and_ends_on_revival() -> Result<()> {
         battle.actors(),
         [Some(Arc::new(crate::tests::model_definition(
             7,
-            [(0, 100.)],
+            [(0, 100.), (1, 100.)],
         )))],
     )?;
     let restore = ModelRequest::FixtureClock {
@@ -33,12 +33,28 @@ fn fixture_hidden_defeat_requires_death_and_ends_on_revival() -> Result<()> {
     );
     frame.actors[0].state.hp = 0;
     frame.actors[0].state.availability = ActorAvailability::Dead;
+    frame.model_requests.push(ModelRequest::Play {
+        actor: ActorId(0),
+        motion: MotionBinding {
+            model: ResourceId(7),
+            clip: 1,
+        },
+        pose: Pose {
+            blend: 0,
+            ..Default::default()
+        },
+    });
     frame.model_requests.push(restore);
     for _ in 0..10 {
         frame.update += 1;
         models.advance(&mut frame, BattleClock::Running, false)?;
         assert!(!frame.models[0].visible);
-        assert!(!models.models[0].as_ref().unwrap().in_results);
+        let model = models.models[0].as_ref().unwrap();
+        assert!(matches!(
+            model.animation.sampled_clips,
+            super::SampledClips::Single(1)
+        ));
+        assert!(!model.in_results);
     }
     frame.actors[0].state.hp = 1;
     frame.actors[0].state.availability = ActorAvailability::Active;
@@ -194,10 +210,16 @@ fn hit_stop_resumes_actor_before_model_playback() -> Result<()> {
     assert_eq!(step(&mut battle)?.models[0].frame, 8.5);
     assert_eq!(step(&mut battle)?.models[0].frame, 9.);
     battle.actors[0].hit_stop = 2;
-    // Recorded half-frame playback: two actor holds, then one model resume hold.
-    for expected in [9., 9., 9., 9.5] {
+    battle.actors[0]
+        .reaction
+        .contact_feedback(crate::GuardResult::None);
+    let origin = battle.actors[0].position;
+    // The shake uses the preceding placement, even on a held animation update.
+    for (expected, offset) in [(9., 0.), (9., 36.), (9., 0.), (9.5, 28.)] {
         let mut frame = step(&mut battle)?;
         assert_eq!(frame.models[0].frame, expected);
+        assert_eq!(frame.models[0].world[3][0], origin[0] + offset);
+        assert_eq!(frame.actors[0].position, origin);
         battle.advance_models(&mut frame, BattleClock::Running, false)?;
         assert_eq!(frame.models[0].frame, expected);
     }
@@ -284,7 +306,27 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
         .unwrap()
         .weapon_visible(Some(WeaponSlot(0)), false)?;
     let ordinary = models.models[0].as_ref().unwrap().weapon_frames();
+    // A companion can still be holding a normal attack when Unison saves its equipment.
+    // Its temporary mask ends at staging, while ordinary visibility survives restoration.
+    models.begin_draw_movement(std::slice::from_ref(&frame.actors[0].state), frame.update);
+    frame.actors[0]
+        .hidden_normal_weapons
+        .insert(Some(WeaponSlot(1)));
+    models.advance(&mut frame, BattleClock::Held, false)?;
+    assert!(frame.weapons.iter().all(|weapon| !weapon.visible));
+    // The ordinary hidden weapon stays hidden while the normal switches the other mesh.
+    assert!(!frame.weapons[0].draw_visible());
+    assert!(frame.weapons[1].draw_visible());
+    models.advance(&mut frame, BattleClock::Held, false)?;
+    assert!(frame.weapons[1].draw_visible());
+    frame.update += 1;
+    models.begin_draw_movement(std::slice::from_ref(&frame.actors[0].state), frame.update);
+    frame.actors[0].hidden_normal_weapons.clear();
+    models.advance(&mut frame, BattleClock::Held, false)?;
+    assert!(frame.weapons[1].visible);
+    assert!(!frame.weapons[1].draw_visible());
     models.begin_unison_weapons();
+    frame.actors[0].hidden_normal_weapons.clear();
     models.override_unison_weapons(owner, std::slice::from_ref(&temporary))?;
     let shown = models.models[0].as_ref().unwrap().weapon_frames();
     assert_eq!(shown[0].resource, ResourceId(12));
@@ -316,6 +358,58 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
         vec![ordinary[1].clone()]
     );
     models.end_unison_weapons();
+    Ok(())
+}
+
+fn assert_weapon_placement_during_movement(
+    models: &mut Models,
+    frame: &mut crate::BattleFrame,
+) -> Result<()> {
+    let owner = frame.models[0].actor;
+    let previous_placement = frame.models[0].world;
+    let start = [20., 0., 0.];
+    frame.actors[0].position = start;
+    frame.weapon_flights.push(crate::WeaponFlightFrame {
+        owner,
+        slot: WeaponSlot(0),
+        position: [100., 40., 0.],
+        direction: [1., 0., 0.],
+    });
+    models.advance(frame, BattleClock::Held, false)?;
+    assert_eq!(frame.models[0].world[3][0], 20.);
+    assert_eq!(frame.weapons[0].world[3], [100., 40., 0., 1.]);
+
+    // A movement visit publishes its new actor position while drawing its pose at the old one.
+    frame.combat_active = true;
+    let end = [34., 21., -2.];
+    models.begin_draw_movement(std::slice::from_ref(&frame.actors[0].state), frame.update);
+    frame.actors[0].position = end;
+    models.finish_draw_movement(std::slice::from_ref(&frame.actors[0].state));
+    for _ in 0..2 {
+        models.advance(frame, BattleClock::Held, false)?;
+        assert_eq!(frame.actors[0].position, end);
+        assert_eq!(&models.body_placements()[0].unwrap()[3][..3], &end);
+        assert_eq!(&frame.models[0].world[3][..3], &start);
+        assert_eq!(frame.weapons[0].world[3], [100., 40., 0., 1.]);
+    }
+    let [x, y, z, _] = frame.weapons[0].world[0];
+    assert!(glam::Vec3::new(x, y, z).distance(glam::Vec3::NEG_Z) < 0.0001);
+    let hand = models
+        .weapon_hand(owner, WeaponSlot(0), Some(previous_placement))
+        .unwrap();
+    let [x, y, z, _] = WeaponAttachment::Bone(0).world(&frame.models[0])[3];
+    assert_eq!(hand, [x - 20., y, z]);
+    assert_ne!(hand, [100., 40., 0.]);
+    frame.weapon_flights.clear();
+    models.advance(frame, BattleClock::Held, false)?;
+    let carried = &frame.weapons[0];
+    assert_eq!(
+        carried.world,
+        carried.attachment.unwrap().world(&frame.models[0])
+    );
+    frame.actors[0].position = [120., 0., 0.];
+    models.advance(frame, BattleClock::Held, false)?;
+    assert_eq!(frame.models[0].world[3][0], 120.);
     Ok(())
 }
 
@@ -378,19 +472,7 @@ fn completed_frames_own_pose_requests_holds_flights_and_result_visibility() -> R
     models.advance(&mut frame, BattleClock::Running, false)?;
     assert!(frame.models[1].frame > held[1].frame);
 
-    frame.actors[0].position = [20., 0., 0.];
-    frame.weapon_flights.push(crate::WeaponFlightFrame {
-        owner,
-        slot: WeaponSlot(0),
-        position: [100., 40., 0.],
-        direction: [1., 0., 0.],
-    });
-    models.advance(&mut frame, BattleClock::Held, false)?;
-    assert_eq!(frame.models[0].world[3][0], 20.);
-    assert_eq!(frame.weapons[0].world[3], [100., 40., 0., 1.]);
-    frame.weapon_flights.clear();
-    models.advance(&mut frame, BattleClock::Held, false)?;
-    assert_ne!(frame.weapons[0].world[3], [100., 40., 0., 1.]);
+    assert_weapon_placement_during_movement(&mut models, &mut frame)?;
 
     models.models[0].as_mut().unwrap().play(
         MotionBinding {

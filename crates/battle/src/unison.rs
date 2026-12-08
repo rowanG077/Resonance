@@ -1162,6 +1162,7 @@ impl Run {
             })
             .collect();
         if let Some(models) = &mut battle.models {
+            models.clear_draw_movement();
             models.begin_unison_weapons();
         }
         battle.clear_unison_work(cues);

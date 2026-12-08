@@ -232,6 +232,7 @@ mod tests {
             })
             .collect();
         frame.weapons.push(WeaponFrame {
+            normal_draw_override: None,
             attachment: None,
             texture: None,
             owner: ids[0],

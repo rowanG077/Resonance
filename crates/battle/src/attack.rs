@@ -1763,6 +1763,12 @@ pub(crate) fn step(
                 }),
             AttackEvent::WeaponVisibility(slots) => {
                 for &(slot, visible) in slots {
+                    let hidden = &mut battle.actors[index].hidden_normal_weapons;
+                    if sequence.definition.normal.is_some() && !visible {
+                        hidden.insert(slot);
+                        continue;
+                    }
+                    hidden.remove(&slot);
                     battle.model_requests.push(crate::ModelRequest::Weapon {
                         actor,
                         slot,

@@ -682,18 +682,26 @@ impl Projectile {
 
 /// Blend toward the retained target, then restore a unit flight direction.
 fn steer_velocity(direction: [f32; 3], mut offset: [f32; 3], blend: f32, planar: bool) -> [f32; 3] {
-    const MINIMUM_DIRECTION_LENGTH: f32 = 0.1;
     if planar {
         offset[1] = 0.;
     }
+    steer_toward(direction, offset, blend, 0.1)
+}
+
+pub(crate) fn steer_toward(
+    direction: [f32; 3],
+    offset: [f32; 3],
+    blend: f32,
+    minimum_distance: f32,
+) -> [f32; 3] {
     let distance = crate::distance::length(offset);
-    if distance < MINIMUM_DIRECTION_LENGTH {
+    if distance < minimum_distance {
         return direction;
     }
     let desired = offset.map(|value| value / distance);
     let next = std::array::from_fn(|axis| direction[axis] * (1. - blend) + desired[axis] * blend);
     let length = crate::distance::length(next);
-    if length < MINIMUM_DIRECTION_LENGTH {
+    if length < 0.1 {
         direction
     } else {
         next.map(|value| value / length)

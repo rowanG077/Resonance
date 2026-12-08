@@ -122,10 +122,6 @@ fn decode(
         events.push((at, event));
         Ok(())
     })?;
-    let effect = half(config, 18)?;
-    if effect != 0 {
-        events.push((0, Event::Effect(effect)));
-    }
     let mut cursor = 0;
     loop {
         let at = signed(commands, cursor)?;
@@ -196,11 +192,20 @@ fn decode(
         .filter(|(at, _)| *at == 0)
         .map_or(0, |(_, blend)| u16::from(*blend));
     for (at, event) in &mut events {
-        *at = if *at == 0 && matches!(event, Event::Forward(_) | Event::Vertical(_)) {
+        *at = if *at == 0
+            && matches!(
+                event,
+                Event::Forward(_) | Event::Vertical(_) | Event::WeaponVisibility { .. }
+            ) {
             opening_hold
         } else {
             elapsed(*at)?
         };
+    }
+    let effect = half(config, 18)?;
+    if effect != 0 {
+        // Start the effect on the first update after the normal attack opens.
+        events.push((1, Event::Effect(effect)));
     }
     events.sort_by_key(|(at, _)| *at);
     let duration = elapsed(half(config, 0)?)?;
@@ -219,7 +224,7 @@ fn decode(
                 start: 0.,
                 end: None,
                 rate: float(config, 12)?,
-                blend: 1,
+                blend: 0,
                 repeat: false,
             })
         } else {
