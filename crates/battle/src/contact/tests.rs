@@ -65,6 +65,37 @@ pub(super) fn hit_result(cues: &[Cue]) -> crate::HitResult {
 }
 
 #[test]
+fn lethal_contact_brings_a_hovering_enemy_to_the_floor() -> Result<()> {
+    for lift in [0., 10.] {
+        let mut target = crate::tests::actor(Side::Enemy);
+        target.position[1] = 15.;
+        target.movement.flying = true;
+        target.movement.gravity = 0.;
+        target.guard.auto_disabled = true;
+        target.body.collider = Some(crate::Collider::sphere(2.));
+        let actors = vec![
+            crate::tests::actor(Side::Party),
+            target,
+            crate::tests::actor(Side::Enemy),
+        ];
+        let mut battle = crate::tests::prepared(actors, 1).finish()?;
+        let mut hit = rule(999);
+        hit.reaction.recoil.impulse[1] = lift;
+        strike(&mut battle, hit)?;
+        assert_eq!(
+            battle.actors[1].availability,
+            crate::ActorAvailability::Dead
+        );
+        assert_eq!(battle.actors[1].movement.vertical, lift);
+        crate::tests::step_idle(&mut battle, 2)?;
+        assert_eq!(battle.actors[1].position[1], 15. + 2. * lift - 1.);
+        crate::tests::step_idle(&mut battle, 40)?;
+        assert_eq!(battle.actors[1].position[1], 0.);
+    }
+    Ok(())
+}
+
+#[test]
 fn instant_kill_only_finishes_damaging_enemy_contacts() -> Result<()> {
     for kind in [DamageKind::Slash, DamageKind::Magic] {
         for (side, affinity, enabled, expected_hp) in [
