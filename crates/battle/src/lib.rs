@@ -156,12 +156,12 @@ pub use knockdown::{HitProtection, Protection, ProtectionMode, Stagger};
 pub use ledger::Ledger;
 pub use melee::{MeleeAnchor, MeleeDefinition, MeleeVolume};
 pub use model::{
-    ActorShadowFrame, BodySphere, CommonPose, EffectModelAttachment, EffectModelDefinition,
-    EffectModelFrame, EffectModelParent, MainMotionObservation, ModelDefinition, ModelFrame,
-    ModelMaterial, ModelRequest, ModelSample, ModelSampler, Models, MotionBinding, Playback, Pose,
-    PreparedEffectModel, ReactionMotions, ShadowDefinition, WeaponAttachment, WeaponDefinition,
-    WeaponFrame, WeaponLayerDefinition, WeaponPlayback, WeaponSlot, WeaponTextureAnimation,
-    WeaponTextureFrame,
+    ActorShadowFrame, BodySphere, CommonPose, DefeatAppearance, EffectModelAttachment,
+    EffectModelDefinition, EffectModelFrame, EffectModelParent, MainMotionObservation,
+    ModelDefinition, ModelFrame, ModelMaterial, ModelRequest, ModelSample, ModelSampler, Models,
+    MotionBinding, Playback, Pose, PreparedEffectModel, ReactionMotions, ShadowDefinition,
+    WeaponAttachment, WeaponDefinition, WeaponFrame, WeaponLayerDefinition, WeaponPlayback,
+    WeaponSlot, WeaponTextureAnimation, WeaponTextureFrame,
 };
 #[cfg(feature = "test-support")]
 pub use movement::FixtureMotion;

@@ -40,7 +40,8 @@ pub(super) fn check_repeated_contact_deaths(
             .context("models missing")?
             .definition(roles.repair.0)
             .context("repair model missing")?
-            .fade_on_defeat;
+            .defeat_appearance
+            == resonance_battle::DefeatAppearance::Fade;
         let attack =
             battle.record_technique_acquisition(leader, resonance_battle::TechniqueId(1))?;
         // Keep the original attack geometry and death flow, shortening only damage.

@@ -11,6 +11,25 @@ pub enum ActorAvailability {
     Active,
 }
 
+/// Pose selected on defeat entry or by the last visit before its movement.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DefeatPose {
+    #[default]
+    Hit,
+    Preserve,
+    Grounded,
+}
+
+impl DefeatPose {
+    pub(crate) fn at_visit(actor: &Actor) -> Self {
+        if actor.airborne() {
+            Self::Preserve
+        } else {
+            Self::Grounded
+        }
+    }
+}
+
 impl Actor {
     pub fn available(&self) -> bool {
         self.availability == ActorAvailability::Active
@@ -44,6 +63,7 @@ impl Battle {
 
     pub(crate) fn advance_dead(&mut self, index: usize) {
         let actor = &mut self.actors[index];
+        actor.reaction.defeat_pose = DefeatPose::at_visit(actor);
         if !self.prepared.actor_setup[index].stationary_defeat {
             // Defeat retains the motion established by the last action or recoil.
             // In particular, scripted airborne defeat can keep zero gravity.
@@ -56,13 +76,26 @@ impl Battle {
             .brake(actor.position[1], crate::Activity::Defeated);
     }
 
-    pub(crate) fn enter_death(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
-        if self.defeat_actor(id, cues) {
-            if let Some(layers) = self.prepared.actor_setup[id.index()].knockout_expression {
-                self.model_requests
-                    .push(crate::ModelRequest::KnockoutExpression { actor: id, layers });
-            }
-            cues.push(Cue::Defeated { actor: id });
+    pub(crate) fn enter_death(&mut self, id: ActorId, cues: &mut Vec<Cue>) -> bool {
+        if !self.defeat_actor(id, cues) {
+            return false;
+        }
+        if let Some(layers) = self.prepared.actor_setup[id.index()].knockout_expression {
+            self.model_requests
+                .push(crate::ModelRequest::KnockoutExpression { actor: id, layers });
+        }
+        cues.push(Cue::Defeated { actor: id });
+        true
+    }
+
+    pub(crate) fn enter_contact_death(&mut self, id: ActorId, cues: &mut Vec<Cue>) {
+        if self.enter_death(id, cues) {
+            // Interrupt an outgoing guard or stun hold, then respect later pose requests.
+            self.model_requests.push(crate::ModelRequest::Hurt {
+                actor: id,
+                alternate: false,
+            });
+            self.actors[id.index()].reaction.defeat_pose = DefeatPose::Preserve;
         }
     }
 
@@ -85,6 +118,7 @@ impl Battle {
             actor.elements.enchantment = None;
         }
         actor.availability = ActorAvailability::Dead;
+        actor.reaction.defeat_pose = DefeatPose::Hit;
         actor.time_stop = 0;
         actor.guard.active = false;
         actor.reaction.protection = Default::default();
@@ -100,6 +134,7 @@ impl Battle {
         let actor = &mut self.actors[id.index()];
         actor.reaction.protection.recover();
         actor.reaction.recoil = Default::default();
+        actor.reaction.defeat_pose = DefeatPose::Hit;
         actor.availability = ActorAvailability::Active;
         if let Some((pose, ticks)) = self.prepared.actor_setup[id.index()].revival {
             pose.play(self, id.index());

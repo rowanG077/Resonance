@@ -294,7 +294,7 @@ fn victory_definition(
 ) -> resonance_battle::ModelDefinition {
     resonance_battle::ModelDefinition {
         tint: [64, 64, 64, 255],
-        fade_on_defeat: false,
+        defeat_appearance: resonance_battle::DefeatAppearance::Retain,
         resource: resonance_battle::ResourceId(u32::from(character)),
         skeleton,
         body_spheres: vec![],

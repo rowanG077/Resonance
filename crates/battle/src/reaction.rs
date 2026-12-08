@@ -77,6 +77,7 @@ pub struct ContactTraits {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reaction {
     pub(crate) contributor_hits: Vec<u8>,
+    pub(crate) defeat_pose: crate::death::DefeatPose,
     pub stun: crate::Stun,
     pub stagger: crate::Stagger,
     pub protection: crate::Protection,

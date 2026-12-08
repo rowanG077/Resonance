@@ -231,14 +231,13 @@ impl PreparedBattle {
         self.validate_actor_setup()?;
         self.validate_escape()?;
         self.validate_actor_techniques()?;
-        for (index, setup) in self.resources.actor_setup.iter().enumerate() {
+        for (actor, setup) in self.actors.iter_mut().zip(&self.resources.actor_setup) {
+            if actor.availability == crate::ActorAvailability::Dead && !actor.airborne() {
+                actor.reaction.defeat_pose = crate::death::DefeatPose::Grounded;
+            }
             if setup.control.is_some() {
-                self.actors[index].movement.braking = 0.55;
-                self.actors[index].movement.gravity = if self.actors[index].movement.flying {
-                    0.
-                } else {
-                    -1.
-                };
+                actor.movement.braking = 0.55;
+                actor.movement.gravity = if actor.movement.flying { 0. } else { -1. };
             }
         }
         if self.entry_remaining != 0
