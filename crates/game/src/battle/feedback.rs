@@ -26,6 +26,7 @@ pub struct Feedback {
     pub contact_art: Option<super::contact_feedback::ContactArt>,
     pub contact_audio: Option<super::contact_audio::ContactAudio>,
     pub admission_flashes: BTreeMap<resonance_battle::ActionKey, [u8; 3]>,
+    pub admission_rings: BTreeMap<resonance_battle::ActionKey, EffectAppearance>,
     pub recovery_tint: Option<[u8; 3]>,
     pub self_cure_notice: Option<String>,
     pub rescue_names: [String; 5],

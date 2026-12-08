@@ -422,7 +422,7 @@ fn automatic_chain_requires_contact_then_initializes_once() -> Result<()> {
             .map(|(_, sequence)| sequence)
             .any(|s| s.action == crate::ActionKey(7))
     );
-    assert_eq!(hit.actors[0].tp, tp - 5);
+    assert_eq!(hit.actors[0].tp, tp);
     step_idle(&mut hit, 3)?;
     assert_eq!(hit.actors[0].tp, tp - 5);
     Ok(())
@@ -1544,11 +1544,11 @@ fn pending_technique(control: Control, casting: bool) -> Result<Battle> {
 
 #[test]
 fn admitted_actions_wait_for_facing_then_move_without_repaying() -> Result<()> {
-    for (mut battle, paid_tp) in [
-        (active_normal()?, 40),
-        (pending_technique(Control::Manual, false)?, 16),
-        (pending_technique(Control::Auto, false)?, 16),
-        (pending_technique(Control::Manual, true)?, 20),
+    for (mut battle, waiting_tp, opening_tp) in [
+        (active_normal()?, 40, 40),
+        (pending_technique(Control::Manual, false)?, 20, 16),
+        (pending_technique(Control::Auto, false)?, 20, 16),
+        (pending_technique(Control::Manual, true)?, 20, 20),
     ] {
         let age = battle.action_age(ActionId(1)).unwrap();
         let mut held = false;
@@ -1556,21 +1556,24 @@ fn admitted_actions_wait_for_facing_then_move_without_repaying() -> Result<()> {
         for _ in 0..8 {
             battle.step(BattleInput::default())?;
             let owner = &battle.actors[0];
-            assert_eq!(owner.tp, paid_tp);
             assert_eq!(owner.facing_direction, [1., 0., 0.]);
             if battle.action_age(ActionId(1)).unwrap() > age {
+                assert_eq!(owner.tp, opening_tp);
                 assert!((owner.heading - 90.).abs() < 0.001);
                 assert!(owner.position[0] > 0.);
                 resumed = true;
                 break;
             }
             held = true;
+            assert_eq!(owner.tp, waiting_tp);
             assert_eq!(owner.position, [0.; 3]);
         }
         assert!(
             held && resumed,
             "an admitted action waits for the turn, then advances"
         );
+        battle.step(BattleInput::default())?;
+        assert_eq!(battle.actors[0].tp, opening_tp);
     }
     Ok(())
 }
@@ -1629,12 +1632,17 @@ fn hit_stop_holds_the_admitted_action_and_movement_without_repaying() -> Result<
     battle.actors[0].heading = 90.;
     battle.actors[0].hit_stop = 2;
     battle.actors[0].position[1] = -1.;
+    for remaining in [1, 0] {
+        battle.step(BattleInput::default())?;
+        assert_eq!(battle.actors[0].hit_stop, remaining);
+        assert_eq!(battle.action_age(ActionId(1)), Some(0));
+        assert_eq!(battle.actors[0].position, [0.; 3]);
+        assert_eq!(battle.actors[0].tp, 20);
+    }
     battle.step(BattleInput::default())?;
-    assert_eq!(battle.action_age(ActionId(1)), Some(0));
-    assert_eq!(battle.actors[0].position, [0.; 3]);
+    assert_eq!(battle.action_age(ActionId(1)), Some(1));
     assert_eq!(battle.actors[0].tp, 16);
-    step_idle(&mut battle, 8)?;
-    assert_eq!(battle.actors[0].hit_stop, 0);
+    step_idle(&mut battle, 6)?;
     assert!(battle.action_age(ActionId(1)).unwrap() > 0);
     assert!(battle.actors[0].position[0] > 0.);
     assert_eq!(battle.actors[0].tp, 16);

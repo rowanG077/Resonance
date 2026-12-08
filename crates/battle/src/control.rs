@@ -1366,6 +1366,7 @@ impl Battle {
                     cues,
                 )?;
                 if started {
+                    cues.push(Cue::TechniqueLinked { actor, action });
                     let variety = self.runtime[index].combo.normal_kinds.count_ones() as u8;
                     self.ledger.normal_variety[index] =
                         self.ledger.normal_variety[index].max(variety);

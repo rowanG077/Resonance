@@ -261,12 +261,15 @@ impl Battle {
         {
             return false;
         }
-        let Some(current) = self.combo_technique(actor).map(|row| row.capabilities) else {
+        let Some(current) = self.combo_technique(actor) else {
             return true;
         };
         if next.capabilities.regal_family.is_some() {
             !matches!(
-                (current.regal_family, next.capabilities.regal_family),
+                (
+                    current.capabilities.regal_family,
+                    next.capabilities.regal_family
+                ),
                 (
                     Some(RegalArteFamily::Ground),
                     Some(RegalArteFamily::Ground | RegalArteFamily::Aerial)
@@ -275,8 +278,14 @@ impl Battle {
                     Some(RegalArteFamily::AntiAir)
                 ) | (Some(RegalArteFamily::Aerial), Some(RegalArteFamily::Aerial))
             )
+        } else if matches!(
+            (current.capabilities.family, next.capabilities.family),
+            (Some(ArteFamily::Basic), Some(ArteFamily::Advanced))
+                | (Some(ArteFamily::Advanced), Some(ArteFamily::Arcane))
+        ) {
+            !self.is_direct_arte_upgrade(actor, current.catalogue, next.catalogue)
         } else {
-            current.family != next.capabilities.family
+            current.capabilities.family != next.capabilities.family
                 || next.capabilities.family == Some(ArteFamily::Basic)
                     && self.runtime[actor.index()].combo.basic_family_available(
                         action,

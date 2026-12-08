@@ -252,7 +252,6 @@ impl crate::Battle {
                     actor: owner,
                     slot,
                     duration: crate::WeaponTrailDuration::RefreshAfterCountdown(30),
-                    highlighted: false,
                 });
                 contacts.weapon(owner, flight)
             })();

@@ -75,6 +75,8 @@ fn autonomous_end_checkpoints_remain_eligible_before_recovery() -> Result<()> {
                 "retry {retry}, recovery {recovery}: first visit at the end must remain eligible"
             );
             assert!(battle.sequence(&id).is_none());
+            assert_eq!(battle.actors[2].tp, tp);
+            battle.step(crate::BattleInput::default())?;
             assert_eq!(battle.actors[2].tp, tp - 5);
         }
     }
@@ -125,9 +127,13 @@ fn recovery_completion_does_not_repeat_autonomous_checkpoints_but_accepts_comman
                     started, explicit,
                     "retry {retry}, recovery {recovery}: only an explicit command may chain again"
                 );
-                assert_eq!(battle.actors[2].tp, tp - if explicit { 5 } else { 0 });
+                assert_eq!(battle.actors[2].tp, tp);
                 assert_eq!(battle.random.state(), random, "no autonomous resampling");
                 assert_eq!(battle.pending_technique(owner), None);
+                if explicit {
+                    battle.step(crate::BattleInput::default())?;
+                    assert_eq!(battle.actors[2].tp, tp - 5);
+                }
             }
         }
     }
@@ -187,7 +193,7 @@ fn late_explicit_commands_chain_between_and_after_autonomous_checkpoints() -> Re
             "age {age}"
         );
         assert_eq!(battle.pending_technique(owner), None);
-        assert_eq!(battle.actors[2].tp, tp - 5);
+        assert_eq!(battle.actors[2].tp, tp);
         assert_eq!(
             battle.random.state(),
             random,
@@ -197,6 +203,8 @@ fn late_explicit_commands_chain_between_and_after_autonomous_checkpoints() -> Re
             crate::Cue::Started { actor, action: next, .. }
                 if *actor == owner && battle.sequence(next).is_some_and(|s| s.action == action)
         )));
+        battle.step(crate::BattleInput::default())?;
+        assert_eq!(battle.actors[2].tp, tp - 5);
     }
     Ok(())
 }
