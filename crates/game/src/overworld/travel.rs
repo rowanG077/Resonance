@@ -232,6 +232,9 @@ impl Travel {
         // Quantize distance before subtraction so the last visible unit has alpha one.
         (self.enemy_radius - distance.trunc()).clamp(0., 255.) as u8
     }
+    pub fn within_ground_shadow_range(&self, position: Position) -> bool {
+        self.state.position.distance_to(position) < self.enemy_radius - f32::from(u8::MAX)
+    }
     pub fn map_opacity(&self) -> [u8; 2] {
         self.map_opacity
     }
