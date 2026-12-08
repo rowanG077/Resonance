@@ -134,6 +134,7 @@ pub struct Actor {
     pub interaction_disabled: bool,
     /// Last contact keyed by animation resource, slot and start tick.
     pub(crate) footstep_contact: Option<(u32, u16, u32, u32)>,
+    pub(crate) footstep_sound_consumed: bool,
     pub unlit: bool,
     pub toon_lighting: Option<u8>,
     pub draw_layer: i8,
@@ -540,6 +541,7 @@ impl Actor {
             ring_bounds: None,
             interaction_disabled: false,
             footstep_contact: None,
+            footstep_sound_consumed: false,
             unlit: false,
             toon_lighting: None,
             draw_layer: 1,

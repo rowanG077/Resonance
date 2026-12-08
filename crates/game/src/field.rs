@@ -926,34 +926,22 @@ impl FieldSession {
             },
             |events| {
                 // Check support before carrying riders beyond the old platform geometry.
-                for actor in events.world.actors.values_mut() {
+                events.step_field_footsteps(|actor| {
                     actor.ground_attributes = 0;
-                    let on_floor = if actor.grounded
-                        && actor.attachment.is_none()
-                        && !actor.interaction_anchor
-                        && !actor.anchored_to_player()
+                    if !actor.grounded
+                        || actor.attachment.is_some()
+                        || actor.interaction_anchor
+                        || actor.anchored_to_player()
                     {
-                        let surface = walkmesh.surface(actor.position, 0.01);
-                        actor.ground_attributes = surface.map_or(0, |surface| surface.attributes)
-                            | regions
-                                .and_then(|mesh| mesh.surface(actor.position, f32::INFINITY))
-                                .map_or(0, |surface| surface.attributes);
-                        surface.is_some()
-                    } else {
-                        false
-                    };
-                    if let Some(id) = actor.step_footstep(events.world.tick, on_floor) {
-                        events
-                            .world
-                            .audio_commands
-                            .push(resonance_events::AudioCommand::Sound {
-                                id,
-                                volume: 127,
-                                pan: 64,
-                                slot: None,
-                            });
+                        return None;
                     }
-                }
+                    let surface = walkmesh.contact_surface(actor);
+                    actor.ground_attributes = surface.map_or(0, |surface| surface.attributes)
+                        | regions
+                            .and_then(|mesh| mesh.surface(actor.position, f32::INFINITY))
+                            .map_or(0, |surface| surface.attributes);
+                    surface.map(|s| s.normal)
+                })?;
                 walkmesh.carry_riders(&mut events.world);
                 walkmesh.update_enemy_sight(&mut events.world);
                 conditions::step(&mut events.world, self.effect_clock.tick())?;
@@ -1924,22 +1912,62 @@ mod tests {
 
     #[test]
     fn walking_and_running_emit_floor_material_footsteps_and_stop_when_idle() {
-        use resonance_events::animation::slot;
-        for run in [false, true] {
-            let model = ModelResource {
-                clips: [slot::IDLE, slot::WALK, slot::RUN]
-                    .map(|slot| {
-                        (
-                            slot,
-                            AnimationClip {
-                                duration_ticks: 30,
-                                attachments: None,
-                            },
-                        )
-                    })
-                    .into(),
+        use resonance_content::animation::{
+            Channel, Interpolation, Motion, NodeTrack, Skeleton, Track,
+        };
+        use resonance_events::animation::{AnimationSource, slot};
+        let mut skeleton = Skeleton::single("leg-01-left");
+        skeleton.bones[0].bind.translation[0] = -3.;
+        let mut right = skeleton.bones[0].clone();
+        right.name = "leg-01-right".into();
+        right.bind.translation[0] = 12.;
+        skeleton.bones.push(right);
+        let skeleton = Arc::new(skeleton);
+        let pose = resonance_events::AttachmentPose::new(
+            skeleton.clone(),
+            Arc::new(Motion {
+                duration_frames: 15.,
+                tracks: vec![Track {
+                    bone: 0,
+                    nodes: vec![Arc::new(NodeTrack {
+                        translation: Some(Channel {
+                            interpolation: Interpolation::Linear,
+                            times: vec![0., 0.5],
+                            values: vec![[-12., 0., 0.], [-24., 0., 0.]],
+                        }),
+                        ..NodeTrack::new(skeleton.bones[0].bind)
+                    })],
+                }],
+            }),
+        )
+        .unwrap();
+        for (run, prepared) in [(false, true), (true, true), (true, false)] {
+            let mut model = ModelResource {
+                names: skeleton
+                    .bones
+                    .iter()
+                    .map(|bone| bone.name.clone())
+                    .collect(),
                 ..Default::default()
             };
+            if prepared {
+                model.attachments.skeleton = Some(skeleton.clone());
+            }
+            for slot in [slot::IDLE, slot::WALK, slot::RUN] {
+                model.clips.insert(
+                    slot,
+                    AnimationClip {
+                        duration_ticks: 30,
+                        attachments: None,
+                    },
+                );
+                if prepared {
+                    model
+                        .attachments
+                        .clips
+                        .insert((AnimationSource::Model, 1, slot), pose.clone());
+                }
+            }
             let mut field = session(runtime(
                 vec![4, 0, 0, 0, 0x20ff],
                 ResourceLibrary {
@@ -1950,18 +1978,37 @@ mod tests {
             let floor = |surface| resonance_content::field::CollisionGroup {
                 surface,
                 vertices: vec![
-                    [-10000., -10000., 0.],
-                    [10000., -10000., 0.],
-                    [0., 10000., 0.],
+                    [-10000., -10000., -2500.],
+                    [10000., -10000., -2500.],
+                    [0., 10000., 2500.],
                 ],
                 triangles: vec![[0, 1, 2]],
             };
-            field.walkmesh = navigation::WalkMesh::new(&[floor(0)]).unwrap();
+            // An ignored coplanar surface must never supply splashes or sounds in either order.
+            let ignored_water =
+                floor(resonance_content::field::CollisionQuery::Player as u32 | 2 << 17 | 12 << 5);
+            let mut ground = [ignored_water, floor(0)];
+            if run {
+                ground.reverse();
+            }
+            field.walkmesh = navigation::WalkMesh::new(&ground).unwrap();
             // Region attributes contribute the material independently of ground geometry.
-            field.light_regions = Some(navigation::WalkMesh::new(&[floor(7 << 5)]).unwrap());
+            field.light_regions =
+                Some(navigation::WalkMesh::new(&[floor(7 << 5 | 1 << 15)]).unwrap());
             field.events.world.controlled_actor = 1;
             field.events.world.insert_actor(1, Actor::new(1, [0.; 3]));
             field.enter_exploration("test recovery".into()).unwrap();
+            if run {
+                field
+                    .events
+                    .world
+                    .actors
+                    .get_mut(&1)
+                    .unwrap()
+                    .appearance
+                    .fixed_heading = Some(30.);
+            }
+            let mut count = 0;
             for _ in 0..65 {
                 field
                     .step(FieldInput {
@@ -1970,6 +2017,41 @@ mod tests {
                         ..Default::default()
                     })
                     .unwrap();
+                let world = &field.events.world;
+                if let Some(mark) = world
+                    .billboards
+                    .values()
+                    .last()
+                    .filter(|p| p.born == world.tick)
+                {
+                    let actor = &world.actors[&1];
+                    let (sin, cos) = actor.model_heading().to_radians().sin_cos();
+                    let left_foot = (count % 2 == 0) == run;
+                    let expected = if left_foot {
+                        let animation = actor.animation.as_ref().unwrap();
+                        let elapsed = animation.sample(world.tick, 0, 30.);
+                        // The left joint moves from -12 to -24 over the 30-tick clip.
+                        -12. - 12. * elapsed / 30.
+                    } else {
+                        12.
+                    };
+                    let dx = mark.position[0] - actor.position[0] - expected * cos;
+                    let dy = mark.position[1] - actor.position[1] - expected * sin;
+                    assert!(dx.hypot(dy) < 0.001, "foot contact offset ({dx}, {dy})");
+                    let expected_height = actor.position[2] + 4.;
+                    assert!((mark.position[2] - expected_height).abs() < 0.001);
+                    assert!((mark.rotation[0].to_radians().tan() - 0.25).abs() < 0.001);
+                    assert_eq!(mark.rotation[1], 0.);
+                    assert_eq!(mark.rotation[2], actor.model_heading());
+                    if run {
+                        assert_eq!(mark.rotation[2], 30.);
+                    }
+                    assert!(matches!(
+                        mark.rotation_order,
+                        resonance_events::effect::RotationOrder::Yxz
+                    ));
+                    count += 1;
+                }
             }
             let sounds = &field.events.world.audio_commands;
             assert!(sounds.len() >= 4);
@@ -1982,11 +2064,14 @@ mod tests {
                     slot: None
                 }
             )));
+            assert_eq!(count, if prepared { sounds.len() } else { 0 });
+            assert!(field.events.world.refractions.is_empty());
             field.events.world.audio_commands.clear();
             for _ in 0..40 {
                 field.step(FieldInput::default()).unwrap();
             }
             assert!(field.events.world.audio_commands.is_empty());
+            assert_eq!(field.events.world.billboards.len(), count);
             let player = field.events.world.actors.get_mut(&1).unwrap();
             player.grounded = false;
             player.position[2] = 100.;
@@ -2000,6 +2085,7 @@ mod tests {
                     .unwrap();
             }
             assert!(field.events.world.audio_commands.is_empty());
+            assert_eq!(field.events.world.billboards.len(), count);
         }
     }
 

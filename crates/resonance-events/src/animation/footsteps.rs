@@ -1,16 +1,28 @@
 //! Two foot-contact windows per field gait cycle.
 use super::{AnimationSource, slot};
-use crate::Actor;
+use crate::{Actor, AudioCommand, EventRuntime};
+
+struct Footstep {
+    joint: Option<&'static str>,
+    sound: Option<i16>,
+}
 
 impl Actor {
-    /// Consume a native foot contact after the field owner resolves the floor.
+    /// Consume a sound-producing foot contact after the field resolves the floor.
     pub fn step_footstep(&mut self, tick: u32, on_floor: bool) -> Option<i16> {
+        self.step_contact(tick, on_floor)?.sound
+    }
+
+    fn step_contact(&mut self, tick: u32, on_floor: bool) -> Option<Footstep> {
         let animation = self.animation.as_ref()?;
         if animation.rate == 0. || animation.paused_at.is_some() {
             return None;
         }
+        // Scripts can enable the sound after this foot has already left a mark.
+        if !self.interaction_disabled {
+            self.footstep_sound_consumed = false;
+        }
         if !on_floor
-            || !self.interaction_disabled
             || !self.visible
             || self.appearance.model_hidden
             || !self.grounded
@@ -30,7 +42,7 @@ impl Actor {
         let frame =
             (animation.sample(tick, 0, animation.duration_ticks as f32) * native_frames) as u32;
         let half = (animation.duration_ticks as f32 * native_frames) as u32 / 2;
-        let contact = if (1..=3).contains(&frame) {
+        let window_start = if (1..=3).contains(&frame) {
             1
         } else if half > 3 && (half..=half + 3).contains(&frame) {
             half
@@ -41,14 +53,96 @@ impl Actor {
             animation.resource,
             animation.slot,
             animation.start_tick,
-            contact,
+            window_start,
         );
-        if self.footstep_contact == Some(contact) {
-            return None;
+        let planted = self.footstep_contact.replace(contact) != Some(contact);
+        if planted {
+            self.footstep_sound_consumed = false;
         }
-        self.footstep_contact = Some(contact);
-        let material = (self.ground_attributes >> 5) & 15;
-        (material <= 12).then_some(11 + material as i16)
+        let sound = if self.interaction_disabled && !self.footstep_sound_consumed {
+            self.footstep_sound_consumed = true;
+            let material = (self.ground_attributes >> 5) & 15;
+            (material <= 12).then_some(11 + material as i16)
+        } else {
+            None
+        };
+        let walking = matches!(animation.slot, slot::WALK | slot::EVENT_WALK);
+        let joint = if walking == (window_start == 1) {
+            "leg-01-right"
+        } else {
+            "leg-01-left"
+        };
+        Some(Footstep {
+            joint: planted.then_some(joint),
+            sound,
+        })
+    }
+}
+
+impl EventRuntime {
+    /// Resolve floor attributes and emit sound and visual effects at each planted foot.
+    pub fn step_field_footsteps(
+        &mut self,
+        mut resolve_floor: impl FnMut(&mut Actor) -> Option<[f32; 3]>,
+    ) -> anyhow::Result<()> {
+        let world = &mut self.world;
+        for index in 0..world.actor_order.len() {
+            let id = world.actor_order[index];
+            let Some(actor) = world.actors.get_mut(&id) else {
+                continue;
+            };
+            let normal = resolve_floor(actor);
+            let Some((contact, [x, y, z])) =
+                actor.step_contact(world.tick, normal.is_some()).zip(normal)
+            else {
+                continue;
+            };
+            if let Some(id) = contact.sound {
+                world.audio_commands.push(AudioCommand::Sound {
+                    id,
+                    volume: 127,
+                    pan: 64,
+                    slot: None,
+                });
+            }
+            let Some(joint) = contact.joint else { continue };
+            if (actor.ground_attributes >> 13) & 63 == 0
+                || self.resources.attachment_pose(actor).is_none()
+            {
+                continue;
+            }
+            let Some(node) = self
+                .resources
+                .model(actor.model_resource())
+                .and_then(|model| model.names.iter().position(|name| name == joint))
+            else {
+                continue;
+            };
+            let point = self
+                .resources
+                .attachment_point(actor, node, world.tick)
+                .map_err(anyhow::Error::msg)?;
+            let scale = if id == world.controlled_actor {
+                world.player_size.model_scale()
+            } else {
+                1.
+            };
+            let position = [
+                actor.position[0] + (point[0] - actor.position[0]) * scale,
+                actor.position[1] + (point[1] - actor.position[1]) * scale,
+                actor.position[2] + 4.,
+            ];
+            let rotation = [
+                -y.clamp(-1., 1.).asin().to_degrees(),
+                x.atan2(z).to_degrees(),
+                actor.model_heading(),
+            ];
+            let attributes = actor.ground_attributes;
+            world
+                .emit_footstep(attributes, position, rotation)
+                .map_err(anyhow::Error::msg)?;
+        }
+        Ok(())
     }
 }
 
@@ -122,6 +216,14 @@ mod tests {
             }
             assert!((0..60).all(|tick| actor.step_footstep(tick, true).is_none()));
         }
+        let mut muted = walker();
+        muted.interaction_disabled = false;
+        let contact = muted.step_contact(2, true).unwrap();
+        assert_eq!((contact.joint, contact.sound), (Some("leg-01-right"), None));
+        muted.interaction_disabled = true;
+        let contact = muted.step_contact(3, true).unwrap();
+        assert_eq!((contact.joint, contact.sound), (None, Some(11)));
+        assert_eq!(muted.step_footstep(4, true), None);
         let mut actor = walker();
         assert_eq!(actor.step_footstep(2, false), None);
         actor.attachment = Some(crate::Attachment {
