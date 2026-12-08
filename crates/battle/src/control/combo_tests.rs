@@ -913,106 +913,101 @@ fn counter_combo_trait_allows_the_buffered_attack_to_continue() -> Result<()> {
 }
 
 #[test]
-fn landing_accepts_jump_combo_input_and_preserves_a_queued_technique() -> Result<()> {
-    for jump_combo in [false, true] {
-        for technique in [false, true] {
-            let mut prepared = shared_prepared(Control::Manual);
-            let actor = &mut prepared.actors[0];
-            actor.equipment.combo_traits.jump_combo = jump_combo;
+fn landing_carries_only_techniques_still_waiting_for_the_aerial_chain_opening() -> Result<()> {
+    for (jump_combo, technique, chain_at, successor, tp_cost) in [
+        (false, false, 15, None, 0),
+        (true, false, 15, Some(crate::ActionKey(0)), 0),
+        (false, true, 15, None, 0),
+        (false, true, 90, Some(crate::ActionKey(7)), 4),
+    ] {
+        let mut prepared = shared_prepared(Control::Manual);
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[5]));
+        attack.chain_at = Some(chain_at);
+        let actor = &mut prepared.actors[0];
+        actor.equipment.combo_traits.jump_combo = jump_combo;
 
-            let mut battle = prepared.finish()?;
-            for _ in 0..12 {
-                battle.step(player_buttons(false, false, false, [0, 80]))?;
-                if battle.activity(ActorId(0)) == Activity::Jumping
-                    && battle.actors()[0].position[1] > 0.1
-                {
-                    break;
-                }
+        let mut battle = prepared.finish()?;
+        for _ in 0..12 {
+            battle.step(player_buttons(false, false, false, [0, 80]))?;
+            if battle.activity(ActorId(0)) == Activity::Jumping
+                && battle.actors()[0].position[1] > 0.1
+            {
+                break;
             }
-            assert_eq!(battle.activity(ActorId(0)), Activity::Jumping);
-            assert!(battle.actors()[0].position[1] > 0.1);
-            let tp = battle.actors()[0].tp;
-            let mut started = false;
-            for update in 0..12 {
-                let frame = battle.step(player_buttons(update == 0, false, false, [0; 2]))?;
-                if frame.cues.iter().any(|cue| {
-                    matches!(cue,
-                    Cue::Started { actor: ActorId(0), action, .. }
-                        if battle.action_definition(*action) == Some(crate::ActionKey(5)))
-                }) {
-                    started = true;
-                    break;
-                }
+        }
+        assert_eq!(battle.activity(ActorId(0)), Activity::Jumping);
+        assert!(battle.actors()[0].position[1] > 0.1);
+        let tp = battle.actors()[0].tp;
+        let mut started = false;
+        for update in 0..12 {
+            let frame = battle.step(player_buttons(update == 0, false, false, [0; 2]))?;
+            if frame.cues.iter().any(|cue| {
+                matches!(cue,
+                Cue::Started { actor: ActorId(0), action, .. }
+                    if battle.action_definition(*action) == Some(crate::ActionKey(5)))
+            }) {
+                started = true;
+                break;
             }
-            assert!(started, "airborne normal never started");
+        }
+        assert!(started, "airborne normal never started");
 
-            let mut landed = false;
-            let mut successors = Vec::new();
-            for _ in 0..60 {
-                // Submit the shortcut at the physical landing boundary. Recovery
-                // must keep that request until its next action can be admitted.
-                let input = player_buttons(
-                    false,
-                    technique
-                        && battle.actors()[0].movement.vertical < 0.
-                        && battle.actors()[0].position[1] + battle.actors()[0].movement.vertical
-                            <= 0.1,
-                    false,
-                    [0; 2],
-                );
-                let frame = battle.step(input)?;
-                for cue in &frame.cues {
-                    if let Cue::Started {
-                        actor: ActorId(0),
-                        action,
-                        ..
-                    } = cue
-                    {
-                        successors.push(battle.action_definition(*action).unwrap());
-                    }
-                }
-                if frame.actors[0].activity == Activity::Recovering || !successors.is_empty() {
-                    assert!(
-                        frame.actors[0].position[1] <= 0.1,
-                        "successor started before landing"
-                    );
-                    landed = true;
-                    break;
-                }
-            }
-            assert!(landed, "airborne normal never completed landing");
-            for update in 0..60 {
-                let frame = battle.step(player_buttons(
-                    !technique && update == 0,
-                    false,
-                    false,
-                    [0; 2],
-                ))?;
-                for cue in &frame.cues {
-                    if let Cue::Started {
-                        actor: ActorId(0),
-                        action,
-                        ..
-                    } = cue
-                    {
-                        successors.push(battle.action_definition(*action).unwrap());
-                    }
-                }
-            }
-            assert_eq!(
-                successors,
-                if technique {
-                    vec![crate::ActionKey(7)]
-                } else if jump_combo {
-                    vec![crate::ActionKey(0)]
-                } else {
-                    vec![]
-                }
+        let mut landed = false;
+        let mut successors = Vec::new();
+        for _ in 0..60 {
+            // Submit the shortcut on the last airborne input visit.
+            let input = player_buttons(
+                false,
+                technique
+                    && battle.actors()[0].movement.vertical < 0.
+                    && battle.actors()[0].position[1] + battle.actors()[0].movement.vertical <= 0.1,
+                false,
+                [0; 2],
             );
-            assert_eq!(battle.actors()[0].tp, tp - if technique { 4 } else { 0 });
-            if !technique && !jump_combo {
-                assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+            let frame = battle.step(input)?;
+            for cue in &frame.cues {
+                if let Cue::Started {
+                    actor: ActorId(0),
+                    action,
+                    ..
+                } = cue
+                {
+                    successors.push(battle.action_definition(*action).unwrap());
+                }
             }
+            if frame.actors[0].activity == Activity::Recovering || !successors.is_empty() {
+                assert!(
+                    frame.actors[0].position[1] <= 0.1,
+                    "successor started before landing"
+                );
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "airborne normal never completed landing");
+        for update in 0..60 {
+            let frame = battle.step(player_buttons(
+                !technique && update == 0,
+                false,
+                false,
+                [0; 2],
+            ))?;
+            for cue in &frame.cues {
+                if let Cue::Started {
+                    actor: ActorId(0),
+                    action,
+                    ..
+                } = cue
+                {
+                    successors.push(battle.action_definition(*action).unwrap());
+                }
+            }
+        }
+        assert_eq!(successors.as_slice(), successor.as_slice());
+        assert_eq!(battle.actors()[0].tp, tp - tp_cost);
+        if !technique && !jump_combo {
+            assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
         }
     }
     Ok(())
