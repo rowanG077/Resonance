@@ -2,7 +2,7 @@ mod declarations;
 mod expressions;
 mod metadata;
 mod pattern;
-use crate::{
+use crate::compiler::{
     AssetReference, Checked, Compilation, Location, ScriptKind, SourceResolver, scenario,
     syntax::{
         self, BindingKind, Expr, Expression as E, Pattern, Statement, StatementKind as S, TypeRef,
@@ -284,7 +284,7 @@ pub(crate) fn prepare_sources(
     sources: &impl SourceResolver,
     mut formatting: Option<&mut BTreeMap<String, String>>,
 ) -> Checked<BTreeSet<String>> {
-    use crate::format::render;
+    use crate::compiler::format::render;
     let mut graph = ModuleGraph::default();
     let mut selected = BTreeSet::new();
     let mut fragments = Vec::new();
@@ -314,8 +314,8 @@ pub(crate) fn prepare_sources(
             }
         } else {
             selected.insert(root.clone());
-            let localized =
-                formatting.is_some() && crate::message_separator(source.as_bytes()).is_some();
+            let localized = formatting.is_some()
+                && crate::compiler::message_separator(source.as_bytes()).is_some();
             let tokens = if localized {
                 syntax::lex(root, sources.source(root).unwrap_or(source))?
             } else {

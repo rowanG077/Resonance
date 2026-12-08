@@ -1,11 +1,11 @@
-use crate::support;
-use std::sync::Arc;
-use support::{run, start};
-use symphonia_script::vm::{AuthoredBindings, Fault, Host, Memory, NativeResult};
-use symphonia_script::{
+use super::support;
+use crate::vm::{AuthoredBindings, Fault, Host, Memory, NativeResult};
+use crate::{
     Op,
     authored::{NativeDeclaration as Native, NativeField, NativeVariant, Type},
 };
+use std::sync::Arc;
+use support::{run, start};
 
 const fn field(name: &'static str, ty: Type) -> NativeField {
     NativeField { name, ty }
@@ -48,8 +48,7 @@ const PUT_CHOICE: Native = Native::function("data::put_choice", 5, &[CHOICE], No
 
 #[test]
 fn reference_uses_script_types_and_expands_nested_declarations_once() {
-    let reference =
-        symphonia_script_compiler::native_reference(&[TABLE, GET_CHOICE, PUT, GET, PUT_CHOICE]);
+    let reference = crate::compiler::native_reference(&[TABLE, GET_CHOICE, PUT, GET, PUT_CHOICE]);
     assert!(reference.starts_with(
         "data::choice() -> data::Choice\n\
          data::put(i32, data::Settings, i32)\n\
@@ -106,7 +105,7 @@ impl Host for Data {
         .register_typed(TABLE, |_, _, _| Ok(NativeResult::Values(rows())))
         .register_typed(PUT, write);
 }
-fn program(source: &str) -> Arc<symphonia_script::Program> {
+fn program(source: &str) -> Arc<crate::Program> {
     Arc::new(support::compile_for::<Data>(source).program)
 }
 
@@ -156,7 +155,7 @@ fn native_results_reject_wrong_shapes_domains_and_unexpected_suspension() {
             .run(&mut host, &mut Memory::default(), 100)
             .unwrap_err()
             .fault;
-        symphonia_script::observe!("invalid native result";
+        crate::observe!("invalid native result";
             fault => expected;
             vm.value_depth() => 0;
         );
@@ -180,7 +179,7 @@ fn flattened_native_inputs_are_checked_before_dispatch() {
         .code
         .extend([Op::AuthoredNative(PUT.opcode), Op::ReturnValues(0)]);
     module.locations.clear();
-    let program = Arc::new(symphonia_script::Program::from_authored(module).unwrap());
+    let program = Arc::new(crate::Program::from_authored(module).unwrap());
     let mut host = Data::default();
     assert_eq!(run(&program, &mut host, 100), Err(Fault::Type(Type::Bool)));
     assert!(host.written.is_empty());

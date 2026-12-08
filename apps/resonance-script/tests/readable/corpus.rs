@@ -4,10 +4,10 @@ use std::{
     fs,
     path::PathBuf,
 };
+use symphonia_script::compiler::scenario::{self, Context, MessageIdentityUse};
 use symphonia_script::{
     NativeCall, Op, Program, message, scenario::calls, semantics::NativeProcedure,
 };
-use symphonia_script_compiler::scenario::{self, Context, MessageIdentityUse};
 
 fn corpus() -> PathBuf {
     std::env::var_os("RESONANCE_TEST_SCENARIO_INPUTS")
@@ -202,9 +202,8 @@ fn reviewed_operand_sites_match_the_original_scripts_and_host() {
     let root = corpus();
     let definitions = crate::definitions();
     let mut scripts = BTreeMap::new();
-    let profiles = include_str!(
-        "../../../../crates/symphonia-script-compiler/data/scenario-operand-domains.tsv"
-    );
+    let profiles =
+        include_str!("../../../../crates/symphonia-script/data/scenario-operand-domains.tsv");
     for line in profiles.lines().skip(1) {
         let [_, _, pc, native, param, value, domain, input]: [&str; 8] =
             line.split('\t').collect::<Vec<_>>().try_into().unwrap();

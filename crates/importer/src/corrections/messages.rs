@@ -14,7 +14,7 @@ pub(crate) use corrections::{field, skit};
 
 fn render<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
     let mut result = String::new();
-    symphonia_script_compiler::scenario::write_message_parts(
+    symphonia_script::compiler::scenario::write_message_parts(
         &mut result,
         "    line_0000 = ".len(),
         parts,

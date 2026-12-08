@@ -16,8 +16,7 @@ time.workspace = true
 resonance-events.workspace = true
 resonance-content.workspace = true
 resonance-script-content.workspace = true
-symphonia-script.workspace = true
-symphonia-script-compiler.workspace = true
+symphonia-script = { workspace = true, features = ["compiler"] }
 serde_json.workspace = true
 
 [dev-dependencies]

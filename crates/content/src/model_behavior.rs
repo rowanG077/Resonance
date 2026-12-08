@@ -4,8 +4,8 @@ use anyhow::{Context, Result, ensure};
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
 use symphonia_script::authored::{NativeDeclaration, Type};
+use symphonia_script::compiler::{ScriptKind, SourceResolver};
 use symphonia_script::vm::{AuthoredBindings, Host, Memory, NativeResult, RunEvent, Vm};
-use symphonia_script_compiler::{ScriptKind, SourceResolver};
 
 #[symphonia_script::asset(strict, PartialEq)]
 pub struct ModelBehaviorBinding {
@@ -142,7 +142,7 @@ impl PreparedBehavior {
         binding.validate()?;
         preview.validate()?;
         let module =
-            symphonia_script_compiler::compile(&binding.module, sources, &native_declarations())?;
+            symphonia_script::compiler::compile(&binding.module, sources, &native_declarations())?;
         requirements! {
             "model behavior requires `script model;`" => module.kind == ScriptKind::Model;
             "model behavior has unsupported assets" => module.program.assets().is_empty();

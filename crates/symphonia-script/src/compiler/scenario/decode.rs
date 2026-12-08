@@ -4,7 +4,7 @@ use super::{
     literal_width,
 };
 use super::{catalog::Spelling, operand_profiles::OperandProfiles};
-use crate::Checked;
+use crate::compiler::Checked;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},

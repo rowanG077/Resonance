@@ -113,7 +113,7 @@ pub(crate) fn cook(source: &Source, library: &Path) -> Result<()> {
             source,
             library,
             key.as_str(),
-            symphonia_script_compiler::scenario::Context::Skit,
+            symphonia_script::compiler::scenario::Context::Skit,
             |source| read(source, filename, id),
         )
         .with_context(|| format!("skit {id}: {filename}"))?;

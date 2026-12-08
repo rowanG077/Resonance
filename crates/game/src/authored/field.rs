@@ -2,7 +2,7 @@ use super::{Entry, PreparedEvent, Resources};
 use anyhow::{Context, Result};
 use resonance_content::field::document::{EntryTask, EntryWhen};
 use std::sync::Arc;
-use symphonia_script_compiler::SourceResolver;
+use symphonia_script::compiler::SourceResolver;
 
 #[derive(Clone)]
 pub struct FieldEvent {

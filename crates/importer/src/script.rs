@@ -205,7 +205,7 @@ mod tests {
         let (path, source) = definitions()?.scenario_file_utf8(
             "world",
             bytes,
-            symphonia_script_compiler::scenario::Context::World,
+            symphonia_script::compiler::scenario::Context::World,
         )?;
         assert_eq!(path, "world/scenario.sym");
         let (program, analysis) = definitions()?.compile(&path, std::str::from_utf8(&source)?)?;

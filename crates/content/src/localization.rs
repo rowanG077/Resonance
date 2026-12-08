@@ -34,7 +34,7 @@ impl Language {
     }
 }
 
-pub use symphonia_script_compiler::MESSAGE_MARKER;
+pub use symphonia_script::compiler::MESSAGE_MARKER;
 
 pub fn path(language: Language, logical: &str) -> String {
     format!("localization/{}/{logical}", language.name())

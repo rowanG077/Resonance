@@ -1,14 +1,14 @@
 use clap::Parser;
 use resonance_script::SourceTree;
 use std::path::PathBuf;
-use symphonia_script_compiler::{Target, native_reference};
+use symphonia_script::compiler::{Target, native_reference};
 
 #[cfg(feature = "hosts")]
 use {
     anyhow::Context,
     clap::ValueEnum,
     resonance_script::StandardSources,
-    symphonia_script_compiler::{ScriptKind, SourceResolver, script_kind},
+    symphonia_script::compiler::{ScriptKind, SourceResolver, script_kind},
 };
 
 #[cfg(feature = "hosts")]
@@ -174,7 +174,7 @@ fn main() -> anyhow::Result<()> {
         #[cfg(feature = "hosts")]
         Command::Api { host: Some(host) } => {
             let reference = match host {
-                Host::Field => symphonia_script_compiler::native_reference_with_parameters(
+                Host::Field => symphonia_script::compiler::native_reference_with_parameters(
                     resonance_events::authored::native_signatures(),
                 ),
                 Host::Menu => resonance_game::menu::script::native_reference(),

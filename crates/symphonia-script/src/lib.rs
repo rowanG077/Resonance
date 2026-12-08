@@ -2,6 +2,8 @@
 //! No game engine, filesystem, or emulator dependency.
 extern crate self as symphonia_script;
 pub mod authored;
+#[cfg(feature = "compiler")]
+pub mod compiler;
 pub mod schema;
 pub use asset_schema_derive::{AssetSchema, TryMap, asset};
 pub mod message;

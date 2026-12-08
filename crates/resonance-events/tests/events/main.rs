@@ -8,10 +8,10 @@ use symphonia_script::Program;
 
 fn compile(
     module: &str,
-    sources: &impl symphonia_script_compiler::SourceResolver,
+    sources: &impl symphonia_script::compiler::SourceResolver,
 ) -> Result<Arc<Program>, String> {
     let natives = resonance_events::authored::native_declarations();
-    symphonia_script_compiler::compile(module, sources, &natives)
+    symphonia_script::compiler::compile(module, sources, &natives)
         .map(|module| Arc::new(module.program))
         .map_err(|error| error.to_string())
 }

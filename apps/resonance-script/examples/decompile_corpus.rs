@@ -1,6 +1,6 @@
 //! Publish readable scenarios, verifying each source against its original bytes.
 use std::{fs, path::PathBuf};
-use symphonia_script_compiler::scenario::{self, Context, Definitions};
+use symphonia_script::compiler::scenario::{self, Context, Definitions};
 mod support;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

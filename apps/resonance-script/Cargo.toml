@@ -16,9 +16,8 @@ anyhow.workspace = true
 clap.workspace = true
 resonance-events = { workspace = true, optional = true }
 resonance-game = { workspace = true, optional = true }
-symphonia-script-compiler.workspace = true
+symphonia-script = { workspace = true, features = ["compiler"] }
 tempfile = "3"
-symphonia-script.workspace = true
 
 [dev-dependencies]
 symphonia-script = { workspace = true, features = ["test-support"] }

@@ -16,7 +16,7 @@ pub fn dialogue_program(words: &[u16], lines: &str) -> symphonia_script::Program
         write!(source, " word({word});").unwrap();
     }
     write!(source, " }} lines: messages32 {{ {lines} }}").unwrap();
-    symphonia_script_compiler::scenario::compile_program("fixture", &source, &Default::default())
+    symphonia_script::compiler::scenario::compile_program("fixture", &source, &Default::default())
         .unwrap()
         .0
 }

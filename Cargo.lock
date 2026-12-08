@@ -4554,7 +4554,6 @@ dependencies = [
  "serde_json",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
  "tempfile",
  "tracing",
  "windows-sys 0.61.2",
@@ -4572,7 +4571,6 @@ dependencies = [
  "serde_json",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
  "tempfile",
  "tracing",
 ]
@@ -4613,7 +4611,6 @@ dependencies = [
  "sha2",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
  "tempfile",
  "time",
 ]
@@ -4641,7 +4638,6 @@ dependencies = [
  "sha2",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
  "tempfile",
 ]
 
@@ -4727,7 +4723,6 @@ dependencies = [
  "serde_json",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-compiler",
  "tempfile",
 ]
 
@@ -4736,7 +4731,7 @@ name = "resonance-script-content"
 version = "0.7.0"
 dependencies = [
  "symphonia-constants",
- "symphonia-script-compiler",
+ "symphonia-script",
 ]
 
 [[package]]
@@ -5230,22 +5225,12 @@ version = "0.7.0"
 dependencies = [
  "asset-schema-derive",
  "encoding_rs",
- "serde",
- "serde_json",
- "symphonia-constants",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "symphonia-script-compiler"
-version = "0.7.0"
-dependencies = [
- "encoding_rs",
+ "pastey",
  "serde",
  "serde_json",
  "sha2",
  "symphonia-constants",
- "symphonia-script",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

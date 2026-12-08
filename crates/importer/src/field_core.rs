@@ -13,8 +13,8 @@ use resonance_content::field::{
     document::{Actors, Collision, Definition, Key, ModelBinding},
 };
 use symphonia_constants::FieldId;
+use symphonia_script::compiler::scenario::Context as ScriptContext;
 use symphonia_script::{NativeCall, scenario};
-use symphonia_script_compiler::scenario::Context as ScriptContext;
 
 /// A single field owns the metadata written after its visuals and recordings
 /// are resolved. Native files and the script VM are released after each field.

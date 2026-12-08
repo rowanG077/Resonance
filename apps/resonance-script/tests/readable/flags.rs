@@ -35,7 +35,7 @@ fn complete_bank_resets_name_storage_slots_and_preserve_every_call_and_width() {
             assert!(id.symbolic);
         }
         assert_eq!(
-            symphonia_script_compiler::format("reset", &result.formatted).unwrap(),
+            symphonia_script::compiler::format("reset", &result.formatted).unwrap(),
             result.formatted
         );
     }
@@ -354,7 +354,7 @@ fn bound_before_is_one_constant_push_with_checked_signed_arithmetic() {
     );
     let bytes = assemble("bounds", &text);
     assert_eq!(bytes, assemble("reference", &reference));
-    let formatted = symphonia_script_compiler::format("bounds", &text).unwrap();
+    let formatted = symphonia_script::compiler::format("bounds", &text).unwrap();
     assert_eq!(assemble("bounds", &formatted), bytes);
     reject_expressions(&[
         "bound_before(-2147483648)",

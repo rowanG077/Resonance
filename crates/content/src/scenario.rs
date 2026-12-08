@@ -2,11 +2,11 @@
 //! A running VM owns the resulting program and never reads the source again.
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
-use symphonia_script::{Program, scenario::Analysis};
-use symphonia_script_compiler::{
+use symphonia_script::compiler::{
     SourceResolver,
     scenario::{Definitions, Source},
 };
+use symphonia_script::{Program, scenario::Analysis};
 
 /// Native code and the instruction graph used to discover its dependencies.
 pub struct Prepared {

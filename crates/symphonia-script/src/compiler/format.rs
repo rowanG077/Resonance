@@ -1,4 +1,4 @@
-use crate::{
+use crate::compiler::{
     Checked, SourceResolver,
     scenario::Source,
     syntax::{Cursor, ESCAPES, Kind, Token, lex},
@@ -26,7 +26,7 @@ pub fn format_modules(
     sources: &impl SourceResolver,
 ) -> Checked<BTreeMap<String, String>> {
     let mut result = BTreeMap::new();
-    crate::compile::prepare_sources(modules, sources, Some(&mut result))?;
+    crate::compiler::compile::prepare_sources(modules, sources, Some(&mut result))?;
     Ok(result)
 }
 
@@ -145,7 +145,7 @@ pub(crate) fn render(tokens: &[Token], scenario: bool) -> String {
     }
     output.push('\n');
     if scenario {
-        crate::scenario::wrap_calls(&output)
+        crate::compiler::scenario::wrap_calls(&output)
     } else {
         output
     }

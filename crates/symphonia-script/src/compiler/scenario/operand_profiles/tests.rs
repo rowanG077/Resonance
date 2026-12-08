@@ -1,5 +1,5 @@
 use super::*;
-use crate::scenario::{Decompilation, compile, decode::decompile_with_profiles};
+use crate::compiler::scenario::{Decompilation, compile, decode::decompile_with_profiles};
 use Context::*;
 use symphonia_script::{
     message::TextEncoding,

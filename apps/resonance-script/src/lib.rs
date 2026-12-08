@@ -7,7 +7,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use symphonia_script_compiler::{SourceResolver, format_modules, message_separator};
+use symphonia_script::compiler::{SourceResolver, format_modules, message_separator};
 
 fn valid_module(module: &str) -> Result<()> {
     ensure!(
@@ -121,7 +121,7 @@ impl SourceTree {
         if !self.files.values().any(|file| file.separator().is_some()) {
             return Ok(self);
         }
-        for module in symphonia_script_compiler::selected_sources(modules, &self)? {
+        for module in symphonia_script::compiler::selected_sources(modules, &self)? {
             let file = self
                 .files
                 .get_mut(&module)

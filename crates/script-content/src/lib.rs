@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn standalone_menu_pack_includes_controller_and_painter_imports() {
-        use symphonia_script_compiler::{ScriptKind, script_kind, selected_sources};
+        use symphonia_script::compiler::{ScriptKind, script_kind, selected_sources};
 
         let sources = modules();
         let mut entries = Vec::new();
@@ -213,7 +213,7 @@ mod tests {
         let mut sources = modules();
         for (path, _) in definitions() {
             let module = path.strip_suffix(".sym").unwrap().replace('/', "::");
-            symphonia_script_compiler::compile(&module, &sources, &[]).unwrap();
+            symphonia_script::compiler::compile(&module, &sources, &[]).unwrap();
         }
         sources.insert(
             "example".into(),
@@ -228,7 +228,7 @@ mod tests {
         "#
             .into(),
         );
-        symphonia_script_compiler::compile("example", &sources, &[]).unwrap();
+        symphonia_script::compiler::compile("example", &sources, &[]).unwrap();
     }
 
     #[test]
@@ -247,7 +247,7 @@ mod tests {
         assert!(source.contains("Hand0: string = \"hand#0\""));
         assert!(source.contains("Hand1: string = \"hand#1\""));
         assert!(source.contains("\"a##b\""));
-        symphonia_script_compiler::compile(
+        symphonia_script::compiler::compile(
             "nodes",
             &BTreeMap::from([("nodes".into(), source)]),
             &[],

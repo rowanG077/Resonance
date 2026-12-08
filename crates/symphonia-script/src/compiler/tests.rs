@@ -4,16 +4,14 @@ mod screen_interface;
 mod stdlib;
 mod strings;
 mod support;
-use std::{collections::BTreeMap, sync::Arc};
-use support::{compile_main, run, run_with, start};
-use symphonia_script::authored::{
+use crate::authored::{
     MessagePart, NativeDeclaration as Native, State, StateScope, TextReferenceKind, Type,
     VALUE_SLOT_LIMIT,
 };
-use symphonia_script::vm::{
-    AuthoredBindings, Fault, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
-};
-use symphonia_script_compiler::{Compilation, ScriptKind, Target, compile, format, script_kind};
+use crate::compiler::{Compilation, ScriptKind, Target, compile, format, script_kind};
+use crate::vm::{AuthoredBindings, Fault, Host, Memory, NativeResult, NativeValue, RunEvent, Vm};
+use std::{collections::BTreeMap, sync::Arc};
+use support::{compile_main, run, run_with, start};
 
 const REPLY: Native =
     Native::function("game::reply", 1, &[Type::Ticks], Some(Type::I32)).suspending();
@@ -26,7 +24,7 @@ const ASSET: Native = Native::function("game::emit", 4, &[Type::Asset("game::Pro
 struct TestHost {
     records: Vec<i32>,
     waits: Vec<i32>,
-    state: symphonia_script::authored::ScriptState,
+    state: crate::authored::ScriptState,
     menu: BTreeMap<(StateScope, String), i32>,
 }
 fn record(host: &mut TestHost, args: &[i32], _: &mut Memory) -> Result<NativeResult, String> {
@@ -81,7 +79,7 @@ fn reject_cases(cases: &str, natives: &[Native]) {
 fn build(source: &str) -> Compilation {
     support::compile_for::<TestHost>(source)
 }
-fn script(source: &str) -> Arc<symphonia_script::Program> {
+fn script(source: &str) -> Arc<crate::Program> {
     Arc::new(build(source).program)
 }
 
@@ -99,7 +97,7 @@ fn drive<H: Host>(
     host: &mut H,
     budget: u32,
     mut on_wait: impl FnMut(&mut H),
-) -> Result<(), symphonia_script::vm::VmError> {
+) -> Result<(), crate::vm::VmError> {
     let mut memory = Memory::default();
     loop {
         match vm.run(host, &mut memory, budget)?.event {
@@ -150,7 +148,7 @@ fn readable_task_keeps_its_call_frames_and_locals_across_native_waits() {
 
 #[test]
 fn named_bindings_allocate_free_opcodes_and_keep_their_handlers() {
-    use symphonia_script::observe;
+    use crate::observe;
     const RESERVED: Native =
         Native::function("wait", 1, &[Type::Ticks], Some(Type::I32)).suspending();
     struct NamedHost;
@@ -194,7 +192,7 @@ fn named_bindings_allocate_free_opcodes_and_keep_their_handlers() {
 
 #[test]
 fn nested_call_frames_keep_private_locals_and_resume_the_existing_native_wait() {
-    use symphonia_script::{Width, observe};
+    use crate::{Width, observe};
     let program = script(
         r#"script field; use game;
 pub task main() -> i32 {
@@ -496,7 +494,7 @@ fn short_circuiting_loop_control_and_explicit_float_conversions() {
 
 #[test]
 fn diagnostics_reject_unimplemented_or_unsafe_semantics() {
-    reject_cases(include_str!("../diagnostics/semantics.tsv"), &[WAIT]);
+    reject_cases(include_str!("tests/diagnostics/semantics.tsv"), &[WAIT]);
 }
 
 #[test]
@@ -541,7 +539,7 @@ fn spawned_tasks_join_through_host_hooks_with_typed_aggregate_results() {
     let mut memory = Memory::default();
     let mut event =
         |vm: &mut Vm, host: &mut TaskHost| vm.run(host, &mut memory, 100).unwrap().event;
-    symphonia_script::observe!("scheduled task";
+    crate::observe!("scheduled task";
         event(&mut parent, &mut host) => RunEvent::SuspendedTask { handle: 17 };
     );
     let (function, arguments) = &host.spawned[0];
@@ -554,7 +552,7 @@ fn spawned_tasks_join_through_host_hooks_with_typed_aggregate_results() {
         .unwrap();
     // A completed unit child can join immediately without inventing a wait tick.
     host.ready = Some(vec![]);
-    symphonia_script::observe!("immediate unit join";
+    crate::observe!("immediate unit join";
         event(&mut parent, &mut host) => RunEvent::Halted;
         parent.result() => Some(vec![17]);
         host.joins => [17, 18];
@@ -564,7 +562,7 @@ fn spawned_tasks_join_through_host_hooks_with_typed_aggregate_results() {
 
 #[test]
 fn task_handles_remain_typed_and_local_to_the_owning_task() {
-    reject_cases(include_str!("../diagnostics/task_handles.tsv"), &[]);
+    reject_cases(include_str!("tests/diagnostics/task_handles.tsv"), &[]);
 }
 
 #[test]
@@ -607,7 +605,10 @@ fn defer_unwinds_lexical_scopes_in_reverse_order_on_every_orderly_exit() {
 
 #[test]
 fn cleanup_cannot_suspend_spawn_escape_or_capture_later_bindings() {
-    reject_cases(include_str!("../diagnostics/cleanup.tsv"), &[WAIT, RECORD]);
+    reject_cases(
+        include_str!("tests/diagnostics/cleanup.tsv"),
+        &[WAIT, RECORD],
+    );
     let host = execute(
         [],
         r#"
@@ -706,7 +707,7 @@ fn imported_templates_are_fixed_values_returned_from_functions_and_checked_at_na
         Argument(1),
         Text(".\n世界".into()),
     ];
-    symphonia_script::observe!("imported message templates";
+    crate::observe!("imported message templates";
         module.texts.len() => 3;
         module.templates.len() => 2;
         module.templates[&0].parameters[0].ty => CHARACTER_TYPE;
@@ -728,7 +729,7 @@ fn imported_templates_are_fixed_values_returned_from_functions_and_checked_at_na
 #[test]
 fn template_placeholders_types_and_bounds_fail_before_activation() {
     reject_cases(
-        include_str!("../diagnostics/templates.tsv"),
+        include_str!("tests/diagnostics/templates.tsv"),
         &[CHARACTER, ITEM],
     );
     let invalid = Native {
@@ -1031,7 +1032,7 @@ fn controller_and_painter_share_typed_slots_by_scope_and_qualified_name() {
     let mut host = TestHost::default();
     let mut memory = Memory::default();
     redraw(&mut host).unwrap();
-    symphonia_script::observe!("first menu draw";
+    crate::observe!("first menu draw";
         host.menu.is_empty();
         vm.run(&mut host, &mut memory, 1000).unwrap().event =>
             RunEvent::Suspended { opcode: WAIT.opcode };

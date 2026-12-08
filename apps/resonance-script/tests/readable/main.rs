@@ -1,11 +1,11 @@
 mod support;
 use std::{collections::BTreeMap, fs, sync::LazyLock};
 use support::scenario_command;
-use symphonia_script::{Program, message::TextEncoding::ShiftJis, scenario as binary};
-use symphonia_script_compiler::{
+use symphonia_script::compiler::{
     SourceResolver,
     scenario::{self, Context, Decompilation, Definitions},
 };
+use symphonia_script::{Program, message::TextEncoding::ShiftJis, scenario as binary};
 
 use Context::*;
 
@@ -167,7 +167,7 @@ fn render(context: Context, bytes: &[u8]) -> Rendering {
 #[track_caller]
 fn render_with(context: Context, bytes: &[u8], definitions: &Definitions) -> Rendering {
     let result = scenario::decompile(bytes, definitions, context, ShiftJis).unwrap();
-    let formatted = symphonia_script_compiler::format("readable", &result.source).unwrap();
+    let formatted = symphonia_script::compiler::format("readable", &result.source).unwrap();
     assert_eq!(
         scenario::compile("readable", &formatted, definitions).unwrap(),
         bytes,
@@ -280,7 +280,7 @@ impl Rendering {
 }
 
 #[track_caller]
-fn assert_diagnostic<T>(result: Result<T, symphonia_script_compiler::Diagnostic>, expected: &str) {
+fn assert_diagnostic<T>(result: Result<T, symphonia_script::compiler::Diagnostic>, expected: &str) {
     let error = result.err().expect("expected a diagnostic");
     assert!(
         error.to_string().contains(expected),

@@ -1,6 +1,6 @@
 //! Expand scenario parts before the message and label passes. Keep each token's
 //! original location, and leave all filesystem access to the caller.
-use crate::{
+use crate::compiler::{
     Checked, Diagnostic, Location, SourceResolver,
     syntax::{self, Cursor, Kind, Token},
 };

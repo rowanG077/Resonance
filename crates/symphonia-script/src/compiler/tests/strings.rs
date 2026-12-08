@@ -1,11 +1,11 @@
-use crate::support::{compile_for, run, run_with};
-use std::sync::Arc;
-use symphonia_script::vm::{AuthoredBindings, Fault, Host, NativeResult, Vm};
-use symphonia_script::{
+use super::support::{compile_for, run, run_with};
+use crate::compiler::{compile, format};
+use crate::vm::{AuthoredBindings, Fault, Host, NativeResult, Vm};
+use crate::{
     Op, Program,
     authored::{NativeDeclaration, Type},
 };
-use symphonia_script_compiler::{compile, format};
+use std::sync::Arc;
 
 const TAKE: NativeDeclaration = NativeDeclaration::function(
     "native::take",

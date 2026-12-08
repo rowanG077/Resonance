@@ -1,8 +1,8 @@
-use symphonia_script::{
+use crate::compiler::{Target, compile, format};
+use crate::{
     Op, Program,
     authored::{Module, NativeDeclaration, SCREEN_KIND, Type},
 };
-use symphonia_script_compiler::{Target, compile, format};
 
 const PUSH: NativeDeclaration = NativeDeclaration::function(
     "game::ui::push",
@@ -62,12 +62,12 @@ fn caller_and_target_share_a_named_contract() {
     assert_eq!(signature.result.name, "quests::Reply");
     assert_eq!(signature.request.layout.slots(), Some(2));
     assert_eq!(signature.result.layout.slots(), Some(3));
-    let reference = symphonia_script_compiler::native_reference(&[PUSH]);
+    let reference = crate::compiler::native_reference(&[PUSH]);
     assert!(reference.contains("Screen<Request, Reply>, request: Request) -> Reply"));
     let formatted = format("root", CALLER).unwrap();
     assert_eq!(formatted, format("root", &formatted).unwrap());
     let caller = module(&formatted);
-    symphonia_script::observe!("linked screen";
+    crate::observe!("linked screen";
         caller.screen_assets[&0] => signature;
         caller.screen_calls => [signature];
         caller.code.contains(&Op::CallScreen { opcode: PUSH.opcode, interface: 0 });

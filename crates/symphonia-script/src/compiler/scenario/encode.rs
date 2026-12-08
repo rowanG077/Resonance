@@ -1,7 +1,7 @@
 use super::{
     Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, Source, catalog::number, literal_width,
 };
-use crate::{
+use crate::compiler::{
     Checked, Location,
     syntax::{Cursor, Kind, Token},
 };

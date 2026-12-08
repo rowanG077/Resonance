@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-use symphonia_script_compiler::SourceResolver;
+use symphonia_script::compiler::SourceResolver;
 
 pub fn files(root: &Path, extension: &str) -> anyhow::Result<Vec<PathBuf>> {
     resonance_script::source_files(root, extension, false)

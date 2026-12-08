@@ -1,13 +1,13 @@
+use crate::compiler::{Compilation, Diagnostic, Target};
+use crate::schema::{AssetSchema, Graph};
+use crate::vm::{Fault, Host, Memory, Vm};
 use std::{collections::BTreeMap, sync::Arc};
-use symphonia_script::schema::{AssetSchema, Graph};
-use symphonia_script::vm::{Fault, Host, Memory, Vm};
-use symphonia_script_compiler::{Compilation, Diagnostic, Target};
 
 struct Pure;
 impl Host for Pure {}
 
 fn project<T: AssetSchema>(
-    sources: &impl symphonia_script_compiler::SourceResolver,
+    sources: &impl crate::compiler::SourceResolver,
 ) -> Result<Compilation, Diagnostic> {
     let mut graph = Graph::default();
     let root = graph.register::<T>();
@@ -167,14 +167,14 @@ fn source_type_visibility_applies_to_patch_helpers_and_enum_patterns() {
 #[test]
 fn patches_match_recursive_values_without_changing_the_wire_format() {
     use serde_json::json;
-    #[derive(serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
+    #[derive(serde::Serialize, serde::Deserialize, crate::AssetSchema)]
     #[serde(untagged)]
     enum Expression {
         Constant(i32),
         Operation(Operation),
     }
 
-    #[derive(serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
+    #[derive(serde::Serialize, serde::Deserialize, crate::AssetSchema)]
     #[serde(rename_all = "snake_case")]
     enum Operation {
         Add(Vec<Expression>),
@@ -217,9 +217,9 @@ fn patches_match_recursive_values_without_changing_the_wire_format() {
 
 #[test]
 fn dynamic_authored_assets_survive_calls_tasks_and_saved_state_without_bank_insertion() {
-    use symphonia_script::vm::{AuthoredBindings, NativeResult, NativeValue};
-    use symphonia_script::{Program, authored::*};
-    use symphonia_script_compiler::compile;
+    use crate::compiler::compile;
+    use crate::vm::{AuthoredBindings, NativeResult, NativeValue};
+    use crate::{Program, authored::*};
     const ASSET: Type = Type::Asset("game::Projectile");
     const CURRENT: NativeDeclaration =
         NativeDeclaration::function("game::current", 1, &[], Some(ASSET));

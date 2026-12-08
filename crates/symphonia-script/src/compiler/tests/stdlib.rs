@@ -1,10 +1,10 @@
-use std::sync::Arc;
-use symphonia_script::vm::{AuthoredBindings, Host, Memory, NativeResult, RunEvent, TextStore, Vm};
-use symphonia_script::{
+use crate::compiler::{compile, native_reference};
+use crate::vm::{AuthoredBindings, Host, Memory, NativeResult, RunEvent, TextStore, Vm};
+use crate::{
     authored::{NativeDeclaration, Type},
     stdlib::TEXT,
 };
-use symphonia_script_compiler::{compile, native_reference};
+use std::sync::Arc;
 
 fn program(source: &str, natives: &[NativeDeclaration]) -> Vm {
     let program = Arc::new(

@@ -1221,7 +1221,7 @@ impl Index {
         let mut bytes = self.open_file(path)?.read(limit)?;
         let mut messages = None;
         if let Some(stem) = path.strip_suffix(".sym")
-            && let Some(separator) = symphonia_script_compiler::message_separator(&bytes)
+            && let Some(separator) = symphonia_script::compiler::message_separator(&bytes)
         {
             let name = self.message_table(&format!("localization/{language}/{stem}.messages"))?;
             let remaining = limit
@@ -1269,7 +1269,7 @@ impl Index {
         // Validate after the last table patch, whether a script is joining
         // the table or a mod author is checking it directly.
         if let Some(mut slot) = slot {
-            symphonia_script_compiler::validate_messages(path, std::str::from_utf8(&bytes)?)?;
+            symphonia_script::compiler::validate_messages(path, std::str::from_utf8(&bytes)?)?;
             *slot = Some(bytes.clone());
         }
         let overrides = messages.and_then(|(name, _)| self.files[name].overrides.as_ref());
@@ -1295,7 +1295,7 @@ impl Library {
 
     /// A replacement must still select the player's message table at load time.
     pub(crate) fn script_source(&self, path: &str) -> Result<Arc<[u8]>> {
-        use symphonia_script_compiler::message_separator;
+        use symphonia_script::compiler::message_separator;
 
         let index = &self.index;
         if !index.edits.contains_key(path) {

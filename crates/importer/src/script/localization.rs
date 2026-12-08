@@ -5,8 +5,8 @@ use crate::prelude::*;
 use resonance_content::localization::{self, Language};
 use std::{borrow::Cow, fmt::Write};
 use symphonia_constants::MessageControl;
+use symphonia_script::compiler::scenario::Context as ScriptContext;
 use symphonia_script::{message, scenario};
-use symphonia_script_compiler::scenario::Context as ScriptContext;
 
 /// The shared field service supplies the tasks and typed declarations. Steam
 /// stores their four format strings beside the memory-circle text in the TXB.

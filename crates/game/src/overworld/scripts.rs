@@ -20,6 +20,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
+use symphonia_script::compiler::SourceResolver;
 use symphonia_script::vm::{
     AuthoredBindings, Host, Memory, NativeResult, NativeValue, RunEvent, Vm,
 };
@@ -30,7 +31,6 @@ use symphonia_script::{
         Type::{Bool, I32},
     },
 };
-use symphonia_script_compiler::SourceResolver;
 
 const LOCATION: Type = Type::Asset("game::world::Location");
 const MODEL: Type = Type::Asset("game::world::Model");
@@ -326,7 +326,7 @@ pub struct Rules {
 impl Rules {
     pub fn prepare(sources: &impl SourceResolver) -> Result<Arc<Self>> {
         let module =
-            symphonia_script_compiler::compile("world::rules", sources, &native_declarations())?;
+            symphonia_script::compiler::compile("world::rules", sources, &native_declarations())?;
         let authored = module
             .program
             .authored()

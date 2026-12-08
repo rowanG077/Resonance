@@ -120,7 +120,7 @@ impl OperandProfiles {
 
 fn catalog() -> Vec<Entry> {
     let mut seen = BTreeSet::new();
-    include_str!("../../data/scenario-operand-domains.tsv")
+    include_str!("../../../data/scenario-operand-domains.tsv")
         .lines()
         .skip(1)
         .map(|line| {

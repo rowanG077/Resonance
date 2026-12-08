@@ -25,7 +25,7 @@ pub(crate) fn cook(
         source,
         library,
         "world",
-        symphonia_script_compiler::scenario::Context::World,
+        symphonia_script::compiler::scenario::Context::World,
         |source| {
             source
                 .read_encoded(native)?

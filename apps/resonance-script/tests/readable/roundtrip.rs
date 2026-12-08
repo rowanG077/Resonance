@@ -11,11 +11,11 @@ fn wrapping_a_calculated_call_preserves_quoted_resource_paths() {
             memory::i32[0x0810] = native::start_battle_simple("battle/formations/sentry, (second wave)", "battle/arenas/ossa-trail-1", native::random_mod(3));
             end;
         }"#;
-    let formatted = symphonia_script_compiler::format("scenario", text).unwrap();
+    let formatted = symphonia_script::compiler::format("scenario", text).unwrap();
     assert!(formatted.contains("memory::i32[0x0810] = native::start_battle_simple(\n"));
     assert!(formatted.contains(r#""battle/formations/sentry, (second wave)","#));
     assert_eq!(
-        symphonia_script_compiler::format("scenario", &formatted).unwrap(),
+        symphonia_script::compiler::format("scenario", &formatted).unwrap(),
         formatted
     );
 }
@@ -84,9 +84,9 @@ fn nested_scenario_parts_keep_their_files_and_link_as_one_program()
     assert!(fs::read_to_string(&switch)?.contains("task press() {"));
     let compile = || {
         let sources = resonance_script::SourceTree::load(root).unwrap();
-        symphonia_script_compiler::compile("scenario", &sources, &[])
+        symphonia_script::compiler::compile("scenario", &sources, &[])
     };
-    let single = symphonia_script_compiler::scenario::compile(
+    let single = symphonia_script::compiler::scenario::compile(
         "original",
         &format!("{header} {start} {press}"),
         &Default::default(),

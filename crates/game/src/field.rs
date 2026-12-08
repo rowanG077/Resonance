@@ -1843,7 +1843,7 @@ pub(crate) mod tests {
             "caller".into(),
             format!("script field; use game::ui; use game::story; {caller}"),
         );
-        let caller = symphonia_script_compiler::compile(
+        let caller = symphonia_script::compiler::compile(
             "caller",
             &sources,
             &resonance_events::authored::native_declarations(),

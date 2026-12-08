@@ -1,6 +1,6 @@
 //! Readable auxiliary text and the byte-offset tables that reference it.
 use super::{Context, Definitions, MessageIdentityUse};
-use crate::{
+use crate::compiler::{
     Checked,
     format::quote_bytes,
     syntax::{self, Cursor},

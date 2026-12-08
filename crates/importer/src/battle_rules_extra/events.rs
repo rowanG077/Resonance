@@ -136,7 +136,7 @@ fn program(source: &Source, library: &Path, owner: &str, native: &str) -> Result
         source,
         library,
         owner,
-        symphonia_script_compiler::scenario::Context::Battle,
+        symphonia_script::compiler::scenario::Context::Battle,
         |source| {
             source
                 .read_encoded(native)?

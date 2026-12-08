@@ -6,9 +6,9 @@ use crate::source::Language;
 use symphonia_constants::{
     DialogueAnchor, DialogueFlag, DialogueGrid, DialogueSlot, EventKind, MessageControl,
 };
+use symphonia_script::compiler::scenario::Context as ScriptContext;
 use symphonia_script::scenario::calls::Call;
 use symphonia_script::{NativeCall, Op};
-use symphonia_script_compiler::scenario::Context as ScriptContext;
 
 const RESULT: u16 = 0x20;
 // The first 0x2000 bytes hold variables. The message buffer follows.

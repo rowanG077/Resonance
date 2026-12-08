@@ -5,6 +5,8 @@ mod format;
 mod reference;
 pub mod scenario;
 mod syntax;
+#[cfg(test)]
+mod tests;
 
 use std::collections::BTreeMap;
 use symphonia_script::Program;

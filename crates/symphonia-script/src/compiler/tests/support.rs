@@ -1,10 +1,10 @@
-use std::sync::Arc;
-use symphonia_script::{
+use crate::compiler::{Compilation, Diagnostic, compile};
+use crate::{
     Program,
     authored::NativeDeclaration,
     vm::{Fault, Host, Memory, NativeValue, RunEvent, Vm},
 };
-use symphonia_script_compiler::{Compilation, Diagnostic, compile};
+use std::sync::Arc;
 
 pub fn compile_main(
     source: &str,

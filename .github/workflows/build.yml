@@ -144,7 +144,7 @@ jobs:
         run: |
           cargo test --locked --profile release-fast -p resonance-formats
           cargo test --locked --profile release-fast -p resonance-importer
-          cargo test --locked --profile release-fast -p symphonia-constants -p symphonia-script -p symphonia-script-compiler -p resonance-script --tests
+          cargo test --locked --profile release-fast -p symphonia-constants -p symphonia-script -p resonance-script --tests
           cargo test --locked --profile release-fast -p resonance-audio -p resonance-media --features resonance-audio/cook,resonance-audio/device
           cargo test --locked --profile release-fast -p resonance-oracle video::tests
           cargo test --locked --profile release-fast -p resonance-game -p resonance-events -p resonance-content -p resonance-battle --features resonance-content/media-export

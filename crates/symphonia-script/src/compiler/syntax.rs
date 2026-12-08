@@ -1,4 +1,4 @@
-use crate::{Checked, Location, ScriptKind};
+use crate::compiler::{Checked, Location, ScriptKind};
 use symphonia_script::semantics::CalculatorSpec;
 use symphonia_script::{authored::StateScope, message::TextEncoding};
 

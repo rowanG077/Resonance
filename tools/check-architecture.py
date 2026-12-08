@@ -17,7 +17,7 @@ LAYERS = [
     "asset-schema-derive resonance-formats plmpeg",
     "symphonia-constants",
     "symphonia-script",
-    "symphonia-script-compiler resonance-script-content resonance-audio",
+    "resonance-script-content resonance-audio",
     "resonance-content",
     "resonance-battle resonance-events resonance-media resonance-importer",
     "resonance-game",

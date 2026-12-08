@@ -8,7 +8,7 @@ use symphonia_constants::{
     EffectId, FigurineId, FormationId, ItemId, KnownId, MonsterId, PartyCharacterId, ServiceCue,
     TechniqueId, TitleId,
 };
-use symphonia_script_compiler::scenario::{self, Definitions};
+use symphonia_script::compiler::scenario::{self, Definitions};
 
 pub(crate) fn definitions() -> Result<&'static Scripts> {
     static SCRIPTS: LazyLock<Result<Scripts>> = LazyLock::new(steam_scripts);
@@ -270,7 +270,7 @@ mod tests {
         library::Library,
         menu_screen::{Key, Screen},
     };
-    use symphonia_script_compiler::{ScriptKind, script_kind};
+    use symphonia_script::compiler::{ScriptKind, script_kind};
 
     #[test]
     fn menu_layer_matches_cooked_screens_and_modules() -> Result<()> {

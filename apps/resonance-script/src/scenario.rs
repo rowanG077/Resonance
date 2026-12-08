@@ -6,11 +6,11 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
 };
+use symphonia_script::compiler::scenario::{Context, Definitions, Source, decompile};
 use symphonia_script::{
     message::TextEncoding,
     scenario::{self, BINARY_LIMIT},
 };
-use symphonia_script_compiler::scenario::{Context, Definitions, Source, decompile};
 
 const SOURCE_LIMIT: usize = 64 * 1024 * 1024;
 
@@ -173,7 +173,7 @@ pub fn read_scenario(
 fn read_part(input: &Path, assets: Option<&Path>, messages: &mut Option<&Path>) -> Result<Vec<u8>> {
     let mut source = read_input(input, SOURCE_LIMIT)?;
     let invalid = |message: &str| anyhow!("scenario {}: {message}", input.display());
-    let Some(separator) = symphonia_script_compiler::message_separator(&source) else {
+    let Some(separator) = symphonia_script::compiler::message_separator(&source) else {
         return Ok(source);
     };
     let table = if let Some(path) = messages.take() {
@@ -211,7 +211,7 @@ pub(super) fn read_messages(table: &Path, scenario: Option<(usize, &Path)>) -> R
         ),
         None => table.display().to_string(),
     })?;
-    symphonia_script_compiler::validate_messages(&table.display().to_string(), &text)?;
+    symphonia_script::compiler::validate_messages(&table.display().to_string(), &text)?;
     Ok(text)
 }
 

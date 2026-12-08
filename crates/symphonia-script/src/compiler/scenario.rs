@@ -20,7 +20,7 @@ pub(crate) use encode::validate_messages;
 pub use encode::{compile, compile_program};
 pub use source::Source;
 
-use crate::{Diagnostic, Location};
+use crate::compiler::{Diagnostic, Location};
 use std::collections::BTreeMap;
 use symphonia_script::scenario::{Analysis, Instruction};
 

@@ -30,7 +30,10 @@ pub(super) struct Regions<'a> {
 }
 
 impl<'a> Regions<'a> {
-    pub fn new(analysis: &'a scenario::Analysis, labels: &crate::scenario::Labels) -> Self {
+    pub fn new(
+        analysis: &'a scenario::Analysis,
+        labels: &crate::compiler::scenario::Labels,
+    ) -> Self {
         let mut boundaries: BTreeSet<_> = labels
             .iter()
             .filter_map(|(&offset, label)| label.task.then_some(offset))

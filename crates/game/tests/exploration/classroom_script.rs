@@ -1641,7 +1641,7 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     };
     restored.progress.party.validate(&data).unwrap();
     assert_eq!(restored.progress.party.items[&rename_gem], 1);
-    let (program, _) = symphonia_script_compiler::scenario::compile_program(
+    let (program, _) = symphonia_script::compiler::scenario::compile_program(
         "renamed",
         r#"script scenario;
         events { entry entry; auxiliary lines; }

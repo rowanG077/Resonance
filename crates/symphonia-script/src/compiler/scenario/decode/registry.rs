@@ -1,6 +1,6 @@
 //! Recover task and branch targets and decide how to represent the original event registry.
 use super::{Checked, Labels, Rendering};
-use crate::scenario::{Label, auxiliary::Data};
+use crate::compiler::scenario::{Label, auxiliary::Data};
 use std::{collections::BTreeSet, fmt::Write};
 use symphonia_script::scenario::Analysis;
 

@@ -1,4 +1,4 @@
-use crate::{Checked, ScriptKind, SourceResolver, syntax};
+use crate::compiler::{Checked, ScriptKind, SourceResolver, syntax};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
     sync::Arc,

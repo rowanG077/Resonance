@@ -370,7 +370,7 @@ macro_rules! menu_vm {
             $host::AUTHORED_NATIVES.declarations().collect()
         }
         pub fn native_reference() -> String {
-            symphonia_script_compiler::native_reference_with_parameters($host::AUTHORED_NATIVES.signatures())
+            symphonia_script::compiler::native_reference_with_parameters($host::AUTHORED_NATIVES.signatures())
         }
 
         impl VmHost for $host<'_> {

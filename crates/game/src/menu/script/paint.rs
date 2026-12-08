@@ -274,7 +274,7 @@ pub(super) mod tests {
 
     fn compile(source: String) -> Result<Arc<Program>> {
         let sources = BTreeMap::from([("fixture".to_owned(), source)]);
-        let compiled = symphonia_script_compiler::Target::Painter(&native_declarations())
+        let compiled = symphonia_script::compiler::Target::Painter(&native_declarations())
             .compile("fixture", &sources)?;
         Ok(Arc::new(compiled.program))
     }
@@ -517,7 +517,7 @@ pub(super) mod tests {
         // rules cannot load persistent state in the paint VM.
         let sources = BTreeMap::from([("fixture".to_owned(), source.to_owned())]);
         let compiled =
-            symphonia_script_compiler::compile("fixture", &sources, &native_declarations())?;
+            symphonia_script::compiler::compile("fixture", &sources, &native_declarations())?;
         expect_error(
             run(Arc::new(compiled.program), &mut Probe::default()),
             &["persistent script state"],

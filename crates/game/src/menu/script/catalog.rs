@@ -18,11 +18,11 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, LazyLock},
 };
+use symphonia_script::compiler::{ScriptKind, SourceResolver, Target};
 use symphonia_script::{
     Program,
     authored::{SCREEN_KIND, ScreenInterface, TextReferenceKind, Type},
 };
-use symphonia_script_compiler::{ScriptKind, SourceResolver, Target};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Caller {

@@ -2,7 +2,7 @@ use crate::support::run;
 use resonance_script::SourceTree;
 use std::fs;
 use symphonia_script::authored::{NativeDeclaration, Type};
-use symphonia_script_compiler::{SourceResolver, compile};
+use symphonia_script::compiler::{SourceResolver, compile};
 
 const API: &[NativeDeclaration] =
     &[NativeDeclaration::function("game::wait", 1, &[Type::Ticks], None).suspending()];
@@ -38,7 +38,7 @@ fn source_snapshot_and_cli_preserve_comments_and_report_bad_formatting() {
     let mut check = args(&["check"], &directory);
     check.push("field::start".into());
     run(check).unwrap();
-    use symphonia_script_compiler::native_reference;
+    use symphonia_script::compiler::native_reference;
     assert_eq!(run(["api"]).unwrap(), native_reference(&[]));
     assert!(native_reference(API).contains("await game::wait"));
 }

@@ -21,7 +21,7 @@ struct Sources<'a> {
     modules: OnceCell<Modules<'a>>,
 }
 
-impl symphonia_script_compiler::SourceResolver for Sources<'_> {
+impl symphonia_script::compiler::SourceResolver for Sources<'_> {
     fn source(&self, module: &str) -> Option<&str> {
         let path = format!("{}.sym", module.replace("::", "/"));
         // Most layers contain no patches. Only index executable names when
@@ -755,7 +755,7 @@ impl Composition {
 impl Sources<'_> {
     fn patch(&self, module: &str, root: Schema, value: &Managed) -> Result<Managed> {
         use symphonia_script::vm::{Host, Memory, RunEvent, Vm};
-        let compiled = symphonia_script_compiler::Target::Assets(&self.index.registry.graph, root)
+        let compiled = symphonia_script::compiler::Target::Assets(&self.index.registry.graph, root)
             .compile(module, self)
             .with_context(|| self.error().unwrap_or("compile asset patch").to_owned())?;
         let mut vm = Vm::with_normalized_argument(Arc::new(compiled.program), root, value)?;

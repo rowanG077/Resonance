@@ -16,7 +16,6 @@ members = [
     "crates/script-content",
     "crates/symphonia-constants",
     "crates/symphonia-script",
-    "crates/symphonia-script-compiler",
     "tools/oracle",
 ]
 
@@ -37,7 +36,6 @@ resonance-audio = { path = "crates/audio" }
 thiserror = "2"
 tracing = "0.1"
 symphonia-script = { path = "crates/symphonia-script" }
-symphonia-script-compiler = { path = "crates/symphonia-script-compiler" }
 resonance-events = { path = "crates/resonance-events" }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive", "rc"] }
