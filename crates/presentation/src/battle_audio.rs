@@ -8,7 +8,7 @@ mod gains;
 mod named_tests;
 #[path = "battle_audio/pcm.rs"]
 mod pcm;
-use resonance_battle::{ActionId, ActorId, Cue, Sound, VoicePriority};
+use resonance_battle::{ActionId, ActorId, Cue, Sound, VoicePriority, VoiceTiming};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct VoiceId(u64);
@@ -116,6 +116,7 @@ struct VoiceRequest {
     sound: Sound,
     position: [f32; 3],
     centered: bool,
+    timing: VoiceTiming,
 }
 
 impl VoiceRequest {
@@ -138,7 +139,7 @@ impl Playback {
     pub(crate) fn busy_voices(&self) -> resonance_battle::ActorSet {
         let mut busy = resonance_battle::ActorSet::default();
         for voice in &self.voices {
-            if voice.priority == VoicePriority::Announcement
+            if voice.priority >= VoicePriority::Announcement
                 && !voice.complete.load(Ordering::Acquire)
             {
                 busy.insert(voice.actor);
@@ -388,6 +389,7 @@ impl Playback {
                         sound,
                         position,
                         centered,
+                        timing,
                     } => {
                         if action.is_some_and(|action| cancelled(actor, action)) {
                             return Ok(());
@@ -399,6 +401,7 @@ impl Playback {
                             sound,
                             position,
                             centered,
+                            timing,
                         };
                         let after_speech = priority == VoicePriority::AfterSpeech;
                         if !after_speech && self.try_play_voice(voice, &mut screen_x)? {
@@ -473,6 +476,7 @@ impl Playback {
             sound,
             position,
             centered,
+            timing,
             ..
         } = voice;
         if self
@@ -497,6 +501,7 @@ impl Playback {
             playback,
             binding: sound,
             source,
+            timing,
             x,
             complete: complete.clone(),
         })?;
@@ -584,6 +589,7 @@ pub(super) enum Command {
         playback: VoiceId,
         binding: Sound,
         source: Source,
+        timing: VoiceTiming,
         x: Option<f32>,
         complete: Arc<AtomicBool>,
     },
@@ -670,6 +676,7 @@ enum VoiceSource {
     Score(ScorePlayer),
     Stream {
         gain: [[f32; 2]; 3],
+        lead_in: usize,
         sampler: pcm::Sampler,
         tail: Option<[[i16; 2]; 3]>,
     },
@@ -689,6 +696,7 @@ impl VoiceSource {
                 gain,
                 sampler,
                 tail,
+                ..
             } => {
                 if let Some(source) = sampler.sample() {
                     *tail = Some(gains::add(buses, source, *gain));
@@ -965,6 +973,7 @@ impl Frames {
                 playback,
                 binding,
                 source,
+                timing,
                 x,
                 complete,
             } => {
@@ -981,9 +990,20 @@ impl Frames {
                         VoiceSource::Score(player)
                     }
                     Source::Stream(clip) => {
+                        let ticks = match timing {
+                            VoiceTiming::Immediate => 0,
+                            VoiceTiming::Victory => 18,
+                            VoiceTiming::EnemyDefeat { final_enemy } => {
+                                // A cry during combat starts sooner than the final enemy's line.
+                                if final_enemy { 25 } else { 18 }
+                            }
+                        };
+                        let lead_in = ticks * u64::from(RATE) * UPDATE_RATE_DENOMINATOR
+                            / UPDATE_RATE_NUMERATOR;
                         let sampler = pcm::Sampler::new(clip)?;
                         VoiceSource::Stream {
                             gain: [[0.; 2]; 3],
+                            lead_in: lead_in as usize,
                             sampler,
                             tail: None,
                         }
@@ -1085,8 +1105,10 @@ impl State {
                 // Decide at the queue boundary, so a cancelled pause never
                 // adds a release fade on top of resumed PCM.
                 voice.source.break_stream(synth, 0);
-            } else if matches!(voice.source, VoiceSource::Stream { .. }) {
-                for (offset, buses) in block.iter_mut().enumerate() {
+            } else if let VoiceSource::Stream { lead_in, .. } = &mut voice.source {
+                let skip = (*lead_in).min(block.len());
+                *lead_in -= skip;
+                for (offset, buses) in block.iter_mut().enumerate().skip(skip) {
                     if !voice.source.frame(buses) {
                         break;
                     }
@@ -1418,6 +1440,7 @@ mod tests {
                 sound: Sound::Stream(257),
                 position: [0.; 3],
                 centered: true,
+                timing: Default::default(),
             };
             let mut lost = Playback::begin(&mut control, prepared.clone(), settings(), Some(1))?;
             lost.dispatch(&[cue()], |_| None)?;
@@ -1661,6 +1684,7 @@ mod tests {
     fn stream(rate: u32, samples: Vec<i16>, gain: [[f32; 2]; 3]) -> Result<VoiceSource> {
         Ok(VoiceSource::Stream {
             gain,
+            lead_in: 0,
             sampler: pcm::Sampler::new(Arc::new(test_clip(samples, rate, 1)))?,
             tail: None,
         })
@@ -1709,6 +1733,7 @@ mod tests {
                         actor: ActorId::from_index(0)?,
                         playback: VoiceId(1),
                         binding: Sound::Stream(1),
+                        timing: VoiceTiming::Immediate,
                         source: Source::Stream(Arc::new(test_clip(
                             vec![16384; channels * 16],
                             RATE,
@@ -1782,6 +1807,7 @@ mod tests {
                 },
                 position: [0.; 3],
                 centered: true,
+                timing: Default::default(),
             };
             let sample = |frames: &mut Frames| -> Result<f32> {
                 let mut sample = 0.;
@@ -1845,6 +1871,7 @@ mod tests {
             priority,
             position: [0.; 3],
             centered: true,
+            timing: Default::default(),
         };
         playback.dispatch(&[cue(VoicePriority::Announcement)], |_| None)?;
         frames.frame()?;
@@ -1925,6 +1952,7 @@ mod tests {
             priority,
             position: [0.; 3],
             centered: true,
+            timing: Default::default(),
         };
         let mut cancelled = battle
             .step(resonance_battle::BattleInput {
@@ -1986,6 +2014,7 @@ mod tests {
             sound: Sound::Stream(1),
             position: [0.; 3],
             centered: true,
+            timing: Default::default(),
         };
         playback.dispatch(&[cue(VoicePriority::Announcement)], |_| None)?;
         let old = playback.voices[0].playback;
@@ -2056,6 +2085,7 @@ mod tests {
             sound: Sound::Stream(1),
             position: [0.; 3],
             centered: true,
+            timing: Default::default(),
         };
         for fresh_priority in [VoicePriority::Action, VoicePriority::Reaction] {
             playback.dispatch(&[cue(VoicePriority::Announcement)], |_| None)?;
@@ -2115,8 +2145,40 @@ mod tests {
     }
 
     #[test]
+    fn streamed_defeat_cry_reserves_the_channel_before_it_becomes_audible() -> Result<()> {
+        let actor = ActorId::from_index(0)?;
+        for (final_enemy, ticks) in [(false, 18), (true, 25)] {
+            let (mut playback, mut frames, _control) =
+                voice_playback(test_clip([12000; 4800], RATE, 1), &[1])?;
+            playback.dispatch(
+                &[Cue::Voice {
+                    actor,
+                    action: None,
+                    sound: Sound::Stream(1),
+                    priority: VoicePriority::Announcement,
+                    position: [0.; 3],
+                    centered: true,
+                    timing: VoiceTiming::EnemyDefeat { final_enemy },
+                }],
+                |_| None,
+            )?;
+            assert!(playback.busy_voices().contains(actor));
+            let delay = ticks * u64::from(RATE) * UPDATE_RATE_DENOMINATOR / UPDATE_RATE_NUMERATOR;
+            for _ in 0..delay {
+                assert_eq!(frames.frame()?, Some([0.; 2]));
+            }
+            let mut audible = false;
+            for _ in 0..BLOCK_FRAMES * 2 {
+                audible |= frames.frame()?.context("battle audio ended")? != [0.; 2];
+            }
+            assert!(audible);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn kill_voice_waits_for_earlier_speech_and_yields_to_later_speech() -> Result<()> {
-        use VoicePriority::{AfterSpeech, Announcement, Reaction};
+        use VoicePriority::{AfterSpeech, Announcement, Conversation, Reaction};
 
         let actor = ActorId::from_index(0)?;
         let cue = |priority, id| Cue::Voice {
@@ -2126,17 +2188,20 @@ mod tests {
             sound: Sound::Stream(id),
             position: [0.; 3],
             centered: true,
+            timing: Default::default(),
         };
         let ordinary = [cue(Reaction, 1)];
         let kill = [cue(AfterSpeech, 2)];
         // A projectile can defeat an enemy after its owner is knocked out.
         let knockout = [Cue::Defeated { actor }, cue(Announcement, 1)];
+        let conversation = [cue(Conversation, 2)];
         let silent = &knockout[..1];
         for (first, second, playing, kill_waits) in [
             (ordinary.as_slice(), kill.as_slice(), Reaction, true),
             (&kill, &ordinary, Reaction, false),
             (&knockout, &kill, Announcement, true),
             (&kill, &knockout, Announcement, false),
+            (&conversation, &knockout, Conversation, false),
             (silent, &kill, Reaction, true),
             (&kill, silent, Reaction, true),
         ] {
@@ -2188,6 +2253,7 @@ mod tests {
                 sound: Sound::Stream(1),
                 position: [0.; 3],
                 centered: true,
+                timing: Default::default(),
             }],
             |_| None,
         )?;
@@ -2268,6 +2334,7 @@ mod tests {
             actor: ActorId::from_index(0)?,
             playback,
             binding: Sound::Cue(1),
+            timing: VoiceTiming::Immediate,
             source: Source::Score(test_score()),
             x: None,
             complete: token.clone(),
@@ -2417,6 +2484,7 @@ mod tests {
         let clip = Arc::new(test_clip(vec![2345; 16000], RATE, 1));
         let weak = Arc::downgrade(&clip);
         let replacement = VoiceSource::Stream {
+            lead_in: 0,
             sampler: pcm::Sampler::new(clip)?,
             gain: DRY_GAIN,
             tail: None,
@@ -2966,6 +3034,7 @@ mod tests {
             actor: ActorId::from_index(0)?,
             playback: VoiceId(1),
             binding: Sound::Cue(2),
+            timing: VoiceTiming::Immediate,
             source: Source::Score(system),
             x: None,
             complete: Arc::new(AtomicBool::new(false)),

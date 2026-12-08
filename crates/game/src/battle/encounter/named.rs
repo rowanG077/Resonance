@@ -5,6 +5,7 @@ use resonance_content::{
     battle_effect::document as effects,
     battle_model::document as models,
     battle_scene::document::{self as scenes, Kind},
+    battle_victory::{LINEUPS, Lineups},
     diagnostics::Diagnostics,
     library::Snapshot,
     preparation::JSON_LIMIT,
@@ -353,6 +354,11 @@ impl Assets {
                 setup.arena
             );
         }
+        let lineups = diagnostics.preload(LINEUPS, cancelled, || {
+            let lineups: Lineups = snapshot.json(LINEUPS, JSON_LIMIT)?;
+            lineups.validate()?;
+            Ok(lineups)
+        })?;
         let victory = resonance_content::battle_victory::document::capture(
             snapshot,
             victory_owners
@@ -566,6 +572,7 @@ impl Assets {
                 .map(|common| common.effect_programs.clone())
                 .unwrap_or_default(),
             stage,
+            lineups,
             ui,
             catalogue,
             unison,

@@ -39,6 +39,8 @@ pub struct Definition {
     pub color: [u8; 4],
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub camera_pitch_offset: f32,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+    pub fixed_result_view: bool,
     pub layers: Vec<Layer>,
     #[serde(default = "fade_step", skip_serializing_if = "is_fade_step")]
     pub fade_step: u8,
@@ -131,6 +133,7 @@ impl Definition {
             yaw_degrees: stage.yaw_degrees,
             color: stage.color,
             camera_pitch_offset: stage.camera_pitch_offset,
+            fixed_result_view: stage.fixed_result_view,
             layers,
             fade_step: stage.scenery_fade.map_or_else(fade_step, |fade| fade.step),
             fog: stage.fog,
@@ -217,6 +220,7 @@ pub fn capture(
         yaw_degrees: definition.yaw_degrees,
         color: definition.color,
         camera_pitch_offset: definition.camera_pitch_offset,
+        fixed_result_view: definition.fixed_result_view,
         layers,
         foreground_layers,
         scenery_bones,

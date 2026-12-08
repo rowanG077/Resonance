@@ -2590,6 +2590,14 @@ shadow, effect and overlimit scales default to 1. Timing, damage and other requi
 values remain explicit. Short numeric arrays and timeline entries stay on one
 line; longer numeric arrays wrap across lines.
 
+For a scripted entrance, `presentation.opening.entrance.reveal_at` sets the first
+update that shows the entering enemy and its equipment. Omitting it shows the
+enemy from the start. Movement and entrance effects continue before the reveal.
+When an entrance shows the HUD, `hide_combat_indicators` hides the target markers
+and Unison gauge until the entrance ends. It defaults to false.
+An `animation_rate` cue changes the speed of the enemy’s current pose. A rate of
+zero holds the pose while the camera and other actors continue moving.
+
 ## Empty assets
 
 A speech mapping may contain a named silence clock, for example:
@@ -2969,6 +2977,16 @@ specifies random sample bits: `{"set":[0]}` requires bit 0 to be one;
 `{"clear":[0,1,2]}` requires those three bits to be zero. These preserve the exact
 sample tests and correlations, not just the nominal probability. Voice bindings
 are unchanged.
+
+`battle/victory/lineups.json` contains the ground-plane `[x, z]` positions for
+the `two`, `three` and `four` featured characters. Each row has four slots.
+Dialogue participants take the first slots in their listed order. For an ordinary
+celebration the winner goes first, followed by active party members who gained a
+level, in party order. Spectators fill the remaining slots. A single featured
+character stands at the center of a party arc. A missing or malformed lineup
+file uses this arc with the selected speaker at its center in tolerant mode.
+Set `fixed_result_view` in an
+arena's `arena.json` to hold the camera directly in front throughout its zoom.
 
 `battle/defense-system.json` names its four component enemies through the existing
 enemy mapping. `arm_joints` lists the core GLB's four exact joint names in formation

@@ -106,6 +106,9 @@ pub struct Entrance {
     pub ticks: u16,
     pub gravity: f32,
     pub flash: Option<EntranceFlash>,
+    /// Displayed update when the entering enemy first becomes visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reveal_at: Option<u16>,
     /// Vertical impulses applied before movement, indexed by actor age.
     pub launches: Vec<(u16, f32)>,
     /// Presentation cues run after movement, indexed by the displayed update.
@@ -118,6 +121,9 @@ pub struct Entrance {
     pub show_party: bool,
     #[serde(default)]
     pub show_hud: bool,
+    /// Keep target markers and the Unison gauge hidden while the rest of the HUD is visible.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hide_combat_indicators: bool,
     /// Optional conversation staging and camera cuts before combat begins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staging: Option<EntranceStaging>,
@@ -129,6 +135,9 @@ pub struct EntranceStaging {
     /// The speaker, followed by the remaining party members in formation order.
     pub party_positions: Vec<[f32; 3]>,
     pub enemy_position: [f32; 3],
+    /// Override the enemy's combat heading for this dialogue setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enemy_heading: Option<f32>,
     pub hide_party_at: Option<u16>,
     /// A short introduction when the conversation's party speaker is absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -177,6 +186,7 @@ pub struct EntranceCamera {
 pub enum EntranceCue {
     Height(f32),
     Vertical(f32),
+    AnimationRate(f32),
     Pose {
         #[serde(with = "crate::battle_motion")]
         clip: u16,

@@ -380,7 +380,7 @@ fn companion_kill_during_unison_leaves_the_hud_with_the_opener_until_it_returns(
         }],
         false,
     );
-    for (opener_ticks, expected_hold_ticks) in [(3, 5), (30, 0)] {
+    for (opener_ticks, expected_hold_ticks) in [(3, 4), (30, 0)] {
         let mut battle = encounter.clone();
         Arc::make_mut(battle.unison.definition.as_mut().unwrap()).members[0].opener_contact_ticks =
             opener_ticks;
@@ -402,10 +402,10 @@ fn companion_kill_during_unison_leaves_the_hud_with_the_opener_until_it_returns(
             frame = battle.step(Default::default())?;
             assert_eq!(frame.clock, crate::BattleClock::Running);
             assert!(!frame.enemy_defeat_started);
-            assert!(frame.recognized_result.is_none());
             if frame.unison.is_none() {
                 break;
             }
+            assert!(frame.recognized_result.is_none());
         }
         assert!(frame.unison.is_none());
         // A full gauge cannot start a new opener once the boss defeat takes over.
@@ -415,20 +415,13 @@ fn companion_kill_during_unison_leaves_the_hud_with_the_opener_until_it_returns(
             ..Default::default()
         })?;
         assert!(frame.unison.is_none());
-        if expected_hold_ticks == 0 {
-            assert_eq!(frame.recognized_result, Some(crate::BattleResult::Victory));
-        }
         let mut hold_ticks = 0;
         for _ in 0..20 {
-            if frame.recognized_result.is_some() {
-                break;
-            }
-            assert!(frame.enemy_defeat_started);
+            assert_eq!(frame.recognized_result, Some(crate::BattleResult::Victory));
             hold_ticks += usize::from(frame.clock == crate::BattleClock::DefeatHold);
             frame = battle.step(Default::default())?;
         }
         assert_eq!(hold_ticks, expected_hold_ticks);
-        assert_eq!(frame.recognized_result, Some(crate::BattleResult::Victory));
         assert!(!frame.enemy_defeat_started);
     }
     Ok(())

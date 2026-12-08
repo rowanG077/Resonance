@@ -246,13 +246,7 @@ impl PreparedBattle {
         {
             camera.frame_entry(0);
         }
-        let unison = self.unison.take();
-        let mut battle = crate::Battle::from_prepared(self)?;
-        if let Some(definition) = unison {
-            battle.configure_unison(definition)?;
-        }
-        battle.initialize_entry_state()?;
-        Ok(battle)
+        crate::Battle::from_prepared(self)
     }
 
     fn validate_actions(&self) -> Result<()> {

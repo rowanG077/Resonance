@@ -711,6 +711,10 @@ struct Clock {
     advance_during_blend: bool,
 }
 
+pub(crate) fn valid_animation_rate(rate: f32) -> bool {
+    rate == 0. || (0.01..=4.).contains(&rate.abs())
+}
+
 impl Clock {
     fn new(play: Playback, end: f32, blend: u8) -> Result<Self> {
         ensure!(
@@ -719,7 +723,7 @@ impl Clock {
             end > 0.
                 && end <= 30. * 120.
                 && (0. ..=end).contains(&play.frame)
-                && (play.rate == 0. || (0.01..=4.).contains(&play.rate.abs())),
+                && valid_animation_rate(play.rate),
             "invalid battle animation interval or rate"
         );
         Ok(Self {
@@ -1639,10 +1643,7 @@ impl Model {
     }
 
     pub fn set_rate(&mut self, rate: f32) -> Result<()> {
-        ensure!(
-            rate == 0. || (0.01..=4.).contains(&rate.abs()),
-            "invalid battle animation rate"
-        );
+        ensure!(valid_animation_rate(rate), "invalid battle animation rate");
         self.animation.clock.rate = rate;
         Ok(())
     }

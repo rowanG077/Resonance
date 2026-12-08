@@ -1860,10 +1860,7 @@ fn render_hud(
     render_menu(scene, time, commands, images, server)
 }
 
-fn battle_cover(
-    frame: &BattleFrame,
-    transition: Option<&resonance_battle::TransitionFrame>,
-) -> Option<resonance_battle::TransitionFrame> {
+fn scene_cover(frame: &BattleFrame) -> Option<resonance_battle::TransitionFrame> {
     frame
         .event_fade
         .clone()
@@ -1882,7 +1879,6 @@ fn battle_cover(
                 .as_ref()
                 .and_then(|p| p.flash.clone())
         })
-        .or_else(|| transition.cloned())
 }
 
 #[allow(clippy::too_many_arguments)] // Apply held poses after propagation without another animation clock.
@@ -2001,11 +1997,16 @@ fn render(
             .frame
             .as_ref()
             .context("battle transition has no held frame")?;
-        let cover = battle_cover(frame, scene.core.transition());
+        let scene_cover = scene_cover(frame);
+        let transition = scene.core.transition();
+        let victory_fade = scene_cover.is_none()
+            && frame.recognized_result == Some(resonance_battle::BattleResult::Victory)
+            && transition.is_some_and(|fade| fade.wipe.is_none());
         scene.diagnostics.attempt(
             "battle transition",
             scene.hud.render_transition(
-                cover.as_ref(),
+                scene_cover.as_ref().or(transition),
+                victory_fade,
                 frame
                     .enemy_presentation
                     .as_ref()

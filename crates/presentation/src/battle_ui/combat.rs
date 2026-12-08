@@ -478,7 +478,6 @@ mod tests {
         );
         assert!(batches[COMBO_TEXT].indices.is_empty());
         let smash_depth = hud.combat.layers[TECHNICAL_SMASH].definition.depth;
-        // Technical Smash is drawn above everything up to the victory results.
         assert!(smash_depth > Depth::Results.value());
 
         let mut world = World::new();
@@ -488,6 +487,34 @@ mod tests {
             crate::Resolution::default(),
         );
         queue.apply(&mut world);
+        let cover = resonance_battle::TransitionFrame {
+            color: [255; 3],
+            alpha: 255,
+            wipe: None,
+        };
+        for victory_fade in [false, true, false] {
+            hud.render_transition(
+                Some(&cover),
+                victory_fade,
+                0,
+                None,
+                &mut Commands::new(&mut queue, &world),
+            )?;
+            queue.apply(&mut world);
+            let entity = hud.ui.transition.rendered.as_ref().unwrap().entity;
+            let depth = world
+                .get::<GlobalTransform>(entity)
+                .unwrap()
+                .translation()
+                .z;
+            assert_eq!(depth < smash_depth, victory_fade);
+            assert!(
+                hud.ui
+                    .results
+                    .iter()
+                    .all(|layer| layer.definition.depth < depth)
+            );
+        }
         let party = PartyHudInput {
             characters: &[Character::Lloyd],
             queued_techniques: &[false],
@@ -952,6 +979,7 @@ mod tests {
             "canceled escape retains its remaining progress"
         );
         frame.unison_gauge = MAX_UNISON_GAUGE;
+        frame.enemy_presentation = Some(Default::default());
         let ready = draw(&frame)?;
         assert!(ready[0] != charging[0], "meter follows live progress");
         assert!(
@@ -967,6 +995,12 @@ mod tests {
         frame.unison_available = false;
         assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
         frame.unison_available = true;
+        frame.enemy_presentation = Some(resonance_battle::EnemyPresentationFrame {
+            hide_combat_indicators: true,
+            ..Default::default()
+        });
+        assert!(draw(&frame)?.iter().all(|batch| batch.indices.is_empty()));
+        frame.enemy_presentation = None;
         frame.enemy_defeat_started = true;
         assert!(
             draw(&frame)?.iter().all(|batch| batch.indices.is_empty()),

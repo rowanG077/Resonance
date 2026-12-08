@@ -20,6 +20,8 @@ pub struct DefenseArm {
 #[derive(Debug, Clone)]
 pub struct DefenseSystemDefinition {
     pub core: ActorId,
+    pub core_position: [f32; 3],
+    pub core_heading: f32,
     /// Repair unit and its fixed arena position.
     pub repair: (ActorId, [f32; 3]),
     pub repair_heading: f32,
@@ -82,6 +84,14 @@ impl PreparedBattle {
                 "Defense System component is not an enemy"
             );
         }
+        ensure!(
+            definition
+                .core_position
+                .iter()
+                .all(|value| value.is_finite())
+                && definition.core_heading.is_finite(),
+            "invalid Defense System core anchor"
+        );
         let mut arms = BTreeSet::new();
         for arm in &definition.arms {
             ensure!(
@@ -116,11 +126,10 @@ impl PreparedBattle {
         self.actors[definition.core.index()]
             .movement
             .turning_disabled = true;
-        let heading = self.actors[definition.core.index()].heading;
         for arm in &definition.arms {
             self.resources.actor_setup[arm.actor.index()].target_excluded = true;
             let actor = &mut self.actors[arm.actor.index()];
-            actor.heading = heading;
+            actor.heading = definition.core_heading;
             actor.movement.fixed_height = true;
             if let Some(recovery) =
                 &mut self.resources.actor_setup[arm.actor.index()].recovery_return
@@ -147,6 +156,14 @@ impl PreparedBattle {
             actor.movement.direction = direction;
             crate::control::face(actor, direction, 0.);
         }
+        // The party takes its bearing from the formation before the machinery is installed.
+        let core = &mut self.actors[definition.core.index()];
+        core.position = definition.core_position;
+        core.heading = definition.core_heading;
+        let repair_actor = &mut self.actors[repair.index()];
+        repair_actor.position = position;
+        repair_actor.heading = definition.repair_heading;
+        crate::steering::return_position::initialize(&mut self.actors);
         self.resources.defense_system = Some(definition);
         Ok(self)
     }
@@ -404,6 +421,8 @@ mod tests {
                 .collect();
             let definition = DefenseSystemDefinition {
                 core,
+                core_position: [850., 0., 0.],
+                core_heading: -90.,
                 repair: (ActorId(6), [200., 0., 0.]),
                 repair_heading: -90.,
                 orbits: vec![ActorId(7), ActorId(8)],
@@ -477,6 +496,8 @@ mod tests {
         }
         let definition = DefenseSystemDefinition {
             core,
+            core_position: [850., 0., 0.],
+            core_heading: -90.,
             repair: (repair, repair_position),
             repair_heading: 27.,
             orbits: vec![ActorId(7), ActorId(8)],
@@ -749,6 +770,8 @@ mod tests {
             .collect();
         let definition = DefenseSystemDefinition {
             core,
+            core_position: [850., 0., 0.],
+            core_heading: -90.,
             repair: (ActorId(6), [200., 0., 0.]),
             repair_heading: -90.,
             orbits: vec![ActorId(7), ActorId(8)],

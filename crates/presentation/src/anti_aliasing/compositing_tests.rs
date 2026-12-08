@@ -374,6 +374,46 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
             format!("field feedback at tick {tick}"),
         )?;
     }
+    // Keep an opaque green frame, then draw the battle trail over black.
+    // The third update reads the reduced alpha stored on the second.
+    let mut battle = resonance_battle::BattleFrame {
+        enemy_presentation: Some(resonance_battle::EnemyPresentationFrame {
+            feedback: Some(resonance_battle::UnisonFeedback {
+                generation: 1,
+                expansion: 1,
+                limit: 1,
+                remaining: 3,
+                alpha: 128,
+            }),
+            ..default()
+        }),
+        ..default()
+    };
+    for (tick, expected) in [(1, green), (2, [0, 128, 0, 191]), (3, [0, 48, 0, 195])] {
+        battle.update = tick;
+        if tick == 2 {
+            app.world_mut()
+                .get_mut::<Camera>(scene)
+                .unwrap()
+                .clear_color = Color::BLACK.into();
+        }
+        crate::field_dissolve::battle(
+            &mut app.world_mut().commands(),
+            scene,
+            &battle,
+            None,
+            0.,
+            &default(),
+        );
+        app.world_mut().flush();
+        check_capture(
+            &mut app,
+            &target,
+            expected,
+            green,
+            format!("battle trail at tick {tick}"),
+        )?;
+    }
     Ok(())
 }
 

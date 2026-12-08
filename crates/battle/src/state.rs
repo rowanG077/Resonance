@@ -654,6 +654,7 @@ pub enum Cue {
         sound: crate::Sound,
         position: [f32; 3],
         centered: bool,
+        timing: crate::VoiceTiming,
     },
     EnemyDefeatedReaction {
         actor: ActorId,
@@ -824,7 +825,8 @@ pub struct BattleFrame {
     /// Captured outgoing scene blended over an event camera/formation change.
     pub event_dissolve: u8,
     pub cues: Vec<Cue>,
-    /// Recognition precedes the shared world visit; results still keep stepping.
+    /// Result presented by the HUD. A victory cover remains provisional
+    /// during the final enemy performance.
     pub recognized_result: Option<BattleResult>,
     /// The party has entered the victory results scene.
     pub victory_results_active: bool,
@@ -1204,23 +1206,13 @@ impl Battle {
     }
 
     pub(crate) fn from_prepared(mut prepared: PreparedBattle) -> Result<Self> {
-        let mut actors = prepared.actors;
+        let actors = prepared.actors;
         let actor_count = actors.len();
         let learning_members = prepared.technique_learning_members;
-        let enemy_presentation = crate::enemy_presentation::State::new(
-            &mut actors,
-            &prepared.resources.enemy_presentations,
-            prepared.entry_remaining != 0,
-        );
         let enemy_conversations = crate::enemy_conversation::State::new(std::mem::take(
             &mut prepared.resources.enemy_conversations,
         ));
-        let entry_remaining = if enemy_presentation.opening() {
-            0
-        } else {
-            prepared.entry_remaining
-        };
-        Ok(Self {
+        let mut battle = Self {
             runtime: prepared
                 .resources
                 .actor_setup
@@ -1284,8 +1276,8 @@ impl Battle {
             target_selector: None,
             command_target: None,
             pending_cues: Vec::new(),
-            actor_start_centers: actors.iter().map(Actor::effect_origin).collect(),
-            actor_emission_centers: actors.iter().map(Actor::effect_origin).collect(),
+            actor_start_centers: Vec::new(),
+            actor_emission_centers: Vec::new(),
             defense_system: crate::defense_system::State::new(
                 prepared
                     .resources
@@ -1300,7 +1292,7 @@ impl Battle {
             model_requests: Vec::new(),
             models: None,
             camera: prepared.camera,
-            entry_remaining,
+            entry_remaining: prepared.entry_remaining,
             #[cfg(feature = "test-support")]
             automatic_decisions_suppressed: false,
             #[cfg(feature = "test-support")]
@@ -1317,7 +1309,7 @@ impl Battle {
             unison_gauge: prepared.resources.unison_gauge,
             unison: Default::default(),
             summon_entry: Default::default(),
-            enemy_presentation,
+            enemy_presentation: Default::default(),
             enemy_conversations,
             timed_hold: None,
             event_boss: None,
@@ -1328,7 +1320,23 @@ impl Battle {
             terminal: Default::default(),
             ended: false,
             prepared: prepared.resources,
-        })
+        };
+        if let Some(definition) = prepared.unison {
+            battle.configure_unison(definition)?;
+        }
+        battle.initialize_entry_state()?;
+        // Entry targeting uses the battle formation before dialogue moves its speakers.
+        battle.enemy_presentation = crate::enemy_presentation::State::new(
+            &mut battle.actors,
+            &battle.prepared.enemy_presentations,
+            battle.entry_remaining != 0,
+        );
+        if battle.enemy_presentation.opening() {
+            battle.entry_remaining = 0;
+        }
+        battle.actor_start_centers = battle.actors.iter().map(Actor::effect_origin).collect();
+        battle.actor_emission_centers = battle.actor_start_centers.clone();
+        Ok(battle)
     }
 
     pub fn actors(&self) -> &[Actor] {
@@ -1748,6 +1756,9 @@ impl Battle {
                 )
             })
             .collect::<Vec<_>>();
+        // A performance that ends on this visit still allows its released attacks to land.
+        let awaiting_boss =
+            self.victory_pending() && self.enemy_presentation.delays_departure(&self.actors);
         let opening = self.enemy_presentation.opening();
         if self.advance_enemy_presentation(&mut cues)? {
             self.paused_actors.clear();
@@ -1778,7 +1789,9 @@ impl Battle {
         if !self.clock.paused() && !self.unison.active() {
             self.retarget_selected_opponent()?;
         }
-        self.with_command_cues(&mut cues, Self::recognize_update);
+        if !awaiting_boss {
+            self.with_command_cues(&mut cues, Self::recognize_update);
+        }
         self.ledger
             .advance(self.phase() == crate::BattlePhase::Combat);
         if !opening
@@ -1817,6 +1830,7 @@ impl Battle {
             self.advance_timed_hold();
         } else {
             self.advance_gameplay(input, &mut cues, items)?;
+            self.recheck_pending_victory();
         }
         if self.phase() == crate::BattlePhase::Results
             && let Some(camera) = &mut self.camera
