@@ -24,6 +24,8 @@ pub struct Input {
     pub toggle_noishe: bool,
     /// Call Rheairds/ship or request landing/disembarkation (B).
     pub vehicle: bool,
+    /// Shoulder controls rotate the camera on foot and steer a vehicle when
+    /// the primary stick is centered horizontally.
     pub rotate_camera: f32,
     pub toggle_perspective: bool,
     pub cycle_map: bool,
@@ -363,8 +365,7 @@ impl Travel {
                 (distances[1] - distances[0]) / p.zoom_transition_ticks,
             );
         }
-        let mut camera_input = input.rotate_camera * p.stick_maximum;
-        if matches!(self.state.mount, Mount::Foot | Mount::Noishe) {
+        let camera_input = if matches!(self.state.mount, Mount::Foot | Mount::Noishe) {
             let [x, y] = input.stick;
             self.speed = (x.hypot(y).min(1.) * p.stick_maximum) / self.stick_divisor;
             if input.walk && self.state.mount == Mount::Foot {
@@ -373,12 +374,12 @@ impl Travel {
             if self.speed > 0. {
                 self.state.heading = (x.atan2(-y) - self.state.camera_yaw).rem_euclid(TAU);
             }
-            camera_input += input.secondary[0] * p.stick_maximum;
+            input.rotate_camera * p.stick_maximum + input.secondary[0] * p.stick_maximum
         } else {
             self.state.heading = (PI - self.state.camera_yaw).rem_euclid(TAU);
             self.vehicle_motion(input);
-            camera_input = self.turn.trunc();
-        }
+            self.turn.trunc()
+        };
         let motion = query.motion(self.speed, self.state.heading, mode)?;
         let mut delta = motion.delta;
         self.slope = motion.slope;
@@ -666,13 +667,17 @@ impl Travel {
             (self.vehicle_speed - acceleration).max(0.)
         };
         self.speed = 0.;
-        let desired_turn = input.stick[0].signum() * p.turn_limit;
+        let steering = if input.stick[0] == 0. {
+            input.rotate_camera
+        } else {
+            input.stick[0]
+        };
         self.turn = approach(
             self.turn,
-            if input.stick[0] == 0. {
+            if steering == 0. {
                 0.
             } else {
-                desired_turn
+                steering.signum() * p.turn_limit
             },
             if flying {
                 p.flight_turn_step
