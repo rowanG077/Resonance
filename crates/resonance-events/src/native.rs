@@ -394,15 +394,15 @@ impl NativeHost<'_> {
                 }
             }
             NativeCall::GetEventActor => value = Some(i32::from(self.event_actor)),
-            NativeCall::GetActorHeading | NativeCall::IsActorMoving => {
-                value = Some(self.world.actors.get(&a[0]).map_or(0, |actor| {
-                    if op == NativeCall::GetActorHeading {
-                        actor.heading as i16 as i32
-                    } else {
-                        i32::from(actor.motion.is_some())
-                    }
-                }));
+            NativeCall::GetActorHeading => {
+                value = Some(
+                    self.world
+                        .actors
+                        .get(&a[0])
+                        .map_or(0, |actor| actor.heading as i16 as i32),
+                );
             }
+            NativeCall::IsActorMoving => value = Some(i32::from(self.world.actor_is_moving(a[0]))),
             NativeCall::DespawnActorAfterMovement => {
                 let actor = if a[0] == crate::CONTROLLED_ACTOR {
                     self.world.controlled_actor
@@ -1597,6 +1597,7 @@ impl NativeHost<'_> {
             && matches!(
                 call,
                 NativeCall::DespawnActor
+                    | NativeCall::MoveActor
                     | NativeCall::PlayVoice
                     | NativeCall::YieldCommand
                     | NativeCall::SetActorProperty
@@ -1611,6 +1612,7 @@ impl NativeHost<'_> {
         // Resolve the controlled-actor alias before adapting actor-service arguments.
         let mut adapted;
         let values = if arguments.first() == Some(&crate::CONTROLLED_ACTOR)
+            && !(call == NativeCall::IsActorMoving && self.world.skit.is_some())
             && matches!(
                 call,
                 NativeCall::SetActorHeading

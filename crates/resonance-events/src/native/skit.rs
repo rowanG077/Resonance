@@ -98,7 +98,8 @@ impl NativeHost<'_> {
                     Portrait {
                         id: a[0],
                         resource,
-                        position: [a[2] as f32, a[3] as f32],
+                        position: [a[2] as f32, a[3] as f32, 0.],
+                        motion: None,
                         size: std::array::from_fn(|i| {
                             if a[4 + i] == -1 {
                                 asset.size[i] as f32
@@ -175,6 +176,13 @@ impl NativeHost<'_> {
                     }
                 }
                 return Ok(NativeResult::Continue(Some(0)));
+            }
+            NativeCall::MoveActor => {
+                if let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) {
+                    let target = [a[1] as f32, a[2] as f32, a[3] as f32];
+                    portrait.motion =
+                        Some(crate::ActorMotion::toward(portrait.position, target, a[4])?);
+                }
             }
             NativeCall::ScalePortrait => {
                 let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) else {

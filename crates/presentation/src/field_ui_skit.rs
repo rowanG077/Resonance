@@ -175,7 +175,7 @@ impl Artwork {
                 coverage: Coverage::default(),
                 interpolation: UiInterpolation::Center,
                 additive: false,
-                texture_effect: Default::default(),
+                texture_effect: TextureEffect::SkitPortrait,
                 opaque: false,
             });
             canvases.push(Canvas {
