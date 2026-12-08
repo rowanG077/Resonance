@@ -937,9 +937,7 @@ impl FieldSession {
                     }
                     let surface = walkmesh.contact_surface(actor);
                     actor.ground_attributes = surface.map_or(0, |surface| surface.attributes)
-                        | regions
-                            .and_then(|mesh| mesh.surface(actor.position, f32::INFINITY))
-                            .map_or(0, |surface| surface.attributes);
+                        | regions.map_or(0, |mesh| mesh.region_attributes(actor.position));
                     surface.map(|s| s.normal)
                 })?;
                 walkmesh.carry_riders(&mut events.world);
@@ -1408,8 +1406,7 @@ impl FieldSession {
         let selector = self
             .light_regions
             .as_ref()
-            .and_then(|mesh| mesh.surface(point, f32::INFINITY))
-            .map_or(0, |surface| (surface.attributes & 31) as i32);
+            .map_or(0, |mesh| (mesh.region_attributes(point) & 31) as i32);
         self.events
             .world
             .character_lights
@@ -2570,22 +2567,43 @@ mod tests {
     #[test]
     fn scripts_read_the_current_ground_surface_and_clear_it_in_air() {
         let mut code = vec![4, 0, 0, 0];
-        for _ in 0..3 {
+        for _ in 0..4 {
             native(&mut code, NativeCall::YieldCommand, &[0, 1]);
             native(&mut code, NativeCall::GetActorProperty, &[100, 52]);
         }
         code.push(0x20ff);
         let mut field = session(runtime(code, Default::default()));
-        field.walkmesh = navigation::WalkMesh::new(&[resonance_content::field::CollisionGroup {
-            surface: 0x96,
-            vertices: vec![[0., 0., 0.], [10., 0., 0.], [0., 10., 0.]],
+        let floor = |z, surface| resonance_content::field::CollisionGroup {
+            surface,
+            vertices: vec![[0., 0., z], [10., 0., z], [0., 10., z]],
             triangles: vec![[0, 1, 2]],
-        }])
-        .unwrap();
+        };
+        field.walkmesh = navigation::WalkMesh::new(&[floor(0., 0x96), floor(600., 0x96)]).unwrap();
+        let mut underside = floor(3., 0x8000);
+        underside.triangles[0].reverse();
+        field.light_regions =
+            Some(navigation::WalkMesh::new(&[floor(2., 0xC101), floor(0., 0), underside]).unwrap());
+        let lower_light = resonance_events::effect::CharacterLight {
+            bright: [30, 40, 50],
+            ..Default::default()
+        };
+        field
+            .events
+            .world
+            .character_lights
+            .insert(1, lower_light.clone());
+        assert_eq!(field.target_light([2., 2., 0.]), lower_light);
+        assert_eq!(field.target_light([2., 2., 600.]), Default::default());
         field
             .events
             .world
             .insert_actor(100, Actor::new(1, [2., 2., 10.]));
+        field.step(FieldInput::default()).unwrap();
+        assert_eq!(
+            field.events.memory().read(0x20, Width::S32).unwrap(),
+            0xC197
+        );
+        field.events.world.actors.get_mut(&100).unwrap().position[2] = 600.;
         field.step(FieldInput::default()).unwrap();
         assert_eq!(field.events.memory().read(0x20, Width::S32).unwrap(), 0x96);
         field.events.world.actors.get_mut(&100).unwrap().grounded = false;
