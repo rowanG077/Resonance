@@ -60,33 +60,34 @@ fn enemy_visibility_uses_ground_distance_in_both_views() -> Result<()> {
     // Foot/Noishe horizons are 700/1,000 units, with a 255-unit fade.
     // Distance truncation preserves alpha one at the visible edge.
     for perspective in [false, true] {
-        for (mount, samples) in [
-            (
-                Mount::Foot,
-                [(445.25, 255), (600.5, 100), (699.75, 1), (700., 0)],
-            ),
-            (
-                Mount::Noishe,
-                [(745.25, 255), (900.5, 100), (999.75, 1), (1000., 0)],
-            ),
-        ] {
+        for (mount, horizon) in [(Mount::Foot, 700.), (Mount::Noishe, 1000.)] {
             let mut state = state(mount);
             state.alternate_perspective = perspective;
             // Cross the wrapping map seam and ignore vertical separation.
             state.position = Position::from_map([76790., 100., 80.])?;
             let travel = Travel::new(state, parameters())?;
-            for (distance, expected) in samples {
+            for (distance, opacity, shadow) in [
+                (0., 255, true),
+                (horizon - 255.25, 255, true),
+                (horizon - 255., 255, false),
+                (horizon - 254.75, 255, false),
+                (horizon - 99.5, 100, false),
+                (horizon - 0.25, 1, false),
+                (horizon, 0, false),
+                (1050., 0, false),
+            ] {
                 let position = travel.state.position.translated([distance, 0., 900.])?;
-                assert_eq!(travel.enemy_opacity(position), expected);
-                assert!(!travel.within_ground_shadow_range(position));
+                assert_eq!(
+                    travel.enemy_opacity(position),
+                    opacity,
+                    "{mount:?} at {distance}"
+                );
+                assert_eq!(
+                    travel.within_ground_shadow_range(position),
+                    shadow,
+                    "{mount:?} at {distance}"
+                );
             }
-            assert!(travel.within_ground_shadow_range(travel.state.position));
-            assert_eq!(travel.enemy_opacity(travel.state.position), 255);
-            assert_eq!(
-                travel.enemy_opacity(travel.state.position.translated([1050., 0., 0.])?),
-                0,
-                "newly admitted symbols stay resident beyond their draw horizon"
-            );
         }
     }
     Ok(())
