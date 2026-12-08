@@ -78,7 +78,9 @@ fn enemy_visibility_uses_ground_distance_in_both_views() -> Result<()> {
             for (distance, expected) in samples {
                 let position = travel.state.position.translated([distance, 0., 900.])?;
                 assert_eq!(travel.enemy_opacity(position), expected);
+                assert!(!travel.within_ground_shadow_range(position));
             }
+            assert!(travel.within_ground_shadow_range(travel.state.position));
             assert_eq!(travel.enemy_opacity(travel.state.position), 255);
             assert_eq!(
                 travel.enemy_opacity(travel.state.position.translated([1050., 0., 0.])?),

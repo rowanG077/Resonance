@@ -175,7 +175,7 @@ impl Default for Layouts {
                 &BindGroupLayoutEntries::sequential(
                     ShaderStages::VERTEX_FRAGMENT,
                     (
-                        uniform_buffer_sized(true, NonZeroU64::new(128)),
+                        uniform_buffer_sized(true, NonZeroU64::new(192)),
                         uniform_buffer_sized(true, NonZeroU64::new(32)),
                         storage_buffer_read_only_sized(false, None),
                         storage_buffer_read_only_sized(false, None),
@@ -1382,6 +1382,9 @@ fn upload_frame(renderer: &mut Renderer, frame: &Frame, resources: &Resources) -
         let bytes = &mut renderer.uniforms[base..base + 2 * SLOT as usize];
         bytes[..64].copy_from_slice(bytemuck::cast_slice(&view.clip_from_world.to_cols_array()));
         bytes[64..128].copy_from_slice(bytemuck::cast_slice(&view.view_from_world.to_cols_array()));
+        if let Some((_, projection)) = frame.shadow {
+            bytes[128..192].copy_from_slice(bytemuck::cast_slice(&projection.to_cols_array()));
+        }
         if let Some((color, range)) = view.fog {
             let fog = &mut bytes[SLOT as usize..];
             fog[..16].copy_from_slice(bytemuck::cast_slice(&color));
@@ -1473,7 +1476,7 @@ fn upload_frame(renderer: &mut Renderer, frame: &Frame, resources: &Resources) -
                 BufferBinding {
                     buffer: &buffers.uniforms,
                     offset: 0,
-                    size: NonZeroU64::new(128),
+                    size: NonZeroU64::new(192),
                 },
                 BufferBinding {
                     buffer: &buffers.uniforms,

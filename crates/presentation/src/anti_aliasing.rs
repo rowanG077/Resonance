@@ -118,8 +118,7 @@ impl Default for AntiAliasingSettings {
     }
 }
 
-/// Use scene samples even on a private target, so an overlay warms the same
-/// pipeline it will need when it starts composing over the scene.
+/// Match scene sample counts on intermediate targets and skip SMAA postprocessing.
 #[derive(Component)]
 pub(crate) struct SceneMsaa;
 
@@ -182,7 +181,7 @@ fn configure_cameras(
         if *msaa != desired {
             *msaa = desired;
         }
-        let desired_smaa = scene.then(|| Smaa::new(choice)).flatten();
+        let desired_smaa = (scene && !scene_msaa).then(|| Smaa::new(choice)).flatten();
         if current_smaa.copied() != desired_smaa {
             if let Some(smaa) = desired_smaa {
                 commands.entity(entity).insert(smaa);
@@ -302,7 +301,9 @@ mod tests {
     #[test]
     fn live_choices_cover_new_cameras_and_preserve_ui_composition_without_temporal_jitter() {
         let mut app = App::new();
-        app.init_resource::<AntiAliasingSettings>()
+        crate::overworld::init_renderer_resources(&mut app);
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<AntiAliasingSettings>()
             .insert_resource(AntiAliasingCapabilities(AntiAliasing::ALL.to_vec()))
             .add_systems(Last, configure_cameras.in_set(ConfigureCameras));
         let target = RenderTarget::Image(Handle::<Image>::default().into());
@@ -322,9 +323,13 @@ mod tests {
             .world_mut()
             .spawn((Camera2d, warm_target, Msaa::Off, SceneMsaa))
             .id();
+        let mut masks = app
+            .world_mut()
+            .query_filtered::<Entity, With<crate::native::ShadowCamera>>();
         for choice in AntiAliasing::ALL.into_iter().chain([AntiAliasing::Off]) {
             app.world_mut().resource_mut::<AntiAliasingSettings>().0 = choice;
             app.update();
+            let mask = masks.single(app.world()).unwrap();
             assert_eq!(
                 app.world().get::<Msaa>(scene).unwrap().samples(),
                 choice.samples()
@@ -340,6 +345,11 @@ mod tests {
                     .is_none()
             );
             assert!(app.world().get::<Smaa>(overlay).is_none());
+            assert!(app.world().get::<Smaa>(mask).is_none());
+            assert_eq!(
+                app.world().get::<Msaa>(mask),
+                app.world().get::<Msaa>(scene)
+            );
             assert_eq!(
                 app.world().get::<Msaa>(overlay),
                 app.world().get::<Msaa>(scene),

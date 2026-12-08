@@ -1,4 +1,6 @@
 import resonance_presentation::surface_vertex::VertexOutput;
+@if(WORLD_SURFACE)
+import resonance_presentation::surface_bindings::{shadow_texture, shadow_sampler};
 @if(!WORLD_SURFACE)
 import resonance_presentation::native_frame::position_world_to_view;
 @if(NATIVE_IMMEDIATE_SLOT)
@@ -143,6 +145,14 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     @if(CLAMP_COLOR) {
         if color.a == 1. / 255. { color.a = 0.; }
         color = vec4<f32>(dithered_bytes(color.rgb, in.position.xy) / 255., color.a);
+    }
+    @if(WORLD_SURFACE)
+    {
+        let uv = in.world_position.xy;
+        if all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) {
+            let shadow = textureSampleLevel(shadow_texture, shadow_sampler, uv, 0.0).a;
+            color = vec4<f32>(color.rgb * (1.0 - 0.5 * shadow), color.a);
+        }
     }
     var fog_range = material.fog_range.xyz;
     var fog_color = material.fog_color.rgb;
