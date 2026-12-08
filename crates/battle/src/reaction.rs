@@ -219,6 +219,8 @@ pub(crate) fn respond(
             .combo_damage
             .saturating_add(hit.amount.max(0));
     }
+    // Contact gravity also carries a fatal hit's vertical impulse through landing.
+    target.movement.gravity = crate::movement::GRAVITY;
     if target.hp <= 0
         || target.time_stop != 0
         || matches!(hit.guard, crate::GuardResult::Blocked { special: true, .. })
@@ -229,7 +231,6 @@ pub(crate) fn respond(
         target.guard.auto_chance = 100;
         target.guard.recovery = crate::guard::BLOCK_RECOVERY_TICKS;
         target.movement.braking = 0.55;
-        target.movement.gravity = crate::movement::GRAVITY;
         return Some(ContactReaction::Guard);
     }
     Some(ContactReaction::Hurt {
