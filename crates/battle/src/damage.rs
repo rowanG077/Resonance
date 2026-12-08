@@ -531,6 +531,14 @@ pub(crate) fn resolve_contact(
         mode,
         ContactMode::Captured | ContactMode::Unison { held: true, .. }
     );
+    let single_point = target.one_damage_per_hit;
+    let contact_amount = |amount: i64| {
+        if single_point {
+            1
+        } else {
+            amount.clamp(1, i64::from(i32::MAX)) as i32
+        }
+    };
     let hp_before = target.hp;
     let element = resolve_element(rule.element, owner);
     let mut affinity = target.affinity(element);
@@ -574,7 +582,7 @@ pub(crate) fn resolve_contact(
         return (hit, None);
     }
     if affinity == Affinity::Absorb {
-        hit.amount = amount.clamp(1, i64::from(i32::MAX)) as i32;
+        hit.amount = contact_amount(amount);
         if hp_before > 0 {
             target.recover_flat_hp(hit.amount);
         }
@@ -591,7 +599,8 @@ pub(crate) fn resolve_contact(
     let special_guard = target.guard.active && target.guard.kind == GuardKind::Special;
     let small_hit = target.equipment.damage.suppress_small_hits
         && amount < i64::from(target.equipment.max_hp) / 100;
-    let force_reaction = rule.reaction.force && !overlimit && !special_guard && !small_hit;
+    let force_reaction =
+        rule.reaction.force && !single_point && !overlimit && !special_guard && !small_hit;
     let low_hp_guard = target.equipment.damage.low_hp_special_guard
         && special_guard
         && i64::from(target.hp) * 10 <= i64::from(target.equipment.max_hp);
@@ -607,7 +616,7 @@ pub(crate) fn resolve_contact(
             };
         }
         if force_reaction {
-            hit.amount = amount.clamp(1, i64::from(i32::MAX)) as i32;
+            hit.amount = contact_amount(amount);
             hit.critical = critical;
             hit.boosted = boosted;
             hit.protection = HitProtection::None;
@@ -681,7 +690,7 @@ pub(crate) fn resolve_contact(
     if all_divide && unison {
         amount /= 2;
     }
-    hit.amount = amount.clamp(1, i64::from(i32::MAX)) as i32;
+    hit.amount = contact_amount(amount);
     let survives = rule.prevents_defeat
         || (target.equipment.damage.special_guard_survival
             && target.guard.active
@@ -1463,6 +1472,26 @@ mod tests {
                 false,
             );
             assert_eq!((hit.amount, hit.hp_change), (expected, change));
+            let mut armored = actor(Side::Enemy);
+            armored.one_damage_per_hit = true;
+            armored.equipment.affinities[0] = affinity;
+            armored.reaction.armor.threshold = 5;
+            let mut forced = rule(DamageKind::Slash, Power::Fixed(21));
+            forced.reaction.force = true;
+            let hit = resolve(
+                &owner,
+                &mut armored,
+                forced,
+                100,
+                [0.; 3],
+                &mut neutral_roll,
+                false,
+            );
+            assert_eq!(
+                (hit.amount, hit.hp_change),
+                (expected.min(1), change.signum())
+            );
+            assert!(!hit.reaction_forced);
         }
         let mut target = actor(Side::Enemy);
         target.hp = 100_000;

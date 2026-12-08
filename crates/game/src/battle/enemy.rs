@@ -87,6 +87,11 @@ pub(super) fn actor(
             recovery_bonus: guard_recovery_bonus,
             ..Default::default()
         },
+        // Earlier profiles omitted this trait on both of these enemies.
+        one_damage_per_hit: matches!(
+            symphonia_constants::MonsterId::try_from(monster.id),
+            Ok(symphonia_constants::MonsterId::Bacura | symphonia_constants::MonsterId::GuardArm)
+        ),
         hp: stats.initial_hp,
         tp: stats.initial_tp,
         body: Body {
