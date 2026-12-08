@@ -202,7 +202,8 @@ pub(crate) struct ComboWindow {
     pub opens_at: u32,
     pub retry_at: Option<u32>,
     pub ends_at: u32,
-    pub player_input_until: u32,
+    /// Final updates of the attack timeline that discard new player inputs.
+    pub closed_input_ticks: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1655,7 +1656,8 @@ impl Battle {
             opens_at: sequence.age,
             retry_at: None,
             ends_at,
-            player_input_until: ends_at,
+            // Landing plays the final part of the move after the floor pose blends.
+            closed_input_ticks: sequence.combo.map_or(0, |window| window.closed_input_ticks),
         });
         // Movement crosses the floor after the attack's input visit. Capture that
         // update's shortcut if the airborne window could not sample it.
