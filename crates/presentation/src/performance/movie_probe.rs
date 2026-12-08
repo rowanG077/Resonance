@@ -12,7 +12,6 @@ pub fn run_movie_probe(root: &Path, output: &Path, stalls: bool) -> Result<()> {
     let (mut app, _) = crate::build_app_with_display(
         crate::RunOptions {
             mods: Vec::new(),
-            script_root: None,
             saves: Default::default(),
             assets: root.into(),
             capture_at: None,

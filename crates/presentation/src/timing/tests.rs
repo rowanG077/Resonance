@@ -33,7 +33,6 @@ fn fixture() -> App {
         })
         .insert_resource(RunOptions {
             mods: Vec::new(),
-            script_root: None,
             saves: Default::default(),
             assets: PathBuf::new(),
             capture_at: None,

@@ -7,6 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
+    sync::Arc,
 };
 
 fn main() -> Result<()> {
@@ -32,20 +33,29 @@ fn main() -> Result<()> {
         })
         .transpose()?;
     let library = resonance_content::library::Library::open(root, &[])?;
+    let field = match &checkpoint {
+        Some(checkpoint) => checkpoint.field.clone(),
+        None => library.native_key::<resonance_content::field::document::Definition>(340)?,
+    };
+    let keys = [330, 332, 340]
+        .into_iter()
+        .map(|id| library.native_key::<resonance_content::field::document::Definition>(id))
+        .collect::<Result<Vec<_>>>()?;
+    let available_fields = library.catalogue()?.select(keys)?;
     let mut snapshot = library.snapshot();
-    let (_, assets) = resonance_content::field::document::capture_scene(
-        &mut snapshot,
-        checkpoint.as_ref().map_or(340, |c| c.map_id),
-        || false,
-    )?;
+    let (definition, assets) =
+        resonance_content::field::document::capture_scene(&mut snapshot, &field, || false)?;
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
-    let files =
-        resonance_content::prepared::Files::capture_snapshot(&snapshot, || false, diagnostics)?;
+    let files = Arc::new(resonance_content::prepared::Files::capture_snapshot(
+        &snapshot,
+        || false,
+        diagnostics,
+    )?);
     let messages = files.json_or_default(assets.messages.as_deref())?;
     let data = std::sync::Arc::new(resonance_content::session::SessionData::load(&files)?);
-    let entry = if let Some(checkpoint) = checkpoint {
-        checkpoint.entry(&assets, data.clone(), [330, 332, 340].into())?
+    let mut entry = if let Some(checkpoint) = checkpoint {
+        checkpoint.entry(&assets, data.clone(), available_fields.clone())?
     } else {
         FieldEntry {
             persistent: resonance_events::PersistentState {
@@ -56,12 +66,15 @@ fn main() -> Result<()> {
                 ..Default::default()
             },
             data: Some(data.clone()),
-            available_fields: [330, 332, 340].into(),
+            available_fields: available_fields.clone(),
             ..Default::default()
         }
     };
-    let mut session = FieldSession::enter(
-        &fs::read(root.join(&assets.script))?,
+    entry.menu_files = files.clone();
+    entry.available_movies = definition.movies;
+    let program = resonance_content::scenario::program(&files, &assets.script)?;
+    let mut session = FieldSession::enter_prepared(
+        &resonance_game::field::PreparedProgram::new((*program).clone()),
         messages,
         &assets,
         entry,
@@ -209,7 +222,7 @@ fn main() -> Result<()> {
             }
         }
         for (index, point) in w.save_points.iter().enumerate() {
-            if seen.insert(format!("save-point:{}:{index}", session.map_id)) {
+            if seen.insert(format!("save-point:{}:{index}", session.field)) {
                 println!("tick {tick}: save-point {point:?}");
             }
         }
@@ -224,7 +237,7 @@ fn main() -> Result<()> {
                 && seen.insert(format!("attachment:{id}:{attachment:?}"))
             {
                 println!(
-                    "tick {tick}: actor {id} resource {} attachment {attachment:?}",
+                    "tick {tick}: actor {id} resource {:?} attachment {attachment:?}",
                     a.resource
                 );
             }
@@ -248,28 +261,34 @@ fn main() -> Result<()> {
                 follow,
                 "transition requested; use --follow to enter the next field"
             );
-            let (_, assets) = resonance_content::field::document::capture_scene(
+            let (definition, assets) = resonance_content::field::document::capture_scene(
                 &mut snapshot,
-                transition.map,
+                &transition.map,
                 || false,
             )?;
-            let next_files = resonance_content::prepared::Files::capture_snapshot(
+            let next_files = Arc::new(resonance_content::prepared::Files::capture_snapshot(
                 &snapshot,
                 || false,
                 files.diagnostics().clone(),
-            )?;
-            let next = FieldSession::enter(
-                &next_files.read(&assets.script)?,
+            )?);
+            let program = resonance_content::scenario::program(&next_files, &assets.script)?;
+            let next = FieldSession::enter_prepared(
+                &resonance_game::field::PreparedProgram::new((*program).clone()),
                 next_files.json_or_default(assets.messages.as_deref())?,
                 &assets,
                 FieldEntry {
                     play_time: session.play_time,
                     persistent: session.events.persistent_state()?,
                     data: Some(data.clone()),
-                    available_fields: [330, 332, 340].into(),
+                    available_fields: available_fields.clone(),
+                    available_movies: definition.movies,
+                    menu_files: next_files.clone(),
                     position: transition.position,
                     heading: transition.heading,
-                    camera: transition.camera.clone(),
+                    camera: transition
+                        .camera
+                        .clone()
+                        .map(resonance_game::field::CameraEntry::Entrance),
                     ..Default::default()
                 },
             )?;
@@ -278,10 +297,10 @@ fn main() -> Result<()> {
             continue;
         }
         let w = &session.events.world;
-        if w.input_enabled && seen.insert(format!("control-camera:{}", session.map_id)) {
+        if w.input_enabled && seen.insert(format!("control-camera:{}", session.field)) {
             println!(
                 "field {} control camera {:?}",
-                session.map_id,
+                session.field,
                 w.field_camera
                     .as_ref()
                     .map(|c| c.settings(w.controlled_actor))

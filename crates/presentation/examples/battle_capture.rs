@@ -1,5 +1,6 @@
 //! Silent battle scene capture through the ordinary scene owner.
 use anyhow::{Context as ContextExt, Result, ensure};
+use resonance_content::library::Library;
 use resonance_events::battle::{DefeatPolicy, Encounter, Setup};
 use std::{fs, path::PathBuf};
 
@@ -11,13 +12,21 @@ fn main() -> Result<()> {
     let replay = args.next().context("REPLAY")?;
     let output = PathBuf::from(args.next().context("OUTPUT")?);
     let root = PathBuf::from(args.next().context("ASSETS")?);
+    let library = Library::open(&root, &[])?;
     let formations = args
         .next()
         .context("FORMATION")?
         .split(',')
-        .map(str::parse)
-        .collect::<Result<Vec<u16>, _>>()?;
-    let arena = args.next().context("ARENA")?.parse()?;
+        .map(|value| {
+            library.native_key::<resonance_content::battle_rules::Formation>(
+                value.parse::<u16>()?.into(),
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let original_arena = args.next().context("ARENA")?.parse::<u16>()?;
+    let arena = library.native_key::<resonance_content::battle_stage::document::Definition>(
+        original_arena.into(),
+    )?;
     let resolution = args
         .next()
         .map(|s| s.parse())
@@ -39,7 +48,7 @@ fn main() -> Result<()> {
     let music = args
         .next()
         .filter(|value| value != "none")
-        .map(|value| value.parse())
+        .map(|value| library.native_key::<resonance_content::music::Definition>(value.parse()?))
         .transpose()?;
     let defeat = match args.next().as_deref() {
         None | Some("resume_event") => DefeatPolicy::ResumeEvent,
@@ -53,11 +62,12 @@ fn main() -> Result<()> {
         &output,
         Setup {
             encounter: if formations.len() == 1 {
-                Encounter::Formation(formations[0])
+                Encounter::Formation(formations[0].clone())
             } else {
                 Encounter::Combined(formations)
             },
             arena,
+            native_arena: Some(original_arena),
             defeat,
             music,
             route,

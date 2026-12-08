@@ -1,10 +1,10 @@
 //! Wrap a typed checkpoint in the current save format; never opens a device.
 use anyhow::{Context as ContextExt, Result, bail, ensure};
-use resonance_content::session::{GameText, SessionData};
+use resonance_content::{library::Library, resources::NativeBindings, session::SessionData};
 use resonance_game::field::FieldCheckpoint;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 
 #[derive(Deserialize)]
 struct ObservedStats {
@@ -49,41 +49,67 @@ fn register_party_stats(
                 .collect::<String>(),
         "party observations belong to a different source state"
     );
-    let mut snapshot = resonance_content::library::Library::open(root, &[])?.snapshot();
+    let library = Library::open(root, &[])?;
+    let mut snapshot = library.snapshot();
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
     let files = resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
     let data = SessionData::load(&files)?;
-    let text = GameText::load(&files)?;
+    let text = data.game_text(files.diagnostics())?;
     data.validate()?;
+    let observed_formation = observed
+        .party_menu
+        .formation
+        .iter()
+        .map(|id| library.native_key::<resonance_content::characters::Entry>(u32::from(*id)))
+        .collect::<Result<Vec<_>>>()?;
+    let titles = files.document::<BTreeMap<
+        resonance_content::characters::Key,
+        NativeBindings<resonance_content::titles::Entry>,
+    >>("bindings/titles.jsonc")?;
     let party = &mut checkpoint.progress.party;
     ensure!(
-        observed.party_menu.formation == party.formation
+        observed_formation == party.formation
             && observed.party_menu.members.len() == data.characters.len()
             && party.members.len() == data.characters.len(),
         "source party identity differs"
     );
-    for (index, ((member, definition), observed)) in party
-        .members
-        .iter_mut()
-        .zip(&data.characters)
-        .zip(observed.party_menu.members)
-        .enumerate()
-    {
+    for (index, observed) in observed.party_menu.members.into_iter().enumerate() {
+        let owner = library
+            .native_key::<resonance_content::characters::Entry>(u32::try_from(observed.id)?)?;
+        let definition = data
+            .characters
+            .get(&owner)
+            .context("missing observed character definition")?;
+        let member = party
+            .members
+            .iter_mut()
+            .find(|member| member.character == owner)
+            .context("missing observed party member")?;
+        let equipment = observed
+            .equipment
+            .into_iter()
+            .map(|id| {
+                (id != 0)
+                    .then(|| library.native_key::<resonance_content::items::Entry>(u32::from(id)))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let title = titles
+            .get(&owner)
+            .context("missing observed title bindings")?
+            .target(u32::from(observed.title))?;
         ensure!(
             observed.id == index + 1
                 && Some(&observed.name)
-                    == member
-                        .name
-                        .as_ref()
-                        .or_else(|| text.characters.get(&(observed.id as i32)))
+                    == member.name.as_ref().or_else(|| text.characters.get(&owner))
                 && observed.level == member.level
                 && observed.experience == member.experience
-                && observed.equipment == member.equipment
-                && observed.title == member.title
+                && equipment.as_slice() == member.equipment.as_slice()
+                && title == &member.title
                 && observed.title == 1
                 && observed.ex_skills == [0; 4]
-                && member.ex_skills == [0; 4],
+                && member.ex_skills.iter().all(Option::is_none),
             "source member {} identity, level or loadout differs",
             observed.id
         );
@@ -134,7 +160,8 @@ fn main() -> Result<()> {
     let input: serde_json::Value = serde_json::from_slice(&fs::read(input)?)?;
     let mut checkpoint: FieldCheckpoint =
         serde_json::from_value(input.get("state").unwrap_or(&input).clone())?;
-    let original_map = checkpoint.map_id;
+    let library = Library::open(Path::new(&root), &[])?;
+    let original_field = checkpoint.field.clone();
     let mut camera_supplied = false;
     while let Some(option) = args.next() {
         let mut value = || {
@@ -142,7 +169,12 @@ fn main() -> Result<()> {
                 .with_context(|| format!("{option} requires a value"))
         };
         match option.as_str() {
-            "--map-id" => checkpoint.map_id = value()?.parse()?,
+            "--map-id" => {
+                checkpoint.field = library
+                    .native_key::<resonance_content::field::document::Definition>(
+                        value()?.parse()?,
+                    )?;
+            }
             "--camera-settings" => {
                 checkpoint.camera = serde_json::from_slice(&fs::read(value()?)?)?;
                 camera_supplied = true;
@@ -183,7 +215,7 @@ fn main() -> Result<()> {
             _ => bail!("unknown fixture option {option}"),
         }
     }
-    if checkpoint.map_id != original_map && !camera_supplied {
+    if checkpoint.field != original_field && !camera_supplied {
         bail!("changing the field requires observed --camera-settings");
     }
     resonance_presentation::prepare_checkpoint_fixture(

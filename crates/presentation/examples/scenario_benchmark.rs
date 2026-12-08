@@ -28,17 +28,21 @@ fn main() -> anyhow::Result<()> {
     let encounter = case
         .get("encounter")
         .map(|battle| -> anyhow::Result<_> {
+            let library = resonance_content::library::Library::open(&root, &[])?;
+            let formation = u32::try_from(
+                battle["formation"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("formation"))?,
+            )?;
+            let arena = u16::try_from(
+                battle["arena"]
+                    .as_u64()
+                    .ok_or_else(|| anyhow::anyhow!("arena"))?,
+            )?;
             Ok(Setup {
-                encounter: Encounter::Formation(u16::try_from(
-                    battle["formation"]
-                        .as_u64()
-                        .ok_or_else(|| anyhow::anyhow!("formation"))?,
-                )?),
-                arena: u16::try_from(
-                    battle["arena"]
-                        .as_u64()
-                        .ok_or_else(|| anyhow::anyhow!("arena"))?,
-                )?,
+                encounter: Encounter::Formation(library.native_key(formation)?),
+                arena: library.native_key(u32::from(arena))?,
+                native_arena: Some(arena),
                 defeat: DefeatPolicy::ResumeEvent,
                 music: None,
                 route: [0; 5],
