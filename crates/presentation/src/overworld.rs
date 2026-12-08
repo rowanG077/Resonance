@@ -862,7 +862,7 @@ fn bind(
                             order,
                             bevy::mesh::MeshTag::with_type::<Instance>(0),
                         ));
-                    if shadows::casts(instance.model) {
+                    if shadows::casts(&instance) {
                         commands.entity(entity).insert(shadows::caster_layers());
                     }
                     if let Model::Tile(tile, _) = instance.model {
@@ -955,6 +955,7 @@ struct PosePublication<'w, 's> {
     >,
     surfaces: ResMut<'w, Assets<WorldSurface>>,
     records: Res<'w, WorldRecords>,
+    shadow_layers: Query<'w, 's, &'static mut bevy::camera::visibility::RenderLayers>,
     draws: Query<
         'w,
         's,
@@ -972,6 +973,7 @@ fn pose(
         mut roots,
         mut surfaces,
         records,
+        mut shadow_layers,
         mut draws,
     }: PosePublication,
     warming: Option<Res<warm::Draws>>,
@@ -1124,6 +1126,7 @@ fn pose(
         if !endpoints_changed {
             continue;
         }
+        shadows::update_range(scene, &instance, &mut shadow_layers);
         let session = &scene.session;
         let character = match instance.model {
             Model::Actor(id @ 1..=9) => Some(u32::from(id)),
