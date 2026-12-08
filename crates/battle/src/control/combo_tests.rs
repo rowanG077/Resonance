@@ -190,9 +190,11 @@ fn buffered_shortcut_keeps_its_action_when_mapping_changes_and_pays_once() -> Re
 #[test]
 fn normal_input_chains_at_the_next_eligible_link() -> Result<()> {
     for (retry, cutoff, pressed_at, chained_at) in [
+        // The input deadline is inclusive and can fall before the first link.
         (None, Some(9), 9, Some(15)),
         (None, Some(9), 10, None),
         (None, Some(9), 15, None),
+        // A press between the first and second links waits for the second.
         (Some(20), None, 1, Some(15)),
         (Some(20), None, 15, Some(15)),
         (Some(20), None, 16, Some(20)),
@@ -200,12 +202,31 @@ fn normal_input_chains_at_the_next_eligible_link() -> Result<()> {
         (Some(20), Some(17), 18, None),
         (Some(20), None, 20, Some(20)),
         (Some(20), None, 21, Some(21)),
+        // Only presses strictly between the two ends of the pose blend wait.
+        (None, None, 24, Some(24)),
+        (None, Some(25), 25, Some(27)),
+        (None, None, 26, Some(27)),
+        (None, None, 27, Some(27)),
     ] {
         let mut prepared = shared_prepared(Control::Manual);
         let attack =
             crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]));
         attack.chain_retry_at = retry;
         attack.combo_input_until = cutoff;
+        attack.events.push((
+            24,
+            crate::AttackEvent::Pose(crate::AttackPose {
+                motion: MotionBinding {
+                    model: ResourceId(0),
+                    clip: 39,
+                },
+                start: 0.,
+                end: None,
+                repeat: false,
+                rate: 0.25,
+                blend: 3,
+            }),
+        ));
         let mut battle = prepared.finish()?;
         let parent = normal(&mut battle)?;
         until_age(&mut battle, pressed_at)?;
