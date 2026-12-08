@@ -184,22 +184,35 @@ fn quote_rejection_disabled_ex_and_holds_preserve_count_payment_and_dispatch() -
 }
 
 #[test]
-fn preparation_rejects_wrong_identity_and_ground_or_auto_has_no_aerial_prefix() -> Result<()> {
-    let mut prepared = prepared_fixture(Control::Manual, false);
-    prepared.resources.actor_setup[0]
-        .techniques
-        .iter_mut()
-        .find(|row| row.action == crate::ActionKey(8))
-        .unwrap()
-        .capabilities
-        .spell = false;
-    prepared.resources.actor_setup[0].aerial_spells = true;
-    assert!(prepared.finish().is_err());
-    for (mode, height) in [(Control::Manual, 0.1), (Control::Auto, 200.)] {
+fn preparation_and_secondary_release_require_eligible_spells_and_casters() -> Result<()> {
+    for (spell, offensive) in [(false, true), (true, false)] {
+        let mut prepared = prepared_fixture(Control::Manual, true);
+        let command = prepared.resources.actor_setup[0]
+            .techniques
+            .iter_mut()
+            .find(|row| row.action == crate::ActionKey(8))
+            .unwrap();
+        command.capabilities.spell = spell;
+        command.capabilities.offensive = offensive;
+        assert!(prepared.finish().is_err());
+    }
+    for (mode, height, offensive) in [
+        (Control::Manual, 0.1, true),
+        (Control::Auto, 200., true),
+        (Control::Manual, 200., false),
+    ] {
         let mut battle = fixture(mode, true);
         battle.actors[0].position[1] = height;
+        let command = battle.prepared.actor_setup[0]
+            .techniques
+            .iter_mut()
+            .find(|row| row.action == crate::ActionKey(8))
+            .unwrap();
+        command.capabilities.offensive = offensive;
+        let tp = battle.actors[0].tp;
         let mut cues = vec![];
         battle.try_aerial_spell_selection(ActorId(0), crate::ActionKey(8), None, &mut cues)?;
+        assert_eq!(battle.actors[0].tp, tp);
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(213)),
             Some(49)

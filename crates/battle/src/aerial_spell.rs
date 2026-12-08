@@ -2,6 +2,15 @@
 use crate::{ActionId, ActorId, Battle, Control, Cue};
 use anyhow::Result;
 
+impl crate::prepare::BattleResources {
+    pub(crate) fn is_aerial_spell(&self, command: &crate::PreparedTechnique) -> bool {
+        command.capabilities.spell
+            && command.capabilities.offensive
+            && command.capabilities.family == Some(crate::ArteFamily::Basic)
+            && self.casting(command.action).is_some()
+    }
+}
+
 impl Battle {
     pub(crate) fn can_use_aerial_spell(&self, actor: ActorId, action: crate::ActionKey) -> bool {
         let index = actor.index();
@@ -14,11 +23,7 @@ impl Battle {
             && self
                 .prepared
                 .technique(actor, action)
-                .is_some_and(|command| {
-                    command.capabilities.spell
-                        && command.capabilities.family == Some(crate::ArteFamily::Basic)
-                })
-            && self.prepared.casting(action).is_some()
+                .is_some_and(|command| self.prepared.is_aerial_spell(command))
     }
 
     /// Admit first, then release and debit exactly once. The current aerial action continues.
