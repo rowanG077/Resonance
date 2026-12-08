@@ -450,7 +450,7 @@ impl Battle {
                     if sequence.activity() == Activity::Action =>
                 {
                     // Age already advanced for this update; admission keeps the old weapons.
-                    if sequence.age <= 1 || sequence.contact_blend_ends.is_some() {
+                    if sequence.age <= 1 || sequence.pose_blend.is_some() {
                         continue;
                     }
                     decision

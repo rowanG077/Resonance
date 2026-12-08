@@ -1314,6 +1314,17 @@ impl Battle {
         {
             // A missed first link holds the input until the second link opens.
             return Ok(false);
+        } else if matches!(sequence.normal, Some(NormalState::Attack(_)))
+            && matches!(
+                self.runtime[index].combo.buffered,
+                Some(BufferedAction::Normal(_))
+            )
+            && sequence.pose_blend.as_ref().is_some_and(|blend| {
+                blend.start > 0 && blend.start < sequence.age && sequence.age < blend.end
+            })
+        {
+            // The request and completion updates can link. Keep a press between them buffered.
+            return Ok(false);
         }
         let Some(pending) = self.runtime[index].combo.buffered.take() else {
             return Ok(false);
