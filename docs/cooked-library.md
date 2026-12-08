@@ -1745,7 +1745,9 @@ editable names. All definitions stay in this one file.
 
 Select `characters.lloyd.attacks.neutral`, for example, to change Lloyd's neutral
 attack. `duration`, `chain_at`, `chain_retry_at`, `recovery` and event timestamps are gameplay
-ticks. The optional `recovery_pose` plays when the attack enters ordinary
+ticks. The optional `combo_input_until` is the last tick that accepts a player
+follow-up. It defaults to `duration`. An accepted input can wait until its chain
+point after this deadline. The optional `recovery_pose` plays when the attack enters ordinary
 recovery without chaining. Each event is `[tick, command]`; order at the same
 tick is significant.
 `reach` is `[maximum, minimum]` in world units. Poses retain clip frame units and
