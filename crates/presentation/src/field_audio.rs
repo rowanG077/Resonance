@@ -615,7 +615,10 @@ fn voice_completion(command: &AudioCommand) -> Option<Arc<AtomicBool>> {
 enum Message {
     Battle(u64, battle::Command),
     LeaveField,
-    EnterField(Arc<Assets>),
+    EnterScene {
+        assets: Arc<Assets>,
+        reset_music_volume: bool,
+    },
     Script(AudioCommand),
     Movie(bool),
     Stereo(bool),
@@ -662,9 +665,15 @@ impl Control {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn enter_field(&mut self, assets: impl Into<Arc<Assets>>) -> Result<()> {
-        let assets = assets.into();
-        self.enqueue(Message::EnterField(assets.clone()))?;
+        self.enter_scene(assets.into(), true)
+    }
+    fn enter_scene(&mut self, assets: Arc<Assets>, reset_music_volume: bool) -> Result<()> {
+        self.enqueue(Message::EnterScene {
+            assets: assets.clone(),
+            reset_music_volume,
+        })?;
         self.assets = assets;
         self.in_field = true;
         Ok(())
@@ -1093,13 +1102,14 @@ impl Frames {
                     self.sounds.clear();
                     self.stop_voice()?;
                 }
-                Ok(Message::EnterField(assets)) => {
+                Ok(Message::EnterScene {
+                    assets,
+                    reset_music_volume,
+                }) => {
                     self.initialize_studio(&assets)?;
                     self.sound_bindings.fill(None);
                     self.assets = assets;
-                    // Music continues across fields, but scripted fades belong
-                    // to the scene that requested them.
-                    if let Some(music) = &mut self.music {
+                    if reset_music_volume && let Some(music) = &mut self.music {
                         music.fade = Fade::new(1., 1., 0)?;
                     }
                 }
@@ -1452,6 +1462,14 @@ fn synchronize_settings(world: &mut World) -> Result<()> {
     Ok(())
 }
 
+/// World cinematics inherit the score and its current fade from the preceding scene.
+fn scene_music(session: &super::new_game::Session) -> Option<(Arc<Assets>, bool)> {
+    let cinematic = session
+        .overworld()
+        .is_some_and(|s| s.session.cinematic.is_some());
+    Some((session.audio.clone()?, !cinematic))
+}
+
 /// Install the current scene's captured bank before its commands or a handoff.
 /// Immediate transitions can precede the ordinary render-ready audio update.
 /// False leaves the bank pending until a full mixer queue can accept it.
@@ -1461,15 +1479,15 @@ fn prepare_scene(world: &mut World) -> Result<bool> {
     {
         recover_handoff(world, error)?;
     }
-    let Some(assets) = world
+    let Some((assets, reset_music_volume)) = world
         .get_resource::<super::new_game::Session>()
-        .and_then(|session| session.audio.clone())
+        .and_then(scene_music)
     else {
         return Ok(true);
     };
     if let Some(Err(error)) = world
         .get_resource_mut::<Control>()
-        .map(|mut control| control.enter_field(assets.clone()))
+        .map(|mut control| control.enter_scene(assets.clone(), reset_music_volume))
         && !recover_handoff(world, error)?
     {
         return Ok(false);
@@ -1643,7 +1661,7 @@ pub(super) fn acknowledge(world: &mut World) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use resonance_events::input::{Button, Buttons};
 
@@ -1746,6 +1764,37 @@ mod tests {
             ensure!(frames.sounds.is_empty(), "vehicle sound {id} kept playing");
         }
         Ok(())
+    }
+
+    pub(crate) fn assert_cinematic_inherits_muted_music(
+        session: crate::new_game::Session,
+    ) -> Result<crate::new_game::Session> {
+        let bank = session.audio.clone().expect("destination bank");
+        let mut assets = synthetic_assets();
+        // Keep the recording longer than the rendered blocks to observe its clock.
+        let recording = crate::audio::Recording::test(&[[12000; 2]; BLOCK_FRAMES * 3], None)?.0;
+        assets.recordings.insert(0, recording);
+        let (source, mut control) = Arc::new(assets).session();
+        control.send(AudioCommand::Music(MusicCommand::Play(0)))?;
+        control.send(AudioCommand::MusicVolume {
+            volume: 0,
+            duration_ticks: 0,
+        })?;
+        let mut frames = source.decoder();
+        assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
+        control.leave_field()?;
+        let mut world = World::new();
+        world.insert_resource(control);
+        world.insert_resource(session);
+        assert!(prepare_handoff(&mut world)?);
+        assert!(Arc::ptr_eq(&world.resource::<Control>().assets, &bank));
+        for _ in 0..BLOCK_FRAMES {
+            assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
+        }
+        let music = frames.music.as_ref().expect("inherited music");
+        assert_eq!(music.id, 0);
+        assert_eq!(music.player.player.position(), (2 * BLOCK_FRAMES) as u64);
+        Ok(world.remove_resource().unwrap())
     }
 
     fn synthetic_assets() -> Assets {
@@ -3414,24 +3463,39 @@ mod tests {
         let (source, mut control) = assets.clone().session();
         let mut frames = source.decoder();
         control.send(AudioCommand::Music(MusicCommand::Play(0)))?;
-        control.levels([0, 127, 127])?;
+        control.levels([80, 127, 127])?;
         frames.frame()?;
         for (volume, duration_ticks) in [(0, 0), (50, 0), (0, 120)] {
             control.send(AudioCommand::MusicVolume {
                 volume,
                 duration_ticks,
             })?;
-            frames.frame()?;
-            let previous = frames.music.as_ref().unwrap().fade.value();
+            for _ in 0..BLOCK_FRAMES {
+                frames.frame()?;
+            }
+            let previous = frames.music.as_ref().unwrap().fade;
+            if duration_ticks > 0 {
+                assert!(previous.value() > previous.value_at(2));
+            }
             control.leave_field()?;
             frames.frame()?;
-            assert!(frames.music.as_ref().unwrap().fade.value() <= previous);
+            assert_eq!(
+                frames.music.as_ref().unwrap().fade.value(),
+                previous.value_at(1)
+            );
 
+            control.enter_scene(assets.clone(), false)?;
+            frames.frame()?;
+            assert_eq!(
+                frames.music.as_ref().unwrap().fade.value(),
+                previous.value_at(2)
+            );
+            control.leave_field()?;
             control.enter_field(assets.clone())?;
             control.send(AudioCommand::Music(MusicCommand::Play(0)))?;
             frames.frame()?;
             assert_eq!(frames.music.as_ref().unwrap().fade.value(), 1.);
-            assert_eq!(frames.levels[0], 0, "keep the user's music setting");
+            assert_eq!(frames.levels[0], 80, "keep the user's music setting");
         }
         control.enter_field(assets)?;
         control.send(AudioCommand::MusicVolume {
