@@ -53,8 +53,7 @@ impl Hud {
         materials: &mut Assets<Surface>,
         mut load: impl FnMut(&resonance_content::font::UiTexture, bool, bool) -> Handle<Image>,
     ) -> Result<Self> {
-        art.font
-            .validate_text("ITEM 0123456789.ESCAPEUNISONREADYHITSDAMAGE TECHNICAL SMASH!% AERIAL SUMMON HIGH SPEED CONTINUE COUNTER SKILL")?;
+        art.font.validate_text("0123456789.%")?;
         let mut layers = vec![
             palette.font.clone().at(Depth::Enemies).offset_depth(1.),
             palette.solid.clone().at(Depth::Combo),
@@ -192,13 +191,8 @@ impl Hud {
         }
         if frame.recognized_result.is_none() && frame.target_selector.is_none() {
             let (left, right) = batch.split_at_mut(COMBO_TEXT);
-            self.combos.draw(
-                &art.font,
-                &art.combo,
-                time.feedback,
-                &mut left[COMBO_PANEL],
-                &mut right[0],
-            )?;
+            self.combos
+                .draw(art, time.feedback, &mut left[COMBO_PANEL], &mut right[0])?;
         }
         if !command.is_some_and(|command| {
             matches!(
@@ -210,11 +204,8 @@ impl Hud {
                     | View::Equipment(_)
             )
         }) {
-            self.technical_smash.draw(
-                &art.font,
-                time.hit_feedback(),
-                &mut batch[TECHNICAL_SMASH],
-            )?;
+            self.technical_smash
+                .draw(art, time.hit_feedback(), &mut batch[TECHNICAL_SMASH])?;
         }
         Ok(())
     }

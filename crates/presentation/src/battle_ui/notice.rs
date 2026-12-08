@@ -277,6 +277,21 @@ impl Artwork {
         self.notices.messages[0].as_ref().map(|m| m.text.as_str())
     }
 
+    /// Technique captions are optional even when their gameplay action exists.
+    /// An explicitly empty source caption produces no notice or empty banner.
+    pub fn technique_notice_request(
+        &mut self,
+        actor: ActorId,
+        text: &str,
+        duration: u16,
+        frame: &BattleFrame,
+    ) -> Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.notice_request(actor, text, duration, frame)
+    }
+
     pub fn notice_request(
         &mut self,
         actor: ActorId,
@@ -519,6 +534,65 @@ impl Artwork {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires cooked HUD artwork; CPU optional-caption playback only"]
+    fn optional_technique_caption_does_not_replace_a_visible_notice() -> Result<()> {
+        let (mut hud, _, _app) = test_artwork()?;
+        let frame = fixtures::frame(fixtures::actor(Default::default()));
+        let actor = ActorId::from_index(0)?;
+        hud.technique_notice_request(actor, "", 90, &frame)?;
+        assert_eq!(hud.party_notice_text(), None);
+        hud.technique_notice_request(actor, "Angel Feathers", 90, &frame)?;
+        hud.technique_notice_request(actor, "", 90, &frame)?;
+        assert_eq!(hud.party_notice_text(), Some("Angel Feathers"));
+        assert!(
+            hud.technique_notice_request(actor, "\n", 90, &frame)
+                .is_err()
+        );
+        assert!(hud.notice_request(actor, "", 90, &frame).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires current cooked mystic captions and HUD; CPU notice playback only"]
+    fn mystic_captions_survive_typed_reader_and_notice_playback() -> Result<()> {
+        let (mut hud, _, _app) = test_artwork()?;
+        let frame = fixtures::frame(fixtures::actor(Default::default()));
+        for (id, character) in [
+            (144, Character::Zelos),
+            (248, Character::Genis),
+            (249, Character::Zelos),
+            (260, Character::Presea),
+            (261, Character::Presea),
+        ] {
+            let party = PartyHudInput {
+                characters: &fixtures::party_keys(&hud, &[character])?,
+                queued_techniques: &[false],
+                names: &[None],
+            };
+            let key = hud
+                .session
+                .namespace
+                .as_ref()
+                .context("missing HUD namespace")?
+                .native_key::<resonance_content::arte::document::Entry>(id)?;
+            let name = hud.menu_data.technique_text(&key)?.name.clone();
+            hud.technique_notice_request(ActorId::from_index(0)?, &name, 90, &frame)?;
+            hud.notices.advance(&frame, 8);
+            ensure!(
+                hud.party_notice_text() == Some(name.as_str()),
+                "lost mystic caption during playback"
+            );
+            ensure!(
+                !hud.draw_notices(&frame, party, 0.)?[TEXT]
+                    .positions
+                    .is_empty(),
+                "mystic caption has no glyph geometry"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn boss_defeat_clears_action_notices_and_suppresses_later_requests() -> Result<()> {

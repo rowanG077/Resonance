@@ -1,6 +1,6 @@
 //! Battle command emblems and selectors on one packed sprite atlas.
 use super::*;
-use resonance_content::battle_ui::CommandArt;
+use resonance_content::{battle_ui::CommandArt, font::uses_proportional_advance};
 use resonance_game::battle::command::{Command, FormationNotice, Frame, View};
 
 const FIRST_BUTTON: f32 = 152.;
@@ -135,7 +135,7 @@ impl Artwork {
             &mut self.command_motion,
         )?;
         if let Some(notice) = formation {
-            draw_formation_notice(&mut batches, &self.art.font, notice)?;
+            draw_formation_notice(&mut batches, &self.art, notice)?;
         }
         for (layer, batch) in self.ui.commands.iter_mut().zip(batches) {
             layer.upload(batch, commands)?;
@@ -146,14 +146,14 @@ impl Artwork {
 
 fn draw_formation_notice(
     batches: &mut [Batch; 4],
-    font: &BitmapFont,
+    art: &Art,
     notice: FormationNotice,
 ) -> Result<()> {
     let alpha = notice.opacity;
     let (caption, backdrop) = if notice.reversed {
-        ("FORMATION REVERSE", [32, 32, 96, alpha / 2])
+        (&art.captions.formation_reverse, [32, 32, 96, alpha / 2])
     } else {
-        ("FORMATION DEFAULT", [32, 96, 32, alpha / 2])
+        (&art.captions.formation_default, [32, 96, 32, alpha / 2])
     };
     let clear = [backdrop[0], backdrop[1], backdrop[2], 0];
     for (top, bottom, colors) in [
@@ -175,7 +175,7 @@ fn draw_formation_notice(
     ] {
         text::italic(
             &mut batches[3],
-            font,
+            &art.font,
             caption,
             position,
             [14., 18.],
@@ -396,7 +396,7 @@ pub(super) fn label(
             skew,
             [color; 4],
         );
-        x += if resonance_content::font::is_single_byte(character) {
+        x += if uses_proportional_advance(character) {
             (glyph.advance as f32 * spacing / font.line_height as f32).trunc()
         } else {
             spacing
@@ -500,13 +500,7 @@ fn draw(
         let units = selection
             .name
             .chars()
-            .map(|c| {
-                if resonance_content::font::is_single_byte(c) {
-                    1
-                } else {
-                    2
-                }
-            })
+            .map(|c| if uses_proportional_advance(c) { 1 } else { 2 })
             .sum::<usize>()
             / 2;
         let position = [
@@ -526,6 +520,7 @@ fn draw(
             )?;
         }
         let role = &a.selector_labels[usize::from(matches!(state.view, View::Ally(_)))];
+        let scale = text::fit_columns(role, 7);
         for (offset, colors) in [
             (2., [a.shadow_color; 2]),
             (0., a.selector_colors[usize::from(!selection.eligible)]),
@@ -535,8 +530,8 @@ fn draw(
                 &art.font,
                 role,
                 [left + 20. + offset, 454. + offset],
-                [16., 16.],
-                13.,
+                [16. * scale, 16.],
+                13. * scale,
                 0.,
                 colors,
             )?;
@@ -662,7 +657,7 @@ mod tests {
             let mut batches = std::array::from_fn(|_| Batch::default());
             draw_formation_notice(
                 &mut batches,
-                &art.font,
+                &art,
                 FormationNotice {
                     reversed,
                     opacity: 255,
