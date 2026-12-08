@@ -87,6 +87,9 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
         let before_tp = battle.actors[0].tp;
 
         battle.actors[0].attack_power = 70;
+        if mode == Control::SemiAuto {
+            battle.actors[0].casting_state.power_percent = 150;
+        }
         battle.actors[0].stored_spell = Some(crate::ActionKey(8));
         let frame = battle.step(BattleInput::default())?;
         assert_eq!(
@@ -95,6 +98,7 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
         );
         assert_eq!(battle.actors[0].tp, before_tp - 7);
         assert_eq!(battle.actors[0].attack_power, 100);
+        assert_eq!(battle.actors[0].casting_state.power_percent, 100);
         assert_eq!(battle.actors[0].stored_spell, Some(crate::ActionKey(8)));
         assert_eq!(actor_sequence(&battle).0, parent);
 
@@ -105,6 +109,29 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
             Cue::Completed { action } if *action == parent)));
         assert!(!battle.spell_active(ActorId(0), crate::SpellSlot::Primary));
         assert!(battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
+    }
+    Ok(())
+}
+
+#[test]
+fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Result<()> {
+    for buffered in [true, false] {
+        let mut battle = fixture(Control::Manual, true);
+        let parent = aerial_normal(&mut battle)?;
+        if buffered {
+            queue_spell(&mut battle)?;
+        } else {
+            until_age(&mut battle, 15)?;
+        }
+        let tp = battle.actors[0].tp;
+        battle.actors[0].position[1] = 1.;
+        battle.actors[0].movement.vertical = -2.;
+        let frame = battle.step(player_buttons(false, !buffered, false, [0, 80]))?;
+        assert_eq!(frame.actors[0].activity, Activity::Recovering);
+        assert!(frame.cues.iter().any(|cue| matches!(cue,
+            Cue::Released { parent: Some(owner), slot: crate::SpellSlot::Secondary, .. }
+                if *owner == parent)));
+        assert_eq!(battle.actors[0].tp, tp - 7);
     }
     Ok(())
 }
@@ -202,17 +229,24 @@ fn preparation_and_secondary_release_require_eligible_spells_and_casters() -> Re
         (Control::Manual, 200., false),
     ] {
         let mut battle = fixture(mode, true);
-        battle.actors[0].position[1] = height;
         let command = battle.prepared.actor_setup[0]
             .techniques
             .iter_mut()
             .find(|row| row.action == crate::ActionKey(8))
             .unwrap();
         command.capabilities.offensive = offensive;
+        battle.actors[0].casting_state.power_percent = 150;
         let tp = battle.actors[0].tp;
         let mut cues = vec![];
-        battle.try_aerial_spell_selection(ActorId(0), crate::ActionKey(8), None, &mut cues)?;
+        battle.try_aerial_spell_selection(
+            ActorId(0),
+            crate::ActionKey(8),
+            height,
+            None,
+            &mut cues,
+        )?;
         assert_eq!(battle.actors[0].tp, tp);
+        assert_eq!(battle.actors[0].casting_state.power_percent, 150);
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(213)),
             Some(49)
