@@ -1212,8 +1212,9 @@ fn model_pose(
         if let Some(wake) = &scene.effects.wakes[index] {
             let fraction = wake.age as f32 / wake.duration as f32;
             scale = Vec3::splat(0.6 * (1. + fraction));
-            let fade = (1. - fraction) * 1.25;
-            brightness = 64. / 255. * if fade <= 1. { fade } else { 4. * (1.25 - fade) };
+            let fade_in = fraction * 5.;
+            let fade_out = (1. - fraction) * 1.25;
+            brightness = fade_in.min(fade_out);
             uv_offset = (tick & 255) as f32 / 256.;
             slot = Some(0);
             wake.position
@@ -1350,7 +1351,7 @@ fn model_pose(
                     visible &= state.mount == Mount::Ship && session.travel.player_has_control();
                     let fraction = session.travel.speed_fraction();
                     scale = Vec3::splat(0.3 * (1. + fraction));
-                    brightness = 64. * fraction / 255.;
+                    brightness = fraction;
                     uv_offset = (tick & 63) as f32 / 64.;
                     slot = Some(0);
                     Position::from_map([state.position.map()[0], state.position.map()[1], 0.])
