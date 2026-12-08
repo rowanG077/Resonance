@@ -1805,7 +1805,7 @@ fn camera_pose(
         eye += Vec3::new(delta[0], delta[1], 0.);
     }
     let (fade, white) =
-        if allow_departure_fade && let Some(fade) = scene.session.noishe_departure_fade() {
+        if allow_departure_fade && let Some(fade) = scene.session.field_departure_fade() {
             (f32::from(fade) / 255., false)
         } else if let Some(portal) = scene.session.portal() {
             (f32::from(portal.fade()) / 255., true)
