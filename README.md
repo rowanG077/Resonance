@@ -111,7 +111,7 @@ smoothing. Ordinary rendering and GPU uploads retain their allocation behavior.
 See [the smoothing notes](docs/performance.md#speculative-smoothing) for validation
 and profiling commands.
 
-Cooked content uses format 118 with the original H4M movies and lossless FLAC audio.
+The cooked library keeps the original H4M movies and uses lossless FLAC audio.
 [Recook existing assets](docs/cooking.md) before playing with this version.
 
 Customize → Display Mode selects Windowed, Borderless or Fullscreen. Resolution
@@ -210,6 +210,5 @@ points, with colors indicating better, worse or equal growth.
 
 [Ghost Wolf](mods/ghost-wolf/README.md) is a modding example that adds a new
 Lloyd arte through editable action, animation, effect, learning and menu assets.
-It is not part of the base import: `resonance-import prepare-arte-mod` builds it
-as an ordinary mod against the cooked library. Its Blender source is included
-for animation editing.
+The importer installs it as an ordinary mod in `local/mods/000100-ghost-wolf`.
+The source repository includes the Blender file for animation editing.
