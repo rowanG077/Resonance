@@ -1413,7 +1413,7 @@
       "fade": {
         "white": false,
         "end_rate": 8,
-        "intro_rate": null,
+        "intro_rate": 16,
         "flashes": []
       },
       "initial_audio": [],
