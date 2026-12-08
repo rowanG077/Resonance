@@ -182,7 +182,10 @@ fn late_explicit_commands_chain_between_and_after_autonomous_checkpoints() -> Re
         let tp = battle.actors[2].tp;
         let random = battle.random.state();
         let mut cues = Vec::new();
-        assert!(battle.chain_normal(id, &sequence, &mut cues)?, "age {age}");
+        assert!(
+            battle.chain_normal(id, &sequence, 0., &mut cues)?,
+            "age {age}"
+        );
         assert_eq!(battle.pending_technique(owner), None);
         assert_eq!(battle.actors[2].tp, tp - 5);
         assert_eq!(
@@ -241,7 +244,7 @@ fn late_explicit_commands_preserve_combo_eligibility_checks() -> Result<()> {
         let random = battle.random.state();
         let mut cues = Vec::new();
         assert!(
-            !battle.chain_normal(id, &sequence, &mut cues)?,
+            !battle.chain_normal(id, &sequence, 0., &mut cues)?,
             "{restriction}"
         );
         assert_eq!(battle.actors[2].tp, tp, "{restriction}: no payment");
