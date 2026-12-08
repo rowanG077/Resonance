@@ -31,8 +31,8 @@ pub(crate) struct Sequence {
     pub normal: Option<crate::control::NormalState>,
     pub melee: Option<crate::melee::Window>,
     pub contact_target: Option<ActorId>,
-    /// A new primary pose clears its contact latch when blending finishes.
-    pub contact_blend_ends: Option<u32>,
+    /// Action ages at the request and completion of the current primary pose blend.
+    pub pose_blend: Option<std::ops::Range<u32>>,
     /// Any accepted contact, including guard, owned by this action.
     pub contact_made: bool,
     /// Selected Unison artes keep ordinary action playback, with scene-owned admission.
@@ -73,6 +73,10 @@ impl Sequence {
     pub(crate) fn accepts_combo_input(&self) -> bool {
         self.player_combo_window()
             .is_some_and(|window| self.age <= window.player_input_until)
+    }
+
+    pub(crate) fn begin_pose_blend(&mut self, ticks: u8) {
+        self.pose_blend = (ticks != 0).then_some(self.age..self.age + u32::from(ticks));
     }
 
     /// The landed normal still owns the attack phase through its final chain visit.
@@ -116,7 +120,7 @@ impl Sequence {
             normal: None,
             melee: None,
             contact_target: None,
-            contact_blend_ends: None,
+            pose_blend: None,
             contact_made: false,
             unison: false,
             learning: false,
