@@ -420,6 +420,32 @@ impl WalkMesh {
     pub fn ground_surface(&self, point: [f32; 3]) -> Option<GroundSurface> {
         self.surface(point, MAX_STEP_HEIGHT)
     }
+    /// Regional lighting and material apply within reach of their authored plane.
+    pub(super) fn region_attributes(&self, point: [f32; 3]) -> u32 {
+        const REACH: f32 = 60.;
+        self.triangles
+            .iter()
+            .filter_map(|&(triangle, attributes)| {
+                // Regions have an authored boundary and only cover their upward-facing side.
+                let inside = (0..3).all(|i| {
+                    let a = triangle[i];
+                    let b = triangle[(i + 1) % 3];
+                    (b[0] - a[0]) * (point[1] - a[1]) >= (b[1] - a[1]) * (point[0] - a[0])
+                });
+                if !inside {
+                    return None;
+                }
+                let normal = surface_normal(triangle);
+                let distance: f32 = (0..3)
+                    .map(|i| (triangle[0][i] - point[i]) * normal[i])
+                    .sum();
+                // The vertical component of the displacement onto the region plane sets its reach.
+                let dz = distance * normal[2];
+                (normal[2] > 0. && dz.abs() <= REACH).then_some((dz, attributes))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(0, |(_, attributes)| attributes)
+    }
     /// Place a horizontal destination on the closest reachable floor.
     pub fn resolve_motion(&self, proposed: [f32; 3]) -> Option<[f32; 3]> {
         let surface =
@@ -1096,6 +1122,9 @@ mod tests {
         assert_eq!(mesh.height([50., 50., 100.], 32.), None);
         assert_eq!(mesh.surface_below([50., 50., 100.]).unwrap().height, 10.);
         assert!(mesh.surface_below([50., 50., 9.]).is_none());
+        // The vertical component of the projection onto this incline crosses 60 between these heights.
+        assert_eq!(mesh.region_attributes([50., 50., 72.]), 96);
+        assert_eq!(mesh.region_attributes([50., 50., 73.]), 0);
         let normal = mesh.surface([50., 50., 0.], 32.).unwrap().normal;
         assert!((normal[2] - 1. / 1.04f32.sqrt()).abs() < 0.00001);
         assert!((normal[1] + 0.2 / 1.04f32.sqrt()).abs() < 0.00001);
