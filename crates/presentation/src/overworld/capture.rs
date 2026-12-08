@@ -86,6 +86,8 @@ fn named_world_renderer_uses_only_captured_resources() -> Result<()> {
         serde_json::from_slice(&std::fs::read(output.with_extension("json"))?)?;
     assert_eq!(state["late_asset_reads"], 0);
     assert!(state["instances"].as_u64().unwrap() > 100);
+    assert_eq!(state["ground_leader_casts_shadow"], true);
+    assert_eq!(state["visible_terrain_receives_shadow"], true);
     assert!(std::fs::metadata(&output)?.len() > 1024);
     println!("Named world capture: {}", output.display());
     Ok(())
@@ -410,11 +412,16 @@ fn capture(
     parts: Query<(Entity, &Instance, &Visibility)>,
     children: Query<&Children>,
     geometry: Query<(&super::super::materials::MaterialSlot, &Visibility)>,
-    surfaces: Res<Assets<WorldSurface>>,
+    (terrain, surfaces): (
+        Query<(&TerrainDraw, &MeshMaterial3d<WorldSurface>)>,
+        Res<Assets<WorldSurface>>,
+    ),
     framebuffer: Res<crate::Framebuffer>,
     ready: Res<crate::RenderReady>,
     resident: Res<crate::loading::Resident>,
-    cameras: Query<&Projection, With<crate::FieldCamera>>,
+    cameras: Query<(Entity, &Projection), With<crate::FieldCamera>>,
+    shadow_camera: Query<Entity, With<crate::native::ShadowCamera>>,
+    compiled: Res<crate::native::Compiled>,
     mut exit: crate::diagnostics::Fatal,
 ) {
     if capture.requested {
@@ -449,21 +456,43 @@ fn capture(
     if capture.settled < 20 {
         return;
     }
-    let native_camera = cameras.single().is_ok_and(|projection| {
+    let Some((field_camera, _)) = cameras.single().ok().filter(|(_, projection)| {
         matches!(projection, Projection::Custom(p) if p.get::<crate::camera::TitleProjection>().is_some())
-    });
-    if !native_camera {
+    }) else {
         exit.fail(
             "World capture",
             anyhow::anyhow!("native world camera was not configured"),
         );
         return;
-    }
+    };
     capture.requested = true;
     let path = capture.path.clone();
+    let leader = Model::Actor(scene.0.leader());
+    let ground_leader_casts_shadow = shadow_camera
+        .single()
+        .ok()
+        .and_then(|camera| compiled.views.get(&camera))
+        .is_some_and(|shadow_draws| {
+            parts.iter().any(|(_, part, visibility)| {
+                part.model == leader
+                    && *visibility != Visibility::Hidden
+                    && part
+                        .draws
+                        .iter()
+                        .any(|(entity, _)| shadow_draws.contains(entity))
+            })
+        });
+    let visible_terrain_receives_shadow = compiled.views.get(&field_camera).is_some_and(|draws| {
+        terrain.iter_many(draws).flatten().any(|(tile, material)| {
+            !tile.secondary
+                && surfaces
+                    .get(&material.0)
+                    .is_some_and(|surface| surface.receives_shadow)
+        })
+    });
     let hidden_geometry: Vec<_> = parts
         .iter()
-        .filter(|(_, p, _)| p.model == Model::Actor(scene.0.leader()))
+        .filter(|(_, p, _)| p.model == leader)
         .map(|(root, p, _)| {
             serde_json::json!({"part": p.part, "hidden_materials": children.iter_descendants(root)
             .filter_map(|entity| geometry.get(entity).ok())
@@ -494,7 +523,7 @@ fn capture(
             })
         })
         .collect();
-    let state = serde_json::json!({"kind":"overworld-development-observer", "native_camera":native_camera, "presentation_tick": clock.0.tick(), "state": scene.0.session.travel.state(), "camera_angle":scene.0.session.camera.angle(), "cinematic":scene.0.session.cinematic.as_ref().map(|c| serde_json::json!({"id":c.id, "ticks":c.ticks(), "camera":c.camera()})), "transition_failure": capture.transition_failure, "instances": parts.iter().count(), "hidden_geometry": hidden_geometry, "enemy_symbols": enemy_symbols, "enemy_materials": enemy_materials, "late_asset_reads": resident.unprepared_reads.load(Ordering::Acquire)});
+    let state = serde_json::json!({"kind":"overworld-development-observer", "native_camera":true, "ground_leader_casts_shadow": ground_leader_casts_shadow, "visible_terrain_receives_shadow": visible_terrain_receives_shadow, "presentation_tick": clock.0.tick(), "state": scene.0.session.travel.state(), "camera_angle":scene.0.session.camera.angle(), "cinematic":scene.0.session.cinematic.as_ref().map(|c| serde_json::json!({"id":c.id, "ticks":c.ticks(), "camera":c.camera()})), "transition_failure": capture.transition_failure, "instances": parts.iter().count(), "hidden_geometry": hidden_geometry, "enemy_symbols": enemy_symbols, "enemy_materials": enemy_materials, "late_asset_reads": resident.unprepared_reads.load(Ordering::Acquire)});
     commands.spawn(Screenshot(framebuffer.0.clone())).observe(
         move |event: On<ScreenshotCaptured>, mut exit: crate::diagnostics::Fatal| {
             match crate::screenshot::write(&event.image, &path, Some(&state)) {
