@@ -99,8 +99,16 @@ fn decode(
         events.push((at, Event::Pose(native::action_pose(row)?)));
         Ok(())
     })?;
+    let mut preceding_contacts = 0;
     stream(contacts, 32, -1, |at, row| {
+        let at = at
+            .checked_add(preceding_contacts)
+            .context("normal contact timeline overflow")?;
         let event = if row[2] as i8 > 0 {
+            // Successive hit windows leave the previous window’s final contact active for a full update.
+            preceding_contacts = preceding_contacts
+                .checked_add(1)
+                .context("too many normal contacts")?;
             Event::Contact(native::contact(rules, row)?)
         } else {
             ensure!(
