@@ -6,15 +6,11 @@ use std::{fs, io::Write, path::Path, sync::Arc};
 pub fn prepare_overworld_test_fixture(
     root: &Path,
     mods: &[std::path::PathBuf],
-    script_root: Option<&Path>,
     output: &Path,
 ) -> Result<()> {
     ensure!(!output.exists(), "overworld test fixture already exists");
     let library = resonance_content::library::Library::open_paths(root, mods)?;
-    let mut cache = crate::loading::Cache {
-        scripts: script_root.map(|root| resonance_game::authored::FieldScripts::new(root.into())),
-        ..Default::default()
-    };
+    let mut cache = crate::loading::Cache::default();
     let package = crate::overworld::Package::capture(
         &library,
         &mut cache,
@@ -31,11 +27,25 @@ pub fn prepare_overworld_test_fixture(
     party.gald = 100_000;
     // Early Sylvarant party, reunited after the Sylvarant Base rescue.
     // Kratos belongs in reserve; the first four members ride in the test view.
-    party.formation = vec![1, 2, 3, 4, 9];
-    party.field_leader = 1;
+    party.formation = [1, 2, 3, 4, 9]
+        .into_iter()
+        .map(|id| library.native_key::<resonance_content::characters::Entry>(id))
+        .collect::<Result<_>>()?;
+    party.field_leader = party.formation.first().cloned();
     party.travel.saved_formation = party.formation.clone();
-    party.travel.visited_locations.insert(2);
-    party.items.insert(58, 1); // Flight shortcut, independent of story progress.
+    party
+        .travel
+        .visited_locations
+        .insert(library.native_key::<resonance_content::overworld::landmarks::Landmark>(2)?);
+    // The authored world declares the flight item; it is independent of story progress.
+    party.items.insert(
+        package
+            .definition
+            .rheairds_item
+            .clone()
+            .context("native flight fixture has no Rheairds item")?,
+        1,
+    );
     let mut persistent = resonance_events::PersistentState {
         party: Some(party),
         event_flags: [22].into(),
@@ -81,48 +91,49 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "requires RESONANCE_TEST_ASSETS and both discs; validates world save creation/admission with mod layers and an external project"]
+    #[ignore = "requires RESONANCE_TEST_ASSETS; validates world save creation/admission with ordinary entry mod layers"]
     fn named_world_mod_and_project_match_save_creation_browsing_and_restore() -> Result<()> {
         use resonance_content::{library::Library, prepared::Files};
-        let fixture = crate::test_support::named_world_fixture()?;
-        let root = fixture.path();
+        let installed = crate::test_support::installed_assets()?;
+        let root = installed.as_path();
         let work = tempfile::tempdir()?;
-        let project = work.path().join("project");
-        fs::create_dir(&project)?;
-        fs::write(
-            project.join("fields.json"),
-            br#"{"330":{"module":"entry","task":"run"}}"#,
-        )?;
+        let project = work.path().join("entry-mod");
+        let base = Library::open(root, &[])?;
+        let field = base.native_key::<resonance_content::field::document::Definition>(330)?;
+        let mut definition = base
+            .catalogue::<resonance_content::field::document::Definition>()?
+            .get(&field)?
+            .clone();
+        definition.entry = Some(serde_json::from_value(
+            serde_json::json!({"module":"entry", "task":"run"}),
+        )?);
+        let path = project.join(field.entry_path());
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, serde_json::to_vec(&definition)?)?;
         let source = "script field; use game::story; pub task run() { story::set_flag(41, true); }";
-        fs::write(project.join("entry.sym"), source)?;
+        fs::create_dir(project.join("scripts"))?;
+        fs::write(project.join("scripts/entry.sym"), source)?;
         let modification = work.path().join("mod");
-        // Other documents refer to fields by name, so the layer adds a file
-        // instead of renaming one.
         fs::create_dir_all(&modification)?;
         fs::write(modification.join("layer.txt"), b"mod layer")?;
-        let mods = [modification];
-        let library = Library::open_paths(root, &mods)?;
+        let mods = [modification, project.clone()];
         let output = work.path().join("world.json");
-        prepare_overworld_test_fixture(root, &mods, Some(&project), &output)?;
+        prepare_overworld_test_fixture(root, &mods, &output)?;
         let bytes = fs::read(output)?;
         resonance_persistence::decode::<SceneCheckpoint>(&bytes)?.into_parts();
-        let resident = crate::loading::Resident::default();
-        *resident.files.write().unwrap() = Some(Arc::new(Files::from_snapshot(
-            library.snapshot(),
-            || false,
-            resident.diagnostics.clone(),
-        )?));
-        let load = |scripts| -> Result<new_game::Session> {
-            let task = crate::loading::Pending::start(
-                root.into(),
-                scripts,
-                Some(bytes.clone()),
-                None,
-                &resident,
-            )?;
+        let load = |layers: &[std::path::PathBuf]| -> Result<new_game::Session> {
+            let library = Library::open_paths(root, layers)?;
+            let resident = crate::loading::Resident::default();
+            *resident.files.write().unwrap() = Some(Arc::new(Files::from_snapshot(
+                library.snapshot(),
+                || false,
+                resident.diagnostics.clone(),
+            )?));
+            let task =
+                crate::loading::Pending::start(root.into(), Some(bytes.clone()), None, &resident)?;
             crate::test_support::await_preparation(&task)
         };
-        let restored = load(Some(project.clone()))?;
+        let restored = load(&mods)?;
         assert!(restored.overworld().is_some());
         assert_eq!(
             &*restored
@@ -133,9 +144,12 @@ mod tests {
                 .read("layer.txt", 64)?,
             b"mod layer"
         );
-        fs::write(project.join("entry.sym"), source.replace("41", "42"))?;
-        for scripts in [Some(project), None] {
-            assert!(load(scripts)?.overworld().is_some());
+        fs::write(
+            project.join("scripts/entry.sym"),
+            source.replace("41", "42"),
+        )?;
+        for layers in [&mods[..], &mods[..1]] {
+            assert!(load(layers)?.overworld().is_some());
         }
         Ok(())
     }
@@ -143,11 +157,10 @@ mod tests {
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; named test-save creation, world restore and original skit timing"]
     fn named_world_playground_uses_early_sylvarant_events_with_flight_and_gald() -> Result<()> {
-        let work = crate::test_support::named_world_fixture()?;
-        let root = work.path().to_path_buf();
+        let root = crate::test_support::installed_assets()?;
         let output = tempfile::tempdir()?;
         let file = output.path().join("world.json");
-        prepare_overworld_test_fixture(&root, &[], None, &file)?;
+        prepare_overworld_test_fixture(&root, &[], &file)?;
         let (_, checkpoint): (_, SceneCheckpoint) =
             resonance_persistence::decode(&fs::read(file)?)?.into_parts();
         let SceneCheckpoint::World(checkpoint) = checkpoint else {
@@ -155,9 +168,20 @@ mod tests {
         };
         let party = &checkpoint.progress.party;
         assert_eq!(party.gald, 100_000);
-        assert_eq!(party.formation, [1, 2, 3, 4, 9]);
-        assert_eq!(party.items.get(&58), Some(&1));
-        assert_eq!(checkpoint.state.mount, Mount::Rheairds);
+        let namespace = resonance_content::library::Library::open(&root, &[])?;
+        let formation = [1, 2, 3, 4, 9]
+            .into_iter()
+            .map(|id| namespace.native_key::<resonance_content::characters::Entry>(id))
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(party.formation, formation);
+        let flight = namespace
+            .catalogue::<resonance_content::overworld::document::Definition>()?
+            .get(&resonance_content::resources::Key::new("world")?)?
+            .rheairds_item
+            .as_ref()
+            .context("flight item missing")?;
+        assert_eq!(party.items.get(flight), Some(&1));
+        assert_eq!(checkpoint.state()?.mount, Mount::Rheairds);
         let package = crate::overworld::Package::prepare(
             &root,
             &mut Default::default(),
@@ -172,18 +196,25 @@ mod tests {
         let story = persistent.memory.read(0x40, symphonia_script::Width::S32)?;
         assert_eq!(story, 1_101_000);
         let catalog = package.resources.skits.as_ref().unwrap();
-        let later_journey = catalog.skits.iter().find(|s| s.id == 829).unwrap();
+        let later_key = catalog.native_skit(829)?.clone();
+        let later_journey = catalog
+            .definitions
+            .get(&later_key)?
+            .notification
+            .as_ref()
+            .context("later skit notification missing")?;
         let [start, end] = later_journey.story.unwrap();
         assert!(!(start..=end).contains(&story));
         assert!((start..=end).contains(&14_000_000));
-        let mut session = resonance_game::overworld::Session::restore(
-            package.assets(World::Sylvarant, &persistent)?,
-            checkpoint,
-        )?;
+        let mut session = checkpoint.restore(&package.resources, |world, progress| {
+            package.assets(world, progress)
+        })?;
         // No camp is scheduled between the base rescue and the early voyage.
         // In particular the later Linkite-tree camp must not remain in the world.
         for id in [53, 54, 55, 57, 58, 60] {
-            let appearance = session.locations.appearance(id).unwrap();
+            let key =
+                namespace.native_key::<resonance_content::overworld::landmarks::Landmark>(id)?;
+            let appearance = session.locations.appearance(&key).unwrap();
             assert_eq!(
                 appearance.marker,
                 resonance_content::overworld::Marker::None
@@ -198,8 +229,14 @@ mod tests {
             session.step(Default::default())?;
             assert!(session.player_has_control());
             if let Some(prompt) = session.skit_prompt() {
-                assert_ne!(prompt.id, 829);
-                let definition = catalog.skits.iter().find(|s| s.id == prompt.id).unwrap();
+                let key = prompt.key;
+                assert_ne!(key, &later_key);
+                let definition = catalog
+                    .definitions
+                    .get(key)?
+                    .notification
+                    .as_ref()
+                    .context("notification definition missing")?;
                 assert!(
                     definition
                         .story
@@ -220,9 +257,13 @@ pub fn run_overworld_field_probe(
     field_override: Option<u32>,
     output: &Path,
 ) -> Result<()> {
+    let library = resonance_content::library::Library::open(root, &[])?;
+    let field_override = field_override
+        .map(|id| library.native_key::<resonance_content::field::document::Definition>(id))
+        .transpose()?;
     let temporary = tempfile::tempdir()?;
     let checkpoint = temporary.path().join("world.json");
-    prepare_overworld_test_fixture(root, &[], None, &checkpoint)?;
+    prepare_overworld_test_fixture(root, &[], &checkpoint)?;
     let mut app = super::harness::app(root, &checkpoint, output, crate::Resolution::default())?;
     app.world_mut()
         .resource_mut::<crate::RunOptions>()
@@ -257,7 +298,7 @@ struct FieldProbe {
     landmark: u16,
     direction: u8,
     exit_trigger: Option<u32>,
-    field_override: Option<u32>,
+    field_override: Option<resonance_content::field::document::Key>,
     exit_requested: bool,
     saw_field: bool,
     entered: bool,
@@ -285,14 +326,23 @@ fn drive_field_probe(world: &mut bevy::prelude::World) {
             }
             let mut session = world.resource_mut::<new_game::Session>();
             let scene = session.overworld_mut().context("world missing")?;
+            let location = scene
+                .session
+                .events
+                .resources()
+                .namespace()
+                .map_err(anyhow::Error::msg)?
+                .native_key::<resonance_content::overworld::landmarks::Landmark>(u32::from(
+                    probe.landmark,
+                ))?;
             ensure!(
                 scene
                     .session
                     .events
-                    .enter_landmark(probe.landmark, probe.direction)?,
+                    .enter_landmark(&location, probe.direction)?,
                 "landmark unavailable"
             );
-            if let Some(map) = probe.field_override {
+            if let Some(map) = &probe.field_override {
                 for _ in 0..600 {
                     if scene.session.events.world.field_transition.is_some() {
                         break;
@@ -306,7 +356,7 @@ fn drive_field_probe(world: &mut bevy::prelude::World) {
                     .field_transition
                     .as_mut()
                     .context("landmark did not request a field")?;
-                transition.map = map;
+                transition.map = map.clone();
                 transition.position = [0.; 3];
                 transition.heading = 0.;
                 transition.camera = None;
@@ -366,7 +416,7 @@ fn drive_field_probe(world: &mut bevy::prelude::World) {
                 {
                     let owner = world.resource::<new_game::Session>();
                     serde_json::json!({
-                        "map_id": owner.map_id(),
+                        "field": owner.field_key(),
                         "camera": format!("{:?}", owner.field().events.world.field_camera),
                         "player_position": owner.field().events.world.actors.get(&owner.field().events.world.controlled_actor).map(|a| a.position),
                         "checkpoint_error": format!("{error:#}"),

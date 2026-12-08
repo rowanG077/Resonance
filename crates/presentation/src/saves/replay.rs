@@ -1,4 +1,7 @@
 //! Native scenarios: wait for a game event, hold input, and capture.
+#[cfg(test)]
+#[path = "../../../game/tests/common/menu_fixture.rs"]
+mod replay_party_source;
 mod scene;
 use super::*;
 use crate::Clock;
@@ -118,23 +121,23 @@ impl Step {
 pub(crate) enum Event {
     FieldReady,
     FieldEmote {
-        map_id: u32,
+        field: resonance_content::field::document::Key,
         actor: i32,
         emote_kind: u16,
     },
     FieldBillboard {
-        map_id: u32,
+        field: resonance_content::field::document::Key,
         recipe: u16,
     },
     Field {
-        map_id: u32,
+        field: resonance_content::field::document::Key,
         #[serde(default)]
         free_control: bool,
         story: Option<i32>,
         max_x: Option<f32>,
     },
     Battle {
-        encounter: u16,
+        encounter: resonance_content::battle_rules::FormationKey,
         phase: BattleStage,
         combat_tick: Option<u32>,
     },
@@ -309,11 +312,11 @@ impl Event {
                         session.ready_for_field && session.field().player_has_control()
                     })
             }
-            Self::FieldEmote { map_id, .. } | Self::FieldBillboard { map_id, .. } => {
+            Self::FieldEmote { field, .. } | Self::FieldBillboard { field, .. } => {
                 scene::phase(world)? == scene::Phase::Field
                     && session.is_some_and(|session| {
                         session.ready_for_field
-                            && session.field().map_id == *map_id
+                            && session.field().field == *field
                             && world
                                 .get_resource::<crate::field_effects::Artwork>()
                                 .is_some_and(|art| {
@@ -348,12 +351,12 @@ impl Event {
                     })
             }
             Self::Field {
-                map_id,
+                field,
                 free_control,
                 story,
                 max_x,
             } => session.is_some_and(|session| {
-                session.field().map_id == *map_id
+                session.field().field == *field
                     && session.ready_for_field
                     && !world.resource::<crate::movie::Playback>().active
                     && !world.contains_resource::<crate::battle::Owner>()
@@ -378,7 +381,7 @@ impl Event {
                 .get_resource::<crate::battle::Owner>()
                 .and_then(|owner| owner.replay_phase())
                 .is_some_and(|(actual, stage, tick)| {
-                    actual == *encounter
+                    actual == encounter
                         && combat_tick.is_none_or(|expected| tick == expected)
                         && match phase {
                             BattleStage::Entry => stage == resonance_battle::BattlePhase::Entry,
@@ -832,16 +835,13 @@ pub(crate) fn install_benchmark_replay(
             let _ = settle_cursor(world);
             ensure!(!world.resource::<ScenarioInput>().failed, "benchmark replay input failed");
             while let Some(map) = world.resource::<ScenarioInput>().travel() {
-                world
-                    .resource_mut::<crate::new_game::Session>()
-                    .events_mut()
-                    .world
-                    .request_destination(resonance_events::SceneDestination {
-                        map,
-                        position: [-100., -100., 0.],
-                        heading: 0.,
-                    })
-                    .map_err(anyhow::Error::msg)?;
+                let mut session = world.resource_mut::<crate::new_game::Session>();
+                let field = session.data().namespace.as_ref().context("missing replay library")?.native_key(map)?;
+                let events = session.events_mut();
+                let resources = events.resources().clone();
+                events.world.request_destination(resonance_events::SceneDestination::Field {
+                    field, position: [-100., -100., 0.], heading: 0.,
+                }, &resources).map_err(anyhow::Error::msg)?;
                 world.resource_mut::<ScenarioInput>().index += 1;
                 let _ = settle_cursor(world);
             }
@@ -1422,6 +1422,7 @@ fn record_live(
                 "complete":completed_steps == spec.steps.len(), "completed_steps":completed_steps,
                 "updates":updates, "audio_frames":frames, "audio_device":false, "keyboard_input":pad.is_none(), "gamepad_input":pad.is_some(),
                 "width":resolution.width, "height":resolution.height, "unprepared_reads":unprepared,
+                "output_stage":app.world().resource::<crate::display::OutputStage>(),
                 "initial":initial, "captures":captures, "final_scene":final_scene,
                 "save_version":resonance_persistence::VERSION,
                 "audio_commands":app.world().resource::<crate::field_audio::Trace>().0,
@@ -1447,6 +1448,178 @@ fn record_live(
     Ok(())
 }
 
+fn item_description(
+    data: &resonance_content::menu_data::MenuData,
+    description: resonance_game::menu::items::Description,
+) -> Result<serde_json::Value> {
+    use resonance_game::menu::items::Description;
+    Ok(match description {
+        Description::None => serde_json::json!("None"),
+        Description::Category(index) => serde_json::json!({"Category":index}),
+        Description::Item(handle) => serde_json::json!({"Item":data.item_ui_key(handle)
+            .context("observed description item is not in the menu catalogue")?}),
+    })
+}
+
+fn shop_observation(
+    shop: &resonance_game::field::shop::Shop,
+    party: &resonance_events::party::Party,
+) -> Result<serde_json::Value> {
+    let data = &shop.resources.data;
+    let rows = shop
+        .rows
+        .iter()
+        .map(|row| {
+            Ok(serde_json::json!({"id":data.item_ui_key(row.id)
+            .context("observed shop item is not in the menu catalogue")?,"quantity":row.quantity}))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({
+        "id":shop.id,"choice":shop.choice,"focus":shop.focus,"rows":rows,
+        "row":shop.row,"first":shop.first,"category":shop.category,"character":shop.character,
+        "fade":shop.fade,"scroll":shop.scroll,"statistics":shop.statistics,"closed":shop.closed,
+        "description_previous":item_description(data,shop.description_previous)?,
+        "description_opacity":shop.description_opacity,"total":shop.total(party),
+        "gald":party.gald,"spent_gald":party.spent_gald,"visited":party.travel.visited_shops,
+        "items":party.items
+    }))
+}
+
+fn menu_observation(world: &World, menu: &resonance_game::menu::Menu) -> Result<serde_json::Value> {
+    use resonance_game::menu::{Page, items::Focus};
+    use serde_json::{json, to_value};
+    let mut result = json!({
+        "page":format!("{:?}",menu.page), "focus":format!("{:?}",menu.focus),
+        "visually_settled":menu_settled(world,menu), "selected":menu.selected,
+        "character":menu.character,"first_character":menu.first_character,"busy":menu.busy,
+        "bank":menu.bank,"slot":menu.slot,"first_slot":menu.first_slot,
+        "checkpoint":menu.checkpoint,"statistics":{"party":menu.party_statistics,"status":menu.status.details},
+        "at_save_point":menu.at_save_point,"main_fade":menu.main_fade,
+        "equipment":menu.equipment,"tech":menu.tech,"strategy":menu.strategy,"unison":menu.unison,
+        "ex_skills":menu.ex_skills,"rename":menu.rename,"synopsis":menu.synopsis,
+        "collection":menu.collection,"world_map":menu.world_map,"monsters":menu.monsters,
+        "figurines":menu.figurines,"manual":menu.manual,"cooking":menu.cooking,
+        "customize":menu.customize,"status":menu.status,
+        "confirmation":menu.confirmation,"notice":menu.notice,"popup":menu.popup,
+        "slots":menu.slots.iter().map(|slot| match slot {
+            resonance_game::menu::Slot::Empty=>"empty", resonance_game::menu::Slot::Saved{..}=>"saved",
+            resonance_game::menu::Slot::Invalid(_)=>"invalid",
+        }).collect::<Vec<_>>()
+    });
+    let Some(checkpoint) = &menu.checkpoint else {
+        return Ok(result);
+    };
+    let party = &checkpoint.progress().party;
+    result["party"] = to_value(party)?;
+    result["synopsis_records"] = to_value(&checkpoint.progress().event_records)?;
+    result["synopsis_ids"] = to_value(menu.synopsis_records())?;
+    let Some(resources) = &menu.resources else {
+        return Ok(result);
+    };
+    let data = &resources.data;
+    let item = |handle| {
+        data.item_ui_key(handle)
+            .cloned()
+            .context("observed item handle is not in the menu catalogue")
+    };
+    let arte = |handle| {
+        data.arte_ui_key(handle)
+            .cloned()
+            .context("observed arte handle is not in the menu catalogue")
+    };
+    let description = |description| item_description(data, description);
+    result["names"] = to_value(
+        party
+            .members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| (member.character.clone(), menu.character_name(index)))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    )?;
+    result["rename_gems"] = json!(
+        party
+            .items
+            .iter()
+            .filter(|(key, _)| data.items.get(*key).is_some_and(
+                |row| row.view == Some(resonance_content::menu_data::ItemView::NameEditor)
+            ))
+            .map(|(_, count)| u64::from(*count))
+            .sum::<u64>()
+    );
+    result["tech_flags"] = to_value(
+        party
+            .members
+            .iter()
+            .map(|member| {
+                let enabled = member
+                    .techniques
+                    .difference(&member.disabled_techniques)
+                    .cloned()
+                    .collect::<BTreeSet<_>>();
+                (
+                    member.character.clone(),
+                    [member.techniques.clone(), enabled],
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    )?;
+    result["equipment"]["description_previous"] =
+        to_value(menu.equipment.description_previous.map(&item).transpose()?)?;
+    result["collection"]["description_previous"] =
+        description(menu.collection.description_previous)?;
+    result["world_map"]["description_previous"] = to_value(
+        (menu.world_map.description_previous != 0)
+            .then(|| item(menu.world_map.description_previous))
+            .transpose()?,
+    )?;
+    let inventory = &menu.inventory;
+    result["inventory"] = json!({
+        "category":inventory.category,"row":inventory.row,"first":inventory.first,"scroll":inventory.scroll,
+        "focus":match inventory.focus {
+            Focus::Categories=>json!("Categories"),Focus::List=>json!("List"),Focus::Target=>json!("Target"),
+            Focus::Transform(handle)=>json!({"Transform":item(handle)?}),Focus::Discard(yes)=>json!({"Discard":yes}),
+        },
+        "page_fade":inventory.page_fade,"page_closing":inventory.page_closing,"notice":inventory.notice,
+        "target":inventory.target,"target_all":inventory.target_all,"target_equipment":inventory.target_equipment,
+        "target_preview":inventory.target_preview,"target_ticks":inventory.target_ticks,
+        "target_opacity":inventory.target_opacity,"target_closing":inventory.target_closing,
+        "description_previous":description(inventory.description_previous)?,
+        "description_fade":inventory.description_fade,"description_opacity":inventory.description_opacity,
+        "transform":{"original_row":inventory.transform.original_row,"original_first":inventory.transform.original_first,
+            "result":inventory.transform.result.map(&item).transpose()?}
+    });
+    match menu.page {
+        Page::Equip => result["equipment_count"] = json!(menu.equipment_items().len()),
+        Page::Tech => {
+            result["tech_choices"] = to_value(
+                menu.technique_list()
+                    .into_iter()
+                    .map(&arte)
+                    .collect::<Result<Vec<_>>>()?,
+            )?;
+            result["tech_unison_available"] = json!(menu.tech_unison_available());
+        }
+        Page::Unison => {
+            result["unison_choices"] = to_value(
+                menu.unison_techniques()
+                    .into_iter()
+                    .map(&arte)
+                    .collect::<Result<Vec<_>>>()?,
+            )?
+        }
+        Page::ExSkills => {
+            result["ex_compounds"] = to_value(menu.ex_compounds())?;
+            result["ex_stats"] = to_value(menu.ex_preview().stats(data))?;
+        }
+        Page::Strategy => result["strategy_presets"] = to_value(menu.strategy_presets()?)?,
+        _ => {}
+    }
+    if let Some(preview) = menu.preview() {
+        result["preview"] = to_value(preview.id)?;
+    }
+    Ok(result)
+}
+
 fn observe(
     world: &mut World,
     name: &str,
@@ -1460,6 +1633,14 @@ fn observe(
         "scene":recording_scene(world)?, "presentation_counter":world.resource::<Clock>().0.tick(),
         "battle":world.get_resource::<crate::battle::Owner>().and_then(|owner|owner.diagnostic())});
     capture["model_preview"] = serde_json::to_value(crate::model_preview::diagnostic(world))?;
+    if let Some(control) = world.get_resource::<crate::field_audio::Control>()
+        && let Some(settings) = control.consumed_settings()?
+    {
+        capture["audio_settings"] = serde_json::json!({
+            "stereo":settings.stereo,"levels":settings.levels
+        });
+        capture["audio_settings_applied_frame"] = serde_json::json!(settings.frame);
+    }
     if let Some(session) = world
         .get_resource::<new_game::Session>()
         .filter(|s| s.is_field())
@@ -1478,7 +1659,7 @@ fn observe(
                 .iter()
                 .any(|point| point.active)
         );
-        capture["map_id"] = serde_json::json!(field.map_id);
+        capture["field"] = serde_json::json!(field.field);
         capture["story"] = serde_json::json!(field.story_progress()?);
         capture["tick"] = serde_json::json!(field.events.tick());
         capture["position"] = serde_json::json!(actor.map(|actor| actor.position));
@@ -1492,24 +1673,51 @@ fn observe(
         capture["checkpoint"] = serde_json::to_value(field.checkpoint().ok())?;
         capture["restored_checkpoint"] = serde_json::to_value(&session.restored_checkpoint)?;
         capture["persistent_party"] = serde_json::to_value(&field.events.world.party)?;
+        capture["skit"] = serde_json::to_value(field.active_skit.as_ref().map(|skit| {
+            serde_json::json!({"id":skit.key,"title":skit.title,
+                "tick":skit.events.tick(),"skippable":skit.skippable})
+        }))?;
         capture["gameplay_random"] = serde_json::to_value(field.events.world.gameplay_random)?;
-        capture["menu"] = serde_json::json!(field.menu.as_ref().map(|menu| serde_json::json!({
-            "page":format!("{:?}",menu.page), "focus":format!("{:?}",menu.focus),
-            "visually_settled":menu_settled(world, menu),
-            "selected":menu.selected, "character":menu.character, "busy":menu.busy,
-            "bank":menu.bank, "slot":menu.slot, "first_slot":menu.first_slot,
-            "checkpoint":menu.checkpoint,
-            "inventory":{"category":menu.inventory.category,"row":menu.inventory.row,
-                "first":menu.inventory.first,"focus":format!("{:?}",menu.inventory.focus)},
-            "equipment":menu.equipment,"tech":menu.tech,"strategy":menu.strategy,"unison":menu.unison,
-            "cooking":menu.cooking,"customize":menu.customize,"status":menu.status,
-            "confirmation":menu.confirmation,"notice":menu.notice,"popup":menu.popup,
-            "slots":menu.slots.iter().map(|slot| match slot {
-                resonance_game::menu::Slot::Empty => "empty",
-                resonance_game::menu::Slot::Saved { .. } => "saved",
-                resonance_game::menu::Slot::Invalid(_) => "invalid",
-            }).collect::<Vec<_>>()
-        })));
+        capture["controlled_actor"] = serde_json::json!(field.events.world.controlled_actor);
+        capture["controlled_owner"] =
+            serde_json::to_value(actor.and_then(|actor| actor.character.as_ref()))?;
+        capture["effect_counter"] = serde_json::json!(field.effect_clock.tick());
+        capture["main_menu_fade"] =
+            serde_json::to_value(field.menu.as_ref().map(|menu| menu.main_fade))?;
+        capture["action_prompt"] = serde_json::to_value(field.action_prompt().map(|prompt| {
+            serde_json::json!({
+                "id":prompt.action as u8,"opacity":prompt.opacity,"text_opacity":prompt.text_opacity
+            })
+        }))?;
+        capture["save_prompt"] = serde_json::to_value(field.action_prompt()
+            .filter(|prompt|prompt.action==resonance_game::field::FieldAction::Save)
+            .map(|prompt|serde_json::json!({"opacity":prompt.opacity,"text_opacity":prompt.text_opacity})))?;
+        capture["skit_prompt"] = serde_json::to_value(field.skit_prompt())?;
+        capture["shop"] = field
+            .shop
+            .as_ref()
+            .map(|shop| {
+                shop_observation(
+                    shop,
+                    field
+                        .events
+                        .world
+                        .party
+                        .as_ref()
+                        .context("observed shop has no party")?,
+                )
+            })
+            .transpose()?
+            .unwrap_or(serde_json::Value::Null);
+        capture["party"] = serde_json::to_value(field.events.world.party.as_ref().map(|party|serde_json::json!({
+            "formation":party.formation,"field_leader":party.field_leader,"leader_locked":party.leader_locked
+        })))?;
+        capture["menu"] = field
+            .menu
+            .as_ref()
+            .map(|menu| menu_observation(world, menu))
+            .transpose()?
+            .unwrap_or(serde_json::Value::Null);
     }
     Ok(capture)
 }
@@ -1628,7 +1836,7 @@ pub(super) fn wait_ready(app: &mut App, timed_out: &mut bool) -> Result<()> {
         let field_tick = (phase == scene::Phase::Field)
             .then(|| app.world().get_resource::<new_game::Session>())
             .flatten()
-            .map(|s| (s.field().map_id, s.field().events.tick()));
+            .map(|s| (s.field().field.clone(), s.field().events.tick()));
         let timeout = if app.world().contains_resource::<crate::battle::Owner>() {
             120
         } else {
@@ -1664,7 +1872,7 @@ pub(super) fn wait_ready(app: &mut App, timed_out: &mut bool) -> Result<()> {
         if let Some((map, tick)) = field_tick
             && let Some(session) = world.get_resource::<new_game::Session>()
             && session.is_field()
-            && session.map_id() == map
+            && session.field_key() == Some(&map)
             && session.field().events.tick() != tick
         {
             diagnostics.report(
@@ -1885,9 +2093,10 @@ mod tests {
 
     #[test]
     fn checkpoint_comparison_at_publication_preserves_all_state_except_setup_tick() {
-        use resonance_events::{SavedProgress, camera::CameraSettings, party::Party};
+        use resonance_events::{SavedProgress, camera::CameraSettings};
         let expected = FieldCheckpoint {
-            map_id: 332,
+            field: resonance_content::field::document::Key::new("fields/test/checkpoint").unwrap(),
+            new_game_plus: false,
             position: [0.; 3],
             heading: 0.,
             played_ticks: 100,
@@ -1906,6 +2115,7 @@ mod tests {
                 fog: None,
             }),
             progress: SavedProgress {
+                legacy_assets: vec![],
                 script_globals: vec![0; 256],
                 script_state: Default::default(),
                 event_flags: Default::default(),
@@ -1913,18 +2123,7 @@ mod tests {
                 random_state: 1,
                 gameplay_random: Default::default(),
                 tick: 100,
-                party: serde_json::from_value::<Party>(serde_json::json!({
-                    "battles": resonance_events::party::BattleStatistics::default(),
-                    "members": [],
-                    "formation": [],
-                    "items": {},
-                    "found_items": [],
-                    "recent_items": [],
-                    "gald": 0,
-                    "spent_gald": 0,
-                    "settings": resonance_events::party::Settings::default(),
-                }))
-                .unwrap(),
+                party: replay_party_source::fixture().2,
             },
         };
         let mut advanced = expected.clone();
@@ -1985,7 +2184,7 @@ mod tests {
     fn scenario_has_one_ordered_input_and_capture_language() {
         let mut replay: CheckpointReplay = serde_json::from_value(serde_json::json!({
             "version":2,"steps":[
-                {"do":"wait","until":{"kind":"field","map_id":332,"free_control":true},"max_updates":120},
+                {"do":"wait","until":{"kind":"field","field":"fields/test/checkpoint","free_control":true},"max_updates":120},
                 {"do":"hold","keys":["menu"],"updates":1},
                 {"do":"wait","until":{"kind":"menu","page":"main"},"max_updates":60},
                 {"do":"wait","until":{"kind":"menu_settled","page":"main"},"max_updates":60},
