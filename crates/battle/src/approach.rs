@@ -408,8 +408,15 @@ impl Battle {
             self.cancel_approach(index);
             return Ok(finishing_stride);
         }
-        if self.actors[index].side == crate::Side::Party
-            && self.actors[index].control == crate::Control::Auto
+        let owner = &self.actors[index];
+        // Semi-Auto reselects normals during the run, after the outgoing
+        // locomotion visit and before the attack is selected for startup.
+        let running_semi = owner.control == crate::Control::SemiAuto
+            && !approach.entry_pending
+            && !matches!(approach.origin, Origin::Jump)
+            && owner.movement.locomotion == crate::Locomotion::Run;
+        if owner.side == crate::Side::Party
+            && (owner.control == crate::Control::Auto || running_semi)
             && self.approach_normal(actor).is_some()
         {
             self.advance_ai_approach(actor)?;
@@ -554,11 +561,21 @@ impl Battle {
                 // A pursuit finishes its stride before selecting the attack. Direct
                 // input selects first, then finishes the outgoing locomotion visit.
                 if !entry_pending {
-                    let owner = &mut self.actors[index];
-                    owner.movement.integrate(&mut owner.position);
-                    if approach.parameters.minimum > 0. {
-                        // The last stride can be a retreat. Aim the selected attack at its target.
+                    if running_semi && self.approach_normal(actor).is_some() {
+                        // Finish turning on the last running stride. Selecting the
+                        // normal then turns once more toward the opponent.
+                        self.move_approach(actor, approach, gap)?;
+                        let owner = &mut self.actors[index];
                         owner.movement.direction = direction;
+                        let step = 180. / f32::from(approach.parameters.turn_ticks);
+                        crate::control::face_ground(owner, direction, step, false);
+                    } else {
+                        let owner = &mut self.actors[index];
+                        owner.movement.integrate(&mut owner.position);
+                        if approach.parameters.minimum > 0. {
+                            // A final retreating stride still aims the selected attack at its target.
+                            owner.movement.direction = direction;
+                        }
                     }
                 }
                 // Equipment and conditions can change while the fighter runs into range.
@@ -700,7 +717,7 @@ impl Battle {
                 owner.movement.direction = direction;
                 let step = 180. / f32::from(approach.parameters.turn_ticks);
                 if selected_normal {
-                    crate::control::face_ground(owner, direction, step, false)
+                    crate::control::face_selected_normal(owner, direction, step)
                 } else {
                     crate::control::face(owner, direction, step)
                 }
