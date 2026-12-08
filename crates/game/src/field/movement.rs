@@ -4,6 +4,133 @@ use resonance_events::{ACTOR_CONTACT_HEIGHT, Actor, ActorContact, GameWorld};
 
 pub(super) const SLIDING_SPEED: f32 = 8.;
 
+pub(super) fn obstacles(world: &GameWorld) -> Vec<(i32, [f32; 3], f32)> {
+    world
+        .actors
+        .iter()
+        .filter(|(_, actor)| {
+            actor.visible && actor.collidable && actor.contact == ActorContact::Cylinder
+        })
+        .map(|(&id, actor)| (id, actor.position, actor.radius))
+        .collect()
+}
+
+fn grounded_step(actor: &Actor) -> bool {
+    actor.grounded
+        && actor.attachment.is_none()
+        && !actor.interaction_anchor
+        && !actor.anchored_to_player()
+}
+
+fn clips_bodies(actor: &Actor, controlled: bool, event_paused: bool) -> bool {
+    !controlled
+        && actor.enemy.is_none()
+        && !event_paused
+        && actor.collidable
+        && actor.contact == ActorContact::Cylinder
+}
+
+pub(super) fn resolve_script_motion(
+    walkmesh: &WalkMesh,
+    fall: &mut super::navigation::PlayerFall,
+    world: &mut GameWorld,
+    id: i32,
+    previous: [f32; 3],
+) {
+    let actor = &world.actors[&id];
+    let grounded = grounded_step(actor);
+    let carries = actor
+        .model_collision
+        .as_ref()
+        .is_some_and(|mesh| !mesh.floors.is_empty());
+    if !grounded && !carries {
+        return;
+    }
+    // Snapshot the support under a rider before applying the platform's step.
+    let moving = world.actors.get_mut(&id).unwrap();
+    let target = std::mem::replace(&mut moving.position, previous);
+    let mesh = walkmesh.with_actors(world.actors.values());
+    world.actors.get_mut(&id).unwrap().position = target;
+    if grounded {
+        let bodies = if clips_bodies(
+            &world.actors[&id],
+            id == world.controlled_actor,
+            world.mapped_input_disabled,
+        ) {
+            obstacles(world)
+        } else {
+            Vec::new()
+        };
+        resolve_motion(&mesh, fall, world, id, previous, bodies.into_iter());
+    }
+    if carries {
+        mesh.carry_riders(world);
+    }
+}
+
+pub(super) fn resolve_motion(
+    walkmesh: &WalkMesh,
+    player_fall: &mut super::navigation::PlayerFall,
+    world: &mut GameWorld,
+    id: i32,
+    previous: [f32; 3],
+    obstacles: impl Iterator<Item = (i32, [f32; 3], f32)>,
+) {
+    let controlled_actor = world.controlled_actor;
+    let scripted_control = !world.input_enabled;
+    let event_paused = world.mapped_input_disabled;
+    let grabbing = world.grabbed_block.is_some();
+    let actor = world.actors.get_mut(&id).unwrap();
+    if grounded_step(actor) {
+        // Enemy symbols follow navigable surfaces and model barriers. Only
+        // ordinary actors clip their steps against character cylinders.
+        if clips_bodies(actor, id == controlled_actor, event_paused) {
+            for (other, position, radius) in obstacles {
+                if other == id || (actor.position[2] - position[2]).abs() > ACTOR_CONTACT_HEIGHT {
+                    continue;
+                }
+                let mut candidate = previous;
+                for axis in 0..2 {
+                    let start = candidate;
+                    candidate[axis] = actor.position[axis];
+                    if body_blocks_step(start, candidate, position, actor.radius + radius) {
+                        actor.position[axis] = previous[axis];
+                        candidate[axis] = previous[axis];
+                    }
+                }
+            }
+        }
+        let position =
+            if id == controlled_actor && !grabbing && (!scripted_control || actor.motion.is_none())
+            {
+                walkmesh
+                    .resolve_player(previous, actor.position, player_fall, event_paused)
+                    .or_else(|| {
+                        (!scripted_control && !event_paused)
+                            .then(|| walkmesh.landing_near(actor.position, actor.radius))
+                            .flatten()
+                    })
+            } else if actor.enemy.is_some() {
+                walkmesh.resolve_enemy(actor.position, actor.instance)
+            } else {
+                walkmesh.resolve_actor_motion(actor.position)
+            };
+        if let Some(autonomy) = &mut actor.autonomy {
+            autonomy.resolve_floor(position.is_some());
+        }
+        actor.position = position.unwrap_or_else(|| {
+            if id == controlled_actor && (scripted_control || event_paused) {
+                // Authored approaches can leave the floor at a doorway.
+                // Keep their horizontal motion and hold the last height.
+                [actor.position[0], actor.position[1], previous[2]]
+            } else {
+                actor.motion = None;
+                previous
+            }
+        });
+    }
+}
+
 /// Allow a scripted NPC to separate from an overlapping body.
 pub(super) fn body_blocks_step(
     start: [f32; 3],

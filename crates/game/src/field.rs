@@ -340,6 +340,7 @@ impl FieldSession {
             );
         }
         let services = entry.services.clone();
+        let walkmesh = navigation::WalkMesh::new(&assets.ground)?;
         let mut session = Self {
             allow_incomplete_scripts: entry.allow_incomplete_scripts,
             entered_control: false,
@@ -352,7 +353,7 @@ impl FieldSession {
             play_time: entry.play_time,
             effect_clock: crate::clock::PresentationClock::new(entry.persistent.tick),
             map_id: assets.map_id,
-            events: start_with_entry(program, messages, assets, entry)?,
+            events: start_with_entry(program, messages, assets, entry, &walkmesh)?,
             authored_entry: None,
             menu: None,
             shop: None,
@@ -371,7 +372,7 @@ impl FieldSession {
             action_hints: Default::default(),
             voice_feedback: false,
             talking: Default::default(),
-            walkmesh: navigation::WalkMesh::new(&assets.ground)?,
+            walkmesh,
             player_fall: Default::default(),
             player_movement: Default::default(),
             light_regions: (!assets.regions.is_empty())
@@ -709,17 +710,8 @@ impl FieldSession {
             .then(|| self.interaction_target())
             .flatten();
         let walkmesh = self.walkmesh.with_actors(self.events.world.actors.values());
-        let controlled_actor = self.events.world.controlled_actor;
-        let obstacles: Vec<_> = self
-            .events
-            .world
-            .actors
-            .iter()
-            .filter(|(_, a)| {
-                a.visible && a.collidable && a.contact == resonance_events::ActorContact::Cylinder
-            })
-            .map(|(&id, a)| (id, a.position, a.radius))
-            .collect();
+        let obstacles = movement::obstacles(&self.events.world);
+        let base_walkmesh = &self.walkmesh;
         let conversation_facing = &mut self.conversation_facing;
         let mut action = None;
         let attempted_contact = std::cell::Cell::new(None);
@@ -728,7 +720,7 @@ impl FieldSession {
         let player_fall = &mut self.player_fall;
         let player_movement = &mut self.player_movement;
         let regions = self.light_regions.as_ref();
-        self.events.step_with_motion(
+        self.events.step_with_world_motion(
             self.effect_clock.tick(),
             |events| {
                 let mut player_destination = None;
@@ -803,14 +795,14 @@ impl FieldSession {
                         // Facing and locomotion follow input, even when a wall blocks
                         // part of the step. Apply collision after advancing that intent;
                         // a short wall slide is not a completed scripted move.
-                        actor.motion = if !sliding && delta != [0.; 2] {
+                        actor.set_input_motion(if !sliding && delta != [0.; 2] {
                             Some(resonance_events::ActorMotion {
                                 target: [start[0] + delta[0], start[1] + delta[1], start[2]],
                                 speed: pace,
                             })
                         } else {
                             None
-                        };
+                        });
                         if !sliding && delta != [0.; 2] {
                             events.step_field_movement()?;
                         }
@@ -835,94 +827,38 @@ impl FieldSession {
                         }
                     }
                 }
-                Ok((
-                    player_destination,
-                    !events.world.input_enabled,
-                    events.world.mapped_input_disabled,
-                    events.world.grabbed_block.is_some(),
-                ))
+                Ok(player_destination)
             },
             |_, point| walkmesh.enemy_floor_ahead(point),
-            |(player_destination, scripted_control, event_paused, grabbing),
-             id,
-             actor,
-             previous| {
-                let (scripted_control, event_paused) = (*scripted_control, *event_paused);
-                if let Some((player, target, heading)) = *player_destination
-                    && id == player
-                {
-                    actor.position = target;
-                    if let Some(heading) = heading {
-                        actor.target_heading = heading;
-                    }
-                }
-                if actor.grounded
-                    && actor.attachment.is_none()
-                    && !actor.interaction_anchor
-                    && !actor.anchored_to_player()
-                {
-                    // Enemy symbols follow navigable surfaces and model barriers. Only
-                    // ordinary actors clip their steps against character cylinders.
-                    if id != controlled_actor
-                        && actor.enemy.is_none()
-                        && !event_paused
-                        && actor.collidable
-                        && actor.contact == resonance_events::ActorContact::Cylinder
+            |player_destination, world, id, previous, scripted| {
+                if scripted {
+                    movement::resolve_script_motion(
+                        base_walkmesh,
+                        player_fall,
+                        world,
+                        id,
+                        previous,
+                    );
+                } else {
+                    if let Some((player, target, heading)) = *player_destination
+                        && id == player
                     {
-                        for &(other, position, radius) in &obstacles {
-                            let position = resolved.get(&other).copied().unwrap_or(position);
-                            if other == id
-                                || (actor.position[2] - position[2]).abs() > ACTOR_CONTACT_HEIGHT
-                            {
-                                continue;
-                            }
-                            let mut candidate = previous;
-                            for axis in 0..2 {
-                                let start = candidate;
-                                candidate[axis] = actor.position[axis];
-                                if movement::body_blocks_step(
-                                    start,
-                                    candidate,
-                                    position,
-                                    actor.radius + radius,
-                                ) {
-                                    actor.position[axis] = previous[axis];
-                                    candidate[axis] = previous[axis];
-                                }
-                            }
+                        let actor = world.actors.get_mut(&id).unwrap();
+                        actor.position = target;
+                        if let Some(heading) = heading {
+                            actor.target_heading = heading;
                         }
                     }
-                    let position = if id == controlled_actor
-                        && !*grabbing
-                        && (!scripted_control || actor.motion.is_none())
-                    {
-                        walkmesh
-                            .resolve_player(previous, actor.position, player_fall, event_paused)
-                            .or_else(|| {
-                                (!scripted_control && !event_paused)
-                                    .then(|| walkmesh.landing_near(actor.position, actor.radius))
-                                    .flatten()
-                            })
-                    } else if actor.enemy.is_some() {
-                        walkmesh.resolve_enemy(actor.position, actor.instance)
-                    } else {
-                        walkmesh.resolve_actor_motion(actor.position)
-                    };
-                    if let Some(autonomy) = &mut actor.autonomy {
-                        autonomy.resolve_floor(position.is_some());
-                    }
-                    actor.position = position.unwrap_or_else(|| {
-                        if id == controlled_actor && (scripted_control || event_paused) {
-                            // Authored approaches can leave the floor at a doorway.
-                            // Keep their horizontal motion and hold the last height.
-                            [actor.position[0], actor.position[1], previous[2]]
-                        } else {
-                            actor.motion = None;
-                            previous
-                        }
+                    let bodies = obstacles.iter().map(|&(other, position, radius)| {
+                        (
+                            other,
+                            resolved.get(&other).copied().unwrap_or(position),
+                            radius,
+                        )
                     });
+                    movement::resolve_motion(&walkmesh, player_fall, world, id, previous, bodies);
                 }
-                resolved.insert(id, actor.position);
+                resolved.insert(id, world.actors[&id].position);
             },
             |events| {
                 // Check support before carrying riders beyond the old platform geometry.
@@ -1459,6 +1395,7 @@ pub fn start(
         messages,
         assets,
         FieldEntry::default(),
+        &navigation::WalkMesh::new(&assets.ground)?,
     )
 }
 
@@ -1610,6 +1547,7 @@ fn start_with_entry(
     messages: Vec<symphonia_script::message::Message>,
     assets: &FieldAssets,
     mut entry: FieldEntry,
+    walkmesh: &navigation::WalkMesh,
 ) -> Result<EventRuntime> {
     assets.validate()?;
     if let (Some(data), Some(menu)) = (&mut entry.data, &entry.menu_data) {
@@ -1723,12 +1661,16 @@ fn start_with_entry(
             .unwrap()
             .snap_follow_view(&world.actors);
     }
-    EventRuntime::with_state_policy(
+    let mut fall = Default::default();
+    EventRuntime::with_state_motion(
         program.0.clone(),
         Arc::new(resources),
         world,
         memory,
         entry.allow_incomplete_scripts,
+        |world, id, previous| {
+            movement::resolve_script_motion(walkmesh, &mut fall, world, id, previous)
+        },
     )
 }
 
@@ -2990,7 +2932,15 @@ mod tests {
     #[test]
     fn moving_platform_carries_player_and_blocks_until_they_leave_its_surface() {
         use resonance_content::field::{CollisionGroup, ModelCollision};
-        let mut session = empty_session();
+        let mut code = vec![4, 0, 0, 0];
+        native(&mut code, NativeCall::YieldCommand, &[0, 1]);
+        native(
+            &mut code,
+            NativeCall::ConfigureActorAnimation,
+            &[500, 0, 0, 0, 0],
+        );
+        code.push(0x20ff);
+        let mut session = session(runtime(code, ResourceLibrary::default()));
         session.events.world.controlled_actor = 1;
         session.events.world.input_enabled = true;
         let mut block = Actor::new(SCENERY_RESOURCE_BASE + 1, [-10., -15., 100.]);
@@ -3419,14 +3369,25 @@ mod tests {
 
     #[test]
     fn solid_actor_contact_dispatches_when_collision_prevents_penetration() {
-        let mut code = vec![10, 0, 0, 1, 0, 0, 0xffff, 0xfffe, 0, 1, 0x20ff];
+        let mut code = vec![10, 0, 0, 1, 0, 0, 0xffff, 0xfffe, 0, 0];
+        // The ambient script releases the player's animation on the same tick as input.
+        native(&mut code, NativeCall::YieldCommand, &[0, 1]);
+        native(
+            &mut code,
+            NativeCall::ConfigureActorAnimation,
+            &[1, 0, 0, 0, 0],
+        );
+        native(&mut code, NativeCall::SetEventBit, &[78]);
+        code.push(0x20ff);
+        code[9] = (code.len() - 10) as u16;
         native(&mut code, NativeCall::SetEventBit, &[77]);
         code.push(0x20ff);
         // At x=240 the floor ends before the player can approach the callback actor.
-        for (resource, x, reachable) in [
-            (2, 0., true),
-            (SCENERY_RESOURCE_BASE + 0x100, 0., true),
-            (2, 240., false),
+        for (resource, x, contact, triggered) in [
+            (2, 0., true, true),
+            (2, 0., false, false),
+            (SCENERY_RESOURCE_BASE + 0x100, 0., true, true),
+            (2, 240., true, false),
         ] {
             let mut session = session(runtime(code.clone(), ResourceLibrary::default()));
             session.walkmesh =
@@ -3444,7 +3405,7 @@ mod tests {
             world.insert_actor(1, player);
             let mut obstacle = Actor::new(resource, [x + 52., 0., 0.]);
             obstacle.radius = 25.;
-            obstacle.contact_event = true;
+            obstacle.contact_event = contact;
             world.insert_actor(42, obstacle);
             session
                 .step(FieldInput {
@@ -3453,7 +3414,10 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(session.events.world.actors[&1].position, [x, 0., 0.]);
-            assert_eq!(session.events.world.event_flags.contains(&77), reachable);
+            assert_eq!(session.events.world.event_flags.contains(&77), triggered);
+            if !contact {
+                assert!(session.events.world.event_flags.contains(&78));
+            }
         }
     }
 
