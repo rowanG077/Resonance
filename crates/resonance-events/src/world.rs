@@ -179,6 +179,7 @@ pub struct Actor {
     /// Equipment-placeholder identity, retained when a scene throws or hands it off.
     pub field_weapon: Option<FieldWeapon>,
     pub motion: Option<ActorMotion>,
+    pub(crate) input_motion: bool,
     /// Native movement rate remains readable after a scripted destination ends.
     pub(crate) movement_speed: f32,
     pub autonomy: Option<crate::Autonomy>,
@@ -575,6 +576,7 @@ impl Actor {
             attachment: None,
             field_weapon: None,
             motion: None,
+            input_motion: false,
             movement_speed: 0.,
             autonomy: None,
             scripted_animation: false,
@@ -589,6 +591,14 @@ impl Actor {
         // Relative placements in the same script update use the displayed pose.
         self.rendered_heading = Some(self.model_heading());
         self.face(heading);
+    }
+    pub fn set_input_motion(&mut self, motion: Option<ActorMotion>) {
+        self.input_motion = motion.is_some();
+        self.motion = motion;
+    }
+    pub(crate) fn set_script_motion(&mut self, motion: ActorMotion) {
+        self.input_motion = false;
+        self.motion = Some(motion);
     }
     pub fn movement_speed(&self) -> f32 {
         self.motion.as_ref().map_or_else(
