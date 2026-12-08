@@ -21,6 +21,7 @@ fn terminal_checkpoint(retry: bool, recovery: u16) -> Result<(Battle, crate::Act
     *attack = crate::PreparedAttack::new(2);
     attack.chain_at = Some(if retry { 1 } else { 2 });
     attack.chain_retry_at = retry.then_some(2);
+    attack.combo_input_until = Some(0);
     attack.recovery = recovery;
     prepared.actors[2].equipment.max_tp = 100;
     prepared.actors[2].equipment.normal_combo_limit = 1;
@@ -214,7 +215,7 @@ fn late_explicit_commands_preserve_combo_eligibility_checks() -> Result<()> {
         assert!(battle.queue_technique_target(owner, action, ActorId(3))?);
         match restriction {
             "early" => sequence.age = 1,
-            "expired" => sequence.age = sequence.combo.unwrap().buffer_until + 1,
+            "expired" => sequence.age = sequence.combo.unwrap().ends_at + 1,
             "contact" => battle.runtime[2].combo.confirmed_contact = false,
             "tp" => battle.actors[2].tp = 0,
             "curse" => {

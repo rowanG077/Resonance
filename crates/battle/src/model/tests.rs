@@ -2090,6 +2090,7 @@ fn melee_uses_this_updates_pose_and_drawing_does_not_advance_it_twice() -> Resul
             contact_recovery: None,
             chain_at: None,
             chain_retry_at: None,
+            combo_input_until: None,
             recovery_pose: None,
             end_at: 4,
             recovery: 1,

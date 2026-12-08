@@ -65,17 +65,20 @@ impl Sequence {
     }
     pub(crate) fn player_combo_window(&self) -> Option<crate::control::ComboWindow> {
         self.combo.filter(|window| {
-            self.age <= window.buffer_until
+            self.age <= window.ends_at
                 && (self.running() || self.normal == Some(crate::control::NormalState::Landing))
         })
+    }
+
+    pub(crate) fn accepts_combo_input(&self) -> bool {
+        self.player_combo_window()
+            .is_some_and(|window| self.age <= window.player_input_until)
     }
 
     /// The landed normal still owns the attack phase through its final chain visit.
     pub(crate) fn in_normal_landing_window(&self) -> bool {
         self.normal == Some(crate::control::NormalState::Landing)
-            && self
-                .combo
-                .is_some_and(|window| self.age <= window.buffer_until)
+            && self.combo.is_some_and(|window| self.age <= window.ends_at)
     }
 
     pub fn new(
@@ -101,7 +104,10 @@ impl Sequence {
                     attack.chain_at.map(|at| crate::control::ComboWindow {
                         opens_at: u32::from(at),
                         retry_at: attack.chain_retry_at.map(u32::from),
-                        buffer_until: u32::from(attack.end_at),
+                        ends_at: u32::from(attack.end_at),
+                        player_input_until: u32::from(
+                            attack.combo_input_until.unwrap_or(attack.end_at),
+                        ),
                     })
                 }
                 _ => None,

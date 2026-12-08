@@ -201,7 +201,8 @@ pub struct NormalContinuation {
 pub(crate) struct ComboWindow {
     pub opens_at: u32,
     pub retry_at: Option<u32>,
-    pub buffer_until: u32,
+    pub ends_at: u32,
+    pub player_input_until: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1201,7 +1202,7 @@ impl Battle {
         ) {
             return;
         }
-        if sequence.player_combo_window().is_none() {
+        if !sequence.accepts_combo_input() {
             return;
         }
         let Some(control) = self.runtime[index].control.as_ref() else {
@@ -1408,7 +1409,7 @@ impl Battle {
             || self
                 .combo_technique(actor)
                 .is_some_and(|row| row.capabilities.chains_without_contact);
-        if !contact || sequence.age > window.buffer_until {
+        if !contact || sequence.age > window.ends_at {
             return Ok(false);
         }
         self.advance_ai_combo(actor, sequence.normal)
@@ -1626,12 +1627,14 @@ impl Battle {
     }
 
     pub(crate) fn finish_normal_landing(&mut self, sequence: &mut crate::action::Sequence) {
-        let could_sample_before_landing = sequence.player_combo_window().is_some();
+        let could_sample_before_landing = sequence.accepts_combo_input();
         sequence.normal = Some(NormalState::Landing);
+        let ends_at = sequence.age + NORMAL_LANDING_TICKS;
         sequence.combo = Some(ComboWindow {
             opens_at: sequence.age,
             retry_at: None,
-            buffer_until: sequence.age + NORMAL_LANDING_TICKS,
+            ends_at,
+            player_input_until: ends_at,
         });
         // Movement crosses the floor after the attack's input visit. Capture that
         // update's shortcut if the airborne window could not sample it.

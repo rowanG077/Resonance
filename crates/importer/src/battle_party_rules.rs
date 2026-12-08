@@ -425,6 +425,10 @@ mod tests {
                 .collect(),
         )?;
         assert_eq!(table.normal_attacks[1][2].chain_retry_at, Some(71));
+        assert_eq!(table.normal_attacks[1][0].combo_input_until, None);
+        assert_eq!(table.normal_attacks[2][0].combo_input_until, Some(29));
+        assert_eq!(table.normal_attacks[4][0].combo_input_until, Some(33));
+        assert_eq!(table.normal_attacks[8][0].combo_input_until, Some(48));
         assert_eq!(table.normal_attacks[4][4].chain_retry_at, Some(43));
         for (index, clip, rate) in [(0, 34, 0.4), (2, 91, 0.45), (3, 91, 0.45), (4, 35, 0.4)] {
             assert_eq!(
