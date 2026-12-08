@@ -1,63 +1,46 @@
 # Ghost Wolf modding example
 
-Ghost Wolf is an ordinary additive arte mod for Lloyd. Its animation source is
-`source/ghost-wolf.blend`; the exported GLB stores authored motion relative to
-locally imported poses. Blender is needed to edit/export the animation. Building
-the mod resolves that reference pose against your existing cooked library; it
-does not need the discs or a fresh base-game import.
-
-Full imports install Ghost Wolf automatically in `local/mods/000100-ghost-wolf`.
-
-After editing its authored sources, rebuild the mod into the generated directory:
+Ghost Wolf is an additive arte for Lloyd. Full imports install it automatically
+when the destination is missing or empty. Move an existing copy outside the mods
+directory before importing to get the latest bundled files.
+To try edits in this source directory without loading the installed copy, run
 
 ```sh
-cargo run --release -p resonance-import-cli -- prepare-arte-mod \
-  --source mods/ghost-wolf --assets local/all-assets \
-  --output local/mods/000100-ghost-wolf
-cargo run --release -p resonance -- --assets local/all-assets
+cargo run --release -p resonance -- --assets local/all-assets --no-default-mods --mod mods/ghost-wolf
 ```
 
-The numbered directory is discovered automatically. To use another output path,
-pass it with `--mod PATH`. Disabling the mod leaves the base library unchanged.
-After another Blender export or a recipe edit, rerun `prepare-arte-mod` and restart.
-The output directory is generated; keep custom source edits in this project or a
-separate higher-priority mod.
+Edit the files and restart to prepare a new snapshot. Disabling the mod leaves
+the base library unchanged. No asset preparation command, numeric registration
+or reserved motion slot is needed.
 
 Lloyd learns Ghost Wolf at **level 6**. It is not part of his starting techniques.
-An existing save with Lloyd already at level 6 or higher acquires it on his next
-level-up, or through ordinary base-arte learning when starting a grounded normal
-attack. The combat learning check also requires level 6 and works at maximum
-level. Open **Artes** to assign its combo; it is also available through the
-battle Artes command and Unison loadout.
-
-`example.json` is the offline arte build recipe. The build writes only the ID
-registration, this arte's rules/text, and its learning registration as granular
-source files. It writes no `collection.json` markers for those shared
-catalogues; the base library owns them. Another mod can add a different arte or
-translate this one's `text.json` without copying any global catalogue. The importer
-bundles these authored files and prepares them as a separate mod after cooking.
+An existing save at level 6 or higher acquires it through ordinary level-up or
+base-arte learning. Assign it in **Artes**; it is also available through the battle
+Artes command and Unison loadout.
 
 ## Files to edit
 
 | File | Purpose |
 | --- | --- |
-| `source/ghost-wolf.blend` | Authored animation adjustments, editing controls and studio, with links to the local character, rig and reference pose. |
-| `example.json` | Catalogue ID/name, owning character, local motion references, initial learning, and the single technique entry: text, TP, family, range and learning rules. |
-| `battle/artes/ghost-wolf/action.json` | Motion binding, gameplay timing, movement, contacts, sounds, effects and Unison placement. |
-| `battle/artes/ghost-wolf/ghost-wolf.glb` | Exported motion deltas on named identity nodes; no native skeleton, bind matrices or idle pose. |
-| `battle/artes/ghost-wolf/effects.json` | Blue-white launch streaks, passing crescents, vapor, impact flashes and shards. |
+| `battle/artes/ghost-wolf/arte.jsonc` | Name, description, TP cost, family, range and learning rules. The directory is the arte's key. |
+| `battle/artes/ghost-wolf/action.jsonc` | Named motion and its reference pose, gameplay timing, movement, contacts and full sound/effect keys. |
+| `battle/artes/ghost-wolf/ghost-wolf.glb` | Exported motion deltas on named identity nodes. |
+| `battle/effects/ghost-wolf/*/effect.jsonc` | Independent launch, vapor, impact, release and finisher effects, each with one root program. |
+| `characters/lloyd/learning.patch.sym` | Adds this arte to Lloyd's existing learning entries without replacing them. |
+| `battle/unison.patch.sym` | Adds this arte's keyed placement and matching identity. |
+| `source/ghost-wolf.blend` | Editable animation controls, with local links to the character and reference pose. |
 
-The effect document references the existing cooked texture
-`battle/effects/common/textures/atlas-0-0-palette-0.ktx2`. Ordinary
-importing creates it from the user's game discs. The example does not
-bundle this game texture or copy it into its own asset directory.
+The patches use generated `assets::Learning::Learnable` and
+`assets::Unison::Placement` constructors from the actual Rust definitions.
+`order` sorts learning entries; it does not allocate an arte ID. Both patches
+preserve other mods' earlier contributions.
 
-The mod adds catalogue ID **260**, named `ghost-wolf-lloyd`, to the native
-catalogue and Lloyd's learning list. `initially_known` controls whether new
-parties start with it. The example supplies no full catalogue or character
-replacement. All costumes bind the same animation through native joint names.
-There is no Ghost Wolf-specific runtime dispatch: the game reads its authored
-action through the ordinary asset system.
+The effects reference the imported texture
+`battle/effects/common/textures/atlas-0-0-palette-0.ktx2`; this mod does not bundle
+it. Audio refers directly to the publisher's named owners:
+`audio/sounds/speech/battle/lloyd/voice-0104` and
+`audio/sounds/effects/cue-0060`. These are full resource keys, independent of
+runtime handles and original selector bindings.
 
 ## Animation source
 
@@ -71,7 +54,7 @@ nix develop .#art --command blender mods/ghost-wolf/source/ghost-wolf.blend \
   --python-expr "import bpy; bpy.context.preferences.filepaths.file_preview_type = 'NONE'"
 ```
 
-The helper reads `local/all-assets` and writes
+The helper selects the declared body mesh and idle pose from `local/all-assets` and writes
 `local/ghost-wolf-preview/preview.blend`. It prepares the linked dependencies;
 it does not invent or alter the authored performance. Keep this library linked
 when saving the source. Never pack or make the game meshes, textures, rigs or
@@ -86,6 +69,12 @@ transferred to an editable Blender rig; further animation changes belong in this
 `.blend`. Blender constraints and ordinary keyframes drive the animation over a
 linked reference pose. The exported GLB stores only reference-relative changes:
 translation and scale differences, and rotations relative to that pose.
+The motion's explicit `reference` in `action.jsonc` selects the local idle GLB
+and frame zero. Encounter preparation captures that file and restores its pose
+against the selected model's skeleton before installing the clip. Translation
+and scale offsets add to the reference, including a reference scale of zero;
+rotations compose with it. Ordinary motion entries without `reference` use
+absolute GLB channels. No numeric slot or preparation command selects this mode.
 
 1. Select **01 — Ghost Wolf controls** and use **Pose Mode**. The active action
    is **Ghost Wolf · pose adjustments**, a clean additive layer for further edits.
@@ -116,7 +105,7 @@ translation and scale differences, and rotations relative to that pose.
    and pose, and writes `battle/artes/ghost-wolf/ghost-wolf.glb`. The intermediate
    absolute animation stays under ignored `local/`; exporting the native rig
    directly into the repository would reintroduce game data.
-5. Rebuild the generated mod with `prepare-arte-mod` and restart the game.
+5. Restart the game to capture the edited motion and resource documents.
 
 The detailed accepted performance remains on the NLA track
 **BASE · authored performance (Tab to edit)**, above the linked
@@ -135,7 +124,7 @@ change the clip's duration, update the gameplay timeline too. The export helper
 samples the constrained rig, retaining the editing controls in the `.blend`.
 
 The preview's travel and half-turn illustrate the gameplay action at a nominal
-target distance. Actual traversal and facing come from `action.json`, so keep
+target distance. Actual traversal and facing come from `action.jsonc`, so keep
 changes to body timing coordinated with that timeline. Do not add the studio's
 travel to the exported motion: the game already applies it.
 
@@ -155,8 +144,7 @@ full pass behind the target. Farther away, he performs a short lunge that can
 miss rather than crossing the arena. The distance changes continuously at the
 limit, without a range threshold that abruptly cancels the dash. The 200-unit
 budget preserves the verified 40–120-unit entries plus their 70-unit clearance,
-with ten units of margin; it is an authored mod choice. Older generated Ghost
-Wolf action documents also receive this bounded default when loaded. The pass
+with ten units of margin; it is an authored mod choice. The pass
 is shorter from a close entry and remains limited by the arena boundary. Both
 cuts are checked at starting distances from 40 to 120 units. Lloyd retains the
 completed half-turn even when he cannot get behind the target; a follow-up arte may therefore face away from
@@ -172,31 +160,24 @@ Ability Plus equipped, three forward normal attacks can lead into Ghost Wolf,
 Lightning Tiger, and Sword Rain: Alpha. A miss still completes the movement and
 recovery; interruption stops the pass and clears its collision override.
 
-The voice event uses Lloyd's native “Take this!” line from the imported speech
-library, stream 104. Native sword ribbons follow the blades. The effect bank
+The voice event uses Lloyd's imported “Take this!” recording by its full named
+sound key. Native sword ribbons follow the blades. The effect bank
 adds blue-white arte light and a stronger second impact while the animation
 continues through contact. The design adapts Yuri's Ghost Wolf from Vesperia to
 Lloyd's twin blades; it does not need Vesperia assets at runtime.
 
 ## Verification
 
-After importing the base assets and building the mod above (or setting
-`RESONANCE_TEST_MOD_ASSETS` to your generated mod directory):
+The existing content regression admits this directory through the real typed
+Library, applies both patches, captures the selected action/effect closure and
+checks the animation:
 
 ```sh
-cargo test --offline -p resonance-content ghost_wolf_assets
-cargo test --offline -p resonance-importer modding_examples
-cargo test --offline -p resonance-game --features test-support \
-  ghost_wolf_ -- --ignored --nocapture
+cargo test --offline -p resonance-content ghost_wolf_assets_are_editable_with_imported_artwork
 ```
 
-The content check validates the action's animation/effect dependencies and checks
-that playback finishes with its gameplay timeline. Importer checks cover reference-pose resolution, catalogue collisions, and a
-build against a small synthetic library: the generated files, composition with
-the base, and the output-directory guards. The gameplay checks use
-`local/all-assets` by default, or the absolute path in `RESONANCE_TEST_ASSETS`.
-They exercise hits, misses, interruption, TP, voice, facing through recovery,
-both arena edges, distant targets at 500 and 2000 units, and the 17-hit Ability
-Plus chain at several close distances. Core traversal tests also cover mirrored
-and diagonal headings, the distance limit, target motion during windup, and
-hit-stop.
+It checks that the motion contains no meshes, skins, images, materials, textures,
+native hierarchy, rest transforms or external buffers. It binds the named tracks,
+checks gameplay/animation timing, and prepares the imported effect texture through
+the base library. This CPU check does not establish in-game playback or GPU output;
+those require the current cooked base and the enabled mod.

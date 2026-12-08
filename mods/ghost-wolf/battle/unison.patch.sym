@@ -1,0 +1,14 @@
+script assets;
+use assets::Unison;
+use std;
+
+pub fn patch(original: Unison) -> Unison {
+    let mut unison = original;
+    unison.placements = std::map::insert(unison.placements,
+        "battle/artes/ghost-wolf", Unison::Placement {
+            matches: "battle/artes/ghost-wolf",
+            distance: 80,
+            duration: 62,
+        });
+    return unison;
+}
