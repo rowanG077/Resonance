@@ -1305,6 +1305,7 @@ impl Battle {
         &mut self,
         id: ActionId,
         sequence: &crate::action::Sequence,
+        height: f32,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let Some(window) = self.ready_combo_window(sequence) else {
@@ -1338,7 +1339,10 @@ impl Battle {
                     self.try_aerial_spell_selection(actor, action, Some(id), cues)?;
                     return Ok(false);
                 }
-                if !self.chain_technique_available(actor, action) {
+                if self.actors[index].control != Control::Auto
+                    && !self.player_arte_height_allows(actor, action, height)
+                    || !self.chain_technique_available(actor, action)
+                {
                     return Ok(false);
                 }
                 let explicit_target = self.runtime[index]

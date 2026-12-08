@@ -210,17 +210,42 @@ impl Battle {
         }
     }
 
-    fn aerial_arte_available(&self, actor: ActorId, capabilities: TechniqueCapabilities) -> bool {
-        let owner = &self.actors[actor.index()];
-        let grounded = !owner.airborne();
-        if let Some(family) = capabilities.regal_family {
-            match family {
-                RegalArteFamily::Ground | RegalArteFamily::AntiAir => grounded,
-                RegalArteFamily::Aerial => !grounded,
-            }
+    pub(crate) fn player_arte_height_allows(
+        &self,
+        actor: ActorId,
+        action: crate::ActionKey,
+        height: f32,
+    ) -> bool {
+        let Some(row) = self.prepared.technique(actor, action) else {
+            return false;
+        };
+        let grounded = height <= crate::movement::GROUND_TOLERANCE;
+        let minimum = if row.capabilities.regal_family == Some(RegalArteFamily::Aerial) {
+            175.
         } else {
-            grounded || capabilities.aerial && owner.equipment.combo_traits.aerial_arte
+            150.
+        };
+        self.arte_posture_allows(actor, row.capabilities, grounded, height > minimum)
+    }
+
+    fn arte_posture_allows(
+        &self,
+        actor: ActorId,
+        capabilities: TechniqueCapabilities,
+        grounded: bool,
+        aerial: bool,
+    ) -> bool {
+        let traits = self.actors[actor.index()].equipment.combo_traits;
+        match capabilities.regal_family {
+            Some(RegalArteFamily::Ground | RegalArteFamily::AntiAir) => grounded,
+            Some(RegalArteFamily::Aerial) => aerial,
+            None => grounded || aerial && capabilities.aerial && traits.aerial_arte,
         }
+    }
+
+    fn aerial_arte_available(&self, actor: ActorId, capabilities: TechniqueCapabilities) -> bool {
+        let airborne = self.actors[actor.index()].airborne();
+        self.arte_posture_allows(actor, capabilities, !airborne, airborne)
     }
 
     pub(crate) fn chain_descriptor_available(
