@@ -1,0 +1,13 @@
+{
+  "category": "battle_item",
+  "price": 250,
+  "text": {
+    "name": "All-Multiply",
+    "description": "Doubles battle contact damage\n",
+    "details": "for allies and enemies."
+  },
+  "battle_usable": true,
+  "battle_use": {
+    "kind": "all_multiply"
+  }
+}
