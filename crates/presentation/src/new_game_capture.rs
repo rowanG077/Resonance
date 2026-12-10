@@ -31,14 +31,27 @@ pub(super) fn screenshot_held(
         // snapshot fixed so an effect/opening image cannot depict tick N+1
         // while its sidecar describes tick N. No audio samples are consumed.
         app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
-        app.update();
-        playthrough::check_exit(app)?;
+        let began = Instant::now();
+        loop {
+            app.update();
+            playthrough::check_exit(app)?;
+            if app
+                .world_mut()
+                .resource_mut::<movie::Playback>()
+                .hold_for_capture()
+            {
+                break;
+            }
+            anyhow::ensure!(
+                began.elapsed() < Duration::from_secs(10),
+                "timed out waiting for the current movie picture"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         if fixed_tick.is_some() {
             super::model_preview::synchronize_capture(app)?;
         }
     }
-    // Present the movie frame selected by the audio already consumed before
-    // holding its image and diagnostics through the GPU readback.
     let fixed_scene = crate::saves::recording_scene(app.world())?;
     let completed = Arc::new(AtomicBool::new(false));
     let captured = completed.clone();

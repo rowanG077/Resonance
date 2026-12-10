@@ -90,6 +90,7 @@ pub(super) fn phase(world: &World) -> Result<Phase> {
             .map(|active| active.loading()),
         load: world.contains_resource::<super::super::title::TitleMenu>(),
         starting: world.contains_resource::<loading::Pending>()
+            || world.contains_resource::<crate::language::Pending>()
             || world.contains_resource::<new_game::Request>()
             || world.contains_resource::<crate::game_over::Returning>()
             || super::super::menu::loading(world),
@@ -106,6 +107,9 @@ pub(super) fn preparing(world: &World) -> bool {
     world
         .get_resource::<loading::Pending>()
         .is_some_and(loading::Task::is_running)
+        || world
+            .get_resource::<crate::language::Pending>()
+            .is_some_and(loading::Task::is_running)
         || world
             .get_resource::<loading::FieldPending>()
             .is_some_and(|pending| pending.is_running())
@@ -170,6 +174,9 @@ pub(crate) fn diagnostic(world: &World) -> Result<serde_json::Value> {
                 "field":field.field, "story":field.story_progress()?,
                 "tick":field.events.tick(), "effect_tick":field.effect_clock.tick(),
                 "battle_pending":field.events.battle_pending(),
+                "instances":field.events.observed_instances(),
+                "pending_operations":field.events.pending_operations(),
+                "event_flags":field.events.world.event_flags,
                 "played_ticks":field.play_time.total(), "session_ticks":field.play_time.session(),
             }))
         })
