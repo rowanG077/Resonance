@@ -40,6 +40,11 @@ pub(crate) enum Step {
         tap_every: Option<u32>,
         max_updates: u32,
     },
+    /// Acknowledge revealed, finished speech through ordinary field input.
+    AdvanceDialogue {
+        until: Event,
+        max_updates: u32,
+    },
     Capture {
         name: String,
     },
@@ -78,6 +83,38 @@ impl Step {
                     },
                 ))
             }
+            Self::AdvanceDialogue { until, max_updates } => {
+                if until.matches(world)? {
+                    return Ok(None);
+                }
+                ensure!(
+                    elapsed < *max_updates,
+                    "did not reach {until:?} within {max_updates} updates; scene: {:?}",
+                    recording_scene(world)
+                );
+                let ready = elapsed.is_multiple_of(2)
+                    && scene::phase(world)? == scene::Phase::Field
+                    && world
+                        .get_resource::<new_game::Session>()
+                        .filter(|session| session.is_field() && session.ready_for_field)
+                        .is_some_and(|session| {
+                            let field = session.field();
+                            !field.menu_is_open()
+                                && !field
+                                    .events
+                                    .world
+                                    .choices
+                                    .values()
+                                    .any(|choice| choice.operation.is_pending())
+                                && field.dialogue.iter().any(|(slot, page)| {
+                                    dialogue_can_advance(
+                                        page,
+                                        field.events.world.dialogue.get(slot),
+                                    )
+                                })
+                        });
+                Ok(Some(if ready { &[Key::Interact] } else { &[] }))
+            }
             Self::Capture { .. } | Self::Travel { .. } => Ok(None),
         }
     }
@@ -113,6 +150,18 @@ impl Step {
             },
         ]
     }
+}
+
+fn dialogue_can_advance(
+    page: &resonance_game::dialogue::DialoguePlayer,
+    request: Option<&resonance_events::dialogue::Dialogue>,
+) -> bool {
+    crate::field_ui::displayed_dialogue(page, request).is_some()
+        && !page.closed
+        && !page.persistent
+        && page.fully_revealed()
+        && page.accepts_input()
+        && page.voice_finished()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -459,17 +508,24 @@ impl Event {
                             point.active && crate::field_view::save_point_drawn(world, point.actor)
                         })
             }),
-            Self::Dialogue { contains } => session.is_some_and(|session| {
-                session.field().dialogue.iter().any(|(slot, page)| {
-                    crate::field_ui::displayed_dialogue(
-                        page,
-                        session.field().events.world.dialogue.get(slot),
-                    )
-                    .is_some()
-                        && page.fully_revealed()
-                        && page.current().text().contains(contains)
+            Self::Dialogue { contains } => {
+                let active = if let Some(battle) = world.get_resource::<crate::battle::Owner>() {
+                    battle
+                        .event()
+                        .map(|event| (&event.dialogue, &event.events.world))
+                } else {
+                    session
+                        .map(|session| (&session.field().dialogue, &session.field().events.world))
+                };
+                active.is_some_and(|(players, world)| {
+                    players.iter().any(|(slot, page)| {
+                        crate::field_ui::displayed_dialogue(page, world.dialogue.get(slot))
+                            .is_some()
+                            && page.fully_revealed()
+                            && page.current().text().contains(contains)
+                    })
                 })
-            }),
+            }
             Self::Choice { slot } => {
                 session.is_some_and(|session| {
                     session
@@ -545,7 +601,7 @@ impl CheckpointReplay {
         let mut budget = 0u32;
         let mut names = BTreeSet::new();
         for step in &self.steps {
-            let (keys, updates) = match step {
+            let (keys, updates): (&[Key], u32) = match step {
                 Step::Hold { keys, updates } => (keys, *updates),
                 Step::Wait {
                     keys,
@@ -561,6 +617,12 @@ impl CheckpointReplay {
                         ensure!(!contains.is_empty(), "dialogue condition needs text");
                     }
                     (keys, *max_updates)
+                }
+                Step::AdvanceDialogue { until, max_updates } => {
+                    if let Event::Dialogue { contains } = until {
+                        ensure!(!contains.is_empty(), "dialogue condition needs text");
+                    }
+                    (&[], *max_updates)
                 }
                 Step::Capture { name } => {
                     ensure!(
@@ -587,7 +649,9 @@ impl CheckpointReplay {
                 .context("replay duration overflow")?;
         }
         ensure!(
-            budget <= 36_000 && (1..=512).contains(&names.len()),
+            // Voiced story sequences can span several battles without a
+            // saveable field checkpoint. Keep each wait bounded separately.
+            budget <= 180_000 && (1..=512).contains(&names.len()),
             "replay exceeds recording limits"
         );
         Ok(())
@@ -784,6 +848,7 @@ fn install_cursor(app: &mut App, steps: Vec<Step>, pad: Option<Entity>) {
     // Input fixtures start at New Game; observation-only captures keep the player default.
     let has_input = steps.iter().any(|step| match step {
         Step::Hold { keys, .. } | Step::Wait { keys, .. } => !keys.is_empty(),
+        Step::AdvanceDialogue { .. } => true,
         Step::Capture { .. } | Step::Travel { .. } => false,
     });
     if has_input && let Some(mut menu) = app.world_mut().get_resource_mut::<crate::Menu>() {
@@ -1769,9 +1834,7 @@ pub(crate) fn assert_checkpoint(
 }
 
 fn attach(app: &mut App, mixer: &resonance_playback::Control) -> Result<()> {
-    crate::playthrough::attach::<crate::movie::MovieAudio>(app.world_mut(), mixer)?;
-    crate::playthrough::attach::<crate::field_audio::FieldSource>(app.world_mut(), mixer)?;
-    crate::playthrough::attach::<crate::GameAudio>(app.world_mut(), mixer)
+    crate::audio_output::attach_players(app.world_mut(), mixer)
 }
 pub(super) fn wait_ready(app: &mut App, timed_out: &mut bool) -> Result<()> {
     let diagnostics = app
@@ -2187,6 +2250,21 @@ mod tests {
             (Step::tap(Key::Interact).to_vec(), 0),
             (vec![Step::select(Event::TitleLoad, Key::Down)], 0),
             (
+                vec![Step::AdvanceDialogue {
+                    until: Event::Field {
+                        field: resonance_content::field::document::Key::new(
+                            "fields/test/checkpoint",
+                        )
+                        .unwrap(),
+                        free_control: true,
+                        story: None,
+                        max_x: None,
+                    },
+                    max_updates: 120,
+                }],
+                0,
+            ),
+            (
                 vec![
                     Step::wait(Event::TitleTick { tick: 1000 }, 1001),
                     Step::capture("title"),
@@ -2202,6 +2280,30 @@ mod tests {
             install_cursor(&mut app, steps, None);
             assert_eq!(app.world().resource::<crate::Menu>().0.selected, selected);
         }
+    }
+
+    #[test]
+    fn dialogue_counts_toward_the_total_replay_budget() {
+        let mut replay = CheckpointReplay::new(vec![Step::wait(Event::Title, 36_000); 4]);
+        replay.steps.push(Step::AdvanceDialogue {
+            until: Event::Title,
+            max_updates: 36_000,
+        });
+        replay.steps.push(Step::Capture {
+            name: "complete".into(),
+        });
+        replay.validate().unwrap(); // Exactly 180,000 updates.
+        replay.steps.push(Step::Hold {
+            keys: vec![],
+            updates: 1,
+        });
+        assert!(
+            replay
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("recording limits")
+        );
     }
 
     #[test]
@@ -2510,6 +2612,86 @@ mod tests {
         assert!(
             step.input(&world, 4).unwrap().is_none(),
             "an event reached on the last permitted update succeeds"
+        );
+    }
+
+    #[test]
+    fn dialogue_advance_waits_for_reveal_and_natural_voice_completion() {
+        use resonance_events::dialogue::{ResolvedMessage, TextToken};
+        let mut world = resonance_events::GameWorld::default();
+        world
+            .show_notice(
+                ResolvedMessage {
+                    tokens: vec![
+                        TextToken::Control {
+                            opcode: 9,
+                            value: 7,
+                        },
+                        TextToken::Text {
+                            text: "Spoken".into(),
+                        },
+                    ],
+                },
+                0,
+            )
+            .unwrap();
+        let request = world.dialogue[&0].clone();
+        let mut page = resonance_game::dialogue::DialoguePlayer::new(&request, 1)
+            .unwrap()
+            .with_voice_durations(std::sync::Arc::new([(7, 80)].into()));
+        assert!(!dialogue_can_advance(&page, Some(&request)));
+        for _ in 0..30 {
+            page.step(false, false).unwrap();
+        }
+        assert!(page.fully_revealed());
+        assert!(!page.voice_finished());
+        assert!(!dialogue_can_advance(&page, Some(&request)));
+        for _ in 0..80 {
+            page.step(false, false).unwrap();
+        }
+        assert!(dialogue_can_advance(&page, Some(&request)));
+        assert!(!dialogue_can_advance(&page, None));
+        page.persistent = true;
+        assert!(!dialogue_can_advance(&page, Some(&request)));
+        page.persistent = false;
+        page.step(true, false).unwrap();
+        assert!(!dialogue_can_advance(&page, Some(&request)));
+    }
+
+    #[test]
+    fn dialogue_advance_observes_events_and_the_shared_update_budget() {
+        let mut replay: CheckpointReplay = serde_json::from_value(serde_json::json!({
+            "version":2,"steps":[
+                {"do":"advance_dialogue","until":{"kind":"title_tick","tick":10},"max_updates":4},
+                {"do":"capture","name":"complete"}
+            ]
+        }))
+        .unwrap();
+        replay.validate().unwrap();
+        let mut world = World::new();
+        world.insert_resource(crate::TitleActive);
+        world.insert_resource(crate::Menu(Default::default()));
+        assert_eq!(replay.steps[0].input(&world, 0).unwrap(), Some(&[][..]));
+        assert!(replay.steps[0].input(&world, 4).is_err());
+        world.resource_mut::<crate::Menu>().0.tick = 10;
+        assert!(replay.steps[0].input(&world, 4).unwrap().is_none());
+        replay.steps[0] = Step::AdvanceDialogue {
+            until: Event::Dialogue {
+                contains: String::new(),
+            },
+            max_updates: 4,
+        };
+        assert!(replay.validate().is_err());
+        replay.steps[0] = Step::AdvanceDialogue {
+            until: Event::Title,
+            max_updates: 36_001,
+        };
+        assert!(
+            replay
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("duration")
         );
     }
 }

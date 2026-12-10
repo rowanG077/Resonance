@@ -21,7 +21,7 @@ the current installed library and the normal input/render path.
 For the production field/refraction path, use a current cooked library:
 
 ```sh
-RESONANCE_TEST_ASSETS="$PWD/local/all-assets" WGPU_SETTINGS_PRIO=webgpu \
+RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" WGPU_SETTINGS_PRIO=webgpu \
   cargo test -p resonance-presentation --lib spatial_aa_renders_a_cooked_field -- --ignored
 ```
 
@@ -67,7 +67,7 @@ Live display preview and timeout recovery can be checked on a GPU with native
 2× MSAA and a current cooked library:
 
 ```sh
-RESONANCE_TEST_ASSETS="$PWD/local/all-assets" WGPU_SETTINGS_PRIO=webgpu \
+RESONANCE_TEST_ASSETS="$PWD/local/steam-assets" WGPU_SETTINGS_PRIO=webgpu \
   cargo test -p resonance-presentation --lib live_resolution_preview_recovers -- --ignored --nocapture
 ```
 
