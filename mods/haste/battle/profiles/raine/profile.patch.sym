@@ -1,0 +1,17 @@
+script assets;
+use assets::BattleProfile;
+use std;
+
+pub fn patch(original: BattleProfile) -> BattleProfile {
+    let mut profile = original;
+    let mut voice = profile.casting_voices.default;
+    voice.chant = Some("audio/sounds/speech/battle/raine/casting-chant");
+    voice.chant_ticks = 100;
+    voice.self_chant = None;
+    voice.release = None;
+    voice.fallback = None;
+    voice.fallback_ticks = 0;
+    profile.casting_voices.techniques = std::map::insert(
+        profile.casting_voices.techniques, "battle/artes/haste", voice);
+    return profile;
+}
