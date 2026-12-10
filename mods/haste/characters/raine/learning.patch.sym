@@ -1,0 +1,10 @@
+script assets;
+use assets::Learning;
+use std;
+
+pub fn patch(original: Learning) -> Learning {
+    return std::map::insert(original, "haste", Learning::Learnable {
+        arte: "battle/artes/haste",
+        order: 300,
+    });
+}
