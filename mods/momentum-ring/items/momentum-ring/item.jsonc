@@ -1,0 +1,19 @@
+{
+  "category": "ring",
+  "price": 3000,
+  "text": {
+    "name": "Momentum Ring",
+    "description": "Each hit in the current combo\n",
+    "details": "adds 1% damage, up to 20%."
+  },
+  "characters": "all",
+  "properties": {
+    "combo_damage": {
+      "per_hit": 1,
+      "limit": 20
+    },
+    "descriptions": [
+      "equipment-descriptions/momentum-combo-damage"
+    ]
+  }
+}

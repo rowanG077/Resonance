@@ -1,0 +1,13 @@
+{
+  "category": "battle_item",
+  "price": 600,
+  "text": {
+    "name": "Unison Force",
+    "description": "Fills the Unison gauge\n",
+    "details": "during battle."
+  },
+  "battle_usable": true,
+  "battle_use": {
+    "kind": "unison_gauge"
+  }
+}
