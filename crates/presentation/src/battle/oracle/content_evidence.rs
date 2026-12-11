@@ -187,7 +187,7 @@ impl Evidence {
 
     pub fn enemy(
         &self,
-        id: u8,
+        id: u16,
     ) -> Result<(
         EnemyEvidence,
         resonance_content::model_preview::ModelPreview,

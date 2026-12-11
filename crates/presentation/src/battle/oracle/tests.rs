@@ -98,7 +98,7 @@ fn every_arte_matches_dolphin() -> Result<()> {
     let assets = absolute(
         std::env::var_os("RESONANCE_TEST_ASSETS")
             .map(PathBuf::from)
-            .unwrap_or_else(|| repo.join("local/all-assets")),
+            .unwrap_or_else(|| repo.join("local/steam-assets")),
     );
     let output = absolute(PathBuf::from(
         std::env::var_os("RESONANCE_ARTE_OUTPUT").context("set RESONANCE_ARTE_OUTPUT")?,
