@@ -4,14 +4,14 @@ use resonance_content::resources::{Key, NativeBindings, Resource};
 use std::{collections::BTreeSet, path::Path};
 use symphonia_constants::KnownId;
 
-pub(crate) fn source_key<T: Resource>(id: impl KnownId) -> Result<Key<T>> {
+pub fn source_key<T: Resource>(id: impl KnownId) -> Result<Key<T>> {
     let name = id
         .resource_name()
         .context("native ID has no maintained resource name")?;
     Key::new(format!("{}/{name}", T::ROOT))
 }
 
-pub(crate) fn native_bindings<T: Resource, I: KnownId>() -> Result<NativeBindings<T>> {
+pub fn native_bindings<T: Resource, I: KnownId>() -> Result<NativeBindings<T>> {
     NativeBindings::new(
         I::ALL
             .iter()
@@ -21,21 +21,21 @@ pub(crate) fn native_bindings<T: Resource, I: KnownId>() -> Result<NativeBinding
     )
 }
 
-pub(crate) fn document_exists(library: &Path, path: &str) -> bool {
+pub fn document_exists(library: &Path, path: &str) -> bool {
     library.join(path).is_file()
 }
 
-pub(crate) fn read_document(library: &Path, path: &str) -> Result<Vec<u8>> {
+pub fn read_document(library: &Path, path: &str) -> Result<Vec<u8>> {
     resonance_content::library::validate_path(path)?;
     crate::output::read(&library.join(path)).with_context(|| format!("read cooked {path}"))
 }
 
-pub(crate) fn read_json<T: serde::de::DeserializeOwned>(library: &Path, path: &str) -> Result<T> {
+pub fn read_json<T: serde::de::DeserializeOwned>(library: &Path, path: &str) -> Result<T> {
     resonance_content::library::decode(&read_document(library, path)?)
         .with_context(|| format!("decode cooked {path}"))
 }
 
-pub(crate) fn native_keys<T: Resource>(
+pub fn native_keys<T: Resource>(
     library: &Path,
     path: &str,
     ids: impl IntoIterator<Item = u32>,
@@ -48,7 +48,7 @@ pub(crate) fn native_keys<T: Resource>(
     ids.map(|id| bindings.target(id).cloned()).collect()
 }
 
-pub(crate) fn native_key<T: Resource>(library: &Path, path: &str, id: u32) -> Result<Key<T>> {
+pub fn native_key<T: Resource>(library: &Path, path: &str, id: u32) -> Result<Key<T>> {
     let bindings: NativeBindings<T> = read_json(library, path)?;
     bindings.target(id).cloned()
 }
