@@ -420,6 +420,32 @@ impl WalkMesh {
     pub fn ground_surface(&self, point: [f32; 3]) -> Option<GroundSurface> {
         self.surface(point, MAX_STEP_HEIGHT)
     }
+    /// Regional lighting and material apply within reach of their authored plane.
+    pub(super) fn region_attributes(&self, point: [f32; 3]) -> u32 {
+        const REACH: f32 = 60.;
+        self.triangles
+            .iter()
+            .filter_map(|&(triangle, attributes)| {
+                // Regions have an authored boundary and only cover their upward-facing side.
+                let inside = (0..3).all(|i| {
+                    let a = triangle[i];
+                    let b = triangle[(i + 1) % 3];
+                    (b[0] - a[0]) * (point[1] - a[1]) >= (b[1] - a[1]) * (point[0] - a[0])
+                });
+                if !inside {
+                    return None;
+                }
+                let normal = surface_normal(triangle);
+                let distance: f32 = (0..3)
+                    .map(|i| (triangle[0][i] - point[i]) * normal[i])
+                    .sum();
+                // The vertical component of the displacement onto the region plane sets its reach.
+                let dz = distance * normal[2];
+                (normal[2] > 0. && dz.abs() <= REACH).then_some((dz, attributes))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map_or(0, |(_, attributes)| attributes)
+    }
     /// Place a horizontal destination on the closest reachable floor.
     pub fn resolve_motion(&self, proposed: [f32; 3]) -> Option<[f32; 3]> {
         let surface =
@@ -480,12 +506,44 @@ impl WalkMesh {
         })
     }
 
-    pub(super) fn enemy_floor_ahead(&self, point: [f32; 3]) -> bool {
-        const FLOOR_REACH: f32 = 60.;
+    fn enemy_surface(&self, point: [f32; 3], reach: f32) -> Option<GroundSurface> {
         self.surface_within(point, None, |z, attributes| {
-            (z - point[2]).abs() <= FLOOR_REACH && CollisionQuery::Enemy.accepts(attributes)
+            (z - point[2]).abs() <= reach && CollisionQuery::Enemy.accepts(attributes)
         })
-        .is_some()
+    }
+
+    pub(super) fn enemy_floor_ahead(&self, point: [f32; 3]) -> bool {
+        self.enemy_surface(point, 60.).is_some()
+    }
+
+    /// Use the same collision filters and overlapping-floor priority as actor movement.
+    pub(super) fn contact_surface(&self, actor: &resonance_events::Actor) -> Option<GroundSurface> {
+        let point = actor.position;
+        let query = if actor.enemy.is_some() {
+            CollisionQuery::Enemy
+        } else {
+            CollisionQuery::Player
+        };
+        let touches = |z: f32| (z - point[2]).abs() <= 0.01;
+        let direct = self
+            .surfaces_at(point, None)
+            .filter(|s| query.accepts(s.attributes) && touches(s.height));
+        let surface = if actor.enemy.is_some() {
+            direct.min_by(|a, b| {
+                (a.height - point[2])
+                    .abs()
+                    .total_cmp(&(b.height - point[2]).abs())
+            })
+        } else {
+            direct.max_by(|a, b| a.height.total_cmp(&b.height))
+        };
+        surface.or_else(|| {
+            // A seam can join two different edge heights. Its interpolated height is the contact.
+            self.seam_surface(point, None, |z, attributes| {
+                query.accepts(attributes) && (z - point[2]).abs() <= MAX_STEP_HEIGHT
+            })
+            .filter(|s| touches(s.height))
+        })
     }
 
     pub(super) fn resolve_enemy(&self, proposed: [f32; 3], owner: u64) -> Option<[f32; 3]> {
@@ -497,9 +555,7 @@ impl WalkMesh {
         ) {
             return None;
         }
-        let surface = self.surface_within(proposed, None, |z, attributes| {
-            (z - proposed[2]).abs() <= MAX_STEP_HEIGHT && CollisionQuery::Enemy.accepts(attributes)
-        })?;
+        let surface = self.enemy_surface(proposed, MAX_STEP_HEIGHT)?;
         Some([proposed[0], proposed[1], surface.height])
     }
     pub(super) fn resolve_player(
@@ -944,6 +1000,22 @@ mod tests {
             point[2] = 300.;
         }
         let mesh = WalkMesh::new(&[ground, ramp, floor]).unwrap();
+        // A step down onto the lower floor can leave the ramp within the next step's reach.
+        let lower = mesh
+            .resolve_player(
+                [100., 15., -50.],
+                [100., 15., -50.],
+                &mut PlayerFall::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(lower[2], 0.);
+        assert_eq!(
+            mesh.contact_surface(&resonance_events::Actor::new(1, lower))
+                .unwrap()
+                .height,
+            0.
+        );
         let mut position = [100., 0., 0.];
         for direction in [1., -1.] {
             for _ in 0..30 {
@@ -1050,6 +1122,9 @@ mod tests {
         assert_eq!(mesh.height([50., 50., 100.], 32.), None);
         assert_eq!(mesh.surface_below([50., 50., 100.]).unwrap().height, 10.);
         assert!(mesh.surface_below([50., 50., 9.]).is_none());
+        // The vertical component of the projection onto this incline crosses 60 between these heights.
+        assert_eq!(mesh.region_attributes([50., 50., 72.]), 96);
+        assert_eq!(mesh.region_attributes([50., 50., 73.]), 0);
         let normal = mesh.surface([50., 50., 0.], 32.).unwrap().normal;
         assert!((normal[2] - 1. / 1.04f32.sqrt()).abs() < 0.00001);
         assert!((normal[1] + 0.2 / 1.04f32.sqrt()).abs() < 0.00001);
@@ -1122,6 +1197,17 @@ mod tests {
                         let barrier = floor(-gap * 0.5, gap * 0.5, 0., 1 << 19);
                         let mesh = WalkMesh::new(&[a.clone(), b, barrier]).unwrap();
                         assert!(mesh.resolve_motion(rotate([0., 0., 0.])).is_none());
+                    }
+                    if gap == 2. {
+                        let incline =
+                            WalkMesh::new(&[a.clone(), floor(gap * 0.5, 200., 1., 2)]).unwrap();
+                        let joined = incline.resolve_motion(rotate([0., 0., 0.])).unwrap();
+                        assert!((joined[2] - 0.5).abs() < 0.01);
+                        let actor = resonance_events::Actor::new(1, joined);
+                        assert!(
+                            (incline.contact_surface(&actor).unwrap().height - joined[2]).abs()
+                                < 0.01
+                        );
                     }
                     // A high ledge and a forbidden floor cannot complete a seam.
                     for b in [
