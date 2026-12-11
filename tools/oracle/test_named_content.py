@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import struct
+import subprocess
 
 from unittest.mock import patch
 
@@ -11,145 +12,243 @@ from named_content import CONTENT_VERSION, Snapshot, same_evidence
 import resolved_content
 
 
+def write(root, path, value):
+    target = Path(root) / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(value))
+
+
+def library(directory):
+    root = Path(directory)
+    write(root, "content.jsonc", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
+    return root
+
+
+def enemy(root, key, rows=()):
+    preview, monster = "models/previews/test", "monsters/test"
+    write(root, f"{preview}/model.jsonc", dict(parts=[dict(mesh="body.glb")]))
+    stats = dict(hp=1, tp=0, initial_hp=0, initial_tp=0, attack=1, thrust=0, defense=0,
+                 intelligence=0, accuracy=0, evasion=0, luck=0, level=1, experience=0, gald=0)
+    write(root, f"{monster}/monster.jsonc", dict(name="Test", number=1, location="test",
+        category="beast", unseen_count_group=0, statistics=[stats], drops=[None,None],
+        drop_chances=[0,0], grade=0, steal=None, steal_chance=0, attack_element=None, preview=preview))
+    casting = dict(base_ticks=1, opening_clip="walk", opening_rate=1, opening_blend=0,
+                   release_clip="walk", release_rate=1, release_blend=0, release_start=0)
+    profile = dict(walk_speed=1, run_speed=2, turn_ticks=1, idle_ticks=1, idle_variation=0,
+                   recoil_weight="light", species="unknown", stagger_threshold=1, stagger_ticks=1,
+                   guard_reduction=0, guard_pressure_limit=1, armor=0, center_offset=[0,0,0],
+                   target_anchor="center", head_anchor=dict(bone="root"), shadow=None, size="small",
+                   death_motion="idle", overlimit_bone="root", casting=casting)
+    entry = dict(monster=monster, rules=dict(body_collider=dict(radius=35, height=160),
+        entry_row="random", profile=profile, actions=dict(rows=rows)))
+    write(root, f"{key}/enemy.jsonc", entry)
+    return entry
+
+
+def mesh(name):
+    data = json.dumps(dict(asset=dict(version="2.0"), nodes=[
+        dict(name=name, extras=dict(resonance_bone=1)),
+        dict(name="root", extras=dict(resonance_bone=0), children=[2]),
+        dict(name="editor helper", children=[0]),
+        dict(name="Armature", children=[1])
+    ])).encode()
+    data += b" " * (-len(data) % 4)
+    return struct.pack("<4sIIII", b"glTF", 2, 20+len(data), len(data), 0x4e4f534a) + data
+
+
 class NamedContentTests(unittest.TestCase):
     def test_unison_placement_groups_keep_matching_aliases_and_zero_durations(self):
+        thrust, other, spell = (f"battle/artes/{name}" for name in ("thrust", "other-thrust", "spell"))
+        placement = dict(matches=thrust, distance=350, duration=65, altitude=0)
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            def write(path, value):
-                target = root / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(json.dumps(value))
-            write("content.json", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
-            write("game/techniques.json", {"mappings":{"1":"thrust","210":"other-thrust","9":"spell"}})
-            write("battle/unison.json", dict(mappings={"10":"thrust","216":"spell"}, placements=[
-                dict(techniques=["thrust",dict(technique="other-thrust",matches="thrust")],distance=350,duration=65),
-                dict(techniques=["spell"],distance=400,duration=0,altitude=200)]))
+            root = library(directory)
+            write(root, f"{thrust}/action.jsonc", dict(execution=dict(kind="martial", duration=30, recovery=10, events=[])))
+            for key in (thrust, other, spell):
+                write(root, f"{key}/arte.jsonc", dict(action=thrust, rules={}))
+            host = dict(placement=[[0,0,-1],[-1,0,0],[1,0,0],[0,0,1]], minimum_distance=25,
+                        short_weapon_penalty=40, restore_height=0.1, windup_rate=0.5, windup_color=[16]*3,
+                        prelude=dict(first_x=-75, spacing=150, camera_eye=[0,200,1500],
+                                     camera_target=[0,75,0], color=[64]*3))
+            write(root, "battle/unison.jsonc", dict(host=host, members={}, combinations=[], placements={
+                thrust:placement, other:placement, spell:dict(matches=spell, distance=400, duration=0, altitude=200)}))
+            write(root, "bindings/artes.jsonc", {"1":thrust, "210":other, "9":spell})
+            matching = {"10":thrust, "216":spell}
+            write(root, "bindings/unison-artes.jsonc", matching)
             placements = Snapshot(root).unison_placements()
+            self.assertEqual(placements[1], dict(native_id=10, distance=350, duration=65, altitude=0))
             self.assertEqual(placements[1], placements[210])
-            self.assertEqual(placements[9],dict(native_id=216,distance=400,duration=0,altitude=200))
-            self.assertNotIn(0,placements)
+            self.assertEqual(placements[9], dict(native_id=216, distance=400, duration=0, altitude=200))
+            self.assertNotIn(0, placements)
+            matching["217"] = spell
+            write(root, "bindings/unison-artes.jsonc", matching)
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                Snapshot(root).unison_placements()
 
     def test_named_formations_keep_alias_ids_spawn_order_and_reserves(self):
+        wolf, boar = "battle/enemies/wolf", "battle/enemies/boar"
+        wolves, empty = "battle/formations/wolves", "battle/formations/empty"
+        pool = "battle/encounter-pools/test"
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            def write(path, value):
-                target = root / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(json.dumps(value))
-            write("content.json", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
-            write("battle/enemies/mappings.json", {"7":"wolf", "12":"boar"})
-            write("battle/formations.json", dict(
-                mappings={"0":"wolves", "1":"wolves"},
-                formations={"wolves":dict(actors=[dict(enemy="wolf", count=2, statistics_variant=1),
-                    dict(enemy="wolf", hidden_name=True, position=[10,20])],
-                    reserves=[dict(enemy="boar")], play_music=False)},
-                pools=[dict(ids=[0,1], choices=[dict(formation=1,weight=30),dict(formation=0,weight=70)])]))
-            table = Snapshot(root).formations()
-            self.assertEqual(table["records"][0], table["records"][1])
-            row = table["records"][0]
+            root = library(directory)
+            for key in (wolf, boar):
+                enemy(root, key)
+            write(root, "bindings/enemies.jsonc", {"7":wolf, "12":boar})
+            write(root, "bindings/formations.jsonc", {"0":wolves, "1":wolves})
+            write(root, f"{wolves}/formation.jsonc", dict(play_music=False, actors=[
+                dict(enemy=wolf, count=2, statistics_variant=1),
+                dict(enemy=wolf, hidden_name=True, position=[10,20])], reserves=[dict(enemy=boar)]))
+            write(root, f"{empty}/formation.jsonc", dict(actors=[]))
+            choices = [dict(formation=wolves, weight=30), dict(formation=empty, weight=70)]
+            write(root, f"{pool}/pool.jsonc", dict(choices=choices))
+            snapshot = Snapshot(root)
+            row = snapshot.formation(1)
+            self.assertEqual(snapshot.formation(0), row)
             self.assertEqual([actor["resource"] for actor in row["actors"]], [0,0,1])
             self.assertEqual([actor["variant"] for actor in row["actors"]], [1,1,0])
-            self.assertEqual(row["resources"], [dict(enemy=7,hidden_name=False),
-                dict(enemy=7,hidden_name=True),dict(enemy=12,hidden_name=False)])
             self.assertEqual(row["actors"][2]["position"], [10,20])
-            self.assertEqual(row["settings"], dict(play_music=False,celebrate=True,
-                entry_voice=True,escape_restricted=False))
-            self.assertEqual(table["pools"][0], table["pools"][1])
-            self.assertEqual([choice["formation"] for choice in table["pools"][0]], [1,0])
+            self.assertEqual(row["resources"], [dict(enemy=wolf, hidden_name=False),
+                dict(enemy=wolf, hidden_name=True), dict(enemy=boar, hidden_name=False)])
+            self.assertEqual(row["settings"], dict(play_music=False, celebrate=True,
+                                                   entry_voice=True, escape_restricted=False))
+            self.assertEqual(snapshot.native_formation_enemies(1), [7,7,7])
+            self.assertEqual(snapshot.original("bindings/enemies.jsonc", row["resources"][2]["enemy"]), 12)
+            self.assertEqual(snapshot.formations()["pools"][pool]["choices"], choices)
+            with self.assertRaises(KeyError):
+                snapshot.formation(2)
 
-    def test_enemy_rules_and_optional_artwork_share_one_current_document(self):
+    def test_world_encounters_follow_the_selected_world_resource(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            def write(path, value):
-                target = root / path
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(json.dumps(value))
-            write("content.json", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
-            write("battle/enemies/mappings.json", {"0":"test"})
-            path = "battle/enemies/test/enemy.json"
-            shot = dict(definition=dict(velocity=[0,0,1]), hit=dict(power="normal"))
-            rules = dict(actions=dict(rows=[dict(execution=dict(attack="spit")),
-                dict(execution=dict(physical=dict(technique=2, attack="spit")))]),
-                attacks=dict(spit=dict(duration=20, events=[[1,dict(projectile="seed")],
-                    [2,dict(contact="touch")],[3,dict(continue_contact="touch")],
-                    [4,dict(ground_projectiles=dict(projectiles=["seed","seed"],retreat=2))]])),
-                contacts=dict(touch=dict(radius=3)), projectiles=dict(seed=shot))
-            entry = dict(rules=rules, artwork=dict(model="preview.json"))
-            write(path, entry)
+            root = library(directory)
+            write(root, "bindings/arenas.jsonc", {})
+            write(root, "world/models/sky/model.jsonc", dict(parts=[dict(mesh="sky.glb")]))
+            entry = "world/encounters.jsonc"
+            write(root, "world/world.jsonc", dict(
+                script="world/scenario.sym", movement="world/movement.jsonc", encounters=entry,
+                continents=dict(sylvarant="a.jsonc", tethe_alla="b.jsonc"),
+                dust=["dust.ktx2"] * 4, skies=["world/models/sky"] * 2))
+            base, later = "battle/encounter-pools/ordinary", "battle/encounter-pools/late"
+            formation = "battle/formations/empty"
+            write(root, f"{formation}/formation.jsonc", dict(actors=[]))
+            for pool in (base, later):
+                write(root, f"{pool}/pool.jsonc", dict(choices=[dict(formation=formation, weight=1)]))
+            continent = dict(arenas={}, grid=[[0] * 24 for _ in range(18)])
+            region = dict(id=0, groups={})
+            write(root, entry, dict(
+                default_group=base, surface_terrain={}, docks=[], later_story=100,
+                sylvarant=dict(continent, regions={"coast": region}),
+                tethe_alla=dict(continent, regions={"port": dict(region, later={"grassland": later})})))
+            path, observed = Snapshot(root).world_encounters()
+            self.assertEqual(path, entry)
+            self.assertEqual([row["kind"] for row in observed["worlds"]],
+                             ["sylvarant", "tethe_alla", "tethe_alla_late"])
+            self.assertEqual([row["areas"][0]["encounter_groups"][0] for row in observed["worlds"]],
+                             [[base, base], [base, base], [later, later]])
+            self.assertEqual(set(observed["files"]), {"world/world.jsonc", entry, "bindings/arenas.jsonc"})
+
+    def test_enemy_rules_keep_action_keys_and_cache_selected_native_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = library(directory)
+            owner, bank = "battle/enemies/test", "battle/native-enemy-actions/test"
+            action = "battle/artes/test/spit"
+            row = dict(weight=100, requirements=dict(difficulty=dict(start=0,end=2)), range=[0,100],
+                       approach_range=100, guard_chance=0, execution=action)
+            physical = "battle/artes/test/physical"
+            entry = enemy(root, owner, [row, row, dict(row, execution=physical)])
+            entry["artwork"] = dict(model="models/previews/test")
+            write(root, f"{owner}/enemy.jsonc", entry)
+            (root / "body.glb").write_bytes(mesh("hand"))
+            (root / "unused.glb").write_bytes(mesh("unused"))
+            write(root, "bindings/enemies.jsonc", {"0":owner})
+            write(root, "bindings/native-enemy-actions.jsonc", {"0":bank})
+            for key, member in ((action, "spit"), (physical, "physical")):
+                write(root, f"{key}/action.jsonc", dict(execution=dict(kind="native_enemy", original_enemy=0, attack=member)))
+            hit = dict(kind="slash", power="normal")
+            effect = dict(bank=0,member=0)
+            contact = dict(duration=2, groups=[0], shape=dict(kind="box"), radius=3, height=1, hit=hit)
+            shot = dict(velocity=[0,0,1], motion={}, contact=dict(shape=dict(kind="box"), recoil_direction="travel", radius=1, height=1),
+                        birth_effect=effect, ground_effect=effect, trail_effect=effect)
+            attack = dict(duration=20, recovery_ticks=1, recovery_pose=dict(clip="walk", rate=1, blend=0),
+                          events=[[1,dict(projectile=dict(definition=shot, hit=hit))], [2,dict(contact=contact)],
+                                  [3,dict(continue_contact=contact)],
+                                  [4,dict(ground_projectiles=dict(definitions=[shot,shot], hit=hit, retreat=2))]])
+            recipes = dict(spit=dict(attack=attack), physical=dict(physical=dict(technique=2, attack=attack)))
+            write(root, f"{bank}/actions.jsonc", recipes)
             snapshot = Snapshot(root)
-            result = snapshot.enemy_rules(0)
-            attack = result["actions"]["rows"][0]["execution"]["attack"]
-            self.assertEqual(attack["events"][0][1]["projectile"], shot)
-            self.assertEqual(attack["events"][1][1], dict(contact=dict(radius=3)))
-            self.assertEqual(attack["events"][2][1], dict(continue_contact=dict(radius=3)))
-            self.assertEqual(attack["events"][3][1]["ground_projectiles"],
-                dict(definitions=[shot["definition"],shot["definition"]], hit=shot["hit"], retreat=2))
-            self.assertEqual(attack, result["actions"]["rows"][1]["execution"]["physical"]["attack"])
-            self.assertEqual(snapshot.enemy_artwork(0), dict(model="preview.json"))
-            self.assertEqual(set(snapshot.files), {"content.json","battle/enemies/mappings.json",path})
-            entry.pop("artwork")
-            rules["projectiles"]["seed"]["definition"]["velocity"][2] = 42
-            write(path, entry)
-            self.assertEqual(snapshot.enemy_rules(0)["actions"]["rows"][0]["execution"]["attack"], attack)
+            self.assertEqual([row["execution"] for row in snapshot.enemy_rules(0)["actions"]["rows"]], [action, action, physical])
+            first = snapshot.enemy_execution(0,0)
+            with patch.object(resolved_content, "command", wraps=resolved_content.command) as query:
+                self.assertEqual(first, snapshot.enemy_execution(0,1))
+                self.assertEqual(snapshot.enemy_execution(0,2)["physical"], dict(technique=2, attack=first["attack"]))
+                query.assert_not_called()
+            self.assertEqual(snapshot.enemy_artwork(0)["model"], entry["artwork"]["model"])
+            events = first["attack"]["events"]
+            self.assertEqual([at for at, _ in events], [1,2,3,4])
+            projectile = events[0][1]["projectile"]
+            self.assertEqual(projectile["definition"]["velocity"], [0,0,1])
+            self.assertEqual(projectile["hit"]["power"], "normal")
+            self.assertEqual(events[1][1]["contact"]["radius"], 3)
+            self.assertEqual(events[2][1]["continue_contact"], events[1][1]["contact"])
+            ground = events[3][1]["ground_projectiles"]
+            self.assertEqual(ground["definitions"], [projectile["definition"]] * 2)
+            self.assertEqual((ground["hit"], ground["retreat"]), (projectile["hit"], 2))
+            self.assertEqual(set(snapshot.files), {
+                "content.jsonc", "bindings/enemies.jsonc", f"{owner}/enemy.jsonc",
+                f"{action}/action.jsonc", f"{physical}/action.jsonc",
+                "bindings/native-enemy-actions.jsonc", f"{bank}/actions.jsonc",
+                "monsters/test/monster.jsonc", "models/previews/test/model.jsonc", "body.glb",
+            })
+            del entry["artwork"]
+            write(root, f"{owner}/enemy.jsonc", entry)
+            shot["velocity"][2] = 42
+            write(root, f"{bank}/actions.jsonc", recipes)
+            self.assertEqual(snapshot.enemy_execution(0,0), first)
             fresh = Snapshot(root)
             self.assertIsNone(fresh.enemy_artwork(0))
-            self.assertEqual(fresh.enemy_rules(0)["actions"]["rows"][0]["execution"]["attack"]["events"][0][1]["projectile"]["definition"]["velocity"][2], 42)
+            self.assertEqual(fresh.enemy_execution(0,0)["attack"]["events"][0][1]["projectile"]["definition"]["velocity"][2], 42)
             entry["version"] = 1
-            write(path, entry)
-            with self.assertRaises(ValueError):
+            write(root, f"{owner}/enemy.jsonc", entry)
+            with self.assertRaises(subprocess.CalledProcessError):
                 Snapshot(root).enemy_entry(0)
 
     def test_models_resolve_named_attachments_from_glb_without_rig_documents(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "content.json").write_text(json.dumps(dict(version=CONTENT_VERSION, game="tales-of-symphonia")))
-            def mesh(name):
-                data = json.dumps(dict(asset=dict(version="2.0"), nodes=[
-                    dict(name=name, extras=dict(resonance_bone=1)),
-                    dict(name="root", extras=dict(resonance_bone=0), children=[2]),
-                    dict(name="editor helper", children=[0]),
-                    dict(name="Armature", children=[1])
-                ])).encode()
-                data += b" " * (-len(data) % 4)
-                return struct.pack("<4sIIII", b"glTF", 2, 20+len(data), len(data), 0x4e4f534a) + data
+            root = library(directory)
+            model = "models/previews/test"
+            entry = f"{model}/model.jsonc"
+            def load(snapshot, name):
+                body = snapshot.body_mesh(dict(model=model))
+                return snapshot.rig(body, {"0":name})
+
+            write(root, entry, dict(parts=[dict(mesh="body.glb")]))
             (root / "body.glb").write_bytes(mesh("hand"))
-            definition = dict(attachment_nodes={"0":"hand"}, layers=[
-                dict(mesh="body.glb")])
-            (root / "model.json").write_text(json.dumps(definition))
             snapshot = Snapshot(root)
-            model = snapshot.model("model.json")
-            self.assertEqual(model["rig"]["attachments"], {"0":1})
-            self.assertEqual(model["rig"]["skeleton"]["bones"], [
+            rig = load(snapshot, "hand")
+            self.assertEqual(rig["attachments"], {"0":1})
+            self.assertEqual(rig["skeleton"]["bones"], [
                 dict(name="root", parent=None), dict(name="hand", parent=0)])
-            self.assertEqual(set(snapshot.files), {"content.json", "model.json", "body.glb"})
-            (root / "body.glb").write_bytes(mesh("finger"))
-            definition["attachment_nodes"]["0"] = "finger"
-            (root / "model.json").write_text(json.dumps(definition))
-            self.assertEqual(Snapshot(root).model("model.json")["rig"]["attachments"], {"0":1})
-            self.assertEqual(snapshot.model("model.json")["rig"]["skeleton"]["bones"][1]["name"], "hand")
+            self.assertEqual(set(snapshot.files), {"content.jsonc", entry, "body.glb"})
+            write(root, entry, dict(parts=[dict(mesh="finger.glb")]))
+            (root / "finger.glb").write_bytes(mesh("finger"))
+            self.assertEqual(load(Snapshot(root), "finger")["attachments"], {"0":1})
+            self.assertEqual(load(snapshot, "hand"), rig)
 
     def test_scene_uses_current_references_and_seals_nested_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "library"
+            root = library(Path(directory) / "library")
             evidence = Path(directory) / "proof"
-            def write(path, value):
-                path = root / path
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(value))
-            write("content.json", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
-            write("battle/scenes/mappings.json", {"214": "rain"})
-            write("battle/scenes/rain/scene.json", dict(duration=120,
-                effects="battle/scenes/rain/effects.json"))
-            (root / "atlas.ktx2").write_bytes(b"\xabKTX 20\xbb\r\n\x1a\n" + bytes(68))
-            write("battle/scenes/rain/effects.json", dict(programs=[[]],
+            write(root, "bindings/scenes.jsonc", {"214": "battle/scenes/rain"})
+            write(root, "battle/scenes/rain/scene.jsonc", dict(duration=120,
+                effects="battle/scenes/rain/effects.jsonc"))
+            (root / "atlas.ktx2").write_bytes((Path(__file__).resolve().parents[2] / "resources/input-prompts/atlas.ktx2").read_bytes())
+            write(root, "battle/scenes/rain/effects.jsonc", dict(programs=[[]],
                 artwork=dict(textures={"scene":[dict(images=[dict(image="atlas.ktx2", size=[128,128])])]})))
             snapshot = Snapshot(root, evidence)
             path = snapshot.scene_path(214)
-            self.assertEqual(path, "battle/scenes/rain/scene.json")
+            self.assertEqual(path, "battle/scenes/rain/scene.jsonc")
             scene, bank = snapshot.scene(path)
             self.assertEqual(scene["duration"], 120)
             self.assertEqual(scene["projectiles"], [])
-            self.assertNotIn("battle/scenes/rain/rules.json", snapshot.files)
+            self.assertNotIn("battle/scenes/rain/rules.jsonc", snapshot.files)
             self.assertEqual(bank["programs"], [[]])
             self.assertEqual(scene["textures"][0]["images"], [dict(image="atlas.ktx2", size=[128,128])])
             self.assertNotIn("source_sha256", scene)
@@ -158,10 +257,10 @@ class NamedContentTests(unittest.TestCase):
             proof = snapshot.evidence(path, original)
             self.assertEqual(Path(proof["source"]["path"]).read_bytes(), original)
             self.assertEqual(proof["source"]["sha256"], hashlib.sha256(original).hexdigest())
-            self.assertIn("battle/scenes/rain/effects.json", proof["files"])
-            write("battle/scenes/rain/effects.json", {})
+            self.assertIn("battle/scenes/rain/effects.jsonc", proof["files"])
+            write(root, "battle/scenes/rain/effects.jsonc", {})
             self.assertEqual(snapshot.effects(scene["effects"])["programs"], [[]])
-            fresh = Snapshot(root, evidence)
+            fresh = Snapshot(root, Path(directory) / "fresh-proof")
             fresh.scene_path(214)
             fresh.scene(path)
             self.assertFalse(same_evidence(proof, fresh.evidence(path, original)))
@@ -170,70 +269,60 @@ class NamedContentTests(unittest.TestCase):
 
     def test_compact_effect_defaults_and_fixed_values_keep_explicit_edits(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "content.json").write_text(json.dumps(dict(version=CONTENT_VERSION, game="tales-of-symphonia")))
+            root = library(directory)
             value = dict(programs=[[dict(at=1, kind="spawn", particle="spark",
                 birth=dict(velocity=[None,0,None], lifetime=30, random_draws=1,
                     size=[dict(min=1,max=5,step=2,draw=0,reverse=True),None,None])) ]],
                 templates=dict(spark=dict(kind="particle",template=dict(state=dict(
                     geometry=dict(Size=dict(value=[1,2,3])),colors=[[0,0,0,0],[128,128,128,128]])),
                     visual=dict(geometry=dict(kind="quad"),orientation="world",texture=dict(kind="untextured"),blend="additive"))))
-            (root / "effects.json").write_text(json.dumps(value))
+            effect_path = root / "battle/effects/common/effects.jsonc"
+            effect_path.parent.mkdir(parents=True,exist_ok=True)
+            effect_path.write_text(json.dumps(value))
             snapshot=Snapshot(root)
-            result=snapshot.effects("effects.json")
+            result=snapshot.effects("battle/effects/common/effects.jsonc")
             template=result["actors"][0]["template"]
             self.assertEqual(template["state"]["velocity"],[0,0,0])
             self.assertEqual(template["state"]["colors"][0],[0,0,0,0])
             self.assertIsNone(template["lifetime"])
             self.assertTrue(result["actors"][0]["visual"]["depth_test"])
             birth=result["programs"][0][0]["operation"]["birth"]
-            self.assertEqual(birth["velocity"],[None,dict(min=0,max=0),None])
-            self.assertEqual(birth["lifetime"],dict(min=30,max=30))
+            self.assertEqual(birth["velocity"],[None,0,None])
+            self.assertEqual(birth["lifetime"],30)
             self.assertEqual(birth["size"][0],dict(min=1,max=5,step=2,draw=0,reverse=True))
             self.assertEqual(birth["random_draws"],1)
             value["templates"]["spark"]["visual"]["depth_test"]=False
             value["templates"]["spark"]["template"]["state"]["velocity"]=[0,7,0]
-            (root / "effects.json").write_text(json.dumps(value))
-            current=Snapshot(root).effects("effects.json")
+            effect_path.write_text(json.dumps(value))
+            current=Snapshot(root).effects("battle/effects/common/effects.jsonc")
             self.assertFalse(current["actors"][0]["visual"]["depth_test"])
             self.assertEqual(current["actors"][0]["template"]["state"]["velocity"],[0,7,0])
-            self.assertEqual(snapshot.effects("effects.json"),result)
+            self.assertEqual(snapshot.effects("battle/effects/common/effects.jsonc"),result)
 
-    def test_granular_documents_are_assembled_once_and_pinned_without_copies(self):
+    def test_canonical_jsonc_evidence_keeps_source_and_selected_bytes_distinct(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory).resolve() / "library"
-            root.mkdir()
-            (root / "content.json").write_text(json.dumps(dict(version=CONTENT_VERSION, game="tales-of-symphonia")))
-            document = dict(mappings={"1": "thrust"})
-            data = json.dumps(document, separators=(",", ":")).encode()
-            pin = dict(path=str(root / "game/techniques.json"), sha256=hashlib.sha256(data).hexdigest())
-            # Only the Rust assembler process is replaced.
-            with patch("resolved_content.subprocess.run") as run:
-                run.return_value.stdout = json.dumps(dict(documents={"game/techniques.json": document}))
-                self.assertEqual(Snapshot(root).json("game/techniques.json"), document)
-                snapshot = Snapshot(root)
-                snapshot.read("game/techniques.json")
-                self.assertEqual(snapshot.files["game/techniques.json"][1], pin)
-                self.assertEqual(resolved_content.pin(pin["path"]), pin)
-                self.assertEqual(resolved_content.read_json(pin["path"]), document)
-                with self.assertRaises(FileNotFoundError):
-                    resolved_content.digest(root / "game/absent.json")
-                sealed = Snapshot(root, Path(directory) / "proof")
-                sealed.read("game/techniques.json")
-                stored = sealed.files["game/techniques.json"][1]
-                self.assertEqual(stored["sha256"], pin["sha256"])
-                self.assertEqual(Path(stored["path"]).read_bytes(), data)
-                self.assertTrue(Path(stored["path"]).is_relative_to(Path(directory) / "proof"))
-                run.assert_called_once()
+            root = library(Path(directory) / "library")
+            source = root / "battle/effects/common/effects.jsonc"
+            source.parent.mkdir(parents=True)
+            source.write_text('// maintained source comment\n{"programs":[[]],}\n')
+            snapshot = Snapshot(root, Path(directory) / "proof")
+            self.assertEqual(snapshot.json("battle/effects/common/effects.jsonc")["programs"], [[]])
+            proof = snapshot.evidence("battle/effects/common/effects.jsonc", b"original")
+            selected = proof["files"]["battle/effects/common/effects.jsonc"]
+            self.assertNotEqual(selected["sha256"], resolved_content.digest(source))
+            self.assertEqual(resolved_content.digest(selected["path"]), selected["sha256"])
+            self.assertTrue(Path(selected["path"]).is_relative_to(snapshot.evidence_directory))
+            self.assertEqual(resolved_content.read_json(selected["path"]), snapshot.json("battle/effects/common/effects.jsonc"))
+            self.assertEqual(proof["source_inputs"][str(source)], resolved_content.pin(source))
+            with self.assertRaises(FileNotFoundError):
+                resolved_content.digest(root / "absent.jsonc")
 
     def test_old_documents_and_escaping_paths_are_rejected(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory) / "library"
-            root.mkdir()
-            (root / "content.json").write_text(json.dumps(dict(version=CONTENT_VERSION, game="tales-of-symphonia")))
-            (root / "old.json").write_text('{"source_sha256":"old","programs":[],"actors":[]}')
+            root = library(Path(directory) / "library")
             snapshot = Snapshot(root, Path(directory) / "proof")
-            with self.assertRaises(ValueError):
+            (root / "old.json").write_text('{"source_sha256":"old","programs":[],"actors":[]}')
+            with self.assertRaises(subprocess.CalledProcessError):
                 snapshot.effects("old.json")
             for path in ("../outside", "/absolute", "a//b", "a/./b", "a\\b"):
                 with self.assertRaises(ValueError):

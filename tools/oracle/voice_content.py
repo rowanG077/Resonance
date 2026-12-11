@@ -13,7 +13,7 @@ import soundfile
 
 import numpy as np
 from scipy.signal import correlate
-from named_content import Snapshot, logical
+from named_content import Snapshot
 
 
 def read_channels(path):
@@ -77,7 +77,7 @@ def locate(recording, template):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--assets", type=Path, default=Path("local/all-assets"))
+    parser.add_argument("--assets", type=Path, default=Path("local/cooked"))
     parser.add_argument("--recording", type=Path, action="append", required=True)
     voices = parser.add_mutually_exclusive_group(required=True)
     voices.add_argument("--voice", type=int, action="append")
@@ -87,31 +87,34 @@ def main():
                         help="Also measure each quarter-second of the full line at a fixed alignment")
     args = parser.parse_args()
     snapshot = Snapshot(args.assets)
-    field_path = snapshot.resolve("fields/mappings.json", 340, "field.json")
-    field = snapshot.json(field_path)
-    speech = snapshot.json("audio/speech/mappings.json")
-    rates = {}
-    for group in field["audio"].get("speech", []):
-        for voice in group["ids"]:
-            if voice in rates:
-                raise ValueError(f"duplicate speech ID: {voice}")
-            rates[voice] = group.get("sample_rate")
-    templates = {}
+    field_path = snapshot.resolve("bindings/fields.jsonc", 340, "field.jsonc")
+    spec = snapshot.json(field_path)["audio"]
+    bindings = snapshot.mapping("bindings/voices.jsonc")
+    available = {}
     silent = {}
-    for voice in (rates if args.all else args.voice):
-        clock = rates[voice]
-        source = speech[str(voice)]
-        if isinstance(source, dict):
-            # Named silence has a playback clock but no waveform to correlate.
-            timing = source["silence"].copy()
-            if clock is not None:
-                timing["sample_rate"] = clock
-            silent[str(voice)] = {"name": logical(source["name"]), "silence": timing, "match": None}
-            continue
-        data = snapshot.read(f"audio/speech/{logical(source)}")
+    for group in spec["speech"]:
+        for key in group["ids"]:
+            sound = snapshot.json(f"{key}/sound.jsonc")
+            if sound["kind"] != "voice":
+                raise ValueError("recorded voice selection requires a Voice resource")
+            for original, target in bindings.items():
+                if target != key:
+                    continue
+                voice = int(original)
+                if not isinstance(sound["source"], str):
+                    silent[voice] = sound["source"]["silence"]
+                    continue
+                if voice in available:
+                    raise ValueError(f"duplicate recorded voice selection: {voice}")
+                available[voice] = sound["source"], group["sample_rate"] or sound["sample_rate"]
+    templates = {}
+    for voice in (available if args.all else args.voice):
+        if voice in silent:
+            raise ValueError(f"voice {voice} is declared silence and has no identifiable audio passage")
+        path, clock = available[voice]
+        data = snapshot.read(path)
         pcm, rate = read(data)
-        if clock is not None:
-            rate = clock
+        rate = clock or rate
         # Use a short prefix that remains present even when dialogue is advanced.
         count = min(len(pcm), rate * 3 // 10)
         if not np.any(pcm[:count]):
@@ -119,12 +122,12 @@ def main():
         templates[voice] = (pcm, count, rate, hashlib.sha256(data).hexdigest())
     result = {"method": "PCM16 mono projection; normalized FFT registration at the original sample rate",
               "audio_device": False, "assets_modified": False,
-              "content": {path: pin for path, (_, pin) in snapshot.files.items()}, "recordings": []}
+              "content": {path: pin for path, (_, pin) in snapshot.files.items()}, "declared_silence":silent, "source_inputs":snapshot.source_inputs,"recordings": []}
     for path in args.recording:
         channels, rate = read_channels(path)
         pcm = channels.mean(axis=1)
         record = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                  "sample_rate": rate, "frames": len(pcm), "voices": silent.copy()}
+                  "sample_rate": rate, "frames": len(pcm), "voices": {}}
         for voice, (template, count, expected_rate, digest) in templates.items():
             if rate != expected_rate:
                 raise ValueError("sample-rate mismatch; this tool does not resample")
