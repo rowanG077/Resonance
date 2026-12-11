@@ -170,6 +170,8 @@ pub(super) enum TextureEffect {
     RedChannel,
     /// A translucent atlas pattern clipped by the glyph's alpha.
     GlyphPattern,
+    /// A portrait staged inside the authored skit frame.
+    SkitPortrait,
 }
 impl Surface {
     /// Source, sampler source, frame mask and color mask images; the pipeline
@@ -227,6 +229,9 @@ impl SurfaceKey {
                 UiInterpolation::Centroid => defs.push("CENTROID_UI"),
                 UiInterpolation::Sample => defs.push("MULTISAMPLED_UI"),
             }
+        }
+        if self.2 == TextureEffect::SkitPortrait {
+            defs.push("SKIT_PORTRAIT");
         }
         if self.2 == TextureEffect::RedChannel {
             defs.push("RED_CHANNEL");

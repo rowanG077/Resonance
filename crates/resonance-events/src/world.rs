@@ -676,6 +676,27 @@ pub struct ActorMotion {
     pub target: [f32; 3],
     pub speed: f32,
 }
+impl ActorMotion {
+    pub(crate) fn toward(
+        from: [f32; 3],
+        target: [f32; 3],
+        speed_or_duration: i32,
+    ) -> Result<Self, String> {
+        let distance = (0..3)
+            .map(|axis| (target[axis] - from[axis]).powi(2))
+            .sum::<f32>()
+            .sqrt();
+        let speed = if speed_or_duration < 0 {
+            distance / (speed_or_duration as u32 & 0x7fff_ffff).max(1) as f32
+        } else {
+            speed_or_duration as f32
+        };
+        if !(speed > 0. || distance < 1.) {
+            return Err("actor movement has zero speed".into());
+        }
+        Ok(Self { target, speed })
+    }
+}
 #[derive(Debug, Clone)]
 pub struct Attachment {
     pub actor: i32,
@@ -1488,6 +1509,18 @@ impl GameWorld {
     }
     pub fn brightness(&self) -> f32 {
         1. - self.fade.as_ref().map_or(255., |f| f.alpha(self.tick)) as u8 as f32 / 255.
+    }
+    pub(crate) fn actor_is_moving(&self, id: i32) -> bool {
+        if let Some(scene) = &self.skit {
+            return scene
+                .portraits
+                .values()
+                .find(|p| p.id == id)
+                .is_some_and(|p| p.motion.is_some());
+        }
+        self.actors
+            .get(&id)
+            .is_some_and(|actor| actor.motion.is_some())
     }
     pub fn actor_for_resource(&self, resource: u32) -> Option<&Actor> {
         self.actors.values().find(|a| a.resource == resource)

@@ -774,18 +774,9 @@ impl NativeHost<'_> {
             NativeCall::MoveActor => {
                 if let Some(actor) = self.world.actors.get_mut(&a[0]) {
                     let target = [a[1] as f32, a[2] as f32, a[3] as f32];
-                    let distance = (0..3)
-                        .map(|i| (target[i] - actor.position[i]).powi(2))
-                        .sum::<f32>()
-                        .sqrt();
-                    let speed = if a[4] < 0 {
-                        distance / (a[4] as u32 & 0x7fff_ffff).max(1) as f32
-                    } else {
-                        a[4] as f32
-                    };
-                    require(speed > 0. || distance < 1., "actor movement has zero speed")?;
-                    actor.motion = Some(crate::world::ActorMotion { target, speed });
-                    actor.set_movement_speed(speed);
+                    let motion = crate::ActorMotion::toward(actor.position, target, a[4])?;
+                    actor.set_movement_speed(motion.speed);
+                    actor.motion = Some(motion);
                 }
             }
             NativeCall::SetActorOrientation => {
