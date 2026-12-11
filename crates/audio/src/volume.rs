@@ -76,6 +76,14 @@ impl Fade {
         self.value_at(0)
     }
 
+    /// Limit both endpoints to the music slider level while retaining the fade clock.
+    pub fn with_ceiling(mut self, level: u8) -> Self {
+        let ceiling = f32::from(level.min(127)) / 127.;
+        self.initial = self.initial.min(ceiling);
+        self.target = self.target.min(ceiling);
+        self
+    }
+
     /// Preview an offset from the current position without advancing playback.
     pub fn value_at(&self, frames: u64) -> f32 {
         let elapsed = self.elapsed.saturating_add(frames);

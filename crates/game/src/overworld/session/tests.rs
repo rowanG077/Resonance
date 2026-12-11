@@ -1310,6 +1310,16 @@ fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
         &Default::default(),
     )?;
     Arc::get_mut(&mut session.assets).unwrap().skits = Arc::new(prepared);
+    let settings = &mut session
+        .events
+        .world
+        .party
+        .as_mut()
+        .unwrap()
+        .settings
+        .preferences;
+    settings.event_voiceover = false;
+    settings.volumes.music = 80;
     session.start_skit(450, true, false, None)?;
     assert_eq!(session.active_skit.as_ref().unwrap().title, "Event scene");
     assert!(session.checkpoint().is_err());
@@ -1381,6 +1391,17 @@ fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
             .count(),
         1
     );
+    let music: Vec<_> = session
+        .events
+        .world
+        .audio_commands
+        .iter()
+        .filter_map(|command| match command {
+            resonance_events::AudioCommand::MusicVolume { volume, .. } => Some(*volume),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(music, [40, 127]);
     assert!(session.checkpoint().is_ok());
     Ok(())
 }

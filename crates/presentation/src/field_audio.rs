@@ -615,7 +615,10 @@ fn voice_completion(command: &AudioCommand) -> Option<Arc<AtomicBool>> {
 enum Message {
     Battle(u64, battle::Command),
     LeaveField,
-    EnterField(Arc<Assets>),
+    EnterScene {
+        assets: Arc<Assets>,
+        reset_music_volume: bool,
+    },
     Script(AudioCommand),
     Movie(bool),
     Stereo(bool),
@@ -662,9 +665,15 @@ impl Control {
         }
         Ok(())
     }
+    #[cfg(test)]
     fn enter_field(&mut self, assets: impl Into<Arc<Assets>>) -> Result<()> {
-        let assets = assets.into();
-        self.enqueue(Message::EnterField(assets.clone()))?;
+        self.enter_scene(assets.into(), true)
+    }
+    fn enter_scene(&mut self, assets: Arc<Assets>, reset_music_volume: bool) -> Result<()> {
+        self.enqueue(Message::EnterScene {
+            assets: assets.clone(),
+            reset_music_volume,
+        })?;
         self.assets = assets;
         self.in_field = true;
         Ok(())
@@ -970,8 +979,9 @@ impl Frames {
                     (u64::from(duration_ticks) * u64::from(RATE) * UPDATE_RATE_DENOMINATOR)
                         .div_ceil(UPDATE_RATE_NUMERATOR);
                 if let Some(music) = &mut self.music {
+                    let current = music.fade.with_ceiling(self.levels[0]);
                     music.fade =
-                        Fade::from_frames(music.fade.value(), f32::from(volume) / 127., duration)?;
+                        Fade::from_frames(current.value(), f32::from(volume) / 127., duration)?;
                 }
             }
             AudioCommand::Sound {
@@ -1093,13 +1103,14 @@ impl Frames {
                     self.sounds.clear();
                     self.stop_voice()?;
                 }
-                Ok(Message::EnterField(assets)) => {
+                Ok(Message::EnterScene {
+                    assets,
+                    reset_music_volume,
+                }) => {
                     self.initialize_studio(&assets)?;
                     self.sound_bindings.fill(None);
                     self.assets = assets;
-                    // Music continues across fields, but scripted fades belong
-                    // to the scene that requested them.
-                    if let Some(music) = &mut self.music {
+                    if reset_music_volume && let Some(music) = &mut self.music {
                         music.fade = Fade::new(1., 1., 0)?;
                     }
                 }
@@ -1145,15 +1156,15 @@ impl Frames {
         let effects_level = f32::from(levels[1]) / 127.;
         let voice_level = self.assets.voice_gains[usize::from(levels[2])];
         let diagnostics = self.assets.diagnostics.clone();
-        if let Some(music) = &mut self.music
+        if self.frame.is_multiple_of(BLOCK_FRAMES as u64)
+            && let Some(music) = &mut self.music
             && diagnostics
                 .attempt(
                     "music playback",
                     music
                         .player
                         .prepare(
-                            block_gains(master, Some(music.fade))
-                                .map(|v| v * music.player.gain(levels[0])),
+                            music.player.gains(master, music.fade, levels[0]),
                             self.frame,
                             &mut self.music_block,
                         )
@@ -1170,7 +1181,7 @@ impl Frames {
             if diagnostics
                 .attempt(
                     "sound playback",
-                    sound.prepare_shared(|| block_gains(master, None).map(|v| v * effects_level)),
+                    sound.prepare_shared(|| block_gains(master).map(|v| v * effects_level)),
                 )?
                 .is_some()
             {
@@ -1287,11 +1298,8 @@ impl Frames {
 }
 
 /// Preview the control updates in the next transport block.
-fn block_gains(master: Fade, music: Option<Fade>) -> [f32; CONTROLS_PER_BLOCK] {
-    std::array::from_fn(|quantum| {
-        let frames = quantum as u64 * CONTROL_FRAMES as u64;
-        master.value_at(frames) * music.as_ref().map_or(1., |fade| fade.value_at(frames))
-    })
+fn block_gains(fade: Fade) -> [f32; CONTROLS_PER_BLOCK] {
+    std::array::from_fn(|quantum| fade.value_at((quantum * CONTROL_FRAMES) as u64))
 }
 impl Iterator for Frames {
     type Item = f32;
@@ -1452,6 +1460,14 @@ fn synchronize_settings(world: &mut World) -> Result<()> {
     Ok(())
 }
 
+/// World cinematics inherit the score and its current fade from the preceding scene.
+fn scene_music(session: &super::new_game::Session) -> Option<(Arc<Assets>, bool)> {
+    let cinematic = session
+        .overworld()
+        .is_some_and(|s| s.session.cinematic.is_some());
+    Some((session.audio.clone()?, !cinematic))
+}
+
 /// Install the current scene's captured bank before its commands or a handoff.
 /// Immediate transitions can precede the ordinary render-ready audio update.
 /// False leaves the bank pending until a full mixer queue can accept it.
@@ -1461,15 +1477,15 @@ fn prepare_scene(world: &mut World) -> Result<bool> {
     {
         recover_handoff(world, error)?;
     }
-    let Some(assets) = world
+    let Some((assets, reset_music_volume)) = world
         .get_resource::<super::new_game::Session>()
-        .and_then(|session| session.audio.clone())
+        .and_then(scene_music)
     else {
         return Ok(true);
     };
     if let Some(Err(error)) = world
         .get_resource_mut::<Control>()
-        .map(|mut control| control.enter_field(assets.clone()))
+        .map(|mut control| control.enter_scene(assets.clone(), reset_music_volume))
         && !recover_handoff(world, error)?
     {
         return Ok(false);
@@ -1643,7 +1659,7 @@ pub(super) fn acknowledge(world: &mut World) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use resonance_events::input::{Button, Buttons};
 
@@ -1746,6 +1762,37 @@ mod tests {
             ensure!(frames.sounds.is_empty(), "vehicle sound {id} kept playing");
         }
         Ok(())
+    }
+
+    pub(crate) fn assert_cinematic_inherits_muted_music(
+        session: crate::new_game::Session,
+    ) -> Result<crate::new_game::Session> {
+        let bank = session.audio.clone().expect("destination bank");
+        let mut assets = synthetic_assets();
+        // Keep the recording longer than the rendered blocks to observe its clock.
+        let recording = crate::audio::Recording::test(&[[12000; 2]; BLOCK_FRAMES * 3], None)?.0;
+        assets.recordings.insert(0, recording);
+        let (source, mut control) = Arc::new(assets).session();
+        control.send(AudioCommand::Music(MusicCommand::Play(0)))?;
+        control.send(AudioCommand::MusicVolume {
+            volume: 0,
+            duration_ticks: 0,
+        })?;
+        let mut frames = source.decoder();
+        assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
+        control.leave_field()?;
+        let mut world = World::new();
+        world.insert_resource(control);
+        world.insert_resource(session);
+        assert!(prepare_handoff(&mut world)?);
+        assert!(Arc::ptr_eq(&world.resource::<Control>().assets, &bank));
+        for _ in 0..BLOCK_FRAMES {
+            assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
+        }
+        let music = frames.music.as_ref().expect("inherited music");
+        assert_eq!(music.id, 0);
+        assert_eq!(music.player.player.position(), (2 * BLOCK_FRAMES) as u64);
+        Ok(world.remove_resource().unwrap())
     }
 
     fn synthetic_assets() -> Assets {
@@ -3384,7 +3431,6 @@ mod tests {
 
     #[test]
     fn score_block_gains_preview_elapsed_time_without_advancing_the_fade() {
-        let master = Fade::new(1., 1., 0).unwrap();
         let duration_ms = 10;
         let duration_frames = (duration_ms * u64::from(RATE)).div_ceil(1000);
         let mut fade = Fade::new(1., 0., duration_ms).unwrap();
@@ -3394,7 +3440,7 @@ mod tests {
             let elapsed = elapsed_frames + quantum as u64 * CONTROL_FRAMES as u64;
             (1. - elapsed as f64 / duration_frames as f64) as f32
         });
-        assert_eq!(block_gains(master, Some(fade)), expected);
+        assert_eq!(block_gains(fade), expected);
         assert_eq!(
             fade.value(),
             expected[0],
@@ -3403,7 +3449,7 @@ mod tests {
         fade.advance(duration_frames - elapsed_frames - 1);
         assert!(fade.value() > 0.);
         fade.advance(1);
-        assert_eq!(block_gains(master, Some(fade)), [0.; CONTROLS_PER_BLOCK]);
+        assert_eq!(block_gains(fade), [0.; CONTROLS_PER_BLOCK]);
     }
 
     #[test]
@@ -3414,24 +3460,39 @@ mod tests {
         let (source, mut control) = assets.clone().session();
         let mut frames = source.decoder();
         control.send(AudioCommand::Music(MusicCommand::Play(0)))?;
-        control.levels([0, 127, 127])?;
+        control.levels([80, 127, 127])?;
         frames.frame()?;
         for (volume, duration_ticks) in [(0, 0), (50, 0), (0, 120)] {
             control.send(AudioCommand::MusicVolume {
                 volume,
                 duration_ticks,
             })?;
-            frames.frame()?;
-            let previous = frames.music.as_ref().unwrap().fade.value();
+            for _ in 0..BLOCK_FRAMES {
+                frames.frame()?;
+            }
+            let previous = frames.music.as_ref().unwrap().fade;
+            if duration_ticks > 0 {
+                assert!(previous.value() > previous.value_at(2));
+            }
             control.leave_field()?;
             frames.frame()?;
-            assert!(frames.music.as_ref().unwrap().fade.value() <= previous);
+            assert_eq!(
+                frames.music.as_ref().unwrap().fade.value(),
+                previous.value_at(1)
+            );
 
+            control.enter_scene(assets.clone(), false)?;
+            frames.frame()?;
+            assert_eq!(
+                frames.music.as_ref().unwrap().fade.value(),
+                previous.value_at(2)
+            );
+            control.leave_field()?;
             control.enter_field(assets.clone())?;
             control.send(AudioCommand::Music(MusicCommand::Play(0)))?;
             frames.frame()?;
             assert_eq!(frames.music.as_ref().unwrap().fade.value(), 1.);
-            assert_eq!(frames.levels[0], 0, "keep the user's music setting");
+            assert_eq!(frames.levels[0], 80, "keep the user's music setting");
         }
         control.enter_field(assets)?;
         control.send(AudioCommand::MusicVolume {

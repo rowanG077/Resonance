@@ -154,7 +154,8 @@ impl Recording {
         let tables: Tables = serde_json::from_slice(tables)
             .with_context(|| format!("decode {}", resonance_audio::effect::recipe::TABLES))?;
         tables.mix.validate()?;
-        let gains = std::array::from_fn(|i| tables.mix.volume[i]);
+        let mut gains = std::array::from_fn(|i| tables.mix.volume[i]);
+        gains[0] = 0.;
         ensure!(!cancelled(), "music preparation cancelled");
         Ok(Arc::new(Self { main, gains }))
     }
