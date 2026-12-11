@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 enum TemplateKind {
     Projectiles,
     Scene,
-    Enemy(u8),
+    Enemy(u16),
     Effects,
 }
 
@@ -86,7 +86,7 @@ struct Contact {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AuthoredAction {
-    enemy: u8,
+    enemy: u16,
     content: super::content_evidence::Evidence,
     index: usize,
     clock: u64,
@@ -1568,11 +1568,16 @@ fn pinned_json(template: &Template) -> Result<Value> {
     match template.kind {
         TemplateKind::Projectiles => template.content.projectiles(),
         TemplateKind::Scene => Ok(serde_json::to_value(template.content.scene()?.0)?),
-        TemplateKind::Enemy(id) => Ok(
-            serde_json::json!({"records": resonance_importer::inspect_enemy_projectiles(
-            &template.content.source()?, id, |path| template.content.read(path)
-        )?}),
-        ),
+        TemplateKind::Enemy(id) => {
+            let original =
+                u8::try_from(id).context("enemy ID exceeds the GameCube source range")?;
+            let records = resonance_importer::inspect_enemy_projectiles(
+                &template.content.source()?,
+                original,
+                |path| template.content.read(path),
+            )?;
+            Ok(serde_json::json!({"records": records}))
+        }
         TemplateKind::Effects => super::content_evidence::effect_value(template.content.effects()?),
     }
 }

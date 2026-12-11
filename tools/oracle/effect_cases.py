@@ -21,6 +21,7 @@ SIZES = (8, 16, 32)
 SPRITE_PIXELS = (16, 24, 32)
 REFRACTION_PIXELS = (64, 80, 96)
 LIFETIMES = (1, 2, 30, 60, 90)
+# GameCube draws 9 with a transparent atlas cell. IDs 16–19 emit no sprite.
 INVISIBLE_EMOTES = {9, 16, 17, 18, 19}
 EMPTY_PALETTES = tuple(range(105, 110))
 ALPHAS = (32, 128, 200, 255)

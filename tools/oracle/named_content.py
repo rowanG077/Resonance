@@ -14,7 +14,7 @@ import subprocess
 import effect_sources
 import resolved_content
 
-CONTENT_VERSION = 144  # Synthetic fixture writer only; Rust validates real descriptors.
+CONTENT_VERSION = 146  # Synthetic fixture writer only; Rust validates real descriptors.
 
 
 def logical(path):
