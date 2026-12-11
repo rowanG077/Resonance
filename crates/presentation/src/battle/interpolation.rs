@@ -627,6 +627,7 @@ mod tests {
 
     fn weapon(owner: &resonance_battle::ModelFrame) -> resonance_battle::WeaponFrame {
         resonance_battle::WeaponFrame {
+            normal_draw_override: None,
             owner: owner.actor,
             slot: Some(resonance_battle::WeaponSlot(0)),
             attachment: Some(resonance_battle::WeaponAttachment::Bone(0)),
@@ -998,6 +999,7 @@ mod tests {
         ] {
             let owner = model();
             let weapon = resonance_battle::WeaponFrame {
+                normal_draw_override: None,
                 texture: Some(WeaponTextureFrame {
                     texture: 0,
                     offset: [0., start],

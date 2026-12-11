@@ -96,6 +96,7 @@ pub(crate) fn falcon(
             AttackEvent::EffectAt {
                 appearance: effect(2),
                 origin: AttackOrigin::Bone(resonance_battle::MeleeAnchor {
+                    group: None,
                     resource: model.resource,
                     bone: u16::try_from(bone)?,
                 }),

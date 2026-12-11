@@ -201,7 +201,9 @@ pub struct NormalContinuation {
 pub(crate) struct ComboWindow {
     pub opens_at: u32,
     pub retry_at: Option<u32>,
-    pub buffer_until: u32,
+    pub ends_at: u32,
+    /// Final updates of the attack timeline that discard new player inputs.
+    pub closed_input_ticks: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -286,6 +288,7 @@ pub(crate) struct Controller {
     last_horizontal: i8,
     pub(crate) horizontal_delta: i16,
     pub(crate) run_ticks: u8,
+    pub(crate) guard_hold: u8,
     target_ticks: u16,
     pub(crate) running_left: bool,
     pub(crate) selector_turn_pending: bool,
@@ -294,6 +297,7 @@ pub(crate) struct Controller {
 impl Controller {
     pub(crate) fn cancel_action(&mut self) {
         self.run_ticks = 0;
+        self.guard_hold = 0;
     }
 
     pub(crate) fn resume_ground_input(&mut self) {
@@ -318,6 +322,7 @@ impl Controller {
             last_horizontal: 0,
             horizontal_delta: 0,
             run_ticks: 0,
+            guard_hold: 0,
             target_ticks: 0,
             running_left: false,
             selector_turn_pending: false,
@@ -1097,7 +1102,12 @@ impl Battle {
                 );
         if (stopping || moving) && replaces_movement {
             self.set_task(index, ActorTask::None);
-            self.actors[index].movement.locomotion = Locomotion::Idle;
+            if !intent
+                .action
+                .is_some_and(|candidate| self.player_ground_attack(actor, candidate.action))
+            {
+                self.actors[index].movement.locomotion = Locomotion::Idle;
+            }
         }
         if ordinary || (stopping || moving) && replaces_movement {
             self.execute_ground_command(actor, &definition, cues)?;
@@ -1193,10 +1203,7 @@ impl Battle {
         ) {
             return;
         }
-        if sequence
-            .combo
-            .is_none_or(|window| sequence.age > window.buffer_until)
-        {
+        if !sequence.accepts_combo_input() {
             return;
         }
         let Some(control) = self.runtime[index].control.as_ref() else {
@@ -1205,6 +1212,16 @@ impl Battle {
         let owner = &self.actors[index];
         let input = control.combo_input;
         let combo = self.runtime[index].combo;
+        // The outgoing attack commits the link. Discard attack and arte edges
+        // on the update that actually starts the successor's pose.
+        if combo.normal_links != 0
+            && matches!(sequence.normal, Some(NormalState::Attack(_)))
+            && sequence.age == 0
+            && owner.hit_stop == 0
+            && (input.attack.pressed || input.technique.pressed || input.assigned_arte.is_some())
+        {
+            return;
+        }
         let buffered = if let Some(id) = input.assigned_arte {
             self.shortcut_action(actor, id)
                 .map(BufferedAction::Technique)
@@ -1247,30 +1264,55 @@ impl Battle {
         }
     }
 
+    fn ready_combo_window(&self, sequence: &crate::action::Sequence) -> Option<ComboWindow> {
+        let owner = &self.actors[sequence.actor.index()];
+        if self.escape_ending_phase()
+            || owner.control == Control::Enemy
+            || owner.control_ex_state.counter_active && !owner.equipment.combo_traits.counter_combo
+            || sequence.started_at == self.update
+        {
+            return None;
+        }
+        let window = if owner.control == Control::Auto {
+            sequence.combo?
+        } else {
+            let window = sequence.player_combo_window()?;
+            // A missed first link holds the input until the second link opens.
+            if window
+                .retry_at
+                .is_some_and(|retry| window.opens_at < sequence.age && sequence.age < retry)
+            {
+                return None;
+            }
+            // The request and completion updates can link. Keep a press between them buffered.
+            if matches!(sequence.normal, Some(NormalState::Attack(_)))
+                && matches!(
+                    self.runtime[sequence.actor.index()].combo.buffered,
+                    Some(BufferedAction::Normal(_))
+                )
+                && sequence.pose_blend.as_ref().is_some_and(|blend| {
+                    blend.start > 0 && blend.start < sequence.age && sequence.age < blend.end
+                })
+            {
+                return None;
+            }
+            window
+        };
+        (sequence.age >= window.opens_at).then_some(window)
+    }
+
     pub(crate) fn chain_normal(
         &mut self,
         id: ActionId,
         sequence: &crate::action::Sequence,
+        height: f32,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
-        // Escape prevents the current action from chaining into another.
-        if self.escape_ending_phase() {
-            return Ok(false);
-        }
-        let actor = sequence.actor;
-        let index = actor.index();
-        if self.actors[index].control_ex_state.counter_active
-            && !self.actors[index].equipment.combo_traits.counter_combo
-            || self.actors[index].control == Control::Enemy
-        {
-            return Ok(false);
-        }
-        let Some(window) = sequence.combo else {
+        let Some(window) = self.ready_combo_window(sequence) else {
             return Ok(false);
         };
-        if sequence.started_at == self.update || sequence.age < window.opens_at {
-            return Ok(false);
-        }
+        let actor = sequence.actor;
+        let index = actor.index();
         if self.actors[index].control == Control::Auto {
             // Landing advances its own clock after the pose blend. Ordinary
             // recovery holds the last attack age, so it cannot revisit a checkpoint.
@@ -1293,11 +1335,14 @@ impl Battle {
         };
         let started = match pending {
             BufferedAction::Technique(action) => {
-                if self.can_use_aerial_spell(actor, action) {
-                    self.try_aerial_spell_selection(actor, action, Some(id), cues)?;
+                if self.can_use_aerial_spell(actor, action, height) {
+                    self.try_aerial_spell_selection(actor, action, height, Some(id), cues)?;
                     return Ok(false);
                 }
-                if !self.chain_technique_available(actor, action) {
+                if self.actors[index].control != Control::Auto
+                    && !self.player_arte_height_allows(actor, action, height)
+                    || !self.chain_technique_available(actor, action)
+                {
                     return Ok(false);
                 }
                 let explicit_target = self.runtime[index]
@@ -1321,6 +1366,7 @@ impl Battle {
                     cues,
                 )?;
                 if started {
+                    cues.push(Cue::TechniqueLinked { actor, action });
                     let variety = self.runtime[index].combo.normal_kinds.count_ones() as u8;
                     self.ledger.normal_variety[index] =
                         self.ledger.normal_variety[index].max(variety);
@@ -1392,7 +1438,7 @@ impl Battle {
             || self
                 .combo_technique(actor)
                 .is_some_and(|row| row.capabilities.chains_without_contact);
-        if !contact || sequence.age > window.buffer_until {
+        if !contact || sequence.age > window.ends_at {
             return Ok(false);
         }
         self.advance_ai_combo(actor, sequence.normal)
@@ -1578,7 +1624,12 @@ impl Battle {
             if actor.movement.vertical > 0. && actor.airborne() {
                 actor.movement.airborne_action = true;
             }
-            if actor.movement.airborne_action && !actor.airborne() {
+            // A jump can reach the floor on the selection update. Its first
+            // swing still owns a pose before the next movement visit lands it.
+            if !actor.airborne()
+                && (actor.movement.airborne_action
+                    || sequence.normal.is_some_and(NormalState::airborne))
+            {
                 if sequence.running() {
                     sequence.cancel_attack_events();
                 }
@@ -1609,24 +1660,49 @@ impl Battle {
         recovery
     }
 
-    pub(crate) fn finish_normal_landing(&mut self, sequence: &mut crate::action::Sequence) {
+    /// Returns true if the outgoing attack started its successor on the landing update.
+    pub(crate) fn land_normal(
+        &mut self,
+        id: ActionId,
+        sequence: &mut crate::action::Sequence,
+        height: f32,
+        cues: &mut Vec<Cue>,
+    ) -> Result<bool> {
+        let index = sequence.actor.index();
+        if matches!(
+            self.actors[index].control,
+            Control::Manual | Control::SemiAuto
+        ) {
+            let buffered = self.runtime[index].combo.buffered;
+            match buffered {
+                // Landing interrupts the swing after it consumes a combo slot.
+                Some(BufferedAction::Normal(_)) if self.ready_combo_window(sequence).is_some() => {
+                    self.runtime[index].combo.normal_links += 1;
+                }
+                // Visit the technique at its airborne height. If its chain has
+                // yet to open, the buffer carries into the landing window.
+                Some(BufferedAction::Technique(_))
+                    if self.chain_normal(id, sequence, height, cues)? =>
+                {
+                    return Ok(true);
+                }
+                _ => {}
+            }
+        }
         sequence.normal = Some(NormalState::Landing);
-        let previous = sequence.combo.replace(ComboWindow {
+        let ends_at = sequence.age + NORMAL_LANDING_TICKS;
+        sequence.combo = Some(ComboWindow {
             opens_at: sequence.age,
             retry_at: None,
-            buffer_until: sequence.age + NORMAL_LANDING_TICKS,
+            ends_at,
+            // Landing plays the final part of the move after the floor pose blends.
+            closed_input_ticks: sequence.combo.map_or(0, |window| window.closed_input_ticks),
         });
-        // Movement crosses the floor after the attack's input visit. Capture that
-        // update's shortcut if the airborne window could not sample it.
-        if sequence.started_at != self.update
-            && previous.is_none_or(|window| sequence.age > window.buffer_until)
-        {
-            self.sample_action_combo(sequence);
-        }
-        let combo = &mut self.runtime[sequence.actor.index()].combo;
+        let combo = &mut self.runtime[index].combo;
         if matches!(combo.buffered, Some(BufferedAction::Normal(_))) {
             combo.buffered = None;
         }
+        Ok(false)
     }
 
     fn nearest_target(&self, actor: ActorId, avoid: Option<ActorId>) -> Option<ActorId> {
@@ -1737,6 +1813,8 @@ impl Battle {
         let direction =
             crate::distance::planar_direction(target, owner.position, owner.facing_direction);
         owner.facing_direction = direction;
+        owner.movement.direction = direction;
+        owner.movement.ground_turn_origin = None;
         if let Some(control) = &mut self.runtime[actor.index()].control {
             control.selector_turn_pending = true;
         }
@@ -1781,7 +1859,13 @@ pub fn direction_from_heading(heading: f32) -> [f32; 3] {
     [sin, 0., cos]
 }
 
-fn turn_heading(heading: f32, wanted: f32, step: f32, running: bool) -> (f32, bool) {
+fn turn_heading(
+    heading: f32,
+    wanted: f32,
+    step: f32,
+    running: bool,
+    ground_origin: Option<f32>,
+) -> (f32, bool) {
     // Wrapping an already-normalized angle discards small differences at a turn boundary.
     let wrap = |angle: f32| {
         if (-180. ..180.).contains(&angle) {
@@ -1790,12 +1874,30 @@ fn turn_heading(heading: f32, wanted: f32, step: f32, running: bool) -> (f32, bo
             (angle + 180.).rem_euclid(360.) - 180.
         }
     };
-    let mut delta = wrap(wanted - heading);
+    let difference = wanted - heading;
+    // At an exact half-turn, the heading where a ground turn began distinguishes
+    // a fighter still finishing the previous step from one already facing away.
+    let mut delta = match ground_origin {
+        Some(origin) if difference.abs() == 180. => {
+            if difference * (wanted - origin) > 0. {
+                -difference
+            } else {
+                difference
+            }
+        }
+        _ => wrap(difference),
+    };
     if running && delta > RUN_REVERSE_ANGLE {
         delta -= 360.;
     }
     // Angle wrapping can round the final step just beyond its boundary.
-    let ready = step == 0. || delta.abs() <= step + 180. * f32::EPSILON;
+    let ready = step == 0.
+        || match ground_origin {
+            Some(origin) => {
+                delta.abs() < step || delta.abs() == step && delta * (wanted - origin) <= 0.
+            }
+            None => delta.abs() <= step + 180. * f32::EPSILON,
+        };
     let turn = if ready { delta } else { delta.signum() * step };
     (wrap(heading + turn), ready)
 }
@@ -1858,7 +1960,7 @@ impl Battle {
             state.facing_direction = direction;
             // Manual flight turns even while its ordinary hover is settling.
             let heading = direction[0].atan2(direction[2]).to_degrees();
-            state.heading = turn_heading(state.heading, heading, turn, false).0;
+            state.heading = turn_heading(state.heading, heading, turn, false, None).0;
         }
         // Physical enemy input also selects its ordinary movement pose. Without
         // these transitions an action blends from an uninterrupted idle clock,
@@ -1893,15 +1995,44 @@ pub(crate) fn snap_heading(actor: &mut crate::Actor, direction: [f32; 3]) {
 
 /// Advance rendered heading toward desired facing without changing movement direction.
 pub(crate) fn face(actor: &mut crate::Actor, direction: [f32; 3], step: f32) -> bool {
-    face_toward(actor, direction, step, false)
+    face_toward(actor, direction, step, false, None, None)
 }
 
-/// A running reversal turns consistently through the rearward arc.
-pub(crate) fn face_running(actor: &mut crate::Actor, direction: [f32; 3], step: f32) -> bool {
-    face_toward(actor, direction, step, true)
+/// Ground movement and its selected normal share the turn already in progress.
+pub(crate) fn face_ground(
+    actor: &mut crate::Actor,
+    direction: [f32; 3],
+    step: f32,
+    locomotion: bool,
+) -> bool {
+    let origin = actor.movement.ground_turn_origin.unwrap_or(actor.heading);
+    face_toward(actor, direction, step, locomotion, Some(origin), None)
 }
 
-fn face_toward(actor: &mut crate::Actor, direction: [f32; 3], step: f32, running: bool) -> bool {
+pub(crate) fn face_selected_normal(
+    actor: &mut crate::Actor,
+    direction: [f32; 3],
+    step: f32,
+) -> bool {
+    if actor.control != Control::SemiAuto {
+        return face_ground(actor, direction, step, false);
+    }
+    // A selected normal can start one update earlier or later when its target
+    // lies on the final turn step. Use the measured ground attack bearing.
+    const DEGREES_PER_RADIAN: f32 = 57.295_79;
+    let goal = direction[0].atan2(direction[2]) * DEGREES_PER_RADIAN;
+    let origin = actor.movement.ground_turn_origin.unwrap_or(actor.heading);
+    face_toward(actor, direction, step, false, Some(origin), Some(goal))
+}
+
+fn face_toward(
+    actor: &mut crate::Actor,
+    direction: [f32; 3],
+    step: f32,
+    running: bool,
+    ground_origin: Option<f32>,
+    goal: Option<f32>,
+) -> bool {
     if direction[0].hypot(direction[2]) <= f32::EPSILON {
         return true;
     }
@@ -1909,8 +2040,9 @@ fn face_toward(actor: &mut crate::Actor, direction: [f32; 3], step: f32, running
     if step != 0. && (actor.movement.turning_disabled || !actor.movement.hover_ready()) {
         return false;
     }
-    let wanted = direction[0].atan2(direction[2]).to_degrees();
-    let (heading, ready) = turn_heading(actor.heading, wanted, step, running);
+    let wanted = goal.unwrap_or_else(|| direction[0].atan2(direction[2]).to_degrees());
+    let (heading, ready) = turn_heading(actor.heading, wanted, step, running, ground_origin);
+    actor.movement.ground_turn_origin = ground_origin.filter(|_| !ready);
     actor.heading = heading;
     ready
 }

@@ -750,7 +750,7 @@ fn rejected_automatic_combo_checks_wait_for_the_authored_retry() -> Result<()> {
     expected.next_u16();
     for age in 2..6 {
         sequence.age = age;
-        assert!(!battle.chain_normal(id, &sequence, &mut Vec::new())?);
+        assert!(!battle.chain_normal(id, &sequence, 0., &mut Vec::new())?);
         assert_eq!(
             battle.random.state(),
             expected.state(),
@@ -759,10 +759,10 @@ fn rejected_automatic_combo_checks_wait_for_the_authored_retry() -> Result<()> {
     }
     sequence.age = 6;
     expected.next_u16();
-    assert!(!battle.chain_normal(id, &sequence, &mut Vec::new())?);
+    assert!(!battle.chain_normal(id, &sequence, 0., &mut Vec::new())?);
     assert_eq!(battle.random.state(), expected.state());
     sequence.age = 7;
-    assert!(!battle.chain_normal(id, &sequence, &mut Vec::new())?);
+    assert!(!battle.chain_normal(id, &sequence, 0., &mut Vec::new())?);
     assert_eq!(battle.random.state(), expected.state());
     Ok(())
 }

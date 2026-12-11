@@ -52,7 +52,8 @@ fn item_armor_blocks_reaction_and_stun_while_preserving_damage() {
                 rule.reaction,
                 result,
                 [0.; 3],
-                false
+                false,
+                crate::damage::ContactMode::Ordinary
             )
             .is_none()
         );

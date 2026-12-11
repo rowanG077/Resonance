@@ -71,6 +71,7 @@ fn thrown_weapon_uses_current_equipment_and_retains_existing_projectiles() -> Re
     )?;
     let mut frame = frame();
     frame.weapons.push(crate::WeaponFrame {
+        normal_draw_override: None,
         attachment: None,
         owner: ActorId(0),
         slot: Some(crate::WeaponSlot(0)),
@@ -143,6 +144,8 @@ fn effect_frame() -> BattleFrame {
                 effect_center: state.effect_origin(),
                 state,
                 activity: crate::Activity::Idle,
+                paralysis_recoil: false,
+                normal_landing_attack: false,
                 cast_releasing: false,
                 cast_target: None,
                 stun_remaining: 0,

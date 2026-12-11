@@ -294,7 +294,8 @@ fn forced_reaction_preserves_mitigation_rng_and_earlier_condition_decisions() {
                         rule.reaction,
                         result,
                         [1., 0., 0.],
-                        false
+                        false,
+                        crate::damage::ContactMode::Ordinary
                     ),
                     Some(crate::reaction::ContactReaction::Hurt { .. })
                 ));

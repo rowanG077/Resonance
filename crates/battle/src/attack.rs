@@ -16,7 +16,6 @@ pub use hammer::{HammerProjectile, HammerRing};
 pub use shot::{ProjectileScatter, ProjectileShot};
 
 const ATTACK_BRAKING: f32 = 0.4125;
-const RECOVERY_PER_LINK: u32 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct AttackPose {
@@ -144,6 +143,11 @@ pub enum AttackEvent {
     },
     /// Select the single hammer once on paid entry: plain, ice, or poison.
     ChooseHammer([Arc<crate::ActionDefinition>; 3]),
+    /// Postpone the first follow-up for an actor below the specified proficiency.
+    DelayChainBelowProficiency {
+        minimum: u8,
+        ticks: u16,
+    },
     /// Select Grave Blade once on paid entry with Earth and at least 200 uses.
     ChooseGraveBlade([Arc<crate::ActionDefinition>; 2]),
     /// Select ground or airborne entry once after payment.
@@ -170,7 +174,7 @@ pub enum AttackEvent {
     },
     Trail {
         slot: WeaponSlot,
-        duration: u16,
+        duration: crate::WeaponTrailDuration,
     },
     Voice {
         sound: Sound,
@@ -336,6 +340,8 @@ pub struct PreparedAttack {
     /// Technique chaining opens at this age; ordinary combos come from the controller.
     pub chain_at: Option<u16>,
     pub chain_retry_at: Option<u16>,
+    /// Last gameplay age for a player to request a follow-up. Omission uses the attack end.
+    pub combo_input_until: Option<u16>,
     /// Gameplay age at which recovery may begin, after the last event.
     pub end_at: u16,
     /// None keeps the actor's current pose.
@@ -354,6 +360,7 @@ impl PreparedAttack {
             contact_recovery: None,
             chain_at: None,
             chain_retry_at: None,
+            combo_input_until: None,
             end_at,
             opening: None,
             recovery_pose: None,
@@ -379,6 +386,11 @@ impl PreparedAttack {
                 |retry| self.chain_at.is_some_and(|at| retry >= at) && retry <= self.end_at
             ),
             "attack combo retry is outside its chaining timeline"
+        );
+        ensure!(
+            self.combo_input_until
+                .is_none_or(|until| self.chain_at.is_some() && until <= self.end_at),
+            "attack combo input deadline is outside its chaining timeline"
         );
         let mut contact_end = None;
         for (index, (at, event)) in self.events.iter().enumerate() {
@@ -605,6 +617,7 @@ impl PreparedAttack {
                 ),
                 AttackEvent::UseItem(item) => ensure!(*item != 0, "empty enemy item identity"),
                 AttackEvent::Voice { .. }
+                | AttackEvent::DelayChainBelowProficiency { .. }
                 | AttackEvent::FaceTarget
                 | AttackEvent::Notice { .. }
                 | AttackEvent::Trail { .. }
@@ -711,7 +724,6 @@ fn advance_contact(
     sequence: &mut crate::action::Sequence,
     contacts: &mut crate::contact::Contacts,
     cues: &mut Vec<Cue>,
-    highlighted_trail: bool,
     waiting: bool,
 ) -> Result<()> {
     let actor = sequence.actor;
@@ -720,8 +732,8 @@ fn advance_contact(
             cues.push(Cue::WeaponTrail {
                 actor,
                 slot,
-                duration: 1,
-                highlighted: highlighted_trail,
+                // The countdown consumes one tick before this contact's draw visit.
+                duration: crate::WeaponTrailDuration::AtLeast(2),
             });
         }
         if waiting {
@@ -730,10 +742,10 @@ fn advance_contact(
                 id,
                 &window.definition,
                 &window.struck,
-                Some(&window.positions),
+                Some(&window.origins),
             )?;
         } else {
-            window.positions.clear();
+            window.origins.clear();
             contacts.melee(actor, id, &window.definition, &window.struck)?;
         }
         if !waiting {
@@ -846,12 +858,8 @@ pub(crate) fn step(
         sequence.definition = Arc::clone(&variants[choice as usize]);
         return step(battle, id, sequence, run, contacts, items, cues);
     }
-    let highlighted_trail = battle
-        .prepared
-        .technique(actor, sequence.action)
-        .is_some_and(|row| row.capabilities.spell || row.capabilities.family.is_some());
     let combo_recovery = if sequence.normal.is_some() && !battle.actors[index].airborne() {
-        u32::from(battle.runtime[index].combo.normal_links) * RECOVERY_PER_LINK
+        battle.runtime[index].combo.normal_recovery_ticks()
     } else {
         0
     };
@@ -903,7 +911,7 @@ pub(crate) fn step(
                 }
             }
             if sequence.age < recover_at {
-                advance_contact(id, sequence, contacts, cues, highlighted_trail, false)?;
+                advance_contact(id, sequence, contacts, cues, false)?;
                 return Ok(None);
             }
             if let AttackEvent::Land {
@@ -917,10 +925,11 @@ pub(crate) fn step(
         }
     };
     if sequence
-        .contact_blend_ends
-        .is_some_and(|end| sequence.age >= end)
+        .pose_blend
+        .as_ref()
+        .is_some_and(|blend| sequence.age >= blend.end)
     {
-        sequence.contact_blend_ends = None;
+        sequence.pose_blend = None;
         if sequence.melee.is_some()
             || attack.events[next_event..].iter().any(|(_, event)| {
                 matches!(
@@ -955,6 +964,13 @@ pub(crate) fn step(
             break;
         }
         match event {
+            AttackEvent::DelayChainBelowProficiency { minimum, ticks } => {
+                if battle.actors[index].proficiency < *minimum
+                    && let Some(window) = &mut sequence.combo
+                {
+                    window.opens_at += u32::from(*ticks);
+                }
+            }
             AttackEvent::UseItem(item) => {
                 battle.release_enemy_item(actor, sequence.target, *item, cues)?;
             }
@@ -1067,7 +1083,7 @@ pub(crate) fn step(
                 sequence.melee = Some(crate::melee::Window {
                     definition: Arc::clone(contact),
                     remaining: *duration,
-                    positions: Vec::new(),
+                    origins: Vec::new(),
                     struck: Vec::new(),
                 });
             }
@@ -1464,7 +1480,6 @@ pub(crate) fn step(
                     actor,
                     slot: *slot,
                     duration: *duration,
-                    highlighted: highlighted_trail,
                 });
             }
             AttackEvent::Voice { sound, priority } => {
@@ -1628,7 +1643,7 @@ pub(crate) fn step(
                 }
                 if let Some(settle) = settle {
                     // Landing changes the pose, not the lifetime of an active strike.
-                    advance_contact(id, sequence, contacts, cues, highlighted_trail, false)?;
+                    advance_contact(id, sequence, contacts, cues, false)?;
                     if battle.runtime[index].body_bypass_ticks == 0 {
                         battle.runtime[index].body_bypass &= attack.events[next_event + 1..]
                             .iter()
@@ -1717,8 +1732,7 @@ pub(crate) fn step(
                 armor.received = 0;
             }
             AttackEvent::Pose(pose) => {
-                sequence.contact_blend_ends =
-                    (pose.blend != 0).then_some(sequence.age + u32::from(pose.blend));
+                sequence.begin_pose_blend(pose.blend);
                 pose.play(battle, index);
             }
             AttackEvent::PartialPose { pose, bones } => {
@@ -1732,8 +1746,7 @@ pub(crate) fn step(
                     });
             }
             AttackEvent::PoseKeepingParts(pose) => {
-                sequence.contact_blend_ends =
-                    (pose.blend != 0).then_some(sequence.age + u32::from(pose.blend));
+                sequence.begin_pose_blend(pose.blend);
                 battle
                     .model_requests
                     .push(crate::ModelRequest::PlayKeepingParts {
@@ -1763,6 +1776,12 @@ pub(crate) fn step(
                 }),
             AttackEvent::WeaponVisibility(slots) => {
                 for &(slot, visible) in slots {
+                    let hidden = &mut battle.actors[index].hidden_normal_weapons;
+                    if sequence.definition.normal.is_some() && !visible {
+                        hidden.insert(slot);
+                        continue;
+                    }
+                    hidden.remove(&slot);
                     battle.model_requests.push(crate::ModelRequest::Weapon {
                         actor,
                         slot,
@@ -1817,7 +1836,7 @@ pub(crate) fn step(
     if waiting {
         cues.push(Cue::PauseActionEffects(id));
     }
-    advance_contact(id, sequence, contacts, cues, highlighted_trail, waiting)?;
+    advance_contact(id, sequence, contacts, cues, waiting)?;
     // Feedback and redundant cleanup cannot extend gameplay; contacts and landing can.
     if sequence.age >= u32::from(attack.end_at)
         && sequence.melee.is_none()

@@ -243,6 +243,9 @@ impl Battle {
             self.expire_projectile(projectile, cues);
         }
         self.retire_weapon_flights();
+        if let Some(models) = &mut self.models {
+            models.clear_draw_movement();
+        }
         cues.push(Cue::ClearEffects);
         let caster = &self.actors[actor.index()];
         cues.push(Cue::Effect(crate::EffectRequest {
@@ -457,6 +460,7 @@ mod tests {
                 })
                 .collect(),
             secondary_motion: vec![],
+            pose_attractions: Default::default(),
             initial: Playback {
                 clip: 0,
                 frame: 0.,
@@ -580,8 +584,10 @@ mod tests {
             (handed_off.owner, handed_off.hide_hud, handed_off.flash),
             (None, false, 248)
         );
+        let start = battle.actors[0].position;
+        battle.actors[0].movement.vertical = 8.;
         for age in 152..=202 {
-            let frame = battle.step(BattleInput::default())?;
+            let mut frame = battle.step(BattleInput::default())?;
             assert!(
                 !frame
                     .cues
@@ -590,6 +596,12 @@ mod tests {
             );
             if age == 152 {
                 assert_eq!(frame.summon.unwrap().flash, 255);
+                let clock = frame.clock;
+                battle.advance_models(&mut frame, clock, false)?;
+                assert_ne!(frame.actors[0].position, start);
+                for (coordinate, expected) in frame.models[0].world[3].iter().zip(start) {
+                    assert!((coordinate - expected).abs() < 0.0001);
+                }
             }
             if age == 201 {
                 assert_eq!(frame.summon.unwrap().flash, 0);

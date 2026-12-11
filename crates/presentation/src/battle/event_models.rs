@@ -151,6 +151,9 @@ impl State {
                     reception_spheres: None,
                     motions: BTreeMap::new(),
                     secondary_motion: body.secondary_motion.prepare(&body.bone_names)?,
+                    pose_attractions: ModelDefinition::prepare_pose_attractions(
+                        &body.secondary_motion,
+                    ),
                     initial: resonance_battle::Playback {
                         clip: 0,
                         frame: 0.,
@@ -186,10 +189,11 @@ impl State {
                                     && a.bind == b.bind),
                         "event skeleton differs from combat body"
                     );
-                    for clip in source
+                    let body = source
                         .parts
                         .first()
-                        .context("battle event actor has no body")?
+                        .context("battle event actor has no body")?;
+                    for clip in body
                         .clips
                         .iter()
                         .filter(|clip| clip.animation_resource.is_some() == external)
@@ -221,6 +225,11 @@ impl State {
                                 .context("event motion slots exhausted")?
                         };
                         definition.motions.insert(slot, Arc::new(motion));
+                        definition.bind_pose_attractions(
+                            slot,
+                            &clip.pose_chains,
+                            &body.secondary_motion,
+                        )?;
                         clips.insert(key, slot);
                     }
                 }
@@ -305,6 +314,8 @@ impl State {
                     effect_center: actor.template.effect_origin(),
                     state: actor.template.clone(),
                     activity: resonance_battle::Activity::Idle,
+                    paralysis_recoil: false,
+                    normal_landing_attack: false,
                     cast_releasing: false,
                     cast_target: None,
                     stun_remaining: 0,

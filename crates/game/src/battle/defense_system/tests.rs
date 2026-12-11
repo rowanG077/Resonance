@@ -80,6 +80,12 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
             ))
         })
         .collect::<Result<_>>()?;
+    for &(actor, monster) in &members {
+        assert_eq!(
+            prepared.core.actors()[actor.index()].one_damage_per_hit,
+            monster == content.arm
+        );
+    }
     let core = members
         .iter()
         .find(|(_, enemy)| *enemy == content.core.enemy)

@@ -107,7 +107,7 @@ fn falling_queue_targets_the_live_opponent_and_pays_once() -> Result<()> {
 
 #[test]
 fn rejected_falling_queue_is_consumed_without_spending_tp() -> Result<()> {
-    for reason in 0..4 {
+    for reason in 0..5 {
         let mut battle = fixture(Control::Manual);
         assert!(battle.queue_technique(ActorId(0), DIVE)?);
         assert_command(&battle, Some(DIVE), 20, 49);
@@ -124,6 +124,7 @@ fn rejected_falling_queue_is_consumed_without_spending_tp() -> Result<()> {
             3 => {
                 battle.learning_members[0].member.forget(TechniqueId(185))?;
             }
+            4 => battle.actors[0].position[1] = 175.,
             _ => unreachable!(),
         }
         let tp = battle.actors[0].tp;
@@ -154,16 +155,27 @@ fn queued_dive_waits_for_descent_and_respects_menu_pause() -> Result<()> {
 }
 
 #[test]
-fn fresh_aerial_technique_takes_priority_and_is_paid_once() -> Result<()> {
+fn fresh_aerial_technique_starts_on_the_next_update_and_keeps_falling() -> Result<()> {
     let mut battle = fixture(Control::Manual);
-    battle.step(buttons(true, true))?;
-    step_idle(&mut battle, 3)?;
+    battle.actors[0].position[1] = 175.001;
+    let selected = battle.step(buttons(true, true))?;
+    assert_eq!(selected.actors[0].activity, Activity::Approaching);
+    assert_command(&battle, None, 20, 49);
+
+    let first = battle.step(BattleInput::default())?;
+    let (_, sequence) = battle.runtime[0].task().action().unwrap();
+    assert_eq!((sequence.action, sequence.age), (DIVE, 1));
     assert!(
-        battle
-            .sequences()
-            .map(|(_, sequence)| sequence)
-            .any(|row| row.action == DIVE)
+        selected
+            .cues
+            .iter()
+            .chain(&first.cues)
+            .all(|cue| !matches!(cue, Cue::TechniqueLinked { .. }))
     );
+    assert!(first.actors[0].position[1] < selected.actors[0].position[1]);
+    assert_command(&battle, None, 12, 50);
+
+    battle.step(BattleInput::default())?;
     assert_command(&battle, None, 12, 50);
     Ok(())
 }

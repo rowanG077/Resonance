@@ -985,9 +985,10 @@ The example joint names must be replaced with names from the model's GLB.
 The last joint is the terminal guide. A single gravity or damping value applies
 to every joint; an array supplies one value per joint in the same order. Damping
 is signed velocity feedback, so a negative value reverses the previous motion.
-`attraction` defaults to zero. In fields and model previews, a clip selecting this
-chain uses `pose_attraction` instead, which defaults to 0.2. It can be lower or
-higher than normal attraction. Battle dynamics use `attraction` throughout.
+`attraction` defaults to zero. In fields, model previews and battle actor bodies,
+a clip selects chains by name. Each selected chain uses the displayed model’s
+`pose_attraction`, which defaults to 0.2 and can be lower or higher than
+ordinary attraction. Battle equipment uses `attraction`.
 `preserve_rotation`, `lock_rotation_x` and `lock_rotation_y` default to false.
 An optional `collision_plane` names its GLB `anchor` and `normal`, with `offset`
 defaulting to zero and `strength` to one. Chain order is explicit and preserved.
@@ -1744,7 +1745,9 @@ editable names. All definitions stay in this one file.
 
 Select `characters.lloyd.attacks.neutral`, for example, to change Lloyd's neutral
 attack. `duration`, `chain_at`, `chain_retry_at`, `recovery` and event timestamps are gameplay
-ticks. The optional `recovery_pose` plays when the attack enters ordinary
+ticks. The optional `combo_input_until` is the last tick that accepts a player
+follow-up. It defaults to `duration`. An accepted input can wait until its chain
+point after this deadline. The optional `recovery_pose` plays when the attack enters ordinary
 recovery without chaining. Each event is `[tick, command]`; order at the same
 tick is significant.
 `reach` is `[maximum, minimum]` in world units. Poses retain clip frame units and
@@ -1764,11 +1767,11 @@ Grounded up selects `rising`, down selects `thrust`, and side input selects
 `aerial-slash`. `directions` lists allowed successors; `fallback` is the choice
 for other input. An omitted continuation ends the normal combo. An omitted
 `chain_at` means no chaining timestamp, rather than tick zero. `chain_retry_at`
-adds an optional second autonomous combo decision. Automatic actors check these
-authored ages once instead of rolling again on every later recovery update.
+adds a second link. A player input received between links waits for this second
+link. Automatic actors check each authored age once.
 The imported secondary ages are 71 for Colette's thrust and 43 for Sheena's
 finisher, including pose holds. Keep a retry at or after `chain_at` and within
-`duration`. Manual input retains its ordinary buffering window.
+`duration`.
 
 For the first party `neutral`, `thrust` or `low` normal, a `forward` event supplies
 a minimum speed and preserves a faster approach. Other normals and later links

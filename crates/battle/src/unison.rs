@@ -258,11 +258,19 @@ impl Orbit {
     }
 }
 
+/// A staged role has a new body placement before its previous center is republished.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryBody {
+    pub(crate) previous_center: [f32; 3],
+    pub(crate) position: [f32; 3],
+}
+
 #[derive(Clone)]
 struct Combined {
     recipe: usize,
     actors: [ActorId; 2],
     roles: [UnisonRole; 2],
+    entry_bodies: [Option<EntryBody>; 2],
     actions: [Option<ActionId>; 2],
 }
 
@@ -374,6 +382,36 @@ impl State {
         })
     }
 
+    pub(crate) fn entry_body(&self, actor: ActorId) -> Option<EntryBody> {
+        let run = self.run.as_ref()?;
+        if run.phase != UnisonPhase::Combined || run.elapsed != 1 {
+            return None;
+        }
+        let combined = run.combined.as_ref()?;
+        let role = combined.roles.iter().position(|role| role.actor == actor)?;
+        combined.entry_bodies[role]
+    }
+
+    pub(crate) fn includes_body(&self, actor: ActorId) -> bool {
+        let Some(run) = self.run.as_ref().filter(|run| !run.placements.is_empty()) else {
+            return true;
+        };
+        match run.phase {
+            UnisonPhase::Executing => run.target == Some(actor) || !self.holds_actor(actor),
+            UnisonPhase::Combined => {
+                run.target == Some(actor)
+                    || run
+                        .combined
+                        .as_ref()
+                        .unwrap()
+                        .roles
+                        .iter()
+                        .any(|role| role.actor == actor && role.visible)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn owns_commands(&self, actor: ActorId) -> bool {
         self.run
             .as_ref()
@@ -385,6 +423,12 @@ impl State {
             .as_ref()
             .filter(|_| self.staged())
             .and_then(|run| run.target)
+    }
+
+    pub(crate) fn combined(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.phase == UnisonPhase::Combined)
     }
 
     pub(crate) fn holds_opening_combo(&self, actor: ActorId) -> bool {
@@ -520,15 +564,16 @@ impl Battle {
         direction: [f32; 3],
         distance: f32,
         altitude: f32,
-    ) -> Result<()> {
+    ) -> Result<[f32; 3]> {
         let direction = crate::distance::normalize(direction);
         let center = self.actors[target.index()].position;
         let actor = &mut self.actors[owner.index()];
-        actor.position = [
+        let start = [
             center[0] + direction[0] * distance,
             altitude,
             center[2] + direction[2] * distance,
         ];
+        actor.position = start;
         actor.facing_direction = [-direction[0], 0., -direction[2]];
         actor.heading = actor.facing_direction[0]
             .atan2(actor.facing_direction[2])
@@ -549,7 +594,7 @@ impl Battle {
         let correction = distance - gap;
         self.actors[owner.index()].position[0] += direction[0] * correction;
         self.actors[owner.index()].position[2] += direction[2] * correction;
-        Ok(())
+        Ok(start)
     }
 
     /// Install already prepared artwork and action bindings before receiving battle input.
@@ -883,11 +928,21 @@ impl State {
         }
         if run.phase == UnisonPhase::Staging {
             battle.clear_unison_scene(cues);
-            battle.actors[run.target.unwrap().index()].position = [0.; 3];
+            let target = run.target.unwrap();
+            battle.actors[target.index()].position = [0.; 3];
             run.phase = UnisonPhase::Executing;
             run.elapsed = 0;
             run.deadline = 0;
-            run.launch(battle, definition, run.selections[0], cues)?;
+            let first = run.selections[0];
+            run.launch(battle, definition, first, cues)?;
+            let performer = battle.actors[definition.members[first.slot].actor.index()].position;
+            let target = &mut battle.actors[target.index()];
+            let facing = crate::distance::planar_direction(
+                performer,
+                target.position,
+                target.facing_direction,
+            );
+            crate::control::snap_heading(target, facing);
             run.orbit = Some(Orbit::new(&mut battle.random, CAMERA_PITCH));
         }
         if let Some(UnisonInput::Select { pressed_slots }) = input {
@@ -1162,6 +1217,7 @@ impl Run {
             })
             .collect();
         if let Some(models) = &mut battle.models {
+            models.clear_draw_movement();
             models.begin_unison_weapons();
         }
         battle.clear_unison_work(cues);
@@ -1267,6 +1323,7 @@ impl Run {
                         recipe: recipe_index,
                         actors,
                         roles: [first, second],
+                        entry_bodies: [None; 2],
                         actions: [None; 2],
                     });
                     self.completion = None;
@@ -1289,7 +1346,10 @@ impl Run {
         let combined = self.combined.as_mut().unwrap();
         battle.clear_unison_work(cues);
         battle.clear_unison_scene(cues);
-        battle.actors[self.target.unwrap().index()].position = [0.; 3];
+        let target = &mut battle.actors[self.target.unwrap().index()];
+        target.position = [0.; 3];
+        target.movement.forward = 0.;
+        target.movement.vertical = 0.;
         for (slot, &actor) in combined.actors.iter().enumerate() {
             let member = definition
                 .members
@@ -1346,13 +1406,21 @@ impl Run {
         battle.clear_unison_work(cues);
         for (index, role) in combined.roles.iter().enumerate() {
             if let Some(placement) = role.placement {
-                battle.place_unison_actor(
+                let previous_center = battle.actors[role.actor.index()].effect_origin();
+                let start = battle.place_unison_actor(
                     role.actor,
                     target,
                     placement.direction,
                     placement.distance,
                     0.,
                 )?;
+                combined.entry_bodies[index] = Some(EntryBody {
+                    previous_center,
+                    position: start,
+                });
+                if let Some(models) = &mut battle.models {
+                    models.set_next_draw_origin(role.actor, start);
+                }
             }
             battle.start_unison_combination(
                 ActionRequest {

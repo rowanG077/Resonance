@@ -43,6 +43,10 @@ impl ActorSet {
     pub fn insert(&mut self, actor: ActorId) {
         self.0[actor.index() / 64] |= 1 << (actor.index() % 64);
     }
+
+    pub fn remove(&mut self, actor: ActorId) {
+        self.0[actor.index() / 64] &= !(1 << (actor.index() % 64));
+    }
 }
 
 /// Never reused within a battle, including after interruption or completion.
@@ -92,6 +96,7 @@ pub struct RecoveryTraits {
 pub struct Actor {
     pub side: Side,
     pub species: Species,
+    pub one_damage_per_hit: bool,
     /// Enemy information learned before entry, from contact, or through a scan.
     pub weakness_known: bool,
     pub resistance_known: bool,
@@ -100,12 +105,16 @@ pub struct Actor {
     pub control: crate::Control,
     /// Remaining actor updates that display the control mode above the portrait.
     pub control_label_ticks: u8,
+    /// The character's current story state keeps the HUD portrait neutral.
+    pub neutral_portrait: bool,
     /// Current formation/controller slot, independent of stable actor identity.
     pub control_slot: crate::ControllerPort,
     pub availability: crate::ActorAvailability,
     pub guard: crate::Guard,
     pub hp: i32,
     pub tp: u16,
+    /// HP and TP percentages last sampled for the portrait gauge trails.
+    pub gauge_trail_targets: [i16; 2],
     pub control_ex_state: crate::ControlExState,
     pub casting_state: crate::CastingState,
     /// Prepared casting action stored for a later release.
@@ -125,6 +134,8 @@ pub struct Actor {
     /// Profile scale for effects emitted on this actor, independent of body scale.
     pub effect_scale: f32,
     pub secondary_wind: crate::SecondaryWind,
+    /// Slots hidden only while this actor is performing a normal attack.
+    pub hidden_normal_weapons: BTreeSet<Option<WeaponSlot>>,
     pub body: crate::Body,
     pub movement: crate::Movement,
     pub reaction: crate::Reaction,
@@ -139,12 +150,15 @@ impl Actor {
     pub fn new(side: Side, control: crate::Control, equipment: EquipmentAttributes) -> Self {
         Self {
             side,
+            one_damage_per_hit: false,
             weakness_known: false,
             resistance_known: false,
             control,
             control_label_ticks: 0,
+            neutral_portrait: false,
             hp: equipment.max_hp,
             tp: equipment.max_tp,
+            gauge_trail_targets: [0; 2],
             equipment,
             combat_adjustments: Default::default(),
             availability: Default::default(),
@@ -163,6 +177,7 @@ impl Actor {
             control_slot: crate::ControllerPort::One,
             stored_spell: None,
             attack_power: 100,
+            hidden_normal_weapons: BTreeSet::new(),
             proficiency: 0,
             position: [0.; 3],
             heading: 0.,
@@ -184,6 +199,10 @@ impl Actor {
         } else {
             (u32::from(self.tp) * 100 / u32::from(self.equipment.max_tp)) as i16
         }
+    }
+
+    pub(crate) fn sample_gauge_trails(&mut self) {
+        self.gauge_trail_targets = [self.hp_percent(), self.tp_percent()];
     }
 
     pub fn airborne(&self) -> bool {
@@ -349,6 +368,33 @@ pub enum Rejection {
     Unavailable,
 }
 
+/// Contacts can extend a ribbon. Explicit commands and flying weapons set its timer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WeaponTrailDuration {
+    AtLeast(u16),
+    Set(u16),
+    /// A moving weapon refreshes its trail after the action countdown.
+    RefreshAfterCountdown(u16),
+}
+
+impl WeaponTrailDuration {
+    pub fn apply(self, remaining: u16) -> u16 {
+        match self {
+            Self::AtLeast(duration) => remaining.max(duration),
+            Self::Set(duration) | Self::RefreshAfterCountdown(duration) => duration,
+        }
+    }
+
+    /// The duration available to draw on an update that consumed the action countdown.
+    pub fn after_countdown(self) -> Self {
+        match self {
+            Self::AtLeast(duration) => Self::AtLeast(duration.saturating_sub(1)),
+            Self::Set(duration) => Self::Set(duration.saturating_sub(1)),
+            Self::RefreshAfterCountdown(_) => self,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cue {
     TechnicalSmash {
@@ -437,6 +483,11 @@ pub enum Cue {
         source: Option<ActionId>,
         phase: crate::CastPhase,
     },
+    /// An existing attack accepted this technique through its continuation window.
+    TechniqueLinked {
+        actor: ActorId,
+        action: crate::ActionKey,
+    },
     TechniqueQueued {
         actor: ActorId,
     },
@@ -464,13 +515,15 @@ pub enum Cue {
         actor: ActorId,
     },
     UnisonReady,
+    /// Clear the defender’s weapon ribbon paths on an unprotected incoming hit.
+    ClearWeaponTrails {
+        actor: ActorId,
+    },
     /// Optional weapon ribbon. Presentation owns sampling, lifetime and fading.
     WeaponTrail {
         actor: ActorId,
         slot: WeaponSlot,
-        duration: u16,
-        /// Technique feedback uses the shared bright blade palette.
-        highlighted: bool,
+        duration: WeaponTrailDuration,
     },
     /// Presentation owns the color and lifetime; this cannot change actor opacity.
     ActorFlash {
@@ -488,6 +541,8 @@ pub enum Cue {
     ActorPulse {
         actor: ActorId,
         color: [u8; 3],
+        /// Contacts arrive after the target's body has been published for this update.
+        deferred: bool,
     },
     /// Presentation owns camera displacement and controller pulse lifetimes.
     Shake {
@@ -733,6 +788,10 @@ pub struct ActorFrame {
     /// Center sampled at the actor visit, before movement updates its root.
     pub effect_center: [f32; 3],
     pub activity: crate::Activity,
+    /// A command refused by paralysis is playing its recoil pose.
+    pub paralysis_recoil: bool,
+    /// The normal attack's landing phase is still drawing the attack portrait.
+    pub normal_landing_attack: bool,
     /// The paid spell release pose or its recovery, distinct from chanting.
     pub cast_releasing: bool,
     pub cast_target: Option<CastTarget>,
@@ -795,6 +854,8 @@ pub struct BattleFrame {
     pub combat_active: bool,
     /// Actor clocks held during this update, before contacts could start a new hold.
     pub paused_actors: Vec<ActorId>,
+    /// Actors whose own visit was stopped by an Hourglass on this update.
+    pub hourglass_actors: ActorSet,
     pub unison_gauge: i16,
     pub unison_available: bool,
     pub unison: Option<crate::UnisonFrame>,
@@ -804,6 +865,8 @@ pub struct BattleFrame {
     pub item_cooldown: u16,
     pub hourglass_remaining: u16,
     pub scanned_enemies: ActorSet,
+    /// A selected technique changes the material of every ribbon its owner is drawing.
+    pub highlighted_weapon_trails: ActorSet,
     pub update: u64,
     pub targets: Vec<Option<ActorId>>,
     pub target_selector: Option<ActorId>,
@@ -1002,6 +1065,7 @@ pub struct Battle {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) random_inputs: Option<crate::random_inputs::Inputs>,
     pub(crate) unison_gauge: i16,
+    pub(crate) highlighted_weapon_trails: ActorSet,
     pub(crate) unison: crate::unison::State,
     pub(crate) summon_entry: crate::summon_entry::State,
     pub(crate) enemy_presentation: crate::enemy_presentation::State,
@@ -1039,6 +1103,7 @@ pub struct Battle {
     pub(crate) event_boss: Option<ActorId>,
     pub(crate) clock: BattleClock,
     paused_actors: Vec<ActorId>,
+    pub(crate) hourglass_actors: ActorSet,
     pub(crate) next_action: u64,
     pub(crate) pending_cues: Vec<Cue>,
     pub(crate) next_projectile: u64,
@@ -1307,6 +1372,7 @@ impl Battle {
             defer_projectile_anchors: false,
             update: 0,
             unison_gauge: prepared.resources.unison_gauge,
+            highlighted_weapon_trails: ActorSet::default(),
             unison: Default::default(),
             summon_entry: Default::default(),
             enemy_presentation: Default::default(),
@@ -1315,6 +1381,7 @@ impl Battle {
             event_boss: None,
             clock: BattleClock::Running,
             paused_actors: Vec::new(),
+            hourglass_actors: ActorSet::default(),
             next_action: 1,
             next_projectile: 1,
             terminal: Default::default(),
@@ -1438,6 +1505,17 @@ impl Battle {
     /// Publish pending feedback once, after all host mutations.
     pub fn publish(&mut self, mut cues: Vec<Cue>) -> BattleFrame {
         cues.append(&mut self.pending_cues);
+        // Keep the masks through recovery and across a linked normal's selection.
+        for (actor, runtime) in self.actors.iter_mut().zip(&self.runtime) {
+            if !actor.hidden_normal_weapons.is_empty()
+                && runtime
+                    .task()
+                    .action()
+                    .is_none_or(|(_, action)| action.definition.normal.is_none())
+            {
+                actor.hidden_normal_weapons.clear();
+            }
+        }
         let mut frame = self.frame(cues, None);
         frame.model_requests = std::mem::take(&mut self.model_requests);
         frame
@@ -1610,6 +1688,9 @@ impl Battle {
             "invalid battle event return"
         );
         let mut cues = Vec::new();
+        if let Some(models) = &mut self.models {
+            models.clear_draw_movement();
+        }
         for (index, &position) in formation.iter().enumerate() {
             let id = ActorId(index as u8);
             self.interrupt_actor(id, &mut cues);
@@ -1697,6 +1778,7 @@ impl Battle {
         }
         self.sample_cast_inputs(&input.controllers);
         self.sample_target_holds(&input.controllers);
+        self.hourglass_actors = ActorSet::default();
         self.clock = BattleClock::Held;
         let result = if input.paused {
             Ok(Vec::new())
@@ -1879,7 +1961,9 @@ impl Battle {
         let mut body_steps = vec![0.; self.actors.len()];
         if let Some(models) = &mut self.models {
             models.prepare_approach_geometry(&self.actors)?;
+            models.begin_draw_movement(&self.actors, self.update + 1);
         }
+        self.sample_weapon_return_hands();
         self.defer_projectile_anchors = true;
         let actor_result = self.advance_actors(
             &input.controllers,
@@ -1898,6 +1982,7 @@ impl Battle {
         // contacts already collected by earlier actors must not escape into the scene.
         if self.summon_entry.active() {
             self.paused_actors.clear();
+            self.hourglass_actors = ActorSet::default();
             return Ok(());
         }
         let resolve_contacts = self.phase() != crate::BattlePhase::Entry;
@@ -1962,13 +2047,23 @@ impl Battle {
             }
         }
         // The introduction preserves the prepared formation.
-        if resolve_contacts && !self.unison.staged() {
+        if resolve_contacts {
             self.push_bodies(&body_positions, &body_steps, &body_placements);
+            // Attachment callbacks below already choose their pose's drawing position.
+            if let Some(models) = &mut self.models {
+                models.finish_draw_movement(&self.actors);
+            }
         }
         self.attach_defense_arms(defense_arm_positions);
         self.follow_hosted_participants(hosted_positions);
         for index in 0..self.actors.len() {
-            self.advance_weapon_flights(ActorId(index as u8), &mut contacts, cues)?;
+            // The hand uses the current pose at its placement before movement.
+            self.advance_weapon_flights(
+                ActorId(index as u8),
+                body_placements.get(index).copied().flatten(),
+                &mut contacts,
+                cues,
+            )?;
         }
 
         let ids: Vec<_> = self.projectiles.keys().rev().copied().collect();
@@ -2024,7 +2119,9 @@ impl Battle {
             let Some(mut sequence) = self.take_sequence(&id) else {
                 continue;
             };
-            match self.commit_action_transition(id, &mut sequence, transition, cues) {
+            // Player input selects by height before this update moves the actor.
+            let height = body_positions[sequence.actor.index()][1];
+            match self.commit_action_transition(id, &mut sequence, transition, height, cues) {
                 Ok(true) => {
                     self.put_sequence(id, sequence);
                 }
@@ -2266,15 +2363,19 @@ impl Battle {
                 || (self.actors[index].available() && self.unison.holds_opening_combo(actor))
             {
                 let owner = &mut self.actors[index];
+                owner.reaction.advance_contact_feedback();
                 if owner.hit_stop != 0 {
                     owner.hit_stop -= 1;
-                } else {
+                } else if !self.unison.combined()
+                    || !matches!(self.runtime[index].task(), ActorTask::None)
+                {
                     owner
                         .movement
                         .integrate_along(&mut owner.position, owner.reaction.direction);
                     owner.movement.brake(owner.position[1], Activity::Hurt);
                 }
-                *body_step = self.actors[index].movement.forward_step;
+                // An idle combined target keeps its last stride for body separation.
+                *body_step = owner.movement.forward_step;
                 self.constrain_actor(index, Some(before));
                 continue;
             }
@@ -2286,6 +2387,7 @@ impl Battle {
                 continue;
             }
             if self.actors[index].time_stop != 0 {
+                self.hourglass_actors.insert(actor);
                 continue;
             }
             if self.is_captured(actor) {
@@ -2413,6 +2515,7 @@ impl Battle {
         if self.advance_enemy_departure(actor, cues)? {
             return Ok(None);
         }
+        let player_ground_approach = self.player_ground_approach(index);
         let task_movement = match self.runtime[index].task {
             ActorTask::Approach(_) => self.update_approach(actor, cues)?,
             ActorTask::Returning(state) => self.update_recovery_return(actor, state, cues),
@@ -2493,20 +2596,30 @@ impl Battle {
             | ActorTask::EnteringGuard
             | ActorTask::Escaping => false,
         };
-        let entering_attack = self.runtime[index]
-            .task
-            .action()
-            .is_some_and(|(_, sequence)| {
-                sequence.started_at == self.update
-                    && !self.enemy_physical_arte(actor, sequence.action)
-                    && !(self.actors[index].side == Side::Party && self.actors[index].airborne())
-                    && matches!(
-                        sequence.definition.execution,
-                        crate::ActionExecution::Attack(_)
-                    )
+        let action = self.runtime[index].task.action();
+        let entering_ground_arte = player_ground_approach
+            && action.is_some_and(|(_, sequence)| sequence.definition.normal.is_none());
+        let linked_normal = self.runtime[index].combo.normal_links > 0
+            && action.is_some_and(|(_, sequence)| {
+                matches!(
+                    sequence.normal,
+                    Some(crate::control::NormalState::Attack(_))
+                )
             });
-        // Ordinary admission binds before movement; airborne party input keeps its flight visit.
-        if entering_attack {
+        let entering_attack = action.is_some_and(|(_, sequence)| {
+            if linked_normal {
+                return sequence.age == 0;
+            }
+            sequence.started_at == self.update
+                && !self.enemy_physical_arte(actor, sequence.action)
+                && !(self.actors[index].side == Side::Party && self.actors[index].airborne())
+                && matches!(
+                    sequence.definition.execution,
+                    crate::ActionExecution::Attack(_)
+                )
+        });
+        // The linked opening holds translation and retains the last signed step for body push.
+        if entering_attack && !linked_normal && !player_ground_approach {
             self.actors[index].movement.forward_step = 0.;
         }
         let mut movement_handled = task_movement
@@ -2536,6 +2649,7 @@ impl Battle {
         // Explicit traversal starts moving on its authored tick, including admission.
         // Other attacks retain their entry hold, and other movement gates still apply.
         movement_handled |= entering_attack
+            && !entering_ground_arte
             && self.runtime[index]
                 .task
                 .action()
@@ -2596,18 +2710,24 @@ impl Battle {
         &mut self,
         id: ActionId,
         sequence: &mut Sequence,
-        transition: ActionTransition,
+        mut transition: ActionTransition,
+        height: f32,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         if let ActionTransition::Recover {
             remaining,
             landed: true,
-        } = transition
+        } = &mut transition
         {
-            self.finish_normal_landing(sequence);
+            if self.land_normal(id, sequence, height, cues)? {
+                return Ok(false);
+            }
+            *remaining += self.runtime[sequence.actor.index()]
+                .combo
+                .normal_recovery_ticks();
             if let Execution::Recovering { remaining: clock } = &mut sequence.execution {
                 // Recovery already began in midair. Only its landing clock changes.
-                *clock = remaining;
+                *clock = *remaining;
                 return Ok(true);
             }
         }
@@ -2616,7 +2736,8 @@ impl Battle {
             crate::ActionExecution::Attack(_)
         ) && (sequence.normal != Some(crate::control::NormalState::Landing)
             || matches!(transition, ActionTransition::Advance))
-            && (self.chain_enemy(id, sequence, cues)? || self.chain_normal(id, sequence, cues)?)
+            && (self.chain_enemy(id, sequence, cues)?
+                || self.chain_normal(id, sequence, height, cues)?)
         {
             return Ok(false);
         }
@@ -2748,13 +2869,20 @@ impl Battle {
                 return Ok(SequenceStep::Continue);
             }
             sequence.learning = false;
+        } else if !sequence.unison
+            && matches!(
+                sequence.execution,
+                Execution::Attack(crate::attack::AttackRun::Starting)
+            )
+        {
+            // A linked attack is selected one update before it plays its opening pose.
+            let cost = self.action_quote(sequence.actor, sequence.action);
+            let owner = &mut self.actors[index];
+            owner.tp = u32::from(owner.tp).saturating_sub(cost) as u16;
         }
+        let landing_combo_visit = sequence.in_normal_landing_window();
         if let Execution::Recovering { remaining } = &mut sequence.execution {
             let landing = sequence.normal == Some(crate::control::NormalState::Landing);
-            let landing_combo_visit = landing
-                && sequence
-                    .combo
-                    .is_some_and(|window| sequence.age <= window.buffer_until);
             if landing_combo_visit
                 && self
                     .models
@@ -2786,6 +2914,8 @@ impl Battle {
             });
         }
         let contact_recovery = sequence.contact_recovery_requested();
+        let previous_vertical = self.actors[index].movement.vertical;
+        let contacts_before_step = contacts.0.len();
         let recovery = step_sequence(self, id, sequence, contacts, items, cues)?;
         if !self.actors[index].available() {
             cues.push(Cue::Interrupted { action: id });
@@ -2810,6 +2940,29 @@ impl Battle {
             return Ok(SequenceStep::Continue);
         }
         if actor_action {
+            let actor = &self.actors[index];
+            // A grounded martial link cancels the lift but keeps the forward step.
+            // A strike submitted on this visit keeps the usual post-contact link.
+            if contacts.0.len() == contacts_before_step
+                && sequence.normal.is_none()
+                && matches!(
+                    actor.control,
+                    crate::Control::Manual | crate::Control::SemiAuto
+                )
+                && !actor.airborne()
+                && previous_vertical <= 0.
+                && actor.movement.vertical > crate::movement::GROUND_TOLERANCE
+                && let Some(crate::action_selection::BufferedAction::Technique(action)) =
+                    self.runtime[index].combo.buffered
+                && matches!(
+                    self.prepared.actions[action].execution,
+                    crate::ActionExecution::Attack(_)
+                )
+                && self.chain_normal(id, sequence, actor.position[1], cues)?
+            {
+                self.actors[index].movement.vertical = previous_vertical;
+                return Ok(SequenceStep::Finished);
+            }
             return Ok(SequenceStep::Transition(recovery.map_or(
                 ActionTransition::Advance,
                 |remaining| ActionTransition::Recover {
@@ -2849,6 +3002,7 @@ impl Battle {
             clock: self.clock,
             combat_active: self.phase() == crate::BattlePhase::Combat,
             paused_actors: self.paused_actors.clone(),
+            hourglass_actors: self.hourglass_actors,
             unison_gauge: self.unison_gauge,
             unison_available: self.prepared.unison_available,
             unison: self.unison.frame(self.actors.len()),
@@ -2858,6 +3012,7 @@ impl Battle {
             item_cooldown: self.items.cooldown,
             hourglass_remaining: self.hourglass_remaining(),
             scanned_enemies: self.items.revealed,
+            highlighted_weapon_trails: self.highlighted_weapon_trails,
             update: self.update,
             targets: (0..self.actors.len())
                 .map(|index| {
@@ -2880,6 +3035,11 @@ impl Battle {
                     state: actor.clone(),
                     effect_center,
                     activity: runtime.task.activity(actor),
+                    paralysis_recoil: matches!(runtime.task, ActorTask::Paralysis { .. }),
+                    normal_landing_attack: runtime
+                        .task
+                        .action()
+                        .is_some_and(|(_, sequence)| sequence.in_normal_landing_window()),
                     cast_target: runtime.task.action().and_then(|(_, sequence)| {
                         match &sequence.execution {
                             Execution::Casting(crate::casting::CastingRun::Running(cast)) => {
@@ -2918,14 +3078,8 @@ impl Battle {
             model_requests: Vec::new(),
             weapon_flights: self
                 .weapon_flights
-                .iter()
-                .filter(|(_, flight)| !flight.caught)
-                .map(|(&(owner, slot), flight)| crate::WeaponFlightFrame {
-                    owner,
-                    slot,
-                    position: flight.position,
-                    direction: flight.direction,
-                })
+                .values()
+                .filter_map(|flight| flight.shown)
                 .collect(),
             actions: self
                 .sequences()
@@ -3115,6 +3269,7 @@ impl Battle {
         self.clear_matching_technique_command(request.actor, request.action);
         self.actors[request.actor.index()].proficiency = 0;
         if arte {
+            self.select_weapon_trail_palette(request.actor, action);
             self.snapshot_technique_proficiency(request.actor, action);
         }
         let index = request.actor.index();
@@ -3131,6 +3286,18 @@ impl Battle {
         Ok(duration)
     }
 
+    pub(crate) fn select_weapon_trail_palette(&mut self, actor: ActorId, action: crate::ActionKey) {
+        if let Some(technique) = self.prepared.technique(actor, action) {
+            if technique.capabilities.spell || technique.capabilities.family.is_some() {
+                self.highlighted_weapon_trails.insert(actor);
+            } else {
+                self.highlighted_weapon_trails.remove(actor);
+            }
+        } else if self.prepared.actions[action].normal.is_some() {
+            self.highlighted_weapon_trails.remove(actor);
+        }
+    }
+
     /// Commit an action immediately after its admission check.
     pub(crate) fn start_admitted_action(
         &mut self,
@@ -3140,7 +3307,7 @@ impl Battle {
         let (mut action, variation) = self.elemental_action(request.actor, request.action, cues);
         let selected = action;
         let mut learning = false;
-        let debit = if matches!(
+        if matches!(
             &self.prepared.actions[action].execution,
             crate::ActionExecution::Attack(_)
         ) {
@@ -3156,30 +3323,26 @@ impl Battle {
             if let Some(learned) = acquired {
                 action = learned;
                 learning = true;
-                0
             } else {
-                self.action_quote(request.actor, action)
+                ensure!(
+                    self.action_quote(request.actor, action)
+                        <= u32::from(self.actors[request.actor.index()].tp),
+                    "admitted action exceeds available TP"
+                );
             }
-        } else {
-            0
-        };
-        // Commit payment before any action commands execute.
-        ensure!(
-            debit <= u32::from(self.actors[request.actor.index()].tp),
-            "admitted action exceeds available TP"
-        );
+        }
         let (id, mut sequence) = self.allocate_sequence(action, request.actor, request.target)?;
         if action == selected
             && let Some(definition) = variation
         {
             sequence.definition = definition;
         }
+        self.select_weapon_trail_palette(request.actor, action);
         sequence.learning = learning;
         if learning {
             self.request_timed_hold(crate::casting::LEARNING_HOLD_TICKS, None);
         }
         let index = request.actor.index();
-        self.actors[index].tp -= debit as u16;
         {
             self.set_task(index, ActorTask::None);
             let actor = &mut self.actors[index];
@@ -3568,6 +3731,7 @@ impl Battle {
             models.anchor(
                 owner,
                 crate::MeleeAnchor {
+                    group: None,
                     resource: model.resource,
                     bone: u16::from(bone),
                 },

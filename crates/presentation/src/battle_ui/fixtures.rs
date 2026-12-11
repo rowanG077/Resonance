@@ -48,6 +48,8 @@ pub(super) fn actor(layers: Layers) -> resonance_battle::ActorFrame {
         effect_center: actor.effect_origin(),
         state: actor,
         activity: Activity::Idle,
+        paralysis_recoil: false,
+        normal_landing_attack: false,
         cast_releasing: false,
         cast_target: None,
         stun_remaining: 0,

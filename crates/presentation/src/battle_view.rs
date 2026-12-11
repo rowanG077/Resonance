@@ -1113,7 +1113,7 @@ impl View {
             self.model(
                 model.resource,
                 Key::Weapon(model.owner, model.slot),
-                model.visible && actor_visible(frame, model.owner),
+                model.draw_visible() && actor_visible(frame, model.owner),
                 model.tint,
                 Some(default_outline(model.tint[3])),
                 model.material,

@@ -268,6 +268,9 @@ pub struct ContactSounds {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileTraits {
+    /// One point per damaging or absorbed hit, with resistance to forced flinches from ordinary hits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub one_damage_per_hit: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub initial_weakness_known: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

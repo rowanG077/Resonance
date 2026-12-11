@@ -407,6 +407,28 @@ mod tests {
                 (50, 70, 8, 50),
             ]
         );
+        let finisher_contacts =
+            table.normal_attacks[0][4]
+                .events
+                .iter()
+                .filter_map(|(at, event)| match event {
+                    resonance_content::battle_normal::Event::Contact(contact) => {
+                        Some((*at, contact.duration))
+                    }
+                    _ => None,
+                });
+        assert!(finisher_contacts.eq([(14, 7), (22, 7)]));
+        for normal in &table.normal_attacks[4] {
+            use resonance_content::battle_normal::Event;
+            let hide_ticks = normal.events.iter().filter_map(|(at, event)| match event {
+                Event::WeaponVisibility { visible: false, .. } => Some(*at),
+                _ => None,
+            });
+            assert!(
+                hide_ticks.eq([3, 3]),
+                "Sheena hides two cards at the opening blend"
+            );
+        }
         let names = Mappings::new(
             PartyCharacterId::ALL
                 .into_iter()
@@ -414,6 +436,13 @@ mod tests {
                 .collect(),
         )?;
         assert_eq!(table.normal_attacks[1][2].chain_retry_at, Some(71));
+        assert_eq!(table.normal_attacks[1][5].chain_at, Some(4));
+        assert_eq!(table.normal_attacks[1][6].chain_at, None);
+        assert_eq!(table.normal_attacks[4][6].chain_at, None);
+        assert_eq!(table.normal_attacks[1][0].combo_input_until, None);
+        assert_eq!(table.normal_attacks[2][0].combo_input_until, Some(29));
+        assert_eq!(table.normal_attacks[4][0].combo_input_until, Some(33));
+        assert_eq!(table.normal_attacks[8][0].combo_input_until, Some(48));
         assert_eq!(table.normal_attacks[4][4].chain_retry_at, Some(43));
         for (index, clip, rate) in [(0, 34, 0.4), (2, 91, 0.45), (3, 91, 0.45), (4, 35, 0.4)] {
             assert_eq!(
@@ -423,7 +452,7 @@ mod tests {
                     start: 0.,
                     end: None,
                     rate,
-                    blend: 1,
+                    blend: 0,
                     repeat: false,
                 }),
             );
@@ -457,6 +486,18 @@ mod tests {
             )
         };
         let restored = prepare(json.clone())?;
+        for (catalogue, character, ages) in [(1, 1, &[4][..]), (41, 2, &[3, 3][..])] {
+            let attack = restored.martial_attack(catalogue, character)?;
+            let trails: Vec<_> = attack
+                .events
+                .iter()
+                .filter_map(|(at, event)| {
+                    matches!(event, resonance_content::battle_normal::Event::Trail { .. })
+                        .then_some(*at)
+                })
+                .collect();
+            assert_eq!(trails, ages, "opening ribbons for technique {catalogue}");
+        }
         let lloyd = restored.records[PartyCharacterId::Lloyd.index()]
             .voices
             .as_ref()

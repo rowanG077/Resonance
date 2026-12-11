@@ -166,6 +166,7 @@ fn contact_uses_the_first_overlapping_marker_once_for_damage_and_feedback() -> R
         let mut contacts = Contacts::default();
         contacts.push(Contact {
             origin: Origin::Bone(crate::MeleeAnchor {
+                group: None,
                 resource: crate::ResourceId(8),
                 bone: 1,
             }),
@@ -231,7 +232,8 @@ fn hp_drain_uses_nominal_damage_and_requires_an_unsuppressed_hit() -> Result<()>
     battle.actors[1].hp = 1;
     let mut nonlethal = hit;
     nonlethal.prevents_defeat = true;
-    strike(&mut battle, nonlethal)?;
+    let cues = strike(&mut battle, nonlethal)?;
+    assert!(cues.contains(&Cue::ClearWeaponTrails { actor: ActorId(1) }));
     assert_eq!(battle.actors[1].hp, 1);
     assert_eq!(battle.actors[0].hp, 1000);
 
@@ -282,6 +284,26 @@ fn hp_drain_uses_nominal_damage_and_requires_an_unsuppressed_hit() -> Result<()>
     strike(&mut battle, suppressed)?;
     assert_eq!(battle.actors[0].hp, 990);
     assert_eq!(battle.actors[1].reaction.hit_shake_ticks, 0);
+    for protected in [false, true] {
+        let mut battle = fixture()?;
+        let target = &mut battle.actors[1];
+        target.hp = target.equipment.max_hp / 10;
+        target.guard.active = true;
+        target.guard.kind = crate::GuardKind::Special;
+        target.equipment.damage.low_hp_special_guard = protected;
+        let cues = strike(&mut battle, hit)?;
+        let result = hit_result(&cues);
+        assert!(matches!(
+            result.guard,
+            GuardResult::Blocked { special: true, .. }
+        ));
+        assert_eq!(result.hp_change < 0, !protected);
+        assert_eq!(battle.actors[0].hp, 990);
+        assert_eq!(
+            cues.contains(&Cue::ClearWeaponTrails { actor: ActorId(1) }),
+            !protected
+        );
+    }
     let mut battle = fixture()?;
     battle.actors[1].position[0] = 1000.;
     assert!(strike(&mut battle, hit)?.is_empty());
@@ -482,6 +504,10 @@ fn suppressed_contact_keeps_damage_and_ailments_without_guard_reaction_or_succes
         assert_eq!(
             battle.sequence(&ActionId(1)).unwrap().struck_target,
             lethal.then_some(ActorId(1))
+        );
+        assert_eq!(
+            cues.contains(&Cue::ClearWeaponTrails { actor: ActorId(1) }),
+            lethal
         );
         if !lethal {
             assert_eq!(battle.actors[1].reaction.combo_hits, 0);
@@ -762,7 +788,7 @@ fn hit_condition_label_matches_the_condition_and_application_pose() -> Result<()
 fn petrification_stops_target_traversal_but_ordinary_hits_keep_recoil() -> Result<()> {
     use crate::{ActionRequest, AttackEvent, BattleInput};
 
-    for petrifies in [true, false] {
+    for (petrifies, force) in [(true, false), (true, true), (false, false)] {
         let mut target = crate::tests::actor(Side::Party);
         target.position = [-10., 0., 0.];
         target.body.collider = Some(crate::Collider::sphere(1.));
@@ -804,6 +830,7 @@ fn petrification_stops_target_traversal_but_ordinary_hits_keep_recoil() -> Resul
         assert!(battle.actors[1].movement.forward > 0.);
         assert!(battle.runtime[1].body_bypass);
         let mut hit = rule(1);
+        hit.reaction.force = force;
         hit.condition = petrifies.then_some(crate::HitCondition {
             condition: HitAilment::Petrified,
             chance: 100,
@@ -818,6 +845,10 @@ fn petrification_stops_target_traversal_but_ordinary_hits_keep_recoil() -> Resul
                 .any(|cue| matches!(cue, Cue::Interrupted { .. }))
         );
         assert_eq!(battle.actors[1].is_petrified(), petrifies);
+        assert_eq!(
+            cues.contains(&Cue::ClearWeaponTrails { actor: ActorId(1) }),
+            !petrifies || force
+        );
         assert!(!battle.runtime[1].body_bypass);
         assert_eq!(
             battle.actors[1].movement.forward,
@@ -1321,7 +1352,11 @@ fn contacts_update_gauge_and_defeat_state() -> Result<()> {
                     ..rule(100)
                 })
             };
-            resolve_contact(&mut battle, contact)?;
+            let cues = resolve_contact(&mut battle, contact)?;
+            assert_eq!(
+                cues.contains(&Cue::ClearWeaponTrails { actor: ActorId(1) }),
+                affinity == Affinity::Normal && (lethal || (!armored && !active))
+            );
             if active && !lethal {
                 assert_eq!(battle.actors[1].overlimit.remaining(), expected);
             } else {

@@ -102,10 +102,20 @@ impl Reaction {
         self.hit_shake_ticks
     }
 
+    pub(crate) fn advance_contact_feedback(&mut self) {
+        self.hit_shake_ticks = self.hit_shake_ticks.saturating_sub(1);
+        self.impact_ticks = self.impact_ticks.saturating_sub(1);
+    }
+
     pub(crate) fn contact_feedback(&mut self, guard: crate::GuardResult) -> bool {
         const IMPACT_INTERVAL: u8 = 4;
         let repeated = self.impact_ticks != 0;
         self.impact_ticks = IMPACT_INTERVAL;
+        self.start_hit_shake(guard);
+        repeated
+    }
+
+    pub(crate) fn start_hit_shake(&mut self, guard: crate::GuardResult) {
         if !self.hit_shake_disabled {
             self.hit_shake_ticks = match guard {
                 crate::GuardResult::Broken => 14,
@@ -113,7 +123,6 @@ impl Reaction {
                 crate::GuardResult::None => 10,
             };
         }
-        repeated
     }
 
     pub(crate) fn hit_shake_offset(&self) -> [f32; 3] {
@@ -156,7 +165,9 @@ impl Battle {
         target: ActorId,
         suppression_distance: f32,
     ) -> bool {
-        if self.actors[target.index()].reaction.recoil.kind != RecoilKind::Normal {
+        if self.unison.staged()
+            || self.actors[target.index()].reaction.recoil.kind != RecoilKind::Normal
+        {
             return false;
         }
         let Some(leader) = self
@@ -190,6 +201,7 @@ pub(crate) fn respond(
     hit: crate::HitResult,
     direction: [f32; 3],
     suppressed: bool,
+    mode: crate::damage::ContactMode,
 ) -> Option<ContactReaction> {
     const GUARD_BREAK_TICKS: u32 = 45;
     if hit.suppresses_reaction() {
@@ -219,7 +231,10 @@ pub(crate) fn respond(
             .combo_damage
             .saturating_add(hit.amount.max(0));
     }
-    if target.hp <= 0
+    // A staged Unison victim can still recoil after its defeat has been deferred.
+    let defeat_ends_reaction =
+        target.hp <= 0 && !matches!(mode, crate::damage::ContactMode::Unison { held: true, .. });
+    if defeat_ends_reaction
         || target.time_stop != 0
         || matches!(hit.guard, crate::GuardResult::Blocked { special: true, .. })
     {
@@ -276,6 +291,7 @@ pub(crate) fn enter_hurt(target: &mut Actor) {
     target.guard.recovery = 0;
     target.guard.recent_hurt_ticks = 60;
     target.movement.direction = target.facing_direction;
+    target.movement.ground_turn_origin = None;
     target.hit_stop = 0;
     target.movement.acceleration = 0.;
     target.movement.gravity = crate::movement::GRAVITY;
@@ -297,14 +313,17 @@ impl Battle {
     }
 
     /// A failed paralysis check stalls this command without paying its cost.
-    pub(crate) fn begin_paralysis(&mut self, actor: ActorId, cues: &mut Vec<crate::Cue>) {
+    pub(crate) fn begin_paralysis(&mut self, actor: ActorId, cues: &mut Vec<crate::Cue>) -> u8 {
         const PARALYSIS_TICKS: u8 = 60;
         let index = actor.index();
         self.interrupt_actor(actor, cues);
         let owner = &mut self.actors[index];
         owner.reaction.recoil = Default::default();
         owner.guard.active = false;
-        owner.movement.forward = 0.;
+        owner.reaction.direction = owner.facing_direction.map(|v| -v);
+        owner.reaction.start_hit_shake(crate::GuardResult::None);
+        owner.movement.forward = 3.;
+        owner.movement.braking = 0.275;
         owner.movement.acceleration = 0.;
         owner.movement.gravity = if owner.movement.flying {
             0.
@@ -322,6 +341,7 @@ impl Battle {
             actor,
             alternate: true,
         });
+        PARALYSIS_TICKS
     }
 
     pub(crate) fn advance_paralysis(&mut self, actor: ActorId, remaining: u8) -> bool {
@@ -330,10 +350,24 @@ impl Battle {
             return true;
         }
         let owner = &mut self.actors[index];
-        owner.movement.integrate(&mut owner.position);
+        owner
+            .movement
+            .integrate_along(&mut owner.position, owner.reaction.direction);
+        owner.movement.brake(owner.position[1], Activity::Hurt);
         crate::movement::floor(owner);
-        if remaining <= 1 {
-            self.enter_idle(actor);
+        if remaining == 0 {
+            self.model_requests.push(crate::ModelRequest::Common {
+                actor,
+                pose: crate::CommonPose::Idle,
+            });
+            self.set_task(
+                index,
+                ActorTask::Recovering {
+                    remaining: 0,
+                    after_hit: true,
+                    idle_pose: None,
+                },
+            );
         } else {
             self.set_task(
                 index,
@@ -520,6 +554,7 @@ impl Battle {
         if !actor.movement.turning_disabled && actor.movement.hover_ready() {
             actor.facing_direction = crate::control::direction_from_heading(actor.heading);
         }
+        actor.sample_gauge_trails();
         actor.movement.reset_hover();
         actor.secondary_wind.set(false, 0);
         actor.control_ex_state.recover();
