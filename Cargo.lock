@@ -4908,9 +4908,14 @@ dependencies = [
  "libloading 0.9.0",
  "matroska-demuxer",
  "resonance-content",
+ "resonance-events",
+ "resonance-game",
+ "resonance-persistence",
  "serde",
  "serde_json",
  "sha2",
+ "symphonia-script",
+ "tempfile",
 ]
 
 [[package]]
