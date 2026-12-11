@@ -262,7 +262,7 @@ pub(crate) fn model_definition(
         tint: [64, 64, 64, 255],
         body_spheres: vec![],
         reception_spheres: None,
-        fade_on_defeat: false,
+        defeat_appearance: crate::DefeatAppearance::Retain,
         resource: ResourceId(resource),
         initial: Playback {
             clip: motions[0].0,

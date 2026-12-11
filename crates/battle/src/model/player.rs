@@ -1,5 +1,7 @@
 //! Apply pose requests and publish animation readiness for combat transitions.
-use super::{Model, ModelDefinition, MotionBinding, WeaponDefinition, weapon::Weapon};
+use super::{
+    DefeatAppearance, Model, ModelDefinition, MotionBinding, WeaponDefinition, weapon::Weapon,
+};
 use crate::BattleClock;
 use crate::WeaponSlot;
 use crate::{Activity, Actor, ActorAvailability, ActorId, BattleFrame};
@@ -652,6 +654,7 @@ impl Models {
             if let Some(model) = &mut self.models[index] {
                 if !already_advanced && phase != UpdatePhase::FinishPose {
                     model.shown.particle_world = model.shown.world;
+                    model.outgoing_pose_finished = false;
                 }
                 model.world_override = inherited_world;
             }
@@ -767,20 +770,33 @@ impl Models {
                 } else {
                     None
                 };
-                let fading_on_defeat = !model.in_results
-                    && model.definition.fade_on_defeat
-                    && actor.availability == ActorAvailability::Dead;
-                if fading_on_defeat {
-                    let alpha = model.defeat_alpha.get_or_insert(DEFEAT_INITIAL_ALPHA);
-                    if ticking {
-                        *alpha = alpha.saturating_sub(DEFEAT_ALPHA_STEP);
+                let defeat = (!model.in_results && actor.availability == ActorAvailability::Dead)
+                    .then_some(model.definition.defeat_appearance);
+                match defeat {
+                    Some(DefeatAppearance::Fade) => {
+                        let alpha = model.defeat_alpha.get_or_insert(DEFEAT_INITIAL_ALPHA);
+                        if ticking {
+                            *alpha = alpha.saturating_sub(DEFEAT_ALPHA_STEP);
+                        }
+                        tint = [0, 0, 0, *alpha];
                     }
-                    tint = [0, 0, 0, *alpha];
-                } else {
-                    model.defeat_alpha = None;
+                    Some(DefeatAppearance::Darken) => {
+                        model.tint_flash = None;
+                        tint = model.definition.tint;
+                        // A replacement keeps the outgoing motion's completion for this update.
+                        if !actor.airborne()
+                            && (model.outgoing_pose_finished || model.animation.clock.finished)
+                        {
+                            for (channel, previous) in tint[..3].iter_mut().zip(model.shown.tint) {
+                                let minimum = (*channel >> 1) + (*channel >> 2);
+                                *channel = previous.saturating_sub(u8::from(ticking)).max(minimum);
+                            }
+                        }
+                    }
+                    _ => model.defeat_alpha = None,
                 }
                 model.sample_tint(tint);
-                model.shown.depth_write = !fading_on_defeat;
+                model.shown.depth_write = defeat != Some(DefeatAppearance::Fade);
                 model.sample_shadow(actor);
                 Ok(())
             })();

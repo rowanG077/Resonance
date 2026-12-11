@@ -806,7 +806,7 @@ impl Contact {
         if defeated {
             // Only a confirmed defeat earns kill credit and recovery.
             battle.record_technical_smash(actor, self.rule.arte, self.rule.finisher_grade, cues);
-            battle.enter_death(actor, cues);
+            battle.enter_contact_death(actor, cues);
             if self.rule.finisher_grade && battle.actors[actor_index].side == Side::Enemy {
                 battle.ledger.finisher();
             }

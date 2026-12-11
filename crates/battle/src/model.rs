@@ -335,11 +335,18 @@ pub struct MainMotionObservation {
     pub finished: bool,
 }
 
+/// How the actor's body is drawn after defeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefeatAppearance {
+    Retain,
+    Darken,
+    Fade,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelDefinition {
     pub tint: [u8; 4],
-    /// Corpse artwork fades when it has no persistent defeated pose.
-    pub fade_on_defeat: bool,
+    pub defeat_appearance: DefeatAppearance,
     pub resource: ResourceId,
     /// Skeleton and clips are validated together by the content loader.
     pub skeleton: Skeleton,
@@ -1022,6 +1029,7 @@ pub(crate) struct Model {
     fixture_defeated_hidden: bool,
     tint_flash: Option<[u8; 3]>,
     defeat_alpha: Option<u8>,
+    outgoing_pose_finished: bool,
     preserve_pose_update: Option<u64>,
     world_override: Option<Matrix>,
     released_hurt: Option<[Option<u16>; 2]>,
@@ -1124,6 +1132,7 @@ impl Model {
             fixture_defeated_hidden: false,
             tint_flash: None,
             defeat_alpha: None,
+            outgoing_pose_finished: false,
             preserve_pose_update: None,
             world_override: None,
             palette: None,
@@ -1726,22 +1735,23 @@ impl Model {
         let mut blend = 8;
         let (clip, repeat) = match activity {
             Activity::Defeated => {
-                blend = if self.definition.fade_on_defeat || !grounded {
-                    4
-                } else {
-                    12
-                };
-                (
-                    if self.definition.fade_on_defeat || grounded {
+                use crate::death::DefeatPose;
+                let fading = self.definition.defeat_appearance == DefeatAppearance::Fade;
+                let clip = match (fading, actor.reaction.defeat_pose) {
+                    (false, DefeatPose::Preserve) => return Ok(()),
+                    (false, DefeatPose::Hit) => {
+                        blend = 4;
+                        self.hurt_clip(false)
+                    }
+                    _ => {
+                        blend = if fading { 4 } else { 12 };
                         reaction
                             .defeated
                             .or(reaction.down)
                             .or(reaction.stagger_down)
-                    } else {
-                        reaction.hurt[0]
-                    },
-                    false,
-                )
+                    }
+                };
+                (clip, false)
             }
             Activity::Guarding => (
                 reaction.guard[usize::from(!grounded && !actor.movement.flying)],
@@ -1896,6 +1906,7 @@ impl Model {
         if std::mem::take(advance) {
             self.sample_main(true)?;
         }
+        self.outgoing_pose_finished |= self.animation.clock.finished;
         Ok(())
     }
 

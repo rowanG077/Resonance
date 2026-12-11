@@ -161,6 +161,9 @@ impl Battle {
         };
         motion.validate()?;
         current.position = observed.position;
+        if current.availability == crate::ActorAvailability::Dead {
+            current.reaction.defeat_pose = crate::death::DefeatPose::at_visit(current);
+        }
         current.heading = observed.heading;
         current.facing_direction = observed.facing_direction;
         current.movement = motion;

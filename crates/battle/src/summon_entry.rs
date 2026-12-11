@@ -432,7 +432,7 @@ mod tests {
             tint: [64, 64, 64, 255],
             body_spheres: vec![],
             reception_spheres: None,
-            fade_on_defeat: false,
+            defeat_appearance: crate::DefeatAppearance::Retain,
             resource: crate::ResourceId(7),
             skeleton: Skeleton {
                 bones: vec![Bone {

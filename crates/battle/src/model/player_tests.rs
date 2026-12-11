@@ -486,10 +486,64 @@ fn visual_faults_cannot_reject_committed_equipment() -> Result<()> {
 }
 
 #[test]
+fn retained_enemy_finishes_its_defeat_motion_before_darkening() -> Result<()> {
+    let mut definition = crate::tests::model_definition(7, [(0, 30.), (1, 2.), (2, 1.), (3, 1.)]);
+    let resource = definition.resource;
+    definition.tint = [64, 32, 16, 200];
+    definition.defeat_appearance = crate::DefeatAppearance::Darken;
+    definition.reactions.defeated = Some(1);
+    definition.reactions.hurt[0] = Some(2);
+    let mut enemy = actor(Side::Enemy);
+    enemy.position[1] = 12.;
+    enemy.movement.vertical = -1.;
+    enemy.movement.gravity = 0.;
+    let mut battle =
+        prepare_actors(vec![enemy, actor(Side::Party), actor(Side::Enemy)], 1).finish()?;
+    let victim = ActorId(0);
+    battle.set_models(models(
+        battle.actors(),
+        [Some(Arc::new(definition)), None, None],
+    )?);
+    battle.enter_contact_death(victim, &mut Vec::new());
+    // An independent action can request a later pose on the fatal update.
+    battle.model_requests.push(ModelRequest::Play {
+        actor: victim,
+        motion: MotionBinding {
+            model: resource,
+            clip: 3,
+        },
+        pose: Default::default(),
+    });
+    let mut frame = battle.publish(Vec::new());
+    battle.advance_models(&mut frame, BattleClock::Running, true)?;
+    assert_eq!(frame.models[0].clip, 3);
+    for visit in 1..=48 {
+        let mut frame = battle.step(BattleInput::default())?;
+        battle.advance_models(&mut frame, BattleClock::Running, true)?;
+        let expected = match visit {
+            1 => (11., 3, [64, 32, 16, 200]),
+            11 => (1., 3, [64, 32, 16, 200]),
+            12 => (0., 3, [63, 31, 15, 200]), // Touchdown with finished airborne motion.
+            13 => (0., 1, [62, 30, 14, 200]), // Collapse replaces the finished motion.
+            14 | 29 => (0., 1, [64, 32, 16, 200]),
+            30 => (0., 1, [63, 31, 15, 200]),
+            45.. => (0., 1, [48, 24, 12, 200]),
+            _ => continue,
+        };
+        let body = &frame.models[0];
+        assert_eq!(
+            (frame.actors[0].position[1], body.clip, body.tint),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn appearance_follows_casting_defeat_holds_revival_and_results() -> Result<()> {
     let mut definition = crate::tests::model_definition(7, [(0, 30.), (1, 30.), (2, 30.)]);
     definition.tint = [40, 50, 60, 173];
-    definition.fade_on_defeat = true;
+    definition.defeat_appearance = crate::DefeatAppearance::Fade;
     definition.reactions.defeated = Some(1);
     definition.reactions.stagger_get_up = Some(2);
     let battle = prepare_actors(vec![actor(Side::Party)], 1).finish()?;
