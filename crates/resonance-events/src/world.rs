@@ -125,6 +125,9 @@ pub struct Actor {
     /// Retained native ambient-enable bit; custom lighting updates it from opacity.
     pub(crate) ambient_modulation: bool,
     pub heading_lock: u8,
+    /// Relative movement chooses this lock. Stopping or retargeting the actor
+    /// leaves it set until a destination is reached or a relative move clears it.
+    pub(crate) movement_rotation_lock: bool,
     pub interaction_label: i32,
     pub pushable: bool,
     pub ring_contact_disabled: bool,
@@ -325,9 +328,25 @@ impl Actor {
             .unwrap_or(self.tilt)
             .map(|angle| angle as f32)
     }
+    pub(crate) fn rotation_locked(&self) -> bool {
+        self.heading_lock != 0 || self.movement_rotation_lock
+    }
+    pub(crate) fn update_rotation_lock(&mut self, tick: u32) {
+        if self.rotation_locked() {
+            self.appearance.fixed_heading = Some(self.model_heading());
+        } else {
+            if tick < self.first_update_tick {
+                self.rendered_tilt = None;
+            } else if self.appearance.fixed_heading.is_some() {
+                self.rendered_heading = Some(self.model_heading());
+            }
+            self.appearance.fixed_heading = None;
+        }
+    }
     /// Restore an upright model facing the actor's current heading immediately.
     pub fn reset_model_rotation(&mut self) {
         self.heading_lock = 0;
+        self.movement_rotation_lock = false;
         self.appearance.fixed_heading = None;
         self.rendered_heading = None;
         self.tilt = [0; 2];
@@ -534,6 +553,7 @@ impl Actor {
             opacity: 255,
             ambient_modulation: true,
             heading_lock: 0,
+            movement_rotation_lock: false,
             interaction_label: 2,
             pushable: false,
             ring_contact_disabled: false,
@@ -660,6 +680,18 @@ impl Actor {
         }
         let distance = delta.iter().map(|v| v * v).sum::<f32>().sqrt();
         if distance < 1. {
+            if self.movement_rotation_lock {
+                // A backwards move ends in the held pose, ready for the next turn.
+                self.face(self.model_heading());
+                if !self.grounded {
+                    self.tilt = self.rendered_tilt.unwrap_or(self.tilt);
+                }
+                self.movement_rotation_lock = false;
+                if self.heading_lock == 0 {
+                    self.appearance.fixed_heading = None;
+                    self.rendered_tilt = None;
+                }
+            }
             self.motion = None;
             return;
         }

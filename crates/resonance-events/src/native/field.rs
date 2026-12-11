@@ -763,11 +763,8 @@ impl NativeHost<'_> {
                         )?;
                         actor.motion = Some(crate::world::ActorMotion { target, speed });
                         actor.set_movement_speed(speed);
-                        if a[4] != 0 {
-                            actor.appearance.fixed_heading.get_or_insert(actor.heading);
-                        } else {
-                            actor.appearance.fixed_heading = None;
-                        }
+                        actor.movement_rotation_lock = a[4] != 0;
+                        actor.update_rotation_lock(self.world.tick);
                     }
                 }
             }

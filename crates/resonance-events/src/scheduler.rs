@@ -946,7 +946,7 @@ impl EventRuntime {
             actor.rendered_eye_frame = None;
             actor.rendered_scale = None;
             actor.rendered_heading = None;
-            if actor.heading_lock == 0 {
+            if !actor.rotation_locked() {
                 actor.rendered_tilt = None;
             }
         }

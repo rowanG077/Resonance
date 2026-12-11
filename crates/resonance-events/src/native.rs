@@ -698,18 +698,8 @@ impl NativeHost<'_> {
                 if op == NativeCall::SetActorProperty {
                     match a[1] {
                         7 => {
-                            let flags = a[2] & 15;
-                            actor.heading_lock = flags as u8;
-                            if flags == 0 {
-                                if self.world.tick < actor.first_update_tick {
-                                    actor.rendered_tilt = None;
-                                } else if actor.appearance.fixed_heading.is_some() {
-                                    actor.rendered_heading = Some(actor.model_heading());
-                                }
-                                actor.appearance.fixed_heading = None;
-                            } else if previous == 0 {
-                                actor.appearance.fixed_heading = Some(actor.heading);
-                            }
+                            actor.heading_lock = (a[2] & 15) as u8;
+                            actor.update_rotation_lock(self.world.tick);
                         }
                         4 => actor.target_heading = (a[2] as f32).rem_euclid(360.),
                         MOVEMENT_SPEED => actor.set_movement_speed(a[2] as f32),
@@ -852,7 +842,7 @@ impl NativeHost<'_> {
                             actor.scale_percent[(a[1] - 30) as usize] = a[2];
                         }
                         35 | 36 => {
-                            if actor.heading_lock != 0 || self.world.tick >= actor.first_update_tick
+                            if actor.rotation_locked() || self.world.tick >= actor.first_update_tick
                             {
                                 actor.rendered_tilt.get_or_insert(actor.tilt);
                             }
