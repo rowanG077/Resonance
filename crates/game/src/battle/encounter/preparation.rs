@@ -994,6 +994,10 @@ impl Assets {
         let mut common_members =
             BTreeSet::from([9, 13, 14, 15, 17, 19, 20, 42, 43, 44, 45, 46, 48, 50]);
         let mut performances = Vec::new();
+        let colette_state = ColetteState::from(
+            u32::try_from(options.colette_state).context("negative Colette state")?,
+        );
+        let [_, presea_recovered] = options.victory_story_flags;
         let mut prepared_equipment = BTreeMap::new();
         let mut postures = Vec::new();
         for (slot, input) in self.party_actors.iter().enumerate() {
@@ -1086,6 +1090,11 @@ impl Assets {
                     }
                 }
             }
+            prepared.actor.neutral_portrait = match character {
+                Character::Colette => colette_state == ColetteState::Sealed,
+                Character::Presea => !presea_recovered,
+                _ => false,
+            };
             if character == Character::Colette && options.colette_state != 0 {
                 prepared.actor.body.center_offset[1] += COLETTE_WING_CENTER_RISE;
             }
@@ -1546,9 +1555,6 @@ impl Assets {
             common_members.extend(members);
             feedback
         });
-        let colette_state = ColetteState::from(
-            u32::try_from(options.colette_state).context("negative Colette state")?,
-        );
         let voices = battle::voice::Resolver::new(
             &self.files,
             table,
@@ -1695,6 +1701,7 @@ impl Assets {
                         let body = &self.enemy_models[&enemy].0.body;
                         let anchor = |slot| -> Result<_> {
                             Ok(resonance_battle::MeleeAnchor {
+                                group: None,
                                 resource: model.resource,
                                 bone: *body
                                     .attachments
@@ -1848,6 +1855,7 @@ impl Assets {
                     actor: ids[self.party_actors.len() + slot],
                     host: ids[self.party_actors.len()],
                     anchor: resonance_battle::MeleeAnchor {
+                        group: None,
                         resource: model.resource,
                         bone: bone.try_into()?,
                     },

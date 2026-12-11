@@ -1638,9 +1638,9 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
             resonance_battle::Cue::WeaponTrail {
                 actor: owner,
                 slot,
-                duration: 1..,
+                duration,
                 ..
-            } if owner == actor => Some(slot),
+            } if owner == actor && duration.apply(0) > 0 => Some(slot),
             _ => None,
         }) {
             let tip = |f: &BattleFrame| -> Result<Vec3> {

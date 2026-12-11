@@ -87,6 +87,9 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
         let before_tp = battle.actors[0].tp;
 
         battle.actors[0].attack_power = 70;
+        if mode == Control::SemiAuto {
+            battle.actors[0].casting_state.power_percent = 150;
+        }
         battle.actors[0].stored_spell = Some(crate::ActionKey(8));
         let frame = battle.step(BattleInput::default())?;
         assert_eq!(
@@ -95,6 +98,7 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
         );
         assert_eq!(battle.actors[0].tp, before_tp - 7);
         assert_eq!(battle.actors[0].attack_power, 100);
+        assert_eq!(battle.actors[0].casting_state.power_percent, 100);
         assert_eq!(battle.actors[0].stored_spell, Some(crate::ActionKey(8)));
         assert_eq!(actor_sequence(&battle).0, parent);
 
@@ -105,6 +109,29 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
             Cue::Completed { action } if *action == parent)));
         assert!(!battle.spell_active(ActorId(0), crate::SpellSlot::Primary));
         assert!(battle.spell_active(ActorId(0), crate::SpellSlot::Secondary));
+    }
+    Ok(())
+}
+
+#[test]
+fn touchdown_releases_a_buffered_or_fresh_spell_from_an_open_aerial_link() -> Result<()> {
+    for buffered in [true, false] {
+        let mut battle = fixture(Control::Manual, true);
+        let parent = aerial_normal(&mut battle)?;
+        if buffered {
+            queue_spell(&mut battle)?;
+        } else {
+            until_age(&mut battle, 15)?;
+        }
+        let tp = battle.actors[0].tp;
+        battle.actors[0].position[1] = 1.;
+        battle.actors[0].movement.vertical = -2.;
+        let frame = battle.step(player_buttons(false, !buffered, false, [0, 80]))?;
+        assert_eq!(frame.actors[0].activity, Activity::Recovering);
+        assert!(frame.cues.iter().any(|cue| matches!(cue,
+            Cue::Released { parent: Some(owner), slot: crate::SpellSlot::Secondary, .. }
+                if *owner == parent)));
+        assert_eq!(battle.actors[0].tp, tp - 7);
     }
     Ok(())
 }
@@ -184,22 +211,42 @@ fn quote_rejection_disabled_ex_and_holds_preserve_count_payment_and_dispatch() -
 }
 
 #[test]
-fn preparation_rejects_wrong_identity_and_ground_or_auto_has_no_aerial_prefix() -> Result<()> {
-    let mut prepared = prepared_fixture(Control::Manual, false);
-    prepared.resources.actor_setup[0]
-        .techniques
-        .iter_mut()
-        .find(|row| row.action == crate::ActionKey(8))
-        .unwrap()
-        .capabilities
-        .spell = false;
-    prepared.resources.actor_setup[0].aerial_spells = true;
-    assert!(prepared.finish().is_err());
-    for (mode, height) in [(Control::Manual, 0.1), (Control::Auto, 200.)] {
+fn preparation_and_secondary_release_require_eligible_spells_and_casters() -> Result<()> {
+    for (spell, offensive) in [(false, true), (true, false)] {
+        let mut prepared = prepared_fixture(Control::Manual, true);
+        let command = prepared.resources.actor_setup[0]
+            .techniques
+            .iter_mut()
+            .find(|row| row.action == crate::ActionKey(8))
+            .unwrap();
+        command.capabilities.spell = spell;
+        command.capabilities.offensive = offensive;
+        assert!(prepared.finish().is_err());
+    }
+    for (mode, height, offensive) in [
+        (Control::Manual, 0.1, true),
+        (Control::Auto, 200., true),
+        (Control::Manual, 200., false),
+    ] {
         let mut battle = fixture(mode, true);
-        battle.actors[0].position[1] = height;
+        let command = battle.prepared.actor_setup[0]
+            .techniques
+            .iter_mut()
+            .find(|row| row.action == crate::ActionKey(8))
+            .unwrap();
+        command.capabilities.offensive = offensive;
+        battle.actors[0].casting_state.power_percent = 150;
+        let tp = battle.actors[0].tp;
         let mut cues = vec![];
-        battle.try_aerial_spell_selection(ActorId(0), crate::ActionKey(8), None, &mut cues)?;
+        battle.try_aerial_spell_selection(
+            ActorId(0),
+            crate::ActionKey(8),
+            height,
+            None,
+            &mut cues,
+        )?;
+        assert_eq!(battle.actors[0].tp, tp);
+        assert_eq!(battle.actors[0].casting_state.power_percent, 150);
         assert_eq!(
             battle.technique_uses(ActorId(0), TechniqueId(213)),
             Some(49)
@@ -243,77 +290,78 @@ fn menu_holds_release_and_interrupting_the_parent_preserves_its_resident() -> Re
 }
 
 #[test]
-fn landing_without_an_aerial_chain_window_accepts_spells_after_its_pose_blend() -> Result<()> {
-    for mode in [Control::Manual, Control::SemiAuto] {
-        for (input_at, finishes_airborne) in [
-            (0, false),
-            (2, false),
-            (12, false),
-            (22, false),
-            (23, false),
-            (0, true),
-            (2, true),
-        ] {
-            let mut prepared = prepared_fixture(mode, false);
-            let attack =
-                crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[5]));
-            attack.chain_at = None;
-            attack.recovery = 10;
-            if finishes_airborne {
-                attack.end_at = 1;
-            }
-            Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).motions =
-                Some(missing_motions());
-            let mut battle = prepared.finish()?;
-            let mut model = crate::tests::model_definition(7, [(0, 60.), (99, 8.)]);
-            model.idle_motions = [Some(0), None];
-            battle.set_models(crate::tests::models(
-                &battle.actors,
-                vec![Some(Arc::new(model)), None, None],
-            )?);
-            let parent = aerial_normal(&mut battle)?;
-            // A pre-floor input cannot become a delayed ground cast.
-            battle.step(player_buttons(false, input_at != 0, false, [0, 80]))?;
-            assert_eq!(
-                battle.action_recovery_remaining(parent).is_some(),
-                finishes_airborne
-            );
-            battle.actors[0].position[1] = 1.;
-            battle.actors[0].movement.vertical = -2.;
-            let mut frame = battle.step(player_buttons(false, input_at == 0, false, [0, 80]))?;
-            battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
-            assert_eq!(frame.actors[0].activity, Activity::Recovering);
-            assert_eq!(battle.action_definition(parent), Some(crate::ActionKey(5)));
-            let expected = (input_at <= 22).then_some(input_at.max(6));
-            let mut started = None;
-            for update in 1..=34 {
-                let mut frame =
-                    battle.step(player_buttons(false, update == input_at, false, [0, 80]))?;
-                battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
-                if frame.cues.iter().any(|cue| {
-                    matches!(
-                        cue,
-                        Cue::Started {
-                            actor: ActorId(0),
-                            ..
-                        }
-                    )
-                }) {
-                    started = Some(update);
-                    break;
-                }
-            }
-            assert_eq!(started, expected, "landing input {input_at}");
-            if started.is_some() {
-                assert!(matches!(
-                    battle.activity(ActorId(0)),
-                    Activity::Casting { .. }
-                ));
-            } else {
-                assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
-            }
-            assert!(battle.sequence(&parent).is_none());
+fn landing_opens_its_own_spell_window_after_the_pose_blend() -> Result<()> {
+    // Update zero crosses the floor. The landing pose can first start a cast on update six.
+    for (mode, closed_input_ticks, finishes_airborne, input_at, expected) in [
+        (Control::Manual, None, false, -1, None),
+        (Control::Manual, None, false, 0, None),
+        (Control::Manual, None, false, 1, Some(6)),
+        (Control::Manual, None, false, 22, Some(22)),
+        (Control::Manual, None, false, 23, None),
+        (Control::Manual, Some(12), false, 10, Some(10)),
+        (Control::Manual, Some(12), false, 11, None),
+        (Control::Manual, Some(90), false, 1, None),
+        (Control::Manual, None, true, 0, None),
+        (Control::SemiAuto, None, true, 2, Some(6)),
+    ] {
+        let mut prepared = prepared_fixture(mode, false);
+        let attack =
+            crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[5]));
+        attack.recovery = 10;
+        if finishes_airborne {
+            attack.end_at = 1;
         }
+        attack.chain_at = closed_input_ticks.map(|_| 1);
+        attack.combo_input_until = closed_input_ticks.map(|tail| attack.end_at - tail);
+        Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).motions =
+            Some(missing_motions());
+        let mut battle = prepared.finish()?;
+        let mut model = crate::tests::model_definition(7, [(0, 60.), (99, 8.)]);
+        model.idle_motions = [Some(0), None];
+        battle.set_models(crate::tests::models(
+            &battle.actors,
+            vec![Some(Arc::new(model)), None, None],
+        )?);
+        let parent = aerial_normal(&mut battle)?;
+        battle.step(player_buttons(false, input_at == -1, false, [0, 80]))?;
+        assert_eq!(
+            battle.action_recovery_remaining(parent).is_some(),
+            finishes_airborne
+        );
+        battle.actors[0].position[1] = 1.;
+        battle.actors[0].movement.vertical = -2.;
+        let mut frame = battle.step(player_buttons(false, input_at == 0, false, [0, 80]))?;
+        battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
+        assert_eq!(frame.actors[0].activity, Activity::Recovering);
+        assert_eq!(battle.action_definition(parent), Some(crate::ActionKey(5)));
+        let mut started = None;
+        for update in 1..=34 {
+            let mut frame =
+                battle.step(player_buttons(false, update == input_at, false, [0, 80]))?;
+            battle.advance_models(&mut frame, crate::BattleClock::Running, false)?;
+            if frame.cues.iter().any(|cue| {
+                matches!(
+                    cue,
+                    Cue::Started {
+                        actor: ActorId(0),
+                        ..
+                    }
+                )
+            }) {
+                started = Some(update);
+                break;
+            }
+        }
+        assert_eq!(started, expected, "landing input {input_at}");
+        if started.is_some() {
+            assert!(matches!(
+                battle.activity(ActorId(0)),
+                Activity::Casting { .. }
+            ));
+        } else {
+            assert_eq!(battle.activity(ActorId(0)), Activity::Idle);
+        }
+        assert!(battle.sequence(&parent).is_none());
     }
     Ok(())
 }

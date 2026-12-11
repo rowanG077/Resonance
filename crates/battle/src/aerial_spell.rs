@@ -2,23 +2,33 @@
 use crate::{ActionId, ActorId, Battle, Control, Cue};
 use anyhow::Result;
 
+impl crate::prepare::BattleResources {
+    pub(crate) fn is_aerial_spell(&self, command: &crate::PreparedTechnique) -> bool {
+        command.capabilities.spell
+            && command.capabilities.offensive
+            && command.capabilities.family == Some(crate::ArteFamily::Basic)
+            && self.casting(command.action).is_some()
+    }
+}
+
 impl Battle {
-    pub(crate) fn can_use_aerial_spell(&self, actor: ActorId, action: crate::ActionKey) -> bool {
+    pub(crate) fn can_use_aerial_spell(
+        &self,
+        actor: ActorId,
+        action: crate::ActionKey,
+        height: f32,
+    ) -> bool {
         let index = actor.index();
         self.prepared.actor_setup[index].aerial_spells
             && matches!(
                 self.actors[index].control,
                 Control::Manual | Control::SemiAuto
             )
-            && self.actors[index].airborne()
+            && height > crate::movement::GROUND_TOLERANCE
             && self
                 .prepared
                 .technique(actor, action)
-                .is_some_and(|command| {
-                    command.capabilities.spell
-                        && command.capabilities.family == Some(crate::ArteFamily::Basic)
-                })
-            && self.prepared.casting(action).is_some()
+                .is_some_and(|command| self.prepared.is_aerial_spell(command))
     }
 
     /// Admit first, then release and debit exactly once. The current aerial action continues.
@@ -26,11 +36,12 @@ impl Battle {
         &mut self,
         actor: ActorId,
         action: crate::ActionKey,
+        height: f32,
         parent: Option<ActionId>,
         cues: &mut Vec<Cue>,
     ) -> Result<bool> {
         let index = actor.index();
-        if !self.can_use_aerial_spell(actor, action)
+        if !self.can_use_aerial_spell(actor, action, height)
             || self.spell_active(actor, crate::SpellSlot::Secondary)
             || !self.learned_technique(actor, action).is_some()
             || !self.actors[index].conditions.arte_queue_allowed()
@@ -55,6 +66,7 @@ impl Battle {
                 position: owner.condition_label_origin(),
             });
         }
+        self.actors[index].casting_state.power_percent = 100;
         self.actors[index].attack_power = 100;
         self.dispatch_spell(actor, action, crate::SpellSlot::Secondary, parent, cues)
     }

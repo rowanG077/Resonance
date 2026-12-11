@@ -31,8 +31,8 @@ pub(crate) struct Sequence {
     pub normal: Option<crate::control::NormalState>,
     pub melee: Option<crate::melee::Window>,
     pub contact_target: Option<ActorId>,
-    /// A new primary pose clears its contact latch when blending finishes.
-    pub contact_blend_ends: Option<u32>,
+    /// Action ages at the request and completion of the current primary pose blend.
+    pub pose_blend: Option<std::ops::Range<u32>>,
     /// Any accepted contact, including guard, owned by this action.
     pub contact_made: bool,
     /// Selected Unison artes keep ordinary action playback, with scene-owned admission.
@@ -63,6 +63,28 @@ impl Sequence {
             Execution::Recovering { .. } | Execution::Finished | Execution::Cancelled
         )
     }
+    pub(crate) fn player_combo_window(&self) -> Option<crate::control::ComboWindow> {
+        self.combo.filter(|window| {
+            self.age <= window.ends_at
+                && (self.running() || self.normal == Some(crate::control::NormalState::Landing))
+        })
+    }
+
+    pub(crate) fn accepts_combo_input(&self) -> bool {
+        self.player_combo_window()
+            .is_some_and(|window| window.ends_at - self.age >= window.closed_input_ticks)
+    }
+
+    pub(crate) fn begin_pose_blend(&mut self, ticks: u8) {
+        self.pose_blend = (ticks != 0).then_some(self.age..self.age + u32::from(ticks));
+    }
+
+    /// The landed normal still owns the attack phase through its final chain visit.
+    pub(crate) fn in_normal_landing_window(&self) -> bool {
+        self.normal == Some(crate::control::NormalState::Landing)
+            && self.combo.is_some_and(|window| self.age <= window.ends_at)
+    }
+
     pub fn new(
         key: crate::ActionKey,
         action: &Arc<ActionDefinition>,
@@ -86,7 +108,10 @@ impl Sequence {
                     attack.chain_at.map(|at| crate::control::ComboWindow {
                         opens_at: u32::from(at),
                         retry_at: attack.chain_retry_at.map(u32::from),
-                        buffer_until: u32::from(attack.end_at),
+                        ends_at: u32::from(attack.end_at),
+                        closed_input_ticks: attack
+                            .combo_input_until
+                            .map_or(0, |until| u32::from(attack.end_at - until)),
                     })
                 }
                 _ => None,
@@ -95,7 +120,7 @@ impl Sequence {
             normal: None,
             melee: None,
             contact_target: None,
-            contact_blend_ends: None,
+            pose_blend: None,
             contact_made: false,
             unison: false,
             learning: false,

@@ -29,6 +29,7 @@ pub(super) fn observe(input: &ContactObservation, result: HitResult) -> Result<V
     use Condition::*;
     let owner = &input.owner;
     let target = &input.target;
+    ensure!(!target.one_damage_per_hit, "forced one-damage target");
     let physical = input.rule.kind != DamageKind::Magic;
     let attack = &owner.equipment.damage;
     let defense = &target.equipment.damage;

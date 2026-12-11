@@ -4,7 +4,7 @@ use serde_json::json;
 fn attacks() -> Result<[Attack; 7]> {
     let attack: Attack = serde_json::from_value(json!({
         "continuation":{"directions":14,"fallback":4},
-        "duration":34,"chain_at":19,"recovery":10,"reach":[120,0],
+        "duration":34,"chain_at":19,"combo_input_until":9,"recovery":10,"reach":[120,0],
         "events":[[0,{"pose":{"clip":"slot-30","rate":0.0,"blend":4}}],
             [12,{"contact":{"duration":11,"groups":[0],"shape":{"kind":"box"},
                 "radius":30.0,"height":30.0,"hit":{

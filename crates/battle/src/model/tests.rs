@@ -125,6 +125,34 @@ fn partial_pose_keeps_advancing_during_body_blend_and_blends_out_from_visible_po
     assert_eq!(model.shown.bones, visible.bones);
     model.step(&actor, true)?;
     assert_eq!(model.animation.local[1].translation()[0], 4.4);
+
+    // The part supplies the guide's track. Its root comes from the body clip.
+    let mut definition = (*model.definition).clone();
+    definition.secondary_motion = vec![secondary_chain(0..2)];
+    let child_motion = definition.motions[&0].clone();
+    definition.motions.insert(2, child_motion);
+    Arc::make_mut(definition.motions.get_mut(&0).unwrap())
+        .tracks
+        .clear();
+    for (root_clip, expected_guide_x) in [(0, 2.), (1, 5.)] {
+        definition.initial.clip = root_clip;
+        let mut model = Model::new(Arc::new(definition.clone()), ActorId(0), &actor)?;
+        model.set_bone_scales(vec![(1, [0.; 3])])?;
+        model.play_part(
+            binding(2),
+            Pose {
+                frame: 3.,
+                blend: 1,
+                rate: 0.,
+                ..Default::default()
+            },
+            vec![1],
+        )?;
+        model.step(&actor, true)?;
+        assert_eq!(model.composed_local()[1].translation()[0], 5.);
+        assert_eq!(model.shown.bones[1][3][0], expected_guide_x);
+        assert_eq!(model.shown.bones[1][..3], [[0.; 4]; 3]);
+    }
     Ok(())
 }
 
@@ -266,7 +294,7 @@ fn entry_pose_and_attachments_begin_at_final_placement_and_pause_without_drift()
                     repeat: true,
                 },
             },
-            secondary_motion: vec![],
+            secondary_motion: vec![secondary_chain(0..2)],
         }],
         links: vec![],
     }));
@@ -317,18 +345,24 @@ fn entry_pose_and_attachments_begin_at_final_placement_and_pause_without_drift()
                 .all(|position| position.distance(glam::Vec3::from_array(actor.position)) < 50.)
         );
     }
+    // Two poses drawn at the same place give the carried chain the same motion,
+    // even if combat has already moved one of the actors.
+    let mut moved = actor.clone();
+    moved.position[0] += 64.;
+    let mut moving = model.clone();
+    moving.step_with_phases(&moved, true, true, true, true, [-64., 0., 0.])?;
+    model.step(actor, true)?;
+    let stationary = &model.weapon_frames()[0];
+    let carried = &moving.weapon_frames()[0];
+    assert_ne!(stationary.world, carried.world);
+    assert!(
+        glam::Mat4::from_cols_array_2d(&stationary.bones[0])
+            .abs_diff_eq(glam::Mat4::from_cols_array_2d(&carried.bones[0]), 0.001,)
+    );
     Ok(())
 }
 
-#[test]
-fn secondary_motion_keeps_history_and_leaves_terminal_guides_at_the_sampled_pose() {
-    use resonance_content::animation::transform_point;
-    let position = |model: &Model, bone: usize| {
-        transform_point(
-            model.shown.world,
-            transform_point(model.shown.bones[bone], [0.; 3]),
-        )
-    };
+fn secondary_definition() -> ModelDefinition {
     let mut definition = (*definition()).clone();
     definition.skeleton.bones.push(Bone {
         name: "guide".into(),
@@ -341,6 +375,19 @@ fn secondary_motion_keeps_history_and_leaves_terminal_guides_at_the_sampled_pose
         },
     });
     definition.secondary_motion = vec![secondary_chain(0..3)];
+    definition
+}
+
+#[test]
+fn secondary_motion_keeps_history_and_leaves_terminal_guides_at_the_sampled_pose() {
+    use resonance_content::animation::transform_point;
+    let position = |model: &Model, bone: usize| {
+        transform_point(
+            model.shown.world,
+            transform_point(model.shown.bones[bone], [0.; 3]),
+        )
+    };
+    let definition = secondary_definition();
     let mut subject = actor();
     subject.position = [0., 50., 0.];
     let mut animated = Model::new(Arc::new(definition.clone()), ActorId(0), &subject).unwrap();
@@ -386,6 +433,129 @@ fn secondary_motion_keeps_history_and_leaves_terminal_guides_at_the_sampled_pose
     let mut invalid = (*animated.definition).clone();
     invalid.secondary_motion[0].joints[1].node = 255;
     assert!(Model::new(Arc::new(invalid), ActorId(0), &subject).is_err());
+}
+
+#[test]
+fn secondary_chains_follow_the_sampled_clip_through_pose_changes() -> Result<()> {
+    let mut body = secondary_definition();
+    let chain = body.secondary_motion[0].clone();
+    body.secondary_motion.push(chain.clone());
+    let mut source = resonance_content::secondary_motion::Definition::from_chains(
+        vec![("hair".into(), chain.clone()), ("cape".into(), chain)],
+        &["root", "hand", "guide"].map(String::from),
+    )?;
+    source.chains[0].pose_attraction = 0.8;
+    body.pose_attractions = ModelDefinition::prepare_pose_attractions(&source);
+    // Shared event clips select chains by name, and the receiving body supplies the gain.
+    source.chains[0].pose_attraction = 0.2;
+    source.chains[1].name = "event cape".into();
+    body.bind_pose_attractions(0, &["event cape".into()], &source)?;
+    body.bind_pose_attractions(1, &["hair".into()], &source)?;
+    body.motions.insert(
+        2,
+        Arc::new(Motion {
+            duration_frames: 10.,
+            tracks: vec![],
+        }),
+    );
+    let selected_clip = MotionBinding {
+        model: body.resource,
+        clip: 1,
+    };
+    let omitted_clip = MotionBinding {
+        clip: 2,
+        ..selected_clip
+    };
+
+    let mut actor = actor();
+    actor.position[1] = 50.;
+    let mut selected = Model::new(Arc::new(body), ActorId(0), &actor)?;
+    // Give the springs a displacement on the buffered switch to clip 1.
+    actor.position[0] += 10.;
+    selected.play(selected_clip, 0., 0., false, 0)?;
+    selected.step(&actor, true)?;
+    assert_eq!(
+        selected.secondary[0].positions(),
+        selected.secondary[1].positions()
+    );
+
+    let mut control = selected.clone();
+    let body = Arc::make_mut(&mut control.definition);
+    body.pose_attractions.clear();
+    body.secondary_motion[0].attraction = 0.8;
+    selected.step(&actor, true)?;
+    control.step(&actor, true)?;
+    for (chain, expected) in selected.secondary.iter().zip(&control.secondary) {
+        assert_eq!(chain.positions(), expected.positions());
+    }
+    assert_ne!(
+        selected.secondary[0].positions(),
+        selected.secondary[1].positions()
+    );
+
+    // A selected chain takes the authored target on the first positive
+    // blend sample. The same joint blends normally without the selection.
+    for model in [&mut selected, &mut control] {
+        let outgoing = model.animation.local[1].value();
+        model.play(selected_clip, 7., 0., false, 4)?;
+        model.step(&actor, true)?;
+        assert_eq!(model.animation.local[1].value(), outgoing);
+        model.step(&actor, true)?;
+    }
+    assert!(selected.shown.blend_weight > 0. && selected.shown.blend_weight < 1.);
+    assert_eq!(selected.shown.blend_weight, control.shown.blend_weight);
+    crate::tests::assert_close(selected.animation.local[1].translation()[0], 9., 0.00001);
+    assert!(control.animation.local[1].translation()[0] < 9. - 0.00001);
+
+    // Cut to the rest target, then blend from the last authored translation.
+    for _ in 0..5 {
+        selected.step(&actor, true)?;
+    }
+    selected.play(omitted_clip, 0., 0., false, 1)?;
+    selected.step(&actor, true)?;
+    assert_eq!(selected.animation.local[1].translation()[0], 2.);
+    selected.play(selected_clip, 2., 0., false, 4)?;
+    selected.step(&actor, true)?;
+    assert_eq!(selected.animation.local[1].translation()[0], 2.);
+    selected.step(&actor, true)?;
+    crate::tests::assert_close(selected.animation.local[1].translation()[0], 8., 0.00001);
+
+    // Both clips supply the same stationary transforms. Clip 1 selects both chains.
+    let ordinary_clip = MotionBinding {
+        clip: 0,
+        ..selected_clip
+    };
+    let pose = Pose {
+        blend: 1,
+        rate: 0.,
+        ..Default::default()
+    };
+    let mut body = (*selected.definition).clone();
+    body.secondary_motion[1] = secondary_chain(1..3);
+    body.pose_attractions[1].clips.insert(selected_clip.clip);
+    let mut parts = Model::new(Arc::new(body), ActorId(0), &actor)?;
+    parts.play_part(selected_clip, pose, vec![0])?;
+    parts.play_part(ordinary_clip, pose, vec![0, 1])?;
+    parts.step(&actor, true)?;
+    let mut expected = parts.clone();
+    let body = Arc::make_mut(&mut expected.definition);
+    // The earlier mask supplies the hair root. The other mask supplies the cape root.
+    body.secondary_motion[0].attraction = body.pose_attractions[0].gain;
+    body.pose_attractions.clear();
+    let mut full = parts.clone();
+    full.play(ordinary_clip, 0., 0., false, 0)?;
+    parts.play_part(ordinary_clip, Pose { blend: 4, ..pose }, vec![0])?;
+
+    // The buffered partial and full-body replacements retain those two gains.
+    actor.position[0] += 10.;
+    expected.step(&actor, true)?;
+    for model in [&mut full, &mut parts] {
+        model.step(&actor, true)?;
+        for (chain, control) in model.secondary.iter().zip(&expected.secondary) {
+            assert_eq!(chain.positions(), control.positions());
+        }
+    }
+    Ok(())
 }
 
 fn actor() -> Actor {
@@ -1335,6 +1505,26 @@ fn replacement_during_blend_retains_its_baseline_and_reaches_each_endpoint() -> 
                 rate: 0.,
                 repeat: false,
             };
+            definition.weapons.push(Arc::new(WeaponDefinition::new(
+                WeaponSlot(0),
+                0,
+                vec![WeaponLayerDefinition {
+                    resource: ResourceId(8),
+                    skeleton: definition.skeleton.clone(),
+                    motions: definition.motions.clone(),
+                    playback: WeaponPlayback::Owner {
+                        offset: 0,
+                        fallback: 0,
+                        initial: Playback {
+                            rate: 0.5,
+                            ..definition.initial
+                        },
+                    },
+                    secondary_motion: vec![],
+                    texture_animation: None,
+                }],
+                vec![],
+            )?));
             let mut models = models(battle.actors(), [Some(Arc::new(definition))])?;
             models.models[0].as_mut().unwrap().set_rate(0.5)?;
             let mut frame = battle.publish(Vec::new());
@@ -1381,6 +1571,10 @@ fn replacement_during_blend_retains_its_baseline_and_reaches_each_endpoint() -> 
             assert_eq!(
                 frame.models[0].bones[1][3][0],
                 if blend == 1 { 6. } else { expected_x }
+            );
+            assert_eq!(
+                frame.weapons[0].bones[1][3][0],
+                frame.models[0].bones[1][3][0]
             );
             let shown = frame.models[0].clone();
             models.advance(&mut frame, clock, false)?;
@@ -1871,6 +2065,8 @@ fn melee_uses_this_updates_pose_and_drawing_does_not_advance_it_twice() -> Resul
     let anchors = definition.contact_anchors(&ContactAttachments::Groups(vec![0, 0]))?;
     let direct = definition.contact_anchors(&ContactAttachments::BodyBone(1))?;
     assert_eq!(direct.len(), 1);
+    assert_eq!(direct[0].group, None);
+    assert!(anchors.iter().all(|anchor| anchor.group == Some(0)));
     assert_eq!(
         (direct[0].resource, direct[0].bone),
         (anchors[0].resource, anchors[0].bone)
@@ -1894,6 +2090,7 @@ fn melee_uses_this_updates_pose_and_drawing_does_not_advance_it_twice() -> Resul
             contact_recovery: None,
             chain_at: None,
             chain_retry_at: None,
+            combo_input_until: None,
             recovery_pose: None,
             end_at: 4,
             recovery: 1,
@@ -2036,6 +2233,7 @@ fn bone_projectile_uses_current_pose_and_moves_on_its_authored_update() -> Resul
         models.anchor(
             ActorId(0),
             crate::MeleeAnchor {
+                group: None,
                 resource: ResourceId(7),
                 bone,
             },
@@ -2133,6 +2331,24 @@ fn external_model_samples_hold_and_blend_without_advancing_a_combat_clock() -> R
         10.
     );
     assert_eq!(sampled.0.animation.clock.rate, 0.);
+
+    // A scene controller scales the displayed rest target, including on held samples.
+    let mut body = (*definition()).clone();
+    body.secondary_motion.push(secondary_chain(0..2));
+    let mut scene = ModelSampler::new(Arc::new(body), ActorId(0), &actor)?;
+    for scale in [0., 2.] {
+        let adjust = |index, _: &Bone, local: pose::LocalPose| {
+            if index == 1 {
+                local.with_scale([scale; 3])
+            } else {
+                local
+            }
+        };
+        let (model, _) = scene.sample(&actor, complete, false, &adjust)?;
+        let guide = model.bones[1];
+        assert_eq!(guide[3][0], 2.);
+        assert_eq!([guide[0][0], guide[1][1], guide[2][2]], [scale; 3]);
+    }
     Ok(())
 }
 

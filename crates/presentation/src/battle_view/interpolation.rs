@@ -270,7 +270,7 @@ pub(crate) fn continuous_weapon(
         && a.slot == b.slot
         && a.attachment == b.attachment
         && a.resource == b.resource
-        && a.visible == b.visible
+        && a.draw_visible() == b.draw_visible()
         && a.bones.len() == b.bones.len()
         && if a.attachment.is_some() {
             continuous_owner()

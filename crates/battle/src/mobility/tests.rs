@@ -109,10 +109,76 @@ fn jump_and_landing_recover_without_artwork() {
     let airborne = battle.actors[0].position;
     pause(&mut battle);
     assert_eq!(battle.actors[0].position, airborne);
-    let landed_at = step_until(&mut battle, Activity::Recovering, 100);
-    step_until(&mut battle, Activity::Idle, 100 - landed_at);
+    // At jump age 42 the actor touches the floor with the fall still active.
+    for _ in 1..42 {
+        battle.step(BattleInput::default()).unwrap();
+    }
+    assert_eq!(battle.activity(ActorId(0)), Activity::Jumping);
+    assert_eq!(battle.actors[0].position[1], 0.);
+    battle.step(BattleInput::default()).unwrap();
+    assert_eq!(battle.activity(ActorId(0)), Activity::Recovering);
+    assert_eq!(step_until(&mut battle, Activity::Idle, 100), 19);
     assert_eq!(battle.actors[0].position[1], 0.);
     assert!(!battle.is_diagnostic());
+}
+
+#[test]
+fn double_jump_at_floor_contact_keeps_the_lift_and_landing_recovery() -> anyhow::Result<()> {
+    let owner = ActorId(0);
+    let mut battle = battle();
+    battle.actors[0].control = Control::Manual;
+    battle.actors[0].equipment.control_ex.double_jump = true;
+    let tap_up = ControlInput {
+        vertical_pressed: 1,
+        stick: [0, 80],
+        ..ControlInput::neutral(owner)
+    };
+    for update in 0..=46 {
+        let controls = if update < 8 {
+            input([0, 80], false, 0)
+        } else {
+            BattleInput::default()
+        };
+        battle.step(controls)?;
+    }
+    assert_eq!(battle.actors[0].position[1], 20.5);
+
+    // On the last airborne visit, Up starts an ordinary second jump.
+    let mut early = battle.clone();
+    early.step(tap_up.into())?;
+    assert_eq!(early.activity(owner), Activity::Jumping);
+    assert_eq!(early.actors[0].position[1], 41.);
+
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.actors[0].position[1], 0.);
+    // One visit after landing was selected, Up can no longer consume the skill.
+    let mut late = battle.clone();
+    late.step(BattleInput::default())?;
+    late.step(tap_up.into())?;
+    assert_eq!(late.activity(owner), Activity::Recovering);
+    assert_eq!(late.actors[0].position[1], 0.);
+    assert!(!late.actors[0].control_ex_state.double_jump_used);
+
+    // On floor contact the fighter gains height while the landing pose plays.
+    battle.step(tap_up.into())?;
+    assert_eq!(battle.activity(owner), Activity::Recovering);
+    assert_eq!(battle.actors[0].position[1], JUMP_SPEED);
+    assert_eq!(battle.actors[0].movement.vertical, JUMP_SPEED - 1.);
+    for _ in 49..=89 {
+        battle.step(BattleInput::default())?;
+    }
+    assert_eq!(battle.actors[0].position[1], 0.);
+    assert!(matches!(
+        battle.runtime[0].task().mobility(),
+        Some(Mobility::Landing { .. })
+    ));
+    assert!(battle.actors[0].control_ex_state.double_jump_used);
+    battle.step(BattleInput::default())?;
+    assert!(!battle.actors[0].control_ex_state.double_jump_used);
+    assert_eq!(battle.activity(owner), Activity::Recovering);
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.activity(owner), Activity::Idle);
+    Ok(())
 }
 
 #[test]
@@ -216,6 +282,25 @@ fn aerial_normals_preserve_jump_momentum_until_landing() -> anyhow::Result<()> {
 }
 
 #[test]
+fn last_airborne_normal_shows_one_attack_update_before_landing() -> Result<()> {
+    let mut battle = battle();
+    let actor = ActorId(0);
+    battle.set_task(0, ActorTask::Mobility(Mobility::Jump { launched: true }));
+    battle.actors[0].position[1] = JUMP_SPEED;
+    battle.actors[0].movement.vertical = -JUMP_SPEED;
+    let mut attack = ControlInput::neutral(actor);
+    attack.attack.pressed = true;
+    battle.step(BattleInput::from(attack))?;
+    assert_eq!(battle.actors[0].position[1], 0.);
+    assert_eq!(battle.activity(actor), Activity::Approaching);
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.activity(actor), Activity::Action);
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.activity(actor), Activity::Recovering);
+    Ok(())
+}
+
+#[test]
 fn heavy_condition_blocks_jump_and_backstep() {
     let mut battle = battle();
     battle.actors[0].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
@@ -291,6 +376,7 @@ fn landing_trait_shortens_recovery_and_menu_pause_holds_it() {
     let recover = |quick| {
         let mut battle = battle();
         battle.actors[0].equipment.combo_traits.landing = quick;
+        battle.actors[1].position[0] = -1000.;
         for _ in 0..JUMP_CHARGE_UPDATES {
             battle.step(input([0, 70], true, 0)).unwrap();
         }
@@ -302,7 +388,23 @@ fn landing_trait_shortens_recovery_and_menu_pause_holds_it() {
             assert_eq!(battle.actors[0].position, position);
             assert_eq!(battle.activity(ActorId(0)), Activity::Recovering);
         }
-        step_until(&mut battle, Activity::Idle, 99)
+        let owner = ActorId(0);
+        let mut select = ControlInput::neutral(owner);
+        select.target.held = true;
+        for _ in 0..10 {
+            battle.step(BattleInput::from(select)).unwrap();
+        }
+        assert_eq!(battle.snapshot().target_selector, Some(owner));
+        battle.step(BattleInput::default()).unwrap();
+        assert_eq!(battle.activity(owner), Activity::Recovering);
+        assert_eq!(battle.actors[0].movement.direction, [-1., 0., 0.]);
+        let remaining = step_until(&mut battle, Activity::Idle, 99);
+        let mut attack = ControlInput::neutral(owner);
+        attack.attack.pressed = true;
+        battle.step(BattleInput::from(attack)).unwrap();
+        assert_eq!(battle.activity(owner), Activity::Approaching);
+        assert!(battle.actors[0].position[0] < position[0]);
+        remaining
     };
     assert!(recover(true) < recover(false));
 }

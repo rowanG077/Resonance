@@ -61,7 +61,7 @@ fn modified_cost_admission_rejects_insufficient_tp_without_payment() {
 }
 
 #[test]
-fn native_admission_commits_cost_and_use_before_paused_choreography() {
+fn martial_use_counts_on_admission_and_tp_is_spent_on_the_first_attack_update() {
     let mut owner = actor(Side::Party);
     owner.hit_stop = 3;
     let action = crate::ActionDefinition {
@@ -103,16 +103,37 @@ fn native_admission_commits_cost_and_use_before_paused_choreography() {
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(7)), Some(49));
     battle.actors[0].time_stop = 0;
     battle.start(request().actions[0], &mut vec![]).unwrap();
-    assert_eq!(battle.actors[0].tp, 33);
+    assert_eq!(battle.actors[0].tp, 40);
     assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(7)), Some(50));
     assert_eq!(battle.actors[0].proficiency, 1);
     let id = *battle.sequences().map(|(id, _)| id).next().unwrap();
+    let mut interrupted = battle.clone();
+    interrupted
+        .step(BattleInput {
+            interrupt: vec![id],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(interrupted.sequence(&id).is_none());
+    assert_eq!(interrupted.actors[0].tp, 40);
+    assert_eq!(
+        interrupted.technique_uses(ActorId(0), TechniqueId(7)),
+        Some(50)
+    );
     for _ in 0..3 {
         let held = battle.step(BattleInput::default()).unwrap();
         assert_eq!(battle.action_age(id), Some(0));
+        assert_eq!(battle.actors[0].tp, 40);
         assert!(!held.cues.iter().any(|cue| matches!(cue, Cue::Sound { .. })));
     }
+    let mut depleted = battle.clone();
+    depleted.actors[0].tp = 1;
+    depleted.step(BattleInput::default()).unwrap();
+    assert_eq!(depleted.actors[0].tp, 0);
+    assert_eq!(depleted.action_age(id), Some(1));
+
     let resumed = battle.step(BattleInput::default()).unwrap();
+    assert_eq!(battle.actors[0].tp, 33);
     assert_eq!(
         resumed
             .cues

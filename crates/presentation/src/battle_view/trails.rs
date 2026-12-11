@@ -367,39 +367,74 @@ impl Draw {
 const HISTORY_SAMPLES: usize = 8;
 // Sub-tenth-unit endpoint drift is a held pose, not a new motion sample.
 const STILL_DISTANCE: f32 = 0.1;
-// Sixteen opacity steps fade the retained path after its activation ends.
-const FADE_UPDATES: u8 = 16;
+// Vertex opacity uses byte units, including the brightest point on the moving blade.
+const HEAD_ALPHA: f32 = 240.;
+const FADE_PER_UPDATE: f32 = 16.;
 
+#[derive(Default)]
 struct Trail {
     resource: ResourceId,
     remaining: u16,
     highlighted: bool,
     fade: u8,
+    // Keep the last pose for movement detection when no visible history remains.
+    drained_head: Option<Vec<Vec3>>,
     samples: VecDeque<Vec<Vec3>>,
 }
 
-enum RibbonStep {
-    Insert(Vec<Vec3>),
-    Drop { fade: u8 },
+struct RibbonStep {
+    head: Option<Vec<Vec3>>,
+    count: usize,
+    fade: u8,
+}
+
+// Hourglass holds the action timer, while weapon poses still shed stationary samples.
+// A local hit stop holds the sampled path as well.
+fn samples_weapon(frame: &BattleFrame, actor: ActorId) -> bool {
+    !frame.paused_actors.contains(&actor)
+        || frame.hourglass_actors.contains(actor) && frame.actors[actor.index()].hit_stop == 0
+}
+
+fn apply_duration(
+    duration: resonance_battle::WeaponTrailDuration,
+    remaining: u16,
+    counts_down: bool,
+) -> u16 {
+    if counts_down {
+        duration.after_countdown().apply(remaining)
+    } else {
+        duration.apply(remaining)
+    }
 }
 
 impl Trail {
     fn step(&self, ribbon: &Ribbon, weapon: &WeaponFrame, active: bool) -> Result<RibbonStep> {
-        if !active {
-            return Ok(RibbonStep::Drop {
-                fade: self.fade.saturating_add(1),
-            });
-        }
         let points = ribbon.sample(weapon)?;
-        let held = self.samples.front().is_some_and(|head| {
-            head.iter()
-                .zip(&points)
-                .all(|(a, b)| (*a - *b).abs().max_element() < STILL_DISTANCE)
-        });
-        Ok(if held {
-            RibbonStep::Drop { fade: 0 }
+        let held = self
+            .samples
+            .front()
+            .or(self.drained_head.as_ref())
+            .is_some_and(|head| {
+                head.iter()
+                    .zip(&points)
+                    .all(|(a, b)| (*a - *b).abs().max_element() < STILL_DISTANCE)
+            });
+        let count = self.samples.len();
+        let count = if held {
+            count.saturating_sub(1)
+        } else if active {
+            (count + 1).min(HISTORY_SAMPLES)
         } else {
-            RibbonStep::Insert(points)
+            count
+        };
+        Ok(RibbonStep {
+            head: (!held).then_some(points),
+            count: count.saturating_sub(usize::from(!active)),
+            fade: if active {
+                0
+            } else {
+                self.fade.saturating_add(1)
+            },
         })
     }
 
@@ -414,10 +449,14 @@ impl Trail {
         let slot = current.slot?;
         if !current.visible
             || next.clock.feedback_paused()
-            || next.paused_actors.contains(&actor)
+            || !samples_weapon(next, actor)
             || next.recognized_result.is_some()
             || next.outcome.is_some()
-            || next.cues.iter().any(|cue| matches!(cue, Cue::ClearEffects))
+            || next.cues.iter().any(|cue| match cue {
+                Cue::ClearEffects => true,
+                Cue::ClearWeaponTrails { actor: owner } => *owner == actor,
+                _ => false,
+            })
         {
             return None;
         }
@@ -430,13 +469,26 @@ impl Trail {
             })
         };
         let weapon = next.weapons.iter().find(|w| {
-            w.resource == self.resource
+            w.visible
+                && w.resource == self.resource
                 && super::interpolation::continuous_weapon(current, w, owner_continues)
         })?;
-        let active = self.remaining > 0 || next.cues.iter().any(|cue| {
-            matches!(cue, Cue::WeaponTrail { actor: owner, slot: hand, duration: 1.., .. } if *owner == actor && *hand == slot)
-        });
-        self.step(ribbon, weapon, active).ok()
+        let counts_down = !next.paused_actors.contains(&actor);
+        let mut remaining = self.remaining.saturating_sub(u16::from(counts_down));
+        for cue in &next.cues {
+            if let Cue::WeaponTrail {
+                actor: owner,
+                slot: hand,
+                duration,
+                ..
+            } = *cue
+                && owner == actor
+                && hand == slot
+            {
+                remaining = apply_duration(duration, remaining, counts_down);
+            }
+        }
+        self.step(ribbon, weapon, remaining > 0).ok()
     }
 
     fn vertices(
@@ -453,20 +505,12 @@ impl Trail {
             count: self.samples.len(),
             fade: self.fade,
         };
-        let to = match step {
-            None => from,
-            Some(RibbonStep::Insert(points)) => RibbonPath {
-                head: Some(points),
-                count: (from.count + 1).min(HISTORY_SAMPLES),
-                fade: 0,
-                ..from
-            },
-            Some(RibbonStep::Drop { fade }) => RibbonPath {
-                count: from.count.saturating_sub(1),
-                fade: *fade,
-                ..from
-            },
-        };
+        let to = step.map_or(from, |s| RibbonPath {
+            head: s.head.as_deref(),
+            count: s.count,
+            fade: s.fade,
+            ..from
+        });
         let head = if to.head.is_some() {
             weapon.map(|w| ribbon.sample(w)).transpose()?
         } else {
@@ -523,67 +567,105 @@ impl Trails {
                     && self.ribbons.contains_key(&weapon.resource)
             })
         };
+        let in_flight = |owner, slot| {
+            frame
+                .weapon_flights
+                .iter()
+                .any(|flight| flight.owner == owner && flight.slot == slot)
+        };
+        let counts_down = |actor| !paused && !frame.paused_actors.contains(&actor);
+        for (&(actor, _), trail) in &mut self.history {
+            if counts_down(actor) {
+                trail.remaining = trail.remaining.saturating_sub(1);
+            }
+        }
         for cue in &frame.cues {
-            if let Cue::WeaponTrail {
+            if let Cue::ClearWeaponTrails { actor } = *cue {
+                self.history.retain(|(owner, _), _| *owner != actor);
+            } else if let Cue::WeaponTrail {
                 actor,
                 slot,
                 duration,
-                highlighted,
             } = *cue
-                && duration > 0
                 && let Some(weapon) = weapon(actor, slot)
             {
                 let trail = self.history.entry((actor, slot)).or_insert_with(|| Trail {
                     resource: weapon.resource,
-                    remaining: 0,
-                    highlighted,
-                    fade: 0,
-                    samples: VecDeque::new(),
+                    ..Default::default()
                 });
-                trail.remaining = trail.remaining.max(duration);
-                trail.highlighted = highlighted;
+                trail.remaining = apply_duration(duration, trail.remaining, counts_down(actor));
+            }
+        }
+        // A visible flight can outlive a hit that cleared its ribbon, including on launch.
+        // Its displayed pose is the baseline when the timer next restarts.
+        for flight in &frame.weapon_flights {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                self.history.entry((flight.owner, flight.slot))
+                && let Some(weapon) =
+                    weapon(flight.owner, flight.slot).filter(|weapon| weapon.visible)
+            {
+                match self.ribbons[&weapon.resource].sample(weapon) {
+                    Ok(head) => {
+                        entry.insert(Trail {
+                            resource: weapon.resource,
+                            drained_head: Some(head),
+                            ..Default::default()
+                        });
+                    }
+                    Err(error) => self.diagnostics.report("battle weapon trail pose", error)?,
+                }
             }
         }
         for (&(actor, slot), trail) in &mut self.history {
+            trail.highlighted = frame.highlighted_weapon_trails.contains(actor);
             let Some(weapon) = weapon(actor, slot).filter(|weapon| weapon.visible) else {
                 trail.remaining = 0;
+                trail.drained_head = None;
                 trail.samples.clear();
                 continue;
             };
             if trail.resource != weapon.resource {
                 trail.resource = weapon.resource;
+                trail.drained_head = None;
                 trail.samples.clear();
                 trail.fade = 0;
             }
-            if paused || frame.paused_actors.contains(&actor) {
+            if paused || !samples_weapon(frame, actor) {
                 continue;
             }
             let step = trail.step(&self.ribbons[&trail.resource], weapon, trail.remaining > 0);
-            trail.remaining = trail.remaining.saturating_sub(1);
             match step {
-                Ok(RibbonStep::Insert(points)) => {
-                    trail.fade = 0;
-                    trail.samples.push_front(points);
-                    trail.samples.truncate(HISTORY_SAMPLES);
-                }
-                Ok(RibbonStep::Drop { fade }) => {
-                    trail.fade = fade;
-                    trail.samples.pop_back();
+                Ok(step) => {
+                    trail.fade = step.fade;
+                    if let Some(head) = step.head {
+                        trail.drained_head = None;
+                        trail.samples.push_front(head);
+                    }
+                    if step.count == 0
+                        && let Some(head) = trail.samples.pop_front()
+                    {
+                        trail.drained_head = Some(head);
+                    }
+                    trail.samples.truncate(step.count);
                 }
                 Err(error) => {
                     trail.remaining = 0;
+                    trail.drained_head = None;
                     trail.samples.clear();
                     self.diagnostics.report("battle weapon trail pose", error)?;
                 }
             }
         }
-        self.history
-            .retain(|_, trail| trail.remaining > 0 || !trail.samples.is_empty());
+        self.history.retain(|&(owner, slot), trail| {
+            trail.remaining > 0
+                || !trail.samples.is_empty()
+                || trail.drained_head.is_some() && in_flight(owner, slot)
+        });
         Ok(())
     }
 }
 
-/// The predicted path borrows the committed history and changes at most one pose at each end.
+/// The predicted path borrows the retained poses and optionally adds the next weapon pose.
 #[derive(Clone, Copy)]
 struct RibbonPath<'a> {
     history: &'a VecDeque<Vec<Vec3>>,
@@ -600,36 +682,127 @@ impl RibbonPath<'_> {
         }
     }
 
-    fn point(self, row: usize, distance: f32) -> Vec3 {
-        let last = self.count.saturating_sub(1);
-        let i = distance as usize;
-        if i >= last {
-            return self.sample(last, row);
-        }
-        let start = self.sample(i, row);
-        let end = self.sample(i + 1, row);
-        let prev = i
-            .checked_sub(1)
-            .map_or_else(|| 2. * start - end, |j| self.sample(j, row));
-        let next = if i + 1 < last {
-            self.sample(i + 2, row)
-        } else {
-            2. * end - start
-        };
-        curved_edge(prev, start, end, next, distance.fract())
-    }
-
-    fn along(self, distance: f32) -> f32 {
-        (distance / self.count.saturating_sub(1).max(1) as f32).min(1.)
-    }
-
-    fn opacity(self, along: f32) -> f32 {
-        if self.count < 2 {
+    fn opacity(self, slice: usize) -> f32 {
+        if self.count < 3 {
             0.
         } else {
-            (1. - along - f32::from(self.fade) / f32::from(FADE_UPDATES)).max(0.)
+            (HEAD_ALPHA - 16. * slice as f32 - FADE_PER_UPDATE * f32::from(self.fade)).max(0.)
+                / 255.
         }
     }
+
+    fn edge(self, row: usize) -> Edge {
+        Edge::fit((0..self.count.max(1)).map(|i| self.sample(i, row)))
+    }
+}
+
+const EDGE_SAMPLES: usize = 16;
+
+/// A natural cubic through one blade endpoint's history, parameterized by chord length.
+struct Edge {
+    points: [Vec3; HISTORY_SAMPLES],
+    knots: [f32; HISTORY_SAMPLES],
+    curvature: [Vec3; HISTORY_SAMPLES],
+    last: usize,
+}
+
+impl Edge {
+    fn fit(mut samples: impl Iterator<Item = Vec3>) -> Self {
+        let mut edge = Self {
+            points: [samples.next().unwrap(); HISTORY_SAMPLES],
+            knots: [0.; HISTORY_SAMPLES],
+            curvature: [Vec3::ZERO; HISTORY_SAMPLES],
+            last: 0,
+        };
+        // One endpoint can stand still while the others move.
+        for point in samples {
+            let knot = edge.length() + point.distance(edge.points[edge.last]);
+            if knot > edge.length() {
+                edge.last += 1;
+                edge.knots[edge.last] = knot;
+                edge.points[edge.last] = point;
+            }
+        }
+
+        // Solve the tridiagonal system for one sixth of the second derivatives.
+        // The two outer knots have zero curvature.
+        let mut upper = [0.; HISTORY_SAMPLES];
+        for i in 1..edge.last {
+            let left = edge.knots[i] - edge.knots[i - 1];
+            let right = edge.knots[i + 1] - edge.knots[i];
+            let before = (edge.points[i] - edge.points[i - 1]) / left;
+            let after = (edge.points[i + 1] - edge.points[i]) / right;
+            let diagonal = 2. * (left + right) - left * upper[i - 1];
+            upper[i] = right / diagonal;
+            edge.curvature[i] = (after - before - left * edge.curvature[i - 1]) / diagonal;
+        }
+        for i in (1..edge.last).rev() {
+            edge.curvature[i] = edge.curvature[i] - upper[i] * edge.curvature[i + 1];
+        }
+        edge
+    }
+
+    fn length(&self) -> f32 {
+        self.knots[self.last]
+    }
+
+    fn point(&self, distance: f32) -> Vec3 {
+        if distance >= self.length() {
+            return self.points[self.last];
+        }
+        let i = self.knots[1..=self.last].partition_point(|&k| k < distance);
+        let width = self.knots[i + 1] - self.knots[i];
+        let b = (distance - self.knots[i]) / width;
+        let a = 1. - b;
+        self.points[i].lerp(self.points[i + 1], b)
+            + width
+                * width
+                * ((a * a * a - a) * self.curvature[i] + (b * b * b - b) * self.curvature[i + 1])
+    }
+}
+
+/// Keep shared poses aligned while the leading interval grows and discarded tail intervals shrink.
+fn sampled_edge(
+    from: RibbonPath,
+    to: RibbonPath,
+    row: usize,
+    visual_head: Option<&[Vec3]>,
+    alpha: f32,
+) -> [Vec3; EDGE_SAMPLES] {
+    let old = from.edge(row);
+    if alpha == 0. || to.head.is_none() && from.count == to.count {
+        return std::array::from_fn(|i| old.point(old.length() * (i as f32 / EDGE_SAMPLES as f32)));
+    }
+    let next = to.edge(row);
+    let added = if to.head.is_some() && to.count >= 2 {
+        next.points[0].distance(old.points[0])
+    } else {
+        0.
+    };
+    let shared = (next.length() - added).clamp(0., old.length());
+    let front = alpha * added;
+    let length = old.length().lerp(next.length(), alpha);
+    let linear_head = old.points[0].lerp(next.points[0], alpha);
+    let head = visual_head.map_or(linear_head, |pose| pose[row]);
+    std::array::from_fn(|i| {
+        if i == 0 {
+            return head;
+        }
+        let distance = length * (i as f32 / EDGE_SAMPLES as f32);
+        if distance < front {
+            let t = distance / front;
+            return old.points[0].lerp(next.point(added * t), alpha)
+                + (head - linear_head) * (1. - t);
+        }
+        let retained = distance - front;
+        let old_distance = if retained > shared && alpha < 1. {
+            shared + (retained - shared) / (1. - alpha)
+        } else {
+            retained
+        };
+        old.point(old_distance)
+            .lerp(next.point(added + retained), alpha)
+    })
 }
 
 fn ribbon_vertices(
@@ -645,53 +818,37 @@ fn ribbon_vertices(
     let Some(first) = from.history.front() else {
         return data;
     };
-    let inserted = usize::from(to.head.is_some());
+    if from.count.max(to.count) < 2 {
+        return data;
+    }
     let [u, v, width, height] = material.uv.map(f32::from);
+    let u_step = width / EDGE_SAMPLES as f32;
+    let v_step = -height / (first.len() - 1) as f32;
     let rgb = if highlighted { [1.; 3] } else { material.color };
-    let vertex = |row: usize, d: f32| {
-        // A new interval grows from the old tip. A discarded interval contracts to the new tail.
-        let old = (d - inserted as f32).max(0.);
-        let mut point = from.point(row, old).lerp(to.point(row, d), alpha);
-        if let Some(head) = visual_head
-            && d < 1.
-        {
-            let linear_head = first[row].lerp(to.sample(0, row), alpha);
-            point += (head[row] - linear_head) * (1. - d);
-        }
-        let (a, b) = (from.along(old), to.along(d));
-        let uv = [
-            (u + width * a.lerp(b, alpha)) / size[0] as f32,
-            (v + height * (1. - row as f32 / (first.len() - 1) as f32)) / size[1] as f32,
-        ];
-        let opacity = from.opacity(a).lerp(to.opacity(b), alpha);
-        (point, uv, [rgb[0], rgb[1], rgb[2], opacity])
-    };
-    const CURVE_STEPS: usize = 3;
-    let intervals = from.count + inserted - 1;
+    let colors: [_; EDGE_SAMPLES] = std::array::from_fn(|i| {
+        let opacity = from.opacity(i).lerp(to.opacity(i), alpha);
+        [rgb[0], rgb[1], rgb[2], opacity]
+    });
+    let edge = |row| sampled_edge(from, to, row, visual_head, alpha);
+    let mut top = edge(0);
     for row in 0..first.len() - 1 {
-        let mut left = [vertex(row, 0.), vertex(row + 1, 0.)];
-        for step in 1..=intervals * CURVE_STEPS {
-            let d = step as f32 / CURVE_STEPS as f32;
-            let right = [vertex(row, d), vertex(row + 1, d)];
-            let quad = [left[0], right[0], left[1], right[1]];
-            data.quad(quad.map(|v| v.0), quad.map(|v| v.1), quad.map(|v| v.2));
-            left = right;
+        let bottom = edge(row + 1);
+        let v0 = v + height + row as f32 * v_step.trunc();
+        let v1 = (v0 + v_step.floor()) / size[1] as f32;
+        for i in 0..EDGE_SAMPLES - 1 {
+            // Each quad uses an integer origin and texel width within its atlas rectangle.
+            let u0 = (u + i as f32 * u_step).trunc();
+            let u1 = (u0 + u_step.trunc()) / size[0] as f32;
+            let (u0, v0) = (u0 / size[0] as f32, v0 / size[1] as f32);
+            data.quad(
+                [top[i], top[i + 1], bottom[i], bottom[i + 1]],
+                [[u0, v0], [u1, v0], [u0, v1], [u1, v1]],
+                [colors[i], colors[i + 1], colors[i], colors[i + 1]],
+            );
         }
+        top = bottom;
     }
     data
-}
-
-// Cubic Hermite interpolation keeps every sampled pose and joins their tangents.
-fn curved_edge(previous: Vec3, start: Vec3, end: Vec3, next: Vec3, t: f32) -> Vec3 {
-    if start == end {
-        return start;
-    }
-    let first = (end - previous) * 0.5;
-    let last = (next - start) * 0.5;
-    start
-        + t * (first
-            + t * (3. * (end - start) - 2. * first - last
-                + t * (2. * (start - end) + first + last)))
 }
 
 #[cfg(test)]
@@ -715,7 +872,7 @@ mod tests {
             palette: 0,
             additive: false,
             color: [0.5, 0.25, 0.25],
-            uv: [0, 0, 64, 64],
+            uv: [3, 5, 63, 64],
         };
         let mut trails = Trails {
             diagnostics: Diagnostics::new(true),
@@ -738,6 +895,7 @@ mod tests {
             ready: false,
         };
         frame.weapons.push(WeaponFrame {
+            normal_draw_override: None,
             attachment: None,
             texture: None,
             owner: actor,
@@ -758,18 +916,20 @@ mod tests {
             )),
             links: vec![],
         });
-        let request = Cue::WeaponTrail {
+        use resonance_battle::WeaponTrailDuration::{AtLeast, RefreshAfterCountdown, Set};
+        let cue = |duration| Cue::WeaponTrail {
             actor,
             slot: WeaponSlot(0),
-            duration: 20,
-            highlighted: false,
+            duration,
         };
+        let key = (actor, WeaponSlot(0));
+        let request = cue(AtLeast(20));
         frame.cues = vec![request.clone()];
         trails.advance(&frame, false)?;
+        assert_eq!(trails.history[&key].remaining, 19);
         frame.cues.clear();
         frame.weapons[0].world[3][0] += 2.;
         trails.advance(&frame, false)?;
-        let key = (actor, WeaponSlot(0));
         let vertices = |trails: &Trails| -> Result<Vec<_>> {
             let trail = &trails.history[&key];
             let ribbon = &trails.ribbons[&trail.resource];
@@ -778,12 +938,39 @@ mod tests {
                 .packed()
                 .collect())
         };
-        let before = vertices(&trails)?;
-        for x in [12., 14.] {
-            assert!(before.iter().any(|v| v.position == [x, 20., 30., 1.]));
+        assert!(vertices(&trails)?.iter().all(|v| v.color[3] == 0.));
+        // A normal can hide its effects one update before the mesh disappears.
+        let trail = &trails.history[&key];
+        let ribbon = &trails.ribbons[&trail.resource];
+        let mut next = frame.clone();
+        next.weapons[0].world[3][2] += 4.;
+        next.weapons[0].normal_draw_override = Some(true);
+        for (visible, expected_opacity) in [(true, 120. / 255.), (false, 0.)] {
+            next.weapons[0].visible = visible;
+            let sample = super::super::interpolation::Input {
+                source: &frame,
+                next: Some(&next),
+                revision: (0, 0),
+                alpha: 0.5,
+            };
+            let step = trail.predicted_step(ribbon, &sample, &frame.weapons[0]);
+            let mesh = trail.vertices(ribbon, [256; 2], step.as_ref(), sample.alpha, None)?;
+            assert_eq!(mesh.packed().next().unwrap().color[3], expected_opacity);
         }
-        for uv in [[0., 0.], [0.25, 0.25]] {
-            assert!(before.iter().any(|v| v.uv[..2] == uv));
+        frame.weapons[0].world[3][0] += 2.;
+        trails.advance(&frame, false)?;
+        let before = vertices(&trails)?;
+        assert_eq!(before.len(), 15 * 6);
+        for (i, quad) in before.chunks_exact(6).enumerate() {
+            let start = i as f32;
+            assert_eq!(quad[0].position, [16. - start / 4., 20., 30., 1.]);
+            assert_eq!(quad[1].position, [16. - (start + 1.) / 4., 20., 30., 1.]);
+            assert_eq!(quad[0].color[3], (240. - 16. * start) / 255.);
+            assert_eq!(quad[1].color[3], (224. - 16. * start) / 255.);
+            // Each width is truncated separately from the next segment's atlas origin.
+            let u = (3. + 63. * start / 16.).trunc();
+            assert_eq!(quad[0].uv[..2], [u / 256., 69. / 256.]);
+            assert_eq!(quad[5].uv[..2], [(u + 3.) / 256., 5. / 256.]);
         }
         // Render-only sword movement must move the ribbon's leading edge without
         // adding history samples, consuming duration, or advancing its fade.
@@ -792,32 +979,33 @@ mod tests {
         let mut next = frame.weapons[0].clone();
         next.world[3][2] += 4.;
         let step = trail.step(ribbon, &next, true)?;
-        for alpha in [0.25, 0.75, 1.] {
+        for (alpha, bend) in [(1. / 3., 4), (0.6, 6), (1., 8)] {
             let mut visual = frame.weapons[0].clone();
             visual.world[3][2] += 4. * alpha;
+            visual.world[3][1] += alpha * (1. - alpha);
             let sampled = trail.vertices(ribbon, [256; 2], Some(&step), alpha, Some(&visual))?;
-            let mut vertices = sampled.packed();
-            let tip = vertices.next().unwrap().position;
-            assert_eq!(&tip[..3], &ribbon.sample(&visual)?[0].to_array());
-            // The bend at the previous sword tip remains in the ribbon throughout the turn.
-            assert_eq!(
-                &vertices.nth(17).unwrap().position[..3],
-                &trail.samples[0][0].to_array()
-            );
+            let mesh: Vec<_> = sampled.packed().collect();
+            let point = |slice: usize| Vec3::from_slice(&mesh[6 * slice].position);
+            assert_eq!(point(0), ribbon.sample(&visual)?[0]);
+            // The new four-unit interval grows ahead of the four-unit retained path.
+            assert!(point(bend).abs_diff_eq(trail.samples[0][0], 1e-5));
+            if alpha == 1. {
+                // Halfway through the turn from +Z to -X, the natural spline bows outside the corner.
+                assert!(point(4).abs_diff_eq(Vec3::new(380. / 23., 20., 724. / 23.), 1e-5));
+            }
         }
         trails.advance(&frame, true)?;
         assert_eq!(before, vertices(&trails)?);
-        frame.cues = vec![Cue::WeaponTrail {
-            actor,
-            slot: WeaponSlot(0),
-            duration: 20,
-            highlighted: true,
-        }];
+        // Selecting an arte recolors an existing swing before another ribbon request.
+        frame.highlighted_weapon_trails.insert(actor);
         trails.advance(&frame, true)?;
         assert!(trails.history[&key].highlighted);
         assert_eq!(vertices(&trails)?[0].color[..3], [1.; 3]);
         assert_eq!(before[0].color[..3], [0.5, 0.25, 0.25]);
-        assert_eq!(trails.history[&key].samples.len(), 2);
+        assert_eq!(trails.history[&key].samples.len(), 3);
+        frame.highlighted_weapon_trails.remove(actor);
+        trails.advance(&frame, true)?;
+        assert_eq!(vertices(&trails)?, before);
         frame.cues.clear();
         // Finishing the swing must retain a visible arc across a held pose.
         for _ in 0..6 {
@@ -848,11 +1036,91 @@ mod tests {
         trails.advance(&frame, false)?;
         assert_eq!(trails.history[&key].remaining, remaining);
         assert_eq!(vertices(&trails)?, held_swing);
-        frame.paused_actors.clear();
-        for _ in 0..4 {
+        frame.hourglass_actors.insert(actor);
+        frame.actors[actor.index()].hit_stop = 1;
+        trails.advance(&frame, false)?;
+        assert_eq!(vertices(&trails)?, held_swing);
+        frame.actors[actor.index()].hit_stop = 0;
+        trails.advance(&frame, true)?;
+        assert_eq!(vertices(&trails)?, held_swing);
+        // The timer holds while stationary samples drain. An empty path stays empty.
+        let sample = super::super::interpolation::Input {
+            source: &frame,
+            next: Some(&frame),
+            revision: (0, 0),
+            alpha: 1.,
+        };
+        for count in [3, 2, 1, 0, 0, 0] {
+            let trail = &trails.history[&key];
+            let ribbon = &trails.ribbons[&trail.resource];
+            let predicted = trail
+                .predicted_step(ribbon, &sample, &frame.weapons[0])
+                .unwrap();
+            assert_eq!(predicted.count, count);
             trails.advance(&frame, false)?;
+            let trail = &trails.history[&key];
+            assert_eq!((trail.samples.len(), trail.remaining), (count, remaining));
         }
-        assert!(trails.history[&key].samples.len() < 2);
+        // Damage can cancel a launch before the first detached pose has been displayed.
+        frame.hourglass_actors = Default::default();
+        frame.paused_actors.clear();
+        frame.cues = vec![
+            cue(RefreshAfterCountdown(30)),
+            Cue::ClearWeaponTrails { actor },
+        ];
+        trails.advance(&frame, false)?;
+        assert!(!trails.history.contains_key(&key));
+        frame.cues.clear();
+        frame.hourglass_actors.insert(actor);
+        frame.paused_actors.push(actor);
+        frame.weapons[0].world[3][0] += 2.;
+        frame
+            .weapon_flights
+            .push(resonance_battle::WeaponFlightFrame {
+                owner: actor,
+                slot: WeaponSlot(0),
+                position: frame.weapons[0].world[3][..3].try_into()?,
+                direction: [0., 0., 1.],
+            });
+        trails.advance(&frame, false)?;
+        let weapon = &frame.weapons[0];
+        let displayed = trails.ribbons[&weapon.resource].sample(weapon)?;
+        let check_baseline = |trails: &Trails| {
+            let held = &trails.history[&key];
+            assert_eq!(held.remaining, 0);
+            assert!(held.samples.is_empty());
+            assert_eq!(held.drained_head.as_ref(), Some(&displayed));
+        };
+        check_baseline(&trails);
+        // Opening the command menu holds feedback without visiting the frozen actor.
+        frame.hourglass_actors = Default::default();
+        frame.paused_actors.clear();
+        for clock in [
+            resonance_battle::BattleClock::Held,
+            resonance_battle::BattleClock::SpellTransition,
+        ] {
+            frame.clock = clock;
+            trails.advance(&frame, clock.feedback_paused())?;
+            check_baseline(&trails);
+        }
+        frame.clock = resonance_battle::BattleClock::Running;
+        // A hit on the last frozen visit must leave the same baseline for the next refresh.
+        frame.hourglass_actors.insert(actor);
+        frame.paused_actors.push(actor);
+        frame.cues = vec![Cue::ClearWeaponTrails { actor }];
+        trails.advance(&frame, false)?;
+        frame.hourglass_actors = Default::default();
+        frame.paused_actors.clear();
+        frame.cues = vec![cue(RefreshAfterCountdown(30))];
+        trails.advance(&frame, false)?;
+        assert!(trails.history[&key].samples.is_empty());
+        frame.cues.clear();
+        for count in 1..=3 {
+            frame.weapons[0].world[3][2] += 2.;
+            trails.advance(&frame, false)?;
+            assert_eq!(trails.history[&key].samples.len(), count);
+        }
+        frame.weapon_flights.clear();
         // Switching a held weapon must never connect its new pose to the old blade.
         frame.weapons[0].resource = ResourceId(8);
         frame.weapons[0].world[3][0] = 300.;
@@ -861,28 +1129,113 @@ mod tests {
         frame.weapons[0].world[3][0] += 2.;
         trails.advance(&frame, false)?;
         assert!(vertices(&trails)?.iter().all(|v| v.position[0] >= 300.));
+        // A rising swing overlaps the catch. The flight sets the hand's remaining time.
+        frame.weapons[0].world[3][0] += 2.;
+        frame.cues = vec![
+            cue(AtLeast(64)),
+            cue(RefreshAfterCountdown(30)),
+            cue(AtLeast(20)),
+        ];
+        trails.advance(&frame, false)?;
+        assert_eq!(trails.history[&key].remaining, 30);
+
+        // A stopped ribbon follows a moving blade as its tail shortens.
+        frame.cues.clear();
+        for _ in 0..4 {
+            frame.weapons[0].world[3][0] += 2.;
+            frame.weapons[0].world[3][2] += 1.;
+            trails.advance(&frame, false)?;
+        }
+        let samples = trails.history[&key].samples.len();
+        // Prepending the moving blade while shortening the path discards both oldest poses.
+        let tail = trails.history[&key].samples[samples - 3].clone();
+        frame.cues = vec![cue(Set(0))];
+        frame.weapons[0].world[3][2] += 4.;
+        let ribbon = &trails.ribbons[&frame.weapons[0].resource];
+        let head = ribbon.sample(&frame.weapons[0])?;
+        let trail = &trails.history[&key];
+        let step = trail.step(ribbon, &frame.weapons[0], false)?;
+        let end = trail.vertices(ribbon, [256; 2], Some(&step), 1., None)?;
+        trails.advance(&frame, false)?;
+        let trail = &trails.history[&key];
+        assert_eq!(
+            (trail.remaining, trail.fade, trail.samples.len()),
+            (0, 1, samples - 1)
+        );
+        assert_eq!(trail.samples[0], head);
+        let predicted: Vec<_> = end.packed().collect();
+        let committed = vertices(&trails)?;
+        assert_eq!(trail.samples.back(), Some(&tail));
+        assert_eq!(committed.len(), (head.len() - 1) * 15 * 6);
+        assert_eq!(predicted.len(), committed.len());
+        for (a, b) in predicted.iter().zip(&committed) {
+            assert!(Vec3::from_slice(&a.position).abs_diff_eq(Vec3::from_slice(&b.position), 1e-5));
+            assert_eq!(a.uv, b.uv);
+            assert_eq!(a.color, b.color);
+        }
+        for (row, band) in committed.chunks_exact(15 * 6).enumerate() {
+            assert_eq!(Vec3::from_slice(&band[0].position), head[row]);
+            assert_eq!(Vec3::from_slice(&band[2].position), head[row + 1]);
+            assert_eq!(band[0].color[3], 224. / 255.);
+            assert_eq!(band[6].color[3], 208. / 255.);
+        }
+
+        // A nearly still blade sheds a held pose as well as a fading one.
+        frame.cues.clear();
+        frame.weapons[0].world[3][2] += 0.01;
+        trails.advance(&frame, false)?;
+        let trail = &trails.history[&key];
+        assert_eq!((trail.fade, trail.samples.len()), (2, samples - 3));
+        assert_eq!(trail.samples[0], head);
+
+        // An ordinary action draws on its last positive count and fades on zero.
+        frame.cues = vec![cue(Set(2))];
+        frame.weapons[0].world[3][0] += 2.;
+        trails.advance(&frame, false)?;
+        assert_eq!(trails.history[&key].remaining, 1);
+        assert_eq!(vertices(&trails)?[0].color[3], 240. / 255.);
+        frame.cues.clear();
+        frame.weapons[0].world[3][0] += 2.;
+        trails.advance(&frame, false)?;
+        assert_eq!(trails.history[&key].remaining, 0);
+        assert_eq!(vertices(&trails)?[0].color[3], 224. / 255.);
+
+        // With no displayed flight, a hit drops the slot and the next request starts a new path.
+        frame.cues = vec![
+            cue(RefreshAfterCountdown(30)),
+            Cue::ClearWeaponTrails { actor },
+        ];
+        trails.advance(&frame, false)?;
+        assert!(!trails.history.contains_key(&key));
+        frame.cues = vec![cue(RefreshAfterCountdown(30))];
+        trails.advance(&frame, false)?;
+        assert_eq!(trails.history[&key].samples.len(), 1);
+        frame.cues.clear();
+        frame.weapons[0].world[3][0] += 2.;
+        trails.advance(&frame, false)?;
+        assert_eq!(trails.history[&key].samples.len(), 2);
+
         // A third ribbon endpoint can move while its first two remain fixed.
         Arc::make_mut(&mut frame.weapons[0].bones).global[1][3][2] += 2.;
         trails.advance(&frame, false)?;
         let trail = &trails.history[&key];
         assert_eq!(trail.samples.len(), 3);
+        assert!(vertices(&trails)?.iter().any(|v| v.color[3] > 0.));
         let ribbon = &trails.ribbons[&trail.resource];
-        // The middle sample moves from half the atlas width to its far edge.
+        // The atlas stays on the same sixteen slices while the held path shortens.
         for active in [true, false] {
             let step = trail.step(ribbon, &frame.weapons[0], active)?;
             for t in [0., 0.5, 1.] {
                 let mesh = trail.vertices(ribbon, [256; 2], Some(&step), t, None)?;
                 let mut vertices = mesh.packed();
                 let head = vertices.next().unwrap();
-                assert_eq!(
-                    head.color[3],
-                    if active {
-                        1.
-                    } else {
-                        1. - t / f32::from(FADE_UPDATES)
-                    }
+                // Dropping from three poses to two fades the last visible strip.
+                assert_eq!(head.color[3], (240. / 255.) * (1. - t));
+                assert_eq!(vertices.nth(47).unwrap().uv[0], 34. / 256.);
+                assert!(
+                    mesh.packed()
+                        .all(|v| Vec3::from_slice(&v.position).is_finite())
                 );
-                assert_eq!(vertices.nth(17).unwrap().uv[0], 0.125 + 0.125 * t);
             }
         }
         for _ in 0..30 {

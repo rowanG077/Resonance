@@ -432,10 +432,12 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() {
             duration,
         } = event
         {
+            let definition = Arc::make_mut(definition);
             if *at == 4 {
                 *duration = 2;
+                definition.trail = Some(crate::WeaponSlot(0));
             }
-            Arc::make_mut(definition).volume = crate::MeleeVolume::BodyCenter {
+            definition.volume = crate::MeleeVolume::BodyCenter {
                 shape: HitShape::Sphere,
                 radius: 30.,
                 half_height: 30.,
@@ -465,12 +467,31 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() {
     // One contact can hit one actor per update. The renewed window admits
     // each victim once across its two updates.
     for expected in [ActorId(1), ActorId(2)] {
-        assert_eq!(
-            recipients(&battle.step(BattleInput::default()).unwrap()),
-            [expected]
-        );
+        let frame = battle.step(BattleInput::default()).unwrap();
+        assert_eq!(recipients(&frame), [expected]);
+        let duration = frame
+            .cues
+            .iter()
+            .find_map(|cue| match cue {
+                Cue::WeaponTrail {
+                    actor: ActorId(0),
+                    slot: crate::WeaponSlot(0),
+                    duration,
+                    ..
+                } => Some(duration.after_countdown()),
+                _ => None,
+            })
+            .expect("active contact samples its ribbon");
+        assert_eq!([0, 8].map(|remaining| duration.apply(remaining)), [1, 8]);
     }
-    assert!(recipients(&battle.step(BattleInput::default()).unwrap()).is_empty());
+    let frame = battle.step(BattleInput::default()).unwrap();
+    assert!(recipients(&frame).is_empty());
+    assert!(
+        !frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue, Cue::WeaponTrail { .. }))
+    );
     assert_eq!((battle.actors[1].hp, battle.actors[2].hp), (40, 45));
 }
 

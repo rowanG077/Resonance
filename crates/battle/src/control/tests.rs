@@ -125,6 +125,22 @@ fn locomotion_reversal_brakes_before_turning_and_quick_turn_releases_stop() -> R
         reversal.step(input([stick, 0], false))?;
         assert_eq!(reversal.actors[0].movement.locomotion, Locomotion::Run);
         crate::tests::assert_close(reversal.actors[0].heading, heading - 22.5, 0.001);
+        #[cfg(feature = "test-support")]
+        {
+            let actor = ActorId(0);
+            let mut saved =
+                serde_json::to_value(crate::FixtureMotion::observe(&reversal.actors[0]))?;
+            let mut restored = battle(Control::Manual);
+            restored.restore_fixture_motion(actor, serde_json::from_value(saved.clone())?)?;
+            assert_eq!(
+                restored.actors[0].movement.ground_turn_origin,
+                Some(heading)
+            );
+
+            saved.as_object_mut().unwrap().remove("ground_turn_origin");
+            restored.restore_fixture_motion(actor, serde_json::from_value(saved)?)?;
+            assert_eq!(restored.actors[0].movement.ground_turn_origin, None);
+        }
     }
     let mut short_run = battle(Control::Manual);
     short_run.step(input([80, 0], false))?;
@@ -230,6 +246,28 @@ fn stopped_speed_waits_for_the_stop_pose_before_idle_initialization() -> Result<
         battle.step(input([80, 0], false))?;
     }
     battle.step(input([0, 0], false))?;
+    let mut attack = battle.clone();
+    attack.step(input([0, 0], false))?;
+    assert_eq!(attack.actors[0].movement.locomotion, Locomotion::Stop);
+    let x = attack.actors[0].position[0];
+    let stride = attack.actors[0].movement.forward;
+    assert!(stride > 0.);
+    let mut semi = attack.clone();
+    semi.actors[0].control = Control::SemiAuto;
+    semi.actors[1].position[0] = x - 1000.;
+    let continued_stop = semi.step(input([0, 0], true))?;
+    assert_eq!(continued_stop.targets[0], Some(ActorId(1)));
+    assert_eq!(
+        continued_stop.actors[0].movement.locomotion,
+        Locomotion::Stop
+    );
+    attack.step(input([0, 0], true))?;
+    assert_eq!(attack.actors[0].position[0], x + stride);
+    attack.step(input([0, 0], false))?;
+    assert_eq!(attack.activity(ActorId(0)), Activity::Action);
+    assert_eq!(attack.actors[0].position[0], x + stride);
+    assert_eq!(attack.actors[0].movement.forward_step, stride);
+
     for _ in 0..32 {
         battle.step(input([-80, 0], false))?;
         if battle.actors[0].movement.forward == 0. {
@@ -384,19 +422,32 @@ fn automatic_chain_requires_contact_then_initializes_once() -> Result<()> {
             .map(|(_, sequence)| sequence)
             .any(|s| s.action == crate::ActionKey(7))
     );
-    assert_eq!(hit.actors[0].tp, tp - 5);
+    assert_eq!(hit.actors[0].tp, tp);
     step_idle(&mut hit, 3)?;
     assert_eq!(hit.actors[0].tp, tp - 5);
     Ok(())
 }
 
-fn approach_policy_battle(control: Control, colette: bool) -> Battle {
+fn colette_approach(control: Control, normal: NormalAttack, target_x: f32) -> Battle {
     let mut prepared = prepared(control);
-    prepared.actors[1].position[0] = 600.;
+    prepared.actors[1].position[0] = target_x;
+    prepared.actors[2].position[0] = 1000.;
 
-    if colette || control == Control::Auto {
-        prepared.resources.actor_setup[0].companion = Some(companion_policy(2));
-    }
+    let setup = &mut prepared.resources.actor_setup[0];
+    let thrust =
+        &mut Arc::make_mut(setup.control.as_mut().unwrap()).normals[NormalAttack::Thrust as usize];
+    thrust.minimum_reach = 320.;
+    thrust.reach = 400.;
+    setup.companion = Some(crate::CompanionDefinition {
+        character: crate::Character::Colette,
+        initial_policy: [
+            0,
+            0,
+            crate::companion::PositionStrategy::LongRangeSkills as u8,
+        ],
+        ..companion_policy(2)
+    });
+    let action = setup.control.as_ref().unwrap().normals[normal as usize].action;
     prepared.resources.actor_setup[0].decision = Some(crate::DecisionDefinition {
         idle_ticks: 0,
         idle_variation: 0,
@@ -407,7 +458,7 @@ fn approach_policy_battle(control: Control, colette: bool) -> Battle {
             crate::ActionRequest {
                 actor: ActorId(0),
                 target: ActorId(1),
-                action: crate::ActionKey(0),
+                action,
             },
             ActorId(1),
             crate::ApproachParameters {
@@ -424,33 +475,99 @@ fn approach_policy_battle(control: Control, colette: bool) -> Battle {
 }
 
 #[test]
-fn auto_adapts_to_target_height_while_semi_auto_preserves_the_selected_attack() -> Result<()> {
-    for mode in [Control::Auto, Control::SemiAuto] {
-        let mut battle = approach_policy_battle(mode, false);
+fn running_normals_adapt_to_target_height_in_auto_and_semi_auto() -> Result<()> {
+    for (initial, mode) in [
+        (Control::Auto, Control::Auto),
+        (Control::SemiAuto, Control::SemiAuto),
+        (Control::SemiAuto, Control::Auto),
+    ] {
+        let mut battle = colette_approach(initial, NormalAttack::Neutral, 600.);
         battle.step(BattleInput::default())?;
+        battle.set_control_mode(ActorId(0), mode)?;
         battle.actors[1].position[1] = 120.;
+        battle.actors[1].position[2] = 12.;
         battle.step(BattleInput::default())?;
         assert_eq!(
             battle.approach_normal(ActorId(0)),
-            Some(if mode == Control::Auto {
-                NormalAttack::Rising
-            } else {
-                NormalAttack::Neutral
-            })
+            Some(NormalAttack::Rising)
         );
         battle.actors[1].position[1] = 0.;
         battle.step(BattleInput::default())?;
         assert_eq!(
             battle.approach_normal(ActorId(0)),
-            Some(NormalAttack::Neutral)
+            Some(NormalAttack::Thrust)
         );
+        // After the target lands to one side, all three pursuits turn gradually.
+        let owner = &battle.actors[0];
+        let lateral = owner.movement.direction[2];
+        assert!(
+            lateral > 0. && lateral < 0.01,
+            "{initial:?} to {mode:?}: {lateral}"
+        );
+        assert_eq!(owner.facing_direction, owner.movement.direction);
     }
     Ok(())
 }
 
 #[test]
+fn selected_semi_auto_normals_reach_oblique_targets_on_the_correct_turn() {
+    for (direction_x, start, updates) in [(0.9858558, -9.64804, 6), (-0.9858558, -170.35196, 5)] {
+        let mut battle = battle(Control::SemiAuto);
+        let owner = &mut battle.actors[0];
+        let direction = [direction_x, 0., 0.1675955];
+        owner.heading = start;
+        for update in 1..=updates {
+            assert_eq!(
+                face_selected_normal(owner, direction, 18.),
+                update == updates
+            );
+        }
+        assert!(face_selected_normal(owner, direction, 18.));
+        assert_eq!(owner.facing_direction, direction);
+    }
+
+    let mut battle = battle(Control::SemiAuto);
+    let owner = &mut battle.actors[0];
+    for (heading, direction) in [(0., [0., 0., 1.]), (90., [1., 0., 0.])] {
+        owner.heading = heading;
+        assert!(face_selected_normal(owner, direction, 18.));
+        assert_eq!(owner.facing_direction, direction);
+        crate::tests::assert_close(owner.heading, heading, 0.00003);
+    }
+}
+
+#[test]
+fn running_semi_auto_finishes_its_turn_when_the_new_normal_reaches() -> Result<()> {
+    let owner = ActorId(0);
+    let mut battle = colette_approach(Control::SemiAuto, NormalAttack::Rising, 300.);
+    battle.actors[0].heading = 0.;
+    battle.step(BattleInput::default())?;
+    let heading = battle.actors[0].heading;
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.approach_normal(owner), Some(NormalAttack::Thrust));
+    crate::tests::assert_close(battle.actors[0].heading, heading + 45., 0.001);
+    Ok(())
+}
+
+#[test]
+fn semi_auto_keeps_a_rising_attack_selected_in_range() -> Result<()> {
+    let owner = ActorId(0);
+    let mut battle = colette_approach(Control::SemiAuto, NormalAttack::Rising, 100.);
+    let action = battle.prepared.actor_setup[0]
+        .control
+        .as_ref()
+        .unwrap()
+        .normals[NormalAttack::Rising as usize]
+        .action;
+    battle.step(BattleInput::default())?;
+    assert_eq!(battle.approach_normal(owner), Some(NormalAttack::Rising));
+    wait_for_action(&mut battle, action)?;
+    Ok(())
+}
+
+#[test]
 fn manual_mode_excludes_moving_normal_reevaluation() -> Result<()> {
-    let mut battle = approach_policy_battle(Control::SemiAuto, false);
+    let mut battle = colette_approach(Control::SemiAuto, NormalAttack::Neutral, 600.);
     battle.step(BattleInput::default())?;
     // Preserve an already-moving request across an ordinary control-mode change.
     battle.actors[0].control = Control::Manual;
@@ -550,22 +667,67 @@ fn hit_stop_accepts_an_edge_but_menu_pause_discards_it() -> Result<()> {
 #[test]
 fn semi_auto_approaches_before_attacking_and_manual_can_attack_at_distance() -> Result<()> {
     let mut semi = battle(Control::SemiAuto);
-    semi.actors[1].position[0] = 400.;
+    semi.actors[1].position[0] = -400.;
 
     let frame = semi.step(input([0, 0], true))?;
     assert_eq!(frame.actors[0].activity, Activity::Approaching);
     assert!(frame.actions.is_empty());
-    assert!(frame.actors[0].position[0] > 0. && frame.actors[0].movement.forward <= 10.);
-    semi.actors[1].position[0] = 100.;
+    assert_eq!(frame.targets[0], Some(ActorId(1)));
+    assert!(frame.actors[0].position[0] < 0. && frame.actors[0].movement.forward <= 10.);
+    semi.actors[1].position[0] = -100.;
 
     let action = wait_for_action(&mut semi, crate::ActionKey(0))?;
     assert_eq!(semi.sequence(&action).unwrap().target, ActorId(1));
+    // A ten-unit stride can cross the entire reach of a short attack, on
+    // either the opening visit or a later one. The last case lands in reach at full speed.
+    for (target_x, steps) in [(5., 1), (25., 3), (32.5, 3)] {
+        let mut prepared = prepared(Control::SemiAuto);
+        let control = Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap());
+        control.normals[NormalAttack::Neutral as usize].reach = 1.;
+        let mut narrow = prepared.finish()?;
+        narrow.actors[1].position[0] = target_x;
+        for fighter in &mut narrow.actors[..2] {
+            fighter.body.collider = Some(crate::Collider::sphere(1.));
+        }
+        narrow.step(input([0, 0], true))?;
+        for _ in 1..steps {
+            narrow.step(BattleInput::default())?;
+        }
+        assert!(narrow.body_gap(ActorId(0), ActorId(1)) <= 1.);
+        if target_x == 32.5 {
+            assert_eq!(narrow.actors[0].movement.forward_step, 10.);
+        }
+        wait_for_action(&mut narrow, crate::ActionKey(0))?;
+    }
     let mut manual = battle(Control::Manual);
-    manual.actors[1].position[0] = 1000.;
+    manual.actors[1].position[0] = -1000.;
 
     manual.step(input([0, 0], true))?;
     wait_for_action(&mut manual, crate::ActionKey(0))?;
     assert_eq!(manual.actors[0].position[0], 0.);
+    assert_eq!(manual.actors[0].facing_direction, [1., 0., 0.]);
+
+    for mode in [Control::Manual, Control::SemiAuto] {
+        let mut turning = battle(mode);
+        turning.actors[1].position[0] = 1000.;
+        for _ in 0..4 {
+            turning.step(input([-80, 0], false))?;
+        }
+        let heading = turning.actors[0].heading;
+        let selected = turning.step(input([-80, 0], true))?;
+        if mode == Control::SemiAuto {
+            assert_eq!(selected.actors[0].heading, heading);
+            continue;
+        }
+        assert_eq!(selected.actors[0].heading, heading - 22.5);
+        let x = selected.actors[0].position[0];
+        for _ in 0..2 {
+            let frame = turning.step(input([0, 0], false))?;
+            assert_eq!(frame.actors[0].position[0], x);
+            assert!(frame.actions.is_empty());
+        }
+        wait_for_action(&mut turning, crate::ActionKey(3))?;
+    }
     Ok(())
 }
 
@@ -646,6 +808,63 @@ fn target_navigation_cycles_live_targets_and_drops_unavailable_choices() -> Resu
     );
     battle.actors[1].availability = crate::ActorAvailability::Dead;
     assert_eq!(battle.select_target_step(owner, selected, 1), None);
+    Ok(())
+}
+
+#[test]
+fn selected_ground_normal_finishes_its_turn_and_attacks_the_current_target() -> Result<()> {
+    let (owner, first, second) = (ActorId(0), ActorId(1), ActorId(2));
+    for (mode, initial_heading) in [
+        (Control::Manual, 0.),
+        (Control::SemiAuto, 0.),
+        (Control::SemiAuto, 90.),
+    ] {
+        let mut selected = battle(mode);
+        selected.actors[0].heading = initial_heading;
+        selected.actors[2].position[0] = -200.;
+        let mut attack = input([0, 0], true);
+        attack.controllers[0].target = ButtonInput {
+            held: true,
+            pressed: true,
+            released: false,
+        };
+        let selection = selected.step(attack)?;
+        assert_eq!(selection.targets[0], Some(first));
+        assert!(selection.actions.is_empty());
+
+        for defeated in [false, true] {
+            let mut active = selected.clone();
+            let mut change = input([0, 0], false);
+            if defeated {
+                active.actors[first.index()].hp = 0;
+                active.enter_death(first, &mut Vec::new());
+                active.retarget_after_defeat(first)?;
+            } else {
+                change.controllers[0].target.released = true;
+            }
+            // Finish any turn already in progress before starting the swing.
+            let mut heading = selection.actors[0].heading;
+            while heading < 90. {
+                heading += 22.5;
+                let turn = active.step(std::mem::take(&mut change))?;
+                assert_eq!(turn.targets[0], Some(second));
+                assert_eq!(turn.actors[0].heading, heading);
+                assert!(turn.actions.is_empty());
+            }
+            let opening = active.step(change)?;
+            if initial_heading == 90. && !defeated {
+                // A target tap on the opening update preserves the facing sampled for that update.
+                assert_eq!(opening.actors[0].heading, initial_heading);
+            }
+            let (_, swing) = active
+                .sequences()
+                .find(|(_, sequence)| sequence.actor == owner)
+                .expect("the selected normal starts after the turn");
+            assert_eq!(swing.action, crate::ActionKey(0));
+            assert_eq!(swing.target, second);
+            assert_eq!(active.target(owner), Some(second));
+        }
+    }
     Ok(())
 }
 
@@ -918,6 +1137,7 @@ fn landing_cancels_the_airborne_attack_and_finishes_recovery() -> Result<()> {
 
             assert_eq!(frame.actors[1].hp, 45);
             assert_eq!(id != normal, chain, "requested aerial chain did not start");
+            assert_eq!(frame.actors[0].normal_landing_attack, !chain);
             assert_eq!(battle.action_recovery_remaining(id).is_some(), !chain);
             assert_eq!(
                 frame.model_requests.iter().any(|request| matches!(
@@ -942,6 +1162,7 @@ fn landing_cancels_the_airborne_attack_and_finishes_recovery() -> Result<()> {
         }
         assert!(landed, "airborne normal never landed");
         let mut grounded_hits = 0;
+        let mut portrait_edges = Vec::new();
         for _ in 0..60 {
             let frame = battle.step(input([80, 0], !chain))?;
             for cue in &frame.cues {
@@ -958,6 +1179,9 @@ fn landing_cancels_the_airborne_attack_and_finishes_recovery() -> Result<()> {
                     grounded_hits += 1;
                 }
             }
+            if !chain && let Some(remaining @ (2 | 3)) = battle.action_recovery_remaining(id) {
+                portrait_edges.push((remaining, frame.actors[0].normal_landing_attack));
+            }
             if battle.action_age(id).is_none() {
                 break;
             }
@@ -969,6 +1193,10 @@ fn landing_cancels_the_airborne_attack_and_finishes_recovery() -> Result<()> {
         }
         assert!(battle.action_age(id).is_none());
         assert_eq!(grounded_hits, u8::from(chain));
+        if !chain {
+            // The final chain visit precedes the two authored recovery updates.
+            assert_eq!(portrait_edges, [(3, true), (2, false)]);
+        }
     }
     Ok(())
 }
@@ -1053,10 +1281,52 @@ fn shortcuts_battle(control: Control) -> Battle {
 #[test]
 fn held_guard_survives_countdown_and_hit_stop_then_allows_attack() -> Result<()> {
     for mode in [Control::Manual, Control::SemiAuto] {
+        for hit_stop in [0, 2] {
+            let mut moving = prepared(mode);
+            moving.actors[0].movement.forward = 6.;
+            moving.actors[0].hit_stop = hit_stop;
+            let mut moving = moving.finish()?;
+            let selected = moving.step(player_buttons(false, false, true, [0; 2]))?;
+            let expected = if hit_stop == 0 { 6. } else { 0. };
+            assert_eq!(selected.actors[0].position[0], expected);
+            assert!(!selected.actors[0].guard.active);
+            for _ in 1..hit_stop {
+                let held = moving.step(BattleInput::default())?;
+                assert_eq!(held.actors[0].position[0], expected);
+                assert!(!held.actors[0].guard.active);
+            }
+            let admitted = moving.step(BattleInput::default())?;
+            assert!(admitted.actors[0].guard.active);
+            assert_eq!(admitted.actors[0].position[0], expected + 6.);
+        }
         let mut battle = battle(mode);
         battle.set_diagnostics(Default::default());
         let selected = battle.step(player_buttons(false, false, true, [0; 2]))?;
         assert_eq!(selected.actors[0].activity, Activity::Guarding);
+        let mut tap = battle.clone();
+        let held = tap.step(BattleInput::default())?;
+        assert!(held.actors[0].guard.active);
+        if mode == Control::SemiAuto {
+            let mut approach = tap.clone();
+            approach.actors[1].position[0] = -400.;
+            let selected = approach.step(player_buttons(true, false, true, [0; 2]))?;
+            assert_eq!(selected.targets[0], Some(ActorId(1)));
+            assert_eq!(selected.actors[0].activity, Activity::Approaching);
+            assert_eq!(selected.actors[0].position, held.actors[0].position);
+            assert_ne!(selected.actors[0].heading, held.actors[0].heading);
+            let braking = approach.step(player_buttons(false, false, true, [0; 2]))?;
+            assert_eq!(braking.actors[0].movement.locomotion, Locomotion::Stop);
+        }
+        for _ in 1..crate::guard::BLOCK_RECOVERY_TICKS {
+            assert_eq!(
+                tap.step(BattleInput::default())?.actors[0].activity,
+                Activity::Guarding
+            );
+        }
+        assert_eq!(
+            tap.step(BattleInput::default())?.actors[0].activity,
+            Activity::Idle
+        );
         assert!(!selected.actors[0].guard.active);
         let paused = battle.step(BattleInput {
             paused: true,
@@ -1162,6 +1432,28 @@ fn technique_uses_player_range_and_approach_defers_payment_until_arrival() -> Re
 
     wait_for_action(&mut far, crate::ActionKey(7))?;
     assert_eq!(far.actors[0].tp, 36);
+
+    // A minimum range can require a backward stride, including after the target crosses behind.
+    let mut prepared = shortcuts_prepared(Control::SemiAuto).with_arena_boundary();
+    prepared.resources.actor_setup[0].techniques[0].player_range = [60., 120.];
+    prepared.actors[0].position[0] = 780.;
+    prepared.actors[0].movement.direction = [-1., 0., 0.];
+    prepared.actors[1].position[0] = 800.;
+    let mut retreat = prepared.finish()?;
+    let selected = retreat.step(player_buttons(false, true, false, [0; 2]))?;
+    assert!(selected.actors[0].position[0] < 780.);
+    assert_eq!(selected.actors[0].facing_direction, [1., 0., 0.]);
+    for (target_x, facing) in [(800., 1.), (740., -1.)] {
+        let mut retreat = retreat.clone();
+        retreat.actors[1].position[0] = target_x;
+        let stride = retreat.step(BattleInput::default())?;
+        assert_eq!(stride.actors[0].movement.direction[0], -facing);
+        assert_eq!(stride.actors[0].facing_direction[0], facing);
+        assert_eq!(stride.actors[0].tp, 40);
+        wait_for_action(&mut retreat, crate::ActionKey(7))?;
+        assert_eq!(retreat.actors[0].movement.direction[0], facing);
+        assert_eq!(retreat.actors[0].tp, 36);
+    }
     Ok(())
 }
 
@@ -1252,11 +1544,11 @@ fn pending_technique(control: Control, casting: bool) -> Result<Battle> {
 
 #[test]
 fn admitted_actions_wait_for_facing_then_move_without_repaying() -> Result<()> {
-    for (mut battle, paid_tp) in [
-        (active_normal()?, 40),
-        (pending_technique(Control::Manual, false)?, 16),
-        (pending_technique(Control::Auto, false)?, 16),
-        (pending_technique(Control::Manual, true)?, 20),
+    for (mut battle, waiting_tp, opening_tp) in [
+        (active_normal()?, 40, 40),
+        (pending_technique(Control::Manual, false)?, 20, 16),
+        (pending_technique(Control::Auto, false)?, 20, 16),
+        (pending_technique(Control::Manual, true)?, 20, 20),
     ] {
         let age = battle.action_age(ActionId(1)).unwrap();
         let mut held = false;
@@ -1264,21 +1556,24 @@ fn admitted_actions_wait_for_facing_then_move_without_repaying() -> Result<()> {
         for _ in 0..8 {
             battle.step(BattleInput::default())?;
             let owner = &battle.actors[0];
-            assert_eq!(owner.tp, paid_tp);
             assert_eq!(owner.facing_direction, [1., 0., 0.]);
             if battle.action_age(ActionId(1)).unwrap() > age {
+                assert_eq!(owner.tp, opening_tp);
                 assert!((owner.heading - 90.).abs() < 0.001);
                 assert!(owner.position[0] > 0.);
                 resumed = true;
                 break;
             }
             held = true;
+            assert_eq!(owner.tp, waiting_tp);
             assert_eq!(owner.position, [0.; 3]);
         }
         assert!(
             held && resumed,
             "an admitted action waits for the turn, then advances"
         );
+        battle.step(BattleInput::default())?;
+        assert_eq!(battle.actors[0].tp, opening_tp);
     }
     Ok(())
 }
@@ -1337,12 +1632,17 @@ fn hit_stop_holds_the_admitted_action_and_movement_without_repaying() -> Result<
     battle.actors[0].heading = 90.;
     battle.actors[0].hit_stop = 2;
     battle.actors[0].position[1] = -1.;
+    for remaining in [1, 0] {
+        battle.step(BattleInput::default())?;
+        assert_eq!(battle.actors[0].hit_stop, remaining);
+        assert_eq!(battle.action_age(ActionId(1)), Some(0));
+        assert_eq!(battle.actors[0].position, [0.; 3]);
+        assert_eq!(battle.actors[0].tp, 20);
+    }
     battle.step(BattleInput::default())?;
-    assert_eq!(battle.action_age(ActionId(1)), Some(0));
-    assert_eq!(battle.actors[0].position, [0.; 3]);
+    assert_eq!(battle.action_age(ActionId(1)), Some(1));
     assert_eq!(battle.actors[0].tp, 16);
-    step_idle(&mut battle, 8)?;
-    assert_eq!(battle.actors[0].hit_stop, 0);
+    step_idle(&mut battle, 6)?;
     assert!(battle.action_age(ActionId(1)).unwrap() > 0);
     assert!(battle.actors[0].position[0] > 0.);
     assert_eq!(battle.actors[0].tp, 16);
@@ -1534,7 +1834,7 @@ fn selector_release_changes_desired_facing_without_moving_or_turning_while_pause
         assert_eq!(released.actors[0].position, before.actors[0].position);
         assert_eq!(
             released.actors[0].movement.direction,
-            before.actors[0].movement.direction
+            released.actors[0].facing_direction
         );
         assert!(released.actors[0].facing_direction[0] > 0.99);
         let held = battle.step(BattleInput {

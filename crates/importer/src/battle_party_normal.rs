@@ -99,13 +99,26 @@ fn decode(
         events.push((at, Event::Pose(native::action_pose(row)?)));
         Ok(())
     })?;
+    let mut preceding_contacts = 0;
     stream(contacts, 32, -1, |at, row| {
+        let at = at
+            .checked_add(preceding_contacts)
+            .context("normal contact timeline overflow")?;
         let event = if row[2] as i8 > 0 {
+            // Successive hit windows leave the previous window’s final contact active for a full update.
+            preceding_contacts = preceding_contacts
+                .checked_add(1)
+                .context("too many normal contacts")?;
             Event::Contact(native::contact(rules, row)?)
         } else {
             ensure!(
                 row[3] == 1 && row[19] == 1 && half(row, 22)? == 0,
                 "unsupported thrown weapon contact"
+            );
+            let radius = float(row, 8)?;
+            ensure!(
+                row[16] == 0 && float(row, 12)? == radius,
+                "unsupported thrown weapon contact shape"
             );
             Event::Throw {
                 slot: WeaponSlot(row[4]),
@@ -115,17 +128,13 @@ fn decode(
                     -5 => 2,
                     emission => anyhow::bail!("unsupported normal contact emission {emission}"),
                 }],
-                radius: float(row, 8)?,
+                radius,
                 hit: native::hit(rules, row)?,
             }
         };
         events.push((at, event));
         Ok(())
     })?;
-    let effect = half(config, 18)?;
-    if effect != 0 {
-        events.push((0, Event::Effect(effect)));
-    }
     let mut cursor = 0;
     loop {
         let at = signed(commands, cursor)?;
@@ -196,22 +205,41 @@ fn decode(
         .filter(|(at, _)| *at == 0)
         .map_or(0, |(_, blend)| u16::from(*blend));
     for (at, event) in &mut events {
-        *at = if *at == 0 && matches!(event, Event::Forward(_) | Event::Vertical(_)) {
+        *at = if *at == 0
+            && matches!(
+                event,
+                Event::Forward(_) | Event::Vertical(_) | Event::WeaponVisibility { .. }
+            ) {
             opening_hold
         } else {
             elapsed(*at)?
         };
     }
+    let effect = half(config, 18)?;
+    if effect != 0 {
+        // Start the effect on the first update after the normal attack opens.
+        events.push((1, Event::Effect(effect)));
+    }
     events.sort_by_key(|(at, _)| *at);
     let duration = elapsed(half(config, 0)?)?;
+    let input_until = elapsed(u16::from(config[8]))?;
     let chain = half(config, 4)?;
+    // A frame-zero link with an authored successor runs after the opening pose blend.
+    let chain_at = if chain != 0 {
+        Some(elapsed(chain)?)
+    } else if continuation != Continuation::default() {
+        Some(opening_hold)
+    } else {
+        None
+    };
     let retry = half(config, 6)?;
     let recovery = half(config, 2)?;
     Ok(Attack {
         continuation,
         duration,
-        chain_at: (chain != 0).then(|| elapsed(chain)).transpose()?,
+        chain_at,
         chain_retry_at: (retry != 0).then(|| elapsed(retry)).transpose()?,
+        combo_input_until: (chain_at.is_some() && input_until < duration).then_some(input_until),
         recovery,
         recovery_pose: if config[9] != 0 {
             Some(ActionPose {
@@ -219,7 +247,7 @@ fn decode(
                 start: 0.,
                 end: None,
                 rate: float(config, 12)?,
-                blend: 1,
+                blend: 0,
                 repeat: false,
             })
         } else {

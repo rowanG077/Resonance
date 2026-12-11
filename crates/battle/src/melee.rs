@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeleeAnchor {
+    /// A grouped swing omits this group while its matching weapon is in flight.
+    pub group: Option<u8>,
     pub resource: crate::ResourceId,
     pub bone: u16,
 }
@@ -33,7 +35,7 @@ pub enum MeleeVolume {
 pub struct MeleeDefinition {
     pub hit: HitRule,
     pub volume: MeleeVolume,
-    /// Optional weapon ribbon sampled while this contact window is active.
+    /// Sample this ribbon on each active contact update, preserving any longer request.
     pub trail: Option<crate::WeaponSlot>,
 }
 
@@ -86,7 +88,7 @@ impl MeleeDefinition {
 pub(crate) struct Window {
     pub definition: Arc<MeleeDefinition>,
     pub remaining: u16,
-    pub positions: Vec<[f32; 3]>,
+    pub origins: Vec<crate::contact::Origin>,
     /// Each victim can be contacted once until the attack opens a new window.
     pub struck: Vec<ActorId>,
 }

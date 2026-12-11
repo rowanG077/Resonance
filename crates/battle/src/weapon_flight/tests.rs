@@ -51,30 +51,178 @@ fn native_launch_point_scales_and_turns_then_returns_to_the_moving_owner() -> Re
     actor.heading = 90.;
     actor.facing_direction = [1., 0., 0.];
     actor.body.scale = 2.;
-    for (ticks, y) in [(14, 0.), (10, -0.7), (8, 0.4), (0, 0.)] {
-        let definition = definition(0, ticks, y);
-        let mut flight = Flight::new(definition.clone(), ActionId(1), &actor);
-        for (actual, expected) in flight.position.into_iter().zip([60., 340., 30.]) {
-            assert!((actual - expected).abs() < 0.001);
-        }
-        let launch = actor.local_point(definition.origin);
+    // Horizontal coordinates are relative to the release point. Each row uses
+    // the moving hand and weapon position on the first update of the return.
+    for (ticks, y, height, hand, expected, catch_update) in [
+        (
+            14,
+            0.,
+            65.534,
+            [-54.715, 106.271, 66.727],
+            [374.890, 66.753, 1.999],
+            29,
+        ),
+        (
+            8,
+            0.4,
+            84.155,
+            [-4.421, 150.597, 12.909],
+            [203.830, 175.539, 1.880],
+            16,
+        ),
+        (
+            10,
+            -0.7,
+            276.127,
+            [-101.053, 267.133, -29.260],
+            [223.804, 116.544, -1.069],
+            25,
+        ),
+    ] {
+        let mut flight = Flight::new(definition(0, ticks, y), ActionId(1), &actor);
+        assert!(Vec3::from_array(flight.position).distance(Vec3::new(60., 340., 30.)) < 0.001);
         for _ in 0..ticks {
-            flight.step(launch)?;
-            assert!(!flight.caught, "outbound flight cannot catch at launch");
+            flight.step([0., height, 0.])?;
+            assert!(!flight.caught);
         }
-        // Also covers a coincident catch for the zero-length flight.
-        flight.step(launch)?;
-        for update in 0..100 {
-            let target = [launch[0] + update as f32, launch[1], launch[2]];
+        flight.step(hand)?;
+        assert!(Vec3::from_array(flight.position).distance(Vec3::from_array(expected)) < 0.02);
+        for update in 2..=catch_update {
+            let target = [hand[0] + (update - 2) as f32, hand[1], hand[2]];
+            let previous = Vec3::from_array(flight.position);
+            flight.step(target)?;
+            let position = Vec3::from_array(flight.position);
+            assert_eq!(flight.caught, update == catch_update);
+            if flight.caught {
+                assert!((position.distance(previous) - flight.speed).abs() < 0.01);
+            }
+        }
+    }
+    actor.facing_direction = Vec3::new(1., 0., 1.).normalize().to_array();
+    for (speed, return_speed, side_step) in [(0.01, 0.01, 0.), (25., 1., 0.), (25., 100., 100.)] {
+        let mut thrown = definition(0, 14, 0.);
+        Arc::make_mut(&mut thrown).speed = speed;
+        Arc::make_mut(&mut thrown).return_speed = return_speed;
+        let mut flight = Flight::new(thrown, ActionId(1), &actor);
+        for age in 0..1_200 {
+            let hand = [if age == 0 { 0. } else { side_step }, 0., 0.];
+            flight.step(hand)?;
             if flight.caught {
                 break;
             }
-            flight.step(target)?;
+        }
+        assert!(
+            flight.caught,
+            "uncaught diagonal throw at speed {return_speed}"
+        );
+    }
+    // A tiny weapon step can round away entirely at the hand's world position.
+    let mut slow = definition(0, 1, 0.);
+    let profile = Arc::make_mut(&mut slow);
+    profile.speed = 1e-6;
+    profile.return_speed = 1e-6;
+    for (hand_height, flight_height) in [(200., 200.), (0., 5.1)] {
+        let mut flight = Flight::new(slow.clone(), ActionId(1), &actor);
+        for (hand_x, caught) in [(200., false), (201., false), (200., true)] {
+            flight.step([hand_x, hand_height, 200.])?;
+            assert_eq!(flight.position, [200., flight_height, 200.]);
+            assert_eq!(flight.caught, caught, "catch at hand height {hand_height}");
+        }
+    }
+
+    // At arena coordinates a turn can lose both horizontal components, or only one.
+    // The below-floor hand is reachable at the same floor as the outbound weapon.
+    for (hand, direction, ticks, speed, return_speed) in [
+        ([200., 70., 200.], Vec3::X, 1, 1e-5, 1e-5),
+        ([200., 70., 0.], Vec3::Z, 14, 1e-6, 1e-6),
+        ([1100., 0., 1100.], Vec3::X, 1, 0.001, 0.00008),
+    ] {
+        actor.facing_direction = direction.to_array();
+        let mut thrown = definition(0, ticks, 0.);
+        let profile = Arc::make_mut(&mut thrown);
+        profile.speed = speed;
+        profile.return_speed = return_speed;
+        let mut flight = Flight::new(thrown, ActionId(1), &actor);
+        for _ in 0..64 {
+            flight.step(hand)?;
             if flight.caught {
-                assert_eq!(flight.position, target);
+                break;
             }
         }
-        assert!(flight.caught, "flight must catch without overshooting");
+        assert!(flight.caught, "return to {hand:?}");
+        assert_eq!(flight.position, [hand[0], hand[1].max(5.1), hand[2]]);
+    }
+
+    // Each individual return step rounds away on both axes at this diagonal.
+    // Retaining the distance brings the weapon to the moving hand.
+    let mut flight = Flight::new(slow, ActionId(1), &actor);
+    flight.step([200., 70., 200.])?;
+    let hand = [200.00006, 70., 199.99994];
+    flight.step(hand)?;
+    assert!(!flight.caught);
+    assert_eq!(flight.position, [200., 70., 200.]);
+    for _ in 0..128 {
+        flight.step(hand)?;
+        if flight.caught {
+            break;
+        }
+    }
+    assert!(flight.caught);
+    assert_eq!(flight.position, hand);
+
+    let mut immediate = Flight::new(definition(0, 0, 0.), ActionId(1), &actor);
+    immediate.step([10., 50., 20.])?;
+    assert!(immediate.caught);
+    assert_eq!(immediate.position, [10., 50., 20.]);
+    Ok(())
+}
+
+#[test]
+fn a_falling_owner_releases_and_recalls_the_weapon_from_the_pre_movement_hand() -> Result<()> {
+    let mut model = crate::tests::model_definition(7, [(0, 10.)]);
+    let unarmed = Arc::new(model.clone());
+    model.weapons.push(Arc::new(crate::WeaponDefinition::new(
+        WeaponSlot(0),
+        0,
+        vec![crate::WeaponLayerDefinition {
+            resource: crate::ResourceId(8),
+            skeleton: model.skeleton.clone(),
+            motions: Default::default(),
+            playback: crate::WeaponPlayback::Rigid,
+            secondary_motion: vec![],
+            texture_animation: None,
+        }],
+        vec![],
+    )?));
+    let model = Arc::new(model);
+    for (model, hand_height) in [(Some(model), 0.), (Some(unarmed), 70.), (None, 70.)] {
+        let flight = definition(0, 1, 0.);
+        let mut battle = battle(0, flight.clone());
+        let owner = ActorId(0);
+        battle.actors[0].position[1] = 100.;
+        battle.actors[0].movement.vertical = -10.;
+        battle.set_models(crate::tests::models(battle.actors(), [model, None])?);
+        battle.throw_weapon(owner, ActionId(1), flight);
+        let before = battle.actors[0].position[1];
+        let frame = battle.step(Default::default())?;
+        assert_ne!(before, frame.actors[0].position[1]);
+        assert!(frame.weapon_flights.is_empty());
+        let release = battle.weapon_flights[&(owner, WeaponSlot(0))].position;
+        assert_eq!(release[1], before + hand_height);
+        let mut expected = battle.weapon_flights[&(owner, WeaponSlot(0))].clone();
+        let hand = if hand_height == 0. {
+            frame.actors[0].position
+        } else {
+            frame.actors[0].local_point(expected.definition.origin)
+        };
+        expected.step(hand)?;
+
+        let frame = battle.step(Default::default())?;
+        assert_eq!(frame.weapon_flights[0].position, release);
+        assert_eq!(
+            battle.weapon_flights[&(owner, WeaponSlot(0))].position,
+            expected.position
+        );
     }
     Ok(())
 }
@@ -97,16 +245,7 @@ fn launched_weapon_keeps_direction_and_power_after_owner_changes() -> Result<()>
         battle.actors[0].attack_power = next_power;
         let mut contacts = crate::contact::Contacts::default();
         let mut cues = vec![];
-        battle.advance_weapon_flights(ActorId(0), &mut contacts, &mut cues)?;
-        assert!(cues.iter().any(|cue| matches!(
-            cue,
-            crate::Cue::WeaponTrail {
-                actor: ActorId(0),
-                slot: WeaponSlot(0),
-                duration: 1,
-                highlighted: false,
-            }
-        )));
+        battle.advance_weapon_flights(ActorId(0), None, &mut contacts, &mut cues)?;
         contacts.resolve(&mut battle, &mut cues, &[])?;
         let hit = cues
             .iter()
@@ -140,26 +279,72 @@ fn released_weapon_survives_interruption_stops_and_owner_death_without_artwork()
         .get(&(ActorId(0), WeaponSlot(0)))
         .context("scheduled weapon launch did not occur")?;
     let action = flight.action;
-    let position = flight.position;
     let age = battle.sequence(&action).unwrap().age;
-    battle.actors[0].hit_stop = 2;
+    let owner = ActorId(0);
+    let key = (owner, WeaponSlot(0));
+    // Hit stop holds the fighter's action, while the detached weapon keeps moving.
+    battle.actors[0].hit_stop = 7;
+    for _ in 0..7 {
+        let position = battle.weapon_flights[&key].position;
+        let frame = battle.step(Default::default())?;
+        assert_eq!(frame.weapon_flights[0].position, position);
+        assert!(battle.weapon_flights[&key].position[2] > position[2]);
+        assert_eq!(battle.sequence(&action).unwrap().age, age);
+    }
+
+    // An Hourglass holds the next flight step even with a target inside the box.
+    let position = battle.weapon_flights[&key].position;
+    let target_hp = battle.actors[1].hp;
+    battle.actors[1].body.collider = Some(crate::Collider::sphere(2.));
+    battle.actors[1].position = position;
     battle.actors[0].time_stop = 3;
-    battle.step(Default::default())?;
-    assert_eq!(battle.sequence(&action).unwrap().age, age);
-    assert!(battle.weapon_flights[&(ActorId(0), WeaponSlot(0))].position[2] > position[2]);
-    let position = battle.weapon_flights[&(ActorId(0), WeaponSlot(0))].position;
+    for (paused, remaining) in [(false, 2), (true, 2), (false, 1)] {
+        let frame = battle.step(BattleInput {
+            paused,
+            ..Default::default()
+        })?;
+        assert_eq!(frame.weapon_flights[0].position, position);
+        assert_eq!(battle.weapon_flights[&key].position, position);
+        assert_eq!(frame.actors[0].time_stop, remaining);
+        assert_eq!(frame.hourglass_actors.contains(owner), !paused);
+        assert_eq!(frame.actors[1].hp, target_hp);
+        assert!(
+            !frame
+                .cues
+                .iter()
+                .any(|cue| matches!(cue, crate::Cue::WeaponTrail { .. }))
+        );
+    }
+    let frame = battle.step(Default::default())?;
+    assert_eq!(frame.weapon_flights[0].position, position);
+    assert!(
+        frame
+            .cues
+            .iter()
+            .any(|cue| matches!(cue, crate::Cue::WeaponTrail { actor, .. } if *actor == owner))
+    );
+    assert!(frame.actors[1].hp < target_hp);
+    let position = battle.weapon_flights[&key].position;
+    assert!(position[2] > frame.weapon_flights[0].position[2]);
     battle.begin_hurt(ActorId(0), 20, &mut vec![]);
     battle.step(Default::default())?;
     assert!(battle.weapon_flights[&(ActorId(0), WeaponSlot(0))].position[2] > position[2]);
     battle.actors[0].availability = crate::ActorAvailability::Dead;
-    battle.actors[0].position[0] += 100.;
     let mut cues = vec![];
     for _ in 0..100 {
         cues.clear();
-        battle.advance_weapon_flights(ActorId(0), &mut Default::default(), &mut cues)?;
+        battle.advance_weapon_flights(ActorId(0), None, &mut Default::default(), &mut cues)?;
         if battle.weapon_flights.is_empty() {
             break;
         }
+        assert!(cues.iter().any(|cue| matches!(
+            cue,
+            crate::Cue::WeaponTrail {
+                actor: ActorId(0),
+                slot: WeaponSlot(0),
+                duration: crate::WeaponTrailDuration::RefreshAfterCountdown(30),
+            }
+        )));
     }
     assert!(battle.weapon_flights.is_empty());
     assert!(
@@ -195,9 +380,120 @@ fn each_slot_hits_each_target_once_and_keeps_an_occupied_launch() -> Result<()> 
     assert!(battle.weapon_flights[&(ActorId(0), WeaponSlot(1))].can_hit(ActorId(1)));
     assert!(battle.weapon_flights[&(ActorId(0), WeaponSlot(0))].can_hit(ActorId(2)));
     for _ in 0..3 {
-        battle.advance_weapon_flights(ActorId(0), &mut Default::default(), &mut vec![])?;
+        battle.advance_weapon_flights(ActorId(0), None, &mut Default::default(), &mut vec![])?;
     }
     assert!(!battle.weapon_flights[&(ActorId(0), WeaponSlot(0))].can_hit(ActorId(1)));
+    Ok(())
+}
+
+#[test]
+fn thrown_weapon_contacts_use_each_axis_of_the_authored_box() -> Result<()> {
+    for (offset, expected) in [
+        ([89., 70., 89.], true),
+        ([90.01, 70., 89.], false),
+        ([89., 90.01, 89.], false),
+        ([89., 70., 90.01], false),
+    ] {
+        let mut battle = battle(100, definition(0, 14, 0.));
+        let owner = ActorId(0);
+        battle.step(start())?;
+        let action = *battle.runtime[0].action_mut().unwrap().0;
+        battle.throw_weapon(owner, action, definition(0, 14, 0.));
+        let flight = &battle.weapon_flights[&(owner, WeaponSlot(0))];
+        let center = flight.position;
+        let mut contacts = crate::contact::Contacts::default();
+        contacts.weapon(owner, flight)?;
+        battle.actors[1].body.collider = Some(crate::Collider::sphere(50.));
+        battle.actors[1].position = std::array::from_fn(|i| center[i] + offset[i]);
+        let mut cues = Vec::new();
+        contacts.resolve(&mut battle, &mut cues, &[])?;
+        assert_eq!(
+            cues.iter().any(|cue| matches!(cue, crate::Cue::Hit { .. })),
+            expected,
+            "reception point offset {offset:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_chained_swing_only_hits_with_markers_still_carried() -> Result<()> {
+    let mut battle = battle(100, definition(0, 14, 0.));
+    let owner = ActorId(0);
+    let mut model = crate::tests::model_definition(7, [(0, 10.)]);
+    model.skeleton.bones[0].name = "at00_right".into();
+    let mut left = model.skeleton.bones[0].clone();
+    left.name = "at01_left".into();
+    left.parent = Some(0);
+    left.bind.translation = [100., 0., 0.];
+    model.skeleton.bones.push(left);
+    let anchors = model.contact_anchors(
+        &resonance_content::battle_action::ContactAttachments::Groups(vec![0, 1]),
+    )?;
+    battle.set_models(crate::tests::models(
+        battle.actors(),
+        [Some(Arc::new(model)), None],
+    )?);
+    let points = [
+        battle.models().unwrap().anchor(owner, anchors[0])?,
+        battle.models().unwrap().anchor(owner, anchors[1])?,
+    ];
+    let swing = crate::MeleeDefinition {
+        volume: crate::MeleeVolume::Attached {
+            anchors,
+            shape: crate::HitShape::Sphere,
+            radius: 2.,
+            half_height: 0.,
+        },
+        hit: crate::tests::hit(),
+        trail: None,
+    };
+    battle.actors[1].body.collider = Some(crate::Collider::sphere(2.));
+    battle.step(start())?;
+    let action = *battle.runtime[0].action_mut().unwrap().0;
+    battle.throw_weapon(owner, action, definition(0, 0, 0.));
+    // The carried left marker still hits. The right marker becomes eligible
+    // on the update after its catch, when the hand starts a carried swing.
+    for (phase, marker, advance, frozen, hits) in [
+        ("airborne hand", 0, false, false, false),
+        ("carried hand", 1, false, true, true),
+        ("returning hand", 0, true, false, false),
+        ("catch during the same swing", 0, true, true, false),
+        ("new swing after the catch", 0, false, false, true),
+    ] {
+        if advance {
+            battle.advance_weapon_flights(owner, None, &mut Default::default(), &mut vec![])?;
+        }
+        battle.actors[1].position = points[marker];
+        let mut contacts = crate::contact::Contacts::default();
+        let (_, sequence) = battle.runtime[0].action_mut().unwrap();
+        if !frozen {
+            sequence.melee = Some(crate::melee::Window {
+                definition: Arc::new(swing.clone()),
+                remaining: 5,
+                origins: vec![],
+                struck: vec![],
+            });
+        }
+        let window = sequence.melee.as_ref().unwrap();
+        if frozen {
+            assert_eq!(window.origins.len(), 1);
+        }
+        contacts.melee_at(
+            owner,
+            action,
+            &swing,
+            &window.struck,
+            frozen.then_some(&window.origins),
+        )?;
+        let mut cues = Vec::new();
+        contacts.resolve(&mut battle, &mut cues, &[])?;
+        assert_eq!(
+            cues.iter().any(|cue| matches!(cue, crate::Cue::Hit { .. })),
+            hits,
+            "{phase}"
+        );
+    }
     Ok(())
 }
 

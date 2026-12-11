@@ -87,6 +87,11 @@ pub(super) fn actor(
             recovery_bonus: guard_recovery_bonus,
             ..Default::default()
         },
+        // Earlier profiles omitted this trait on both of these enemies.
+        one_damage_per_hit: matches!(
+            symphonia_constants::MonsterId::try_from(monster.id),
+            Ok(symphonia_constants::MonsterId::Bacura | symphonia_constants::MonsterId::GuardArm)
+        ),
         hp: stats.initial_hp,
         tp: stats.initial_tp,
         body: Body {
@@ -412,6 +417,7 @@ impl super::encounter::resources::Resources<'_> {
                             appearance: self.enemy_effect(enemy, *member)?,
                             origin: resonance_battle::AttackOrigin::Bone(
                                 resonance_battle::MeleeAnchor {
+                                    group: None,
                                     resource: weapon.primary_resource(),
                                     bone: *bone,
                                 },
@@ -685,7 +691,7 @@ impl super::encounter::resources::Resources<'_> {
                     },
                     EnemyEvent::Trail { slot, duration } => Event::Trail {
                         slot: *slot,
-                        duration: *duration,
+                        duration: resonance_battle::WeaponTrailDuration::Set(*duration),
                     },
                     EnemyEvent::Sound(cue) => {
                         Event::Sound((self.sound)(super::voice::Sound::Cue(*cue))?)
@@ -728,6 +734,7 @@ impl super::encounter::resources::Resources<'_> {
                 events,
                 chain_at: attack.chain_at,
                 chain_retry_at: None,
+                combo_input_until: None,
                 recovery_pose: None,
                 end_at: attack.duration,
                 recovery: u16::from(attack.recovery_ticks),

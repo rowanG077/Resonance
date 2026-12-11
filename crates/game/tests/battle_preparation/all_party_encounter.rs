@@ -985,8 +985,11 @@ fn execute_combination(
     let mut damage = false;
     let mut artwork = false;
     let mut animated = false;
+    let mut cross_thrust_ribbons = false;
+    let mut target_prelude_clip = None;
     let mut previous_pose: Option<Vec<(ActorId, _)>> = None;
     for tick in 0..2400 {
+        let target_start = battle.actors()[enemy.index()].position;
         let phase = battle.snapshot().unison.map(|run| run.phase);
         let input = if tick == 0 {
             Some(UnisonInput::Activate(ActorId::from_index(0)?))
@@ -1008,11 +1011,50 @@ fn execute_combination(
         let clock = frame.clock;
         battle.advance_models(&mut frame, clock, false)?;
         effects.advance(&frame, false)?;
-        if frame
-            .unison
-            .as_ref()
-            .is_some_and(|run| run.phase == UnisonPhase::Combined)
-        {
+        let phase = frame.unison.as_ref().map(|run| run.phase);
+        if phase == Some(UnisonPhase::CombinationPose) {
+            target_prelude_clip = frame
+                .models
+                .iter()
+                .find(|m| m.actor == enemy)
+                .map(|m| m.clip);
+        }
+        if phase == Some(UnisonPhase::Combined) {
+            if row.native_id == 302 {
+                if !combined {
+                    let target = frame
+                        .models
+                        .iter()
+                        .find(|m| m.actor == enemy)
+                        .context("missing Cross Thrust target")?;
+                    anyhow::ensure!(
+                        Some(target.clip) == target_prelude_clip,
+                        "Cross Thrust replaced its target's pose before striking"
+                    );
+                    let [x, _, z] = target_start;
+                    for owner in slots {
+                        let model = frame
+                            .models
+                            .iter()
+                            .find(|m| m.actor.index() == owner)
+                            .context("missing Cross Thrust participant")?;
+                        let [px, _, pz, _] = model.world[3];
+                        anyhow::ensure!(
+                            ((px - x).hypot(pz - z) - 250.).abs() < 0.001,
+                            "Cross Thrust opening pose at {px}, {pz}"
+                        );
+                    }
+                }
+                cross_thrust_ribbons |= slots.iter().all(|owner| {
+                    frame.cues.iter().any(|cue| {
+                        matches!(cue, Cue::WeaponTrail {
+                            actor,
+                            slot: resonance_battle::WeaponSlot(0),
+                            duration: resonance_battle::WeaponTrailDuration::AtLeast(120),
+                        } if actor.index() == *owner)
+                    })
+                });
+            }
             combined = true;
             damage |= frame.cues.iter().any(|cue| matches!(cue, Cue::Hit { actor, result, .. } if *actor == enemy && result.hp_change < 0));
             artwork |= !effects.started_programs().is_empty();
@@ -1042,6 +1084,10 @@ fn execute_combination(
         matches!(battle.last_unison_completion(), Some(UnisonCompletion::CombinationExecuted { id, native_id, .. }) if *id == resonance_battle::UnisonRecipeId(row.id) && *native_id == resonance_battle::UnisonArteId(row.native_id)),
         "completion {:?}",
         battle.last_unison_completion()
+    );
+    anyhow::ensure!(
+        row.native_id != 302 || cross_thrust_ribbons,
+        "Cross Thrust must start both sword ribbons on the same update"
     );
     anyhow::ensure!(
         damage && artwork && animated,

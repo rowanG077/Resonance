@@ -434,6 +434,7 @@ mod tests {
                 arms: std::array::from_fn(|index| DefenseArm {
                     actor: ActorId(index as u8 + 2),
                     anchor: MeleeAnchor {
+                        group: None,
                         resource: ResourceId(7),
                         bone: index as u16,
                     },
@@ -484,6 +485,7 @@ mod tests {
         participants[core.index()].0.heading = -90.;
         participants[core.index()].0.hp = 67;
         let anchor = MeleeAnchor {
+            group: None,
             resource: ResourceId(7),
             bone: 0,
         };
@@ -695,15 +697,33 @@ mod tests {
                     },
                 )],
             });
+        let mut child_model = crate::tests::model_definition(8, [(0, 30.), (3, 10.)]);
+        let mut guide = child_model.skeleton.bones[0].clone();
+        guide.name = "guide".into();
+        guide.parent = Some(0);
+        guide.bind.translation = [8., 0., 0.];
+        child_model.skeleton.bones.push(guide);
+        child_model
+            .secondary_motion
+            .push(resonance_content::secondary_motion::Chain {
+                joints: (0..2)
+                    .map(|node| resonance_content::secondary_motion::Joint {
+                        node,
+                        gravity: 0.,
+                        damping: 0.,
+                    })
+                    .collect(),
+                attraction: 1.,
+                preserve_rotation: true,
+                rotation_locks: [false; 2],
+                collision_plane: None,
+            });
         battle.set_models(crate::Models::new(
             battle.actors(),
             vec![
                 None,
                 Some(std::sync::Arc::new(host_model)),
-                Some(std::sync::Arc::new(crate::tests::model_definition(
-                    8,
-                    [(0, 30.), (3, 10.)],
-                ))),
+                Some(std::sync::Arc::new(child_model)),
             ],
             Default::default(),
             resonance_content::diagnostics::Diagnostics::new(true),
@@ -713,6 +733,7 @@ mod tests {
             let prior_anchor = battle.models().unwrap().anchor(core, anchor)?;
             battle.actors[core.index()].position[0] += 7.;
             battle.actors[core.index()].heading += 15.;
+            battle.actors[core.index()].movement.vertical = 5.;
             battle.actors[child.index()].movement.forward = 8.;
             let mut frame = battle.step(crate::BattleInput::default())?;
             let position = frame.actors[child.index()].position;
@@ -727,6 +748,9 @@ mod tests {
                 frame.models[1].world,
                 resonance_content::animation::multiply(host.world, host.bones[0])
             );
+            // With full attraction, the simulated root stays at the child's drawn origin.
+            let root = frame.models[1].bones[0][3];
+            assert!(root[..3].iter().all(|coordinate| coordinate.abs() < 0.001));
         }
         battle.begin_hurt(core, 20, &mut Vec::new());
         let mut frame = battle.step(crate::BattleInput::default())?;
@@ -783,6 +807,7 @@ mod tests {
             arms: std::array::from_fn(|index| DefenseArm {
                 actor: ActorId(index as u8 + 2),
                 anchor: MeleeAnchor {
+                    group: None,
                     resource: ResourceId(7),
                     bone: index as u16,
                 },

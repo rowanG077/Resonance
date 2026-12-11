@@ -14,6 +14,9 @@ pub fn apply(
 ) -> Result<()> {
     super::conditions::apply_profile(profile, &mut actor.conditions)?;
     actor.species = profile.species;
+    if let Some(value) = profile.traits.one_damage_per_hit {
+        actor.one_damage_per_hit = value;
+    }
     actor.weakness_known |= profile.traits.initial_weakness_known;
     actor.resistance_known |= profile.traits.initial_resistance_known;
     actor.body.center_offset = profile.center_offset;

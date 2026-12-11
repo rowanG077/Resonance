@@ -6,10 +6,19 @@ use resonance_content::{
     secondary_motion::{Chain, Environment, SegmentRotation, Simulation, UpAxis},
 };
 
+/// Fighter and equipment channels turn on each joint's local axes. Animated
+/// effect models transport their orientation through successive directions.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Rotation {
+    Fighter(Quat),
+    Equipment,
+    Transported(Quat),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Placement {
     pub world: Matrix,
-    pub rotation: Quat,
+    pub rotation: Rotation,
     pub acceleration: Vec3,
 }
 
@@ -17,8 +26,10 @@ impl Placement {
     pub fn actor(actor: &Actor) -> Self {
         Self {
             world: super::world(actor),
-            rotation: Quat::from_rotation_y(actor.heading.to_radians())
-                * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            rotation: Rotation::Fighter(
+                Quat::from_rotation_y(actor.heading.to_radians())
+                    * Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            ),
             acceleration: Vec3::from_array(actor.secondary_wind.force),
         }
     }
@@ -30,6 +41,7 @@ pub(super) fn apply(
     pose: &mut Palette,
     placement: Placement,
     advance: bool,
+    body_attraction: Option<&dyn Fn(usize, &Chain) -> f32>,
 ) -> Result<()> {
     if simulations.is_empty() {
         return Ok(());
@@ -49,7 +61,7 @@ pub(super) fn apply(
         .iter()
         .map(|matrix| world * Mat4::from_cols_array_2d(matrix))
         .collect();
-    for (chain, simulation) in chains.iter().zip(simulations) {
+    for (index, (chain, simulation)) in chains.iter().zip(simulations).enumerate() {
         let targets: Vec<_> = chain
             .joints
             .iter()
@@ -69,12 +81,18 @@ pub(super) fn apply(
             chain,
             &targets,
             plane,
-            chain.attraction,
+            body_attraction.map_or(chain.attraction, |gain| gain(index, chain)),
             u32::from(advance),
             Environment {
-                up: UpAxis::Y,
+                // Tassels fall along world Z. The battle floor stays on Y.
+                up: if matches!(placement.rotation, Rotation::Equipment) {
+                    UpAxis::Z
+                } else {
+                    UpAxis::Y
+                },
                 acceleration: placement.acceleration,
-                floor: Some(5.),
+                floor: Some((UpAxis::Y, 5.)),
+                relaxed_constraints: !matches!(placement.rotation, Rotation::Transported(_)),
             },
         );
         deform(
@@ -106,19 +124,23 @@ fn deform(
         );
         let mut driven = matrix;
         if !chain.preserve_rotation {
-            let correction = rotations[index].update(
-                chain,
-                placement.rotation.inverse()
-                    * (authored[usize::from(chain.joints[index + 1].node)]
-                        .w_axis
-                        .truncate()
-                        - matrix.w_axis.truncate()),
-                placement.rotation.inverse() * (positions[index + 1] - positions[index]),
-            );
-            // Rotate the authored basis rigidly, preserving its scale and shear.
-            // Locks describe actor axes, so bring the correction into world space.
-            let correction = placement.rotation * correction * placement.rotation.inverse();
-            driven = Mat4::from_quat(correction) * driven;
+            let target = authored[usize::from(chain.joints[index + 1].node)]
+                .w_axis
+                .truncate()
+                - matrix.w_axis.truncate();
+            let simulated = positions[index + 1] - positions[index];
+            let frame = match placement.rotation {
+                Rotation::Fighter(frame) | Rotation::Transported(frame) => frame,
+                Rotation::Equipment => Quat::IDENTITY,
+            };
+            let from_world = frame.inverse();
+            let (from, to) = (from_world * target, from_world * simulated);
+            if matches!(placement.rotation, Rotation::Transported(_)) {
+                let correction = rotations[index].update(chain, from, to);
+                driven = Mat4::from_quat(frame * correction * from_world) * driven;
+            } else {
+                driven *= Mat4::from_quat(joint_rotation(chain.rotation_locks, from, to));
+            }
         }
         driven.w_axis = positions[index].extend(1.);
         // Dynamics overwrite driven joints only. Terminal guides keep the
@@ -129,9 +151,90 @@ fn deform(
     Ok(())
 }
 
+/// Each enabled channel follows the difference between the authored and simulated angles.
+fn joint_rotation(locks: [bool; 2], from: Vec3, to: Vec3) -> Quat {
+    if from.length_squared() < 1e-12 || to.length_squared() < 1e-12 {
+        return Quat::IDENTITY;
+    }
+    let elevation = |v: Vec3| v.y.atan2(v.x.hypot(v.z));
+    let azimuth = |v: Vec3| v.x.atan2(v.z);
+    let pitch = if locks[0] {
+        0.
+    } else {
+        elevation(to) - elevation(from)
+    };
+    let yaw = if locks[1] {
+        0.
+    } else {
+        azimuth(to) - azimuth(from)
+    };
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fighter_chain_rotation_follows_each_unlocked_direction_channel() {
+        let from = Vec3::Z;
+        let to = Vec3::new(1., std::f32::consts::SQRT_2, 1.);
+        let pitch = Quat::from_rotation_x(std::f32::consts::FRAC_PI_4);
+        let yaw = Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
+        for (locks, expected) in [
+            ([false, false], yaw * pitch),
+            ([false, true], pitch),
+            ([true, false], yaw),
+            ([true, true], Quat::IDENTITY),
+        ] {
+            assert!(joint_rotation(locks, from, to).abs_diff_eq(expected, 1e-6));
+        }
+    }
+
+    #[test]
+    fn equipped_spring_uses_world_z_gravity_and_rotates_on_the_authored_joint_axes() -> Result<()> {
+        use resonance_content::secondary_motion::Joint;
+        let chain = Chain {
+            joints: [0, 1]
+                .map(|node| Joint {
+                    node,
+                    gravity: 1.,
+                    damping: 0.,
+                })
+                .to_vec(),
+            attraction: 0.03,
+            preserve_rotation: false,
+            rotation_locks: [false; 2],
+            collision_plane: None,
+        };
+        let root = Vec3::new(0., 60., -30.);
+        let authored = Mat4::from_rotation_translation(Quat::from_rotation_x(0.7), root);
+        let guide = Mat4::from_translation(root + Vec3::X * 10.);
+        let mut pose =
+            Palette::independent(vec![authored.to_cols_array_2d(), guide.to_cols_array_2d()]);
+        let mut simulation = [Simulation::default()];
+        apply(
+            &[chain],
+            &mut simulation,
+            &mut pose,
+            Placement {
+                world: Mat4::IDENTITY.to_cols_array_2d(),
+                rotation: Rotation::Equipment,
+                acceleration: Vec3::ZERO,
+            },
+            true,
+            None,
+        )?;
+        let positions = simulation[0].positions();
+        let delta = positions[1] - positions[0];
+        assert!(delta.z < -0.9 && delta.y.abs() < 1e-5);
+        let yaw = delta.x.atan2(delta.z) - std::f32::consts::FRAC_PI_2;
+        let mut expected = authored * Mat4::from_rotation_y(yaw);
+        expected.w_axis = positions[0].extend(1.);
+        assert!(Mat4::from_cols_array_2d(&pose[0]).abs_diff_eq(expected, 1e-5));
+        assert_eq!(pose[1], guide.to_cols_array_2d());
+        Ok(())
+    }
 
     #[test]
     fn secondary_targets_keep_the_composed_pose_and_authored_attraction() -> Result<()> {
@@ -151,12 +254,12 @@ mod tests {
         };
         let placement = Placement {
             world: Mat4::IDENTITY.to_cols_array_2d(),
-            rotation: Quat::IDENTITY,
+            rotation: Rotation::Fighter(Quat::IDENTITY),
             acceleration: Vec3::ZERO,
         };
         let mut simulations = vec![Simulation::default()];
         let mut expected = Simulation::default();
-        for offset in [Vec3::ZERO, Vec3::X * 3., Vec3::Y * 2.] {
+        for (offset, gain) in [(Vec3::ZERO, 0.03), (Vec3::X * 3., 0.2), (Vec3::Y * 2., 0.2)] {
             let targets: Vec<_> = (0..3)
                 .map(|i| Vec3::new(10., 20. + i as f32 * 8., 5.) + offset)
                 .collect();
@@ -171,12 +274,13 @@ mod tests {
                 &chain,
                 &targets,
                 None,
-                chain.attraction,
+                gain,
                 1,
                 Environment {
                     up: UpAxis::Y,
                     acceleration: Vec3::ZERO,
-                    floor: Some(5.),
+                    floor: Some((UpAxis::Y, 5.)),
+                    relaxed_constraints: true,
                 },
             );
             apply(
@@ -185,9 +289,10 @@ mod tests {
                 &mut bones,
                 placement,
                 true,
+                Some(&|_, _| gain),
             )?;
             assert_eq!(simulations[0].positions(), expected.positions());
-            assert_eq!(simulations[0].positions()[0], targets[0]);
+            assert_eq!(bones[0][3][..3], expected.positions()[0].to_array());
             assert_eq!(bones[2], guide);
             assert!(bones.iter().flatten().flatten().all(|v| v.is_finite()));
         }
@@ -239,7 +344,10 @@ mod tests {
                     &authored,
                     (&positions, &mut [SegmentRotation::default(); 3]),
                     &mut bones,
-                    placement,
+                    Placement {
+                        rotation: Rotation::Transported(Quat::from_rotation_y(0.5)),
+                        ..placement
+                    },
                     world.inverse(),
                 )?;
                 for (index, bone) in bones[..2].iter().enumerate() {

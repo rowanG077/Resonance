@@ -43,6 +43,7 @@ fn prepared() -> Result<(PreparedBattle, DefenseSystemDefinition)> {
         arms: std::array::from_fn(|index| DefenseArm {
             actor: ActorId(index as u8 + 2),
             anchor: MeleeAnchor {
+                group: None,
                 resource: ResourceId(7),
                 bone: 0,
             },

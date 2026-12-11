@@ -7,6 +7,7 @@ const MOVING_BODY_CLEARANCE: f32 = 6.;
 struct CollisionBody {
     points: Vec<([f32; 3], f32)>,
     half_height: f32,
+    center: [f32; 3],
     step: f32,
 }
 
@@ -27,12 +28,19 @@ impl Battle {
             .enumerate()
             .map(|(index, actor)| {
                 let id = ActorId(index as u8);
-                if !actor.available() || self.bypasses_body_collision(id) {
+                if !actor.available()
+                    || !self.unison.includes_body(id)
+                    || self.bypasses_body_collision(id)
+                {
                     return None;
                 }
-                let before = previous_positions[index];
+                let entry = self.unison.entry_body(id);
+                let before = entry.map_or(previous_positions[index], |body| body.position);
                 let prepared = self.models.as_ref().and_then(|models| {
-                    let placement = *placements.get(index)?.as_ref()?;
+                    let placement = match entry {
+                        Some(body) => crate::model::world_at(actor, body.position),
+                        None => *placements.get(index)?.as_ref()?,
+                    };
                     models.body_collision_points(id, placement)
                 });
                 let (points, half_height) = match prepared {
@@ -53,6 +61,8 @@ impl Battle {
                 Some(CollisionBody {
                     points,
                     half_height,
+                    center: entry
+                        .map_or(self.actor_start_centers[index], |body| body.previous_center),
                     step: steps[index],
                 })
             })
@@ -103,8 +113,8 @@ impl Battle {
                 continue;
             }
             let direction = planar_direction(
-                self.actor_start_centers[moving],
-                self.actor_start_centers[other],
+                bodies[moving].as_ref().unwrap().center,
+                bodies[other].as_ref().unwrap().center,
             );
             for marker in 0..bodies[moving].as_ref().unwrap().points.len() {
                 let body = bodies[moving].as_ref().unwrap();
@@ -354,12 +364,13 @@ mod tests {
             .advance_models(&mut frame, crate::BattleClock::Running, true)
             .unwrap();
         assert_eq!(frame.models[0].frame, 1.);
-        assert_eq!(frame.models[0].world[3][0], 1.);
+        // Contacts use the corrected root. The displayed pose uses the root before movement.
+        assert_eq!(frame.models[0].world[3][0], 0.);
         let chain_root = resonance_content::animation::transform_point(
             frame.models[0].world,
             resonance_content::animation::transform_point(frame.models[0].bones[1], [0.; 3]),
         );
-        assert!((chain_root[0] - 15.).abs() < 0.0001);
+        assert!((chain_root[0] - 14.).abs() < 0.0001);
     }
 
     #[test]
