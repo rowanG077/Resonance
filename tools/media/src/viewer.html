@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Skit portrait comparison</title>
+<style>
+:root { color-scheme:dark; font:15px system-ui; background:#181b23; color:#e6eaf5 }
+body { margin:0 }
+header { position:sticky; top:0; z-index:1; padding:16px; background:#252a37 }
+h1 { font-size:20px; margin:0 0 12px }
+.controls { display:flex; flex-wrap:wrap; gap:8px; margin:8px 0 }
+button,select,input { font:inherit; color:inherit; background:#30384b; padding:8px; border:1px solid #626c85; border-radius:4px }
+button[aria-pressed=true] { background:#47639a }
+#status,#path { margin-top:8px; overflow-wrap:anywhere }
+#path { font:12px ui-monospace,monospace; color:#bac7e2 }
+main { padding:20px; overflow:auto }
+canvas { display:block; image-rendering:pixelated; background:repeating-conic-gradient(#343b4a 0% 25%,#252b37 0% 50%) 0/24px 24px }
+footer { padding:16px; color:#bac7e2 }
+a { color:#b2cfff }
+</style>
+<header>
+<h1>Complete skit portraits</h1>
+<div class="controls">
+<input id="search" type="search" placeholder="Filter character or state" aria-label="Filter portraits">
+<button id="previous" aria-label="Previous portrait">←</button>
+<select id="portrait" aria-label="Portrait state"></select>
+<button id="next" aria-label="Next portrait">→</button>
+<label>Zoom <select id="zoom"><option value="1">100%</option><option value="2">200%</option><option value="4" selected>400%</option><option value="8">800%</option></select></label>
+</div>
+<div class="controls" id="modes">
+<button data-mode="gamecube">GameCube</button>
+<button data-mode="source">Supplied artwork</button>
+<button data-mode="canvas">Lossless canvas</button>
+<button data-mode="decoded" aria-pressed="true">Runtime pixels</button>
+<button data-mode="difference">Encoding difference</button>
+</div>
+<div id="status"></div><div id="path"></div>
+</header>
+<main><canvas id="canvas"></canvas></main>
+<footer>
+Left/right selects a portrait; keys 1–5 switch the same-position view.
+Inherited entries use their actual base texture and have no supplied HD artwork.
+Transparent crop canvases retain the source's top-left coordinates.
+The difference compares encoded runtime pixels to the explicit canvas, not HD artwork to GameCube artwork.
+<a href="report.json">Coverage and cutout conflicts</a> ·
+<a href="collage-gamecube.png">GameCube collage</a> ·
+<a href="collage-canvas.png">Canvas collage</a> ·
+<a href="collage-decoded.png">Runtime collage</a> ·
+<a href="collage-difference.png">Difference collage</a>
+</footer>
+<script>
+const portraits = __PORTRAITS__;
+const element = id => document.getElementById(id);
+const select = element('portrait');
+const canvas = element('canvas');
+const context = canvas.getContext('2d');
+const modes = ['gamecube', 'source', 'canvas', 'decoded', 'difference'];
+let mode = 'decoded';
+let visible = [];
+let generation = 0;
+function filter() {
+    const previous = select.value;
+    const query = element('search').value.toLowerCase();
+    visible = portraits.map((_, i) => i).filter(i => (portraits[i].owner + '/' + portraits[i].state).toLowerCase().includes(query));
+    select.replaceChildren(...visible.map(i => {
+        const row = portraits[i];
+        const option = document.createElement('option');
+        option.value = i;
+        option.textContent = `${i} · ${row.owner} · ${row.state}${row.source ? '' : ' · inherited base'}`;
+        return option;
+    }));
+    if (previous !== '' && visible.includes(Number(previous))) select.value = previous;
+    render();
+}
+async function render() {
+    const token = ++generation;
+    const row = select.value === '' ? null : portraits[Number(select.value)];
+    if (!row) {
+        canvas.width = canvas.height = 0;
+        element('status').textContent = 'No matching portraits';
+        return;
+    }
+    const zoom = Number(element('zoom').value);
+    canvas.width = row.size[0] * zoom;
+    canvas.height = row.size[1] * zoom;
+    context.imageSmoothingEnabled = false;
+    canvas.style.filter = mode === 'difference' ? 'brightness(8)' : '';
+    element('status').textContent = row.source
+        ? `${row.source_size.join(' × ')} supplied pixels. ${row.cropped ? 'Explicit transparent crop canvas. ' : ''}${row.different_pixels} different encoded pixels.`
+        : 'Inherited base: no matching supplied artwork.';
+    element('path').textContent = row.target + (row.source ? ' · ' + row.source : '');
+    document.querySelectorAll('[data-mode]').forEach(button => button.setAttribute('aria-pressed', button.dataset.mode === mode));
+    if (!row.source && ['source', 'canvas', 'difference'].includes(mode)) return;
+    const image = new Image();
+    image.src = `${row.images}/${mode}.png`;
+    try { await image.decode(); }
+    catch { if (token === generation) element('status').textContent = 'Could not load ' + image.src; return; }
+    if (token !== generation) return;
+    context.drawImage(image, 0, 0, canvas.width, image.height * canvas.width / image.width);
+}
+function step(delta) {
+    if (!visible.length) return;
+    select.value = visible[(visible.indexOf(Number(select.value)) + delta + visible.length) % visible.length];
+    render();
+}
+element('search').oninput = filter;
+select.onchange = render;
+element('zoom').onchange = render;
+element('previous').onclick = () => step(-1);
+element('next').onclick = () => step(1);
+element('modes').onclick = event => { if (event.target.dataset.mode) { mode = event.target.dataset.mode; render(); } };
+document.addEventListener('keydown', event => {
+    if (['INPUT', 'SELECT'].includes(event.target.tagName)) return;
+    if (event.key === 'ArrowLeft') step(-1);
+    if (event.key === 'ArrowRight') step(1);
+    const index = Number(event.key) - 1;
+    if (modes[index]) { mode = modes[index]; render(); }
+});
+filter();
+</script>
+</html>

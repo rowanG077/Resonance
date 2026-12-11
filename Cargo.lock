@@ -4870,6 +4870,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "resonance-media-tools"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "resonance-asset-writer",
+ "resonance-content",
+ "resonance-importer",
+ "same-file",
+ "serde",
+ "serde_json",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "resonance-model-behavior"
 version = "0.7.0"
 dependencies = [

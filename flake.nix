@@ -160,6 +160,8 @@
               ./crates
               ./scripts
               ./mods
+              ./resources
+              ./tools/media
               ./tools/oracle
             ];
           };
