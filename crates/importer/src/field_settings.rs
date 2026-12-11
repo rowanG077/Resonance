@@ -304,6 +304,7 @@ pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
         ("refraction", 5),
         ("heat-haze", 6),
         ("lightning-and-flames", 7),
+        ("flashback-mask", 8),
     ] {
         crate::output::write(&library.join(&path(role)), &image(&effects, index)?)?;
     }
@@ -318,6 +319,7 @@ pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
     let field_effects = FieldEffects {
         emote_texture: path("emotes"),
         status_texture: path("status"),
+        flashback_mask: Some(path("flashback-mask")),
         sprites,
         palette: palette.clone(),
         refraction: RefractionRecipe {

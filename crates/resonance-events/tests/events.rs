@@ -4815,6 +4815,10 @@ fn walking_faces_its_destination_without_changing_the_path() {
 fn dialogue_waits_for_the_speaker_to_turn_and_releases_them_after_dismissal() {
     let code = script(&[
         (Call::ConfigureDialogue, &[1, 64, -1, 1, 0, 0, 0, 0]),
+        (Call::MoveActor, &[2, 20, 0, 0, 1]),
+        // A fixed screen window can name a speaker without taking over their movement.
+        (Call::ConfigureDialogue, &[2, 64, -10, 2, 0, 0, 0, 0]),
+        (Call::ConfigureActorAnimation, &[2, -1, 12, 0, 1]),
         (Call::SetActorHeading, &[2, 351]),
         (Call::ConfigureDialogue, &[0, 64, -1, 2, 0, 0, 0, 0]),
         (Call::YieldCommand, &[2, 0]),
@@ -4822,16 +4826,20 @@ fn dialogue_waits_for_the_speaker_to_turn_and_releases_them_after_dismissal() {
     ]);
     let mut actor = Actor::new(2, [0.; 3]);
     actor.face(180.);
+    actor.autonomy = Some(Autonomy::new(Behavior::Wander, 1., actor.position));
     let mut world = GameWorld::default();
     world.actors.insert(2, actor);
     let mut lloyd = Actor::new(1, [0.; 3]);
     lloyd.face(180.);
     world.actors.insert(1, lloyd);
     let resources = ResourceLibrary {
+        models: [(2, model([12], 20))].into(),
         messages: vec![Message { tokens: vec![] }],
         ..Default::default()
     };
     let mut events = runtime(program(&code, &[0x20ff]), resources, world);
+    assert_eq!(events.world.actors[&2].position, [1., 0., 0.]);
+    assert!(events.world.actors[&2].motion.is_none());
     // An already-facing speaker needs no extra update before its window can open.
     assert_eq!(events.world.dialogue[&1].opening_actor, None);
     assert_eq!(events.world.dialogue[&0].opening_actor, Some(2));
@@ -4841,6 +4849,8 @@ fn dialogue_waits_for_the_speaker_to_turn_and_releases_them_after_dismissal() {
             break;
         }
     }
+    assert!(events.world.actors[&2].autonomy.unwrap().conversing);
+    assert_eq!(events.world.actors[&2].position, [1., 0., 0.]);
     assert_eq!(events.world.actors[&2].heading, 351.);
     assert_eq!(events.world.dialogue[&0].opening_actor, None);
     events.world.dialogue[&0].operation.complete(None).unwrap();
@@ -4851,6 +4861,7 @@ fn dialogue_waits_for_the_speaker_to_turn_and_releases_them_after_dismissal() {
         }
     }
     assert_eq!(events.world.actors[&2].heading, 180.);
+    assert!(!events.world.actors[&2].autonomy.unwrap().conversing);
 }
 #[test]
 fn event_control_selects_the_leaders_idle_without_overriding_other_actors() {
@@ -5046,7 +5057,7 @@ fn animation_commands_ignore_removed_actors_before_resolving_their_resources() {
 }
 
 #[test]
-fn animation_commands_select_the_last_clip_without_advancing_movement() {
+fn field_animation_commands_step_scripted_movement_and_select_the_last_clip() {
     let setup = script(&[
         (Call::YieldCommand, &[0, 1]),
         (Call::MoveActor, &[2, 100, 0, 0, 4]),
@@ -5062,10 +5073,10 @@ fn animation_commands_select_the_last_clip_without_advancing_movement() {
     world.insert_actor(2, Actor::new(2, [0.; 3]));
     let mut events = runtime(program(&setup, &[0x20ff]), resources, world);
     events.step().unwrap();
-    assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 0);
+    assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 12);
     assert_eq!(events.world.actors[&2].animation.as_ref().unwrap().slot, 24);
     events.step().unwrap();
-    assert_eq!(events.world.actors[&2].position, [4., 0., 0.]);
+    assert_eq!(events.world.actors[&2].position, [16., 0., 0.]);
 }
 
 #[test]

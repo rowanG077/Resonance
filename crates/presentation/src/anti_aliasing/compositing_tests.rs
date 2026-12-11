@@ -346,7 +346,7 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
     let mut field = resonance_events::GameWorld::default();
     app.world_mut()
         .entity_mut(scene)
-        .insert(crate::field_dissolve::field_settings(1, &field, None));
+        .insert(crate::field_dissolve::field_settings(&field, None, None));
     check_capture(
         &mut app,
         &target,
@@ -354,24 +354,56 @@ fn shared_targets_preserve_clear_load_and_scene_history() -> anyhow::Result<()> 
         green,
         "frozen backdrop".into(),
     )?;
-    // The preceding black scene contributes half the first tick. Repeated
-    // renders in check_capture must not keep halving its contribution.
-    app.world_mut()
-        .get_mut::<Camera>(scene)
-        .unwrap()
-        .clear_color = Color::srgb(0., 1., 0.).into();
-    field.frame_feedback = 1;
-    for (tick, expected) in [(1, 127), (2, 191)] {
+    // Left uses the opaque border, right the transparent interior. The second
+    // source's red channel exercises the five-bit monochrome conversion.
+    let mask = app
+        .world_mut()
+        .resource_mut::<Assets<Image>>()
+        .add(Image::new(
+            bevy::render::render_resource::Extent3d {
+                width: 2,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            vec![255, 255, 255, 255, 255, 255, 255, 0],
+            TextureFormat::Rgba8Unorm,
+            default(),
+        ));
+    for (tick, feedback, color, expected) in [
+        (
+            1,
+            1,
+            Color::srgb(0., 1., 0.),
+            [[128, 167, 128, 255], [0, 79, 0, 255]],
+        ),
+        (
+            2,
+            1,
+            Color::linear_rgb(127. / 255., 0., 0.),
+            [[190, 170, 170, 255], [124, 85, 85, 255]],
+        ),
+        (3, 0, Color::srgb(0., 1., 0.), [green; 2]),
+    ] {
+        app.world_mut()
+            .get_mut::<Camera>(scene)
+            .unwrap()
+            .clear_color = color.into();
         field.tick = tick;
+        field.frame_feedback = feedback;
         app.world_mut()
             .entity_mut(scene)
-            .insert(crate::field_dissolve::field_settings(1, &field, None));
-        check_capture(
+            .insert(crate::field_dissolve::field_settings(
+                &field,
+                None,
+                Some(mask.id()),
+            ));
+        check_corners(
             &mut app,
             &target,
-            [0, expected, 0, 255],
+            expected,
             green,
-            format!("field feedback at tick {tick}"),
+            format!("field flashback at tick {tick}"),
         )?;
     }
     // Keep an opaque green frame, then draw the battle trail over black.
@@ -424,6 +456,16 @@ fn check_capture(
     panel: [u8; 4],
     context: String,
 ) -> anyhow::Result<()> {
+    check_corners(app, target, [background; 2], panel, context)
+}
+
+fn check_corners(
+    app: &mut App,
+    target: &Handle<Image>,
+    corners: [[u8; 4]; 2],
+    panel: [u8; 4],
+    context: String,
+) -> anyhow::Result<()> {
     // Allow camera extraction and shader preparation to settle.
     for _ in 0..20 {
         app.update();
@@ -435,8 +477,8 @@ fn check_capture(
         .to_rgba8();
     let (width, height) = image.dimensions();
     assert_eq!(
-        image.get_pixel(0, 0).0,
-        background,
+        [image.get_pixel(0, 0).0, image.get_pixel(width - 1, 0).0],
+        corners,
         "{context}: clear/load background"
     );
     assert_eq!(

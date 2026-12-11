@@ -80,6 +80,8 @@ pub(super) fn install_capture(app: &mut App) {
 fn prepare_capture(
     mut commands: Commands,
     art: Option<ResMut<Art>>,
+    effects: Option<Res<super::field_effects::Artwork>>,
+    server: Res<AssetServer>,
     preparation: Option<Res<Preparation>>,
     shared: Res<Shared>,
     gpu: Gpu,
@@ -88,12 +90,21 @@ fn prepare_capture(
     let Some(mut art) = art.filter(|art| art.ready) else {
         return;
     };
+    let Some(effects) = effects else { return };
     let samples = gpu.cameras.single().map_or(1, Msaa::samples);
     let mut report = shared.0.lock().unwrap();
     if preparation.is_none_or(|p| {
         p.map != art.map || p.samples != samples || p.model_revision != Some(art.model_revision)
     }) {
         art.gpu = None;
+        match super::field_view::image_ready(&server, &gpu.images, &effects.flashback_mask) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => {
+                exit.fail("field flashback artwork", error);
+                return;
+            }
+        }
         let preparation = Preparation {
             map: art.map,
             started: Instant::now(),
@@ -105,6 +116,7 @@ fn prepare_capture(
             ..default()
         };
         preparation.models(art.models.values().flatten(), &mut report);
+        report.draws.images.insert(effects.flashback_mask.id());
         report.draws.armed = true;
         commands.insert_resource(preparation);
     }
@@ -356,10 +368,12 @@ fn begin(
         None
     } else {
         let Some(ui) = &ui else { return };
-        if effects.is_none() {
-            return;
-        }
-        match ui.essential_ready(&gpu.images, &server) {
+        let Some(effects) = &effects else { return };
+        let ready = ui.essential_ready(&gpu.images, &server).and_then(|ready| {
+            Ok(ready
+                && super::field_view::image_ready(&server, &gpu.images, &effects.flashback_mask)?)
+        });
+        match ready {
             Ok(true) => {}
             Ok(false) => return,
             Err(error) => {
@@ -448,9 +462,9 @@ fn begin(
     if !early {
         // The loader creates these immutable bindings before Art becomes ready.
         // They share the models/UI upload, specialization and submission gate.
+        let effects = effects.as_ref().unwrap();
+        report.draws.images.insert(effects.flashback_mask.id());
         for (mesh, material) in effects
-            .as_ref()
-            .unwrap()
             .prepared_bindings()
             .chain(art.as_ref().and_then(|a| a.shadow_binding()))
         {

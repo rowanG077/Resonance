@@ -33,6 +33,7 @@ pub(crate) enum EventAction {
 pub(crate) struct NativeHost<'a> {
     pub world: &'a mut GameWorld,
     pub resources: &'a ResourceLibrary,
+    pub resolve_motion: &'a mut dyn FnMut(&mut GameWorld, i32, [f32; 3]),
     pub program: &'a Program,
     pub event_actor: i16,
     pub foreground: bool,
@@ -389,6 +390,19 @@ impl NativeHost<'_> {
                     dimensions,
                     height_offset: if dimensions.is_none() { a[5] as i16 } else { 0 },
                 };
+                // Giving a field actor its own window replaces its walking activity.
+                // A window following the party leader by alias only tracks the leader.
+                if a[2] == -1
+                    && a[3] != crate::CONTROLLED_ACTOR
+                    && self.world.battle_event.is_none()
+                    && self.world.skit.is_none()
+                    && let Some(actor) = self.world.actors.get_mut(&a[3])
+                {
+                    actor.motion = None;
+                    if let Some(autonomy) = &mut actor.autonomy {
+                        autonomy.begin_conversation();
+                    }
+                }
                 if let Some(old) = self.world.dialogue.insert(a[0] as u8, dialogue) {
                     old.operation.cancel();
                 }
@@ -1187,7 +1201,9 @@ impl NativeHost<'_> {
                     return Ok(NativeResult::Continue(None));
                 }
                 if a[1] == 0 {
-                    let selecting = self.world.step_field_animation_decision(a[0]);
+                    let selecting = self
+                        .world
+                        .step_field_animation_decision(a[0], self.resolve_motion);
                     let actor = self.world.actors.get_mut(&a[0]).unwrap();
                     actor.scripted_animation = false;
                     if selecting {
@@ -1263,7 +1279,8 @@ impl NativeHost<'_> {
                     ..Animation::new(resource, slot, clips[&slot].duration_ticks, self.world.tick)
                 });
                 actor.scripted_animation = true;
-                self.world.step_field_animation_decision(a[0]);
+                self.world
+                    .step_field_animation_decision(a[0], self.resolve_motion);
             }
             NativeCall::PlayCameraTrack => {
                 let resource = self.resolve(a[0], ResourceKind::Camera)?;
