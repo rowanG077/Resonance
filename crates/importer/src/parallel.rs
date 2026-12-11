@@ -8,10 +8,7 @@ use std::{
     thread,
 };
 
-pub(crate) fn for_each<T: Sync>(
-    items: &[T],
-    work: impl Fn(usize, &T) -> Result<()> + Sync,
-) -> Result<()> {
+pub fn for_each<T: Sync>(items: &[T], work: impl Fn(usize, &T) -> Result<()> + Sync) -> Result<()> {
     if items.is_empty() {
         return Ok(());
     }
@@ -50,12 +47,12 @@ pub(crate) fn for_each<T: Sync>(
 }
 
 /// CPU allowance for one bounded batch, respecting process affinity and quotas.
-pub(crate) fn workers() -> usize {
+pub fn workers() -> usize {
     thread::available_parallelism().map_or(1, |count| count.get())
 }
 
 /// Convert a bounded batch concurrently and retain input order for publication.
-pub(crate) fn map<T: Sync, R: Send>(
+pub fn map<T: Sync, R: Send>(
     items: &[T],
     work: impl Fn(usize, &T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
