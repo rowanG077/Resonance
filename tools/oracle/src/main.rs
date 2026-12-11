@@ -1,5 +1,6 @@
 //! Repeatable Dolphin input fixtures and explicit image comparisons.
 mod audio;
+mod content;
 mod dialogue;
 mod inventory_fixture;
 mod pair;
@@ -14,6 +15,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[derive(Parser)]
 #[command(about = "Resonance Dolphin oracle tools")]
 struct Args {
@@ -22,6 +30,38 @@ struct Args {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect one admitted metadata document in its effective library generation.
+    ObserveDocument {
+        #[arg(long)]
+        assets: PathBuf,
+        #[arg(long)]
+        path: String,
+    },
+    /// Capture the current selected enemy inputs for an independent native observation.
+    ObserveEnemy {
+        #[arg(long)]
+        assets: PathBuf,
+        #[arg(long)]
+        original: u8,
+    },
+    /// Observe current typed rules and the canonical files used for them.
+    ObserveRules {
+        #[arg(long)]
+        assets: PathBuf,
+        #[arg(long, value_enum)]
+        domain: content::Domain,
+    },
+    /// Prepare a selected current effect bank or stored scene for observation.
+    ObserveEntry {
+        #[arg(long)]
+        assets: PathBuf,
+        #[arg(long, value_enum)]
+        kind: content::EntryKind,
+        #[arg(long)]
+        entry: String,
+    },
+    /// Decode an observer's JSONC input with the production duplicate-key checks.
+    DecodeJson { path: PathBuf },
     /// Render dialogue appearance variants through real scripts and compare pinned windows.
     Dialogue {
         case: PathBuf,
@@ -378,14 +418,8 @@ fn compare_excluding(
     ensure!(pixels > 0, "exclusions leave no pixels to compare");
     let fraction = changed as f64 / pixels as f64;
     let report = Comparison {
-        reference_sha256: Sha256::digest(reference_bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
-        actual_sha256: Sha256::digest(actual_bytes)
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>(),
+        reference_sha256: sha256(&reference_bytes),
+        actual_sha256: sha256(&actual_bytes),
         width,
         height,
         region,
@@ -410,6 +444,40 @@ fn compare_excluding(
 
 fn main() -> Result<()> {
     match Args::parse().command {
+        Command::ObserveDocument { assets, path } => {
+            content::observe(&assets, |s| content::document(s, &path))?
+        }
+        Command::ObserveEnemy { assets, original } => {
+            content::observe(&assets, |s| content::enemy(s, original))?
+        }
+        Command::ObserveRules { assets, domain } => {
+            content::observe(&assets, |s| content::rules(s, domain))?
+        }
+        Command::ObserveEntry {
+            assets,
+            kind,
+            entry,
+        } => content::observe(&assets, |s| content::entry(s, kind, &entry))?,
+        Command::DecodeJson { path } => {
+            ensure!(
+                fs::symlink_metadata(&path)?.file_type().is_file(),
+                "observer input must be a regular file"
+            );
+            let bytes = fs::read(&path)?;
+            if path
+                .file_name()
+                .is_some_and(|name| name == resonance_content::library::DESCRIPTOR)
+            {
+                resonance_content::library::decode::<resonance_content::library::Descriptor>(
+                    &bytes,
+                )?
+                .validate()?;
+            }
+            println!(
+                "{}",
+                resonance_content::library::decode::<serde_json::Value>(&bytes)?
+            );
+        }
         Command::Dialogue {
             case,
             output,
