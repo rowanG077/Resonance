@@ -8,7 +8,7 @@ STORED_MODEL_BANKS = (6, 7)
 
 
 def prepare(case, assets, usual, evidence_directory):
-    execution = case.get("definition", {}).get("execution")
+    execution = case.get("native_execution")
     attack = execution.get("attack", {}) if isinstance(execution, dict) else {}
     natives = {event["release_spell"]["technique"]
                for _, event in attack.get("events", [])

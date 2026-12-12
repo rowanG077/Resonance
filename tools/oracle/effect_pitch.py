@@ -480,16 +480,14 @@ def retained_banks(setup, assets, usual, evidence_directory, packages=None):
         banks[bank["source_sha256"]] = bank
     archive = list(capture.sections(usual.read_bytes()))
     for index, name in ((2, "common"), (3, "techniques")):
-        add(archive[index], assets / f"battle/effects/{name}/effects.json", usual)
+        add(archive[index], assets / f"battle/effects/{name}/effects.jsonc", usual)
     content = ContentSnapshot(assets, evidence_directory)
     for proof in setup.get("detached_contacts", {}).get("enemy_packages", []):
         package_path = Path(proof["package"]["path"])
         require(capture.digest(package_path) == proof["package"]["sha256"], "observed enemy package changed")
-        path = content.resolve("battle/enemies/mappings.json", proof["enemy"], "enemy.json")
-        require(path is not None, "observed enemy is not mapped")
-        entry = content.document(path, ("rules", "artwork", "effects"))
+        path, entry = content.enemy_entry(proof["enemy"])
         if entry.get("effects"):
-            metadata = assets / entry["effects"]
+            metadata = assets / (entry["effects"] + "/effects.jsonc")
             package = package_path.read_bytes()
             pointers = struct.unpack_from(">116I", package, 0x18)
             start = struct.unpack_from(">I", package, 0x1cc)[0]
@@ -800,7 +798,7 @@ def retained_lifetime_contracts(trace, banks, excluded=()):
                     and all(v > 0 and math.isfinite(v) for v in geometry["value"])
                     and geometry["velocity"] == geometry["acceleration"] == [0., 0., 0.]
                     and set(births[0]) == {"random_draws", "angles"} and births[0]["random_draws"] == 3
-                    and all(r is not None and -360 <= r["min"] <= -179.9
+                    and all(isinstance(r, dict) and -360 <= r["min"] <= -179.9
                             and 179.9 <= r["max"] <= 360 and r.get("draw") == axis
                             for axis, r in enumerate(births[0]["angles"]))
                     and all((m["attachment"] or {}).get("kind") == "projectile" for m in models)):
