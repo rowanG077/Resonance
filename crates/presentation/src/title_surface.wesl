@@ -1,5 +1,7 @@
 import resonance_presentation::surface_vertex::VertexOutput;
 @if(WORLD_SURFACE)
+import resonance_presentation::native_frame::view;
+@if(WORLD_SURFACE)
 import resonance_presentation::surface_bindings::{shadow_texture, shadow_sampler};
 @if(!WORLD_SURFACE)
 import resonance_presentation::native_frame::position_world_to_view;
@@ -12,6 +14,25 @@ import resonance_presentation::surface_bindings::sample_toon;
 import resonance_presentation::effect_color::dithered_bytes;
 @if(DISTANCE_FOG)
 import resonance_presentation::native_frame::fog as view_fog;
+
+@if(WORLD_SURFACE)
+fn ground_shadow(projected: vec3<f32>) -> f32 {
+    let pixel = fwidth(projected.xy);
+    if any(projected.xy <= vec2<f32>(0.0)) || any(projected.xy >= vec2<f32>(1.0)) {
+        return 0.0;
+    }
+
+    // When magnified, blend across a shadow texel boundary only where a screen pixel spans it.
+    let size = vec2<f32>(textureDimensions(shadow_texture));
+    let texel = projected.xy * size;
+    let boundary = round(texel);
+    let footprint = clamp(pixel * size, vec2<f32>(0.0001), vec2<f32>(1.0));
+    let offset = clamp((texel - boundary) / footprint, vec2<f32>(-0.5), vec2<f32>(0.5));
+    let shadow = textureSampleLevel(shadow_texture, shadow_sampler, (boundary + offset) / size, 0.0);
+    let caster_depth = shadow.r + shadow.g / 255.0;
+    return select(0.0, shadow.a, caster_depth > projected.z * shadow.a);
+}
+
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     @if(NATIVE_IMMEDIATE_SLOT)
@@ -37,7 +58,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let uv_offsets = material.uv_offsets;
     @if(!WORLD_SURFACE)
     let shades = material.shade_colors;
+    @if(WORLD_SURFACE)
+    let coverage = ground_shadow(in.world_position.xyz);
     var color = tint;
+    @if(WORLD_SURFACE && CONSTANT_COLOR)
+    color = vec4<f32>(tint.rgb * (1.0 - 0.5 * coverage), tint.a);
     @if(!CONSTANT_COLOR) {
         // Apply the channel swap to the unlit multiplier too; selector tint can be colored.
         tint = tev_input(tint, red_channel);
@@ -51,6 +76,8 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
                 }
             }
         }
+        @if(WORLD_SURFACE)
+        raster = vec4<f32>(raster.rgb - min(raster.rgb, vec3<f32>(0.5)) * coverage, raster.a);
         @if(VERTEX_NORMALS && !WORLD_SURFACE)
         if !field_lighting && (in.channels & 1u) != 0u && material.scenery_lighting.ambient.w != 0.0 {
             raster = vec4<f32>(raster.rgb * in.world_normal, raster.a);
@@ -147,12 +174,11 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         color = vec4<f32>(dithered_bytes(color.rgb, in.position.xy) / 255., color.a);
     }
     @if(WORLD_SURFACE)
-    {
-        let uv = in.world_position.xy;
-        if all(uv > vec2<f32>(0.0)) && all(uv < vec2<f32>(1.0)) {
-            let shadow = textureSampleLevel(shadow_texture, shadow_sampler, uv, 0.0).a;
-            color = vec4<f32>(color.rgb * (1.0 - 0.5 * shadow), color.a);
-        }
+    if view.shadow_pass != 0u {
+        // Split reverse-Z across two bytes to resolve shallow ground contact.
+        // Weight it by coverage so blending and filtering preserve silhouette edges.
+        let depth = in.position.z * 255.0;
+        return vec4<f32>(floor(depth) / 255.0, fract(depth), 0.0, 1.0) * color.a;
     }
     var fog_range = material.fog_range.xyz;
     var fog_color = material.fog_color.rgb;
