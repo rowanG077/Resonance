@@ -108,12 +108,12 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     @if(WORLD_SURFACE)
     {
         let depth = -position_world_to_view(out.world_position.xyz).z;
-        var shadow_uv = vec2<f32>(-1.0);
+        var shadow = vec3<f32>(-1.0);
         if (vertex_material.flags & 32u) != 0u && view.shadow_clip_from_world[3].w != 0.0 {
             let projected = view.shadow_clip_from_world * out.world_position;
-            shadow_uv = projected.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+            shadow = vec3<f32>(projected.xy * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5), projected.z);
         }
-        out.world_position = vec4<f32>(shadow_uv, 0.0, depth);
+        out.world_position = vec4<f32>(shadow, depth);
     }
 
     @if(VERTEX_UVS_A) {

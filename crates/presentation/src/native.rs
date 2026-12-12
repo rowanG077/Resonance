@@ -290,6 +290,7 @@ pub(crate) struct DrawRecord {
 pub(crate) struct View {
     pub clip_from_world: Mat4,
     pub view_from_world: Mat4,
+    pub shadow_pass: bool,
     /// Linear color and start/end range of the camera's distance fog.
     pub fog: Option<([f32; 4], [f32; 2])>,
     pub draws: Range<u32>,
@@ -1206,6 +1207,7 @@ fn compile(
         frame.views.push(View {
             clip_from_world,
             view_from_world,
+            shadow_pass: shadow,
             fog: fog.map(|fog| (fog.color.to_linear().to_f32_array(), [fog.start, fog.end])),
             draws,
             sort: three_d && state.pending.iter().any(|pending| pending.depth.is_nan()),

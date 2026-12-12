@@ -25,7 +25,9 @@ struct SurfaceUniform {
     fog_color: vec4<f32>,
     fog_range: vec4<f32>, // XYZ: material range/curve; W: 1 field view, 2 world view.
     alpha_cutoff: f32,
-    flags: u32, // Bits 0/1: red-channel/floor clip; 2/3: vertex color/toon; 4: mesh-tag fraction.
+    // Bits 0/1: red-channel/floor clip, 2/3: vertex color/toon,
+    // 4: mesh-tag fraction, 5: receives overworld shadows.
+    flags: u32,
     @if(!WORLD_SURFACE)
     ambient_scale: vec4<f32>, // RGB: actor scale; W: enable first TEV fourfold gain.
 };

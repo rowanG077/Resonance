@@ -190,6 +190,7 @@ jobs:
             native::render::tests::caches_release_retired_images_and_obsolete_attachments \
             native::render::preparation_tests::prepared_recipes_render_without_first_use_pipeline_creation \
             native::render::scene_sample_tests::captured_meshes_obey_per_sample_depth_in_every_aa_mode \
+            overworld::shadows::tests::terrain_shadow_follows_the_caster_and_clears_when_disabled \
             field_warm::tests::opening_frame_waits_for_visible_materials_before_admission \
             model_preview::residency::tests::parked_preview_gpu_restores_current_bones_and_pixels \
             anti_aliasing::compositing_tests::shared_targets_preserve_clear_load_and_scene_history \
