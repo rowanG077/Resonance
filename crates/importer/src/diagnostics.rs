@@ -1,7 +1,7 @@
 //! Isolated native-source observations for the external replay tools.
 use crate::{
-    battle_effect_recipes::NativeBank, battle_enemy_media, battle_party_mappings, character_models,
-    dol, world_gpl, world_motion,
+    battle_effect_recipes::NativeBank, battle_enemy_media, dol, native_archive, output, text,
+    world_gpl, world_motion,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{animation::Motion, battle_effect::declaration::Declaration};
@@ -39,43 +39,33 @@ pub fn bind_fixture_motion(
         (1..=9).contains(&character) && costume < 5,
         "invalid fixture costume"
     );
-    let root = if extracted.join("sys/main.dol").is_file() {
+    let root = if output::checked(&extracted.join("sys/main.dol"))?.is_file() {
         extracted.parent().context("extracted disc has no parent")?
     } else {
         extracted
     };
-    let bytes = fs::read(package)?;
+    let bytes = output::read(package)?;
     let field = 0x20 + usize::from(package_clip) * 4;
     ensure!(field < 0x160, "fixture clip exceeds package motion table");
     let source = battle_enemy_media::member(&bytes, field)?.context("fixture motion absent")?;
     let offset = dol::u32(&bytes, field)? as usize;
     let native = world_motion::expand(source)?;
-    let exe = fs::read(root.join("disc1/sys/main.dol"))?;
-    let declared = battle_party_mappings::source_name(&exe, 0x801f_ace4, character, costume)?;
-    let body_path = crate::native_archive::path(&root.join("disc1/files"), &declared)?
+    let exe = output::read(&root.join("disc1/sys/main.dol"))?;
+    let entry = 0x801f_ace4 + u32::from(character - 1) * 20 + u32::from(costume) * 4;
+    let declared = text::string(&exe, dol::u32(dol::slice(&exe, entry, 4)?, 0)?)?;
+    let body_path = native_archive::path(&root.join("disc1/files"), &declared)?
         .context("fixture party body absent")?;
-    let body = character_models::party_body(root, character, costume)?;
-    let (paths, alpha, _) = character_models::texture_paths(
-        crate::world_texture::model_palette(&body)?,
-        "fixture",
-        "body",
-        None,
-    )?;
-    let (glb, _) = world_gpl::static_model(&body, paths, alpha)?;
-    let bindings = world_gpl::animation_bindings(&body)?;
+    let party = output::read(&body_path)?;
+    let body = native_archive::member(&party, 0, 2)?.context("missing party body")?;
+    let glb = world_gpl::geometry(body)?;
+    let bindings = world_gpl::animation_bindings(body)?;
     let encoded = world_motion::encode_bound(&native, &glb, &bindings)?;
     let motion = Motion::decode(&encoded)?;
     ensure!(!motion.tracks.is_empty(), "fixture motion binds no tracks");
     let duration = (0..usize::from(dol::u16(&native, 12)?)).try_fold(0f32, |end, index| {
         Ok::<_, anyhow::Error>(end.max(f32::from_bits(dol::u32(&native, 36 + index * 16)?)))
     })?;
-    if let Some(parent) = output
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent)?;
-    }
-    fs::write(output, encoded)?;
+    output::write(output, &encoded)?;
     Ok(serde_json::json!({
         "character":character, "costume":costume, "package_clip":package_clip,
         "package":{"path":fs::canonicalize(package)?},

@@ -96,24 +96,4 @@ impl Rel {
             .copied()
             .with_context(|| format!("missing REL data relocation {section}:{offset:#x}"))
     }
-
-    pub fn text(&self, section: usize, offset: usize) -> Result<String> {
-        let &(base, extent) = self.sections.get(section).context("missing REL section")?;
-        ensure!(
-            base > 0 && offset < extent,
-            "REL text outside stored section"
-        );
-        let bytes = self
-            .bytes
-            .get(base + offset..base + extent)
-            .context("truncated REL text")?;
-        let end = bytes
-            .iter()
-            .take(4096)
-            .position(|&byte| byte == 0)
-            .context("unterminated REL string")?;
-        let (decoded, _, invalid) = encoding_rs::SHIFT_JIS.decode(&bytes[..end]);
-        ensure!(!invalid, "invalid REL string encoding");
-        Ok(decoded.into_owned())
-    }
 }
