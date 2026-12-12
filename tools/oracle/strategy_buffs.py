@@ -15,7 +15,7 @@ from battle_fixture import BattleFixture, neutral_movie
 from battle_state import watch_locations
 from effect_fixture import prepare
 from state import State, digest, inspect
-from technique_content import native_learning
+from named_content import Snapshot
 
 DISC_SHA256 = "e9328d7b825269d1d834c3c53fa71cef6b8e4b973b516113d5a53f32bff1bce3"
 CASES = ((1, 0, 100, True), (1, 1, 100, False),
@@ -44,9 +44,8 @@ def run(args):
         raise ValueError("strategy observer requires the pinned GQSEAF Disc 1")
     source = State(args.state)
     observed = inspect(source)
-    catalogue_path = args.assets / "game/techniques.json"
-    catalogue = read_json(catalogue_path)
-    bit = 1 << native_learning(catalogue)[3].index(107)
+    content = Snapshot(args.assets)
+    bit = 1 << content.source_learning(source)[4].index(107)
     entry = out / "entry.s01"
     # Lloyd and Raine, with Sharpness learned through the ordinary scenario API.
     fixture = prepare(source, entry, observed, [], [
@@ -81,7 +80,7 @@ def run(args):
             locations[f"{pointer} {base + offset:x}"] = f"actor_{slot}_{name}"
     report = dict(complete=False, cases=[], fixture=fixture,
                   source_sha256=source.sha256, source_movie_sha256=digest(str(source.path) + ".dtm"),
-                  techniques_sha256=resolved_content.digest(catalogue_path),
+                  techniques_inputs=content.dependency_hashes(),
                   scope="Original-game AI buff admission only; no release, outcome or timing parity claim.")
     worker = None
     try:

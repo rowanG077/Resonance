@@ -26,34 +26,41 @@ def section(raw, field):
     return start, raw[start:end]
 
 
-def formation_fixtures(profile, formations, worlds):
+TERRAINS = ("grassland", "road", "wasteland", "snowfield", "desert", "forest", "deep_forest", "beach", "bridge", "mountains")
+
+
+def formation_callers(profile, content):
     caller_path = Path(profile["authored_arenas"]["path"])
     if pinned(caller_path) != profile["authored_arenas"]:
         raise ValueError("authored formation caller manifest changed")
     arenas = {}
     for call in read(caller_path)["calls"]:
-        if call["command"] not in ("StartBattle", "SpawnEnemyActor", "CreateEnemySource", "Unknown37"):
-            continue
-        basis = f"field {call['map_id']}, {call['command']} at scenario word {call['command_word']}"
         for identity in call["formations"]:
-            arenas.setdefault(identity, (call["arena"], basis))
-    for world_index, world in enumerate(worlds):
-        terrain_arenas = worlds[min(world_index, 1)]["arena_by_terrain"]
+            arenas.setdefault(identity, (call["arena"], f"field {call['map_id']}, {call['command']} at scenario word {call['command_word']}"))
+    formations = content.formations()
+    for world_index, world in enumerate(content.world_encounters()[1]["worlds"]):
         for area_index, area in enumerate(world["areas"]):
             for terrain, pools in enumerate(area["encounter_groups"] if area else []):
+                arena = world["arena_by_terrain"].get(TERRAINS[terrain])
+                if arena is None:
+                    continue  # No encounter arena is declared for this physical terrain.
                 for pool in pools:
-                    for row in formations["pools"][pool]:
-                        if row["weight"]:
-                            arenas.setdefault(row["formation"], (terrain_arenas[terrain],
-                                f"world {world_index}, area {area_index}, terrain {terrain}, pool {pool}"))
+                    for row in formations["pools"][pool]["choices"]:
+                        original = content.original("bindings/formations.jsonc", row["formation"])
+                        arenas.setdefault(original, (content.original("bindings/arenas.jsonc", arena), f"world {world_index}, area {area_index}, terrain {terrain}, pool {pool}"))
+    return arenas
+
+
+def formation_fixtures(profile, content):
+    arenas = formation_callers(profile, content)
     by_enemy = defaultdict(list)
-    for identity, record in enumerate(formations["records"]):
+    formations = content.formations()
+    for original in formations["formations"]:
+        identity = int(original)
         arena, basis = arenas.get(identity, (profile["component_arena"], "declared component arena"))
-        actor_enemies = [record["resources"][actor["resource"]]["enemy"] for actor in record["actors"]]
+        actor_enemies = content.native_formation_enemies(identity)
         for enemy in set(actor_enemies):
-            by_enemy[enemy].append({"formation": identity, "arena": arena, "arena_basis": basis,
-                                   "actor_count": len(actor_enemies),
-                                   "target_count": actor_enemies.count(enemy)})
+            by_enemy[enemy].append(dict(formation=identity, arena=arena, arena_basis=basis, actor_count=len(actor_enemies), target_count=actor_enemies.count(enemy)))
     return by_enemy
 
 
@@ -64,10 +71,9 @@ def build_catalogue(packages: Path, assets: Path, formations_manifest: Path) -> 
     profile = read(formations_manifest)
     formations = content.formations()
     world_entry, encounters = content.world_encounters()
-    fixtures = formation_fixtures(profile, formations, encounters["worlds"])
+    fixtures = formation_fixtures(profile, content)
     definitions = {int(identity): assets / content.enemy_entry(int(identity))[0]
-                   for identity in content.mapping("battle/enemies/mappings.json")}
-    monsters = content.json("game/menu/monster-book.json")["records"]
+                   for identity in content.mapping("bindings/enemies.jsonc")}
 
     def arena_available(identity):
         path = content.arena_path(identity)
@@ -86,11 +92,9 @@ def build_catalogue(packages: Path, assets: Path, formations_manifest: Path) -> 
         raw = raw_path.read_bytes()
         package_sha = sha256(raw).hexdigest()
         definition = content.enemy_rules(enemy)
-        monster = monsters[enemy]
+        monster = content.monster(enemy)
         if len(raw) < PACKAGE_HEADER_BYTES or raw[:4] != b"em8\0":
             raise ValueError(f"invalid authored enemy package: {raw_path}")
-        if monster["id"] != enemy:
-            raise ValueError(f"enemy {enemy} does not match its monster catalogue ID")
         row_start, authored_rows = section(raw, 10)
         policy_offset, policy = section(raw, 12)
         rows = definition["actions"]["rows"]
@@ -110,9 +114,9 @@ def build_catalogue(packages: Path, assets: Path, formations_manifest: Path) -> 
         for candidate in authored or candidates:
             if not candidate["arena_cooked"]:
                 continue
-            formation = formations["records"][candidate["formation"]]
+            formation = content.formation(candidate["formation"])
             variants = [actor["variant"] for actor in formation["actors"]
-                        if formation["resources"][actor["resource"]]["enemy"] == enemy]
+                        if content.original("bindings/enemies.jsonc", formation["resources"][actor["resource"]]["enemy"]) == enemy]
             if all(monster["statistics"][variant]["tp"] > 0 for variant in variants):
                 spell_candidates.append(candidate)
         # Some arena variants have no TP despite sharing a spell catalogue.
@@ -124,7 +128,7 @@ def build_catalogue(packages: Path, assets: Path, formations_manifest: Path) -> 
         enemies.append({"enemy": enemy, "name": monster["name"],
                         "package": {"path": str(raw_path), "sha256": package_sha},
                         "definition": content.files[definition_path.relative_to(assets).as_posix()][1],
-                        "monster_catalogue": content.files["game/menu/monster-book.json"][1],
+                        "monster_inputs": content.dependency_hashes(),
                         "policy_selector": policy[8], "policy_offset": policy_offset,
                         "policy": definition["actions"]["policy"],
                         "formations": [f["formation"] for f in fixtures[enemy]],
@@ -142,9 +146,9 @@ def build_catalogue(packages: Path, assets: Path, formations_manifest: Path) -> 
                 # Choose an actual encounter that keeps the requested row available.
                 available = []
                 for candidate in authored or candidates:
-                    formation = formations["records"][candidate["formation"]]
+                    formation = content.formation(candidate["formation"])
                     variants = [actor["variant"] for actor in formation["actors"]
-                                if formation["resources"][actor["resource"]]["enemy"] == enemy]
+                                if content.original("bindings/enemies.jsonc", formation["resources"][actor["resource"]]["enemy"]) == enemy]
                     if candidate["arena_cooked"] and all(
                             minimum_variant <= variant < len(monster["statistics"])
                             and monster["statistics"][variant]["tp"] >= required_tp
@@ -163,7 +167,7 @@ def build_catalogue(packages: Path, assets: Path, formations_manifest: Path) -> 
                                       "signature_sha256": None if kind == "common_spell" else signature,
                                       "bindings": []})["bindings"].append(identity)
             requirements = row["requirements"]
-            execution = row.get("execution")
+            execution = content.enemy_execution(enemy, index, raw_path)
             cases.append({"id": identity, "enemy": enemy, "action_row": index,
                           "native": native, "kind": kind, "semantic_group": group,
                           **{key: selected_fixture[key] for key in ("formation", "arena", "arena_basis")},
@@ -180,15 +184,14 @@ def build_catalogue(packages: Path, assets: Path, formations_manifest: Path) -> 
                           "followup": {"chain_group": row["chain_group"], "chance": row["followup_chance"],
                                        "only": requirements["followup_only"],
                                        "requires_hit": requirements["followup_requires_hit"]},
-                          "cooked_execution": next(iter(execution)) if execution else None,
+                          "cooked_execution": execution if isinstance(execution,str) else next(iter(execution)) if execution else None,
                           "unsupported_reason": row.get("unsupported_reason")})
     return {"version": 1, "game_id": "GQSEAF",
             "description": "Every authored enemy action binding. Generated metadata is not a runtime or fidelity receipt.",
             "inputs": {"state": profile["source"], "movie": profile["source_movie"],
                        "disc_sha256": profile["disc_sha256"], "packages": str(packages), "assets": str(assets),
                        "formations_manifest": pinned(formations_manifest),
-                       "formations": content.files["battle/formations.json"][1],
-                       "worlds": content.files[world_entry][1], "authored_arenas": profile["authored_arenas"],
+                       "worlds": content.files[world_entry][1], "content_inputs":content.source_inputs, "authored_arenas": profile["authored_arenas"],
                        "content": {path: pin for path, (_, pin) in content.files.items()}},
             "fixture_defaults": {"party_hp": profile["party_hp"], "warmup_vis": profile["warmup_vis"],
                                  "entry_gate_vis": 30, "entry_gate_attempts": 8, "capture_vis": 900,

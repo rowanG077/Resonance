@@ -78,14 +78,13 @@ def read_initialized_body(state, actor, assets, *, enemy=None, character=None, c
     if enemy is not None:
         definition = content.enemy_artwork(enemy)
     else:
-        costumes = content.resolve("battle/party/mappings.json", character, "mappings.json")
-        if costumes is None:
-            raise ValueError(f"unmapped party character: {character}")
-        path = content.resolve(costumes, costume, "party.json")
-        if path is None:
-            raise ValueError(f"unmapped party costume: {character}/{costume}")
-        definition = content.document(path, ("attachment_nodes", "model", "null_motions", "wings", "victory"))
-    rig_path = content.body_mesh(definition)
+        owner = content.resolve("bindings/characters.jsonc", character)
+        models = content.json("bindings/party-models.jsonc").get(owner, {})
+        target = models.get(str(costume))
+        if target is None:
+            raise ValueError(f"unmapped original party costume: {character}/{costume}")
+        definition = content.json(f"{target}/party.jsonc")
+    rig_path = content.body_mesh(definition) if enemy is not None else definition["parts"][0]["mesh"]
     bones = content.rig(rig_path, definition.get("attachment_nodes", {}))["skeleton"]["bones"]
     if not all(math.isfinite(value) for value in [*actor["position"], *actor["center"], actor["heading"]]):
         raise ValueError("nonfinite initialized actor placement")

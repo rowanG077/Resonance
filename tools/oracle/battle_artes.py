@@ -18,7 +18,7 @@ from battle_fixture import BattleFixture, DTM_BUTTONS, neutral_movie
 from battle_state import projectile_locations, watch_locations
 from effect_fixture import prepare
 from state import State, digest, inspect
-import technique_content
+from named_content import Snapshot
 
 MANIFEST = Path(__file__).with_name("cases") / "battle-artes.json"
 SETTINGS = 0x8035A768
@@ -64,9 +64,7 @@ def prepare_case(args, manifest):
         raise ValueError(manifest["pending_setups"][reason])
     inputs = manifest["inputs"]
     source_path = args.state or Path(inputs["state"]["path"])
-    techniques_path = args.techniques or Path(inputs["techniques"]["path"])
-    for path, key in [(source_path, "state"), (Path(str(source_path) + ".dtm"), "movie"),
-                      (techniques_path, "techniques")]:
+    for path, key in [(source_path, "state"), (Path(str(source_path) + ".dtm"), "movie")]:
         if resolved_content.digest(path) != inputs[key]["sha256"]:
             raise ValueError(f"{key} does not match the pinned fixture input: {path}")
     output = args.output.resolve()
@@ -79,16 +77,16 @@ def prepare_case(args, manifest):
     defaults["capture_frames"] = manifest["capture_frames"][case["fixture"]]
     character, arte = case["character"], case["arte"]
     input_arte = case.get("input_arte", arte)
-    document = read(techniques_path)
-    catalogue = technique_content.prepare(document)
-    catalogue["learning"] = technique_content.native_learning(document)
-    definition = catalogue["definitions"][arte]
+    source = State(source_path)
+    content = Snapshot(args.assets)
+    learning = content.source_learning(source)
+    definition = content.technique(arte)
     if definition["tp_cost"] != case["tp_cost"]:
         raise ValueError("manifest TP cost differs from the authored catalogue")
     route = definition["learning"]["route"] or "technical"
-    grants = [value for value in catalogue["learning"][character - 1]
-              if 0 < catalogue["definitions"][value]["required_level"] <= defaults["level"]
-              and catalogue["definitions"][value]["learning"]["route"] in (None, route)]
+    grants = [value for value in learning[character]
+              if 0 < content.technique(value)["required_level"] <= defaults["level"]
+              and content.technique(value)["learning"]["route"] in (None, route)]
     grants = sorted(set(grants + [input_arte]
                         + [int(technique) for technique in case.get("technique_uses", {})]))
     companions = [value for value in (1, 2, 3, 4) if value != character]
@@ -99,7 +97,6 @@ def prepare_case(args, manifest):
         commands.append((SET_CHARACTER_COSTUME, [character, 3]))
     commands += [(START_BATTLE, [defaults["formation"], defaults["arena"], 0, -1,
                                  0, 0, 0, 0, 0, 0, 0, 0])]
-    source = State(source_path)
     observation = inspect(source)
     entry = output / "entry.s01"
     fixture = prepare(source, entry, observation, [], commands, seed=1)
@@ -125,7 +122,7 @@ def prepare_case(args, manifest):
     at = member(state, character)
     state.write(at + SHORTCUT, "H", case.get("input_arte", arte))
     for technique, count in case.get("technique_uses", {}).items():
-        index = catalogue["learning"][character - 1].index(int(technique))
+        index = learning[character].index(int(technique))
         state.write(at + 0x88 + index * 2, "H", count)
     state.write(at + BALANCE, "b", -100 if route == "technical" else 100)
     if "colette_state" in case:
@@ -156,8 +153,9 @@ def prepare_case(args, manifest):
               "source": str(source_path), "source_sha256": digest(source_path),
               "movie_sha256": digest(movie_path), "entry_sha256": digest(entry),
               "manifest_sha256": resolved_content.digest(args.manifest), "commands": commands,
+              "techniques_inputs":content.dependency_hashes(),
               "fixture": fixture, "changes": state.changes, "press_poll": press,
-              "learned_index": catalogue["learning"][character - 1].index(input_arte),
+              "learned_index": learning[character].index(input_arte),
               "disc_sha256": inputs["disc_sha256"],
               "assistance": "saved OverLimit" if case["fixture"] in ("martial", "summon")
               and case.get("input") != "guard_down" else None,
@@ -457,7 +455,7 @@ def main():
     preparing.add_argument("--case", required=True, help="character:catalogue, e.g. 3:68")
     preparing.add_argument("--output", type=Path, required=True)
     preparing.add_argument("--state", type=Path)
-    preparing.add_argument("--techniques", type=Path)
+    preparing.add_argument("--assets", type=Path, default=Path("local/all-assets"))
     running = commands.add_parser("run")
     running.add_argument("--prepared", type=Path, required=True)
     running.add_argument("--disc", type=Path, required=True)
@@ -468,7 +466,7 @@ def main():
     resident.add_argument("--output", type=Path, required=True)
     resident.add_argument("--disc", type=Path, required=True)
     resident.add_argument("--state", type=Path)
-    resident.add_argument("--techniques", type=Path)
+    resident.add_argument("--assets", type=Path, default=Path("local/all-assets"))
     resident.add_argument("--resume-from", type=Path,
                           help="reuse uncaptured prepared cases from a stopped batch")
     args = parser.parse_args()
