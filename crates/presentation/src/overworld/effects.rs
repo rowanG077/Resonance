@@ -124,7 +124,7 @@ impl Effects {
         let state = session.travel.state();
         let position = state.position.translated([
             0.6 * (x as f32 - 100.) * state.camera_yaw.sin(),
-            0.6 * (z as f32 - 300.) * state.camera_yaw.cos(),
+            0.6 * (300. - z as f32) * state.camera_yaw.cos(),
             -state.position.map()[2],
         ])?;
         self.wakes[index] = Some(Wake {
