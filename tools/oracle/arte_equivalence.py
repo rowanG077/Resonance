@@ -3,7 +3,6 @@
 One resident emulator, ordinary inputs, no per-arte case files. This adapter
 reports evidence and missing observations; it never certifies equivalence.
 """
-import technique_content
 from resolved_content import pin, read_json as read
 import argparse
 from collections import Counter
@@ -118,10 +117,10 @@ def f32(word):
     return value if math.isfinite(value) else None
 
 
-def movement_only(definition):
+def movement_only(definition, execution=None):
     if capabilities := definition.get("capabilities"):
         return not capabilities["offensive"] and not capabilities["spell"] and capabilities["target"] == "enemy"
-    execution = definition.get("execution") or {}
+    execution = execution or {}
     attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
     kinds = {kind for _, event in attack.get("events", []) for kind in event}
     displacement = {"forward", "set_position", "position_from_target", "offset_position"}
@@ -135,8 +134,8 @@ def has_requested_body_contacts(names, groups):
                for name in names)
 
 
-def presentation_requirements(definition, body=None, null_motions=()):
-    execution = definition.get("execution") or {}
+def presentation_requirements(definition, body=None, null_motions=(), execution=None):
+    execution = execution or {}
     events = execution.get("attack", execution.get("physical", {}).get("attack", {})).get("events", [])
     poses, effects, groups = [], [], set()
     retained_pose = False
@@ -199,10 +198,10 @@ def observe_presentation_contacts(case, setup, states, assets):
     setup["presentation_contact_bindings"] = dict(groups=groups, samples=samples)
 
 
-def resolve_cases(assets, descriptors):
+def resolve_cases(assets, descriptors, packages=None):
     """Resolve authored payloads for the single Rust-generated selection."""
     content = ContentSnapshot(assets)
-    techniques = technique_content.prepare(read(assets / "game/techniques.json"))
+    learning = content.native_learning()
     placements = content.unison_placements()
     contact_fixtures = read(Path(__file__).with_name("fixtures") / "enemy_contacts.json")
     items = None
@@ -211,9 +210,9 @@ def resolve_cases(assets, descriptors):
         binding = descriptor["binding"]
         if binding["side"] == "party":
             character, arte = binding["character"], binding["arte"]
-            if arte not in techniques["learning"][character - 1]:
+            if arte not in learning[character]:
                 raise ValueError("selected binding is absent from authored learning")
-            definition = techniques["definitions"][arte]
+            definition = content.technique(arte)
             capabilities = definition["capabilities"]
             fixture = ("recovery" if capabilities["target"] in ("ally", "self_target", "party")
                        else "spell" if capabilities["spell"] else "martial")
@@ -225,19 +224,20 @@ def resolve_cases(assets, descriptors):
             enemy, row = binding["enemy"], binding["row"]
             enemy_definition = content.enemy_rules(enemy)
             definition = enemy_definition["actions"]["rows"][row]
-            resolved = dict(id=f"enemy:{enemy}:{row}", enemy=enemy, action_row=row, definition=definition)
-            execution = definition.get("execution")
+            execution = content.enemy_execution(enemy, row, None if packages is None else Path(packages) / f"{enemy:03}.bin")
+            resolved = dict(id=f"enemy:{enemy}:{row}", enemy=enemy, action_row=row, definition=definition, native_execution=execution)
+            if isinstance(execution, dict) and "spell" in execution:
+                resolved["native"] = execution["spell"]
             execution = execution if isinstance(execution, dict) else {}
             if "spell" in execution and any(
                     item["capabilities"]["healing"] and arte in placements and placements[arte]["native_id"] == execution["spell"]
-                    for arte, item in enumerate(techniques["definitions"])):
+                    for arte in placements for item in [content.technique(arte)]):
                 resolved["healing"] = True
             attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
             for _, event in attack.get("events", []):
                 if isinstance(event, dict) and "use_item" in event:
                     if items is None:
-                        catalogue = read(assets / "game/items.json")
-                        items = {int(id): catalogue["items"][name] for id, name in catalogue["mappings"].items()}
+                        items = {id: content.item(id) for id in map(int, content.observe("items")["bindings"])}
                     item = items[event["use_item"]["item"]].get("field_use")
                     if item and item["kind"] == "recover":
                         if item.get("hp", 0):
@@ -255,20 +255,18 @@ def resolve_cases(assets, descriptors):
         resolved["context"] = descriptor["context"]
         if fixture := contact_fixtures.get(resolved["id"]):
             resolved["contact_fixture"] = fixture
-        if resolved["context"] == "departure" and definition.get("execution") != "leave_arena":
+        if resolved["context"] == "departure" and resolved.get("native_execution") != "leave_arena":
             raise ValueError("departure context requires an authored leave-arena action")
         if resolved["context"] == "presentation":
             if "enemy" in resolved:
-                body = content.enemy_artwork(enemy)
-                body = dict(body, rig=content.rig(content.body_mesh(body), body.get("attachment_nodes", {})), attachments={
-                    slot: content.document(path, ("model",))["model"]
-                    for slot, path in body["attachments"].items()})
-                resolved["presentation"] = presentation_requirements(definition, body, enemy_definition["null_motions"])
+                body = content.enemy_inputs(enemy)["body"]
+                body = dict(body, rig=body["body"])
+                resolved["presentation"] = presentation_requirements(definition, body, enemy_definition["null_motions"], resolved["native_execution"])
             elif resolved["arte"] == 222:  # Sacred Light only presents its stored scene.
                 resolved["presentation"] = dict(poses=[], effects=[1])
             else:
                 raise ValueError("presentation requires an authored presentation action")
-        if resolved["context"] == "movement" and not movement_only(definition):
+        if resolved["context"] == "movement" and not movement_only(definition, resolved.get("native_execution")):
             raise ValueError("movement context requires an authored non-damaging movement action")
         result.append(resolved)
     return result
@@ -292,7 +290,7 @@ def selected_cases(args):
     selected = [d for d in descriptors if d["id"] in requested]
     if requested != {d["id"] for d in selected} or len({d["id"] for d in selected}) != len(selected):
         raise ValueError("unknown or duplicate selected case")
-    return resolve_cases(args.assets, selected)
+    return resolve_cases(args.assets, selected, args.packages)
 
 
 def locations(actor_slots=None, particle_count=PARTICLES, projectile_count=PROJECTILES,
@@ -810,7 +808,7 @@ def effect_banks(state, assets, packages, enemy_ids, usual, evidence_directory):
     sources = []
     common = list(sections(Path(usual).read_bytes()))
     for index, name in ((2, "common"), (3, "techniques")):
-        sources.append((common[index], assets / f"battle/effects/{name}/effects.json"))
+        sources.append((common[index], assets / f"battle/effects/{name}/effects.jsonc"))
     content = ContentSnapshot(assets, evidence_directory)
     for enemy in enemy_ids:
         raw = (packages / f"{enemy:03}.bin").read_bytes()
@@ -821,7 +819,7 @@ def effect_banks(state, assets, packages, enemy_ids, usual, evidence_directory):
             # Enemy documents are unversioned; use the same reader as the catalogue.
             _, definition = content.enemy_entry(enemy)
             if definition.get("effects"):
-                sources.append((raw[start:end], assets / definition["effects"]))
+                sources.append((raw[start:end], assets / (definition["effects"] + "/effects.jsonc")))
     banks = {}
     memory = bytes(state.ram)
     for raw, path in sources:
@@ -843,7 +841,7 @@ def ready_stage_effect(snapshot, assets, setup, banks, evidence_directory):
     """Bind complete stage bytes and retain a proven first-cycle scenery clock."""
     battle = setup["initial_battle"]
     content = ContentSnapshot(assets, evidence_directory)
-    path = content.resolve("battle/arenas/mappings.json", setup["arena"], "arena.json")
+    path = content.resolve("bindings/arenas.jsonc", setup["arena"], "arena.jsonc")
     if path is None:
         raise ValueError("unmapped original arena")
     stage = content.arena(path)
@@ -1001,7 +999,7 @@ def detached_contact_bindings(state, usual, enemy_packages=()):
 def stored_effect_banks(case, rows, setup, terminal_path, assets, usual, evidence_directory):
     """Register loaded scene bytes against the authored package and retained RAM."""
     owner = setup["initial_battle"]["actors"][setup["owner"]]["address"]
-    execution = case.get("definition", {}).get("execution")
+    execution = case.get("native_execution")
     attack = execution.get("attack", {}) if isinstance(execution, dict) else {}
     release_ids = {event["release_spell"]["technique"]
         for _, event in attack.get("events", [])
@@ -1567,7 +1565,11 @@ def declaration_matches(bank, copied, parent_root, *, model_binding=None, initia
             return descriptor[2:10]
         return None
 
+    def bounds(value):
+        return dict(value) if isinstance(value, dict) else dict(min=value,max=value)
+
     def matches_integer(value, number, size):
+        value = bounds(value)
         low, high, step = value["min"], value["max"], value.get("step", 0)
         if not all(math.isfinite(v) and float(v).is_integer() for v in (low, high, step)):
             return False
@@ -1581,6 +1583,7 @@ def declaration_matches(bank, copied, parent_root, *, model_binding=None, initia
         if not sums:
             return True
         number, terms = sums[0]
+        terms = list(map(bounds, terms))
 
         def assign(index, remainder, selected):
             if index == len(terms):
@@ -1739,9 +1742,9 @@ def declaration_matches(bank, copied, parent_root, *, model_binding=None, initia
         if op["kind"] == "spawn":
             spawn_times.append(command.get("at"))
         elif (op["kind"] == "set_motion" and "animation" in op
-              and command.get("at") is not None and op["spawn"] < len(spawn_times)
-              and spawn_times[op["spawn"]] == command["at"]):
-            birth_motions.setdefault(op["spawn"], []).append(op["animation"])
+              and command.get("at") is not None and op["previous_spawn"] < len(spawn_times)
+              and spawn_times[op["previous_spawn"]] == command["at"]):
+            birth_motions.setdefault(op["previous_spawn"], []).append(op["animation"])
     matches = set()
     spawn_index = -1
     for command in commands:
@@ -1769,22 +1772,23 @@ def declaration_matches(bank, copied, parent_root, *, model_binding=None, initia
         if birth.get("ribbon_depth"):
             expected[23] |= 0x20
         changes = [(8 + axis * 2,2,value) for axis,value in enumerate(birth.get("uv", []))
-                   if value and rectangle is None]
-        if birth.get("lifetime"):
-            duration = dict(birth["lifetime"])
+                   if value is not None and rectangle is None]
+        if birth.get("lifetime") is not None:
+            duration = bounds(birth["lifetime"])
             # Finite lifetimes store the final active age in the copied header.
             for edge in ("min", "max"):
                 if duration[edge] > 0:
                     duration[edge] -= 1
             changes.append((16,2,duration))
-        if birth.get("geometry_count"):
+        if birth.get("geometry_count") is not None:
             changes.append((18,1,birth["geometry_count"]))
-        if birth.get("phase"):
+        if birth.get("phase") is not None:
             changes.append((19,1,birth["phase"]))
-        if birth.get("palette"):
+        if birth.get("palette") is not None:
             changes.append((3,1,birth["palette"]))
         choices = {}
         for byte_offset, width, value in changes:
+            value = bounds(value)
             number = int.from_bytes(copied[byte_offset:byte_offset + width], "big")
             if not matches_integer(value, number, width):
                 break
@@ -2696,7 +2700,7 @@ def bind_action_target(row, setup, events=(), *, allied_spell=False):
 def normalize(case, rows, setup, banks, expected, images):
     """Never promote appearance, action start or arbitrary HP loss to a hit."""
     owner, target = setup["owner"], setup["target"]
-    execution = case.get("definition", {}).get("execution")
+    execution = case.get("native_execution")
     attack = execution.get("attack", {}) if isinstance(execution, dict) else {}
     departure = case.get("context") == "departure"
     if departure and execution != "leave_arena":
@@ -3628,7 +3632,7 @@ def normalize(case, rows, setup, banks, expected, images):
                 "revived" if outcome == "revival" else
                 "departed" if outcome == "departure" else
                 "recovered" if outcome == "support" and support is None else None)
-    execution = case.get("definition", {}).get("execution")
+    execution = case.get("native_execution")
     execution = execution if isinstance(execution, dict) else {}
     authored = execution.get("attack", execution.get("physical", {}).get("attack", {})).get("events", [])
     if (required == "hit" and scripted_defeat is not None and authored
@@ -3641,7 +3645,7 @@ def normalize(case, rows, setup, banks, expected, images):
     if required and not any(e["kind"] == required for e in semantics):
         limits.add(f"intended {outcome} outcome was not attributed to the requested action")
     if outcome == "presentation":
-        expected_presentation = case.get("presentation") or presentation_requirements(case["definition"])
+        expected_presentation = case.get("presentation") or presentation_requirements(case["definition"], execution=case.get("native_execution"))
         if groups := expected_presentation.get("empty_contact_groups"):
             observed = setup.get("presentation_contact_bindings")
             if observed != dict(groups=groups, samples=[dict(stage=stage, counts=[0] * len(groups))
@@ -3666,7 +3670,7 @@ def normalize(case, rows, setup, banks, expected, images):
             if not any(e["kind"] == "program_started" and e["owner"] == owner and e["program"] == effect for e in semantics):
                 limits.add("authored presentation effect did not start")
     if outcome == "movement":
-        if not movement_only(case.get("definition", {})):
+        if not movement_only(case.get("definition", {}), case.get("native_execution")):
             limits.add("movement context requires an authored non-damaging movement row")
         if not any(frame["action_age"] is not None and
                    frame["actors"][owner]["position"] != setup["actors"][owner]["position"]
@@ -3948,7 +3952,7 @@ def prepare_recipient_input(state, path, battle, specification, learning, *, own
         raise ValueError("recipient persistent record is not Lloyd")
     if mode not in ("attack", "stick"):
         learned = state.read(member + 0x70, "Q")
-        state.write(member + 0x70, "Q", learned | (1 << learning[0].index(34)))
+        state.write(member + 0x70, "Q", learned | (1 << learning[1].index(34)))
     cursor = inspect(state)["movie"]["input_count"]
     movie = Path(str(path) + ".dtm")
     temporary = path.with_suffix(".guard.dtm")
@@ -3986,8 +3990,7 @@ def prepare_recipient_input(state, path, battle, specification, learning, *, own
 
 def restore_authored_selection(state, battle, assets, packages):
     """Undo only the former bridge's guarding-target suppression, with preimages."""
-    formation = ContentSnapshot(assets).formations()["records"][battle["formation"]]
-    enemy_ids = {formation["resources"][a["resource"]]["enemy"] for a in formation["actors"]}
+    enemy_ids = set(ContentSnapshot(assets).native_formation_enemies(battle["formation"]))
     for enemy in enemy_ids:
         raw = (packages / f"{enemy:03}.bin").read_bytes()
         package, _ = enemy_artes.enemy_package(state, raw)
@@ -4247,7 +4250,7 @@ def _arrange_enemy_contact(base, path, initialized, case, assets):
     admission_slots = min(3, sum(actor["side"] == 0 for actor in battle["actors"]) + 1)
     behind_front_rank = sum(actor["position"][0] < owner["position"][0]
                             for actor in neutral_enemies) >= admission_slots
-    execution = row.get("execution", {})
+    execution = case.get("native_execution", {})
     if not isinstance(execution, dict):
         return None
     attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
@@ -4622,13 +4625,13 @@ def setup_record(case, state, battle, owner, target, assistance, inputs, entry_p
         # inspector intentionally stops early while a battle is loaded.
         at = battle_artes.member(snapshot, character)
         mask = snapshot.read(at + 0x110)
-        techniques, learned = learned_techniques(snapshot, character, learning[character - 1])
+        techniques, learned = learned_techniques(snapshot, character, learning[character])
         learned_proof.append(learned)
         members.append(dict(character=character, level=snapshot.read(at + 0x10, "B"),
             costume=snapshot.read(at + 0x11, "B"),
             techniques=techniques,
             technique_uses={arte: snapshot.read(at + 0x88 + index * 2, "H")
-                            for index, arte in enumerate(learning[character - 1])
+                            for index, arte in enumerate(learning[character])
                             if arte and snapshot.read(at + 0x88 + index * 2, "H")},
             equipment=[snapshot.read(at + offset, "H") for offset in (0x4a, 0x4c, 0x4e, 0x52, 0x54, 0x50)],
             base_stats=[snapshot.read(at + offset, "H") for offset in (0x26, 0x28, 0x2a, 0x2c, 0x34, 0x32, 0x30)],
@@ -4759,7 +4762,6 @@ def run(args):
     output.mkdir(parents=True, exist_ok=False)
     # Only global source/profile defaults are reused, never the old per-ID cases.
     profile = read(battle_artes.MANIFEST)
-    profile["inputs"]["techniques"] = pin(assets / "game/techniques.json")
     profile["fixture_defaults"].update(hp=9999, tp=9999, press_after_polls=8000)
     enemy_manifest, worker, marker, outcomes, watched_slots = None, None, None, [], None
     try:
@@ -4798,7 +4800,7 @@ def run(args):
                     generated = party_case(case)
                     manifest = dict(profile, cases=[generated])
                     options = SimpleNamespace(case=f"{case['character']}:{case['arte']}", output=destination,
-                        state=None, techniques=None, manifest=assets / "game/techniques.json")
+                        state=None, assets=assets, manifest=battle_artes.MANIFEST)
                     battle_artes.prepare_case(options, manifest)
                     record = read(destination / "fixture.json")
                     record["assets"] = str(assets)
@@ -4879,17 +4881,13 @@ def run(args):
                     assistance = {"retained_ready": record["resume_ready"], "source_fixture": pin(args.resume_ready.parent / "fixture.json"),
                                   "changes": record["manual_fixture_changes"] + arrangement}
                     expected = {"native": case["native"]}
-                    formation = ContentSnapshot(assets).formations()["records"][battle["formation"]]
-                    enemy_ids = [formation["resources"][a["resource"]]["enemy"] for a in formation["actors"]]
+                    enemy_ids = ContentSnapshot(assets).native_formation_enemies(battle["formation"])
                 elif "character" in case:
                     state_path, preselection_changes = prepare_party_ready(worker, destination, record, args.packages)
                     battle, owner, target, inputs, assistance = arrange_party(state_path, record, generated)
                     assistance = preselection_changes + assistance
                     expected = {"native": case["native"]}
-                    enemy_ids = [144]  # The global formation399 fixture is verified below.
-                    formations = ContentSnapshot(assets).formations()["records"]
-                    formation = formations[battle["formation"]]
-                    enemy_ids = [formation["resources"][a["resource"]]["enemy"] for a in formation["actors"]]
+                    enemy_ids = ContentSnapshot(assets).native_formation_enemies(battle["formation"])
                 else:
                     if args.resume_initialized or args.resume_enemy_idle:
                         source = (args.resume_initialized or args.resume_enemy_idle).resolve()
@@ -4952,7 +4950,7 @@ def run(args):
                     case, recipient_input or case.get("contact_fixture", {}).get("recipient_input"),
                     assistance.get("prerequisites") if "enemy" in case else None)
                 recipient = (prepare_recipient_input(state, state_path, battle, recipient_specification,
-                    technique_content.native_learning(read(assets / "game/techniques.json")), owner=owner) if recipient_specification is not None else None)
+                    ContentSnapshot(assets).source_learning(state), owner=owner) if recipient_specification is not None else None)
                 if recipient is not None and recipient["mode"] in ("attack", "stick"):
                     recipient_actor = next(a for a in battle["actors"] if a["slot"] == target)
                     input_target = recipient.get("target_slot", owner)
@@ -4977,7 +4975,7 @@ def run(args):
                 banks = effect_banks(state, assets, args.packages, enemy_ids, args.usual, destination / "content-evidence")
                 setup = setup_record(case, state_path, battle, owner, target, assistance, inputs,
                     entry_path,
-                    technique_content.native_learning(read(assets / "game/techniques.json")))
+                    ContentSnapshot(assets).source_learning(state))
                 if "character" in case and not args.resume_ready:
                     warm_path = destination / "warm.s01"
                     warm = State(warm_path)
@@ -5001,17 +4999,16 @@ def run(args):
                     setup["opponent_control"].update(mode="manual", port=3,
                         scope="Opponents are manual; the declared recipient receives controller zero input.")
                 setup["common_effect_bank"] = next(b["source_sha256"] for b in banks.values()
-                    if b["entry"] == "battle/effects/common/effects.json")
-                # The comparison reads this pin as a file, so an assembled
-                # document is kept with the run's evidence.
+                    if b["entry"] == "battle/effects/common/effects.jsonc")
+                # Pin the actual entry and its separately selected dependencies.
                 current = ContentSnapshot(assets, destination / "content-evidence")
                 if "character" in case:
-                    catalogue = "game/techniques.json"
+                    current.observe("techniques")
+                    catalogue = current.resolve("bindings/artes.jsonc", case["arte"], "arte.jsonc")
+                    setup["technique_content"] = current.evidence(catalogue, Path(args.usual).read_bytes())
                 else:
-                    enemy = current.resolve("battle/enemies/mappings.json", case["enemy"], "enemy.json")
-                    if enemy is None:
-                        raise ValueError("unmapped observed enemy")
                     catalogue, _ = current.enemy_entry(case["enemy"])
+                    setup["enemy_content"] = current.evidence(catalogue, (args.packages / f'{case["enemy"]:03}.bin').read_bytes())
                 current.read(catalogue)
                 setup["catalogue"] = current.files[catalogue][1]
                 setup["knockdown_impacts"] = True

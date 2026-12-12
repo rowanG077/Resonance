@@ -24,8 +24,7 @@ def register(trace, assets, usual, evidence_directory):
     if "reaction_recipients" in setup or "reaction_recoil" in setup:
         raise ValueError("reaction evidence is already registered")
     content = Snapshot(assets, evidence_directory)
-    formations = content.formations()
-    formation = formations["records"][setup["formation"]]
+    formation = content.formation(setup["formation"])
     enemies = [actor for actor in setup["initial_battle"]["actors"] if actor["side"] == 1]
     if len(enemies) != len(formation["actors"]):
         raise ValueError("reaction formation differs from observed enemy actors")
@@ -35,7 +34,7 @@ def register(trace, assets, usual, evidence_directory):
     for observed, spawn in zip(enemies, formation["actors"]):
         if observed["kind"] != spawn["resource"]:
             raise ValueError("reaction actor resource differs from its formation")
-        enemy = formation["resources"][spawn["resource"]]["enemy"]
+        enemy = content.original("bindings/enemies.jsonc", formation["resources"][spawn["resource"]]["enemy"])
         mappings = [entry for entry in setup["source_actor_map"] if entry["source_slot"] == observed["slot"]]
         if len(mappings) != 1:
             raise ValueError("reaction actor has no unique source-slot binding")
@@ -47,18 +46,16 @@ def register(trace, assets, usual, evidence_directory):
         path, _, _ = current.enemy(enemy)
         actors.append(dict(actor=mappings[0]["actor"], enemy=enemy,
                            content=current.evidence(path, original(packages[enemy]))))
-    setup["reaction_recipients"] = dict(
-        formations=content.files["battle/formations.json"][1],
-        formation_enemies=content.files["battle/enemies/mappings.json"][1], actors=actors)
+    entry = content.resolve("bindings/formations.jsonc", setup["formation"], "formation.jsonc")
+    setup["reaction_recipients"] = dict(formation=content.evidence(entry, Path(usual).read_bytes()), actors=actors)
     module = Path(usual).parent.parent / "US_r_Top2Btl.rel"
     module_pin = pin(module)
     stored = setup.get("stored_scenes")
     if stored and stored["module"]["sha256"] != module_pin["sha256"]:
         raise ValueError("reaction module differs from stored scene evidence")
     recoil = Snapshot(assets, evidence_directory)
-    recoil.json("battle/recoil.json")
-    recoil.mapping("battle/party/mappings.json")
-    setup["reaction_recoil"] = recoil.evidence("battle/recoil.json", original(module_pin))
+    recoil.json("battle/recoil.jsonc")
+    setup["reaction_recoil"] = recoil.evidence("battle/recoil.jsonc", original(module_pin))
     setup["reaction_recoil_module"] = module_pin
 
 

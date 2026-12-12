@@ -255,7 +255,7 @@ def enemy_debuffs(case, previous, row, setup, events, common, admission):
 
 def spell_debuffs(case, rows, setup, frames, events):
     """Attribute non-damaging status changes to an owned, released spell scene."""
-    execution = case.get("definition", {}).get("execution", {})
+    execution = case.get("native_execution", {})
     native = case.get("native", execution.get("spell") if isinstance(execution, dict) else None)
     if native != 265:
         return []
@@ -311,7 +311,7 @@ def seal_branches(case, rows, setup, frames, events, banks):
     """Register witnessed conditional seal emissions without forcing their rolls."""
     native = case.get("native")
     if native is None:
-        execution = case.get("definition", {}).get("execution")
+        execution = case.get("native_execution")
         physical = execution.get("physical") if isinstance(execution, dict) else None
         native = (physical or {}).get("technique")
     supported = {
@@ -330,7 +330,7 @@ def seal_branches(case, rows, setup, frames, events, banks):
     owner = setup["owner"]
     slot = setup["source_actor_map"][owner]["source_slot"]
     bank = {value["source_sha256"] for value in banks.values()
-            if value["entry"] == "battle/effects/techniques/effects.json"}
+            if value["entry"] == "battle/effects/techniques/effects.jsonc"}
     if len(bank) != 1 or not frames:
         raise ValueError("seal callback lacks its bound effect bank or execution window")
     binding = dict(owner=owner, bank=bank.pop(), program=program)

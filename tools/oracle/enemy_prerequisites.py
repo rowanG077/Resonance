@@ -32,7 +32,7 @@ DEFENSE_DEPLOYMENT_HP_PERCENT = 66
 DEFENSE_DEPLOYMENT_PHASE = 0x1B16
 
 
-def plan(case, battle, identities, definitions):
+def plan(case, battle, identities, definitions, owners):
     """Choose fixture health and story inputs from typed authored requirements."""
     owner = next(actor for actor in battle["actors"]
                  if identities.get(actor["slot"]) == case["enemy"])
@@ -42,7 +42,7 @@ def plan(case, battle, identities, definitions):
     absent = {predicate["ally_absent"] for predicate in requirements.get("predicates", [])
               if isinstance(predicate, dict) and "ally_absent" in predicate}
     defeated = {actor["slot"] for actor in peers
-                if actor["slot"] != owner["slot"] and identities[actor["slot"]] in absent}
+                if actor["slot"] != owner["slot"] and owners[str(identities[actor["slot"]])] in absent}
     profile = definitions[case["enemy"]]["profile"]
     release_host = None
     if hosted := profile.get("hosted_body"):
@@ -116,7 +116,7 @@ def prepare(state, battle, initialized, case, assets):
     identities = {actor["slot"]: actor["enemy"] for actor in initialized["identities"]}
     content = Snapshot(assets)
     definitions = {enemy: content.enemy_rules(enemy) for enemy in set(identities.values())}
-    inputs = plan(case, battle, identities, definitions)
+    inputs = plan(case, battle, identities, definitions, content.mapping("bindings/enemies.jsonc"))
     first_change = len(state.changes)
     actors = {actor["slot"]: actor for actor in battle["actors"]}
     if deployment := inputs["defense_deployment"]:

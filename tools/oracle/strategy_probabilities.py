@@ -17,7 +17,7 @@ from battle_state import watch_locations
 from state import State, digest, inspect
 from strategy_buffs import DISC_SHA256
 from strategy_combos import arrange, write
-from technique_content import native_learning
+from named_content import Snapshot
 
 
 def advance(seed):
@@ -110,8 +110,8 @@ def run(args):
     character = 2 if args.phase.startswith("throw") else 1
     if set(actors) != {0, 1, 4} or actors[0]["kind"] != character or any(a["action"][0] != 3 for a in actors.values()):
         raise ValueError("expected a naturally settled manual party with the requested owner")
-    catalogue = args.assets / "game/techniques.json"
-    learning = native_learning(read_json(catalogue))[character - 1]
+    content = Snapshot(args.assets)
+    learning = content.source_learning(source)[character]
     level = 15 if args.phase in ("level", "throw-level") else 30
     stage = 2 if args.phase == "reserve" else 0
     fixture = dict(position=2 if character == 2 else 1, skill=5,

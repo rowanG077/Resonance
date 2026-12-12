@@ -14,12 +14,12 @@ import single_action_fixture
 
 
 class ArteTraceTests(unittest.TestCase):
-    def test_effect_banks_discovers_virtual_documents_and_skips_missing_banks(self):
+    def test_effect_banks_discovers_current_documents_and_skips_missing_banks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "library"
             root.mkdir()
-            bridge.write(root / "content.json", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
-            entry = "battle/effects/common/effects.json"
+            bridge.write(root / "content.jsonc", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
+            entry = "battle/effects/common/effects.jsonc"
             raw = bytearray(b"ef1\0" + bytes(24))
             raw[4] = 1
             struct.pack_into(">6H", raw, 8, 20, 22, 20, 20, 20, 20)
@@ -28,32 +28,30 @@ class ArteTraceTests(unittest.TestCase):
             missing[5] = 1
             usual = Path(directory) / "usual.dat"
             usual.write_bytes(struct.pack(">5I", 4, 0, 0, 20, 20 + len(raw)) + raw + missing)
-            # Only the Rust assembler process is replaced.
-            with patch("resolved_content.subprocess.run") as run:
-                run.return_value.stdout = json.dumps(dict(documents={entry: dict(programs=[[]])}))
-                banks = bridge.effect_banks(bridge.SimpleNamespace(ram=raw), root, root,
-                                            [], usual, Path(directory) / "proof")
-                run.assert_called_once()
+            (root / entry).parent.mkdir(parents=True)
+            bridge.write(root / entry, dict(programs=[[]]))
+            banks = bridge.effect_banks(bridge.SimpleNamespace(ram=raw), root, root,
+                                        [], usual, Path(directory) / "proof")
             self.assertEqual(set(banks), {0x80000000})
             bank = banks[0x80000000]
             self.assertEqual(bank["metadata"]["programs"], [[]])
-            self.assertEqual(json.loads(Path(bank["evidence"]["files"][entry]["path"]).read_bytes()),
-                             dict(programs=[[]]))
+            selected = json.loads(Path(bank["evidence"]["files"][entry]["path"]).read_bytes())
+            self.assertEqual(selected["programs"], [[]])
+            self.assertEqual(selected["templates"], {})
 
     def test_enemy_item_recovery_uses_named_items_and_omitted_defaults(self):
-        rows = [dict(execution=dict(attack=dict(events=[
-            [1, dict(use_item=dict(item=id))]]))) for id in (1, 3, 4)]
-        catalogue = dict(mappings={"1": "apple-gel", "3": "orange-gel", "4": "empty"},
-            items={"apple-gel": dict(field_use=dict(kind="recover", hp=30)),
-                   "orange-gel": dict(field_use=dict(kind="recover", tp=30)),
-                   "empty": dict(category="unclassified")})
+        executions = [dict(attack=dict(events=[[1,dict(use_item=dict(item=id))]])) for id in (1,3,4)]
         descriptors = [dict(id=f"enemy:1:{row}", context="combat",
             binding=dict(side="enemy", enemy=1, row=row)) for row in range(3)]
-        with patch.object(bridge, "ContentSnapshot") as content, \
-                patch.object(bridge.technique_content, "prepare", return_value=dict(definitions=[])), \
-                patch.object(bridge, "read", side_effect=lambda path: catalogue if path.name == "items.json" else {}):
-            content.return_value.enemy_rules.return_value = dict(actions=dict(rows=rows))
-            content.return_value.unison_placements.return_value = {}
+        with patch.object(bridge, "ContentSnapshot") as content:
+            snapshot = content.return_value
+            snapshot.native_learning.return_value = {}
+            snapshot.unison_placements.return_value = {}
+            snapshot.enemy_rules.return_value = dict(actions=dict(rows=[dict(execution=f"battle/actions/test/{i}") for i in range(3)]))
+            snapshot.enemy_execution.side_effect = executions
+            snapshot.observe.return_value = dict(bindings={"1":"items/apple-gel","3":"items/orange-gel","4":"items/empty"})
+            snapshot.item.side_effect = [dict(field_use=dict(kind="recover",hp=30)),
+                dict(field_use=dict(kind="recover",tp=30)),dict(category="unclassified")]
             cases = bridge.resolve_cases(Path("assets"), descriptors)
         self.assertTrue(cases[0]["healing"])
         self.assertNotIn("restores_tp", cases[0])
@@ -97,10 +95,9 @@ class ArteTraceTests(unittest.TestCase):
     def test_ground_release_prepares_distinct_party_recipients(self):
         ground = dict(events=[[29, dict(ground_projectiles=dict(definitions=[{}, {}]))]])
         self.assertEqual(enemy_artes.distinct_ground_targets([
-            dict(execution=None), dict(execution="leave_arena"),
-            dict(execution=dict(attack=dict(events=[])))]), 1)
+            None, "leave_arena", dict(attack=dict(events=[]))]), 1)
         for execution in [dict(attack=ground), dict(physical=dict(attack=ground))]:
-            self.assertEqual(enemy_artes.distinct_ground_targets([dict(execution=execution)]), 2)
+            self.assertEqual(enemy_artes.distinct_ground_targets([execution]), 2)
 
     def test_enemy_approach_replays_observed_selection_instead_of_initial_target(self):
         setup = dict(owner=2, target=1, requested_target=0,
@@ -171,7 +168,7 @@ class ArteTraceTests(unittest.TestCase):
                   dict(combat_tick=2, presentation_tick=2,
                        programs=[dict(id=7, age=1, owner=0, bank="rain", program=1)])]
         events = [dict(kind="started", owner=0, action=1)]
-        case = dict(definition=dict(execution=dict(spell=265)))
+        case = dict(native_execution=dict(spell=265))
         observe = bridge.support_outcomes.spell_debuffs
         self.assertEqual(observe(case, [row, after], setup, frames, events),
             [dict(kind="condition_changed", owner=0, target=1, action=1,
@@ -744,7 +741,7 @@ class ArteTraceTests(unittest.TestCase):
                          attachment=dict(kind="actor", actor=actor)) for actor in (0,1)]
         frames = [dict(combat_tick=tick, presentation_tick=tick, programs=programs) for tick in (1,2)]
         events = [dict(kind="started", owner=0), dict(kind="payment", owner=0, amount=25)]
-        banks = {1:dict(source_sha256="seals", entry="battle/effects/techniques/effects.json")}
+        banks = {1:dict(source_sha256="seals", entry="battle/effects/techniques/effects.jsonc")}
         branch, changes = bridge.support_outcomes.seal_branches(
             dict(native=77), [row, after], setup, frames, events, banks)
         self.assertEqual(branch, [])
@@ -1168,10 +1165,13 @@ class ArteTraceTests(unittest.TestCase):
     def test_authored_birth_uv_override_requires_exact_supported_bytes(self):
         raw=bytes(24)
         bank=dict(declarations=[raw],roots=[100],metadata=dict(programs=[[
-            dict(operation=dict(kind="spawn",particle=0,birth=dict(uv=[dict(min=288,max=288),None,None,None],geometry_count=dict(min=4,max=4))))]]))
+            dict(operation=dict(kind="spawn",particle=0,birth=dict(uv=[288,0,None,None],geometry_count=4,phase=0,lifetime=1)))]]))
         live=bytearray(raw);live[8:10]=(288).to_bytes(2,"big");live[18]=4
         self.assertEqual(bridge.declaration_matches(bank,live,100),[0])
 
+        live[10:12] = (1).to_bytes(2,"big")
+        self.assertEqual(bridge.declaration_matches(bank,live,100),[])
+        live[10:12] = bytes(2)
         live[18]=5
         self.assertEqual(bridge.declaration_matches(bank,live,100),[])
         birth = bank["metadata"]["programs"][0][0]["operation"]["birth"]
@@ -1258,7 +1258,7 @@ class ArteTraceTests(unittest.TestCase):
         spawn = bank["metadata"]["programs"][0][0]
         spawn["at"] = 20
         animation = birth.pop("animation")
-        motion = dict(at=20, operation=dict(kind="set_motion", spawn=0, animation=animation))
+        motion = dict(at=20, operation=dict(kind="set_motion", previous_spawn=0, animation=animation))
         bank["metadata"]["programs"][0].append(motion)
         self.assertEqual(bridge.declaration_matches(bank,model[:24],100,
             model_binding=(3 << 24) | 0x100,initialized=True,age=1),[0])
@@ -1598,11 +1598,11 @@ class ArteTraceTests(unittest.TestCase):
         self.assertFalse(any(event["kind"]=="self_cost" for event in trace["events"]))
         missing_hit = "intended attack outcome was not attributed to the requested action"
         self.assertIn(missing_hit, trace["incomplete_observations"])
-        scripted["definition"] = dict(execution=dict(attack=dict(events=[
-            [0, {"pose": {"clip": 30}}], [1, {"defeat": {"rewards": False}}]])))
+        scripted["native_execution"] = dict(attack=dict(events=[
+            [0, {"pose": {"clip": 30}}], [1, {"defeat": {"rewards": False}}]]))
         trace = bridge.normalize(scripted, [bound, dead, hidden], copy.deepcopy(setup), {}, dict(native=35), None)
         self.assertNotIn(missing_hit, trace["incomplete_observations"])
-        scripted["definition"]["execution"]["attack"]["events"].insert(1, [0, {"contact": {}}])
+        scripted["native_execution"]["attack"]["events"].insert(1, [0, {"contact": {}}])
         trace = bridge.normalize(scripted, [bound, dead, hidden], copy.deepcopy(setup), {}, dict(native=35), None)
         self.assertIn(missing_hit, trace["incomplete_observations"])
         reentry = dict(live, battle_actor_0_action=5 << 24)
