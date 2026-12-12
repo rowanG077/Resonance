@@ -370,6 +370,8 @@ def main():
                             actor_locations[f"{pointer} {base + 0xd8 + index * 4:x}"] = f"tech_character_{character}_shortcuts_{index}_word"
                         for index in range(3):
                             actor_locations[f"{pointer} {base + 0x4a + index * 4:x}"] = f"tech_character_{character}_equipment_{index}_word"
+                        for index in range(11):
+                            actor_locations[f"{0x80202dc8 + character * 0x29 + index * 4:x}"] = f"tech_character_{character}_learning_{index}_word"
                         for offset, label in [(0xea, "gems"), (0xee, "skills"), (0x110, "compounds"),
                                               (0x114, "recent_compounds"),
                                               (0x36, "vitals"), (0x3c, "attack"), (0x40, "defense_luck"),

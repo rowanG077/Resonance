@@ -1,11 +1,42 @@
 //! One invocation verifies fixtures, replays both engines, and runs named gates.
 use super::*;
+use resonance_content::{
+    self as content_assets,
+    library::Library,
+    resources::{Key, NativeBindings, Resource},
+};
+use resonance_events::party::Member;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
     process::{Command as Process, Stdio},
 };
+
+pub(super) fn field_checkpoint(
+    checkpoint: &mut resonance_game::Checkpoint,
+) -> Result<&mut resonance_game::field::FieldCheckpoint> {
+    match checkpoint {
+        resonance_game::Checkpoint::Field(field) => Ok(field),
+        resonance_game::Checkpoint::World(_) => {
+            anyhow::bail!("paired field replay requires a field save")
+        }
+    }
+}
+
+fn replay_captures(spec: &Value) -> Result<Vec<&str>> {
+    ensure!(
+        spec["version"] == 2,
+        "paired replay requires the current step format"
+    );
+    let steps = spec["steps"].as_array().context("missing replay steps")?;
+    ensure!(!steps.is_empty(), "empty replay");
+    steps
+        .iter()
+        .filter(|step| step["do"] == "capture")
+        .map(|step| step["name"].as_str().context("missing replay capture name"))
+        .collect()
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -161,6 +192,7 @@ pub(super) fn run(
     dolphin: &str,
     references: References<'_>,
 ) -> Result<()> {
+    let library = Library::open(cooked, &[])?;
     let bytes = fs::read(case)?;
     let pair: Pair = serde_json::from_slice(&bytes)?;
     ensure!(
@@ -185,11 +217,9 @@ pub(super) fn run(
     check_hash(&prefix, &pair.dolphin.prefix_sha256)?;
     check_hash(disc, &pair.disc_sha256)?;
     let native_spec: Value = serde_json::from_slice(&fs::read(&replay)?)?;
+    let captures = replay_captures(&native_spec)?;
     let source_script = append_dtm(&pair.replay, &fs::read(&prefix)?, pair.dolphin.start_poll)?;
-    let input_hash = Sha256::digest(&source_script)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let input_hash = sha256(&source_script);
     let reference = references.dolphin.map(Path::canonicalize).transpose()?;
     let native_reference = references.native.map(Path::canonicalize).transpose()?;
     if let Some(path) = &reference {
@@ -226,11 +256,7 @@ pub(super) fn run(
                     .dolphin
                     .is_some_and(|index| index > 0 && index < pair.replay.polls),
             } && frame.dolphin_vi < pair.replay.polls
-                && native_spec["captures"]
-                    .as_object()
-                    .is_some_and(|captures| captures
-                        .values()
-                        .any(|v| v.as_str() == Some(&frame.native))),
+                && captures.contains(&frame.native.as_str()),
             "unbound paired frame {}",
             frame.name
         );
@@ -252,8 +278,12 @@ pub(super) fn run(
             "native reference save/replay differs from the paired fixture"
         );
         let report: Value = serde_json::from_slice(&fs::read(path.join("report.json"))?)?;
-        // Older incomplete reports did not preserve the renderer hash. Keep it unknown.
-        report["native_binary_sha256"].as_str().map(str::to_owned)
+        Some(
+            report["native_binary_sha256"]
+                .as_str()
+                .context("native reference has no renderer hash")?
+                .to_owned(),
+        )
     } else {
         Some(file_hash(native)?)
     };
@@ -289,25 +319,17 @@ pub(super) fn run(
         &observed["controlled_actor"]["position"],
         &observed["controlled_actor"]["heading_current"],
     )?;
-    let saved: Value = serde_json::from_slice(&fs::read(&save)?)?;
-    let mut native_start = pair.start;
-    if let Some(origin) = native_spec.get("story_origin") {
-        ensure!(
-            saved["state"]["progress"]["script_globals"][16] == origin["from"]
-                && origin["to"] == pair.start.story,
-            "controlled story origin differs from saved/source progress"
-        );
-        native_start.story = origin["from"]
-            .as_i64()
-            .context("invalid story origin")?
-            .try_into()?;
-    }
-    verify_start(
+    let mut saved: resonance_persistence::Save<resonance_game::Checkpoint> =
+        resonance_persistence::decode(&fs::read(&save)?)?;
+    let saved = serde_json::to_value(field_checkpoint(&mut saved.state)?)?;
+    let native_start = pair.start;
+    verify_named_start(
+        &library,
         &native_start,
-        &saved["state"]["map_id"],
-        &saved["state"]["progress"]["script_globals"][16],
-        &saved["state"]["position"],
-        &saved["state"]["heading"],
+        &saved["field"],
+        &saved["progress"]["script_globals"][16],
+        &saved["position"],
+        &saved["heading"],
     )?;
     if let Some(path) = &native_reference {
         fs::create_dir(output.join("native"))?;
@@ -339,30 +361,31 @@ pub(super) fn run(
         native_record["complete"] == true
             && native_record["audio_device"] == false
             && native_record["keyboard_input"] == true
-            && native_record["late_reads"] == 0
+            && native_record["unprepared_reads"] == 0
             && native_record["width"] == 640
             && native_record["height"] == 480,
         "native replay did not meet recording invariants"
     );
     ensure!(
-        native_record["updates"] == native_spec["updates"]
-            && native_spec["captures"].as_object().is_some_and(|expected| {
-                native_record["captures"].as_array().is_some_and(|actual| {
-                    expected.len() == actual.len()
-                        && expected.iter().all(|(update, name)| {
-                            actual.iter().any(|capture| {
-                                capture["name"] == *name
-                                    && capture["update"].as_u64() == update.parse().ok()
-                            })
-                        })
-                })
+        native_record["valid"] == true
+            && native_record["completed_steps"].as_u64()
+                == native_spec["steps"]
+                    .as_array()
+                    .map(|steps| steps.len() as u64)
+            && native_record["captures"].as_array().is_some_and(|actual| {
+                actual.len() == captures.len()
+                    && actual
+                        .iter()
+                        .zip(&captures)
+                        .all(|(capture, name)| capture["name"] == *name)
             }),
         "native recording differs from the pinned replay schedule"
     );
     let initialized = &native_record["initial"];
-    verify_start(
+    verify_named_start(
+        &library,
         &native_start,
-        &initialized["map_id"],
+        &initialized["field"],
         &initialized["progress"]["script_globals"][16],
         &initialized["position"],
         &initialized["heading"],
@@ -509,9 +532,14 @@ pub(super) fn run(
                 "source {section} storage moved; observed words are stale"
             );
         }
-        let location = json!({"native_map":native_state["map_id"],"dolphin_map":source_state["map_id"],
+        let source_field = original_value::<content_assets::field::document::Definition>(
+            &library,
+            observed_word(source_state, "map_id")?,
+        )?;
+        let location = json!({"native_field":native_state["field"],"dolphin_map":source_state["map_id"],
+            "expected_field":source_field,
             "native_story":native_state["story"],"dolphin_story":source_state["story"],
-            "passed":native_state["map_id"] == source_state["map_id"]
+            "passed":native_state["field"] == source_field
                 && native_state["story"] == source_state["story"]});
         let presentation: Value = serde_json::from_slice(&fs::read(
             output.join(format!("native/{}.json", frame.native)),
@@ -527,14 +555,14 @@ pub(super) fn run(
         let heading_error = ((native_state["heading"]
             .as_f64()
             .context("missing native heading")?
-            - observed_float(source_state, "controlled_heading_bits")?
+            - observed_float(source_state, "controlled_current_heading_bits")?
             + 180.)
             .rem_euclid(360.)
             - 180.)
             .abs();
         let prompt = |enabled: bool, kind| {
             enabled
-                .then(|| field_prompt(kind, native_state, source_state))
+                .then(|| field_prompt(kind, native_state, source_state, Some(&library)))
                 .transpose()
         };
         let save = prompt(frame.save_prompt, Prompt::Save)?;
@@ -549,7 +577,7 @@ pub(super) fn run(
             Ok(json!({"expected":expected,"actual":actual,"passed":same_values(actual,&expected)}))
         }).transpose()?;
         let tech = (frame.tech_state || frame.tech_navigation_state)
-            .then(|| tech_state(native_state, source_state, frame.tech_state))
+            .then(|| tech_state(native_state, source_state, frame.tech_state, &library))
             .transpose()?;
         let paralysis = frame
             .paralysis_state
@@ -572,8 +600,15 @@ pub(super) fn run(
                     .context("missing main menu fade observation")?
                     >> 24;
                 let mut expected = json!({"fade":fade});
-                let mut actual =
-                    json!({"fade":native_state["main_menu_fade"].as_u64().unwrap_or(255)});
+                let fade = native_state
+                    .get("main_menu_fade")
+                    .context("missing native main-menu fade")?;
+                let fade = if fade.is_null() {
+                    255
+                } else {
+                    fade.as_u64().context("invalid native main-menu fade")?
+                };
+                let mut actual = json!({"fade":fade});
                 let menu = &native_state["menu"];
                 let page = &menu["page"];
                 if page.as_str().is_some_and(|page| {
@@ -600,19 +635,27 @@ pub(super) fn run(
             "slot_confirmation":menu,"audio_settings":audio_settings,"tech":tech,
             "paralysis":paralysis,"main_menu":main_menu
         });
-        type CompareState = fn(&Value, &Value) -> Result<Value>;
+        type CompareState = fn(&Value, &Value, &Library) -> Result<Value>;
         for (name, enabled, compare) in [
             ("party", frame.party_state, party_state as CompareState),
             ("strategy", frame.strategy_state, strategy_state),
-            ("synopsis", frame.synopsis_state, synopsis_state),
-            ("statistics", frame.statistics_state, statistics_state),
-            ("status", frame.status_state, status_state),
+            ("synopsis", frame.synopsis_state, |n, s, _| {
+                synopsis_state(n, s)
+            }),
+            ("statistics", frame.statistics_state, |n, s, _| {
+                statistics_state(n, s)
+            }),
+            ("status", frame.status_state, |n, s, _| status_state(n, s)),
             ("rename", frame.rename_state, rename_state),
-            ("customize", frame.customize_state, customize_state),
+            ("customize", frame.customize_state, |n, s, _| {
+                customize_state(n, s)
+            }),
             ("collection", frame.collection_state, collection_state),
             ("world_map", frame.world_map_state, world_map_state),
-            ("monster", frame.monster_state, monster_state),
-            ("manual", frame.manual_state, manual_state),
+            ("monster", frame.monster_state, |n, s, _| {
+                monster_state(n, s)
+            }),
+            ("manual", frame.manual_state, |n, s, _| manual_state(n, s)),
             ("figurine", frame.figurine_state, figurine_state),
             ("ex_skills", frame.ex_state, ex_state),
             ("unison", frame.unison_state, unison_state),
@@ -622,7 +665,7 @@ pub(super) fn run(
             ("cooking", frame.cooking_state, cooking_state),
         ] {
             gates[name] = enabled
-                .then(|| compare(native_state, source_state))
+                .then(|| compare(native_state, source_state, &library))
                 .transpose()?
                 .unwrap_or(Value::Null);
         }
@@ -743,7 +786,7 @@ pub(super) fn run(
     fs::write(
         output.join("report.json"),
         serde_json::to_vec_pretty(&json!({
-            "complete":true,"passed":passed,"case_sha256":Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "complete":true,"passed":passed,"case_sha256":sha256(&bytes),
             "native_binary_sha256":native_hash,
             "native_reference":native_reference,
             "native_recording_sha256":file_hash(&output.join("native/recording.json"))?,
@@ -935,6 +978,10 @@ fn verify_frame_observations(frame: &Frame, source: &Value) -> Result<()> {
     if frame.inventory_state || frame.equipment_state {
         observed_inventory(source)?;
     }
+    if frame.ex_state {
+        require("party_formation_first_word")?;
+        require("party_formation_last_word")?;
+    }
     if frame.shop_state {
         ShopState::observe(source).with_context(|| {
             format!(
@@ -952,6 +999,9 @@ fn verify_frame_observations(frame: &Frame, source: &Value) -> Result<()> {
                 }
             }
             if frame.tech_state {
+                for index in 0..11 {
+                    require(&format!("tech_character_{character}_learning_{index}_word"))?;
+                }
                 require(&format!("ex_character_{character}_skills_word"))?;
                 for suffix in [
                     "shortcuts_0",
@@ -993,6 +1043,10 @@ fn verify_frame_observations(frame: &Frame, source: &Value) -> Result<()> {
 }
 
 fn verify_capture(pair: &Pair, capture: &Value, input_hash: &str) -> Result<()> {
+    ensure!(
+        capture["memory_watch"]["locations"]["802c7ee0"] == "controlled_current_heading_bits",
+        "Dolphin capture is missing the controlled actor's simulation heading at 0x802c7ee0"
+    );
     ensure!(
         capture["complete"] == true
             && capture["audio"]["muted"] == true
@@ -1123,7 +1177,7 @@ fn synopsis_state(native: &Value, source: &Value) -> Result<Value> {
     )
 }
 
-fn strategy_state(native: &Value, source: &Value) -> Result<Value> {
+fn strategy_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| -> Result<u32> {
         Ok(observed_word(source, key)
             .with_context(|| format!("missing Strategy observation {key}"))?
@@ -1145,8 +1199,19 @@ fn strategy_state(native: &Value, source: &Value) -> Result<Value> {
                 .flat_map(u32::to_be_bytes)
                 .take_while(|b| *b != 0)
                 .collect();
-            Ok(json!({"name":String::from_utf8(bytes)?,
-                "members":triples(&format!("strategy_preset_{i}"))?}))
+            let members = triples(&format!("strategy_preset_{i}"))?
+                .into_iter()
+                .enumerate()
+                .map(|(row, settings)| {
+                    Ok((
+                        library.native_key::<content_assets::characters::Entry>(
+                            u32::try_from(row)? + 1,
+                        )?,
+                        settings,
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            Ok(json!({"name":String::from_utf8(bytes)?,"members":members}))
         })
         .collect::<Result<Vec<_>>>()?;
     let fg = word("strategy_focus_group_word")?;
@@ -1177,7 +1242,12 @@ fn strategy_state(native: &Value, source: &Value) -> Result<Value> {
     actual["rename_opacity"] = state["rename_opacity"].clone();
     expected["ui_clock"] = source["ui_clock"].clone();
     actual["ui_clock"] = native["presentation_counter"].clone();
-    if *focus == "Rename" || state["rename_opacity"].as_u64().unwrap_or(0) != 0 {
+    if *focus == "Rename"
+        || state["rename_opacity"]
+            .as_u64()
+            .context("missing Strategy rename opacity")?
+            != 0
+    {
         let cell = word("strategy_rename_cell_word")?;
         let bytes: Vec<_> = [
             word("strategy_rename_text_first_word")?,
@@ -1233,13 +1303,22 @@ fn strategy_state(native: &Value, source: &Value) -> Result<Value> {
         expected["preset"] = json!(op & 65535);
         actual["preset"] = state["preset"].clone();
     }
-    let current = triples("strategy")?;
-    let actual_current: Vec<_> = menu["party"]["members"]
-        .as_array()
-        .context("missing Strategy party")?
-        .iter()
-        .map(|m| m["strategy"].clone())
-        .collect();
+    let current = triples("strategy")?
+        .into_iter()
+        .enumerate()
+        .map(|(row, settings)| {
+            Ok((
+                library.native_key::<content_assets::characters::Entry>(u32::try_from(row)? + 1)?,
+                settings,
+            ))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let actual_current = (0..9)
+        .map(|row| {
+            let member = observed_member(&menu["party"], row, library)?;
+            Ok((member.character, member.strategy))
+        })
+        .collect::<Result<BTreeMap<_, _>>>()?;
     Ok(
         json!({"passed":menu["page"] == "Strategy" && actual == expected
             && json!(current) == json!(actual_current) && json!(presets) == menu["strategy_presets"],
@@ -1249,28 +1328,34 @@ fn strategy_state(native: &Value, source: &Value) -> Result<Value> {
     )
 }
 
-fn party_state(native: &Value, source: &Value) -> Result<Value> {
+fn party_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key| {
         observed_word(source, key).with_context(|| format!("missing party observation {key}"))
     };
-    let formation: Vec<_> = [
+    let formation = [
         word("party_formation_first_word")?,
         word("party_formation_last_word")?,
     ]
     .into_iter()
     .flat_map(|v| (v as u32).to_be_bytes())
     .filter(|&id| id != 0)
-    .collect();
+    .map(|id| library.native_key::<content_assets::characters::Entry>(id.into()))
+    .collect::<Result<Vec<_>>>()?;
     let leaders = word("party_leaders_word")?;
-    let expected = json!({
-        "formation":formation,
-        "field_leader":((leaders >> 8) & 255) + 1,
-        "leader_locked":word("party_restrictions_word")? & 0x0008_0000 != 0
-    });
-    let controlled = ((leaders >> 16) & 255) + 1;
+    let expected = json!({"formation":formation,
+        "field_leader":original_value::<content_assets::characters::Entry>(library,((leaders>>8)&255)+1)?,
+        "leader_locked":word("party_restrictions_word")? & 0x0008_0000 != 0});
+    let controlled_owner = library.native_key::<content_assets::characters::Entry>(
+        (((leaders >> 16) & 255) + 1).try_into()?,
+    )?;
+    let controlled = library
+        .catalogue::<content_assets::characters::Entry>()?
+        .get(&controlled_owner)?
+        .native_actor_slot
+        .context("original controlled character has no declared native actor slot")?;
     Ok(json!({"expected":expected,"actual":native["party"],
         "expected_controlled_actor":controlled,"actual_controlled_actor":native["controlled_actor"],
-        "passed":native["party"] == expected && native["controlled_actor"] == controlled}))
+        "passed":native["party"]==expected && native["controlled_actor"]==controlled}))
 }
 
 fn statistics_state(native: &Value, source: &Value) -> Result<Value> {
@@ -1380,7 +1465,7 @@ fn customize_state(native: &Value, source: &Value) -> Result<Value> {
     Ok(json!({"expected":expected,"actual":actual,"passed":passed}))
 }
 
-fn rename_state(native: &Value, source: &Value) -> Result<Value> {
+fn rename_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| -> Result<u32> { Ok(observed_word(source, key)?.try_into()?) };
     let string = |keys: Vec<String>| -> Result<String> {
         let bytes = keys
@@ -1395,13 +1480,16 @@ fn rename_state(native: &Value, source: &Value) -> Result<Value> {
     };
     let names = (0..9)
         .map(|i| {
-            string(
-                (0..4)
-                    .map(|w| format!("character_{i}_name_{w}_word"))
-                    .collect(),
-            )
+            Ok((
+                library.native_key::<content_assets::characters::Entry>(i + 1)?,
+                string(
+                    (0..4)
+                        .map(|w| format!("character_{i}_name_{w}_word"))
+                        .collect(),
+                )?,
+            ))
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<BTreeMap<_, _>>>()?;
     // The fully transparent handoff frame has no interactive editor.
     let active = (word("status_menu_5c_word")? & 255 != 0
         || word("inventory_menu_1c_word")? >> 16 == 1006)
@@ -1437,7 +1525,7 @@ fn rename_state(native: &Value, source: &Value) -> Result<Value> {
     Ok(json!({"passed":expected == actual,"expected":expected,"actual":actual}))
 }
 
-fn collection_state(native: &Value, source: &Value) -> Result<Value> {
+fn collection_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| observed_word(source, key);
     let selection = word("collection_selection_word")?;
     let mode = word("collection_mode_word")?;
@@ -1448,13 +1536,17 @@ fn collection_state(native: &Value, source: &Value) -> Result<Value> {
     expected["page_closing"] = json!((page >> 16) & 255 == 4);
     let scroll = word("collection_scroll_word")? as u16 as i16;
     // Source observations follow drawing, which advances the scroll pose.
-    let native_scroll = native["menu"]["collection"]["scroll"].as_i64().unwrap_or(0);
+    let native_scroll = native["menu"]["collection"]["scroll"]
+        .as_i64()
+        .context("missing collection scroll")?;
     let description = word("collection_description_word")?;
     let previous = (description >> 16) as u16 as i16;
     expected["description_previous"] = match previous {
         0 => json!("None"),
         ..0 => json!({"Category":-previous - 1}),
-        _ => json!({"Item":previous}),
+        _ => {
+            json!({"Item":original_value::<content_assets::items::Entry>(library, previous as u64)?})
+        }
     };
     expected["description_fade"] = json!((description >> 8) & 255);
     let actual = &native["menu"]["collection"];
@@ -1469,7 +1561,7 @@ fn collection_state(native: &Value, source: &Value) -> Result<Value> {
     )
 }
 
-fn world_map_state(native: &Value, source: &Value) -> Result<Value> {
+fn world_map_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| observed_word(source, key);
     let mode = word("world_map_mode_word")?;
     let selection = word("world_map_selection_word")?;
@@ -1483,7 +1575,7 @@ fn world_map_state(native: &Value, source: &Value) -> Result<Value> {
         "first_item": word("world_map_item_scroll_word")? & 65535,
         "page_fade":fade >> 24,"page_closing":(fade >> 16) & 255 == 4,
         "shops_opacity":(fade >> 8) & 255,"items_opacity":fade & 255,
-        "description_previous":description >> 16,"description_fade":(description >> 8) & 255});
+        "description_previous":optional_original::<content_assets::items::Entry>(library,description>>16)?,"description_fade":(description >> 8) & 255});
     let actual = &native["menu"]["world_map"];
     let mut passed = native["menu"]["page"] == "WorldMap"
         && native["presentation_counter"] == source["ui_clock"]
@@ -1541,7 +1633,7 @@ fn monster_state(native: &Value, source: &Value) -> Result<Value> {
         expected["first"] = json!(word("monster_list_scroll_word")? >> 16);
     }
     let actual = &native["menu"]["monsters"];
-    let animation = &native["menu"]["monster_animation"];
+    let animation = &native["model_preview"];
     let sample = observed_float(source, "monster_animation_time_bits")? * 2.;
     let duration = observed_float(source, "monster_animation_end_bits")? * 2.;
     let rate = observed_float(source, "monster_animation_rate_bits")? * 2.;
@@ -1572,12 +1664,7 @@ fn monster_state(native: &Value, source: &Value) -> Result<Value> {
                     .is_some_and(|v| (v - value.as_f64().unwrap()).abs() < 0.01),
                 _ => actual[key] == *value,
             })
-        && (!started
-            || (animation["sample"]
-                .as_f64()
-                .is_some_and(|s| (s - sample).abs() < 0.01)
-                && animation["duration"].as_f64() == Some(duration)
-                && rate == 1.));
+        && (!started || (preview_clocks_match(animation, sample, duration)? && rate == 1.));
     Ok(
         json!({"expected":expected,"actual":actual,"count":mode & 65535,
         "animation":animation,"expected_sample":sample,"expected_duration":duration,
@@ -1587,58 +1674,152 @@ fn monster_state(native: &Value, source: &Value) -> Result<Value> {
     )
 }
 
-fn figurine_state(native: &Value, source: &Value) -> Result<Value> {
+fn figurine_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| observed_word(source, key);
     let mode = word("figurine_mode_row_word")?;
     let selection = word("figurine_selection_scroll_word")?;
     let count = word("figurine_scroll_count_word")? & 65535;
     let fade = word("figurine_fade_word")?;
     let expected = json!({"row":mode & 65535,"first":selection & 65535,
-        "page_fade":fade >> 24,"page_closing":(fade >> 16) & 255 == 4,
-        "model_opacity":(word("figurine_opacity_word")? >> 16) & 255,
-        "figurine":word("figurine_model_load_word")? >> 16,
-        "sample":observed_float(source, "figurine_animation_time_bits")? * 2.,
-        "duration":observed_float(source, "figurine_animation_end_bits")? * 2.,
-        "yaw":observed_float(source, "figurine_yaw_bits")?,
-        "distance":observed_float(source, "figurine_distance_bits")?});
+        "page_fade":fade>>24,"page_closing":(fade>>16)&255==4,
+        "model_opacity":(word("figurine_opacity_word")?>>16)&255});
     let menu = &native["menu"];
-    let actual = json!({"row":menu["figurines"]["row"],"first":menu["figurines"]["first"],
-        "page_fade":menu["figurines"]["page_fade"],"page_closing":menu["figurines"]["page_closing"],
-        "model_opacity":menu["figurines"]["model_opacity"],
-        "figurine":menu["figurine_selected"],
-        "sample":menu["figurine_animation"]["sample"],
-        "duration":menu["figurine_animation"]["duration"],
-        "yaw":menu["figurine_animation"]["yaw"],
-        "distance":menu["figurine_animation"]["distance"]});
+    let actual = &menu["figurines"];
+    let preview = &native["model_preview"];
+    let selected = json!({"figurine":original_value::<content_assets::figurine::Figurine>(library,word("figurine_model_load_word")?>>16)?});
+    let sample = observed_float(source, "figurine_animation_time_bits")? * 2.;
+    let duration = observed_float(source, "figurine_animation_end_bits")? * 2.;
     let rate = observed_float(source, "figurine_animation_rate_bits")? * 2.;
-    let scroll = menu["figurines"]["scroll"]
+    let scroll = actual["scroll"]
         .as_i64()
         .context("missing figurine scroll")?;
     let source_scroll = (word("figurine_scroll_count_word")? >> 16) as i16;
     let drawn_scroll = (scroll + scroll.signum()) % 5;
-    let started = menu["figurines"]["model_started"] == true;
+    let started = actual["model_started"] == true;
+    let geometry = if started {
+        preview_clocks_match(preview, sample, duration)?
+            && ["yaw", "distance"].into_iter().all(|name| {
+                preview[name].as_f64().is_some_and(|actual| {
+                    observed_float(source, &format!("figurine_{name}_bits"))
+                        .is_ok_and(|expected| (actual - expected).abs() < 0.01)
+                })
+            })
+            && rate == 1.
+    } else {
+        true
+    };
     let passed = mode >> 16 == 0
         && menu["page"] == "Figurines"
         && menu["party"]["figurines"]
             .as_array()
             .is_some_and(|ids| ids.len() as u64 == count)
-        && expected.as_object().unwrap().iter().all(|(key, value)| {
-            if key == "page_closing" {
-                actual[key] == *value
-            } else if !started && matches!(key.as_str(), "sample" | "duration") {
-                true
-            } else {
-                actual[key]
-                    .as_f64()
-                    .is_some_and(|v| (v - value.as_f64().unwrap()).abs() < 0.01)
-            }
-        })
+        && matching_fields(actual, &expected)
+        && menu["preview"] == selected
         && native["presentation_counter"] == source["ui_clock"]
         && drawn_scroll == i64::from(source_scroll)
-        && (!started || rate == 1.);
+        && geometry;
     Ok(
-        json!({"expected":expected,"actual":actual,"count":count,"rate":rate,
+        json!({"expected":expected,"actual":actual,"count":count,"selected":selected,
+        "preview":preview,"expected_sample":sample,"expected_duration":duration,"rate":rate,
         "scroll":{"actual":drawn_scroll,"expected":source_scroll},"passed":passed}),
+    )
+}
+
+fn preview_clocks_match(preview: &Value, sample: f64, duration: f64) -> Result<bool> {
+    let parts = preview["parts"]
+        .as_array()
+        .context("missing actual preview parts")?;
+    let clocks = parts
+        .iter()
+        .filter(|part| !part["animation_duration_ticks"].is_null())
+        .collect::<Vec<_>>();
+    ensure!(
+        !clocks.is_empty(),
+        "preview has no prepared animation clocks"
+    );
+    Ok(clocks.into_iter().all(|part| {
+        part["animation_sample_ticks"]
+            .as_f64()
+            .is_some_and(|value| (value - sample).abs() < 0.01)
+            && part["animation_duration_ticks"].as_f64() == Some(duration)
+    }))
+}
+
+fn compound_keys(
+    library: &Library,
+    owner: &content_assets::characters::Key,
+    ids: impl IntoIterator<Item = u32>,
+) -> Result<Vec<content_assets::ex_skills::Key>> {
+    let bindings = library.document::<BTreeMap<
+        content_assets::characters::Key,
+        NativeBindings<content_assets::ex_skills::Skill>,
+    >>("bindings/compound-ex-skills.jsonc")?;
+    let bindings = bindings
+        .get(owner)
+        .context("missing original compound EX owner")?;
+    ids.into_iter()
+        .map(|id| Ok(bindings.target(id)?.clone()))
+        .collect()
+}
+
+fn original_value<T: Resource>(library: &Library, original: u64) -> Result<Value> {
+    Ok(serde_json::to_value(
+        library.native_key::<T>(original.try_into()?)?,
+    )?)
+}
+fn optional_original<T: Resource>(library: &Library, original: u64) -> Result<Option<Key<T>>> {
+    if original == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(library.native_key::<T>(original.try_into()?)?))
+    }
+}
+fn observed_member(party: &Value, original_index: usize, library: &Library) -> Result<Member> {
+    let key = library
+        .native_key::<content_assets::characters::Entry>(u32::try_from(original_index)? + 1)?;
+    let members = party["members"]
+        .as_array()
+        .context("missing persistent members")?;
+    let mut matching = members
+        .iter()
+        .filter(|member| member["character"] == key.as_str());
+    let member = matching
+        .next()
+        .with_context(|| format!("missing original member {key}"))?;
+    ensure!(
+        matching.next().is_none(),
+        "duplicate persistent member {key}"
+    );
+    serde_json::from_value(member.clone())
+        .with_context(|| format!("invalid persistent member {key}"))
+}
+fn named_inventory(counts: BTreeMap<u32, u8>, library: &Library) -> Result<Value> {
+    Ok(serde_json::to_value(
+        counts
+            .into_iter()
+            .map(|(id, count)| {
+                Ok((
+                    library.native_key::<content_assets::items::Entry>(id)?,
+                    count,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?,
+    )?)
+}
+fn named_equipment(
+    source: &Value,
+    character: usize,
+    library: &Library,
+) -> Result<Vec<Option<content_assets::items::Key>>> {
+    observed_equipment(source, character)?
+        .into_iter()
+        .map(|id| optional_original(library, id))
+        .collect()
+}
+fn technique_description(library: &Library, packed: u64) -> Result<Value> {
+    Ok(
+        json!({"technique":original_value::<content_assets::arte::document::Entry>(library,packed>>16)?,
+        "character":original_value::<content_assets::characters::Entry>(library,(packed & 65535)+1)?}),
     )
 }
 
@@ -1652,7 +1833,7 @@ fn observed_equipment(source: &Value, character: usize) -> Result<Vec<u64>> {
         .collect()
 }
 
-fn observed_inventory(source: &Value) -> Result<Value> {
+fn observed_inventory(source: &Value) -> Result<BTreeMap<u32, u8>> {
     let mut counts = BTreeMap::new();
     for index in 0..132 {
         let key = match index {
@@ -1662,20 +1843,20 @@ fn observed_inventory(source: &Value) -> Result<Value> {
         };
         let packed = observed_word(source, &key)? as u32;
         for (byte, count) in packed.to_be_bytes().into_iter().enumerate() {
-            let id = index * 4 + byte;
+            let id = index * 4 + byte as u32;
             if id != 0 && count != 0 {
-                counts.insert(id.to_string(), count);
+                counts.insert(id, count);
             }
         }
     }
-    Ok(serde_json::to_value(counts)?)
+    Ok(counts)
 }
 
-fn cooking_state(native: &Value, source: &Value) -> Result<Value> {
+fn cooking_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| -> Result<u32> { Ok(observed_word(source, key)?.try_into()?) };
     let [full, recipe, chef, _] = word("cooking_settings_word")?.to_be_bytes();
     let party = if native["menu"].is_null() {
-        // Older captures only recorded party progress when a restart was allowed.
+        // A restartable capture can carry this same persistent state in its checkpoint.
         native
             .get("persistent_party")
             .unwrap_or(&native["checkpoint"]["progress"]["party"])
@@ -1686,9 +1867,19 @@ fn cooking_state(native: &Value, source: &Value) -> Result<Value> {
         party.is_object(),
         "cooking check needs persistent party state"
     );
-    let expected =
-        json!({"known":word("cooking_known_word")?,"full":full != 0,"recipe":recipe,"chef":chef});
-    let items = observed_inventory(source)?;
+    let known_bits = word("cooking_known_word")?;
+    let known = (0..32)
+        .filter(|i| known_bits & (1 << i) != 0)
+        .map(|id| library.native_key::<content_assets::cooking::Recipe>(id))
+        .collect::<Result<BTreeSet<_>>>()?;
+    let selected = if recipe < 32 && known_bits & (1 << recipe) != 0 {
+        Some(library.native_key::<content_assets::cooking::Recipe>(recipe.into())?)
+    } else {
+        None
+    };
+    let expected = json!({"known":known,"full":full != 0,"recipe":selected,
+        "chef":original_value::<content_assets::characters::Entry>(library,u64::from(chef)+1)?});
+    let items = named_inventory(observed_inventory(source)?, library)?;
     let mut passed = party["cooking"] == expected && party["items"] == items;
     let mut members = Vec::new();
     for character in 0..9 {
@@ -1702,13 +1893,21 @@ fn cooking_state(native: &Value, source: &Value) -> Result<Value> {
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .flatten()
-            .collect::<Vec<_>>();
+            .enumerate()
+            .filter(|(_, grade)| *grade != 0)
+            .map(|(id, grade)| {
+                Ok((
+                    library.native_key::<content_assets::cooking::Recipe>(id.try_into()?)?,
+                    grade,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
         let vitals = word(&format!("tech_character_{character}_vitals_word"))?;
         let expected = json!({"hp":vitals >> 16,"tp":vitals & 65535,
             "conditions":word(&format!("tech_character_{character}_conditions_word"))?,"training":training});
-        let member = &party["members"][character];
-        let actual = json!({"hp":member["hp"],"tp":member["tp"],
-            "conditions":member["conditions"].as_u64().unwrap_or(0),"training":member["cooking"]});
+        let member = observed_member(party, character, library)?;
+        let actual = json!({"hp":member.hp,"tp":member.tp,
+            "conditions":super::inventory_fixture::conditions(&member),"training":member.cooking});
         passed &= expected == actual;
         members.push(json!({"character":character,"expected":expected,"actual":actual}));
     }
@@ -1716,7 +1915,7 @@ fn cooking_state(native: &Value, source: &Value) -> Result<Value> {
         "items":{"expected":items,"actual":party["items"]},"members":members,"passed":passed}))
 }
 
-fn inventory_state(native: &Value, source: &Value) -> Result<Value> {
+fn inventory_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| observed_word(source, key);
     let selection = word("inventory_menu_14_word")?;
     let mode = selection & 65535;
@@ -1731,6 +1930,13 @@ fn inventory_state(native: &Value, source: &Value) -> Result<Value> {
     let menu = &native["menu"];
     let mut expected = json!({"category":word("inventory_menu_00_word")? >> 24,
         "row":selection >> 16,"first":word("inventory_menu_10_word")? >> 16,"focus":focus});
+    if mode == 9 {
+        expected["focus"] = json!({"Discard":word("inventory_menu_18_word")? >> 16 == 0});
+    }
+    if (6..=8).contains(&mode) {
+        expected["focus"] =
+            json!({"Transform":original_value::<content_assets::items::Entry>(library,22)?});
+    }
     expected["target_ticks"] = json!(word("inventory_menu_1c_word")? & 255);
     let transition = word("inventory_menu_28_word")?;
     expected["target_opacity"] = json!(transition >> 24);
@@ -1743,7 +1949,9 @@ fn inventory_state(native: &Value, source: &Value) -> Result<Value> {
     expected["description_previous"] = match previous {
         0 => json!("None"),
         ..0 => json!({"Category":-previous - 1}),
-        _ => json!({"Item":previous}),
+        _ => {
+            json!({"Item":original_value::<content_assets::items::Entry>(library, previous as u64)?})
+        }
     };
     expected["description_fade"] = json!((description >> 8) & 255);
     if (6..=8).contains(&mode) {
@@ -1757,12 +1965,14 @@ fn inventory_state(native: &Value, source: &Value) -> Result<Value> {
     }
     let target = word("inventory_menu_18_word")? & 65535;
     let scroll = word("inventory_menu_10_word")? as u16 as i16;
-    let native_scroll = menu["inventory"]["scroll"].as_i64().unwrap_or(0);
+    let native_scroll = menu["inventory"]["scroll"]
+        .as_i64()
+        .context("missing inventory scroll")?;
     let mut passed = menu["page"] == "Items"
         && i64::from(scroll) == (native_scroll + native_scroll.signum()) % 5
         && native["presentation_counter"] == source["ui_clock"]
         && menu["inventory"]["notice"].is_string() == matches!(mode, 5 | 7 | 8 | 10)
-        && menu["inventory"]["transform"]["result"].is_number() == (mode == 8)
+        && menu["inventory"]["transform"]["result"].is_string() == (mode == 8)
         && (focus != "Target" || menu["inventory"]["target"] == target)
         && expected.as_object().unwrap().iter().all(|(k, v)| {
             let actual = if let Some(key) = k.strip_prefix("transform_") {
@@ -1772,17 +1982,17 @@ fn inventory_state(native: &Value, source: &Value) -> Result<Value> {
             };
             actual == v
         });
-    let counts = observed_inventory(source)?;
+    let counts = named_inventory(observed_inventory(source)?, library)?;
     passed &= menu["party"]["items"] == counts;
     let mut members = Vec::new();
     for character in 0..9 {
         let vitals = word(&format!("tech_character_{character}_vitals_word"))?;
         let expected = json!({"hp":vitals >> 16,"tp":vitals & 65535,
             "conditions":word(&format!("tech_character_{character}_conditions_word"))?,
-            "equipment":observed_equipment(source,character)?});
-        let member = &menu["party"]["members"][character];
-        let actual = json!({"hp":member["hp"],"tp":member["tp"],"conditions":member["conditions"].as_u64().unwrap_or(0),
-            "equipment":member["equipment"]});
+            "equipment":named_equipment(source,character,library)?});
+        let member = observed_member(&menu["party"], character, library)?;
+        let actual = json!({"hp":member.hp,"tp":member.tp,"conditions":super::inventory_fixture::conditions(&member),
+            "equipment":member.equipment});
         passed &= expected == actual;
         members.push(json!({"character":character,"expected":expected,"actual":actual}));
     }
@@ -1794,6 +2004,8 @@ fn inventory_state(native: &Value, source: &Value) -> Result<Value> {
 
 struct ShopState {
     expected: Value,
+    items: BTreeMap<u32, u8>,
+    visited: BTreeSet<u32>,
     compare_list: bool,
     compare_description: bool,
 }
@@ -1843,14 +2055,14 @@ impl ShopState {
             observed("visited_shops_first_word")?,
             observed("visited_shops_last_word")?,
         ];
-        let visited: Vec<_> = (0..52)
-            .filter(|id| visited[id / 32] & (1 << (id % 32)) != 0)
+        let visited = (0..52)
+            .filter(|id| visited[(*id / 32) as usize] & (1 << (id % 32)) != 0)
             .collect();
         let mut expected = json!({
             "id":selection & 65535,"choice":choice,"focus":focus,
             "fade":word(28)? >> 24,"total":word(24)?,"equipment":equipment,
             "gald":observed("party_gald_word")?,"spent_gald":observed("party_spent_gald_word")?,
-            "visited":visited,"items":observed_inventory(source)?,"clock":observed("ui_clock")?
+            "clock":observed("ui_clock")?
         });
         // Checkout leaves obsolete basket rows behind at Root. Equip uses the same buffer.
         let compare_list = mode != 0 && !equipment;
@@ -1893,12 +2105,49 @@ impl ShopState {
         }
         Ok(Self {
             expected,
+            items: observed_inventory(source)?,
+            visited,
             compare_list,
             compare_description,
         })
     }
 
-    fn compare(self, native: &Value) -> Result<Value> {
+    fn compare(mut self, native: &Value, library: &Library) -> Result<Value> {
+        self.expected["id"] = original_value::<content_assets::menu_data::world_map::Shop>(
+            library,
+            self.expected["id"]
+                .as_u64()
+                .context("missing source shop")?,
+        )?;
+        // These aliases are explicit original shop policy, matching the native source publisher.
+        for (a, b) in [(17, 50), (18, 40), (29, 45)] {
+            if self.visited.contains(&a) || self.visited.contains(&b) {
+                self.visited.insert(a);
+                self.visited.insert(b);
+            }
+        }
+        let visited = self
+            .visited
+            .into_iter()
+            .map(|id| library.native_key::<content_assets::menu_data::world_map::Shop>(id))
+            .collect::<Result<BTreeSet<_>>>()?;
+        self.expected["visited"] = serde_json::to_value(visited)?;
+        self.expected["items"] = named_inventory(self.items, library)?;
+        if let Some(rows) = self.expected.get_mut("rows").and_then(Value::as_array_mut) {
+            for row in rows {
+                row["id"] = original_value::<content_assets::items::Entry>(
+                    library,
+                    row["id"].as_u64().context("invalid basket item")?,
+                )?;
+            }
+        }
+        if let Some(id) = self.expected["description_previous"]
+            .get("Item")
+            .and_then(Value::as_u64)
+        {
+            self.expected["description_previous"] =
+                json!({"Item":original_value::<content_assets::items::Entry>(library,id)?});
+        }
         ensure!(native["shop"].is_object(), "missing native shop snapshot");
         let mut actual = native["shop"].clone();
         actual["equipment"] = json!(native["menu"]["page"] == "Equip");
@@ -1920,11 +2169,11 @@ impl ShopState {
     }
 }
 
-fn shop_state(native: &Value, source: &Value) -> Result<Value> {
-    ShopState::observe(source)?.compare(native)
+fn shop_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
+    ShopState::observe(source)?.compare(native, library)
 }
 
-fn equipment_state(native: &Value, source: &Value) -> Result<Value> {
+fn equipment_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |offset: u8| {
         let key = format!("equipment_menu_{offset:02x}_word");
         observed_word(source, &key)
@@ -1946,7 +2195,7 @@ fn equipment_state(native: &Value, source: &Value) -> Result<Value> {
     let mut expected = json!({"focus":focus,"slot":selection & 65535,
         "by_parameter":owner >> 24 != 0,
         "page_fade":transition >> 24,"page_closing":(transition >> 16) & 255 == 4,
-        "description_previous":(previous != 0).then_some(previous),
+        "description_previous":optional_original::<content_assets::items::Entry>(library, previous)?,
         "description_fade":(description >> 8) & 255});
     let menu = &native["menu"];
     let mut actual = menu["equipment"].clone();
@@ -1960,7 +2209,7 @@ fn equipment_state(native: &Value, source: &Value) -> Result<Value> {
     if mode == 3 {
         expected["row"] = json!(selection >> 16);
     }
-    let items = observed_inventory(source)?;
+    let items = named_inventory(observed_inventory(source)?, library)?;
     let mut passed = menu["page"] == "Equip"
         && menu["character"] == (owner >> 8) & 255
         && menu["equipment_count"] == word(8)? & 65535
@@ -1969,9 +2218,10 @@ fn equipment_state(native: &Value, source: &Value) -> Result<Value> {
         && matching_fields(&actual, &expected);
     let mut equipment = Vec::new();
     for character in 0..9 {
-        let expected = json!(observed_equipment(source, character)?);
-        let actual = &menu["party"]["members"][character]["equipment"];
-        passed &= *actual == expected;
+        let expected = json!(named_equipment(source, character, library)?);
+        let actual =
+            serde_json::to_value(observed_member(&menu["party"], character, library)?.equipment)?;
+        passed &= actual == expected;
         equipment.push(json!({"character":character,"expected":expected,"actual":actual}));
     }
     Ok(
@@ -1982,7 +2232,7 @@ fn equipment_state(native: &Value, source: &Value) -> Result<Value> {
     )
 }
 
-fn tech_state(native: &Value, source: &Value, loadout: bool) -> Result<Value> {
+fn tech_state(native: &Value, source: &Value, loadout: bool, library: &Library) -> Result<Value> {
     let word = |key: &str| observed_word(source, key);
     let mode_slot = word("tech_menu_00_word")?;
     let mode = mode_slot >> 16;
@@ -2028,7 +2278,7 @@ fn tech_state(native: &Value, source: &Value, loadout: bool) -> Result<Value> {
     expected["description_previous"] = if description >> 16 == 0 {
         Value::Null
     } else {
-        json!({"technique":description >> 16,"character":description & 65535})
+        technique_description(library, description)?
     };
     expected["description_fade"] = json!(word("tech_menu_20_word")? >> 24);
     expected["cannot_forget_opacity"] = json!((word("tech_menu_18_word")? >> 8) & 255);
@@ -2053,6 +2303,10 @@ fn tech_state(native: &Value, source: &Value, loadout: bool) -> Result<Value> {
             word(&format!("tech_{list_owner}_choices_{}_word", i / 2))
                 .map(|packed| (packed >> (16 - (i % 2) * 16)) & 65535)
         })
+        .collect::<Result<Vec<_>>>()?;
+    let choices = choices
+        .into_iter()
+        .map(|id| original_value::<content_assets::arte::document::Entry>(library, id))
         .collect::<Result<Vec<_>>>()?;
     let unison_available = character < 4
         && controls[character] == 2
@@ -2080,35 +2334,48 @@ fn tech_state(native: &Value, source: &Value, loadout: bool) -> Result<Value> {
     for character in 0..9 {
         let vitals = word(&format!("tech_character_{character}_vitals_word"))?;
         let skills = word(&format!("ex_character_{character}_skills_word"))?;
-        let skills = [24, 16, 8, 0].map(|shift| (skills >> shift) & 255);
-        let equipment = observed_equipment(source, character)?;
+        let skills = [24, 16, 8, 0]
+            .into_iter()
+            .map(|shift| {
+                optional_original::<content_assets::ex_skills::Skill>(
+                    library,
+                    (skills >> shift) & 255,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let equipment = named_equipment(source, character, library)?;
         let mut shortcuts = Vec::new();
         for index in 0..2 {
             let packed = word(&format!(
                 "tech_character_{character}_shortcuts_{index}_word"
             ))?;
-            shortcuts.extend([packed >> 16, packed & 65535]);
+            for id in [packed >> 16, packed & 65535] {
+                shortcuts.push(optional_original::<content_assets::arte::document::Entry>(
+                    library, id,
+                )?);
+            }
         }
         let assists = word(&format!("tech_character_{character}_assists_word"))?;
         let owners = word(&format!("tech_character_{character}_assist_owners_word"))?;
         let assists: Vec<_> = (0..2)
-            .map(|i| {
+            .map(|i| -> Result<Value> {
                 let owner = (owners >> (24 - i * 8)) & 255;
                 let technique = (assists >> (16 - i * 16)) & 65535;
                 if owner == 0 || technique == 0 {
-                    Value::Null
+                    Ok(Value::Null)
                 } else {
-                    json!({"character":owner - 1,"technique":technique})
+                    Ok(json!({"character":original_value::<content_assets::characters::Entry>(library,owner)?,
+                        "technique":original_value::<content_assets::arte::document::Entry>(library,technique)?}))
                 }
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let expected = json!({"hp":vitals >> 16,"tp":vitals & 65535,"ex_skills":skills,"equipment":equipment,
             "conditions":word(&format!("tech_character_{character}_conditions_word"))?,
             "shortcuts":shortcuts,"assists":assists});
-        let member = &menu["party"]["members"][character];
-        let actual = json!({"hp":member["hp"],"tp":member["tp"],"conditions":member["conditions"].as_u64().unwrap_or(0),
-            "ex_skills":member.get("ex_skills").cloned().unwrap_or(json!([0,0,0,0])),"equipment":member["equipment"],
-            "shortcuts":member["shortcuts"],"assists":(0..2).map(|i|member["assist_shortcuts"][i].clone()).collect::<Vec<_>>()});
+        let member = observed_member(&menu["party"], character, library)?;
+        let actual = json!({"hp":member.hp,"tp":member.tp,"conditions":super::inventory_fixture::conditions(&member),
+            "ex_skills":member.ex_skills,"equipment":member.equipment,
+            "shortcuts":member.shortcuts,"assists":member.assist_shortcuts});
         passed &= expected == actual;
         let bits = |name| -> Result<u64> {
             Ok(
@@ -2117,11 +2384,35 @@ fn tech_state(native: &Value, source: &Value, loadout: bool) -> Result<Value> {
             )
         };
         let known = bits("known")?;
-        let flags = json!([known, bits("enabled")? & known]);
-        passed &= flags == menu["tech_flags"][character];
+        let enabled = bits("enabled")? & known;
+        let learning = (0..11)
+            .map(|index| {
+                let value = word(&format!("tech_character_{character}_learning_{index}_word"))?;
+                Ok(u32::try_from(value)?.to_be_bytes())
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .take(41)
+            .collect::<Vec<_>>();
+        let count = usize::from(learning[0]);
+        ensure!(count <= 40, "invalid original learning count");
+        let keys = |mask: u64| -> Result<BTreeSet<_>> {
+            ensure!(mask >> count == 0, "learned flags exceed original table");
+            learning[1..=count]
+                .iter()
+                .enumerate()
+                .filter(|(slot, _)| mask & (1 << slot) != 0)
+                .map(|(_, id)| {
+                    library.native_key::<content_assets::arte::document::Entry>(u32::from(*id))
+                })
+                .collect()
+        };
+        let flags = json!([keys(known)?, keys(enabled)?]);
+        passed &= flags == menu["tech_flags"][member.character.as_str()];
         members.push(
             json!({"character":character,"expected":expected,"actual":actual,
-            "expected_flags":flags,"actual_flags":menu["tech_flags"][character]}),
+            "expected_flags":flags,"actual_flags":menu["tech_flags"][member.character.as_str()]}),
         );
     }
     Ok(
@@ -2133,7 +2424,7 @@ fn tech_state(native: &Value, source: &Value, loadout: bool) -> Result<Value> {
     )
 }
 
-fn unison_state(native: &Value, source: &Value) -> Result<Value> {
+fn unison_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| observed_word(source, key);
     let mode_slot = word("unison_mode_slot_word")?;
     let mode = mode_slot >> 16;
@@ -2167,10 +2458,15 @@ fn unison_state(native: &Value, source: &Value) -> Result<Value> {
             let packed = word(&format!(
                 "tech_character_{character}_shortcuts_{index}_word"
             ))?;
-            shortcuts.extend([packed >> 16, packed & 65535]);
+            for id in [packed >> 16, packed & 65535] {
+                shortcuts.push(optional_original::<content_assets::arte::document::Entry>(
+                    library, id,
+                )?);
+            }
         }
-        let actual = &menu["party"]["members"][character]["shortcuts"];
-        passed &= *actual == json!(shortcuts);
+        let actual =
+            serde_json::to_value(observed_member(&menu["party"], character, library)?.shortcuts)?;
+        passed &= actual == json!(shortcuts);
         members.push(json!({"character":character,"expected":shortcuts,"actual":actual}));
     }
     let counts = word(if character < 2 {
@@ -2186,12 +2482,16 @@ fn unison_state(native: &Value, source: &Value) -> Result<Value> {
                 .map(|w| (w >> if i % 2 == 0 { 16 } else { 0 }) & 65535)
         })
         .collect::<Result<Vec<_>>>()?;
+    let choices = choices
+        .into_iter()
+        .map(|id| original_value::<content_assets::arte::document::Entry>(library, id))
+        .collect::<Result<Vec<_>>>()?;
     passed &= menu["unison_choices"] == json!(choices);
     let description = word("unison_description_word")?;
     let selected = if description >> 16 == 0 {
         Value::Null
     } else {
-        json!({"character":description & 65535,"technique":description >> 16})
+        technique_description(library, description)?
     };
     passed &= menu["unison"]["description_previous"] == selected;
     Ok(
@@ -2201,7 +2501,7 @@ fn unison_state(native: &Value, source: &Value) -> Result<Value> {
     )
 }
 
-fn ex_state(native: &Value, source: &Value) -> Result<Value> {
+fn ex_state(native: &Value, source: &Value, library: &Library) -> Result<Value> {
     let word = |key: &str| observed_word(source, key);
     let mode_slot = word("ex_mode_slot_word")?;
     let mode = mode_slot >> 16;
@@ -2237,29 +2537,36 @@ fn ex_state(native: &Value, source: &Value) -> Result<Value> {
         && matching_fields(actual, &expected);
     let unpack = |word: u64| [24, 16, 8, 0].map(|shift| (word >> shift) & 255);
     let counts = unpack(word("ex_gem_inventory_word")?);
+    ensure!(menu["party"]["items"].is_object(), "missing EX inventory");
     let mut inventory = Vec::new();
     for (id, count) in [40, 41, 42, 43, 496].into_iter().zip(
         counts
             .into_iter()
             .chain([word("ex_max_inventory_word")? >> 24]),
     ) {
-        let actual = menu["party"]["items"][id.to_string()].as_u64().unwrap_or(0);
+        let key = library.native_key::<content_assets::items::Entry>(id)?;
+        let actual = menu["party"]["items"][key.as_str()].as_u64().unwrap_or(0);
         passed &= actual == count;
         inventory.push(json!({"item":id,"expected":count,"actual":actual}));
     }
     let mut members = Vec::new();
     for character in 0..9 {
         let gems = unpack(word(&format!("ex_character_{character}_gems_word"))?);
-        let skills = unpack(word(&format!("ex_character_{character}_skills_word"))?);
+        let skills = unpack(word(&format!("ex_character_{character}_skills_word"))?)
+            .into_iter()
+            .map(|id| optional_original::<content_assets::ex_skills::Skill>(library, id))
+            .collect::<Result<Vec<_>>>()?;
         let compounds = word(&format!("ex_character_{character}_compounds_word"))?;
         let recent = word(&format!("ex_character_{character}_recent_compounds_word"))?;
+        let owner = library
+            .native_key::<content_assets::characters::Entry>(u32::try_from(character)? + 1)?;
         let expected = json!({"ex_gems":gems,"ex_skills":skills,
-            "compound_ex_skills":(0..24).filter(|i| compounds & (1 << i) != 0).collect::<Vec<_>>(),
-            "recent_compound_ex_skills":(0..24).filter(|i| recent & (1 << i) != 0).collect::<Vec<_>>()});
-        let member = &menu["party"]["members"][character];
-        let actual = json!({"ex_gems":member["ex_gems"],"ex_skills":member["ex_skills"],
-            "compound_ex_skills":member.get("compound_ex_skills").cloned().unwrap_or(json!([])),
-            "recent_compound_ex_skills":member.get("recent_compound_ex_skills").cloned().unwrap_or(json!([]))});
+            "compound_ex_skills":compound_keys(library,&owner,(0..24).filter(|i| compounds & (1 << i) != 0))?.into_iter().collect::<BTreeSet<_>>(),
+            "recent_compound_ex_skills":compound_keys(library,&owner,(0..24).filter(|i| recent & (1 << i) != 0))?.into_iter().collect::<BTreeSet<_>>()});
+        let member = observed_member(&menu["party"], character, library)?;
+        let actual = json!({"ex_gems":member.ex_gems,"ex_skills":member.ex_skills,
+            "compound_ex_skills":member.compound_ex_skills,
+            "recent_compound_ex_skills":member.recent_compound_ex_skills});
         passed &= actual == expected;
         members.push(json!({"character":character,"expected":expected,"actual":actual}));
     }
@@ -2271,11 +2578,31 @@ fn ex_state(native: &Value, source: &Value) -> Result<Value> {
                 .map(|word| (word >> if i % 2 == 0 { 16 } else { 0 }) & 65535)
         })
         .collect::<Result<Vec<_>>>()?;
-    passed &= menu["ex_compounds"] == json!(compounds);
-    let member = menu["party"]["formation"][character as usize]
-        .as_u64()
-        .context("missing selected EX character")?
-        - 1;
+    let source_formation = [
+        word("party_formation_first_word")?,
+        word("party_formation_last_word")?,
+    ]
+    .into_iter()
+    .flat_map(|value| (value as u32).to_be_bytes())
+    .filter(|id| *id != 0)
+    .collect::<Vec<_>>();
+    let original = *source_formation
+        .get(character as usize)
+        .context("missing source selected EX character")?;
+    let owner = library.native_key::<content_assets::characters::Entry>(original.into())?;
+    let compounds = compound_keys(
+        library,
+        &owner,
+        compounds
+            .into_iter()
+            .map(u32::try_from)
+            .collect::<std::result::Result<Vec<_>, _>>()?,
+    )?;
+    passed &= menu["ex_compounds"] == json!(compounds)
+        && menu["party"]["formation"][character as usize] == owner.as_str();
+    let member = original
+        .checked_sub(1)
+        .context("invalid source EX member")?;
     let stats_word = |name| word(&format!("ex_character_{member}_{name}_word"));
     let vitals = stats_word("vitals")?;
     let attack = stats_word("attack")?;
@@ -2355,7 +2682,12 @@ enum Prompt {
     Skit,
 }
 
-fn field_prompt(kind: Prompt, native: &Value, source: &Value) -> Result<Value> {
+fn field_prompt(
+    kind: Prompt,
+    native: &Value,
+    source: &Value,
+    library: Option<&Library>,
+) -> Result<Value> {
     let name = match kind {
         Prompt::Save => "save",
         Prompt::Action => "action",
@@ -2386,7 +2718,10 @@ fn field_prompt(kind: Prompt, native: &Value, source: &Value) -> Result<Value> {
         json!({"opacity":alpha,"text_opacity":if remaining < 19 { (remaining + 1) * 12 } else { 255 }})
     };
     if kind == Prompt::Skit && alpha != 0 && !suppressed {
-        expected["id"] = json!(observed_word(source, "skit_id").context("missing skit ID")?);
+        expected["id"] = original_value::<content_assets::skit::document::Definition>(
+            library.context("skit prompt comparison requires the source namespace")?,
+            observed_word(source, "skit_id").context("missing skit ID")?,
+        )?;
     }
     if kind == Prompt::Action && alpha != 0 && !suppressed {
         expected["id"] =
@@ -2475,6 +2810,28 @@ fn validate_name(name: &str) -> Result<()> {
     );
     Ok(())
 }
+fn verify_named_start(
+    library: &Library,
+    start: &Start,
+    field: &Value,
+    story: &Value,
+    position: &Value,
+    heading: &Value,
+) -> Result<()> {
+    ensure!(
+        *field
+            == original_value::<content_assets::field::document::Definition>(
+                library,
+                u64::from(start.map_id)
+            )?,
+        "paired field differs"
+    );
+    ensure!(
+        story.as_i64() == Some(i64::from(start.story)),
+        "paired story differs"
+    );
+    verify_pose(start, position, heading)
+}
 fn verify_start(
     start: &Start,
     map: &Value,
@@ -2487,6 +2844,9 @@ fn verify_start(
             && story.as_i64() == Some(i64::from(start.story)),
         "paired field/story differs"
     );
+    verify_pose(start, position, heading)
+}
+fn verify_pose(start: &Start, position: &Value, heading: &Value) -> Result<()> {
     ensure!(
         position.as_array().is_some_and(|p| p.len() == 3
             && p.iter().zip(start.position).all(|(a, b)| a
@@ -2514,8 +2874,30 @@ fn run_logged(command: &mut Process, log: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+#[path = "../../../crates/game/tests/common/menu_fixture.rs"]
+mod test_source;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_captures_follow_the_current_step_schedule() {
+        let replay = json!({"version":2,"steps":[
+            {"do":"capture","name":"initial"},
+            {"do":"hold","keys":["right"],"updates":20},
+            {"do":"wait","until":{"kind":"field_ready"},"max_updates":120},
+            {"do":"capture","name":"returned"}
+        ]});
+        assert_eq!(replay_captures(&replay).unwrap(), ["initial", "returned"]);
+        for invalid in [
+            json!({"version":1,"updates":20,"captures":{"0":"initial"}}),
+            json!({"version":2,"steps":[]}),
+            json!({"version":2,"steps":[{"do":"capture"}]}),
+        ] {
+            assert!(replay_captures(&invalid).is_err());
+        }
+    }
 
     #[test]
     fn status_observations_compare_focus_without_requiring_the_list_window() {
@@ -2558,22 +2940,103 @@ mod tests {
                 source[format!("cooking_character_{character}_training_{index}_word")] = json!(0);
             }
         }
-        let party = json!({"cooking":{"known":0,"full":false,"recipe":0,"chef":0},
-            "items":{},"members":vec![json!({"hp":100,"tp":10,"conditions":0,"cooking":vec![0;24]});9]});
+        let (_root, library) = test_source::library_with(|_| Ok(())).unwrap();
+        let files = test_source::files(&library).unwrap();
+        let data = content_assets::session::SessionData::load(&files).unwrap();
+        let mut party = resonance_events::party::Party::new(&data, Default::default()).unwrap();
+        party.items.clear();
+        for member in &mut party.members {
+            member.hp = 100;
+            member.tp = 10;
+            member.cooking.clear();
+        }
+        let field = resonance_game::field::FieldCheckpoint {
+            allow_incomplete_scripts: false,
+            field: data.initial.start_field.clone(),
+            new_game_plus: false,
+            position: [0.; 3],
+            heading: 0.,
+            camera: None,
+            progress: resonance_events::SavedProgress::new(party.clone()),
+            played_ticks: 0,
+        };
+        let header = resonance_persistence::Header {
+            version: resonance_persistence::VERSION,
+            label: "Paired fixture".into(),
+            location: "Field fixture".into(),
+            played_ticks: 0,
+            saved_unix_seconds: 0,
+        };
+        let encoded = resonance_persistence::encode(
+            &header,
+            &resonance_game::Checkpoint::Field(field.clone()),
+        )
+        .unwrap();
+        let mut saved: resonance_persistence::Save<resonance_game::Checkpoint> =
+            resonance_persistence::decode(&encoded).unwrap();
+        assert_eq!(
+            field_checkpoint(&mut saved.state).unwrap().field,
+            field.field
+        );
+        let mut wire: Value = serde_json::from_slice(&encoded).unwrap();
+        wire["header"]["version"] = json!(resonance_persistence::VERSION - 1);
+        assert!(
+            resonance_persistence::decode::<resonance_game::Checkpoint>(
+                &serde_json::to_vec(&wire).unwrap()
+            )
+            .is_err()
+        );
+        wire["header"]["version"] = json!(resonance_persistence::VERSION);
+        wire["state"] = serde_json::to_value(&field).unwrap();
+        assert!(
+            resonance_persistence::decode::<resonance_game::Checkpoint>(
+                &serde_json::to_vec(&wire).unwrap()
+            )
+            .is_err()
+        );
+        let mut progress = field.progress.clone();
+        progress.party.travel.overworld = Some(content_assets::overworld::TravelState {
+            world: content_assets::overworld::World::Sylvarant,
+            position: content_assets::overworld::Position::from_map([0.; 3]).unwrap(),
+            heading: 0.,
+            camera_yaw: 0.,
+            alternate_perspective: false,
+            map_display: Default::default(),
+            mount: content_assets::overworld::Mount::Foot,
+            altitude: 0.,
+        });
+        let mut world = resonance_game::Checkpoint::World(resonance_game::overworld::Checkpoint {
+            progress,
+            played_ticks: 0,
+        });
+        assert!(field_checkpoint(&mut world).is_err());
+        let party = serde_json::to_value(party).unwrap();
         let mut native = json!({"persistent_party":party,"checkpoint":null,"menu":null});
-        assert_eq!(cooking_state(&native, &source).unwrap()["passed"], true);
+        assert_eq!(
+            cooking_state(&native, &source, &library).unwrap()["passed"],
+            true
+        );
         native["persistent_party"]["members"][0]["hp"] = json!(99);
-        assert_eq!(cooking_state(&native, &source).unwrap()["passed"], false);
+        assert_eq!(
+            cooking_state(&native, &source, &library).unwrap()["passed"],
+            false
+        );
         native["persistent_party"] = party.clone();
         native["menu"] = json!({"party":party});
-        native["menu"]["party"]["items"] = json!({"1":1});
-        assert_eq!(cooking_state(&native, &source).unwrap()["passed"], false);
+        native["menu"]["party"]["items"] = json!({test_source::item(1).as_str():1});
+        assert_eq!(
+            cooking_state(&native, &source, &library).unwrap()["passed"],
+            false
+        );
         native["menu"] = Value::Null;
         native["checkpoint"] = json!({"progress":{"party":party}});
         native["persistent_party"] = Value::Null;
-        assert!(cooking_state(&native, &source).is_err());
+        assert!(cooking_state(&native, &source, &library).is_err());
         native.as_object_mut().unwrap().remove("persistent_party");
-        assert_eq!(cooking_state(&native, &source).unwrap()["passed"], true);
+        assert_eq!(
+            cooking_state(&native, &source, &library).unwrap()["passed"],
+            true
+        );
     }
 
     #[test]
@@ -2601,25 +3064,41 @@ mod tests {
         }))
         .unwrap();
         verify_frame_observations(&frame, &source).unwrap();
+        let (_root,library) = test_source::library_with(|root| {
+            test_source::write(root,"items/test-011/item.jsonc",&json!({"category":"article","text":{"name":"Item 11","description":""}}))?;
+            test_source::write(root,"bindings/items.jsonc",&(1..=7).chain([11]).map(|id|(id.to_string(),test_source::item(id))).collect::<BTreeMap<_,_>>())?;
+            test_source::write(root,"shops/test/shop.jsonc",&json!({"name":"Shop","stock":{
+                "one":{"item":test_source::item(1),"order":0},"three":{"item":test_source::item(3),"order":1},"eleven":{"item":test_source::item(11),"order":2}}}))?;
+            test_source::write(root,"bindings/shops.jsonc",&json!({"1":"shops/test"}))
+        }).unwrap();
         let native = json!({"presentation_counter":37784,"menu":null,"shop":{
-            "id":1,"choice":"sell","focus":"items","row":0,"first":0,"category":0,
-            "rows":[{"id":1,"quantity":0},{"id":3,"quantity":0},{"id":11,"quantity":0}],
+            "id":"shops/test","choice":"sell","focus":"items","row":0,"first":0,"category":0,
+            "rows":[{"id":test_source::item(1),"quantity":0},{"id":test_source::item(3),"quantity":0},{"id":test_source::item(11),"quantity":0}],
             "total":0,"fade":0,"scroll":0,"description_previous":"None","description_opacity":15,
-            "gald":450,"spent_gald":100,"visited":[1],"items":{"1":3}
+            "gald":450,"spent_gald":100,"visited":["shops/test"],"items":{test_source::item(1).as_str():3}
         }});
-        assert_eq!(shop_state(&native, &source).unwrap()["passed"], true);
+        assert_eq!(
+            shop_state(&native, &source, &library).unwrap()["passed"],
+            true
+        );
         for (key, value) in [
             ("gald", json!(400)),
             ("spent_gald", json!(0)),
-            ("items", json!({"1":4})),
+            ("items", json!({test_source::item(1).as_str():4})),
         ] {
             let mut wrong = native.clone();
             wrong["shop"][key] = value;
-            assert_eq!(shop_state(&wrong, &source).unwrap()["passed"], false);
+            assert_eq!(
+                shop_state(&wrong, &source, &library).unwrap()["passed"],
+                false
+            );
         }
         let mut wrong = native.clone();
         wrong["shop"]["rows"][0]["quantity"] = json!(1);
-        assert_eq!(shop_state(&wrong, &source).unwrap()["passed"], false);
+        assert_eq!(
+            shop_state(&wrong, &source, &library).unwrap()["passed"],
+            false
+        );
         for key in source.as_object().unwrap().keys() {
             let mut missing = source.clone();
             missing.as_object_mut().unwrap().remove(key);
@@ -2642,9 +3121,15 @@ mod tests {
         equipment["shop"]["choice"] = json!("equip");
         equipment["shop"]["focus"] = json!("root");
         equipment["shop"]["fade"] = json!(255);
-        assert_eq!(shop_state(&equipment, &source).unwrap()["passed"], true);
+        assert_eq!(
+            shop_state(&equipment, &source, &library).unwrap()["passed"],
+            true
+        );
         equipment["menu"] = Value::Null;
-        assert_eq!(shop_state(&equipment, &source).unwrap()["passed"], false);
+        assert_eq!(
+            shop_state(&equipment, &source, &library).unwrap()["passed"],
+            false
+        );
     }
 
     #[test]
@@ -2658,17 +3143,17 @@ mod tests {
             "action_prompt":{"id":1,"opacity":255,"text_opacity":255},
         });
         assert_eq!(
-            field_prompt(Prompt::Action, &native, &source).unwrap()["passed"],
+            field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"],
             true
         );
         native["effect_counter"] = json!(0);
         native["presentation_counter"] = json!(32);
         assert_eq!(
-            field_prompt(Prompt::Action, &native, &source).unwrap()["blink_matches"],
+            field_prompt(Prompt::Action, &native, &source, None).unwrap()["blink_matches"],
             false
         );
         native.as_object_mut().unwrap().remove("effect_counter");
-        assert!(field_prompt(Prompt::Action, &native, &source).is_err());
+        assert!(field_prompt(Prompt::Action, &native, &source, None).is_err());
     }
 
     #[test]
@@ -2683,19 +3168,19 @@ mod tests {
                 "action_prompt":{"id":1,"opacity":255,"text_opacity":255},
             });
             native[modal] = json!({});
-            let result = field_prompt(Prompt::Action, &native, &source).unwrap();
+            let result = field_prompt(Prompt::Action, &native, &source, None).unwrap();
             assert_eq!(result["passed"], true);
             assert!(result["blink_matches"].is_null());
             assert!(result["not_checked_reason"].is_string());
             native[modal] = Value::Null;
             assert_eq!(
-                field_prompt(Prompt::Action, &native, &source).unwrap()["passed"],
+                field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"],
                 false
             );
             native[modal] = json!({});
             native["action_prompt"]["opacity"] = json!(254);
             assert_eq!(
-                field_prompt(Prompt::Action, &native, &source).unwrap()["passed"],
+                field_prompt(Prompt::Action, &native, &source, None).unwrap()["passed"],
                 false
             );
         }
