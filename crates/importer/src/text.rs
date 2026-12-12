@@ -3,21 +3,6 @@ use crate::dol;
 use anyhow::{Context, Result, ensure};
 use resonance_content::menu_data::{MenuSpan, MenuText};
 
-pub(crate) fn pointer(exe: &[u8], address: u32) -> Result<String> {
-    string(exe, dol::u32(dol::slice(exe, address, 4)?, 0)?)
-}
-
-pub(crate) fn table<const N: usize>(exe: &[u8], address: u32) -> Result<[String; N]> {
-    Ok(dol::slice(exe, address, N * 4)?
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|row| string(exe, dol::u32(row, 0)?))
-        .collect::<Result<Vec<_>>>()?
-        .try_into()
-        .unwrap())
-}
-
 pub(crate) fn string(exe: &[u8], address: u32) -> Result<String> {
     ensure!(address != 0, "null required menu text");
     Ok(source(exe, address)?.0)
@@ -65,7 +50,7 @@ pub(crate) fn source(exe: &[u8], address: u32) -> Result<(String, u32)> {
     }
 }
 
-pub(crate) fn decode(source: &str, mut color: u8) -> Result<MenuText> {
+pub fn decode(source: &str, mut color: u8) -> Result<MenuText> {
     let mut lines = vec![Vec::new()];
     let mut start = 0;
     let mut chars = source
