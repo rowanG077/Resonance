@@ -1,268 +1,162 @@
-# Editing this asset library
+# Editing the asset library
 
-This directory contains Resonance's editable game content. Browse a category and
-look for the location or resource name. Use `mappings.json` when you need to look
-up a machine ID or rename a resource, then edit the file for your change.
-Finish editing before starting Resonance. **Restart the application to load edits**;
-re-entering a field does not reload them.
+The current library format is **142**. Its root `content.jsonc` identifies
+`"game":"tales-of-symphonia"` and `"version":142`. Keep the generated base separate
+from your mods: a full cook replaces its output. Older layouts require a fresh
+cook; changing the descriptor number does not convert their files.
 
-## Find the owner
+Use an editor and the filesystem to find, copy and change resources. Entry documents
+are real JSONC files, not resolved views of hidden scalar files. Related media stay
+with their owner; explicit references express intentional sharing. The repository's
+[quick start](editable-content.md) demonstrates one edit and the seven example mods.
 
-Menu sprite entries in `ui/menu.json` use names such as `a_pressed`, `lloyd`,
-`poison_1`, item names and recipe names. Rectangles are `[x, y, width, height]`
-within the shared atlas. Item and recipe names resolve through the existing
-`game/items.json` and `game/cooking.json` mappings. Default party names come from
-`game/characters.json`; optional `sprites.names` entries override only menu text.
-The named palette also supplies matching number colors. A number-color override
-can be one RGBA color or a pair of top/bottom colors.
+## Resource owners
 
-Battle artwork in `ui/battle/battle.json` selects characters, commands, HP/TP
-colors and other roles by name. Image references declare `{"image":"path.ktx2","size":[128,128]}`;
-the size defines layout and atlas coordinates independently of image resolution. Missing optional portraits remain local to portrait
-drawing. Game-over artwork uses a background image with an explicit size and named `load`/`title`
-captions. `ui/story-subtitles.json` is an ordered list of frame cues: a cue without
-`lines` clears the text. Nonempty lines retain explicit pixel positions.
-`ui/controls/gamecube.json` remains the ordered bank of 32 entries with image paths and coordinate sizes;
-its order maps the image selectors used by existing field overlays.
+A resource key is its library-relative directory. For example, `items/apple-gel`
+selects `items/apple-gel/item.jsonc`; its display name can change independently.
+References to typed resources use full keys. References to media or supporting
+documents name real files, including their extension. All paths use `/` from the
+library root. Ordinary nested UTF-8 names need no encoding.
 
-Credits live in `ui/credits/credits.json`. Its `blocks` contain centered text
-(`{"lines":["Heading ","Contributor "]}`), pixel gaps (`{"gap":50}`) or a
-image with a draw size (`{"image":"ui/credits/namco.ktx2","size":[128,128]}`). Text can use
-`"align":"left"`; otherwise each line is centered independently. Optional
-`line_spacing` is the distance between lines within a block. After the last line,
-the cursor advances by `style.line_height`; an image does not advance it and can
-set an optional `offset_x` in pixels.
-Keep trailing spaces when preserving the imported centering. Reorder or add
-ordinary lines to edit the credits; there are no text-control opcodes or image
-indices. Image draw dimensions come from each block's `size`. `scroll` controls the authored height,
-speed divisor in update ticks and stopping margin; `final_hold_ticks` controls
-the pause after the music. The recording stays in shared `audio/music/`.
+Several facets may share a directory without sharing ownership: an arte's rules
+are `arte.jsonc`, its action is `action.jsonc`; a character's defaults are
+`character.jsonc`, its learning contributions are `learning.jsonc`. Replacing one
+facet does not replace the others. A skit called `portraits` is simply
+`skits/portraits/skit.jsonc`; portrait artwork belongs to the separate `portraits/`
+family.
 
-| Content | Where to look | What to edit |
-| --- | --- | --- |
-| Item rules and captions | `game/items.json` | Named items with ID mappings, use rules, stats, eligibility and text. |
-| Characters and starting state | `game/characters.json` | Names, starting stats/equipment, growth and experience thresholds. |
-| Titles and awards | `game/titles.json` | Named title captions, growth bonuses, costumes and ordered award rules. |
-| Fields | `fields/mappings.json` | The named field's `field.json` contains audio choices and points to dialogue, scenery, collision, actors and scenario files. |
-| Dialogue | The field's `messages` reference | Text and message controls. Message IDs are positions in the JSON array; preserve its order. |
-| Field settings | `fields/settings.json` | Shared field effects, shadows, face cycles, particles and save-point notices; scenes contain local overrides. |
-| Shared models | `meshes/mappings.json` | Named characters, costumes and props: `model.json`, meshes, textures and default motions. Shared edits affect every consumer. |
-| Script joint names | `meshes/joint-mappings.json` | Original symbolic joint identifiers mapped to readable GLB node names, shared by field and battle scenes. |
-| Shared animations | `animations/mappings.json` | Named GLBs, explicit shared paths and aliases. Joint/actor bindings live once in `animations/bindings.json`. |
-| Standalone script models | `meshes/standalone/mappings.json` | Original standalone IDs select named models without confusing the same numbers with party or field-local models. |
-| Shared camera tracks | `cameras/mappings.json` | Editable GLB position, rotation and target tracks, selected by their original resource IDs. Rotation preserves authored camera roll. |
-| Texture banks | `textures/mappings.json` and `textures/banks.json` | Named ordered image banks with sampler settings; their KTX2 files remain with the artwork's owner. |
-| Music | `audio/music/mappings.json` | Direct named FLAC files with embedded loop points, shared by fields, battles and the world. |
-| Audio mix | `audio/mix.json` | Shared dialogue volume curve, music reverb choices and default field/menu and battle acoustics. |
-| Speech | `audio/speech/` | Battle voices are grouped by speaker and purpose; events by descriptive scene and speaker; skits by displayed title and speaker. Stream IDs use `audio/speech/mappings.json`; cue IDs use `audio/mappings.json`. |
-| Effects | `audio/effects/` | `audio/mappings.json` selects FLAC files or compact recipes. Character voices live under speech even when they use a recipe. |
-| Movies | `movies/mappings.json` | Named H4M files such as `mana-cannon-firing.h4m` and `worlds-reunited.h4m`, or replacement MKVs. |
-| Battles | `battle/` | Named arenas, enemies, party costumes, scenes and shared combat rules. Equipment is under `meshes/equipment/`. |
-| Battle formations | `battle/formations.json` | Named enemy groups, spawn positions, encounter settings and weighted pools. Its `mappings` connects request IDs to named groups. |
-| World | `world/world.json` | Inline audio choices and references to movement, collision, encounters, landmarks and continent terrain. |
-| Skits | `skits/mappings.json` | Scenario and messages; availability is in `skits/catalogue.json`, and named portraits/tracks are in `skits/portraits.json`. |
-| Screens | `ui/` | Title, boot, dialogue, battle, menus, credits and game-over definitions. |
-| Fonts | `fonts/dialogue.json` and `fonts/battle.json` | Shared glyph definitions and spacing, with the matching KTX2 atlas beside each document. |
-| Authored scripts | `scripts/` | Ordinary `.sym` source, compiled automatically when preparing the content. |
+| Content | Entry or supporting document |
+| --- | --- |
+| Items; equipment captions | `items/<name>/item.jsonc`; `equipment-descriptions/<name>/description.jsonc` |
+| Characters; learning; shared growth | `characters/<name>/{character,learning}.jsonc`; `growth-profiles/<name>/growth.jsonc` |
+| Titles; costumes; EX skills | `titles/<owner>/<name>/title.jsonc`; `costumes/<owner>/<name>/costume.jsonc`; `ex-skills/<name>/skill.jsonc` |
+| Party creation and experience | `game/party.jsonc` |
+| Cooking recipes and ingredient groups | `cooking/recipes/<name>/recipe.jsonc`; `cooking/groups/<name>/group.jsonc` |
+| Cooking, foraging and EX configuration | `game/{cooking,foraging,ex-skills}.jsonc` |
+| Shops; crafting recipes and vendors | `shops/<name>/shop.jsonc`; `crafting/{recipes,vendors}/<name>/{recipe,vendor}.jsonc` |
+| Arte rules; actions; authored effects/projectiles | `battle/artes/<name>/{arte,action}.jsonc`; `battle/effects/<name>/effect.jsonc`; `battle/projectiles/<name>/projectile.jsonc` |
+| Battle profiles; shared party rules | `battle/profiles/<name>/profile.jsonc`; `battle/party/rules.jsonc` |
+| Party artwork; equipment | `battle/party/<character>/<costume>/party.jsonc`; `meshes/equipment/<name>/equipment.jsonc` |
+| Enemy rules; native effect banks/action recipes | `battle/enemies/<name>/enemy.jsonc`; `battle/enemies/<name>/effects/effects.jsonc`; `battle/native-enemy-actions/<name>/actions.jsonc` |
+| Formations; weighted encounter pools; arenas | `battle/formations/<name>/formation.jsonc`; `battle/encounter-pools/<name>/pool.jsonc`; `battle/arenas/<name>/arena.jsonc` |
+| Stored scenes; battle events | `battle/scenes/<name>/scene.jsonc`; `battle/events/<name>/event.jsonc` |
+| Shared combat settings | `battle/{unison,defense-system,recoil,projectiles,trails}.jsonc`; `battle/victory/groups.jsonc` |
+| Fields and their supporting files | `fields/<name>/field.jsonc`, with referenced `scene.jsonc`, `actors.jsonc`, `messages.jsonc`, `scenario.sym` and collision GLB |
+| Shared field models; previews | `models/field/<name>/model.jsonc`; `models/previews/<name>/model.jsonc` |
+| Shared field configuration | `fields/settings.jsonc` |
+| Skits; portrait artwork | `skits/<name>/skit.jsonc`; `portraits/<character>/<pose>/portrait.jsonc` |
+| Music; effects and spoken sources | `audio/music/<name>/music.jsonc`; `audio/sounds/<name>/sound.jsonc` |
+| Shared audio settings; menu cue selection | `audio/mix.jsonc`, `audio/synthesis.jsonc`, `audio/menu.jsonc` |
+| Movies; fonts | `movies/<name>/movie.jsonc`; `fonts/<name>/font.jsonc` |
+| World root; continents; terrain | `world/world.jsonc`; `world/<continent>/continent.jsonc`; referenced `terrain.jsonc` and optional `alternate.jsonc` |
+| Locations; models; cinematics | `world/locations/<name>/location.jsonc`; `world/models/<name>/model.jsonc`; `world/cinematics/<name>/cinematic.jsonc` |
+| World movement and encounters | `world/{movement,encounters}.jsonc` |
+| Monster/figurine entries | `monsters/<name>/monster.jsonc`; `figurines/<name>/figurine.jsonc` |
+| Screens and UI | `ui/menu.jsonc`, `ui/dialogue.jsonc`, `ui/title/title.jsonc`, `ui/boot/sequence.jsonc`, `ui/battle/battle.jsonc`, `ui/credits/credits.jsonc`, `ui/game-over/game-over.jsonc` |
+| Menu labels and configuration | `game/options.jsonc`, `game/strategy.jsonc`, `game/menu/*.jsonc` |
+| Authored modules and standard definitions | `scripts/**/*.sym` |
+| Original request adapters | `bindings/*.jsonc` |
 
-Fresh imports pack palette-colored battle HUD artwork into `ui/battle/hud.ktx2`.
-Each role's `offset` adds `[x, y]` to its original texture coordinates in pixels.
-Mods that replace an older per-role texture must also point the role at that file.
-For example, a mod that supplies `ui/battle/target/frame.ktx2` can add
-`ui/battle/battle/targets/frame.json` with the following contents. Omitting
-`offset` uses the original coordinates on the full sheet.
+The table shows conventional owners; follow the references in your selected entry
+for its actual media. Known names describe established roles. Labels such as
+`unidentified`, `motion-N` and `cue-NNNN` preserve uncertainty rather than inventing
+an identity. Independently owned files remain independent even when their initial
+bytes happen to match. To separate an explicitly shared use, copy the media and
+change that consumer's reference.
 
-```json
-{"image":"ui/battle/target/frame.ktx2","size":[512,512]}
-```
+## Mod layers and typed patches
 
-Additional original variants live under `meshes/originals/`. The party catalogue
-uses character IDs for the original battle bodies. Rutee, symbols and other
-models without known script IDs have direct named model paths. These are ordinary
-model documents with GLB meshes and motions. Seven unassigned motions live in
-`animations/unidentified/`; a `SceneClip.motion` can reference them directly.
+A mod is a regular directory or ZIP containing library-relative files, without a
+`content.jsonc`. Directory mods are convenient while editing. ZIP paths name the
+same root files directly. Symbolic links and nonregular content are rejected;
+use copied files/directories. Hidden editor state is ignored.
 
-`battle/scripts/mappings.json` preserves original event program IDs 2–9. IDs 5–9
-share one program. Playable battle event definitions remain under
-`battle/events/`; a preserved program alone does not supply its actors or rules.
-`battle/scripts/common.ssb` retains the separate common program.
-
-Four arrangements without known music IDs are ordinary looping FLAC files under
-`audio/music/unmapped/`. They use the native instrument bank with dry output;
-their original reverb selection is unknown. To use one, reference its FLAC from a
-music mapping. Complete alternate font grids are in `fonts/styles/`, described
-once by `fonts/styles.json`; `fonts/mappings.json` preserves native style indices.
-The extra grids retain the original cell order without assuming an unknown
-Kanji-to-Unicode mapping.
-
-The named `disc-change` and `credits-backgrounds` banks in `textures/banks.json`
-retain the remaining artwork under `ui/disc-change/` and `ui/credits/`. Materials
-with `mipmapped: true` use the levels already present in their KTX texture.
-Ordinary materials sample the base level. Editing a camera's rotation controls
-its view; its separate target track remains available to script operations.
-
-Original H4M files keep all their soundtracks in source order. Playback selects
-the first audio track in either format.
-
-
-Mapping targets are relative to the directory containing that mapping. For
-example, `"1": "iselia-1"` in `fields/mappings.json` would select
-`fields/iselia-1/field.json`; use the actual names and IDs in this library.
-References inside resource documents are relative to the library root. IDs in
-different banks or categories have separate meanings.
-
-Some mappings need an explicit value beyond a filename: a silent speech entry
-owns its playback clock, a model alias can retain its own name, and a dynamic
-resource can bind several media roles. A `null` equipment target means no visual
-attachment. These are category values, not an extra manifest or discovery layer.
-
-Replacing an existing file needs no mapping change. A rename requires updating
-its mapping and direct references. Files owned by distinct resources remain
-independently editable even when their initial bytes match. Deliberately shared
-files have ordinary references from their consumers.
-
-Battle speech uses speaker and purpose names, such as
-`audio/speech/battle/colette/angel-feathers.flac` and
-`audio/speech/battle/raine/first-aid.flac`. A chant reused by several spells has a
-single shared recording such as `casting-chant-01.flac`. Recipes
-beside the recordings describe the cases that require programmed playback.
-
-`audio/mix.json` owns the common audio settings once. `voice_gains` maps dialogue
-volume levels 0–127 to gain. `reverbs` defines named presets, each with these
-parameters:
-
-```json
-"field": {
-  "coloration": 0.8,
-  "mix": 0.7,
-  "decay_seconds": 3.6,
-  "damping": 0.6,
-  "predelay_seconds": 0.08
-}
-```
-
-`coloration`, `mix` and `damping` range from 0 to 1. `decay_seconds` ranges from
-0.01 to 10 seconds; `predelay_seconds` ranges from 0 to 0.1 seconds. `mix` controls
-the wet/dry balance. The two effect buses have explicit names:
-`"field_reverbs":{"auxiliary_a":"field","auxiliary_b":"effects"}` supplies
-the defaults for fields, the world and menus; `battle_reverbs` supplies the
-battle defaults. Editing a shared preset changes every reference to it in this
-file. To separate one use, copy the preset under a new name and change that use.
-
-`music_reverbs` groups music IDs by the preset applied to auxiliary A when a song
-starts. For example, `"battle":[85,86]` selects that preset for those IDs.
-`"keep_current":[0,111]` leaves the bus as it is; it does not disable reverb.
-Every ID through the last selection must occur once, including keep-current
-choices. These settings affect live effects. Each music track already includes
-its recorded reverb. Named presets live only in this file, with no extra catalogue.
-
-The Music volume setting uses the first 128 entries of `mix.volume` in
-`audio/synthesis.json`, the same volume curve as the effect mixer. It applies
-to recorded FLAC playback in fields, battles and the title screen. Script fades
-multiply that gain separately; setting Music to zero mutes it.
-
-A place's audio definition, the battle audio definition, a programmed cue or
-`audio/menu.json` can declare `reverbs` to override its default pair. Each of
-`auxiliary_a` and `auxiliary_b` then contains the five named parameters directly.
-Leave `reverbs` absent to follow the shared context.
-
-Audio selections live inside each field's `field.json` and `world/world.json`:
-
-```json
-"audio": {
-  "music": [7, 77, 78],
-  "effects": [1, 2, 3],
-  "speech": [{"ids": [917923, 917924], "sample_rate": 32028}]
-}
-```
-
-The IDs resolve through `audio/music/mappings.json`, `audio/mappings.json` and
-`audio/speech/mappings.json`, respectively. Empty choices can be omitted.
-A speech group's optional `sample_rate` fixes its playback clock; without it,
-the current FLAC supplies the rate. Each selected voice belongs to one group.
-These groups describe playback choices and can span any scene or speaker.
-An explicit rate intentionally changes the recording's speed and duration: the
-duration is its frame count divided by that rate. The imported field dialogue
-uses 32,028 Hz for 32,000 Hz recordings. World cinematic dialogue uses the FLAC
-rate. These are caller choices, so replacing a FLAC does not silently remove an
-explicit clock. Omit `sample_rate` to follow a replacement FLAC's own rate. Silent
-lines use the same rule with their stored frame count and rate.
-`battle/audio.json` lists only exceptional `speech_rates`; other battle speech
-uses its FLAC rate. Battle stream request IDs have direct entries in the speech
-mappings, alongside scenario voice IDs. Several IDs may point to the same file;
-editing that file changes their shared recording, while remapping one ID changes
-only that request. No archive numbers or ID reconstruction rules are needed.
-
-## Resolved views and source owners
-
-Catalogue paths in this guide (for example `game/items.json`)
-are resolved document views. The importer publishes independently editable owners
-under the corresponding directory, and the game assembles/caches them at startup.
-Use `resonance-import resolve --assets PATH --document game/items.json` to inspect
-a view. Do not copy a resolved catalogue to make an ordinary mod. Rules, text,
-registrations, image roles and other independent entries have their own sources;
-a mod supplies only the owners it changes. Restart to see source edits.
-See the [granular ownership guide](https://github.com/rowanG077/Resonance/blob/main/docs/editable-content.md#granular-asset-owners)
-for the file format, additive registrations, ordering and removals.
-
-## Keep a mod separate
-
-Copy only the files you want to change into another directory, preserving their
-paths relative to this library. For example, a dialogue mod needs only
-`mods/my-dialogue/fields/<actual-field-name>/messages/42.json` to change message ID 42.
+Pass explicit mods in order:
 
 ```sh
-resonance --assets /path/to/this-library --mod /path/to/mods/my-dialogue
+resonance --assets /path/to/library --mod /path/to/translation --mod /path/to/balance
 ```
 
-A library or mod contains only regular files and directories. Symbolic links are
-an error anywhere inside one, because not every supported platform has them; copy
-the file or directory instead. Entries whose name starts with a dot, such as a
-mod's `.git`, are ignored. A JSON file inside a document's source directory that
-is not one of its owners (for example a misspelled name) is an error.
+Automatic mods come from `local/mods`, or `--mods-directory PATH`. Their names
+must be `NNNNNN-name` or `NNNNNN-name.zip`: exactly six priority digits, a hyphen
+and a nonempty name. They sort by full name; explicit `--mod` layers follow in
+command-line order. `--no-default-mods` disables automatic discovery.
 
-Repeat `--mod` to enable more mods. Later mods win for the same file. An ID
-mapping such as `fields/mappings.json` has one owner per ID, so a mod rebinds
-ID 332 with `fields/mappings/332.json` and inherits the rest. Remove the corresponding `--mod` argument to disable a mod. Mods require
-no registration manifest and must not contain `content.json`.
+For each layer, Resonance applies full documents/media, then adjacent document
+patches, then its optional root `overlay.sym`. A full document intentionally
+replaces that document; media use the last selected file. Distinct resource
+entries coexist. A patch transforms the inherited value and preserves fields it
+does not change. A layer cannot supply both a full document and its patch.
 
-The cooked library has no hash-based names, checksums or fingerprint files.
-It also contains no copy of the original archive tree. Native headers, skeleton
-dumps and decoding reports belong to the importer's external diagnostics.
-Dynamic IDs resolve through the model, animation and texture category mappings.
-References use ordinary paths. Editing a file needs no byte-count update, source
-index or dependency inventory. Resonance follows the current references, checks
-their structure and builds its own prepared data. Keep the base library and your
-mod sources so a future fresh cook does not replace your work.
+For example, `items/apple-gel/item.patch.sym` contains:
 
-## Example: change Iselia dialogue
+```rust
+script assets;
+use assets::Item;
 
-The original village field is `fields/iselia-0332/`; its machine ID is `332`.
-Other Iselia rooms have their own named directories. Inspect that field's resolved
-`field.json` to find the resource for your change:
+pub fn patch(original: Item) -> Item {
+    let mut item = original;
+    item.price = 200;
+    return item;
+}
+```
 
-| Property | Follow it to edit |
-| --- | --- |
-| `messages` | Dialogue text and message controls. |
-| `scene` | Scenery, materials, camera tracks and visual effects. |
-| `collision` | Ground and character-lighting meshes in an optional GLB. |
-| `actors` | Named models, shared rosters, named animation banks, local actors and field-local animation bindings. |
-| `audio` | The field's choices from the shared music and effect libraries. |
-| `script` | Scenario instructions, using the assembly workflow below. |
+Patch types and nested constructors are generated from the real Rust/Serde
+metadata definitions. Use `assets::Learning`, `assets::BattleProfile`,
+`assets::Messages` or the other registered document type for that target. Values
+have copy semantics; changing a copy cannot mutate earlier layers. Collection
+operations return new values and must be assigned.
 
-To make a dialogue mod:
+A root `overlay.sym` uses `patch(original: Library) -> Library`. It can coordinate
+resources and references, including additions or removals through typed maps.
+For example, the shipped Momentum Ring overlay changes its item's icon using a
+base item and inserts a `Shop::Stock` contribution into `library.shops`. Root maps
+such as `items`, `characters`, `actions` and `learning` contain typed values;
+binary media remain ordinary files outside script execution.
 
-1. Copy only the message you want, for example
-   `fields/iselia-0332/messages/42.json`, to the same path inside your mod.
-2. Edit its text while retaining any substitutions and playback controls you
-   want. The filename is the scenario's message ID; other messages are inherited.
-3. Start Resonance with `--assets /path/to/this-library --mod /path/to/my-dialogue`
-   and visit the corresponding conversation. After another edit, quit and restart
-   the application. Remove `--mod` and restart to restore the original dialogue.
+Removing a resource also requires updating consumers that still reference it.
+Final cross-resource validation happens after all enabled layers, so independent
+additions can refer to one another. No automatic conflict repair runs. Ordered
+contributions carry `order` and sort by `(order, key)`; timelines, repeated
+weighted choices, ingredients and other meaningful lists retain their sequence.
 
-This replacement needs only the one messages file. The field definition, mapping
-and shared character files are inherited from the base library. For a library
-whose paths have been renamed, follow its current `field.json` references instead.
+Static files accept JSON comments and trailing commas. Duplicate object keys,
+unknown typed fields, invalid keys and required missing references are errors.
+Some optional captions are intentionally retained as text values and diagnosed
+when their consumer prepares them; normal mode can omit a broken optional caption
+or artwork, while strict diagnostics rejects that failure. Do not infer that a
+successful library open verifies every optional image, caption or native controller.
+
+Patches execute synchronously during library admission, with no gameplay host,
+suspension or filesystem writes. They compile with their inherited document or
+Library schema. `resonance-script check` cannot check an asset patch by itself;
+its `--assets` supplies standard gameplay modules, not an inherited patch target.
+The [example mods](../mods/README.md) show complete supported patches and overlays.
+
+## Native bindings and saved identity
+
+`bindings/items.jsonc`, for example, maps original decimal selectors directly to
+full item keys. Bindings adapt original script/native requests; they do not
+register ordinary resources. Adding an item, arte, shop, formation or location
+needs a keyed entry and actual references/acquisition, not an unused number.
+
+Namespaces remain explicit. Cue and stream voice numbers have distinct binding
+tables although both select the Sound family. Title, costume and party-model
+bindings include their owning character. Field-local model selectors can override
+shared routes. Fixed attachment slots, expression channels, native program indices
+and script memory offsets remain scalar values where those are the real semantics.
+Do not treat a prepared catalogue position as an original number.
+
+Saves store stable resource keys for owned and active content. Reordering files
+cannot redirect a saved item or location. Required missing content fails by key;
+installing a replacement mod does not allocate a substitute. New-game defaults
+apply only at creation. Installing a learning contribution does not grant an arte
+merely because a loaded party already exceeds its required level.
+
+Saves have their own explicit version. Current-format asset edits do not require
+a content fingerprint or whole-library compatibility scan. Unsupported save
+versions require a new game; changing a version number is not migration. Preview,
+load and resave use the current admitted keys and gameplay validation.
 
 ## Dialogue text and controls
 
