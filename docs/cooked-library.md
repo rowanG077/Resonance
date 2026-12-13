@@ -879,323 +879,117 @@ arms. The native controller still owns its lifecycle. `battle/recoil.jsonc` reta
 explicit recoil selectors and named character recovery bonuses. Changing labels
 or array order must not redirect native requests.
 
-## Shared field settings
+## Fields, settings and atmosphere
 
-`fields/settings.json` owns common field effects, sprite colors, mouth and blink
-cycles, contact shadows, the toon-lighting ramp, fluttering particles and save-point
-messages. A field's `scene.json` selects it with `"settings": "fields/settings.json"`.
-Edit this shared document once to change all fields that use the setting.
+Start at `fields/<name>/field.jsonc`. It selects `script`, scene, actors, optional
+messages/collision, audio choices, movie keys and optional battle music. For
+example, `fields/iselia-0332/field.jsonc` is the original village field. Its adjacent
+files are independently editable supporting documents; follow their full paths.
 
-`effects.sprites` uses named drawing roles, such as `smoke`, `station-halo`,
-`electric-spark` and `lightning-bolt`. Edit each role's texture, UV rectangle and
-playback settings directly. These role names are fixed; no numeric sprite lookup
-or separate recipe files are needed.
+`fields/settings.jsonc` owns shared sprites, colors, mouth/blink cycles, contact
+shadow, toon ramp, fluttering particles, save-point notices and atmosphere defaults.
+A scene explicitly selects it and may override complete settings locally. Omitted
+values inherit where that schema defines inheritance; `{}` can deliberately
+disable a particle set. Shared defaults alone do not enable an atmosphere component.
 
-`blink` and `effects.mouth_cycle` use timed atlas frames, for example:
+Blink and mouth cycles use ordered `{frame,ticks}` entries, repeating after the
+last. Existing battle events use the shared blink sequence unless locally
+overridden. Save-point tutorial/unlock/no_gem strings accept named color controls
+and `\n`/`\f`; they do not evaluate scenario expressions.
 
-```json
-"blink": [
-  {"frame": 0, "ticks": 4},
-  {"frame": 1, "ticks": 4},
-  {"frame": 2, "ticks": 4},
-  {"frame": 0, "ticks": 121}
-]
-```
+Scene environment enables snow, drifting, fire, wind, heat_haze and lights by
+listing them. Local properties replace whole shared properties. Conditions include
+setting_nonzero, actor_exists, rendering_enabled or explicit always. Render inputs
+0–7 are live scalar settings; `{setting:7,offset:1}` reads and offsets one. The
+symbol scenery identifies the primary scenery actor.
 
-Timing uses 60 ticks per second and repeats after the last entry. Battle events
-inherit this same blink sequence; an event's inline `blink` array overrides it.
-Event and actor documents use the library version in `content.json`.
-
-A scene can override `blink`, `contact_shadow`, `toon_ramp`, `particles` or
-`save_point` directly. Omission uses the shared value; an override replaces that
-complete setting. An explicit `"particles": {}` disables those particles in that
-field. A particle recipe may override its `palette`; omission uses the shared
-`effects.palette`, so changing that palette updates sprites and fluttering particles together.
-Empty `movies` lists are omitted. Door interaction settings live on their model hinges.
-
-Save-point text uses ordinary strings with named color controls, for example:
-
-```json
-"no_gem": [
-  "You do not have a ", {"color":"cyan"}, "Memory Gem",
-  {"color":"white"}, "."
-]
-```
-
-The shared `save_point` object contains `tutorial`, `unlock` and `no_gem`.
-Available colors are white, blue, red, purple, green, cyan and yellow. Line and page
-breaks remain `\n` and `\f`. Fields with a save-point model use these shared
-messages automatically; a scene's `save_point` object provides a local replacement.
-These literal notices do not interpret script expressions.
-
-`effects/field/textures/field-effects.ktx2` is the common atlas used by contact
-shadows, station effects and fluttering particles. Their UV settings select the
-appropriate regions. There are no per-field copies of that atlas and no separate
-version tag inside the settings document. Asset-library versioning remains in
-`content.json`.
-Other shared atlases have descriptive names: `particles.ktx2`,
-`sparks-and-rays.ktx2` and `lightning-and-flames.ktx2`. Field atmosphere also shares
-`particles.ktx2`, `dust.ktx2` and `heat-haze.ktx2`; local artwork can use its own path.
-
-## Skit availability and names
-
-`skits/mappings.json` connects game IDs to named skit folders. Most names follow
-the displayed title. Untitled overworld conversations use descriptive names such
-as `colette-making-friends` and `preseas-flying-charms`; these names do not add an
-on-screen title. Identical dialogue-free stubs share `empty` or `empty-padded`,
-and the two identical Lloyd portrait demos share `lloyd-portrait-demo`. The two
-empty owners preserve their distinct existing binary files, including padding.
-Every ID remains independently addressable. To customize one shared ID, copy its
-folder and change that ID's mapping in the mod.
-
-`skits/catalogue.json` describes prompts, replay order and resource options. A
-prompt can look like this:
-
-```json
-{
-  "id": 1,
-  "title": "What's the Temple Like?",
-  "trigger": "entry",
-  "story": [1000, 101000],
-  "party": ["lloyd", "colette", "genis"],
-  "location": "sylvarant"
-}
-```
-
-`entry` checks when entering a field; `exploration` checks every twenty seconds
-of free exploration. The trigger is independent of the ID. If several entries
-qualify, the last one in the list wins. `preview_order` is a separate ordered list
-for replay. Party requirements mean every listed character must be in the active
-formation, not merely recruited. An omitted party list imposes no restriction.
-Character references inside conditions use those same names, for example
-`{"member":"sheena"}` or `{"range":{"value":{"affinity_rank":"raine"},"max":1}}`.
-Affinity rank compares companions, including those outside the formation; Lloyd
-is excluded and ties favor the existing character order.
-
-Omitting `story`, `location` or `condition` removes that restriction. Story ranges
-are inclusive. Locations can be `any_field`, `overworld`, `sylvarant`,
-`tethe_alla`, or a named selector such as `{"field":"iselia-0331"}`. Names resolve
-through `fields/mappings.json`. An inclusive field range is written as
-`{"fields":{"from":"palmacosta-0054","through":"palmacosta-0055"}}`.
-The range follows game field IDs between those endpoints, not alphabetical order.
-An absent boundary resource can be written as `{"id":94}`; keeping this boundary
-preserves its condition even though no installed field has that ID.
-
-Conditions can read the known saved values `"story_progress"` and `"world_side"`
-(zero for Sylvarant, one for Tethe'alla). For example,
-`{"range":{"value":"story_progress","min":1000,"max":101000}}`.
-The other sixteen state-word indices remain explicit `{"global_word":3}` selectors:
-the available evidence does not establish reliable semantic names for them.
-An absent resource title displays no title unless the prompt supplies one. Skip
-permissions remain independent per ID, including IDs sharing a folder.
-
-Thirteen unbound speech groups contain only silence clocks. Their labels use
-`skits/unassigned/silence-0068-001`. They have no skit title, speaker or FLAC file.
-The 31 unreferenced event clocks similarly use `events/unassigned/silence-001`.
-These remain addressable by their existing IDs. Event names use attributable
-speakers or explicit descriptive roles, such as `virginia-diary-keeper`; the four
-`virginia-diary` entries describe their content without claiming a voice identity.
-The bounded speech review leaves 257 recordings explicitly `unidentified`: no
-unambiguous speaker is established by their dialogue and actor evidence.
-
-## Skit portraits
-
-`skits/portraits.json` owns portrait images and their eye, mouth and extra-overlay
-tracks. `skits/catalogue.json` owns availability, preview order, resource options
-and speech selection. The only library version is in `content.json`.
-
-Portrait artwork is grouped by character, for example
-`skits/portraits/lloyd/neutral.ktx2`, `neutral-eyes-1.ktx2` and
-`neutral-mouth-1.ktx2`. Pose names describe the reviewed artwork; Colette's
-`plain-collar-*` variants distinguish their visible clothing without assigning
-a story state. Each named entry in `images` lists its base image first, then its
-patch images in order. `mappings` connects machine image IDs to those names.
-Each image entry declares `{"image":"path.ktx2","size":[128,192]}`.
-The size defines tile coordinates and the canvas layout; KTX2 carries physical
-pixels. Replacing the artwork at higher resolution preserves the layout.
-Keep coordinate sizes and patch positions on the eight-pixel grid.
-Portrait tiles are combined on the GPU without decoding, so every image of one
-portrait must share one texture format (BC7 as cooked) and the same whole-number
-resolution scale: replace a portrait's base image and its patches together.
-
-The `animations` object contains named, shared drawing recipes. Each recipe's
-`ids` list states exactly which selectors use it. A recipe name is representative
-artwork, not a restriction on which character may use it: images and animation
-selectors are independent. Rename a recipe freely; its selector list preserves
-its meaning. To customize one selector, move that ID into a copied recipe.
-The `still` definition contains selectors with no automatic drawing tracks.
-
-```json
-"lloyd/neutral": {
-  "ids": [0],
-  "eyes": {
-    "repeat": true,
-    "frames": [
-      {"duration_ticks":181,"image":1,"position":[64,128]},
-      {"duration_ticks":9,"image":2,"position":[64,128]}
-    ]
-  },
-  "mouth": {
-    "repeat": true,
-    "frames": [
-      {"duration_ticks":9,"image":3,"position":[88,176]},
-      {"duration_ticks":9,"image":4,"position":[88,176]}
-    ]
-  }
-}
-```
-
-Use `eyes`, `mouth` and `extra` only when a track exists. Each contains 1–255 `frames`
-and an optional `repeat` boolean, which defaults to false. `duration_ticks` is
-an actual frame duration at 60 ticks per second (1–32767). Without repetition,
-the last frame holds. Original eye/mouth phase offsets, talking state and explicit
-expression controls still apply; the mouth returns to its resting frame when
-not talking.
-
-`image` selects a slot in that portrait's image list. Omit it to leave the current
-canvas unchanged for a frame. `image:0` copies from the current canvas, which may
-already contain earlier patches. `position` is a pixel offset and defaults to
-`[0,0]`. Patch results persist; extra overlays draw first, then eyes, then mouth.
-The image files remain editable KTX2. These compact recipes describe controlled
-patch drawing; scenario programs remain `.ssb` and are outside this review.
-
-## Field atmosphere and rendering inputs
-
-`fields/settings.json` holds shared `environment` properties for `snow`,
-`drifting`, `fire`, `wind`, `heat_haze` and `lights`. A scene enables only the
-components it lists. For example, all four Flanoir scenes use:
-
-```json
-"environment": {"particles": [{"kind":"snow"}]}
-```
-
-Change the shared snow properties to edit all four fields. Add `"size":18` beside
-`"kind":"snow"` to change just that emitter. Each local property replaces the
-whole shared property; nested objects and arrays are not recursively merged.
-`"wind":{}` and `"heat_haze":{}` enable their shared recipes. Omitting a component
-disables it, even when shared defaults exist. There is no preset catalogue or
-additional file to follow.
-
-Conditions use `when`. Omit it for unconditional effects, or use
-`{"setting_nonzero":7}`, `{"actor_exists":{"setting":7}}`, or
-`"rendering_enabled"`. An explicit `"always"` overrides a shared condition.
-Settings 0–7 are existing live field-rendering inputs. Fixed rendering values
-are plain integers; `{"setting":7}` reads a live value, and
-`{"setting":7,"offset":1}` adds an integer offset. `"scenery"` names the primary
-scenery actor. These forms also apply to texture animation bindings.
-
-Particle coordinates retain field Z-up space. Distances use field world units;
-updates run at 60 ticks per second. Sizes are full billboard dimensions.
-
-| Effect | Editable properties |
+| Component | Editing semantics |
 | --- | --- |
-| `drifting` | `interval_ticks`, actual `lifetime_ticks`, `spawn_position`, `spawn_step`, `spawn_counts`, `velocity_per_tick`, two-component `size`, `color` and `sprite`. Each axis independently samples `spawn_position + spawn_step * integer(0..spawn_counts)`. |
-| `snow` | `count`, inclusive integer `horizontal_offsets`, `spawn_height` above the player, inclusive integer `fall_speed_per_tick`, `size`, `color`, `fog_color`, `fog_range` and `sprite`. Existing snow offsets are `[-1023,1024]`. |
-| `fire` | `position`, `size` and `sprite`. This uses the existing fire effect: two layers every four ticks, lasting 61 and 31 ticks. |
-| `wind` | `first`, `step`, `count`. Each axis independently samples `first + step * integer(0..count)`. When its condition becomes false, wind retains its last force. |
-| `heat_haze` | `sprite`, `scroll_per_tick`, `rotation_degrees`, `scale` and `alpha`. |
-| `lights` | `target` (normally `"scenery"`), `ambient`, `color`, `attenuation` and a `lights` list. Each light specifies `actor`, vertical `height` and `intensity`; it follows that actor's current position. Missing actors clear their lights. |
+| Drifting | Interval/lifetime, spawn position+step×sampled count, velocity, billboard size, color and sprite. |
+| Snow | Count, inclusive horizontal/fall-speed ranges, player-relative height, size, color, fog and sprite. |
+| Fire | Position/size/sprite for the existing two-layer fire behavior. |
+| Wind | First+step×independent axis sample; false condition retains the last force. |
+| Heat haze | Sprite, scroll, rotation, scale and alpha. |
+| Lights | Target, ambient/color/attenuation and actor-following lights; a missing actor clears its light. |
 
-Colors and alpha use 0–255 components. Sprite texture paths refer directly to
-KTX2 images, with UV rectangles selecting the desired artwork.
+Field particle positions use the field's Z-up world coordinates. Distances are
+world units; colors/alpha are byte components. Tick fields keep the field simulation
+clock. Use the explicit media references for local artwork instead of copying
+all common atlases.
 
 ## Field and actor collision
 
-A field's optional `collision` path names one `collision.glb`. It contains ordinary
-mesh objects with `role` custom properties: `ground` for movement and `lighting`
-for character-light selection. Actor models use the same optional path with
-`floor` and `solid` roles. Models without collision omit the property entirely.
-Dynamic resources also point directly to floor/solid GLBs; there is no JSON
-geometry wrapper or per-file version.
+A field's optional collision GLB contains ordinary mesh objects with `role`
+custom properties: ground for movement and lighting for character-light selection.
+Actor collision uses floor and solid. No geometry JSON wrapper is involved.
+Export Blender Custom Properties. Names can change, but role and optional integer
+`order` retain semantic/query priority. Newly unordered objects follow existing
+ones. Preserve triangle winding, particularly for solid/overlapping geometry.
 
-Edit these files in a glTF-capable mesh editor. Enable custom-property export
-in Blender. Object names are yours to change; the `role` determines the meaning.
-The optional integer `order` preserves query priority when an editor sorts or
-renames objects. Newly added objects without an order follow the existing ones.
-Geometry uses standard glTF Y-up coordinates; ordinary object transforms are
-applied when reading. Actor geometry remains local to its model. These collision
-GLBs convert coordinates at loading; existing display-model conventions are
-unchanged.
+Collision GLBs use standard glTF Y-up with ordinary object transforms applied;
+actor geometry remains model-local. Ground/floor/solid may set ignore_characters,
+ignore_enemies, ignore_blocks, no_block_support or sliding. Lighting uses `light`
+0–31 instead of collision flags. Remaining unresolved script-visible bits stay
+in integer `attributes`. Empty collision declarations may be omitted.
 
-Ground, floor and solid objects expose these optional boolean properties:
+Scenery doors live on primary-model hinge nodes, with door_action push/pull,
+local door_approach position and signed door_angle_degrees about local Z.
+Parent transforms and scenery placement move the interaction. Preserve its
+resonance_bone selection and export custom properties. Remove all three door
+properties to remove the interaction; no parallel door list needs updating.
 
-| Property | Meaning when true |
-| --- | --- |
-| `ignore_characters` | Player and enemy queries skip this geometry. |
-| `ignore_enemies` | Enemy queries skip this geometry. |
-| `ignore_blocks` | Block collision queries skip this geometry. |
-| `no_block_support` | Pushable blocks cannot use this geometry for support. |
-| `sliding` | The ground applies the existing sliding behavior. |
+## Skit availability and names
 
-Lighting objects use `light` (0–31, default 0) to select the character light.
-The remaining `attributes` integer preserves unresolved script-visible bits;
-it defaults to zero. Use the named properties for the bits they represent.
-Lighting meshes do not accept collision flags. Triangle winding and query order
-matter, especially for solid volumes and overlapping floors. Empty field/model
-collision declarations and unused empty groups are omitted.
+Each `skits/<name>/skit.jsonc` owns title, readable script, optional messages,
+skip permission, notification, order/replay_order and media. No global skit
+catalogue or portrait subdirectory registers it. `bindings/skits.jsonc` only
+preserves original request selectors. Display titles and resource keys are separate.
 
+Notifications select entry/exploration triggers; exploration checks free movement
+periodically. Story ranges are inclusive; required party keys mean active formation,
+not merely recruited. Locations can select a named Field, an explicit field set,
+any field, overworld or one continent. Conditions can combine flags, viewed skits,
+member/item/title ownership and bounded values such as story, level, time or
+affinity rank. An affinity rank declares its cohort explicitly. Conditions use
+stable keys rather than an alphabetical or contiguous native field range.
 
-## Scenery doors
+Ordering uses the entry's stable key with order; replay order is separate.
+Notification eligibility does not override the script's skip/lifecycle constraints.
+An omitted title displays none. Preserve deliberate silent media clocks and the
+selected `media.speed`; media selection/preparation remains explicit.
 
-Door interaction settings are custom properties on the hinge node in the primary
-scenery GLB (`meshes/part-0.glb`). There is no separate door list in `scene.json`.
-In Blender, select the hinge and edit these **Custom Properties**:
+## Skit portraits
 
-```json
-"door_action": "push",
-"door_approach": [-122.5, -55.287, 0],
-"door_angle_degrees": -30
-```
+`portraits/<character>/<pose>/portrait.jsonc` owns artwork, independently of skits.
+The current imported owners use `kind:"states"`, coordinate `size`, an `initial`
+state name and a map from state names to full KTX2 files. Authored creation uses
+the first frame of an observed native creation timeline when available. For
+Presea's neutral portrait this is `states/state-0005.ktx2`, with the eyes and
+mouth in place. The `resting` file retains the original base before tile copies.
+A pure artwork mod replaces those images; it need not change metadata or native
+bindings. The state names preserve structural combinations without claiming that
+a base crop alone expresses a particular emotion.
 
-`door_action` is `push` or `pull`, selecting the character's opening animation.
-`door_angle_degrees` is the signed rotation around the hinge's local Z axis.
-`door_approach` is the character's standing position relative to the hinge, in
-model units. Moving, rotating or scaling the hinge or its parents moves the
-interaction with it; translating the scenery also moves the interaction.
-Facing follows the hinge's scaled axes, rounded down to whole degrees as before.
+The supported `layered` representation instead names a base and image map with
+coordinate sizes. Optional named tracks contain repeat and ordered frames with
+`duration_ticks` and an optional action. A State action selects a whole state;
+a Layer action draws an image at its tile-grid position. Its whole rectangle
+must fit inside the portrait canvas. The action must match
+the document representation. No action leaves the canvas unchanged. A nonrepeating
+track holds its last frame; eyes/mouth/talking and explicit expression commands
+retain their actual playback controls.
 
-Keep the hinge's existing `resonance_bone` property so scripted selections and
-opening animation still reach it. Equal node names do not merge hinges. Joint
-names may also be used by animation tracks, so keep those bindings consistent
-when renaming a model node. Remove all three `door_` properties to remove that
-interaction. Export GLB with **Custom Properties** enabled.
+`bindings/portraits.jsonc`, `bindings/portrait-tracks.jsonc` and
+`bindings/portrait-copies.jsonc` retain original image/recipe/copy requests. Native
+cutouts remain a complete representation for arbitrary valid native copy calls;
+full states override explicitly mapped structural states. Do not reinterpret a
+native recipe selector as a different character's eyes/mouth based on a filename.
 
-Scenery retains its model coordinate convention. These local offsets follow the
-model's axes; Blender's glTF axis conversion applies when editing the scene.
-
-## World terrain
-
-Each grid cell has a `terrain.json` beside its meshes, textures and
-`collision.glb`, for example
-`world/sylvarant/terrain/column-00-row-00/`. A cell with a story-dependent variant
-also has `alternate.json` and files prefixed `alternate-`. The continent's
-`world.json` selects these paths; neither variant needs a separate model wrapper
-or a base/alternate directory tree. Each terrain document owns its `parts`
-directly and refers to its collision GLB.
-
-Open `collision.glb` in Blender to edit its geometry. Each mesh object's custom
-properties contain `surface` and `order`. Set `surface` to one of `barrier`,
-`grassland`, `road`, `wasteland`, `snowfield`, `desert`, `forest`, `deep_forest`,
-`beach`, `water`, `bridge` or `pier`. Ordinary land is walkable; `water` supports
-ship travel; `barrier` blocks both. A `pier` also permits ship boarding. Barriers
-still contribute to flight and camera clearance. The `order` property
-sets collision-query priority and survives object renaming or editor sorting.
-New mesh objects need a valid `surface`; an omitted `order` places them after the
-existing objects. Group transforms and ordinary indexed or unindexed triangles
-are supported. Collision is static; export as GLB with **Custom Properties**
-enabled and animations disabled.
-
-The collision file follows standard glTF Y-up coordinates. Blender displays
-height on its Z axis; moving an object up 10 units raises that collision surface
-10 gameplay units. Existing visual meshes retain their current model-coordinate
-convention. Preserve face winding: world queries use upward-facing triangles,
-and overlapping water/land faces have specific ship behavior. The engine reads
-current geometry and properties directly, with no JSON geometry fallback.
-
-Editing the base collision changes only the base variant; copy and edit the
-alternate file separately when both should change. Root `content.json` owns the
-format version. World model, terrain, continent and cinematic documents do not
-repeat it. Field and actor collision use the roles described above.
+Native/layered tile copying uses an eight-pixel coordinate grid. Images combined
+without decoding must have compatible texture formats and whole-number resolution
+scales. Replace a layered portrait's base and patches consistently. Full-state
+artwork is already assembled; repainting it does not require rediscovering seams
+or rebuilding a scalar cutout metadata file.
 
 ## Character names, starting state and growth
 
