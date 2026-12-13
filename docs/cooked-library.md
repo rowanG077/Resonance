@@ -160,273 +160,113 @@ load and resave use the current admitted keys and gameplay validation.
 
 ## Dialogue text and controls
 
-A scenario with no message positions needs no `messages.json`. Fields, the world,
-battle events and dynamic scripts omit their `messages` reference when they have
-no dialogue. An explicit reference must point to a real, valid table.
-For skits, the title directory determines the path: `messages.json` is optional.
-To add skit dialogue in a mod, add that file under the skit directory; no
-catalogue flag or mapping change is needed. To add a table to a field or event
-that previously had none, also set `messages` in its owner file. Each preparation
-retains the table, or its absence, until the next preparation.
+A field's `messages` reference selects one ordered `messages.jsonc` list. Preserve
+positions, including empty strings, because original message requests select list
+indices. Replace the complete list for a full translation, or patch an inherited
+`assets::Messages` value to change selected entries. There is no file per message.
+A required messages path must name a real table; a consumer without dialogue may
+omit its optional reference.
 
-Each `messages.json` is an ordered list. Keep empty strings and existing positions
-so scenario IDs continue selecting the same messages. A message is either a string
-or an ordered array of strings and controls:
+A message is a string or an ordered list of strings and controls. `\n` starts a
+line and `\f` starts a page. Ordinary punctuation is literal text. For example:
 
 ```json
-[
-  "Welcome to Iselia!",
-  [{"actor_name":"colette"}, ", wait!", {"color":"red"}, "Come back!"],
-  ""
-]
+["Welcome to Iselia!", [{"actor_name":"colette"}, ", wait!"], ""]
 ```
-
-Strings use normal JSON escapes: `\n` starts a new line and `\f` starts a new
-dialogue page. No markup parser interprets punctuation inside ordinary text.
-Character substitutions use the current saved names, including player renames.
 
 | Control | Meaning |
 | --- | --- |
-| `{"actor_name":"lloyd"}` | Insert a character's current name. Supports the nine party characters, `noishe`, `controlled`, or a numeric actor ID. |
-| `{"item_name":3}`, `{"title_name":1}`, `{"technique_name":57}` | Insert the corresponding localized label using its gameplay ID. |
-| `{"number":12}` | Insert a number; a calculated expression can replace the literal. |
-| `{"color":"red"}` | Change the following text's color. Names are `white`, `blue`, `red`, `purple`, `green`, `cyan`, `yellow` and `flashing`. |
-| `{"delay":0}` | Reveal following characters immediately. Positive values give ticks per character; `-1` restores the player's normal delay. |
-| `{"voice":655360}` | Start the stream selected by that ID in `audio/speech/mappings.json`. `{"voice":"stop"}` stops it. |
-| `{"number_input":3}` | Reserve three editable digits; supported widths are 1–10. |
+| `actor_name` | Current saved character/actor name; original controls retain their native selector form. |
+| `item_name`, `title_name`, `technique_name` | Corresponding localized label; preserve the existing expression/selector contract when editing original messages. |
+| `number` | Literal or calculated integer value. |
+| `color` | `white`, `blue`, `red`, `purple`, `green`, `cyan`, `yellow` or `flashing`. |
+| `delay` | Updates per revealed character; zero is immediate, −1 restores the player's setting. |
+| `voice` | Original voice selector, or `"stop"`; it crosses the explicit voice bindings. |
+| `number_input` | Editable digit count, 1–10. |
 
-Calculated values are named operations with ordered operands. For example,
-`{"number":{"add":[{"state_i32":2064},1]}}` reads a signed 32-bit scenario
-state value and displays one more than that value. `state_i8` and `state_i16`
-read signed 8-bit and 16-bit values. Their numbers are byte offsets in scenario
-state, not file offsets. `indexed_reference` takes a state reference and an
-element index. Arithmetic, comparisons, bitwise operations and assignments use
-the scenario interpreter's existing integer rules. Unary operations take a
-one-element operand array. `evaluate` runs an expression without displaying it.
-No bytecode bytes, numeric control opcodes or expression terminators belong in
-the message document.
-
-Some original debug messages contain game-service calls, written as
-`{"call":{"function":"test_event_bit","arguments":[150]}}`. These retain their
-function names and arguments; the dialogue evaluator reports unsupported calls
-instead of supplying a guessed value. Recovering descriptive scenario-variable
-names and implementing those services remain separate work. The same UTF-8
-strings and named controls can be supplied by another source importer.
+Expressions such as `{"number":{"add":[{"state_i32":2064},1]}}` retain the scenario
+interpreter's arithmetic. `state_i8`, `state_i16` and `state_i32` use byte offsets
+in scenario state. Indexed references, comparisons, bitwise operations and
+assignments keep their ordered operands. `evaluate` executes without printing.
+These are retained native message expressions, not the asset patch interface.
+Unsupported original service calls report their named function and arguments.
+For new authored dialogue, use the checked message templates and typed
+substitutions in the [language guide](symphonia-script.md#message-templates).
 
 ## Menu text and synopsis
 
-Menu descriptions and training-manual paragraphs are ordinary strings. Use `\n`
-for an authored line break. When a passage needs color changes or button icons,
-use an ordered list of strings and controls:
+Menu passages are strings or lists of strings with color/button controls. Preserve
+format placeholders such as `%d` and intentional line breaks or trailing spaces.
+A passage starts white. Named colors select the editable menu palette; button
+controls such as `{"button":"a_pressed"}` select the current prompt glyph.
 
-```json
-["Press ", {"button": "a_pressed"}, " to confirm.\n",
- {"color": "gold"}, "Remaining:", {"color": "white"}, "%d"]
-```
+`game/menu/synopsis.jsonc` keeps story entries, months and world labels. Each entry
+owns its heading, title and ordered `text` lines; `""` preserves a blank line.
+Optional `updates` replace text for the selected event state. An explicit empty
+update displays no lines; removing it restores the default text.
 
-Each passage starts in white. Colors are `black`, `blue`, `red`, `purple`, `green`,
-`cyan`, `yellow`, `gray`, `gold`, `white` and `pale_green`; they select the editable
-menu palette. A color change lasts through subsequent text and line breaks.
-Keep formatting placeholders such as `%d` where a menu supplies a value.
+`game/menu/manual.jsonc` owns chapter/topic order, `learned_flag` unlocks and inline
+text. `game/menu/rename.jsonc` owns reset names, command captions and an eight-row,
+thirteen-cell keyboard. Spaces are real selectable cells. Reset spellings can
+intentionally differ from ordinary character names.
 
-Button names describe the pictured glyph, independently of input bindings:
-`a`, `b`, `x`, `y`, `l`, `r`, `z`, `start`, and their `_pressed` variants;
-`stick`, `c_stick`, `d_pad`, and the available directional variants. The stick
-and D-pad have `_up`, `_down`, `_left` and `_right`; the C-stick has `_up` and
-`_down`. The three decorative glyphs are `panel_left`, `panel_middle` and
-`panel_right`. Their images and rectangles belong to `ui/menu.json`.
-
-`game/menu/synopsis.json` maps all 200 saved event IDs to named entries.
-Identical entries can share one owner; real story variants keep separate entries.
-The twelve month labels and `sylvarant`/`tethe_alla` world choices are named. Each entry's
-`text` is an array of displayed lines; `""` preserves a blank line. A line can
-also use the color controls above. Optional `updates` replace the text for
-event states 2 or 3, falling back to the default when absent:
-
-```json
-{
-  "heading": "Iselia",
-  "title": "A new journey",
-  "text": ["The journey begins.", "", "There is much to discover."],
-  "updates": {"3": ["The journey is complete."]}
-}
-```
-
-An explicit empty update displays no lines. Removing an update restores the
-default for that state. Titles, locations and text remain local to their entry.
-
-## Remaining menu owners
-
-`game/menu/manual.json` is an ordered list of named chapters and topics. A topic's
-`learned_flag` is its saved unlock flag. Text and button controls are inline.
-
-`game/menu/rename.json` names all nine character reset presets and the `confirm`,
-`restore` and `cancel` commands. Its keyboard has eight rows of thirteen cells;
-spaces are real cells. Reset presets are deliberately independent of ordinary
-character names: the original game uses different spellings for seven of them.
-
-`game/menu-data.json` keeps crafting and map/shop declarations beside their
-captions. `crafting.mappings` maps script vendor IDs to named vendors, whose
-ordered `recipes` select named recipe definitions. Results and ingredient counts
-use the existing item names from `game/items.json`. Real recipes remain editable
-when no current vendor offers them; the unused empty sentinel is omitted.
-Recipe keys are internal to this document, so renaming one only requires updating
-its vendor references.
-
-`world_map.mappings` maps saved shop IDs to named shops. Each shop owns its `name`
-and ordered item list. `shop_visit_groups` uses those shop names; opening any
-member records all IDs in the group as visited. Different named stores retain
-independent inventories even when their current stock happens to match.
-`field_locations` uses existing field names and points to the shared landmark IDs.
-Only fields available in the installed source are published. The two world
-captions live in `world_map.names`. Landmark selections still use their stable
-IDs in `world/landmarks.json`.
-
-Grade-shop purchases remain in visible menu order with named benefits, prices,
-labels and exclusions. Omitted `excludes` means no conflicting benefit.
+Other menu owners are `game/menu/{presentation,grade-shop,world-map,crafting,
+monster-book,figurines}.jsonc`. Book entries are independently named resources
+under `monsters/` and `figurines/`; a figurine references its preview model.
+Grade-shop order, exclusions, benefit rules and prices remain explicit.
 
 ## Menu and dialogue images
 
-Menu portraits, world maps, icons, panels and arrows live directly in
-`ui/menu/`, with names such as `lloyd-portrait.ktx2`, `sylvarant-map.ktx2` and
-`scroll-up.ktx2`. Dialogue-specific symbols, shading and lined fill are in
-`ui/dialogue/`. Their references remain in `ui/menu.json` and `ui/dialogue.json`.
+UI image references pair a file with authored coordinates:
+`{"image":"ui/menu/icons.ktx2","size":[128,128]}`. Rectangles and draw sizes use
+those coordinates, independently of physical image resolution. Named item and
+recipe icons belong to their entries and may use independent images.
 
-Shared frame pieces, background patterns and fills belong to `ui/windows/`;
-shared cursor artwork belongs to `ui/cursors/`. Editing one shared image affects
-its menu and dialogue uses. The gold blade cursor and pale hand cursor are
-different images. Ornate and gold frame pieces are distinct; their common fill
-is shared. The white fill is an actual opaque fill bitmap.
+`ui/dialogue.jsonc` names the font, symbols, shading, five patterns, lined/plain
+fill, cursor and selection behavior. `ui/menu.jsonc` owns named drawing roles,
+window styles, backgrounds, palettes, sprite rectangles and number colors. A
+number color can be one RGBA value or a top/bottom pair. Preserve role names and
+rectangle order where a consumer selects them. A missing optional portrait does
+not remove unrelated UI.
 
-The five shared patterns use opaque alpha. Menu patterns already take opacity
-from the window color (`opaque: true`); their unused source-alpha variations
-are not separate library images. RGB edits affect both uses. Other images
-retain their meaningful alpha channels. Texture sampling and opacity remain
-editable in the existing metadata.
+`ui/battle/battle.jsonc` names character/command roles and HP/TP colors.
+`ui/game-over/game-over.jsonc` owns the background size and load/title captions.
+`ui/credits/credits.jsonc` contains text blocks, pixel gaps and images with draw
+sizes; ordinary text is centered unless `align` says otherwise. `line_spacing`,
+`style.line_height`, image `offset_x`, scroll speed/height and final hold control
+the presentation. Image blocks do not advance the text cursor. Keep trailing
+spaces when preserving imported centering.
 
-### Dialogue drawing roles
+`ui/boot/sequence.jsonc` is an ordered logo sequence with explicit image sizes,
+fade timing and optional skip thresholds. `ui/title/title.jsonc` owns artwork,
+choice positions, selected images, title fields, music and menu cues. Follow these
+references rather than assuming a shared atlas entry or numeric screen slot.
 
-`ui/dialogue.json` directly names `symbols`, `shading`, `lined_fill`,
-`plain_fill` and `cursor` images. Its five `patterns` entries are the background
-choices in preference order. `lined_fill` is the sixth choice for decorated
-windows; `plain_fill` is the sixth choice for plain windows. Each image reference
-declares an `image` path and a `size` coordinate space in this JSON. Higher-resolution
-KTX2 replacements keep those coordinates without a JSON edit.
-
-`default_style` names the default dialogue window style: `plain`, `ornate` or
-`gold`. The player's window preferences take precedence. `selection.color`
-is RGBA bytes; `row_offsets` shapes the nine one-pixel highlight rows.
-`bob_amplitude` is pixels and `bob_radians_per_tick` is the phase increment per
-presentation update in the existing 24-update cursor cycle. These coefficients
-retain their original precision before integer pixel rounding. `font` names
-the shared bitmap-font document. Dialogue images are required resources;
-font-only consumers can read this reference without loading the images.
-
-### Menu drawing roles
-
-`ui/menu.json` binds images directly to drawing roles. For example,
-`images.lloyd_portrait` is `{"image":"ui/menu/lloyd-portrait.ktx2","size":[128,128]}`. `images` also names
-other portraits, the two maps, scroll arrows, panel pieces and the icon atlas.
-Every image declares its coordinate `size`. Special sampling adds flags, for example
-`{"image":"ui/windows/frame-fill.ktx2","size":[32,32],"repeat":true,"opaque":true}`.
-`repeat` tiles the image; `opaque` uses window-color opacity instead of image
-alpha. Both default to false. Draw sizes and atlas coordinates use the declared size.
-
-The five `patterns` entries are the background choices in preference order.
-`windows.plain`, `windows.ornate` and `windows.gold` each define their sixth,
-plain background as `fill`. A style can override the first five choices with
-its own `patterns` list. A decorated style's `frame` names its top, bottom,
-sides, corners and flourishes. `heading` and `cursor` are optional direct image
-references; omitting `cursor` uses the dialogue cursor. A style without `frame`
-uses the plain beveled drawing. Frame fills use the style's `fill` image.
-
-Window geometry settings remain editable. `cursor_motion` is amplitude in
-pixels followed by radians per presentation update; `outset` and the flourish,
-foot and left-edge settings control the placement of the frame pieces.
-Colors use RGBA bytes. `sprites.rects` retains actual icon-atlas rectangles;
-these are regions of one bitmap, not additional image files. The library's
-root version is the menu contract's only version.
-
-## Startup logos
-
-`ui/boot/sequence.json` is an ordered list, for example:
-
-```json
-[
-  {"image":"ui/boot/licensed-by-nintendo.ktx2","size":[384,128],"fade_out_at":180},
-  {"image":"ui/boot/namco.ktx2","size":[384,128],"fade_out_at":240,"skip_after":120}
-]
-```
-
-Reorder, add or remove entries directly. `[]` skips the logo sequence. Each
-logo is centered using its declared `size`, independently of texture resolution. `fade_out_at` is the update when
-fade-out starts, measured from that logo's entry. Timing uses presentation
-updates (60000/1001 per second, approximately 60). `fade_ticks` defaults to 64
-for each fade and must be positive; `fade_out_at` must follow fade-in. The
-entry's natural duration is `fade_out_at + fade_ticks` updates.
-
-An optional `skip_after` lets a confirmation press begin fade-out sooner; it
-must follow fade-in and be no later than `fade_out_at`. Without it, the entry
-cannot be skipped. Optional `background` is an RGB byte triplet, defaulting to
-black; the background fades with the image. Captures and startup recordings
-use the edited sequence's duration. There is no fixed logo count, source-bank
-order, per-image metadata file or separate version number.
-
-## Title artwork
-
-`ui/title/title.json` chooses the day/night fields, music and menu sounds. Its
-`artwork` list describes the images actually drawn, in drawing order:
-
-```json
-{
-  "image": "ui/title/new-game.ktx2",
-  "size": [152, 32],
-  "selected_image": {"image":"ui/title/new-game-highlighted.ktx2","size":[152,32]},
-  "choice": "new_game",
-  "top": 295.0
-}
-```
-
-Images are centered horizontally. `top` is their top edge in the 640 × 480 UI
-canvas; draw dimensions come from the declared `size`. Optional `choice` values are
-`new_game`, `continue` and `customize`. The selected image is optional and
-requires a choice. Images without a choice, such as the logo and copyright,
-use `image`, `size` and `top`. Reorder, add or remove artwork entries directly;
-menu behavior follows the choice name, independently of the entry's position.
-
-Artwork sits beside this document with readable filenames. Extra Game Record,
-Sound Test, alternate Continue and Lloyd-in-a-field images are retained for
-mods; the default title does not load them. The tree background has one owner
-at `ui/game-over/background.ktx2`. Original disc labels have no role in the
-unified library. No native bank, image indices, per-image wrappers or additional
-mapping file is required. Startup logos are configured separately.
+Logo clocks use presentation updates (60000/1001 per second). `fade_ticks`
+defaults to 64 and must be positive; fade_out_at follows fade-in, and natural
+duration is fade_out_at+fade_ticks. Optional skip_after permits earlier fade-out
+after fade-in. An empty sequence skips logos. Title artwork is centered in the
+640×480 UI canvas, with explicit top edges, drawing order and named choices;
+selected_image is optional and belongs to a choice. Changing image resolution
+alone does not change these coordinates.
 
 ## Bitmap fonts
 
-Each font has a JSON definition and an atlas beside it: `fonts/dialogue.json`
-uses `fonts/dialogue.ktx2`, and `fonts/battle.json` uses `fonts/battle.ktx2`.
-The definition specifies the atlas dimensions, `line_height`, common
-`glyph_size` and common horizontal `advance`, all in pixels.
-
-Each entry in `glyphs` declares its characters and atlas `position`. Characters
-that use the same image and spacing share an entry. For example, these two
-punctuation characters share one bitmap and override the common advance:
+`fonts/dialogue/font.jsonc` and `fonts/battle/font.jsonc` reference their adjacent
+atlases. `width`, `height`, `line_height`, common `glyph_size` and `advance` define
+pixel coordinates and spacing. Each `glyphs` entry names its characters and atlas
+`position`; optional `size`/`advance` override the defaults. For example:
 
 ```json
-{"characters": "、､", "position": [1, 157], "advance": 9}
+{"characters":"、､","position":[1,157],"advance":9}
 ```
 
-An entry can override `size` and `advance`. Long character lists can be split
-across an array of strings; the strings concatenate without adding spaces or
-line breaks. The large fallback entry covers only its listed characters, so
-adding text does not silently invent font coverage.
-
-To give one character different artwork or spacing, remove it from its shared
-entry and add a separate entry. A character may occur only once. Changing a
-shared entry affects all of its characters; changing a common metric affects
-entries that inherit it. If you resize or rearrange the atlas, update its
-dimensions and glyph positions to match. The font documents need no individual
-version fields or additional mappings.
+Characters can share one bitmap; a character may occur only once. An array of
+character strings concatenates without inserting spaces. To separate one glyph,
+remove it from its shared entry and add its own. A fallback covers only explicitly
+listed characters. Added text still needs actual font coverage. Keep metrics and
+positions consistent when rearranging the atlas; higher-resolution pixels alone
+do not require changing its authored coordinate grid.
 
 ## Media and motion
 
