@@ -268,535 +268,333 @@ listed characters. Added text still needs actual font coverage. Keep metrics and
 positions consistent when rearranging the atlas; higher-resolution pixels alone
 do not require changing its authored coordinate grid.
 
-## Media and motion
+## Textures and palettes
 
-`actors.json` selects shared models by name in its ordered `models` list and
-shared animation banks by name in `animations`. For example:
+KTX2 owns pixels, color space, compression and mip levels. Replace only that file
+for a pure texture mod. The reader does not consult a lower layer's image to infer
+layout, and there is no per-image registration or JSON resolution patch.
 
-```json
-{
-  "models": [{"group": "party"}, "characters/militia-iselia"],
-  "animations": ["lloyd-e073"]
-}
-```
+The importer stores each authored mip in BC7. Partial edge blocks keep the
+original image dimensions. On GPUs without BC support, or when the base dimensions
+prevent direct block upload, the renderer expands the stored pixels to RGBA8.
+Material sampling settings
+remain with the material. UI references and effect atlas pages keep authored
+`size` coordinates separately from physical KTX2 dimensions. A 4× image retains
+the same rectangles and draw size unless you deliberately edit that coordinate
+system. Model materials use normalized UVs for their two-dimensional textures.
 
-Use bank names from `animations/mappings.json`. `meshes/groups.json` holds the
-ordered `party` roster once.
-A group expands at its position in the list and cannot contain another group.
-To change a roster everywhere, edit its group. To change one member in one field,
-replace that field's group entry with its members and edit the relevant entry.
-No model or animation payload needs copying for that selection change.
+Ordered image banks may contain `null` unused slots. Preserve positions selected
+by scripts/materials. A slot may be a path or an object with `images` and `sampler`;
+shared bank settings use `{"sampler":{...},"entries":[...]}`. An entry's sampler
+replaces the whole shared value, and `{}` explicitly selects that schema's
+defaults. Physical image banks default to clamp/linear; ordinary model samplers
+use repeat/linear. Check the owning document before changing defaults.
 
-An animation mapping string selects `animations/<name>.glb`. To share a motion
-owned elsewhere, use `{"name":"characters/lloyd/shared-walk","motion":"meshes/characters/lloyd/animations/walk.glb"}`.
-An alias such as `{"name":"characters/lloyd/alternate","resource":65536}`
-selects another animation ID without copying its file. Keep names unique and
-avoid alias cycles.
+`wrap` selects repeat, mirror or clamp per axis. Minification may select a mipmap
+filter; magnification is nearest or linear. LOD bias/min/max and edge behavior
+are sampling metadata, not additional image content. Preserve existing palette
+and sampler choices while repainting.
 
-`animations/bindings.json` retains explicit actor selections and joint maps.
-Its `rigs` table describes each physical model GLB's editable joint names and
-binding identifiers once; `tracks` describes each motion bank once. These
-tables let a dynamically requested motion bind to a model without a repeated
-definition for every possible pairing. When renaming a model joint, update its
-rig entry's `name`; keep its binding identifier and optional `source` label when
-the existing motions should continue to select it.
+Some native repeating textures use `coordinate & (size - 1)`. For non-power-of-two
+sizes the importer stores the expanded image that reproduces that addressing.
+Its binding's rational `scale` records the UV adjustment already applied to the
+mesh; animated offsets follow it. Do not undo that scale while replacing pixels.
 
-`meshes/standalone/mappings.json` uses the same model targets as the main mesh
-mapping. A field's optional `local_resources` lists the low IDs whose field-owned
-models take precedence over global standalone selections. It does not include
-the automatically available party roster. Keep those contextual selections when
-editing a field; the same number can otherwise select different resources.
+Location captions, emotions, endings and overlays use ordinary image banks under
+`ui/location-titles/`, `ui/emotions/`, `ui/ending/` and `effects/overlays/`.
+A field's `overlays` binds native requests to their concrete documents. Palette
+positions and independent image choices retain meaning even if two images match.
 
-`textures/mappings.json` selects names in `textures/banks.json`. A bank is an
-ordered array of image paths, with `null` for an invisible slot. Nondefault
-samplers use image objects or an `entries` array with a shared `sampler`.
-Preserve order when replacing artwork: scripts and materials can select an
-image by index. A transparent slot needs no empty KTX file.
+Current button prompts use `ui/controls/input-prompts.jsonc` and its KTX2 atlas,
+including normal/pressed rectangles and an explicit coordinate `size`.
+`ui/controls/gamecube.jsonc` preserves the original 32-slot request contract;
+button slots resolve the current keymap/device, while the remaining ornaments
+stay artwork. Do not infer the active input mapping from a historical filename.
+See [input icon production](cooking.md#input-icons) for rebuilding that atlas.
 
-`meshes/mappings.json` connects script IDs to those names. An ordinary string
-names its model directory. An alias explicitly separates its name and model:
+## Models, materials and attachments
 
-```json
-{
-  "1": "characters/lloyd",
-  "587203329": {"name": "characters/lloyd/story", "model": "characters/lloyd"}
-}
-```
+Shared field models have `models/field/<owner>/model.jsonc`. A field's `actors`
+list selects full model keys, reusable groups or local declarations. A local
+entry can override `hidden_geometry`; omission inherits the model default, `[]`
+shows all geometry. Field-owned native selectors and `local_resources` preserve
+contextual precedence over standalone native bindings. Editing one shared model
+affects its real consumers; use another keyed model for a local variant.
 
-Both entries use `meshes/characters/lloyd/model.json`, but retain distinct script
-identities and animation targets. Change an alias's `model` to give it different
-art without changing its name. Each name must be unique. The `/field` aliases
-identify the field-bound NPC/prop handles; their unsuffixed counterparts identify
-the separately requested shared actors. `/story`, `/equipped` and `/interactive`
-identify story costumes, Colette's equipped wings and the interactive chest.
-Two alternate prop handles use `/alternate`; their precise variant roles remain unknown.
-These labels carry no disc or platform ownership.
+Models contain ordered `parts`; equipment uses inline `parts`/`layers`, and enemy
+artwork contains its model/attachments directly. Optional `shared` textures,
+clips and secondary motion supply missing values within one model. A part's own
+value replaces the complete shared value; an explicit empty list can clear it.
+There is no implicit inheritance between different files.
 
-Compiled scenarios keep their original symbolic joint requests. The shared
-`meshes/joint-mappings.json` translates those identifiers to editable model names:
+Keep part/layer/resource order: native animation and attachment requests can
+address those slots. Main body and outline remain distinct parts. An absent
+animation uses bind pose; an absent attachment uses the root, and additive
+blending is off unless selected. Empty textures/materials and resource slot zero
+can be omitted according to the owning schema.
 
-```json
-{
-  "Bone_sebone03": "spine-03",
-  "Bone_te_R": "hand-right"
-}
-```
+The GLB owns hierarchy, rest transforms and joint names for both rendering and
+gameplay attachments. Preserve each gameplay node's `resonance_bone` custom
+property and enable custom-property export in Blender. Node-array order may
+change. Ordinary grouping nodes retain their transforms. If a joint is renamed,
+update clips, attachment names and visibility references together. There is no
+parallel JSON skeleton or rest-pose file.
 
-Names absent from this table are used directly. The mapping applies when a
-scenario looks up an actor's joint, including its current costume. Changing a
-mapped GLB joint name also requires changing its target here; scenarios do not
-need patching. This is an ordinary JSON document: a mod replaces the complete
-table. A failed lookup logs the requested name, mapped name, actor, model and
-field once per distinct failure in that scene, rather than silently detaching
-an effect such as wings.
+Geometry visibility binds a mesh to its nearest ancestor with `resonance_bone`,
+or to itself if it has that property. Hiding that joint's geometry keeps its
+transform and skeletal descendants active. `hidden_geometry` names those GLB
+joints. Unparented meshes have no joint visibility binding.
 
-A field-specific model is an explicit entry in that same list, for example
-`{"resource":53,"model":"fields/my-field/alternate-npc.json"}`. This also lets a
-field override a shared model without changing other fields. The optional
-`hidden_geometry` names joints in the primary model GLB and overrides that
-model's default. Omit it to inherit, supply a list such as `["hat", "coat"]` to
-replace the default, or use `[]` to show all geometry. These must be actual,
-unambiguous joint names in your GLB. Hiding a joint's geometry keeps its transform
-and skeletal children active. The same named setting lives in `model.json` for
-shared defaults; runtime script node indices are resolved during preparation.
-Local model definitions and geometry sit directly in the field's `models/`
-folder, for example `models/unidentified-1.json` and `models/unidentified-1.glb`.
-Their images, collision and embedded clips sit beside them, using the model's
-name as a prefix, such as `models/unidentified-1-idle.glb`. Cooked local models
-use `unidentified-N`, with the request ID kept in `actors.json`. Do not infer
-identity from that number.
+Display meshes/animation retain their published Z-up local basis. Collision and
+camera GLBs use their declared Y-up convention. Changing only a display root's
+basis changes its relationship to gameplay attachments; coordinate conversion
+must cover the model, rig, motions and bindings together.
 
-Field-local packages are imported independently even when another field uses
-identical data. Their generated paths and contents do not depend on field order
-or previously cooked files. Shared catalogue models live under `meshes/`.
-Editing a shared model affects its users; point one local declaration at another
-JSON file to make an independent variant.
+Battle bodies may provide `attachment_nodes`, mapping gameplay slots to exact
+GLB joint names. `independent_layers` selects components with their own rig and
+clock; ordinary outlines follow the primary part. Equipment documents under
+`meshes/equipment/` declare weapon/shield `kind`, inline parts, trails and UV
+behavior. An item's optional `model` selects that EquipmentModel key; omitting it
+means no visual attachment, without a placeholder model or native-ID allocation.
 
-`local_animations` retains the field's bank IDs and named actor/GLB targets.
-The remaining 214 banks have no established single action name; inventing a verb
-or adding a naming sidecar would misrepresent their contents. Known service
-roles such as opening doors remain named. Model defaults such as visibility and
-built-in motions live in the model definition once.
+A model part's `materials` groups GLB mesh indices. For example,
+`{"meshes":[0,2,3],"color":{"texture":1}}` assigns one recipe to three meshes.
+Every mesh needs exactly one assignment. Texture indices select that part's
+palette. Defaults are vertex color, opaque blending, depth writes, back-face
+culling and repeat/linear sampling. Existing `draw_order` values preserve draw
+priority; lower values draw first. `multiply` and captured-scene images retain
+their explicit meanings.
 
-Embedded model/scenery clips use one row per shared performance and request set:
+Physical/dynamic geometry instead has grouped `draws`: each names `meshes`,
+ordered `recipe` color operations and texture-stage bindings. Operations include
+multiply/replace/decal/blend/add/subtract/default-view texture and vertex-color
+multiplication. A missing recipe uses vertex colors; `"inherit"` explicitly
+requires caller material state. `textures:"caller"` selects caller-supplied
+images. A `node` names the controlling GLB joint, not another mesh index.
+Unrendered empty draws retain their explicit order. Do not rewrite unresolved
+complex operations into simpler ones merely because a renderer omits them.
 
-```json
-"clips": [
-  {"motion": "meshes/characters/lloyd/animations/walk.glb", "slots": [36]},
-  {"motion": "fields/my-field/animations/greeting.glb", "slots": [12], "banks": [65537, 65538]}
-]
-```
+Trails name two or three primary-part joints in ribbon order and choose a
+material in `battle/trails.jsonc`, or an inline material. Repeated joints are
+valid. Linear RGB `color`, pixel `rectangle`, additive blending and optional
+texture/source slot control appearance. No texture produces a solid trail.
+Removing the part's trail disables it; missing optional joints/images are
+reported through the consumer's diagnostics policy.
 
-`slots` lists the requested motion slots. Omit `banks` to bind those slots to the
-model itself; otherwise the row binds every listed slot in every listed bank.
-Keep different slot sets in separate rows to avoid selecting extra combinations.
-`pose_chains` remains an optional list of hair/cloth chain names. Curves and
-actual duration come from the GLB; no keyframes or sampled duration live here.
-Editing one row changes all of its listed requests. Split the row and point one
-selection at another GLB when only that request should change.
+Figurines and previews may intentionally reference an existing character's GLB
+and images, while retaining their own pose, scale and visibility. Copy a shared
+file and change that preview's reference for an independent edit.
 
-Rows preserve the first clip used by automatic playback and the first choice
-for consumers that select only by slot. Do not reorder conflicting slot choices
-casually. A request may occur only once per part. Shared party body/outline groups
-use this same `clips` format. This is separate from actor-targeted animation-bank
-definition files, whose rows select named actors and parts.
+## Animation and secondary motion
 
-Embedded animation files sit directly inside their owner's `animations/` folder;
-field-local model clips sit beside their model definitions in `models/`.
-Known field request roles use names such as `idle`, `walk`, `run` and
-`field-service-open-door`. Other files use their animation-bank names or neutral
-`motion-N`/`field-motion-N` labels. Non-primary parts add `part-N-`; genuinely
-different files with the same role use `-variant-N`. There are no intermediate
-`part-N/local/slot-N` or hexadecimal resource directories. Some catalogue bank
-names and local model identities remain unidentified; filenames do not invent
-an action or speaker for them.
+Clips are standard glTF 2.0 animation in GLB: one performance, unique readable
+joint names, times in seconds, and STEP/LINEAR/CUBICSPLINE channels. Curves and
+actual duration are not duplicated in JSON. Unmatched joints/components retain
+the selected model's own rest values. A binding's `joints` map supplies exceptions:
+`{"hips":"mo6-hips","cape":null}` routes one channel and leaves another joint
+unanimated. Node order is irrelevant to name binding.
 
-A model can declare common `textures`, `clips` and `secondary_motion` once in
-`shared`, beside its ordered `parts` (or an attachment's `layers`):
+A `SceneClip` row binds `motion` to explicit `slots`, optional native `banks` and
+`pose_chains`. Keep different slot sets separate. Preserve the first choice used
+by automatic playback and avoid duplicated requests within a part. Actor-targeted
+shared animation bindings live in `bindings/animation-targets.jsonc`; native bank
+selectors live in `bindings/animations.jsonc`. Field `local_animations` keep their
+own targets. Shared bank rows select actual model keys, parts, GLBs and optional
+joint maps, not a second curve format.
 
-```json
-{
-  "shared": {"textures": ["meshes/characters/lloyd/textures/body-texture-0.ktx2"]},
-  "parts": [
-    {"mesh": "meshes/characters/lloyd/meshes/body.glb"},
-    {"mesh": "meshes/characters/lloyd/meshes/outline.glb", "resource": 1}
-  ]
-}
-```
+Party artwork under `battle/party/<character>/<costume>/party.jsonc` has animation
+groups selecting `parts` and shared clip lists; one part can belong to at most
+one group. Known roles use readable idle/walk/guard labels. Unconfirmed roles
+retain numbered labels. Shared clips can remain with their actual shared owner.
 
-Each part inherits only missing settings. A setting on the part replaces the
-whole shared value; `[]` explicitly clears it. There is no inheritance between
-files. Geometry, materials, placement and layer-specific behavior remain on the
-part. Keep part order: animation and gameplay selectors index this array. Main
-body and outline geometry use those names; additional parts whose role is unknown
-retain `part-N`. Local field geometry keeps its model's descriptive filename.
+Action `motions` use local names rather than allocating gameplay slots. Each
+Motion selects `file`, optional joint exceptions and optional `reference:{file,
+frame}`. Without reference it uses ordinary absolute channels. With a reference,
+encounter preparation restores reference-relative translations/scales/rotations
+against the selected rig, including a reference scale of zero. The Ghost Wolf
+example documents its tested source/export workflow.
 
-Established joints use names such as `head`, `neck`, `shoulder-left` and
-`finger-00-01-right`. Unknown labels remain explicit limitations; numbered helper
-prefixes can still distinguish separate joints. A name is unique within its rig.
+The [animation guide](motion-format.md#edit-in-blender) gives editor settings:
+use 30 fps for ordinary native-frame editing, preserve fractional keys, export
+one action and keep transform helpers. That guide's editor workflow applies to
+the GLB selected by current JSONC owners. Ghost Wolf's source deliberately uses
+its separately documented 120 fps setup; do not apply another source's rate to it.
+Animation-only GLBs do not need `resonance_bone` properties; model exports do.
 
-Display meshes and their animation GLBs retain Z-up local coordinates. Keep the
-same local basis when editing geometry, rest poses, attachments and motion curves.
-This is an authoring convention, not a new source-platform identifier. Collision
-and camera GLBs already use their own Y-up convention. A full display-model basis
-conversion is not implemented; moving only a model's root changes its relation to
-animation helpers and gameplay attachments. Future importers must produce the
-same declared conventions.
+A part's `secondary_motion` names hair/cloth chains and ordered GLB joints. The
+last joint is the terminal guide. Gravity/damping accept one value or a matching
+per-joint list. Damping is signed velocity feedback; negative values reverse it.
+`attraction` defaults to zero. Field/preview clips selecting a chain use its
+`pose_attraction` (default 0.2); battle dynamics use normal attraction. Rotation
+locks and collision-plane anchor/normal/offset/strength remain explicit.
+Rename a chain and its `pose_chains` references together; rename joints in both
+the chain and GLB bindings.
 
-Joint names live in the mesh GLB, with no duplicate list in model JSON. When
-editing a model, preserve each gameplay node's `resonance_bone` custom property
-and enable custom-property export. These indices connect scripts, attachments
-and visibility to nodes, including rigid parts without skins. Node order may
-change. Update clips and named attachments if you rename a joint. Ordinary
-animation-only GLBs do not need these custom properties.
+## Texture-coordinate motion
 
-Combat uses the same GLB hierarchy and rest pose as rendering. There are no
-separate `rig.json` files or JSON skeleton copies to update. An optional
-`attachment_nodes` map gives gameplay slots readable joint targets, for example
-`{"0":"kk00","1":"kk01"}` on Lloyd's body. Component model documents contain
-their `layers` directly. The uncommon `independent_layers` list selects resource
-slots with their own rig and animation clock; ordinary outline layers share the
-primary layer's clock. Edit the corresponding GLB to change either rig.
+Scene and preview `texture_animations` select a texture and a compact `sequence`.
+The selected animation clock supplies ticks; one UV unit spans the whole image.
 
-Equipment lives under readable item names such as `meshes/equipment/wooden-blade/`.
-Its `equipment.json` declares `kind: "weapon"` or `kind: "shield"` and contains
-the part models directly in `parts`. Meshes, textures and animations sit beside
-that document; there are no part directories or separate part JSON files.
-Part numbers are attachment slots, and layer numbers distinguish rendered layers.
-Each part uses the same `layers`, optional `attachment_nodes` and
-`independent_layers` described above. Blade trails and texture animation settings
-retain their matching part keys. Temporary scene weapons use the same inline parts.
-An explicit `null` in `meshes/equipment/mappings.json` means the item has no visual
-attachment. A missing ID is an error. A mod can change either kind of mapping;
-nonvisual items do not need empty directories or placeholder documents.
+| Segment | Meaning |
+| --- | --- |
+| `{"kind":"scroll","ticks":1000,"step":[0.001,0.001]}` | Add that UV step each tick; optional `origin` supplies the first offset. |
+| `{"kind":"cycle","ticks":500,"turns":[2,-5]}` | Two horizontal and five reverse vertical turns, wrapping phase. |
+| `{"kind":"atlas","grid":[1,8],"interval":20}` | Row-major cells, twenty ticks per cell. `interval` defaults to 1, `first` to 0, `frames` to the grid. |
+| `{"kind":"hold","ticks":20,"offset":[0,0.5]}` | Hold an offset; omitted offset is zero. |
+| `[u,v]` | One explicit tick. |
 
-Each `battle/enemies/<name>/enemy.json` contains its `rules` and optional `artwork`
-sections directly. There are no separate enemy rules or artwork wrapper files.
-The artwork's `model` references the shared monster preview for the main body.
-Its `attachments` contain part models directly. A `weapon_variants` entry holds
-its inline `model` plus any trail and animation settings; `secondary_body.model`
-is inline too. Local variant media and attachment animations sit beside the
-enemy document. Parts that share the monster preview refer directly to its
-existing files. There are no one-use component JSON files or component folders.
-Empty choices are omitted. Gameplay rules and the containing JSON document must
-be valid. Malformed optional artwork or missing visual resources produce a
-diagnostic and are skipped in normal mode; paranoid mode stops on those errors.
-Omitting `artwork` deliberately creates an enemy without body artwork.
-Edit an inline layer to change only that component;
-edit a referenced shared GLB to change every use of that GLB.
+A sequence can be one segment or an ordered list. `delay_ticks` holds the first
+value; `loop_from` selects the beginning of the repeat. Both default to zero;
+looping from the last tick holds its final value. Expansion is limited to 36,000
+ticks. Field bindings put actor/texture/clock outside `motion:{kind:"timeline",
+sequence:...}`; cinematic entries keep their own clock with the sequence.
 
-Model layers omit the ordinary defaults `animation:null`, `attached_to:null` and
-`additive:false`. An absent animation uses the bind pose, an absent attachment
-shares the root transform, and additive blending is off unless enabled.
-Equipment and enemy artwork rely on the root layout version instead of repeating
-local version fields.
+Equipment's smaller procedural UV controls use `scroll` with `step_milli_uv`,
+optional `offset_milli_uv`, or `atlas` with `rows`, `ticks_per_frame` and optional
+frame order. They apply to primary/independent layers, with texture slot zero by
+default. Steps are thousandths of a repeat per simulation tick, in −1000…1000;
+offsets lie strictly within one repeat. Periodic attachment effects retain their
+separate `effect_every_ticks`. Skeletal motion stays in GLB.
 
-`meshes/equipment/blue-shield-prop/equipment.json` shares the Blue Shield's GLBs
-and KTX2 files directly. Its `kind` remains `weapon` for the carried-prop use;
-`blue-shield/equipment.json` retains `shield`. Editing their shared files changes
-both appearances. A local override can point either declaration at a separate file.
+## Music, effects and spoken sources
 
-Weapon `uv_animation` entries contain only active controls. `primary` applies
-to layers using the main rig; `independent` applies to independently animated
-layers. A scrolling texture uses `{"kind":"scroll","step_milli_uv":[0,-12]}`:
-the two values move U and V by thousandths of a texture repeat per simulation
-tick. An optional `offset_milli_uv` sets its starting position. An atlas uses
-`{"kind":"atlas","rows":4,"ticks_per_frame":5}` to cycle through four rows,
-holding each for five ticks. Add `frames:[0,1,2,3,2,1]` for a custom row sequence.
-`texture` selects an image in the layer's texture list and defaults to zero.
-The optional `effect_every_ticks` controls periodic attachment effects. Disabled
-channels and inactive effect clocks are absent. These are small procedural
-appearance controls; skeletal animation remains in ordinary GLB files.
-Offsets must lie strictly within one repeat; steps can range from -1000 to 1000.
-
-Each `trails` entry names two or three joints in its part's primary GLB, in order
-across the ribbon, and selects a material from `battle/trails.json`:
-
-```json
-"trails": {
-  "0": {"joints": ["blade-base", "blade-tip"], "material": "blue-tapered"}
-}
-```
-
-Use the actual joint names in your model; there is no required naming convention.
-Repeated joints are allowed and order matters. Removing the entry disables that
-part's trail. The shared material palette lets one edit change all users of a
-style. For a local appearance, replace the name with an inline object, such as
-`"material":{"color":[0,1,0],"additive":false}`. New styles and custom imports
-do not require an original-game preset.
-
-Materials use linear RGB `color` multipliers, where 1.0 is full intensity, and a
-pixel `rectangle:[left,top,width,height]`. Additive blending and palette zero are
-defaults. Omitting `texture` produces a solid-color trail. `texture.source` selects
-the common effect artwork or the current enemy's artwork, with optional `slot`
-(default zero). Enemy styles named after a representative character still use
-the current enemy's textures. Missing joints, styles or images omit the optional
-trail with a diagnostic; paranoid mode reports an error.
-
-Figurines that display an existing character reference that character's GLBs
-and textures directly. For example, Noishe's figurine uses the files under
-`meshes/characters/noishe/`. Editing those files changes both the character and
-the figurine. The figurine's `model.json` retains its preview pose, scale,
-visibility and appearance settings. For a figurine-only mesh or texture edit,
-copy the file and change that figurine's reference to the copy.
-
-Model layers put `mesh`, `textures`, `materials`, motion choices and attachment
-settings together; there is no nested `scene` object. A preview model needs only
-its `parts` list. Scale defaults to 1, elevation to 0, hidden geometry to an empty
-list and scripted behavior to absent. Model documents use the library's format
-version. Empty texture/material lists and resource slot zero are omitted.
-
-Geometry visibility follows the GLB hierarchy. A mesh belongs to its nearest
-parent joint with a `resonance_bone` custom property, or to itself if the mesh
-node has that property. Ordinary editor grouping nodes are allowed between the
-mesh and joint. Moving the mesh to another joint changes which geometry a script
-toggle hides; the joint's skeletal children keep animating. Unparented meshes
-have no joint visibility binding. Several instances of one mesh combine their
-joint bindings. No parallel `material_nodes` list is authored in JSON.
-
-The `hidden_geometry` list uses those GLB joint names. Rename a joint and its
-explicit named references together. Keep its `resonance_bone` property when
-reordering nodes: existing scripts use that gameplay index. The reader prepares
-the names and visibility bindings from the requested mesh once, with no library
-scan or media identity check.
-
-Each model part's `materials` list assigns a surface recipe to GLB mesh indices.
-For example, `{"meshes":[0,2,3],"color":{"texture":1}}` uses the same surface
-on three meshes. Edit that recipe once to change all three. Every mesh must have
-exactly one assignment; move a mesh index to a new entry to give it a different
-material. Texture indices select the part's `textures` list.
-
-Materials default to vertex color enabled, opaque blending, depth writes and
-back-face culling. Texture samplers default to linear filtering and repeating UVs.
-Set `blend`, `vertex_color`, `depth_write`, `cull`, `wrap_u`, `wrap_v`,
-`nearest_min` or `nearest_mag` only when different. An optional `draw_order` array
-gives one priority per listed mesh; lower numbers draw first. When omitted, each
-mesh index is its priority. Preserve an existing priority array when repainting.
-The less common `multiply` and `image:"capture"` settings select a second texture
-and the captured scene respectively.
-
-Every texture is BC7, whose blocks cover four by four pixels. The importer never
-resamples: an interface image of another size gains transparent padding and
-declares the padded `size`.
-
-The console wraps a repeating texture with `coordinate & (size - 1)`, which only
-tiles when the size is a power of two; at any other size it skips texels and
-shows a different, larger image. The importer stores that image for the few
-model textures affected, so they repeat as they do on the console. Their binding
-carries `"scale":[[15,16],[129,256]]`: the fraction per axis already applied to
-the mesh coordinates, which animated offsets follow.
-
-Body and outline layers share identical palette images within their model's
-texture directory. Editing one file changes every layer referring to it. To
-change one layer independently, copy the texture and update that layer's path.
-Empty appearance channels and node bindings, zero translations, disabled autoplay
-and empty animation lists are omitted. Their defaults require no JSON entries.
-Dynamic geometry uses a `draws` list to assign each material once:
+Music entries own a recording and an optional room preset:
 
 ```json
 {
-  "mesh": "meshes/characters/example/meshes/part-0.glb",
-  "textures": ["meshes/characters/example/textures/part-0-texture-0.ktx2"],
-  "draws": [
-    {
-      "meshes": [0, 2, 3],
-      "recipe": [{"multiply_texture": 0}],
-      "textures": [{"image": 0}]
-    },
-    {"meshes": [1]}
-  ]
+  "file":"audio/music/old-familiar-scent/music.flac",
+  "reverb":{"coloration":0.8,"mix":0.7,"decay_seconds":3.6,"damping":0.6,"predelay_seconds":0.08}
 }
 ```
 
-The first group multiplies vertex colors by texture slot 0. The second uses
-vertex colors alone. Edit the group once to change all its meshes, or move a
-mesh to its own group. `draw_order` defaults to the corresponding GLB mesh index;
-an explicit array preserves exceptional priorities. A `node` names a GLB joint
-controlling the draw's visibility. Names and index counts belong to the GLB and
-are not repeated in the JSON. An empty draw uses `null` in `meshes` and an explicit
-order; it has no geometry to render.
+Copy the referenced FLAC into a mod to replace the recording. A new Music resource
+needs its own `music.jsonc` and an actual typed consumer. `bindings/music.jsonc`
+only adapts existing native song requests. A missing `reverb` leaves the current
+live effects preset unchanged. Imported music recordings already contain baked
+reverb; a replacement FLAC may deliberately be dry. A selected preset changes the
+live effects bus, not the recording samples.
 
-A `recipe` is an ordered list of color operations: `multiply_texture`,
-`replace_texture`, `decal_texture`, `blend_texture`, `add_texture`,
-`subtract_texture`, `default_view_texture`, or the string `multiply_vertex_color`.
-Texture operations take a stage number. Omitted or empty recipes use vertex
-colors; `"recipe":"inherit"` explicitly requires prior caller material state.
-Inherited and complex operations retain their meaning even when the current
-renderer cannot play them. There is no numeric GPU stage count to keep in sync.
-A draw's texture bindings select `image` slots, with `stage` defaulting to zero.
-Optional wrapping and filtering override the usual repeating UVs and linear
-filters. Caller palette names, when needed, are symbols in `table`, not paths.
+Music accepts mono or stereo 16-bit FLAC at 8–192 kHz for up to one hour.
+Declare the total frame count. To loop a song, set both `LOOPSTART` and
+`LOOPEND` Vorbis comments in zero-based sample frames. The end is exclusive.
+A stereo frame includes both channels. The introduction plays once, then the
+loop repeats without a crossfade. Omit both tags to play the song once.
+Already playing music retains its selected file handle.
 
-Geometry with its own palette lists it directly in `textures`. A simple slot is
-a KTX2 path; a slot with variants or sampler overrides uses
-`{"images":["first.ktx2","second.ktx2"],"sampler":{...}}`.
-A `null` entry preserves an unused slot. Omit `textures` for an empty local
-palette. Geometry receiving images from its caller uses `"textures":"caller"`.
-
-An image bank selected by its own resource ID uses the same array notation.
-A single clamp/linear image can be referenced directly as a KTX2 path. Image-bank
-sampling defaults to clamped UVs, linear filtering and zero LOD settings. Share
-other sampling settings once with a bank object:
+A Sound owner uses one of two actual representations:
 
 ```json
-{"sampler":{"wrap":["repeat","repeat"]},"entries":["effects/ring.ktx2","effects/glow.ktx2"]}
+{"kind":"effect","file":"audio/sounds/my-mod/chime/recipe.jsonc"}
 ```
-
-An entry's `sampler` replaces the whole shared sampler; `{}` explicitly selects
-the clamp/linear defaults. Model draw samplers retain their own repeat default.
-KTX2 owns compression, pixels, dimensions and mip levels. Source texture-table
-names and importer alpha estimates are absent from the authoring data.
-
-Location captions live under `ui/location-titles/`. For example, `iselia.json`
-contains four image paths: the shared frame line, shared ornaments, the subtitle,
-and the location name. `null` means no image in that slot. Luin's Rebirth,
-Devastation and Hope captions share the location name while keeping separate
-subtitles. Field `overlays` maps native resource IDs directly to these banks.
-
-Ending artwork lives in `ui/ending/`, emotion bubbles in `ui/emotions/`, and
-controller images in `ui/controls/gamecube/`, selected by `ui/controls/gamecube.json`.
-The GameCube name describes the pictured controller. Future importers can publish
-other controller art using the same bank format. The separately animated letters
-in `ui/ending/fin.json` retain their individual slots. Shared light and ring images
-live under `effects/overlays/`. Global resource mappings and field bindings refer
-to the same artwork. Edit the image to change its pixels or size; edit a bank path
-to substitute a different image. Overlay banks use only the base palette.
-
-Party artwork lives directly in `battle/party/<character>/<costume>/party.json`.
-Outfits use their title names, such as `lloyd/nobleman`, `colette/fair-lady` and
-`kratos/judgment`. The character's `mappings.json` maps machine costume IDs to
-these names. IDs selecting identical appearances share one entry; editing that
-entry changes every ID mapped to it. A mod can give an ID a separate copy by
-changing its mapping. Colette's `angel` entry keeps its distinct motions;
-Presea's `initial` entry keeps her initial story appearance. `alternate` remains
-a neutral label for Sheena's and Kratos's unidentified extra appearances.
-
-A costume's `parts` contain mesh and material bindings. Its `animations` section
-contains groups such as `{"parts":[0,1],"clips":[...]}`: the body and outline
-share one clip list, and an independent part can use another group. A part can
-belong to at most one group. Change a clip's `motion` or cloth-pose joint list
-once to affect every targeted part; there is no inheritance or external binding
-file. The resulting motion curves are still ordinary editable GLBs. Known battle
-roles use filenames such as `idle.glb`, `walk.glb` and `guard.glb`; unconfirmed
-roles retain neutral numbered names. The `slots` list binds the game's requests.
-
-Shared meshes remain under `meshes/characters/`, with the same outfit names.
-Colette's reusable wings keep one shared model document. Clips shared by several
-costumes live under `battle/party/<character>/animations/`; clips specific to one
-costume remain with that costume. Party animation folders have flat filenames.
-Already shared field and bank clips retain their existing owners. There is no
-separate single-use party model wrapper, source ownership data or identity scan.
-
-Each character has one `victory.json`. A party entry selects it explicitly, for
-example `"victory":{"file":"battle/party/lloyd/victory.json","costume":"default"}`.
-The selected `costumes` entry maps the five gameplay selectors to `motion` paths
-and named local `timeline` references. The `timelines` section defines each
-choreography once, keeping `events` in tick order. Editing a shared timeline
-changes every costume that references it; to make a costume-specific change,
-add a named timeline and change that costume's reference. Distinct motion rigs
-retain their separate GLBs. Pose `start`, `blend` and `repeat` default to zero,
-zero and false; absent `end` uses the clip's end. `rate` stays explicit, including
-zero. An unsupported timeline retains its diagnostic reason.
-
-Hair and cloth dynamics live in a model part's `secondary_motion` array:
 
 ```json
-"secondary_motion": [
-  {
-    "name": "hair",
-    "joints": ["hair-root", "hair-middle", "hair-tip"],
-    "gravity": 0.4,
-    "damping": 0.7,
-    "attraction": 0.03
-  }
-]
+{"kind":"voice","source":"audio/sounds/my-mod/line/voice.flac"}
 ```
 
-The example joint names must be replaced with names from the model's GLB.
-The last joint is the terminal guide. A single gravity or damping value applies
-to every joint; an array supplies one value per joint in the same order. Damping
-is signed velocity feedback, so a negative value reverses the previous motion.
-`attraction` defaults to zero. In fields, model previews and battle actor bodies,
-a clip selects chains by name. Each selected chain uses the displayed model’s
-`pose_attraction`, which defaults to 0.2 and can be lower or higher than
-ordinary attraction. Battle equipment uses `attraction`.
-`preserve_rotation`, `lock_rotation_x` and `lock_rotation_y` default to false.
-An optional `collision_plane` names its GLB `anchor` and `normal`, with `offset`
-defaulting to zero and `strength` to one. Chain order is explicit and preserved.
+An effect's `file` can directly name a FLAC, or a `recipe.jsonc` containing `wave`,
+`silence` or `synthesized` playback. Effects keep cue volume, pan, shared voice
+allocation, slot replacement and reverb behavior. A recorded Voice source can
+have `sample_rate` to override its playback clock; FLAC header rate still describes
+its stored samples. Voice and effect roles are checked at their real consumers.
+A synthesized effect can supply an action voice, but a consumer requiring an
+original recorded stream cannot accept that role interchangeably.
 
-A chain label is independent of its GLB joint names. Renaming a joint requires
-updating its references in the model and animation files; renaming a chain
-requires updating its `pose_chains` selections. Unresolved imported chain roles
-retain explicit `unidentified` labels. They remain editable like other chains.
+A wave recipe exposes explicit cue behavior:
 
-Shared field motions live under `animations/characters/<name>/` when their
-character is known. `animations/mappings.json` translates the requested bank ID
-to that readable path. A bank's `.json` definition sits beside the `.glb`; there
-is no directory for each motion and no copy for each field, costume or model
-part. A genuinely field-local motion stays in that field's `animations/` folder.
+```json
+{
+  "kind":"wave",
+  "audio":"audio/sounds/my-mod/chime/audio.flac",
+  "loop":{"start_frame":12000,"end_frame":48000},
+  "gain":1,
+  "sends":[0,0],
+  "release_ms":5
+}
+```
 
-Each definition entry applies one `motion` to named `actors` and model `parts`.
-Actor names are the unique names in `meshes/mappings.json`, including aliases.
-Part indices select the model's ordered `parts` list. The usual `resource_slot`
-is 12 and is omitted. Optional `pose_chains` selects named hair/cloth chains
-whose pose-attraction setting applies to this performance.
+The recipe's loop end is **exclusive**.
+Omitting `loop` plays once. `gain` defaults to 1, `sends` to zero and `release_ms`
+to 5. Absent `reverbs` inherits the selected studio. Release controls stopping,
+not loop boundaries. Replacing a programmed cue with a recording replaces its
+whole audible result; keep synthesis when instrument evolution matters.
 
-Models bind the shared GLB's curves by joint name, independently of node order.
-Missing channels retain each model's own rest values. A `joints` object lists
-only exceptions: `"hips": "mo6-hips"` routes that clip joint to the model's hips;
-`"cape": null` leaves that model joint unanimated. An absent entry uses the same
-name in both files. These are ordinary model bindings; curves, timing and affine
-transform helpers remain in the standard GLB. No original-format data is needed.
+Recorded speech uses mono/stereo PCM16 FLAC, with playback rates in 8–96 kHz.
+Wave headers supply actual channel count, length and source rate. Replacing a
+recording updates its duration at the next preparation. A silent voice is an
+explicit source clock, without an empty FLAC:
 
-Editing one GLB updates all its users. To change one actor independently, copy
-the file under a new readable name and change that actor's `motion` reference.
-Split a definition row if it selects several actors. Preserve its part and
-secondary-motion selections. A field's `local_animations` can override its own
-selection without copying all the animation data.
+```json
+{"kind":"voice","source":{"silence":{"frames":64000,"sample_rate":32000,"channels":1}}}
+```
 
-For example, bank 65558 maps to `characters/lloyd/motion-e221`, with the motion at
-`animations/characters/lloyd/motion-e221.glb` and its targets in the adjacent
-`.json`. The action behind `e221` is not established, so its numbered label stays
-explicit. Known actions such as `idle`, `walk`, `run` and `open-door` keep those
-names. `unassigned/` holds files whose owner is still unknown.
+An effect can instead use `{"kind":"silence","frames":320,"sample_rate":32000}`
+in its recipe. Silent instruments retain explicit frame/rate metadata beside their
+pitch/loop settings. Silence is timing content, not a placeholder to be dropped.
 
-- **Textures:** replace the referenced KTX2 file. It contains its pixels, color
-  space and mip levels together. Preserve authored mip levels when editing;
-  material sampling settings remain with the material. No per-image JSON or loose
-  PNG mip files are required.
-- **Geometry:** meshes use GLB. Preserve the material and skeleton bindings in
-  the owning model when replacing geometry.
-- **Animation:** clips use standard glTF 2.0 animation in `.glb`, editable with
-  Blender. Each file contains one action and named joints; established reference rigs
-  make character clips convenient to edit. Meshes and textures remain separate. Shared clips have direct references from their consumers. See
-  [animation authoring](motion-format.md) for the tested import/export settings.
-- **Music** uses mono or stereo 16-bit FLAC at 8–192 kHz, up to one hour.
-  The file must declare its total frame count. To loop, add both `LOOPSTART`
-  and `LOOPEND` Vorbis comments. Values count sample frames from zero, with
-  the end excluded. A stereo frame contains both channels. The introduction
-  plays once, then the selected range repeats without a crossfade. Omit both
-  tags to play the song once.
-  Nine original IDs share `placeholder.flac`. The ending uses `credits.flac`.
-  The title screen shares `tales-of-symphonia.flac` with song 1.
-- **Effects** map directly to a FLAC file or a compact JSON recipe. Use mono or
-  stereo 16-bit FLAC at 8–192 kHz for ordinary sounds. Recipes preserve programmed
-  pitch, timing, release, loops and auxiliary sends. Character voice recipes and
-  recordings live together in `audio/speech/battle/<speaker>/`. Other recipes use
-  shared samples such as `menu-confirm.flac` and `ring-fire.flac` in
-  `audio/effects/samples/`. Original storage banks do not create
-  directories. Unidentified sounds retain numbered `cue-NNNN` or `sample-NNNNN`
-  names until their meaning is established.
-  Editing a shared waveform changes every recipe that uses it. Source-only
-  program dumps and unused instruments stay outside this library in importer
-  diagnostics. Shared synthesis tables appear once in `audio/synthesis.json`.
-  For an effect with explicit loop points, use `{"kind":"wave",
-  "audio":"audio/effects/my-cue.flac","loop":{"start_frame":0,"end_frame":32000}}`.
+`audio/sounds/speech/battle/<speaker>/`, `speech/events/<scene>/`, `speech/skits/`
+and `speech/world/` keep named source owners. Unidentified recordings stay
+explicitly numbered. Reused native selectors can target the same named owner;
+independent owners are not merged because their samples match.
+`bindings/sounds.jsonc` and `bindings/voices.jsonc` retain distinct native domains.
+
+`audio/mix.jsonc` owns the 128-entry dialogue gain curve, named reverb presets and
+field/battle auxiliary-bus selections. Reverb coloration, mix and damping range
+0–1; decay is 0.01–10 seconds and predelay 0–0.1 seconds. `audio/menu.jsonc`
+selects named navigate/confirm/back/error Sound owners and optional acoustics.
+An edit to a shared sound affects all references; change the menu reference to
+make a menu-only variant. `audio/synthesis.jsonc` holds shared synthesis tables.
+
+Field dialogue completion uses the prepared recording/program clock and actual
+consumed audio frames. Skit `media.speed` scales recorded playback rates; imported
+skits use 1.000875. Synthesized voices keep their program clock and reject a
+recorded-rate override. Battle stream pause/replacement retains submitted PCM
+and release tails. Do not replace explicit silence, clocks or repeated events
+with estimated durations or trim audio without checking dialogue and battle use.
+
+## Programmed effects
+
+A synthesized `recipe.jsonc` contains `programs`, sample bindings and initial
+`voices`. For example, `"voices":[{"group":1,"notes":[{"program":88}]}]` starts
+program 88. The group participates in shared voice-allocation limits. Note
+settings default to key 60, velocity 127, pan 64, priority 10 and maximum voices
+255; channel defaults to zero.
+
+Programs are instruction arrays or explicit shared program paths under
+`audio/effects/programs/<name>/program.jsonc`. A shared program owns its
+`instructions` and sample bindings; it does not include another shared program.
+Each cue retains its own notes, groups and routing. Conflicting sample bindings
+for one selected sample ID are errors. Give a copied program a distinct local
+sample selector when it must use different pitch/loop/source settings.
+
+Sample FLACs remain under their actual shared owner, including
+`audio/effects/samples/`. Editing one changes every referencing recipe. Program
+and sample numbers are local code selectors, not resource keys. Preserve loop
+targets, instruction order, waits, release behavior and correlated random tests.
+A missing wait duration is not an explicit zero.
+
+| Setting | Unit or arithmetic |
+| --- | --- |
+| `milliseconds`, `wait_ms`, `period_ms`, ordinary envelope attack/decay/release | Milliseconds. |
+| Beat waits, `duration_ticks` | 384 ticks per quarter note; effects begin at 120 BPM, and a beat wait samples tempo when issued. |
+| `set_volume.factor` | Divide by 127; offsets use levels 0–127. |
+| `fade_volume.factor` | Divide by 128. |
+| `scale_volume.factor` | Integer `(volume >> 5) * factor >> 7`, not a percentage. |
+| `select_control.scale` | Signed 16.16 gain, shift right 16, clamp −8192…8191, then add 8192. |
+| Vibrato/pitch-envelope `depth_8` | Semitones divided by 256. Other pitch fields name cents, semitones or Hz. |
+| `pitch_sweep.period` | 16 ms steps; total change is `step_hz * period`; zero disables it. |
+| Ordinary envelope sustain | Linear 0–32767. |
+| DLS sustain | Logarithmic 0–193, through the attenuation table. |
+| DLS timecents/scales | Signed 16.16; seconds are `2^(timecents/1200)` after dividing by 65536. −2147483648 means immediate time or no scaling, according to the field. |
+| Allocation `set_age`/`add_age` | Preference 0–65535/signed change, not elapsed time. The initial age is 60000 over 7500 ms. |
+| `random_branch.minimum` | Random byte at least this value; probability `(256-minimum)/256`. |
 
 ## Movies
 
-The importer copies each original H4M once. To replace a movie, place an MKV
-under `movies/` and set the corresponding `movies/mappings/<id>.json` to its
-filename, for example `"opening.mkv"`. Each ID can select its own file.
+`movies/<name>/movie.jsonc` selects `file` and optional frame-cued `subtitles`.
+A subtitle cue without lines clears text. Nonempty lines retain explicit pixel
+positions. The importer copies each original H4M once. To replace a movie, put
+an MKV in your mod and change the `file` reference to its library-relative path.
+Playback selects the first audio track in either format.
 
 Use one Motion JPEG track with full-range 8-bit YCbCr frames up to 3840×2160
 and stereo FLAC audio at 8–96 kHz. Disable Matroska lacing so each video
@@ -805,10 +603,7 @@ the default frame duration between 10 and 100 ms, and the audio and video
 lengths within 100 ms of each other. Movies can have up to 100,000 frames
 and last up to one hour. Playback speed at 4K depends on the CPU and storage.
 
-Story subtitles in `ui/story-subtitles.json` use one-based frame numbers at
-the default frame rate. Keep a constant frame rate for the story introduction
-so timestamp gaps do not shift cues relative to the pictures. If you change
-the frame rate, retime the cues as well.
+Keep a constant frame rate for the story introduction or retime its subtitle cues.
 
 This FFmpeg example keeps the first soundtrack and exports a replacement movie.
 
@@ -816,52 +611,6 @@ This FFmpeg example keeps the first soundtrack and exports a replacement movie.
 ffmpeg -i replacement.mp4 -map 0:v:0 -map 0:a:0 -c:v mjpeg -q:v 3 \
   -pix_fmt yuvj420p -c:a flac -sample_fmt s16 -ac 2 replacement.mkv
 ```
-
-## Texture-coordinate motion
-
-Scene and preview `texture_animations` select a texture and a `sequence`. A
-sequence is one motion or an ordered list of motions and individual `[u, v]`
-keyframes. Rates and durations use that entry's selected animation clock.
-One UV unit is the full width or height of the texture. For example:
-
-```json
-{"texture":8,"sequence":{"kind":"scroll","ticks":1000,"step":[0.001,0.001]}}
-```
-
-This advances both texture coordinates by 0.001 per tick, then loops after 1,000
-ticks. `origin` optionally sets the first offset. A `cycle` instead describes
-whole texture turns, wrapping the phase within each texture:
-`{"kind":"cycle","ticks":500,"turns":[2,-5]}` moves two turns horizontally and
-five in the reverse vertical direction during 500 ticks.
-
-An atlas uses row-major grid cells:
-
-```json
-{"texture":9,"sequence":{"kind":"atlas","grid":[1,8],"interval":20}}
-```
-
-This displays eight vertically arranged cells for twenty ticks each. `interval`
-defaults to one tick, `first` to cell zero, and `frames` to the whole grid. Set
-`frames` or `first` for a shorter sequence or another starting cell. Row offsets
-can extend beyond the grid when the material's texture wrapping calls for it.
-
-Use `{"kind":"hold","ticks":20,"offset":[0,0.5]}` to hold an offset; an omitted
-offset means `[0,0]`. An individual `[u,v]` pair lasts one tick. `delay_ticks`
-holds the first value before playback starts. `loop_from` selects the tick at
-which the repeating section starts; both settings default to zero. Selecting
-the last tick holds the final value. For an intro followed by a repeating scroll:
-
-```json
-{"texture":0,"loop_from":20,"sequence":[
-  {"kind":"hold","ticks":20},
-  {"kind":"scroll","ticks":100,"step":[0.01,0]}
-]}
-```
-
-Field entries select their actor, texture and clock outside the motion. Their
-timeline is `"motion":{"kind":"timeline","sequence":...}` with optional
-delay and loop settings beside `sequence`. Cinematic UV entries put `clock`,
-`texture` and `sequence` together. A sequence may contain at most 36,000 ticks.
 
 ## Battle visual effects
 
