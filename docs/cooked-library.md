@@ -614,671 +614,270 @@ ffmpeg -i replacement.mp4 -map 0:v:0 -map 0:a:0 -c:v mjpeg -q:v 3 \
 
 ## Battle visual effects
 
-Each effect bank has one `effects.json`. Its `programs` contain timed operations,
-`templates` holds named particle definitions, and `artwork` contains
-texture bindings and inline model declarations. Empty sections may be omitted.
-Shared battle effects live under `battle/effects/`; a scene, enemy or arena can
-also own an effect bank. Follow that owner's `effects` reference.
-
-Edit the schedule, template and model settings in this one file. For example,
-change an event's `at` value to change its emission time, or a particle template's
-`lifetime` to change how long it lasts. These clocks use battle ticks.
-Templates are named entries, for example `"templates":{"additive-shell":{...}}`.
-Each birth refers directly to that name. Rename a template and its references
-together; adding or reordering definitions does not change other births. Unused
-mod prototypes remain available. The common bank's `stun-bird` definition is
-also requested directly by gameplay, so keep that name.
-
-Program IDs still select positions in the `programs` array. An empty program is
-an intentional no-op and retains its ID. Shakes, notices and stage tints contain
-their settings directly in the timeline; they need no separate templates.
-
-One instruction can repeat without copying its settings:
-
-```json
-{"at":10,"repeat":20,"every":2,"kind":"spawn","particle":"additive-shell"}
-```
-
-This emits `additive-shell` twenty times, starting at tick 10 and waiting two
-ticks between emissions. Omitted `at` means zero, omitted `repeat` means once,
-and omitted `every` means the same tick (a burst). A repeated sequence uses
-`events`, whose times are relative to the start of each repetition:
-
-```json
-{"repeat":5,"every":10,"events":[
-  {"kind":"spawn","particle":"additive-shell"},
-  {"at":3,"kind":"spawn","particle":"alpha-billboard-quad"}
-]}
-```
-
-Instructions execute by time. At equal times, their expanded document order is
-preserved. Group members can themselves repeat an operation. Changing the count
-or interval changes that one sequence; it does not require editing a table of
-individual emission times. Each program may expand to at most 65,536 events.
-
-Ordinary particle settings are implicit: motion vectors, fade rates and counts
-start at zero; optional controls are absent; flags are false except that depth
-testing is enabled. Colors, geometry, texture selection, orientation and blend
-mode remain explicit. `blend` uses `"alpha"`, `"additive"` or `"subtractive"`;
-timeline and birth overrides use the same names. Add a setting to change it, for example
-`"velocity": [0, 2, 0]`, `"fade": [0, 0, 0, 8]` or `"depth_test": false`.
-An absent lifetime means the particle has no lifetime limit. These defaults are
-independent of the game's original storage format.
-
-Birth overrides distinguish an omitted setting from an explicit zero. For
-example, `"birth":{"velocity":[null,0,null],"lifetime":30}` sets vertical
-velocity to zero and lifetime to 30 ticks while keeping the other template
-values. A fixed value is just a number. A random choice uses a range such as
-`{"min":1,"max":5,"step":2}`, selecting 1, 3 or 5. `random_draws` takes that
-many fresh shared samples for each birth. A range's `draw` selects one of those
-samples starting at 0; using the same number in two settings correlates them.
-Negative references reuse earlier samples: `-1` is the last sample before this
-birth, `-2` is the one before that. These local references stay unchanged when a
-sequence repeats. Keep `reverse` to reverse a range while retaining its shared
-sample. A range without `draw` varies independently. A missing model-animation
-rate means normal speed; an explicit zero holds the selected frame.
-
-Delayed motion changes and model-parent bindings use `previous_spawn`: 1 selects
-the most recent particle birth, 2 selects the preceding birth, and so on. These
-references follow birth order, including repeated emissions; sounds and other
-feedback do not count as births.
-
-`artwork.textures` names established scopes: `actor`, `actor-secondary`, `scene`
-and `arena`. An atlas binding uses the same name, for example
-`"texture": {"kind":"atlas", "slot":"scene"}`. The shared banks retain
-`bank-0`, `bank-1`, `bank-10`, `bank-11` and `bank-12`: existing consumers do not
-establish a unique descriptive purpose for each. Model slots and palette choices
-remain local selectors; equal numbers across owners do not identify equal art.
-
-`artwork.models` maps model slots to their local declarations. Meshes and clips
-are ordinary GLBs in `models/`, and atlas images are KTX2 files in `textures/`.
-There is no per-model JSON file or per-model media directory. Shared monster
-geometry can still be referenced directly from its named monster owner.
-Atlas pages with identical contents share one image within their effect owner;
-the resident common and technique banks also share their atlas files. Each
-texture lists image references with authored `size` values in `images`; physical pixels come from KTX2
-headers, so replacing an atlas with a different size needs no JSON size edit.
-Without `palette_sets`, selectors follow image
-order: selector 0 uses the first image, selector 1 the second, and so on.
-Exceptional sets are short arrays, for example `"palette_sets": [[0, null, 1]]`.
-Here selector 1 is unavailable; selectors past the end are also unavailable.
-A number means every selector uses that image: `"palette_sets": [0]` describes
-one set that always uses image 0. An empty set `[]` has no available choices.
-Keep set positions because particle bindings select them by index. To separate
-two choices that share an image, add another image and change the desired entry.
-Repeated model images share one file; copy an image and change a reference if
-one use should become independent. Clip aliases share their original file while
-different variants keep distinct filenames.
-
-A mod can replace only `effects.json`, one GLB or one KTX2. Normal mode reports a
-broken optional model and keeps healthy models; paranoid mode rejects that
-error. Invalid JSON in the containing document remains an error.
-
-A stored battle scene has one `scene.json` containing its duration, action tracks,
-projectiles, camera and optional spell settings, alongside its `effects` reference.
-Empty collections and absent options are omitted. There is no separate rules file
-or local version. Scene cut-in `images` also declare KTX2 paths and coordinate sizes. Scene and skill ID mappings remain independent.
-
-## Programmed effects
-
-An ordinary effect is directly under `audio/effects/`, for example `navigate.json`
-or `door.json`. `audio/menu.json` selects the same navigate, confirm, cancel and
-error resources used elsewhere and supplies the menu's reverb environment.
-Replacing one of those shared recipes changes all its uses. To make a menu-only
-variant, copy it under a new name and change just that menu reference.
-
-A recipe contains `programs`, shared `samples`, and initial `voices`. For example,
-`"voices": [{"group":1,"notes":[{"program":88}]}]` starts program 88. The group
-shares voice-allocation limits across uses; it is editable behavior. A note's
-ordinary defaults are key 60, velocity 127, pan 64, priority 10 and maximum voices
-255. Set an explicit value to change it. Channel defaults to zero.
-
-A program value can be its instruction array or a direct reference, for example
-`"programs":{"660":"audio/programs/ring-prepare.json"}`. A shared program file
-contains `instructions` and their `samples`. Programs used only by one cue remain
-inline; repeated programs have one named owner. There is no catalogue to maintain
-and shared files cannot include other files. The cue keeps its own voice groups,
-notes, pan, pitch and priority.
-
-Edit a shared program to change every referencing cue. For a cue-specific edit,
-copy that program under a new filename and change just the cue's reference.
-Sample IDs used by several selected programs must have matching bindings; a
-conflicting path, root pitch or loop setting is an error. Use a distinct sample
-ID in the copied program when its binding should differ from another selected
-program. `unassigned-program-NNNN` retains an unidentified program; its number
-is a program ID, not a cue ID. Known uses have names such as `ring-prepare`,
-`recovery` and `silent-placeholder`. Cue names ending in `variant-NNNN` share
-that established program role but keep their own note and allocation settings.
-`silent-placeholder-NNNN` cues also keep their programmed lifetime and allocation
-behavior. A remaining `cue-NNNN` or `sample-NNNNN.flac` has no established sound
-identity. Instrument FLAC files contain the samples these programs play. Pitch,
-loop and silence settings belong beside each program's sample binding, with no
-per-instrument JSON sidecar.
-
-Instructions retain their order, random choices, loop targets and release rules.
-Ordinary false flags, absent curves/wait durations and zero cents/offsets are
-omitted. For example, `{"operation":"wait","sample_end":true}` waits for the
-sample to end; `{"operation":"wait","milliseconds":100}` waits 100 ms. A
-missing duration does not mean zero. Effect definitions use the root layout
-version instead of repeating a version in every recipe.
-
-The compact instructions retain their existing integer arithmetic. Their units
-are:
-
-| Setting | Meaning |
-| --- | --- |
-| `milliseconds`, `wait_ms`, `period_ms`, envelope `attack_ms` / `decay_ms` / `release_ms` | Milliseconds. |
-| `beat_wait.ticks`, recipe `duration_ticks` | 384 ticks per quarter note. Effects start at 120 BPM; a beat wait samples the tempo when issued. |
-| `set_volume.factor` | Divide by 127; an offset uses volume levels 0–127. |
-| `fade_volume.factor` | Divide by 128. |
-| `scale_volume.factor` | Divide by 4096, retaining integer rounding: `(volume >> 5) * factor >> 7`. These factors are not percentages. |
-| `select_control.scale` | Signed 16.16 gain: multiply the signed source control, shift right 16, clamp to −8192…8191, then add 8192. |
-| `vibrato.depth_8`, `pitch_envelope.depth_8` | Divide by 256 for semitones. Other pitch fields explicitly use semitones, cents or Hz. |
-| `pitch_sweep.period` | Number of 16 ms steps. Duration is `period * 16` ms; total change is `step_hz * period` Hz. Zero disables the sweep. |
-| Ordinary envelope `sustain` | Linear level 0–32767. |
-| DLS envelope `sustain` | Logarithmic level 0 (silent) through 193 (full), resolved through the attenuation table; not linear gain. |
-| DLS `attack_timecents`, `decay_timecents`, velocity/key scales | Signed 16.16 timecents. Apply note-dependent scaling, divide by 65536, then duration is `2^(timecents / 1200)` seconds. A time of −2147483648 means immediate; that scale value means no adjustment. |
-| `set_age.value`, `add_age.value` | Voice-allocation preference 0–65535 and a signed change to it, not elapsed time. `age_period.milliseconds` is its ramp to zero; a new voice starts at 60000 over 7500 ms. |
-| `random_branch.minimum` | Branch when a random byte is at least this value: probability `(256 - minimum) / 256`. |
-
-Program, instruction and loop targets select actual code entries. Keep their
-references consistent when editing control flow; numeric targets are not media
-filenames.
-
-## Battle arenas
-
-An arena lives in a directory such as `battle/arenas/iselia-classroom/`.
-`arena.json` contains an ordered `layers` list, and the GLBs and model textures
-sit beside it. Each layer has a readable `name` and an inline `model` using the
-same material and GLB conventions as other models. There is no layer JSON file.
-`battle/arenas/mappings.json` connects arena IDs to these directories.
-
-The first layer supplies the attachment skeleton. Other layers can set `joint`
-to a joint name from that GLB, for example `"joint": "tree-anchor"`. Rename the
-joint in its model and animation GLBs and update this reference together; node
-indices are not authoring data.
-Layer names are labels and may be changed freely. An optional `foreground: true`
-draws a layer after the combatants. Foreground layers follow their list order;
-adding scenery does not silently turn it into a foreground layer.
-
-Animated layers default to half a clip frame per battle update; `animation_rate`
-overrides that speed. Per-layer `texture_animations` holds scrolling or atlas
-clocks. Set `minimum_alpha` (0–255) to fade a layer when it obscures the battle's
-camera focus. The arena's `fade_step` defaults to 24 opacity units per update.
-Omit `minimum_alpha` for a layer that should not fade.
-
-`light_position`, optional fog, scene placement and actor lighting belong to the
-arena. Neutral RGB tint is 64 and opaque alpha is 255; neutral colors, zero
-translation/yaw and other ordinary settings can be omitted. Arena effect programs
-and their image definitions live once in `effects.json`. Identical scenery meshes
-and model images share one editable file; placements and material choices stay
-with each layer. Point a layer at a new mesh or image to make that edit independent.
-Seven unidentified arena locations retain explicit
-fallback names; numbered location variants are distinct settings, not duplicates.
-
-## Battle voices
-
-Known speakers use their names, never native archive labels such as `btl-01`.
-The importer translates source IDs into these names; the cooked mappings connect
-runtime IDs directly to the resulting paths.
-
-Single-character recordings use the speaker's folder, for example
-`audio/speech/battle/lloyd/unison-call.flac` and
-`audio/speech/battle/colette/photon-blast.flac`. Combined victory recordings live
-under `audio/speech/battle/victory/`, with their participants and situation in the
-filename. Each recording stays in one file. Unidentified event lines retain
-explicit `events/voice-NNNN.flac` names until their speaker is established.
-
-On party defeat, each surviving enemy plays its optional `voices.enemy_victory`
-sound once it returns to idle. Its body uses the victory motion when available,
-with taunt as a fallback. Set `traits.suppress_victory_motion` to skip the pose
-while allowing the voice.
-
-A character's battle recordings have names such as
-`audio/speech/battle/lloyd/hurt-01.flac`, `lloyd/guard.flac`,
-`lloyd/demon-fang.flac`, and `colette/victory-01.flac`.
-A recipe beside a FLAC retains required pitch, envelope, loop or routing behavior.
-The same recording can be referenced by several recipes.
-
-`audio/mappings.json` translates sound cue IDs to paths relative to `audio/`.
-It includes both ordinary effects and character voice recipes. Stream voice IDs
-remain in `audio/speech/mappings.json`, relative to `audio/speech/`.
-These are two existing ID namespaces, not two copies of the recordings.
-
-An `-alternate.flac` suffix identifies a different source encoding of a line.
-Its decoded samples differ, so editing it does not change the other version.
-Confirmed identical stream recordings share one file. Numbered `voice-NNNN`
-entries retain an unidentified purpose; `unassigned/` means the speaker has not
-been established. These are explicit gaps in the importer naming data.
-
-## Event dialogue
-
-Event recordings live under `audio/speech/events/<scene>/<speaker>-NNN.flac`.
-For example, the opening classroom dialogue is in `iselia-classroom/`, starting
-with `raine-001.flac`. Colette's letter is in `colettes-farewell-letter/`.
-These are descriptive scene names, independent of fields and source archives.
-A scene reused in several places still has one set of recordings.
-
-The numbers order the scene's lines and fragments. They do not identify alternate
-takes. Unidentified speakers have an explicit `unidentified-NNN.flac` filename.
-A recording reused by different speakers can have a name such as
-`colette-or-genis-001.flac`. Editing it changes both uses. The nine overworld
-lines remain shared in `audio/speech/world/`.
-
-Replace a FLAC file to change its audio. To rename or move it, update its paths in
-`audio/speech/mappings.json`, relative to `audio/speech/`. Multiple IDs can point
-straight to the same FLAC. There are no per-scene or per-recording JSON wrappers.
-Edit the associated field's `messages.json` when changing its displayed dialogue.
-Silent timing entries have `silent` in their descriptive mapping names and no
-FLAC file. Their frame counts and sample rates control dialogue timing. Unused
-silent placeholders have `events/unassigned/` names without an empty directory.
-
-## Original scenarios and saves
-
-Original `.ssb` scenarios remain bytecode. Edit dialogue through `messages.json`.
-For instruction changes, keep a working assembly file outside the library:
-
-```sh
-symphonia-script scenario disassemble /path/to/scenario.ssb work/scenario.ssasm
-symphonia-script scenario assemble work/scenario.ssasm /path/to/mod/scenario.ssb
-```
-
-Use the original relative scenario path in your mod. The selected `.ssb` is
-authoritative; assembly validates it before replacing the target. This is
-instruction-level editing: changing instruction sizes can require updating the
-explicit registry and auxiliary table layout. Authored `.sym` modules are already
-readable source and need no manual compilation.
-
-Saves contain a format version and gameplay state. Changing assets, scripts or
-rules does not invalidate saves. Loading resolves the saved location and required
-resources from the current library, without hashing or scanning unrelated assets.
-Unsupported save versions require a new game; no repair or migration is provided.
-An obsolete cooked layout requires a fresh cook. `content.json` contains the
-cooked format `version` and `game: "tales-of-symphonia"`. It describes the game,
-independently of the original release used by the importer; source platform,
-product code and revision are not cooked metadata. Changing the version does
-not convert files. A future Steam importer will target these same resource
-formats; this does not promise compatible mods or saves across different gameplay.
-
-## Dynamic resource IDs
-
-`resources/mappings.json` maps full script resource IDs directly to content.
-For example, `{"65536":{"geometry":"meshes/props/statue/scene.json"}}`
-selects a geometry document. An entry can instead select a GLB animation,
-textures, collision or a script. Model parts stay together under `parts`, with
-names such as `body`, `outline` and `floor-collision`; empty parts are omitted.
-References inside these typed entries are relative to the library root.
-
-Resource files live in their ordinary categories. Remaining party clips use
-`animations/characters/lloyd/unassigned-motion-7.glb`, for example. The actor is
-known; an unassigned motion number does not pretend to identify its action.
-Unknown owners use `animations/unassigned/resource-ID.glb`,
-`meshes/unassigned/resource-ID/` or a flat `textures/unassigned/resource-ID.json`
-bank beside its images. These are honest unknown identities, not archive or disc
-names. The machine ID mapping supplies the link; directory structure adds no
-loading rules.
-
-Dynamic skit image banks use names such as
-`skits/portraits/lloyd/angry-images.json` and point to the existing named portrait
-artwork. Editing an image changes both uses. Bank-specific sampler choices stay
-in the bank: editing those changes its dynamic use, while ordinary skit portrait
-playback keeps its own sampling. The order still defines image selectors.
-
-Dynamic NPC models live with their named character or prop. For example,
-`meshes/characters/yggdrasill/body.json` and `outline.json` describe dynamic draw
-bindings, while `model.json` holds the field model's behavior and materials.
-Both use the same files in `meshes/` and `textures/`: editing the shared GLB or
-KTX2 changes both uses. These are direct paths, without a second media registry.
-Unknown owners are explicitly named `unidentified-model-<id>` until identified.
-Small actor-service IDs are a different namespace from dynamic resource IDs;
-a matching number alone does not establish a shared character.
-
-Model packages keep `body.json`, `outline.json`, optional collision GLBs and
-an `animations/` folder directly under their owner. They need no `parts/body/geometry/`
-chain. Motion numbers are retained where their meaning is still unknown.
-
-For example, `{"65537":{"animation":"animations/gesture.glb"}}` selects the
-GLB directly. Its joints and animation channels are authoritative; there is no
-separate joint list, clip descriptor or per-clip directory. Several resource
-entries can refer to one shared clip. A resource with multiple clips uses named
-`parts`, each containing its own `animation` reference.
-
-A `null` entry is empty. `{"alias":65536}` selects another ID directly, so edits
-to its owner affect all aliases. Alias chains are rejected. `"unavailable"` and
-`"unsupported"` retain explicit limitations. Mods replace individual ID entries.
-
-These declarations do not make unsupported dynamic model/animation bindings
-playable. Normal field loading reads the catalogue, without decoding unused
-physical assets. The importer checks payloads explicitly during publication.
-
-## Party rules
-
-`battle/party/rules.json` keeps character settings together under `characters`.
-The ordinary `battle/party/mappings.json` binds gameplay IDs to these names and
-their artwork folders. There is no second character-name catalogue. For example,
-edit `characters.lloyd.profile.run_speed` for Lloyd's speed, or
-`characters.colette.body_collider` for Colette's standing capsule. Offsets and
-collider dimensions use world units. Each character also owns their default
-strategy, chanting pose sequence, casting voices, neutral contact sound,
-Over Limit voice and item-release offset. The profile's facial, casting and
-combat settings remain alongside that character.
-
-Strategies use named choices instead of three unexplained numbers. Lloyd's
-default is `{"target":"spread","techniques":"at-once","position":"frontlines"}`.
-Target choices are `nearest`, `farthest`, `leader`, `spread`, `flying`, `casting`,
-`lowest_hp` and `protect`. Technique choices are `at-once`, `keep-reserve`,
-`retain`, `save`, `do-not-use`, `moderation`, `heal` and `support`. Position choices
-are `frontlines`, `dont-pursue`, `hold-position`, `long-range-skills`,
-`long-range-magic` and `skills-and-magic`. The shared `technique_strategies` section
-sets combat thresholds for those technique choices, cooked from the original
-battle tables. `tp_reserve_percent` controls offensive technique admission and
-`healing_threshold_percent` controls which injured allies need healing.
-`idle_tp_reserve_percent` independently controls when ranged companions wait
-instead of using normal attacks. These reserves use the current TP percentage
-and an inclusive boundary: TP at or below the reserve is considered low.
-
-The saved Default position retains a broad ranged technique pool when the
-character's default is `long-range-skills` or `long-range-magic`. An explicit
-Long-Range choice permits ranged artes; an explicit Long-Range Magic choice
-permits spells. For example, setting `characters.lloyd.default_strategy.position`
-to `long-range-magic` lets Default open with Demon Fang, while explicitly choosing
-Long-Range Magic waits when Demon Fang is the only enabled technique. Committed
-combos use their own eligibility rules independently of these opening filters.
-
-`buff_max_level_advantage` controls whether AI considers support buffs. At battle
-entry, the engine subtracts the enemy roster's average level from the party
-roster's average level and clamps the result to -8..8. Buffs are considered when
-this difference is at most the configured limit, including equality. This value
-stays fixed through deaths and revivals. Healing and cures remain independent of
-the buff limit. Affordable support techniques can be used on Frontlines and below
-the offensive TP reserve. For example, with the default Save thresholds, Colette
-can cast Holy Song at 75% TP or less when the party's average level is at most
-the enemy average. Sheena only chooses an elemental seal when at least one enemy
-has a known weakness to its element.
-`do-not-use` blocks idle technique selection. In a committed combo,
-`skills-and-magic` overrides that restriction, matching the original. Other combo
-positions use the imported reserve: lowering `do-not-use.tp_reserve_percent`
-allows affordable combo techniques above that value while idle selection stays
-suppressed. For example, changing
-`technique_strategies.support.buff_max_level_advantage` from 8 to 0 limits buffs
-to battles against enemies of equal or higher average level.
-
-`target_strategies` maps the eight action choices to combat target handlers.
-For example, setting `target_strategies.scatter` to `nearest` makes the existing
-Scatter choice prefer the closest enemy. The choices are `attack-close`,
-`attack-far`, `attack-same`, `scatter`, `aim-high`, `block-magic`, `reduce` and
-`protect-friend`. Handler values are `nearest`, `farthest`, `leader`, `spread`,
-`flying`, `casting`, `lowest_hp` and `protect`. Keep all eight choices present.
-These changes apply to personal instructions and quick orders, while saved
-choice IDs, captions and edited preset names remain stable.
-
-The imported `casting` handler preserves the original Block Magic rule: its
-behavior changes after the acting character begins a spell. Protect Friend
-includes fallen allies and gives later roster entries priority on equal HP or
-distance. Scatter retries the full roster before falling back to nearest.
-
-`companion_positioning` holds shared movement limits: `idle_arrival_distance`
-(default 10), `formation_radius` (807.5), `formation_occupancy_unit` (100), and
-`approach_timeout_ticks` (300).
-These are imported from the game and may be edited independently. Hold Position
-suppresses autonomous attacks and support, while explicit technique commands
-remain available. Idle companions keep their current spot when their formation
-point is inside the radius; post-action return still uses the formation point.
-For an outside formation point, stationary active actors block idle movement
-when their distance is strictly below `formation_occupancy_unit * (positioning_radius + 1)`.
-The positioning radius comes from the obstacle's authored size. Equality is clear. Approaching and returning
-actors are ignored. A blocked idle destination keeps the companion in place;
-post-action return retains the clamped formation destination. Lowering the unit
-from 100 to 50 permits idle movement through a more crowded formation.
-
-`companion_normal_selection` imports `airborne_target_height` (100) and
-`colette_melee_gap` (150). Colette uses neutral on Frontlines and a throw on Don't
-Pursue or either ranged position; flying targets select the low throw. At 75% HP
-or above, a grounded target closer than the configured body gap selects neutral.
-Increasing the gap makes that healthy melee override apply farther away. The
-body gap includes the posed reception spheres. Her throw normals can admit an
-early combo arte even at level 30 or above.
-
-Technique `rules.capabilities.ai_target_scope` controls autonomous admission:
-`single` (the omitted default), `group`, or `either`. This comes from the game's
-technique table and is independent of the released effect's area. For example,
-Nurse and Acuteness use `group`, while Healing Circle uses `either` and can be
-admitted for a single wounded ally. A group support visit takes priority when
-multiple allies qualify, then falls back to single admission if needed. Buff
-visits count living allies, including allies who already have that buff. Explicit
-technique commands do not use this autonomous restriction.
-
-Technique `rules.capabilities.summon` is imported from the technique table and
-classifies techniques for Sheena's autonomous Over Limit selection. During Over
-Limit she considers that group; explicit technique commands retain their own
-admission path. The imported set contains her eleven ordinary spirit summons.
-
-After updating from layout 94–101, recook `battle-party-rules`, `techniques`,
-`battle-enemy-rules` for enemy 180, and `descriptor` for layout 102. Existing saves
-retain their strategy IDs.
-
-Enemy and party `profile.traits` can include `initial_weakness_known` and
-`initial_resistance_known`. These initial information flags are imported from
-the authored profiles; Ktugach starts with weakness information. Companions also
-learn from contact and Magic Lens. Weakness preference requires known information
-and an entry-level advantage at most 2. Known absorption or immunity excludes
-that offensive candidate. Saved contact discoveries seed later encounters;
-the two new Monster Book fields default to unknown in older saves, while a
-complete scan supplies both kinds of information.
-
-Each `casting_voices` section declares its common `fallback` once as a sound and
-duration in ticks. Its `default` and `techniques` select chants and releases.
-A sequence can override `fallback` with another sound/duration;
-`{"sound":null,"ticks":0}` explicitly disables it. An omitted override uses the
-caster's shared fallback. Changing that shared fallback affects all its uses,
-while explicit overrides stay independent. Technique keys currently use the
-battle-scene IDs, which are distinct from menu-technique IDs. Cues and recordings
-resolve through the audio mappings; their files have speaker and role names.
-
-`death_voice_pairs` lists `[victim, responding-character]` names. The existing
-special Lloyd-affinity selection still applies. `elemental_contact_sounds`
-names all eight elements; neutral cues belong to the individual characters.
-`lethal_rescue_names` names the five rescue captions by their role. Shared entry
-settings and references to the normal/martial attack tables remain in this same
-file. Only the nine playable profiles are published; unused source rows and
-unused policy columns are importer details.
-
-### Battle profile categories and casting
-
-Profiles use named `species`: `unknown`, `plant`, `undead`, `beast`, `magical`,
-`machine`, `human`, `bird`, `insect`, `aquatic`, `immaterial`, `dragon`, or `angel`.
-Equipment `species_bonus` uses the same names; omission means no species bonus.
-
-`size` is `small`, `medium` (default), `large`, or `huge`. These reserve respectively
-0, 1, 2, or 3 cells around the actor in the recovery-position grid. Each cell spans
-100 world units. Large and huge enemies resist Cyclone; huge participants request
-wide encounter framing. This does not scale the artwork: use `model_scale` for that.
-
-`recoil_weight` describes hit response rather than physical mass: `normal`
-(default) keeps the vertical impulse, `light` and `heavy` use the corresponding
-scales in `battle/recoil.json`, and `grounded` prevents launches. Heavy and grounded
-actors use a 12-tick falling blend; the other classes use 16 ticks.
-
-Casting settings live in one optional `casting` object. For example:
-
-```json
-"casting": { "base_ticks": 80, "release_start": 0, "chant_loop_start": 10 }
-```
-
-Only differences from these defaults need to be written:
-
-| Setting | Default and meaning |
-| --- | --- |
-| `base_ticks` | 120 chanting ticks before technique adjustments or an explicit enemy-action override |
-| `chant_once`, `chant_loop_start` | False, frame 0 |
-| `recovery_motion` | Absent; no closing gesture |
-| `opening_clip`, `release_clip` | `cast-opening` and `cast` |
-| `opening_start`, `release_start` | Frames 0 and 1; an explicit release start of **0** is distinct |
-| `opening_end`, `release_end` | Absent; use the animation's endpoint |
-| `opening_rate`, `release_rate` | 0.5 animation frames per tick; the release rate also controls ordinary chanting |
-| `opening_blend`, `release_blend` | 4 ticks |
-| `opening_repeat`, `release_repeat` | False |
-| `release_loop_start` | Frame 0 |
-
-The existing animation and spell schedules still determine when gestures play;
-these fields control their selected clips and playback. Resident spells keep their
-four-tick anticipation offset; `release_start` controls stored-scene playback.
-Original frame-zero,
-repeating and custom-loop gestures retain their own small overrides. There is no
-preset file or inheritance between actors.
-
-Other omitted profile defaults are `idle_variation: 30`, `stagger_threshold: 100`,
-`stagger_ticks: 60`, `guard_reduction: 75`, `guard_pressure_limit: 10`, `armor: 0`
-and no custom defeat motion when `death_motion` is omitted.
-Party guard pressure is still calculated from current maximum HP.
-
-### Battle expressions and shadows
-
-Each entry in `expressions` keeps one texture channel's settings together:
-
-```json
-"expressions": [
-  { "texture": "eyes", "frames": 16, "active": 4, "rescue": 10, "blink": [1, 2] },
-  { "texture": "mouth", "frames": 8, "active": 6, "rescue": 5 }
-]
-```
-
-`eyes` and `mouth` select the primary body's named `appearance` roles, so the same
-profile works with each costume's texture palette. An explicit number, such as
-`"texture": 2`, selects that zero-based palette slot on each body part. This is
-also respected for party characters; there is no hidden replacement of edited
-texture selections. Enemy channels retain explicit slots because different
-parts may use different images at the same slot, and two separately animated
-slots can share one image. Living Doll's slot 2 belongs to a later body part;
-Pumpkin Tree's slots 0 and 1 share an image but remain independent channels.
-
-`frames` counts vertically stacked atlas frames. `idle`, `active` and `rescue`
-select the resting, engaged and revival frames; each defaults to zero.
-`blink` supplies the half-closed and closed frames. Omission disables blinking;
-`blink_exclude` defaults to `[2, 3, 10]`, and an explicit empty list allows blinking
-on every expression. Each channel can have its own blink artwork and exclusions.
-Keep the array order when editing existing characters: action and event expression
-commands address these channels in order, with at most four channels. Story-forced
-party eyes still address the first channel. Profiles with no expression channels
-omit the list.
-
-Omitting `shadow` uses a footprint with scale 1 and RGBA `[16, 16, 16, 176]`.
-Use `"shadow": null` to disable it, or an object containing only overrides,
-such as `"shadow": { "scale": 0.75, "color": [24, 24, 24, 160] }`.
-The setting applies equally to party and enemy actors. The footprint follows
-the animated body and shrinks with altitude. Each joint in the model GLB
-participates unless its custom property `shadow_bounds` is false. In glTF JSON
-this is `"extras":{"shadow_bounds":false}` alongside its other properties.
-Rename joints freely without changing this choice. To exclude a swinging hand
-or decoration, set that joint's property to false; to include it, set true or
-remove the property. Preserve custom properties when exporting from an editor.
-The animation clip does not own this setting.
-
-### Battle profile anchors
-
-Enemy `enemy.json` profiles and `battle/party/rules.json` use GLB joint names for
-`head_anchor.bone` and `overlimit_bone`. Edit these names when changing a model's
-joint labels. The selected costume resolves its own joint names; there are no
-hidden party overrides.
-
-The head anchor positions stun and poison effects. Its optional `offset` is in
-actor-local coordinates, scaled with the body and rotated with its heading,
-independently of the joint's rotation. Targeting uses that same anchor when
-`target_anchor` is omitted (or set to `"head"`). Editing the head then moves both
-placements. To position the targeting indicator independently, use:
-
-```json
-"target_anchor": { "bone": "Bone_sebone01", "offset": [0, 20, 0] }
-```
-
-`"target_anchor": "center"` selects the actor's body center instead of a joint.
-A named root joint still means the joint, even if it is the first node in the GLB.
-The `overlimit_bone` name positions the activation burst; `overlimit_scale`
-continues to control its size. These settings do not change animation bindings.
-
-## Normal attacks
-
-Body poses use named `clip` selections such as `idle`, `guard`, `hurt`, `cast`,
-`cast-opening`, `knocked-down` and `get-up`. For example,
-`{"clip":"cast","start":1}` starts that body's cast animation at frame 1.
-The model's clip bindings still connect request IDs to editable GLBs; these
-names express the established body roles. An unidentified action uses `slot-30`,
-for example. Initial, defeat and casting-recovery motion overrides use the same
-names. Omit a defeat override for ordinary defeat behavior. Carried models and
-particle animation banks have independent local slots; their numbers do not
-claim the body's motion roles.
-
-Poses default to rate 0.5 animation frames per tick, a four-tick blend, start
-frame zero, the clip's endpoint and no repeat. Explicit zero rates/blends and
-other variants remain valid. Hit definitions require their damage `kind` and
-`power`; omitted ordinary settings are:
-
-| Hit setting | Default |
-| --- | --- |
-| `element` | `inherited` |
-| `guard_pressure` | 1 |
-| `hitstun` | 20 ticks |
-| `cooldown` | 30 ticks |
-| `stun_chance` | 1 percent |
-| `stagger` | 1 |
-| `recoil` | Pattern 1 in `battle/recoil.json` |
-
-Explicit zero values override these defaults. Enemy attacks omit zero `armor`.
-Changing one contact or pose keeps other authored variants independent; there is
-no shared preset file or inheritance between actors.
-
-`battle/party/normal-attacks.json` contains named characters and their seven
-attack roles: `neutral`, `rising`, `thrust`, `low`, `finisher`, `aerial-slash`
-and `aerial-thrust`. Its small `mappings` section connects character IDs to these
-editable names. All definitions stay in this one file.
-
-Select `characters.lloyd.attacks.neutral`, for example, to change Lloyd's neutral
-attack. `duration`, `chain_at`, `chain_retry_at`, `recovery` and event timestamps are gameplay
-ticks. The optional `combo_input_until` is the last tick that accepts a player
-follow-up. It defaults to `duration`. An accepted input can wait until its chain
-point after this deadline. The optional `recovery_pose` plays when the attack enters ordinary
-recovery without chaining. Each event is `[tick, command]`; order at the same
-tick is significant.
-`reach` is `[maximum, minimum]` in world units. Poses retain clip frame units and
-their explicit playback rate; a rate of zero holds the frame.
-
-Combo choices use names, for example:
-
-```json
-"continuation": {
-  "directions": ["rising", "thrust", "low"],
-  "fallback": "finisher"
-}
-```
-
-Grounded up selects `rising`, down selects `thrust`, and side input selects
-`low`. In the air, down selects `aerial-thrust`; other inputs select
-`aerial-slash`. `directions` lists allowed successors; `fallback` is the choice
-for other input. An omitted continuation ends the normal combo. An omitted
-`chain_at` means no chaining timestamp, rather than tick zero. `chain_retry_at`
-adds a second link. A player input received between links waits for this second
-link. Automatic actors check each authored age once.
-The imported secondary ages are 71 for Colette's thrust and 43 for Sheena's
-finisher, including pose holds. Keep a retry at or after `chain_at` and within
-`duration`.
-
-For the first party `neutral`, `thrust` or `low` normal, a `forward` event supplies
-a minimum speed and preserves a faster approach. Other normals and later links
-assign the authored value. Automatic normal entry carries its approach speed into
-that first attack.
-
-A contact's `hit` can hold its settings directly or a name in the same
-character's `hits` section. Editing `characters.lloyd.hits.neutral` changes all four
-contacts that use that recipe (neutral, aerial slash and both finisher hits). Copy the settings into one contact to make it
-independent. These references also work for thrown weapons and projectile hit
-overrides. An absent projectile hit keeps its existing recipe; a fixed power of
-zero remains an explicit override. Ordinary false flags and absent controls
-are omitted.
-
-An identical entire track can refer directly to another role, such as Raine's
-`"aerial-thrust": "aerial-slash"`. Replace that name with a copied attack object
-to edit it independently. References cannot chain or form cycles. The file has
-no external include graph or per-character wrappers.
+Native banks use real `effects.jsonc` supporting documents, including
+`battle/effects/common/effects.jsonc`, `battle/effects/techniques/effects.jsonc`,
+and selected enemy/scene/arena banks (enemy banks are under their `effects/`
+subdirectory). Authored actions reference independently
+keyed `battle/effects/<name>/effect.jsonc` resources, whose first program is the
+root. These retain the same program/template/artwork format; the typed reference
+selects the owner instead of allocating an original effect number.
+
+`programs` is an ordered program list, `templates` names particles, and `artwork`
+contains texture scopes and inline models. Empty native programs are intentional
+no-ops that retain their request index. Rename a template and every birth using
+it together; the common `stun-bird` name is also selected directly by gameplay.
+
+Schedules use battle ticks. An instruction such as
+`{"at":10,"repeat":20,"every":2,"kind":"spawn","particle":"additive-shell"}`
+emits twenty births two ticks apart. Defaults are at zero, repeat once and every
+zero (a same-tick burst). A group has `repeat`, `every` and `events` with relative
+times. Expansion preserves document order for equal times and permits at most
+65,536 events per program. `previous_spawn:1` selects the latest earlier birth;
+sounds/notices do not count as births.
+
+Particle defaults leave motion, fades and counts zero and optional controls
+absent; depth testing is enabled. Blend is alpha/additive/subtractive. No lifetime
+means no lifetime limit. Birth overrides distinguish absence from explicit zero:
+`"velocity":[null,0,null]` keeps X/Z and clears Y. A fixed value is a number;
+`{"min":1,"max":5,"step":2}` selects 1, 3 or 5. `random_draws` allocates shared
+samples; range `draw` references them from zero. Negative draw indices reuse prior
+samples, and repeated references preserve correlation. `reverse` preserves the
+sample while reversing its range. Omitted draw varies independently.
+
+Artwork scopes include actor, actor-secondary, scene, arena and retained numbered
+banks whose exact role is unknown. Texture/palette selectors are local to the
+bank. Atlas images declare their coordinate sizes; replacing physical resolution
+does not change rectangles. Without exceptional `palette_sets`, selectors follow
+image order. Keep explicit unavailable slots (`null`), repeated image choices and
+set positions: they are behavior, not deduplication opportunities.
+
+Inline artwork models refer to GLBs/clips and KTX2 files under their actual owner.
+A missing optional model can be diagnosed and omitted in normal mode; strict
+mode rejects it. Containing document/rule errors are not silently replaced.
+
+## Arte rules, actions and learning
+
+`battle/artes/<name>/arte.jsonc` owns `rules`, optional `menu`, `text` and a typed
+`action` key. The adjacent `action.jsonc` is a separate Action facet. Change
+`rules.tp_cost`, learning conditions or captions at their real owner, rather than
+editing a global technique catalogue. Owner suffixes distinguish genuinely
+different native variants; equal display names do not imply equal rules.
+
+`menu` keeps TP-percent display, category rank, event-only visibility, ordered
+`forget_with`, field-use and elemental-base choices. Cost, level, element and
+Unison eligibility come from gameplay rules. An absent element is non-elemental;
+explicit elemental variants are separate entries. Optional caption failures are
+handled independently from valid rules.
+
+`characters/<name>/learning.jsonc` is a map of stable contribution names to
+`{arte:<full key>,order:<integer>}`. Patch this map to add a learnable arte without
+replacing other contributions. Level/route/parent/grouped prerequisites remain
+rules on the referenced arte. Level-up learning and explicit acquisition retain
+their normal triggers; `initial.techniques` is a new-game choice, not a load hook.
+
+An Action has local `motions` and `execution`. Authored `martial` actions have
+`duration`, `recovery`, optional `chain_at`, optional `pose_sequence` and ordered
+`[tick,event]` pairs. Authored `spell` actions have cast/recovery/duration,
+origin, optional chant/release poses, keyed projectiles/effects/sounds and timed
+benefits. Haste demonstrates the spell path; Ghost Wolf demonstrates martial
+traversal, contacts and local motion names.
+
+Timeline ages are gameplay updates. GLB pose frames/rates are animation units;
+ordinary native playback advances 0.5 clip frames per update. Hit-stop, action
+speed, spell-slot, condition and cosmetic clocks retain their distinct rules.
+Equal-time events retain order. Pose sequences account for authored blend holds;
+absolute event ages do not silently move when the clip changes.
+
+`traverse_target` captures its endpoint at entry, uses a positive duration and
+clearance, and moves beginning on its scheduled tick. Events at start+duration
+run after the pass. Pass-through collision overrides end with the action or
+interruption. TP admission/payment, targeting, accuracy, damage, recovery and AI
+remain normal gameplay. Native-only specialized callbacks cannot be enabled by
+inventing new JSON fields; use the supported authored event and projectile types.
+
+Preparation captures the complete selected action/effect/sound/projectile closure,
+including actions that may be learned during battle. Playback does no loose-file
+loading. A new definition alone does not establish support for a new simulation
+algorithm. The seven example mods demonstrate supported acquisition and execution.
+
+## Normal attacks and native martial recipes
+
+Party profile `normal_attacks` maps all seven roles—neutral, rising, thrust, low,
+finisher, aerial-slash and aerial-thrust—to Action keys, reach, continuation and
+optional `chain_retry_at`. Replace that Action with an authored martial action to
+create a keyed attack. Imported Actions explicitly select `native_normal` with
+`original_character` and `role`; their retained decoder inputs live in
+`bindings/normal-attacks.jsonc`.
+
+Imported arte actions may instead select `native_recipe`; their recipes and
+owner bindings remain in `bindings/martial-attacks.jsonc`. These files expose
+native behavior at a declared adapter, not a registration space for new artes.
+Preserve actual native variant identities and explicit unsupported reasons.
+
+Grounded up/down/side continuations select rising/thrust/low; aerial down selects
+aerial-thrust and other aerial input selects aerial-slash. Omitted continuation
+ends a normal combo. `chain_at` absent is not tick zero. A retry must be at/after
+chain age and within duration; autonomous actors visit authored ages once, while
+manual input retains buffering. First neutral/thrust/low forward movement keeps
+a faster existing approach; later links use their assigned values.
+
+Poses use body clip names such as idle, guard, hurt, cast, cast-opening,
+knocked-down and get-up, or an explicitly unresolved slot label. Pose defaults
+are rate 0.5, blend four ticks, start zero, clip endpoint and no repeat. Explicit
+zero rates/blends remain meaningful. Hit kind and power are required; ordinary
+defaults include inherited element, guard pressure 1, hitstun 20, cooldown 30,
+stun chance 1%, stagger 1 and recoil pattern 1. Projectile hit omission inherits
+its recipe; explicit zero power is a real override. Reach remains `[maximum,minimum]`
+in world units, while pose start/end remain animation-frame values.
+
+## Party rules and battle profiles
+
+`characters/<name>/character.jsonc` selects `battle/profiles/<name>`.
+`profile.jsonc` owns that character's combat profile, standing capsule, default
+strategy, seven normal actions, chant sequence, casting voices, contact/Over Limit
+sounds and item-use offset. Capsule/offset values use world units. The standing
+capsules are maintained Resonance envelopes, distinct from posed reception geometry.
+
+`battle/party/rules.jsonc` contains genuinely shared technique/target strategies,
+companion positioning/normal selection, elemental contacts, entry settings,
+death-response pairs and rescue captions. It does not contain all character
+profiles. References to characters, artes and sounds are full typed keys.
+
+Default strategy has named target/techniques/position choices. Shared target
+handlers are nearest, farthest, leader, spread, flying, casting, lowest_hp and
+protect; keep all eight mapping entries. Technique policies include at-once,
+keep-reserve, retain, save, do-not-use, moderation, heal and support. Position
+policies include frontlines, dont-pursue, hold-position and ranged modes.
+
+TP reserves use inclusive boundaries. Offensive reserve, healing threshold and
+idle-normal reserve are separate. Buff admission compares the clamped −8…8
+entry roster average-level advantage against `buff_max_level_advantage`, including
+equality; deaths do not recompute it. Healing/cures remain independent. Hold
+Position suppresses autonomous actions, while explicit commands retain their
+admission. Default ranged posture and an explicitly selected ranged order can
+have different technique-opening filters; committed combos keep their own rules.
+
+Shared movement includes idle arrival distance, formation radius/occupancy and
+approach timeout. Equality at the occupancy distance is clear; approaching and
+returning actors do not obstruct the stationary occupancy test. Colette's normal
+selection uses airborne target height, body gap, posture and HP thresholds;
+changing reach or artwork alone does not redefine those rules. Arte
+`capabilities.ai_target_scope` and summon classification control autonomous
+selection separately from released effect area and explicit commands.
+
+Profiles use named species and size. Size small/medium/large/huge reserves 0/1/2/3
+100-unit positioning cells and affects existing recoil/framing behavior; it does
+not scale artwork. Recoil weight normal/light/heavy/grounded selects hit response,
+with grounded preventing launches. `battle/recoil.jsonc` owns impulse settings.
+Traits such as initially known weakness/resistance seed combat information;
+current discoveries and scans remain gameplay state.
+
+Casting lives in optional `profile.casting`. Defaults include base 120 ticks,
+cast-opening/cast clips, opening/release start frames 0/1, rates 0.5 and blends
+four ticks. Explicit release start zero differs from omission. Optional ends use
+the clip endpoint; repeat, chant-once/loop starts and recovery gestures are explicit. Spell schedules
+still decide when those gestures execute. `casting_voices` uses full Sound keys
+and Arte-key overrides. Preserve chant/fallback ticks and explicit disabled
+choices; selecting another recording does not erase those clock semantics.
+
+Other ordinary profile defaults include idle_variation 30, stagger_threshold 100,
+stagger_ticks 60, guard_reduction 75, guard_pressure_limit 10 and armor zero.
+An omitted death_motion uses ordinary defeat behavior. Party guard pressure still
+uses current maximum HP. Retain explicit native overrides rather than deleting
+them because another character uses the default.
+
+Expression channels keep their list order, with at most four. Texture roles eyes
+and mouth select each costume's appearance bindings; explicit numbers select
+palette slots, including independent channels that share one image. `frames`
+counts vertical atlas rows; idle/active/rescue default to zero. Optional blink
+frames and exclusions control blinking; an empty exclusion list allows every
+expression. Story eye commands still address their established channel.
+
+Omitted shadow uses the standard footprint; explicit `null` disables it. Scale
+and RGBA color override its appearance. GLB `shadow_bounds:false` excludes a joint
+from footprint bounds; preserve that custom property while exporting. Head and
+Over Limit anchors name actual GLB joints. Head offsets are actor-local and follow
+body scale/heading. `target_anchor` can use head, center or an independent named
+bone/offset. Renaming the model's joints requires updating these references.
+
+## Enemy rules
+
+`battle/enemies/<name>/enemy.jsonc` owns `monster`, required `rules`, optional
+`artwork` and optional native effects-bank key. Rules include profiles, capsules,
+action rows, targeting and presentation. A row's `execution` points to an Action;
+new authored martial/spell actions use the same executable owners as party artes.
+Native Enemy Actions explicitly select their original enemy/attack and use the
+retained `battle/native-enemy-actions/<name>/actions.jsonc` input.
+
+Native recipes may contain their local attacks, contacts and projectiles; retain
+their actual local names/selectors and explicit unsupported reason. Keyed authored
+projectiles instead live under `battle/projectiles/` and can be reused by several
+actions. Changing a shared definition changes all references; copy and redirect
+one reference for independence. Do not substitute a raw original number for a key.
+
+Enemy artwork refers to shared preview/body media or inline attachments/variants.
+Omitting artwork deliberately creates an enemy without a visible body. Once
+selected, its model/body mesh, rig and attachment structure are required: errors
+there fail in both normal and strict modes. Designated texture, motion, trail and
+effect-model handlers can instead report and omit that optional media in normal
+mode; strict mode rejects those failures. These local optional handlers do not
+make the selected body or attachment structure optional. Statistics, texture and
+weapon variants remain separate selections; unresolved native variants keep their
+explicit identity.
+
+## Battle arenas, formations and Unison
+
+An Arena's `arena.jsonc` contains ordered named layers with inline models,
+placement/lighting/fog and optional native effects. The first layer supplies the
+attachment skeleton; other layers may name a `joint` in it. `foreground:true`
+draws after combatants, preserving layer order. Animation rate defaults to half
+a clip frame per battle update. Optional `minimum_alpha` and arena `fade_step`
+(default 24 opacity units/update) control camera-obstruction fades. Neutral RGB
+tint is 64, opaque alpha 255. Meshes/images remain ordinary referenced media.
+
+A Formation entry names keyed enemies, counts and optional `[x,z]` positions in
+actor order. Count repeats adjacent identical actors. Omitted positions use
+normal placement. Reserves declare additional prepared enemy kinds without
+spawning them. `statistics_variant`, `texture_variant` and `weapon_variant`
+default independently to zero; hidden_name and escape_restricted default false.
+Music, celebration and entry voices default enabled.
+
+An EncounterPool's `pool.jsonc` contains ordered choices with full Formation keys
+and positive weights. Repeated choices and order affect which draw selects an
+encounter; keep them. Native request tables point to these entries, but new keyed
+formations/pools do not need consecutive numbers or a global pool registration.
+
+`battle/unison.jsonc` owns character-keyed `members`, Arte-keyed `placements`,
+ordered combinations and host settings. A member selects an Action opener,
+contact interval and optional Sound voice. A placement selects `matches` (another
+Arte key), distance, altitude and duration; matching identity is separate from
+placement. Split/edit one placement without changing its match key when existing
+combination recipes should still recognize it.
+
+Each combination has a keyed scene, explicit participant count, alternative
+ordered ingredient lists, duration and optional camera pitch/native provenance.
+Recipes retain repeated ingredients and selection priority. Empty alternatives
+disable that combination. Native opener/matching inputs remain explicit adapters
+under `bindings/`; authored additions need no invented native identity.
+
+Stored scenes keep duration, action tracks, projectiles, camera and spell settings
+in `scene.jsonc`, with their selected effects. Capture dependencies before use;
+changing a descriptor does not implement an unsupported native scene controller.
+Battle event `event.jsonc` selects its actors, readable scenario and optional text.
+
+Each party character's `victory.jsonc` maps costumes and gameplay selectors
+healthy-party/injured-leader/ordinary/rare/flawless to motion paths and named local
+timelines. Rare remains the one-in-ten ordinary alternative; story-specific
+selection rules still apply. Timelines retain event order and explicit zero rates.
+`battle/victory/groups.jsonc` keeps group selection order, participant/leader keys,
+conditions and correlated random-bit gates: set/clear bits are not interchangeable
+with a nominal independent percentage.
+
+`battle/defense-system.jsonc` owns its named enemies, exact arm joints, deployment,
+repair/revival timings, messages and camera/settings. Joint order follows formation
+arms. The native controller still owns its lifecycle. `battle/recoil.jsonc` retains
+explicit recoil selectors and named character recovery bonuses. Changing labels
+or array order must not redirect native requests.
 
 ## Shared field settings
 
