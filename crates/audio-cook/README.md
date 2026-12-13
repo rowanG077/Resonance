@@ -3,8 +3,8 @@
 This Rust crate reads original `.snd`/`.song` resources, decodes ADPCM, and
 compiles instruments, layered notes and controls into
 [`resonance-audio`](../audio/README.md) packages. It also cooks effect envelope PCM
-and gain automation. Original readers are importer-only; the player loads the
-versioned cooked packages.
+and gain automation. This is an offline reference tool. The Steam importer
+and GameCube visual mod both use Steam audio.
 
 | Modules | Responsibility |
 |---|---|
