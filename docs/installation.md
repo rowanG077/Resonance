@@ -61,12 +61,15 @@ cd resonance-vX.X.X-PLATFORM
 Replace the example version, platform and disc paths with your actual filenames.
 The importer reads both discs and creates `local/all-assets`. Importing can take
 some time and requires free disk space for temporary extraction and cooked assets.
-The game reads `local/all-assets` by default. v0.5.1 requires a full recook with
-the updated importer, including existing libraries.
-The importer also installs Ghost Wolf in `local/mods/000100-ghost-wolf`, preserving
-the arte in older saves.
-Cooking writes directly to its output and overwrites existing files; use a fresh
-output directory to avoid mixing asset versions or overwriting your edits.
+The game reads `local/all-assets` by default. A full import clears its output
+directory, so keep your mods and original disc images elsewhere.
+
+Libraries in format 141 or earlier need a full recook. The importer keeps
+existing Ghost Wolf files. To upgrade that mod, move `local/mods/000100-ghost-wolf`
+outside `local/mods` before recooking the base library. Keep the moved copy if
+you edited it. The importer installs the current Ghost Wolf format automatically
+in `local/mods/000100-ghost-wolf`. This release requires a new game for
+v0.5.1 saves.
 
 These builds are unsigned. On macOS, if Gatekeeper blocks a binary you trust,
 allow it in **System Settings → Privacy & Security → Open Anyway**. You may need
