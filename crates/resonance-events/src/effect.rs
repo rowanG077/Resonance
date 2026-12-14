@@ -1,6 +1,7 @@
 //! Billboard effects expressed as ordinary position, size, rotation and lifetime.
 pub use crate::emitter::fire::sprites as fire_sprites;
 pub(crate) mod emission;
+mod footstep;
 pub(crate) mod property;
 pub(crate) mod ring;
 pub(crate) mod station;
