@@ -278,6 +278,7 @@ pub(super) fn return_to_title(world: &mut World) -> Result<()> {
         ..Default::default()
     }));
     world.insert_resource(super::TitleActive);
+    super::scene::resume_title(world);
     world.resource_mut::<super::timing::Ready>().0 = false;
     let projection =
         super::title_field::projection(world.resource::<super::display::Display>().0.aspect());

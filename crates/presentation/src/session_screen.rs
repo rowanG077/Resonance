@@ -123,6 +123,7 @@ fn return_to_title(world: &mut World, load: bool) -> Result<()> {
     if let Some(events) = events {
         world.insert_resource(Events(events));
     }
+    crate::scene::resume_title(world);
     let entities: Vec<_> = world
         .query_filtered::<Entity, Or<(With<crate::TitleQuad>, With<crate::scene::PartRoot>)>>()
         .iter(world)
@@ -370,6 +371,7 @@ mod tests {
                 Visibility::Inherited,
             ))
             .id();
+        let title_mesh = world.spawn((ChildOf(title), Mesh3d::default())).id();
         let start = &library
             .document::<session::PartyRules>(session::PARTY_RULES)?
             .initial
@@ -394,6 +396,7 @@ mod tests {
                     .load::<Image>(data.art.background.path),
             );
             new_game::activate(world, session);
+            assert!(world.get::<Mesh3d>(title_mesh).is_none());
             world
                 .resource_mut::<Assets<TitleOutput>>()
                 .get_mut(&output)
@@ -438,6 +441,7 @@ mod tests {
                 Vec4::X
             );
             assert!(!world.contains_resource::<GameOver>());
+            assert!(world.get::<Mesh3d>(title_mesh).is_some());
             assert!(Arc::ptr_eq(
                 world
                     .resource::<crate::loading::Resident>()
