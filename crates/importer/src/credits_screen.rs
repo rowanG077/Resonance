@@ -291,7 +291,7 @@ pub fn cook_credits_screen(extracted: &Path, library: &Path) -> Result<()> {
         },
         blocks,
         music: Recording {
-            path: "audio/music/credits.wav".into(),
+            path: "audio/music/credits.flac".into(),
             sample_rate: None,
         },
         final_hold_ticks: 180,
@@ -299,12 +299,12 @@ pub fn cook_credits_screen(extracted: &Path, library: &Path) -> Result<()> {
     let mut json = serde_json::to_vec_pretty(&serde_json::to_value(&definition)?)?;
     json.push(b'\n');
     outputs.push(("ui/credits/credits.json".into(), json));
-    let wave = library.join("audio/music/credits.wav");
+    let wave = library.join("audio/music/credits.flac");
     let adx = native_archive::read_named(&files, &text::string(&exe, 0x801d_fad8)?)?;
     for (path, bytes) in outputs {
         let output = library.join(path);
         crate::output::write(&output, &bytes)?;
     }
-    audio_speech::write_adx_wave(&adx, &wave)?;
+    audio_speech::write_adx_flac(&adx, &wave)?;
     Ok(())
 }

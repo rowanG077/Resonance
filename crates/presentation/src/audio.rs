@@ -380,11 +380,10 @@ mod tests {
                 &mut samples,
             )?;
             for (id, path) in paths {
-                let mut wav = hound::WavReader::open(root.join(path))?;
-                assert_eq!(wav.spec().channels, 1);
-                let expected = wav
-                    .samples::<i16>()
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let bytes = fs::read(root.join(path))?;
+                let reader = resonance_content::flac::Reader::from_bytes(&bytes)?;
+                assert_eq!(reader.format().channels, 1);
+                let expected = reader.decode(32_000_000)?;
                 let sample = &loaded.resources().samples[&id];
                 assert_eq!(sample.pcm, expected, "{name} sample {id} decode");
             }

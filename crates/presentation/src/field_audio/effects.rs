@@ -18,7 +18,7 @@ struct Input {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field_audio::named_tests::{fixture, wav, write};
+    use crate::field_audio::named_tests::{fixture, flac, write};
     use resonance_audio::effect::{
         Definition,
         recipe::{ProgramSource, SharedProgram},
@@ -27,7 +27,7 @@ mod tests {
 
     const PATH: &str = "audio/effects/test-cue.json";
     const SHARED: &str = "audio/programs/shared.json";
-    const SAMPLE: &str = "audio/instruments/test.wav";
+    const SAMPLE: &str = "audio/instruments/test.flac";
     const REVERBS: [[f32; 5]; 2] = [[0.5, 0.5, 1., 0.5, 0.]; 2];
 
     fn prepare(
@@ -89,7 +89,7 @@ mod tests {
                     );
                     write(root.path(), SHARED, &serde_json::to_vec(&shared)?)?;
                 }
-                1 => write(root.path(), SAMPLE, &wav(&[8192, 4096], 22050)?)?,
+                1 => write(root.path(), SAMPLE, &flac(&[8192, 4096], 22050)?)?,
                 2 => {
                     let path = resonance_audio::effect::recipe::TABLES;
                     let mut tables: serde_json::Value =

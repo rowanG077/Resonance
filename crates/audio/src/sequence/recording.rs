@@ -30,19 +30,19 @@ pub struct Rendered {
 }
 
 /// Render the original introduction and a settled repeat, or a complete one-shot
-/// including its release/reverb. The writer must be stereo PCM16 at SOURCE_RATE.
-/// A caller publishes only after successful rendering and WAV finalization.
-pub fn render<W: Write + Seek, B: Read + Write + Seek>(
+/// including its release/reverb. Emit stereo PCM16 at SOURCE_RATE.
+/// A caller publishes only after successful rendering and FLAC finalization.
+pub fn render<B: Read + Write + Seek>(
     loaded: Arc<Loaded>,
     reverbs: [[f32; 5]; 2],
-    writer: &mut hound::WavWriter<W>,
+    write: &mut impl FnMut([i16; 2]) -> Result<()>,
     scratch: &mut B,
     cancelled: impl Fn() -> bool,
 ) -> Result<Rendered> {
     render_bounded(
         loaded,
         reverbs,
-        writer,
+        write,
         scratch,
         MAX_FRAMES,
         MAX_RECORDING_FRAMES,
@@ -50,10 +50,10 @@ pub fn render<W: Write + Seek, B: Read + Write + Seek>(
     )
 }
 
-fn render_bounded<W: Write + Seek, B: Read + Write + Seek>(
+fn render_bounded<B: Read + Write + Seek>(
     loaded: Arc<Loaded>,
     reverbs: [[f32; 5]; 2],
-    writer: &mut hound::WavWriter<W>,
+    write: &mut impl FnMut([i16; 2]) -> Result<()>,
     scratch: &mut B,
     mut limit: u64,
     recording_limit: u64,
@@ -63,14 +63,6 @@ fn render_bounded<W: Write + Seek, B: Read + Write + Seek>(
         loaded.score().origin == crate::data::ScoreOrigin::Sequence,
         "music recording requires a sequence"
     );
-    let spec = writer.spec();
-    ensure!(
-        spec.channels == 2
-            && spec.sample_rate == SOURCE_RATE
-            && spec.bits_per_sample == 16
-            && spec.sample_format == hound::SampleFormat::Int,
-        "music recording requires native-rate stereo PCM16 output"
-    );
     let looping = !loaded.score().loop_events.is_empty();
     let mut stream = Stream::new(loaded, looping)?;
     let mut studio = Studio::new(reverbs)?;
@@ -79,7 +71,7 @@ fn render_bounded<W: Write + Seek, B: Read + Write + Seek>(
     let mut block = [[[0; 2]; 3]; BLOCK_FRAMES];
     let mut history = VecDeque::new();
     // Hold only the lookahead window. Once a recurring boundary is verified,
-    // its following frames have not yet been committed to the WAV.
+    // its following frames have not yet been committed to the FLAC.
     let mut pending = VecDeque::<[i16; 2]>::new();
     let mut measuring = Vec::<Boundary>::new();
     let mut boundaries = Vec::<Boundary>::new();
@@ -102,9 +94,7 @@ fn render_bounded<W: Write + Seek, B: Read + Write + Seek>(
             if !looping && index >= length && studio.is_silent() {
                 ensure!(frames != 0, "music recording is empty");
                 for frame in pending.drain(..) {
-                    for sample in frame {
-                        writer.write_sample(sample)?;
-                    }
+                    write(frame)?;
                 }
                 return Ok(Rendered {
                     frames,
@@ -161,9 +151,7 @@ fn render_bounded<W: Write + Seek, B: Read + Write + Seek>(
             }
             pending.push_back(pcm.map(|s| s.clamp(i16::MIN as i32, i16::MAX as i32) as i16));
             if pending.len() > WINDOW_FRAMES {
-                for sample in pending.pop_front().unwrap() {
-                    writer.write_sample(sample)?;
-                }
+                write(pending.pop_front().unwrap())?;
                 written += 1;
             }
             frames += 1;
@@ -204,7 +192,7 @@ fn render_bounded<W: Write + Seek, B: Read + Write + Seek>(
                     // A valid source passage found near the search limit must
                     // still be allowed to repeat through the studio. Bound this
                     // separate phase by two periods plus the effect tail, within
-                    // the same one-hour ceiling accepted by the WAV reader.
+                    // the same one-hour ceiling accepted by the FLAC reader.
                     let tail = ((2. * reverbs[0][2].max(reverbs[1][2]) + 0.2) * SOURCE_RATE as f32)
                         .ceil() as u64;
                     limit = limit

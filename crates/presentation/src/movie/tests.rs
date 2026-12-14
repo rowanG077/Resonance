@@ -105,7 +105,7 @@ fn subtitles_follow_media_time_when_video_is_held() {
 
 pub(crate) fn fixture() -> App {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
         PathBuf::from,
     );
     let options = RunOptions {
@@ -144,8 +144,8 @@ pub(crate) fn fixture() -> App {
     )
     .unwrap();
     let mut app = App::new();
-    // MinimalPlugins and AssetPlugin have no window, renderer, or audio device.
-    app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+    // Keep graphics prefetch disabled in this headless movie and mixer fixture.
+    app.add_plugins(MinimalPlugins)
         .insert_resource(images)
         .insert_resource(materials)
         .insert_resource(crate::diagnostics::Diagnostics(
@@ -154,6 +154,7 @@ pub(crate) fn fixture() -> App {
         .add_message::<AppExit>()
         .init_resource::<Assets<MovieAudio>>()
         .init_resource::<Assets<crate::audio::GameAudio>>()
+        .init_resource::<Assets<crate::field_audio::FieldSource>>()
         .init_resource::<ButtonInput<KeyCode>>()
         .init_resource::<PendingInput>()
         .init_resource::<Clock>()
@@ -227,7 +228,7 @@ pub(crate) fn verify_surface(app: &mut App) {
 fn movie_play_time_excludes_preparation_and_pause() {
     use bevy::ecs::system::RunSystemOnce;
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
         PathBuf::from,
     );
     let mut app = App::new();
@@ -526,16 +527,10 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
         root.path().join("movies/mappings.json"),
         br#"{"0":"short.mkv"}"#,
     )?;
-    let mut writer = resonance_media::encode::MovieWriter::new(
-        fs::File::create(root.path().join("movies/short.mkv"))?,
-        16,
-        16,
-        40000,
-        8000,
+    fs::write(
+        root.path().join("movies/short.mkv"),
+        include_bytes!("../../../media/tests/data/short.mkv"),
     )?;
-    writer.video(&vec![19; 16 * 16 * 3], Duration::ZERO)?;
-    writer.audio(&vec![3700; 640])?;
-    writer.finish()?;
     let library = Library::open(root.path(), &[])?;
     assert!(Prepared::capture(&mut library.snapshot(), 0, || true).is_err());
     let calls = std::cell::Cell::new(0);
@@ -565,6 +560,11 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
         })
         .sum();
     assert_eq!(samples, 640);
+    // The entire 8 kHz track is already in the preparation queue. Its 40 ms
+    // must survive conversion and filter drain, even with no new audio packets.
+    let stream = MovieStream::start(prepared.decoder, prepared.events, SOURCE_RATE)?;
+    stream.wait_for_audio(u64::from(SOURCE_RATE) / 2, Duration::from_secs(5))?;
+    assert_eq!(stream.audio().buffered(), 1281);
     let options = RunOptions {
         skip_intro: false,
         ..crate::test_support::run_options(root.path())
@@ -575,5 +575,110 @@ fn named_opening_prepares_short_unknown_lengths_and_preserves_cancellation() -> 
     assert_eq!(movie.video_timestamps()?, [Duration::ZERO]);
     // The public title loader uses only named entry points and current stream
     // facts. No movies/0.json, recorded hash or frame count exists in this fixture.
+    Ok(())
+}
+
+#[test]
+fn replacement_reaches_the_mixer_and_drains_a_full_video_queue_after_audio() -> Result<()> {
+    check_replacement_after_audio(false)?;
+    check_replacement_after_audio(true)
+}
+
+fn check_replacement_after_audio(capture: bool) -> Result<()> {
+    use bevy::ecs::system::RunSystemOnce;
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../media/tests/data/alternate.mkv");
+    let decoder = MovieDecoder::open(&path, 0)?;
+    let format = decoder.format();
+    assert_eq!(format.sample_rate, 48_000);
+    let mut images = Assets::<Image>::default();
+    let movie = Playback {
+        active: true,
+        // Exercise the two-frame lookahead at 4K with small decoded pictures.
+        asset: Some(Format {
+            width: 3840,
+            height: 2160,
+            ..format
+        }),
+        texture: images.add(surface_image(format.width, format.height)),
+        decoder: Some(decoder),
+        ..Default::default()
+    };
+    let mut app = App::new();
+    app.insert_resource(movie)
+        .insert_resource(images)
+        .insert_resource(crate::timing::Ready(true))
+        .init_resource::<crate::boot::Playback>()
+        .init_resource::<PendingInput>()
+        .init_resource::<Assets<MovieAudio>>()
+        .init_resource::<Assets<TitleText>>()
+        .add_message::<AppExit>();
+    let surface = app
+        .world_mut()
+        .spawn((
+            Transform::default(),
+            MeshMaterial2d::<TitleText>(Handle::default()),
+            MovieSurface,
+        ))
+        .id();
+    let started = Instant::now();
+    while !app.world().resource::<Playback>().is_presenting() {
+        app.world_mut().run_system_once(update).unwrap();
+        assert!(app.should_exit().is_none());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    // Simulate the last two pictures falling after the 80 ms audio clock.
+    // The decoder's EOF event is still behind the full presentation queue.
+    assert_eq!(
+        app.world().get::<Transform>(surface).unwrap().scale,
+        Vec3::new(640., 360., 1.)
+    );
+    {
+        let mut movie = app.world_mut().resource_mut::<Playback>();
+        assert_eq!(movie.frames.len(), 2);
+        assert!(!movie.ended);
+        for frame in &mut movie.frames {
+            frame.timestamp += Duration::from_millis(90);
+        }
+        if capture {
+            movie.schedule_capture(Duration::from_millis(90));
+            movie.schedule_capture(Duration::from_millis(130));
+        }
+    }
+    let (mixer, mut output) = resonance_playback::Offline::new();
+    crate::audio_output::attach::<MovieAudio>(app.world_mut(), &mixer)?;
+    // 80 ms at 32028 Hz rounds to 2562 stereo frames, then the sink reads EOF.
+    let samples: Vec<_> = output.by_ref().take(2563 * 2).collect();
+    assert!(samples[200] < -0.5 && samples[201] > 0.5);
+    let movie = app.world().resource::<Playback>();
+    let sink = app
+        .world()
+        .get::<AudioSink>(movie.audio_entity.unwrap())
+        .unwrap();
+    assert_eq!(sink.0.rendered_frames(), 2562);
+    assert!(sink.empty());
+    if capture {
+        // The offline clock passed both targets. Each picture must survive
+        // the additional zero-time updates needed for GPU readback.
+        for frame in [0, 1] {
+            for _ in 0..3 {
+                app.world_mut().run_system_once(update).unwrap();
+                let movie = app.world().resource::<Playback>();
+                assert!(movie.active);
+                assert_eq!(movie.presented_frame, Some(frame));
+            }
+            app.world_mut().resource_mut::<Playback>().release_capture();
+        }
+    }
+    while app.world().resource::<Playback>().active {
+        app.world_mut().run_system_once(update).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(1));
+    }
+    let movie = app.world().resource::<Playback>();
+    assert!(movie.completed_naturally);
+    assert_eq!(movie.presented_frame, Some(1));
+    assert_eq!(movie.dropped_frames, u64::from(!capture));
     Ok(())
 }

@@ -34,10 +34,10 @@ pub fn cook_music(root: &Path, library: &Path, selected: Option<u16>) -> Result<
         if rendered.insert(name.clone()) {
             jobs.push((id, name.clone(), source));
         }
-        mappings.insert(u32::from(id), format!("{name}.wav"));
+        mappings.insert(u32::from(id), format!("{name}.flac"));
     }
     crate::parallel::for_each(&jobs, |index, (id, name, source)| {
-        let target = output.join(format!("{name}.wav"));
+        let target = output.join(format!("{name}.flac"));
         eprintln!("  [{}/{} jobs] Music: {name} ({id})", index + 1, jobs.len());
         let setup = bank.music_setup(0, *id)?;
         let preset = dol::slice(&exe, REVERB_SELECTORS + u32::from(*id), 1)?[0];
@@ -86,10 +86,10 @@ fn cook_unmapped(
     // No native music ID supplies a reverb selector for these arrangements.
     let dry = [[0., 0., 0.01, 0., 0.]; 2];
     let arrangements = [
-        ("bgm_etc004.song", "bgm-etc004.wav"),
-        ("temp2.song", "temp2.wav"),
-        ("temp3.song", "temp3.wav"),
-        ("temp4.song", "temp4.wav"),
+        ("bgm_etc004.song", "bgm-etc004.flac"),
+        ("temp2.song", "temp2.flac"),
+        ("temp3.song", "temp3.flac"),
+        ("temp4.song", "temp4.flac"),
     ];
     for (index, &(source, name)) in arrangements.iter().enumerate() {
         let target = output.join(name);
@@ -180,36 +180,21 @@ fn catalogue(
 fn write_song(path: &Path, loaded: Arc<Loaded>, effects: [[f32; 5]; 2]) -> Result<()> {
     let parent = path.parent().context("music output has no parent")?;
     fs::create_dir_all(parent)?;
-    let mut output = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-    let mut writer = hound::WavWriter::new(
-        BufWriter::new(&mut output),
-        hound::WavSpec {
-            channels: 2,
-            sample_rate: SOURCE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
+    let output = BufWriter::new(fs::File::create(path)?);
+    let mut writer = resonance_asset_writer::flac::Writer::new(output, 2, SOURCE_RATE)?;
     let mut scratch = tempfile::tempfile()?;
-    let rendered = recording::render(loaded, effects, &mut writer, &mut scratch, || false)?;
-    writer.finalize()?;
-    if let Some(repeat) = rendered.repeat {
-        resonance_asset_writer::wav::append_loop(
-            &mut output,
-            SOURCE_RATE,
-            u32::try_from(repeat.start)?..u32::try_from(repeat.end)?,
-        )?;
-    }
-    let wave = hound::WavReader::open(path)?;
-    ensure!(
-        u64::from(wave.duration()) == rendered.frames,
-        "music frame count changed"
-    );
+    let rendered = recording::render(
+        loaded,
+        effects,
+        &mut |frame| writer.write(&frame),
+        &mut scratch,
+        || false,
+    )?;
+    let repeat = rendered
+        .repeat
+        .map(|range| -> Result<_> { Ok(u32::try_from(range.start)?..u32::try_from(range.end)?) })
+        .transpose()?;
+    writer.finish(repeat)?;
     Ok(())
 }
 

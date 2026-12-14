@@ -1,6 +1,8 @@
 //! Lossless reference frames selected by emulated presentation time, never image similarity.
 use super::*;
-use std::collections::BTreeSet;
+use ffv1::decoder::Decoder;
+use matroska_demuxer::{MatroskaFile, TrackEntry, TrackType};
+use std::{collections::BTreeSet, io::BufReader};
 
 #[derive(Deserialize, Serialize)]
 struct Stream {
@@ -106,19 +108,58 @@ pub(super) fn reuse(
     Ok(true)
 }
 
-pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32]) -> Result<()> {
-    ensure!(!output.exists(), "video-frame output already exists");
-    let mut reader = resonance_media::VideoReader::open(video)?;
-    let (width, height) = reader.dimensions();
+fn rgb_decoder(track: &TrackEntry) -> Result<Decoder> {
+    let video = track.video().context("missing movie video dimensions")?;
+    let width = u32::try_from(video.pixel_width().get())?;
+    let height = u32::try_from(video.pixel_height().get())?;
     ensure!(
         (width, height) == (640, 480),
         "expected native-resolution lossless RGB FFV1"
     );
+    ensure!(track.codec_id() == "V_FFV1", "expected an FFV1 movie track");
+    let config = track
+        .codec_private()
+        .context("expected FFV1 version 3 with a configuration record")?;
+    let decoder = Decoder::new(config, width, height)?;
+    let record = decoder.config_record();
+    ensure!(
+        record.colorspace_type == 1
+            && record.bits_per_raw_sample == 8
+            && record.chroma_planes
+            && !record.extra_plane
+            && record.log2_h_chroma_subsample == 0
+            && record.log2_v_chroma_subsample == 0,
+        "expected lossless 8-bit RGB FFV1"
+    );
+    // rust-av allocates entropy contexts by table count but RGB uses
+    // two plane groups. Reject this unsupported profile before decoding.
+    ensure!(
+        record.quant_table_set_count >= 2,
+        "RGB FFV1 requires two quantization tables with this decoder"
+    );
+    Ok(decoder)
+}
+
+pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32]) -> Result<()> {
+    ensure!(!output.exists(), "video-frame output already exists");
+    let mut input = MatroskaFile::open(BufReader::new(fs::File::open(video)?))?;
+    let mut tracks = input
+        .tracks()
+        .iter()
+        .filter(|t| t.track_type() == TrackType::Video);
+    let track = tracks.next().context("missing video track")?;
+    ensure!(
+        tracks.next().is_none() && track.content_encodings().is_none(),
+        "expected one unencoded video track"
+    );
+    let id = track.track_number().get();
+    let mut decoder = rgb_decoder(track)?;
+    let scale = input.info().timestamp_scale().get();
     let stream = Stream {
         codec_name: "ffv1".into(),
         pix_fmt: "bgr0".into(),
-        width,
-        height,
+        width: 640,
+        height: 480,
         time_base: "1/1000000000".into(),
         r_frame_rate: "60000/1001".into(),
     };
@@ -126,25 +167,40 @@ pub(super) fn run(video: &Path, output: &Path, first_vi: i64, requested: &[u32])
     let mut timestamps = Vec::new();
     let mut images = Vec::new();
     fs::create_dir_all(output)?;
-    while let Some(frame) = reader.next_frame()? {
-        let pts = i64::try_from(frame.timestamp.as_nanos())?;
+    let mut packet = matroska_demuxer::Frame::default();
+    while input.next_frame(&mut packet)? {
+        if packet.track != id {
+            continue;
+        }
+        ensure!(!packet.is_invisible, "invisible video frame is unsupported");
+        let pts = i64::try_from(
+            packet
+                .timestamp
+                .checked_mul(scale)
+                .context("video timestamp overflow")?,
+        )?;
+        // Unselected frames still advance FFV1 entropy state.
+        let frame = decoder.decode_frame(&packet.data)?;
+        let pixels = (stream.width * stream.height) as usize;
+        ensure!(
+            frame.buf.len() == 3 && frame.buf.iter().all(|p| p.len() == pixels),
+            "invalid decoded RGB planes"
+        );
+        let frame_index = timestamps.len();
         timestamps.push(Timestamp { pts });
-        let tick = frame.timestamp.as_secs_f64() * (60_000. / 1001.);
+        let tick = pts as f64 / 1e9 * (60_000. / 1001.);
         let vi = first_vi
             .checked_add(tick.round() as i64)
             .context("VI index overflow")?;
         if u32::try_from(vi).is_ok_and(|vi| requested.contains(&vi)) {
             let name = format!("vi-{vi:06}.png");
             let path = output.join(&name);
-            let rgb = frame
-                .rgba
-                .chunks_exact(4)
-                .flat_map(|p| p[..3].iter().copied())
-                .collect();
-            RgbImage::from_raw(width, height, rgb)
-                .context("invalid decoded video image")?
-                .save(&path)?;
-            images.push(serde_json::json!({"vi":vi,"index":frame.index,"path":name,"sha256":pair::file_hash(&path)?}));
+            RgbImage::from_fn(stream.width, stream.height, |x, y| {
+                let i = (y * stream.width + x) as usize;
+                image::Rgb([2, 0, 1].map(|plane| frame.buf[plane][i]))
+            })
+            .save(&path)?;
+            images.push(serde_json::json!({"vi":vi,"index":frame_index,"path":name,"sha256":pair::file_hash(&path)?}));
         }
     }
     // Validate every timestamp, including gaps and unrequested frames, before
@@ -203,22 +259,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("resonance-video-extraction-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
-        let video = root.join("capture.mkv");
-        let mut writer = resonance_media::encode::MovieWriter::new(
-            fs::File::create(&video).unwrap(),
-            640,
-            480,
-            16683,
-            32028,
-        )
-        .unwrap();
-        for (i, millis) in [0, 17, 67].into_iter().enumerate() {
-            let rgb = [i as u8 * 73, 17, 253].repeat(640 * 480);
-            writer
-                .video(&rgb, std::time::Duration::from_millis(millis))
-                .unwrap();
-        }
-        writer.finish().unwrap();
+        let video = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/rgb-gop-v3.mkv");
         let output = root.join("frames");
         run(&video, &output, 100, &[104, 100, 104]).unwrap();
         let record: serde_json::Value =

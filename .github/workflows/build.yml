@@ -138,7 +138,8 @@ jobs:
           cargo test --locked --profile release-fast -p resonance-audio-cook --lib interpolation::tests::
           cargo test --locked --profile release-fast -p resonance-import-cli
           cargo test --locked --profile release-fast -p resonance-playback --lib
-          cargo test --locked --profile release-fast -p resonance-media --lib --test rust_codecs --test audio_smoke
+          cargo test --locked --profile release-fast -p resonance-audio -p resonance-media
+          cargo test --locked --profile release-fast -p resonance-oracle video::tests
           cargo test --locked --profile release-fast -p resonance-persistence --test slots
           cargo test --locked --profile release-fast -p resonance-game -p resonance-events -p resonance-simulation-memory -p resonance-content -p resonance-battle
           cargo test --locked --profile release-fast -p resonance-presentation --lib

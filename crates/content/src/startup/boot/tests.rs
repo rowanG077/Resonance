@@ -59,7 +59,7 @@ fn startup_capture_follows_mod_order_and_can_remove_all_logos() -> Result<()> {
             day_field: 1,
             night_field: 2,
             artwork: vec![],
-            music: "music.wav".into(),
+            music: "music.flac".into(),
             cues: "cues.json".into(),
         })?,
     )?;

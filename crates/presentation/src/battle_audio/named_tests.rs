@@ -1,4 +1,4 @@
-use super::super::named_tests::{fixture, looped_wav, wav, write};
+use super::super::named_tests::{fixture, flac, looped_flac, write};
 use super::*;
 use resonance_content::{
     battle_audio::{Selection, document},
@@ -313,18 +313,18 @@ fn recorded_battle_handoff_preserves_queued_pcm_position_and_inherited_environme
         .collect();
     write(
         root.path(),
-        "audio/music/test-song.wav",
-        &looped_wav(&samples, RATE)?,
+        "audio/music/test-song.flac",
+        &looped_flac(&samples, RATE)?,
     )?;
     write(
         root.path(),
-        "audio/music/battle-song.wav",
-        &looped_wav(&[-8000; 128], RATE)?,
+        "audio/music/battle-song.flac",
+        &looped_flac(&[-8000; 128], RATE)?,
     )?;
     write(
         root.path(),
         "audio/music/mappings.json",
-        br#"{"7":"test-song.wav","8":"battle-song.wav"}"#,
+        br#"{"7":"test-song.flac","8":"battle-song.flac"}"#,
     )?;
     let mut definition = crate::field_audio::named_tests::read_choices(root.path())?;
     definition.music.insert(8);
@@ -542,13 +542,13 @@ fn named_battle_audio_uses_current_samples_context_and_aliases() -> Result<()> {
     assert_eq!(before.mixer.sounds[&3].reverbs()[0][2], 2.);
     write(
         root.path(),
-        "audio/instruments/test.wav",
-        &wav(&[9000, 8000], 22050)?,
+        "audio/instruments/test.flac",
+        &flac(&[9000, 8000], 22050)?,
     )?;
     write(
         root.path(),
-        "audio/speech/archive-a/line.wav",
-        &wav(&[7000, 6000], 22050)?,
+        "audio/speech/archive-a/line.flac",
+        &flac(&[7000, 6000], 22050)?,
     )?;
     let mut fresh = library.snapshot();
     let current = document::Catalogue::capture(&mut fresh, &|| false)?;
@@ -605,7 +605,7 @@ fn named_battle_audio_uses_current_samples_context_and_aliases() -> Result<()> {
         )
         .is_err()
     );
-    fs::remove_file(root.path().join("audio/instruments/test.wav"))?;
+    fs::remove_file(root.path().join("audio/instruments/test.flac"))?;
     // An unrequested effect must not read its missing instrument. A requested
     // broken effect must not discard independently valid speech in tolerant mode.
     let mut voice_snapshot = library.snapshot();
@@ -663,14 +663,14 @@ fn recorded_effects_follow_battle_entry_priority_and_return_to_field_ownership()
         root.path(),
         "audio/effects/test-cue.json",
         br#"{
-        "kind":"wave", "audio":"audio/effects/test-cue/sound.wav",
+        "kind":"wave", "audio":"audio/effects/test-cue/sound.flac",
         "loop":{"start_frame":0,"end_frame":64}
     }"#,
     )?;
     write(
         root.path(),
-        "audio/effects/test-cue/sound.wav",
-        &wav(&[8000; 64], RATE)?,
+        "audio/effects/test-cue/sound.flac",
+        &flac(&[8000; 64], RATE)?,
     )?;
     let mut definition = crate::field_audio::named_tests::read_choices(root.path())?;
     definition.effects.insert(u32::try_from(entry)?);

@@ -20,7 +20,7 @@ fn title_uses_explicit_artwork_and_retains_mod_snapshots() -> Result<()> {
     // The consumer binds behavior to names, not to a source array index. One
     // drawing entry is a valid mod; unused art and skipped boot need not exist.
     let mut definition: Definition = serde_json::from_value(serde_json::json!({
-        "day_field":1,"night_field":2,"music":"music.wav","cues":"cues.json",
+        "day_field":1,"night_field":2,"music":"music.flac","cues":"cues.json",
         "artwork":[{"image":"normal.ktx2","size":[128,32],"selected_image":{"image":"selected.ktx2","size":[128,32]},
             "choice":"continue","top":100}]
     }))?;
@@ -66,7 +66,7 @@ fn title_uses_explicit_artwork_and_retains_mod_snapshots() -> Result<()> {
 #[test]
 fn title_rejects_ambiguous_or_unsafe_artwork_without_a_legacy_reader() -> Result<()> {
     let value = serde_json::json!({"day_field":1,"night_field":2,
-        "music":"music.wav","cues":"cues.json",
+        "music":"music.flac","cues":"cues.json",
         "artwork":[{"image":"logo.ktx2","size":[128,32],"top":24}]});
     let mut definition: Definition = serde_json::from_value(value.clone())?;
     definition.validate()?;
