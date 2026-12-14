@@ -122,7 +122,7 @@ impl GameWorld {
             }
             Phase::Approach => {
                 actor.scripted_animation = false;
-                actor.motion = Some(ActorMotion {
+                actor.set_script_motion(ActorMotion {
                     target: exit.door.approach,
                     speed: APPROACH_SPEED,
                 });

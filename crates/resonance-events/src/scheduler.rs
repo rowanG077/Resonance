@@ -233,9 +233,27 @@ impl EventRuntime {
     pub fn with_state_policy(
         program: Arc<Program>,
         resources: Arc<ResourceLibrary>,
+        world: GameWorld,
+        memory: Memory,
+        allow_incomplete_scripts: bool,
+    ) -> Result<Self> {
+        Self::with_state_motion(
+            program,
+            resources,
+            world,
+            memory,
+            allow_incomplete_scripts,
+            |_, _, _| {},
+        )
+    }
+    /// Enter a field with its collision surfaces available to the first script instructions.
+    pub fn with_state_motion(
+        program: Arc<Program>,
+        resources: Arc<ResourceLibrary>,
         mut world: GameWorld,
         memory: Memory,
         allow_incomplete_scripts: bool,
+        mut resolve_motion: impl FnMut(&mut GameWorld, i32, [f32; 3]),
     ) -> Result<Self> {
         world.sync_actor_order();
         let main = Instance::new(&program, program.entry(), 1, None)?;
@@ -254,7 +272,7 @@ impl EventRuntime {
             tasks: Default::default(),
         };
         if let Err(error) = events
-            .execute()
+            .execute(&mut resolve_motion)
             .and_then(|()| events.world.update_collision_attachments(&events.resources))
         {
             if !allow_incomplete_scripts {
@@ -927,8 +945,27 @@ impl EventRuntime {
         &mut self,
         effect_tick: u32,
         prepare: impl FnOnce(&mut Self) -> Result<T>,
-        mut floor: impl FnMut(&T, [f32; 3]) -> bool,
+        floor: impl FnMut(&T, [f32; 3]) -> bool,
         mut resolve: impl FnMut(&T, i32, &mut crate::Actor, [f32; 3]),
+        services: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        self.step_with_world_motion(
+            effect_tick,
+            prepare,
+            floor,
+            |data, world, id, previous, _| {
+                resolve(data, id, world.actors.get_mut(&id).unwrap(), previous)
+            },
+            services,
+        )
+    }
+    /// Resolve regular and script-triggered steps against the current actors and field controls.
+    pub fn step_with_world_motion<T>(
+        &mut self,
+        effect_tick: u32,
+        prepare: impl FnOnce(&mut Self) -> Result<T>,
+        mut floor: impl FnMut(&T, [f32; 3]) -> bool,
+        mut resolve: impl FnMut(&T, &mut GameWorld, i32, [f32; 3], bool),
         services: impl FnOnce(&mut Self) -> Result<()>,
     ) -> Result<()> {
         ensure!(!self.failed, "event runtime stopped after a script failure");
@@ -1069,6 +1106,14 @@ impl EventRuntime {
             && !self.field_control_in_transition();
         let encounter_cooldown = self.world.enemy_encounter_cooldown != 0;
         self.world.enemy_encounter_cooldown = self.world.enemy_encounter_cooldown.saturating_sub(1);
+        let mut resolve_motion = |world: &mut GameWorld, id, previous, scripted| {
+            let actor = world.actors.get_mut(&id).unwrap();
+            // Encounter grace blocks displacement while enemies turn and animate.
+            if encounter_cooldown && actor.enemy.is_some() {
+                actor.position = previous;
+            }
+            resolve(&prepared, world, id, previous, scripted);
+        };
         let enemy_speed = if self.world.party.as_ref().is_some_and(|party| {
             party
                 .encounter_modifier
@@ -1116,10 +1161,12 @@ impl EventRuntime {
                     .field_camera
                     .as_ref()
                     .is_some_and(|camera| !camera.enemy_active(actor.position));
+            let dialogue = self.world.dialogue.values().any(|d| d.operation.is_pending()
+                    && matches!(d.anchor, crate::dialogue::DialogueAnchor::Actor(speaker) if speaker == *id));
             let ambient = actor.step_autonomy(
                 (self.world.input_enabled || gripping_block && actor.enemy.is_some())
                     && !offscreen_enemy,
-                conversation_active,
+                conversation_active || dialogue,
                 player_position,
                 &mut || crate::world::random(&mut self.world.random_state),
                 &mut |point| floor(&prepared, point),
@@ -1146,11 +1193,8 @@ impl EventRuntime {
             if !ambient.movement_paused {
                 actor.step_motion(battle_space);
             }
-            // Encounter grace blocks roaming and scripted displacement while enemies turn and animate.
-            if encounter_cooldown && actor.enemy.is_some() {
-                actor.position = previous;
-            }
-            resolve(&prepared, *id, actor, previous);
+            resolve_motion(&mut self.world, *id, previous, false);
+            let actor = self.world.actors.get_mut(id).unwrap();
             actor.step_heading(
                 self.world.input_enabled && *id == self.world.controlled_actor,
                 actor.motion.is_some()
@@ -1164,8 +1208,6 @@ impl EventRuntime {
                 && !ambient.selecting
                 && let Some(model) = self.resources.model(actor.resource)
             {
-                let dialogue = self.world.dialogue.values().any(|d| d.operation.is_pending()
-                    && matches!(d.anchor, crate::dialogue::DialogueAnchor::Actor(speaker) if speaker == *id));
                 actor.select_automatic_animation(
                     model,
                     self.world.tick,
@@ -1260,7 +1302,7 @@ impl EventRuntime {
                     }
                 }
             }
-            self.execute()?;
+            self.execute(&mut |world, id, previous| resolve_motion(world, id, previous, true))?;
             self.world
                 .step_eyes(&self.resources, self.angel_progress())?;
             // Apply new pickups and scripted player relocations immediately.
@@ -1342,7 +1384,10 @@ impl EventRuntime {
         }
     }
 
-    fn execute(&mut self) -> Result<()> {
+    fn execute(
+        &mut self,
+        resolve_motion: &mut dyn FnMut(&mut GameWorld, i32, [f32; 3]),
+    ) -> Result<()> {
         const AUTHORED_BUDGET: u32 = 32_768;
         // Imported scenes may issue a large finite batch of native particle calls.
         const LEGACY_BUDGET: u32 = 131_072;
@@ -1512,6 +1557,7 @@ impl EventRuntime {
                 )
             } else {
                 let mut host = NativeHost {
+                    resolve_motion,
                     world: &mut self.world,
                     resources: &self.resources,
                     program: &instance.program,
