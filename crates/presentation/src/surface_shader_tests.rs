@@ -129,6 +129,7 @@ fn native_frame_shaders_validate() -> anyhow::Result<()> {
             None,
             Some("RED_CHANNEL"),
             Some("GLYPH_PATTERN"),
+            Some("SKIT_PORTRAIT"),
             Some("OPAQUE_IMAGE"),
         ] {
             let mut defs = native(interpolation);

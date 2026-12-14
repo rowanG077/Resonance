@@ -93,12 +93,15 @@ impl NativeHost<'_> {
                     .ok_or("too many portraits")?;
                 let color = std::array::from_fn(|i| a[7 + i] as u8 as f32 / 255.);
                 let fade = a[11].max(1) as f32;
+                let (x, y) = (a[2] as f32, a[3] as f32);
                 scene.portraits.insert(
                     slot,
                     Portrait {
                         id: a[0],
                         resource,
-                        position: [a[2] as f32, a[3] as f32],
+                        position: [x, y, 0.],
+                        drawn_position: [x, y],
+                        motion: None,
                         size: std::array::from_fn(|i| {
                             if a[4 + i] == -1 {
                                 asset.size[i] as f32
@@ -175,6 +178,18 @@ impl NativeHost<'_> {
                     }
                 }
                 return Ok(NativeResult::Continue(Some(0)));
+            }
+            NativeCall::SetActorPosition => {
+                if let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) {
+                    portrait.position = [a[1] as f32, a[2] as f32, a[3] as f32];
+                }
+            }
+            NativeCall::MoveActor => {
+                if let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) {
+                    let target = [a[1] as f32, a[2] as f32, a[3] as f32];
+                    portrait.motion =
+                        Some(crate::ActorMotion::toward(portrait.position, target, a[4])?);
+                }
             }
             NativeCall::ScalePortrait => {
                 let Some(portrait) = scene.portraits.values_mut().find(|p| p.id == a[0]) else {
