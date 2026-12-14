@@ -1792,7 +1792,11 @@ fn synchronize_settings(world: &mut World) -> Result<()> {
 /// Immediate transitions can precede the ordinary render-ready audio update.
 /// False leaves the bank pending until a full mixer queue can accept it.
 fn prepare_scene(world: &mut World) -> Result<bool> {
-    if world.contains_resource::<super::new_game::Session>() {
+    // Mutable access invalidates the predicted pose even when nothing changes.
+    if world
+        .get_resource::<super::new_game::Session>()
+        .is_some_and(super::new_game::Session::needs_media_poll)
+    {
         let resident = world
             .get_resource::<super::loading::Resident>()
             .context("scene media preparation requires its resident owner")?

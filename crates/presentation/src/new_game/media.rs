@@ -168,6 +168,15 @@ impl Session {
             || self.pending_models.is_some()
             || self.pending_world.is_some()
     }
+
+    /// World model selection runs on simulation steps. Between steps only
+    /// outstanding loads and newly queued commands need preparation.
+    pub(crate) fn needs_media_poll(&self) -> bool {
+        self.media_capturing()
+            || !self.events().world.audio_commands.is_empty()
+            || self.pending_skit().is_some()
+    }
+
     /// Only the active scene can consume this handoff or report its failure.
     pub(crate) fn media_ready_for_update(
         &mut self,
@@ -303,13 +312,15 @@ impl Session {
         Ok(false)
     }
 
-    fn prepare_skit(&mut self, resident: &crate::loading::Resident) -> Result<bool> {
-        let request = match &self.scene {
+    fn pending_skit(&self) -> Option<&resonance_events::skit::Request> {
+        match &self.scene {
             Scene::Field(field) => field.session.pending_skit(),
             Scene::World(world, _) => world.session.pending_skit(),
         }
-        .cloned();
-        let Some(request) = request else {
+    }
+
+    fn prepare_skit(&mut self, resident: &crate::loading::Resident) -> Result<bool> {
+        let Some(request) = self.pending_skit().cloned() else {
             self.pending_skit = None;
             return Ok(true);
         };
