@@ -32,7 +32,7 @@ pub struct Definition {
 #[serde(deny_unknown_fields)]
 pub struct Speech {
     pub ids: BTreeSet<u32>,
-    /// Omit to use the current WAV's rate. A fixed rate deliberately preserves
+    /// Omit to use the current FLAC's rate. A fixed rate deliberately preserves
     /// a caller's different clock, independently of the replacement recording.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rate: Option<u32>,

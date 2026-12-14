@@ -52,11 +52,11 @@ the pause after the music. The recording stays in shared `audio/music/`.
 | Standalone script models | `meshes/standalone/mappings.json` | Original standalone IDs select named models without confusing the same numbers with party or field-local models. |
 | Shared camera tracks | `cameras/mappings.json` | Editable GLB position, rotation and target tracks, selected by their original resource IDs. Rotation preserves authored camera roll. |
 | Texture banks | `textures/mappings.json` and `textures/banks.json` | Named ordered image banks with sampler settings; their KTX2 files remain with the artwork's owner. |
-| Music | `audio/music/mappings.json` | Direct named WAVs with standard sampler loops, shared by fields, battles and the world. |
+| Music | `audio/music/mappings.json` | Direct named FLAC files with embedded loop points, shared by fields, battles and the world. |
 | Audio mix | `audio/mix.json` | Shared dialogue volume curve, music reverb choices and default field/menu and battle acoustics. |
 | Speech | `audio/speech/` | Battle voices are grouped by speaker and purpose; events by descriptive scene and speaker; skits by displayed title and speaker. Stream IDs use `audio/speech/mappings.json`; cue IDs use `audio/mappings.json`. |
-| Effects | `audio/effects/` | `audio/mappings.json` selects WAVs or compact recipes. Character voices live under speech even when they use a recipe. |
-| Movies | `movies/mappings.json` | Direct scene-named MKVs, such as `mana-cannon-firing.mkv` and `worlds-reunited.mkv`; playback uses the first audio track. |
+| Effects | `audio/effects/` | `audio/mappings.json` selects FLAC files or compact recipes. Character voices live under speech even when they use a recipe. |
+| Movies | `movies/mappings.json` | Named H4M files such as `mana-cannon-firing.h4m` and `worlds-reunited.h4m`, or replacement MKVs. |
 | Battles | `battle/` | Named arenas, enemies, party costumes, scenes and shared combat rules. Equipment is under `meshes/equipment/`. |
 | Battle formations | `battle/formations.json` | Named enemy groups, spawn positions, encounter settings and weighted pools. Its `mappings` connects request IDs to named groups. |
 | World | `world/world.json` | Inline audio choices and references to movement, collision, encounters, landmarks and continent terrain. |
@@ -87,9 +87,9 @@ share one program. Playable battle event definitions remain under
 `battle/events/`; a preserved program alone does not supply its actors or rules.
 `battle/scripts/common.ssb` retains the separate common program.
 
-Four arrangements without known music IDs are ordinary looping WAVs under
+Four arrangements without known music IDs are ordinary looping FLAC files under
 `audio/music/unmapped/`. They use the native instrument bank with dry output;
-their original reverb selection is unknown. To use one, reference its WAV from a
+their original reverb selection is unknown. To use one, reference its FLAC from a
 music mapping. Complete alternate font grids are in `fonts/styles/`, described
 once by `fonts/styles.json`; `fonts/mappings.json` preserves native style indices.
 The extra grids retain the original cell order without assuming an unknown
@@ -101,12 +101,9 @@ with `mipmapped: true` use the levels already present in their KTX texture.
 Ordinary materials sample the base level. Editing a camera's rotation controls
 its view; its separate target track remains available to script operations.
 
-Movies name their first audio track `Main soundtrack`, which is the track used
-for playback. `Alternate 1` retains the second soundtrack in each existing MKV.
-Its language or mix has not been established by the available movie headers or
-playback declarations; the label does not claim it is a dub or instrumental mix.
-Track names are ordinary Matroska metadata. Keep the desired game soundtrack
-first when editing a movie; changing its label alone does not change selection.
+Original H4M files keep all their soundtracks in source order. Playback selects
+the first audio track in either format.
+
 
 Mapping targets are relative to the directory containing that mapping. For
 example, `"1": "iselia-1"` in `fields/mappings.json` would select
@@ -125,9 +122,9 @@ independently editable even when their initial bytes match. Deliberately shared
 files have ordinary references from their consumers.
 
 Battle speech uses speaker and purpose names, such as
-`audio/speech/battle/colette/angel-feathers.wav` and
-`audio/speech/battle/raine/first-aid.wav`. A chant reused by several spells has a
-common name such as `casting-chant-01.wav`; it is one shared recording. Recipes
+`audio/speech/battle/colette/angel-feathers.flac` and
+`audio/speech/battle/raine/first-aid.flac`. A chant reused by several spells has a
+single shared recording such as `casting-chant-01.flac`. Recipes
 beside the recordings describe the cases that require programmed playback.
 
 `audio/mix.json` owns the common audio settings once. `voice_gains` maps dialogue
@@ -156,12 +153,12 @@ file. To separate one use, copy the preset under a new name and change that use.
 starts. For example, `"battle":[85,86]` selects that preset for those IDs.
 `"keep_current":[0,111]` leaves the bus as it is; it does not disable reverb.
 Every ID through the last selection must occur once, including keep-current
-choices. These settings affect live effects; the music WAV already contains its
-recorded reverb. Named presets live only in this file, with no extra catalogue.
+choices. These settings affect live effects. Each music track already includes
+its recorded reverb. Named presets live only in this file, with no extra catalogue.
 
 The Music volume setting uses the first 128 entries of `mix.volume` in
 `audio/synthesis.json`, the same volume curve as the effect mixer. It applies
-to recorded WAV playback in fields, battles and the title screen. Script fades
+to recorded FLAC playback in fields, battles and the title screen. Script fades
 multiply that gain separately; setting Music to zero mutes it.
 
 A place's audio definition, the battle audio definition, a programmed cue or
@@ -182,16 +179,16 @@ Audio selections live inside each field's `field.json` and `world/world.json`:
 The IDs resolve through `audio/music/mappings.json`, `audio/mappings.json` and
 `audio/speech/mappings.json`, respectively. Empty choices can be omitted.
 A speech group's optional `sample_rate` fixes its playback clock; without it,
-the current WAV supplies the rate. Each selected voice belongs to one group.
+the current FLAC supplies the rate. Each selected voice belongs to one group.
 These groups describe playback choices and can span any scene or speaker.
 An explicit rate intentionally changes the recording's speed and duration: the
 duration is its frame count divided by that rate. The imported field dialogue
-uses 32,028 Hz for 32,000 Hz recordings; world cinematic dialogue uses the WAV
-rate. These are caller choices, so replacing a WAV does not silently remove an
-explicit clock. Omit `sample_rate` to follow a replacement WAV's own rate. Silent
+uses 32,028 Hz for 32,000 Hz recordings. World cinematic dialogue uses the FLAC
+rate. These are caller choices, so replacing a FLAC does not silently remove an
+explicit clock. Omit `sample_rate` to follow a replacement FLAC's own rate. Silent
 lines use the same rule with their stored frame count and rate.
 `battle/audio.json` lists only exceptional `speech_rates`; other battle speech
-uses its WAV rate. Battle stream request IDs have direct entries in the speech
+uses its FLAC rate. Battle stream request IDs have direct entries in the speech
 mappings, alongside scenario voice IDs. Several IDs may point to the same file;
 editing that file changes their shared recording, while remapping one ID changes
 only that request. No archive numbers or ID reconstruction rules are needed.
@@ -1039,42 +1036,51 @@ names. `unassigned/` holds files whose owner is still unknown.
   Blender. Each file contains one action and named joints; established reference rigs
   make character clips convenient to edit. Meshes and textures remain separate. Shared clips have direct references from their consumers. See
   [animation authoring](motion-format.md) for the tested import/export settings.
-- **Music:** mappings select a named mono or stereo PCM16 WAV at 8–192 kHz,
-  up to one hour. The WAV's optional standard `smpl` chunk carries one endless
-  forward loop. Start and end count sample frames from zero; the stored end is
-  inclusive. A stereo frame includes both channels. Playback begins at frame
-  zero, then repeats the loop; a WAV without a loop plays once. Use an editor
-  that preserves sampler loops, and update them when changing rate or timing.
-  Resonance adds no crossfade. Songs have no JSON sidecars or per-song folders.
-  `placeholder.wav` is shared by nine original IDs; `credits.wav` contains the
-  actual ending recording; title music shares `tales-of-symphonia.wav` with song 1.
-- **Effects:** mappings point directly to a WAV or a compact JSON recipe. Use
-  WAVs for ordinary sounds. Recipes preserve programmed pitch, timing, release,
-  loops and auxiliary sends. Character voice recipes and recordings live together
-  in `audio/speech/battle/<speaker>/`; other recipes reference `audio/instruments/`.
-  `audio/instruments/` contains shared waveforms used by playable recipes, such
-  as `menu-confirm.wav` and `ring-fire.wav`. Original storage banks do not create
+- **Music** uses mono or stereo 16-bit FLAC at 8–192 kHz, up to one hour.
+  The file must declare its total frame count. To loop, add both `LOOPSTART`
+  and `LOOPEND` Vorbis comments. Values count sample frames from zero, with
+  the end excluded. A stereo frame contains both channels. The introduction
+  plays once, then the selected range repeats without a crossfade. Omit both
+  tags to play the song once.
+  Nine original IDs share `placeholder.flac`. The ending uses `credits.flac`.
+  The title screen shares `tales-of-symphonia.flac` with song 1.
+- **Effects** map directly to a FLAC file or a compact JSON recipe. Use mono or
+  stereo 16-bit FLAC at 8–192 kHz for ordinary sounds. Recipes preserve programmed
+  pitch, timing, release, loops and auxiliary sends. Character voice recipes and
+  recordings live together in `audio/speech/battle/<speaker>/`. Other recipes use
+  shared samples such as `menu-confirm.flac` and `ring-fire.flac` in
+  `audio/effects/samples/`. Original storage banks do not create
   directories. Unidentified sounds retain numbered `cue-NNNN` or `sample-NNNNN`
   names until their meaning is established.
   Editing a shared waveform changes every recipe that uses it. Source-only
   program dumps and unused instruments stay outside this library in importer
   diagnostics. Shared synthesis tables appear once in `audio/synthesis.json`.
-  A WAV needing
-  explicit loop points can use `{"kind":"wave",
-  "audio":"audio/effects/my-cue.wav","loop":{"start_frame":0,"end_frame":32000}}`.
-- **Movies:** use Matroska with RGB8 FFV1 version 3 video and stereo FLAC audio at 8–96 kHz.
-  The current limits are 1920×1080, frame durations of 10–100 ms, 100,000 video
-  frames and one hour. Mappings point directly to the movie; playback uses its
-  first audio track.
+  For an effect with explicit loop points, use `{"kind":"wave",
+  "audio":"audio/effects/my-cue.flac","loop":{"start_frame":0,"end_frame":32000}}`.
 
-For example, this FFmpeg command exports a replacement movie using the supported
-video profile and preserves its audio tracks. Keep the input dimensions, frame
-rate and audio rates within the limits above:
+## Movies
+
+The importer copies each original H4M once. To replace a movie, place an MKV
+under `movies/` and set the corresponding `movies/mappings/<id>.json` to its
+filename, for example `"opening.mkv"`. Each ID can select its own file.
+
+Use one Motion JPEG track with full-range 8-bit YCbCr frames up to 3840×2160
+and stereo FLAC audio at 8–96 kHz. Disable Matroska lacing so each video
+frame and audio packet has its own timestamp. Keep the first presentation at time zero,
+the default frame duration between 10 and 100 ms, and the audio and video
+lengths within 100 ms of each other. Movies can have up to 100,000 frames
+and last up to one hour. Playback speed at 4K depends on the CPU and storage.
+
+Story subtitles in `ui/story-subtitles.json` use one-based frame numbers at
+the default frame rate. Keep a constant frame rate for the story introduction
+so timestamp gaps do not shift cues relative to the pictures. If you change
+the frame rate, retime the cues as well.
+
+This FFmpeg example keeps the first soundtrack and exports a replacement movie.
 
 ```sh
-ffmpeg -i replacement.mp4 -map 0:v:0 -map 0:a -c:v ffv1 -level:v 3 \
-  -coder 1 -g 3 -slices 4 -slicecrc 1 -pix_fmt bgr0 \
-  -c:a flac -sample_fmt s16 -ac 2 replacement.mkv
+ffmpeg -i replacement.mp4 -map 0:v:0 -map 0:a:0 -c:v mjpeg -q:v 3 \
+  -pix_fmt yuvj420p -c:a flac -sample_fmt s16 -ac 2 replacement.mkv
 ```
 
 ## Texture-coordinate motion
@@ -1261,8 +1267,8 @@ is a program ID, not a cue ID. Known uses have names such as `ring-prepare`,
 `recovery` and `silent-placeholder`. Cue names ending in `variant-NNNN` share
 that established program role but keep their own note and allocation settings.
 `silent-placeholder-NNNN` cues also keep their programmed lifetime and allocation
-behavior. A remaining `cue-NNNN` or `sample-NNNNN.wav` has no established sound
-identity. Instrument WAVs are the audio fragments used by these programs; pitch,
+behavior. A remaining `cue-NNNN` or `sample-NNNNN.flac` has no established sound
+identity. Instrument FLAC files contain the samples these programs play. Pitch,
 loop and silence settings belong beside each program's sample binding, with no
 per-instrument JSON sidecar.
 
@@ -1334,11 +1340,11 @@ The importer translates source IDs into these names; the cooked mappings connect
 runtime IDs directly to the resulting paths.
 
 Single-character recordings use the speaker's folder, for example
-`audio/speech/battle/lloyd/unison-call.wav` and
-`audio/speech/battle/colette/photon-blast.wav`. Combined victory recordings live
+`audio/speech/battle/lloyd/unison-call.flac` and
+`audio/speech/battle/colette/photon-blast.flac`. Combined victory recordings live
 under `audio/speech/battle/victory/`, with their participants and situation in the
 filename. Each recording stays in one file. Unidentified event lines retain
-explicit `events/voice-NNNN.wav` names until their speaker is established.
+explicit `events/voice-NNNN.flac` names until their speaker is established.
 
 On party defeat, each surviving enemy plays its optional `voices.enemy_victory`
 sound once it returns to idle. Its body uses the victory motion when available,
@@ -1346,9 +1352,9 @@ with taunt as a fallback. Set `traits.suppress_victory_motion` to skip the pose
 while allowing the voice.
 
 A character's battle recordings have names such as
-`audio/speech/battle/lloyd/hurt-01.wav`, `lloyd/guard.wav`,
-`lloyd/demon-fang.wav`, and `colette/victory-01.wav`.
-A recipe beside a WAV retains required pitch, envelope, loop or routing behavior.
+`audio/speech/battle/lloyd/hurt-01.flac`, `lloyd/guard.flac`,
+`lloyd/demon-fang.flac`, and `colette/victory-01.flac`.
+A recipe beside a FLAC retains required pitch, envelope, loop or routing behavior.
 The same recording can be referenced by several recipes.
 
 `audio/mappings.json` translates sound cue IDs to paths relative to `audio/`.
@@ -1356,32 +1362,32 @@ It includes both ordinary effects and character voice recipes. Stream voice IDs
 remain in `audio/speech/mappings.json`, relative to `audio/speech/`.
 These are two existing ID namespaces, not two copies of the recordings.
 
-An `-alternate.wav` suffix identifies a different source encoding of a line;
-its decoded samples differ, so editing it does not change the other version.
+An `-alternate.flac` suffix identifies a different source encoding of a line.
+Its decoded samples differ, so editing it does not change the other version.
 Confirmed identical stream recordings share one file. Numbered `voice-NNNN`
 entries retain an unidentified purpose; `unassigned/` means the speaker has not
 been established. These are explicit gaps in the importer naming data.
 
 ## Event dialogue
 
-Event recordings live under `audio/speech/events/<scene>/<speaker>-NNN.wav`.
+Event recordings live under `audio/speech/events/<scene>/<speaker>-NNN.flac`.
 For example, the opening classroom dialogue is in `iselia-classroom/`, starting
-with `raine-001.wav`. Colette's letter is in `colettes-farewell-letter/`.
+with `raine-001.flac`. Colette's letter is in `colettes-farewell-letter/`.
 These are descriptive scene names, independent of fields and source archives.
 A scene reused in several places still has one set of recordings.
 
 The numbers order the scene's lines and fragments. They do not identify alternate
-takes. Unidentified speakers have an explicit `unidentified-NNN.wav` filename.
+takes. Unidentified speakers have an explicit `unidentified-NNN.flac` filename.
 A recording reused by different speakers can have a name such as
-`colette-or-genis-001.wav`; editing it changes both uses. The nine overworld
+`colette-or-genis-001.flac`. Editing it changes both uses. The nine overworld
 lines remain shared in `audio/speech/world/`.
 
-Replace a WAV to change its audio. To rename or move it, update its paths in
+Replace a FLAC file to change its audio. To rename or move it, update its paths in
 `audio/speech/mappings.json`, relative to `audio/speech/`. Multiple IDs can point
-straight to the same WAV. There are no per-scene or per-recording JSON wrappers.
+straight to the same FLAC. There are no per-scene or per-recording JSON wrappers.
 Edit the associated field's `messages.json` when changing its displayed dialogue.
 Silent timing entries have `silent` in their descriptive mapping names and no
-WAV file. Their frame counts and sample rates control dialogue timing. Unused
+FLAC file. Their frame counts and sample rates control dialogue timing. Unused
 silent placeholders have `events/unassigned/` names without an empty directory.
 
 ## Original scenarios and saves
@@ -1902,7 +1908,7 @@ An absent resource title displays no title unless the prompt supplies one. Skip
 permissions remain independent per ID, including IDs sharing a folder.
 
 Thirteen unbound speech groups contain only silence clocks. Their labels use
-`skits/unassigned/silence-0068-001`; they have no skit title, speaker or WAV file.
+`skits/unassigned/silence-0068-001`. They have no skit title, speaker or FLAC file.
 The 31 unreferenced event clocks similarly use `events/unassigned/silence-001`.
 These remain addressable by their existing IDs. Event names use attributable
 speakers or explicit descriptive roles, such as `virginia-diary-keeper`; the four
@@ -2609,8 +2615,8 @@ A speech mapping may contain a named silence clock, for example:
 {"name":"skits/whats-the-temple-like/colette-003","silence":{"frames":64000,"sample_rate":32000,"channels":1}}
 ```
 
-This preserves timing without an empty WAV or a PCM allocation. To add speech,
-replace the mapping value with the WAV path relative to `audio/speech/`.
+This preserves timing without an empty FLAC or a PCM allocation. To add speech,
+replace the mapping value with the FLAC path relative to `audio/speech/`.
 Skits use this same mapping. Their catalogue selects voice IDs and a shared
 playback speed:
 
@@ -2618,11 +2624,11 @@ playback speed:
 "media": {"ids": [131072, 131073], "speed": 1.000875}
 ```
 
-Omit `speed` for normal playback. The multiplier applies to the current WAV header
+Omit `speed` for normal playback. The multiplier applies to the current FLAC header
 or silence clock, rounding down to a whole playback sample rate. Imported skits
 use `1.000875` to preserve their original timing. To voice a silent skit, replace
-its speech mapping with a WAV path; no catalogue change or separate skit speech
-mapping is needed. Changing that WAV's length or rate updates playback and subtitle
+its speech mapping with a FLAC path. This requires no catalogue change or
+separate skit speech mapping. Changing that FLAC's length or rate updates playback and subtitle
 timing on the next preparation. The explicit ID list selects available lines;
 scenario scripts are not scanned at runtime.
 Silent effects share `audio/effects/silence-320-frames.json`, a small `kind: silence`
@@ -2630,7 +2636,7 @@ definition with `frames` and `sample_rate`. Change a cue's mapping to give it an
 audible replacement. Programmed effects can contain silent instrument entries
 such as `"silence": {"frames": 16, "sample_rate": 22050}` instead of `path`.
 The sample's pitch and loop settings still apply; frame counts include any
-separate repeated-loop frames. No empty effect or instrument WAV is needed.
+separate repeated-loop frames. No empty effect or instrument FLAC is needed.
 
 Physical source directories use `null` for absent members. They do not create
 `empty.json` payload files or empty texture catalogues. Texture banks with real

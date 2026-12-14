@@ -11,12 +11,10 @@ cab = "0.6"
 encoding_rs = "0.8"
 glam.workspace = true
 h4m = "=0.4.0"
-hound = "3.5"
 resonance-audio.workspace = true
 resonance-audio-cook.workspace = true
 resonance-asset-writer = { workspace = true, features = ["encode"] }
 resonance-content.workspace = true
-resonance-media.workspace = true
 resonance-script-content.workspace = true
 serde.workspace = true
 serde_json.workspace = true

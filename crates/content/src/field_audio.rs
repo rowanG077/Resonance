@@ -99,7 +99,7 @@ pub struct Voice {
     pub frames: u32,
     /// Playback clock selected by the caller, without resampling shared PCM.
     pub sample_rate: u32,
-    /// Native sample rate stored in the shared WAV header.
+    /// Native sample rate stored in the shared FLAC header.
     pub source_sample_rate: u32,
     pub channels: u16,
 }

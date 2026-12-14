@@ -1,5 +1,5 @@
 //! Credits text, pictures and an ordinary recording. Runtime timing is derived
-//! from the captured WAV, preserving an explicit playback-rate override only.
+//! from the captured FLAC, preserving an explicit playback-rate override only.
 use super::{Credits, Manifest, Operation, Scroll, Style};
 use crate::{field_audio::Voice, font::UiTexture, library::Snapshot, preparation};
 use anyhow::{Context, Result, ensure};

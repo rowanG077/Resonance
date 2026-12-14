@@ -2,7 +2,7 @@
 use super::*;
 use resonance_playback::Decodable;
 
-pub(super) fn capture(app: App, at: CaptureAt, path: &std::path::Path) -> Result<()> {
+pub(super) fn capture(mut app: App, at: CaptureAt, path: &std::path::Path) -> Result<()> {
     use saves::{CheckpointReplay, ScenarioEvent as Event, ScenarioStep as Step};
     let (event, updates) = match at {
         CaptureAt::LoadedField => (Event::FieldReady, 600),
@@ -15,13 +15,14 @@ pub(super) fn capture(app: App, at: CaptureAt, path: &std::path::Path) -> Result
             (Event::Boot { tick }, tick + 1)
         }
         CaptureAt::MovieFrame(frame) => {
-            let movie = app.world().resource::<movie::Playback>();
-            let updates = if let Some(asset) = &movie.asset {
+            let mut movie = app.world_mut().resource_mut::<movie::Playback>();
+            let updates = if let Some(asset) = movie.asset {
                 let times = movie.video_timestamps()?;
-                let time = times
+                let &time = times
                     .get(frame as usize)
                     .context("movie frame exceeds duration")?;
-                let seconds = (*time + asset.frame_duration).as_secs_f64();
+                movie.schedule_capture(time);
+                let seconds = (time + asset.frame_duration).as_secs_f64();
                 (seconds * resonance_game::clock::UPDATE_HZ).ceil() as u32 + 120
             } else {
                 // Startup already reported missing media. The shared runner
@@ -55,20 +56,19 @@ pub(super) fn record(mut app: App, output: PathBuf) -> Result<()> {
         }
     }
     let mut title_wait = 600;
-    let playback = app.world().resource::<movie::Playback>();
-    if let Some(movie) = &playback.asset {
+    let mut playback = app.world_mut().resource_mut::<movie::Playback>();
+    if let Some(movie) = playback.asset {
         let times = playback.video_timestamps()?;
         let updates_for = |time: std::time::Duration| {
             let seconds = time.as_secs_f64();
             (seconds * resonance_game::clock::UPDATE_HZ).ceil() as u32
         };
         let mut previous = std::time::Duration::ZERO;
-        // Sample while the movie still owns presentation. Its final decoded
-        // frame can retire in the same update as natural audio completion.
         for frame in [0, times.len() / 2, times.len() / 4 * 3]
             .into_iter()
             .collect::<std::collections::BTreeSet<_>>()
         {
+            playback.schedule_capture(times[frame]);
             let max_updates = updates_for(times[frame] - previous) + 120;
             steps.push(Step::wait(
                 Event::Movie {

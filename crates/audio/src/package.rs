@@ -82,7 +82,7 @@ pub(crate) fn validate_playback(
     Ok(())
 }
 
-/// Reuses decoding when programs share the same captured WAV buffer.
+/// Reuses decoding when programs share the same captured FLAC buffer.
 #[derive(Default)]
 pub struct SampleCache(
     BTreeMap<(usize, u8, u32, u32), (std::sync::Weak<[u8]>, std::sync::Weak<Sample>)>,

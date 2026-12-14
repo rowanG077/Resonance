@@ -1,21 +1,15 @@
 use super::Voice;
 use crate::library::validate_path;
-use anyhow::{Result, ensure};
-use std::io::Cursor;
+use anyhow::Result;
 
 impl Voice {
     /// Infer disposable playback metadata from the actual audio bytes.
     pub fn from_wave(path: &str, sample_rate: Option<u32>, bytes: &[u8]) -> Result<Voice> {
         validate_path(path)?;
-        let wave = hound::WavReader::new(Cursor::new(bytes))?;
-        let spec = wave.spec();
-        ensure!(
-            spec.sample_format == hound::SampleFormat::Int && spec.bits_per_sample == 16,
-            "speech requires PCM16 WAV: {path}"
-        );
+        let spec = crate::flac::Reader::from_bytes(bytes)?.format();
         let voice = Voice {
             path: path.into(),
-            frames: wave.duration(),
+            frames: spec.frames,
             sample_rate: sample_rate.unwrap_or(spec.sample_rate),
             source_sample_rate: spec.sample_rate,
             channels: spec.channels,

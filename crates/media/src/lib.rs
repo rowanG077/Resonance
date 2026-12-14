@@ -1,8 +1,7 @@
 //! Bounded Rust movie codecs and device-rate conversion, independent of Bevy.
 mod container;
 mod decoder;
-pub mod encode;
-pub use container::VideoReader;
+mod native;
 pub mod output;
 mod stream;
 pub use stream::MovieStream;
@@ -14,7 +13,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread,
@@ -46,9 +45,6 @@ pub enum MovieEvent {
 
 type DecodeResult<T> = std::result::Result<Option<T>, String>;
 
-/// Decoded video frames buffered before playback and in each decoder queue.
-pub const VIDEO_LOOKAHEAD: usize = 10;
-
 /// Facts from the current media headers. Unknown stream length is supported;
 /// playback and preparation use EOF instead of a manually maintained count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +54,40 @@ pub struct Format {
     pub frame_duration: Duration,
     pub sample_rate: u32,
     pub audio_frames: Option<u64>,
+}
+
+impl Format {
+    /// Keep up to ten frames, with a 64 MiB limit per queue for HD replacements.
+    pub fn video_lookahead(&self) -> usize {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        (16 * 1024 * 1024 / pixels.max(1)).clamp(1, 10) as usize
+    }
+}
+
+enum VideoReader {
+    H4m(Box<native::Video>),
+    Mjpeg(Box<container::Video>),
+}
+
+impl VideoReader {
+    fn open(source: StreamReader) -> Result<Self> {
+        if native::is_h4m(&source)? {
+            Ok(Self::H4m(Box::new(native::Video::new(source)?)))
+        } else {
+            Ok(Self::Mjpeg(Box::new(container::Video::new(source)?)))
+        }
+    }
+
+    fn next_frame(
+        &mut self,
+        position: Duration,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<VideoFrame>> {
+        match self {
+            Self::H4m(video) => video.next_frame(),
+            Self::Mjpeg(video) => video.next_frame(position, cancelled),
+        }
+    }
 }
 
 struct Track<T> {
@@ -120,14 +150,19 @@ impl<T> Drop for Track<T> {
     }
 }
 
-/// Independent local-file audio/video workers with bounded queues. Video runs
-/// ten decoded frames ahead; neither decoding nor video backpressure holds up
-/// audio. Dropping a track cancels its worker without waiting for a decode or read.
+enum Timeline {
+    H4m(u32),
+    Matroska(StreamReader),
+}
+
+/// Independent local-file workers with bounded queues keep video backpressure
+/// from holding up audio. Dropping a track cancels it without waiting for I/O.
 pub struct MovieDecoder {
     video: Track<VideoFrame>,
     audio: Track<AudioChunk>,
     format: Format,
-    source: StreamReader,
+    timeline: Timeline,
+    position: Arc<AtomicU64>,
 }
 
 impl MovieDecoder {
@@ -145,13 +180,25 @@ impl MovieDecoder {
 
     pub fn from_file(file: File, audio_track: u16) -> Result<Self> {
         let source = StreamReader::new(file)?;
-        let reader = VideoReader::from_input(container::from_source(source.clone())?)?;
-        let audio =
-            decoder::AudioReader::new(container::from_source(source.clone())?, audio_track)?;
-        let (width, height) = reader.dimensions();
-        let frame_duration = reader
-            .frame_duration()
-            .context("movie video requires a default frame duration")?;
+        let reader = VideoReader::open(source.clone())?;
+        let audio = decoder::AudioReader::new(source.clone(), audio_track, &reader)?;
+        let (width, height, frame_duration, timeline) = match &reader {
+            VideoReader::H4m(video) => {
+                let header = video.header();
+                (
+                    u32::from(header.video().width()),
+                    u32::from(header.video().height()),
+                    Duration::from_micros(u64::from(header.microseconds_per_frame())),
+                    Timeline::H4m(header.video_frames()),
+                )
+            }
+            VideoReader::Mjpeg(video) => (
+                video.width,
+                video.height,
+                video.frame_duration,
+                Timeline::Matroska(source),
+            ),
+        };
         ensure!(
             (Duration::from_millis(10)..=Duration::from_millis(100)).contains(&frame_duration),
             "movie frame duration must be between 10 and 100 milliseconds"
@@ -165,10 +212,21 @@ impl MovieDecoder {
         };
         let completion = decoder::Completion::default();
         let video_completion = completion.clone();
+        let position = Arc::<AtomicU64>::default();
+        let video_position = position.clone();
         let video = Track::start(
             "movie-video-decoder",
-            VIDEO_LOOKAHEAD,
-            move |stop, sender| decoder::video(reader, format, stop, sender, video_completion),
+            format.video_lookahead(),
+            move |stop, sender| {
+                decoder::video(
+                    reader,
+                    format,
+                    &video_position,
+                    stop,
+                    sender,
+                    video_completion,
+                )
+            },
         )?;
         let audio = Track::start("movie-audio-decoder", 16, move |stop, sender| {
             audio.run(stop, sender, completion)
@@ -177,7 +235,8 @@ impl MovieDecoder {
             video,
             audio,
             format,
-            source,
+            timeline,
+            position,
         })
     }
 
@@ -188,30 +247,12 @@ impl MovieDecoder {
     /// Offline capture planning only. Scan timestamps from the pinned stream,
     /// without decoding pixels or requiring a stored frame-count inventory.
     pub fn video_timestamps(&self) -> Result<Vec<Duration>> {
-        let mut input = container::from_source(self.source.clone())?;
-        let id = container::track(&input, matroska_demuxer::TrackType::Video)?
-            .track_number()
-            .get();
-        let scale = input.info().timestamp_scale().get();
-        let mut packet = matroska_demuxer::Frame::default();
-        let mut times = Vec::new();
-        while input.next_frame(&mut packet)? {
-            if packet.track == id {
-                let time = container::timestamp(packet.timestamp, scale)?;
-                ensure!(
-                    times.len() < 100_000
-                        && time < Duration::from_secs(3600)
-                        && times.last().is_none_or(|&previous| time > previous),
-                    "invalid movie video timeline"
-                );
-                times.push(time);
-            }
+        match &self.timeline {
+            Timeline::H4m(count) => Ok((0..*count)
+                .map(|i| self.format.frame_duration * i)
+                .collect()),
+            Timeline::Matroska(source) => container::Video::new(source.clone())?.timestamps(),
         }
-        ensure!(
-            times.first() == Some(&Duration::ZERO),
-            "movie video must start at time zero"
-        );
-        Ok(times)
     }
 
     pub fn try_video(&self) -> Result<Option<VideoFrame>> {
@@ -241,10 +282,10 @@ impl MovieDecoder {
     /// Read a deterministic frame for capture without starting audio playback.
     pub fn frame(path: &Path, index: u32) -> Result<VideoFrame> {
         ensure!(index < 100_000, "movie capture frame is out of range");
-        let mut reader = VideoReader::open(path)?;
+        let mut reader = VideoReader::open(StreamReader::new(File::open(path)?)?)?;
         loop {
             let frame = reader
-                .next_frame()?
+                .next_frame(Duration::ZERO, || false)?
                 .context("movie ended before capture frame")?;
             if frame.index == index {
                 return Ok(frame);
@@ -262,10 +303,16 @@ mod tests {
         let (started, started_rx) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let (finished, finished_rx) = mpsc::channel();
-        let track = Track::<()>::start("cancel-test", 1, move |cancelled, _| {
+        let track = Track::<()>::start("cancel-test", 1, move |cancelled, queue| {
+            // Fill the only slot before asking the caller to cancel playback.
+            queue.send(Ok(Some(())))?;
             started.send(())?;
             release_rx.recv()?;
-            finished.send(cancelled.load(Ordering::Acquire))?;
+            let closed = matches!(
+                queue.try_send(Ok(Some(()))),
+                Err(mpsc::TrySendError::Disconnected(_))
+            );
+            finished.send(cancelled.load(Ordering::Acquire) && closed)?;
             Ok(())
         })
         .unwrap();

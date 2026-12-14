@@ -1,4 +1,4 @@
-//! Field sound banks directly into named WAVs or editable effect recipes.
+//! Field sound banks directly into named FLAC files or editable effect recipes.
 //! The shared audio mapping is assembled by the caller alongside battle speech.
 use crate::{audio_music, dol};
 use anyhow::{Context, Result, ensure};
@@ -22,7 +22,6 @@ use resonance_content::library::Mappings;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Cursor,
     path::Path,
     sync::Arc,
 };
@@ -87,26 +86,28 @@ pub fn cook_effects(root: &Path, library: &Path, selected: Option<u16>) -> Resul
                 .and_then(EffectId::resource_name)
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("cue-{id:04}"));
-            let relative = if let Some(wave) =
-                resonance_audio::effect::bake::simple_wave(Arc::clone(&loaded))?
+            let relative = if let Some(pcm) =
+                resonance_audio::effect::bake::simple_pcm(Arc::clone(&loaded))?
             {
-                let mut reader = hound::WavReader::new(Cursor::new(&wave))?;
-                let silent = reader.samples::<i16>().try_fold(true, |silent, sample| {
-                    sample.map(|value| silent && value == 0)
-                })?;
-                if silent {
-                    let relative = format!("effects/silence-{}-frames.json", reader.duration());
+                if pcm.iter().all(|&s| s == 0) {
+                    let frames = u32::try_from(pcm.len() / 2)?;
+                    let relative = format!("effects/silence-{frames}-frames.json");
                     write_json(
                         &library.join("audio").join(&relative),
                         &Definition::Silence(Silence {
-                            frames: reader.duration(),
-                            sample_rate: reader.spec().sample_rate,
+                            frames,
+                            sample_rate: resonance_audio::SOURCE_RATE,
                         }),
                     )?;
                     relative
                 } else {
-                    let relative = format!("effects/{name}.wav");
-                    crate::output::write(&library.join("audio").join(&relative), &wave)?;
+                    let relative = format!("effects/{name}.flac");
+                    crate::output::flac(
+                        &library.join("audio").join(&relative),
+                        2,
+                        resonance_audio::SOURCE_RATE,
+                        &[&pcm],
+                    )?;
                     relative
                 }
             } else {
@@ -121,7 +122,7 @@ pub fn cook_effects(root: &Path, library: &Path, selected: Option<u16>) -> Resul
                     } else {
                         format!("event-{bank_index:02}-{name}")
                     };
-                    let path = format!("audio/effects/samples/{name}.wav");
+                    let path = format!("audio/effects/samples/{name}.flac");
                     editable_samples.insert(
                         sample_id,
                         write_sample(library, &path, sample, &mut sample_paths)?,
@@ -265,10 +266,14 @@ pub fn cook_battle_cues(root: &Path, library: &Path, selected: Option<u16>) -> R
             let relative = if let Some(name) = names.get(&id) {
                 let loaded = prepare_sound(&bank, id, &sustains, &tables, reverbs)
                     .with_context(|| format!("battle voice cue {id} ({name})"))?;
-                if let Some(wave) = resonance_audio::effect::bake::simple_wave(Arc::clone(&loaded))?
-                {
-                    let relative = format!("speech/battle/{name}.wav");
-                    crate::output::write(&library.join("audio").join(&relative), &wave)?;
+                if let Some(pcm) = resonance_audio::effect::bake::simple_pcm(Arc::clone(&loaded))? {
+                    let relative = format!("speech/battle/{name}.flac");
+                    crate::output::flac(
+                        &library.join("audio").join(&relative),
+                        2,
+                        resonance_audio::SOURCE_RATE,
+                        &[&pcm],
+                    )?;
                     relative
                 } else {
                     let mut editable_samples = BTreeMap::new();
@@ -317,19 +322,13 @@ pub fn cook_battle_cues(root: &Path, library: &Path, selected: Option<u16>) -> R
                         continue;
                     }
                     let loaded = prepare_sound(&bank, id, &sustains, &tables, reverbs)?;
-                    let wave = resonance_audio::effect::bake::simple_wave(loaded)
+                    let pcm = resonance_audio::effect::bake::simple_pcm(loaded)
                         .with_context(|| format!("verify empty battle cue {id}"))?
                         .with_context(|| {
                             format!("unnamed battle cue {id} is not simple silence")
                         })?;
-                    let mut reader = hound::WavReader::new(Cursor::new(&wave))?;
                     ensure!(
-                        reader.duration() == 320
-                            && reader.spec().sample_rate == 32028
-                            && reader
-                                .samples::<i16>()
-                                .try_fold(true, |silent, sample| sample
-                                    .map(|value| silent && value == 0))?,
+                        pcm.len() == 320 * 2 && pcm.iter().all(|&value| value == 0),
                         "unnamed battle cue {id} is not silent"
                     );
                 }
@@ -470,21 +469,12 @@ fn write_sample(
         });
     }
     if written.insert(path.to_owned()) {
-        let mut buffer = Cursor::new(Vec::new());
-        let mut writer = hound::WavWriter::new(
-            &mut buffer,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: u32::from(sample.rate),
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
+        crate::output::flac(
+            &library.join(path),
+            1,
+            u32::from(sample.rate),
+            &[&sample.pcm, &sample.loop_pcm],
         )?;
-        for &value in sample.pcm.iter().chain(&sample.loop_pcm) {
-            writer.write_sample(value)?;
-        }
-        writer.finalize()?;
-        crate::output::write(&library.join(path), &buffer.into_inner())?;
     }
     Ok(EditableSample {
         path: path.to_owned(),

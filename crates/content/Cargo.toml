@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 [dependencies]
+symphonia = { version = "0.6.1", default-features = false, features = ["flac"] }
 symphonia-constants = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -11,7 +12,6 @@ anyhow.workspace = true
 tracing.workspace = true
 glam.workspace = true
 gltf = { version = "=1.4.1", default-features = false, features = ["utils", "names", "extras"] }
-hound = "3.5"
 resonance-asset-writer.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -21,4 +21,5 @@ windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
 test-support = []
 
 [dev-dependencies]
+resonance-asset-writer = { workspace = true, features = ["flac-encode"] }
 tempfile = "3"

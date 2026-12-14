@@ -36,7 +36,6 @@ use resonance_game::clock::{UPDATE_RATE_DENOMINATOR, UPDATE_RATE_NUMERATOR};
 use std::fs;
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::Cursor,
     path::Path,
     sync::{
         Arc, Mutex,
@@ -55,7 +54,8 @@ pub(super) const PCM_SPEC: hound::WavSpec = hound::WavSpec {
 };
 pub(super) struct Clip {
     bytes: Arc<[u8]>,
-    data: std::ops::Range<usize>,
+    pcm: Vec<i16>,
+    samples: usize,
     rate: u32,
     channels: usize,
 }
@@ -82,7 +82,8 @@ impl Clip {
         );
         Ok(Self {
             bytes: Arc::from([]),
-            data: 0..clock.frames as usize * usize::from(clock.channels) * 2,
+            pcm: Vec::new(),
+            samples: clock.frames as usize * usize::from(clock.channels),
             rate,
             channels: usize::from(clock.channels),
         })
@@ -91,48 +92,31 @@ impl Clip {
         bytes: Arc<[u8]>,
         voice: &resonance_content::field_audio::Voice,
     ) -> Result<Self> {
-        let mut wave = hound::WavReader::new(Cursor::new(bytes.as_ref()))?;
-        let spec = wave.spec();
+        let reader = resonance_content::flac::Reader::from_bytes(&bytes)?;
+        let spec = reader.format();
         ensure!(
             spec.channels == voice.channels
                 && spec.sample_rate == voice.source_sample_rate
-                && spec.bits_per_sample == 16
-                && spec.sample_format == hound::SampleFormat::Int
-                && wave.duration() == voice.frames,
-            "PCM clip format differs from metadata"
+                && spec.frames == voice.frames,
+            "FLAC clip format differs from metadata"
         );
-        let samples = wave.len() as usize;
-        // Reading one value also rejects a wider PCM container. The remaining
-        // PCM16 samples are viewed directly in the verified resident WAV bytes.
-        wave.samples::<i16>()
-            .next()
-            .context("empty spoken line")??;
-        let start = wave.into_inner().position() as usize - 2;
-        let end = start
-            .checked_add(samples * 2)
-            .context("voice size overflow")?;
-        ensure!(
-            samples == voice.frames as usize * usize::from(voice.channels) && end <= bytes.len(),
-            "truncated PCM clip"
-        );
+        let samples = voice.frames as usize * usize::from(voice.channels);
+        let pcm = reader.decode(samples)?;
         Ok(Self {
             bytes,
-            data: start..end,
+            pcm,
+            samples,
             rate: voice.sample_rate,
             channels: usize::from(voice.channels),
         })
     }
 
     fn sample_count(&self) -> usize {
-        self.data.len() / 2
+        self.samples
     }
 
     fn value(&self, sample: usize) -> i16 {
-        if self.bytes.is_empty() {
-            return 0;
-        }
-        let index = self.data.start + sample * 2;
-        i16::from_le_bytes([self.bytes[index], self.bytes[index + 1]])
+        self.pcm.get(sample).copied().unwrap_or(0)
     }
 
     pub(super) fn sample(
@@ -157,10 +141,11 @@ impl Clip {
 }
 #[cfg(test)]
 fn test_clip(samples: impl IntoIterator<Item = i16>, rate: u32, channels: usize) -> Clip {
-    let bytes: Arc<[u8]> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+    let pcm: Vec<_> = samples.into_iter().collect();
     Clip {
-        data: 0..bytes.len(),
-        bytes,
+        samples: pcm.len(),
+        bytes: Arc::from([]),
+        pcm,
         rate,
         channels,
     }
@@ -494,18 +479,25 @@ impl Assets {
         snapshot: &mut resonance_content::library::Snapshot,
         cancelled: &impl Fn() -> bool,
     ) -> Result<()> {
+        let mut voices_by_path = BTreeMap::<(&str, u32), Arc<Clip>>::new();
         for (&id, voice) in skits
             .media
             .iter()
             .filter_map(|(id, media)| media.voice.as_ref().map(|voice| (id, voice)))
         {
             ensure!(!cancelled(), "skit audio preparation cancelled");
+            let key = (voice.path.as_str(), voice.sample_rate);
+            if let Some(clip) = voices_by_path.get(&key) {
+                self.voices.insert(id, clip.clone());
+                continue;
+            }
             let result = Clip::capture(voice, &mut |reference, limit| {
                 snapshot.read(reference, limit)
             })
             .with_context(|| format!("skit speech {id}: {}", voice.path));
             ensure!(!cancelled(), "skit audio preparation cancelled");
             if let Some(clip) = self.diagnostics.attempt("skit speech", result)? {
+                voices_by_path.insert(key, clip.clone());
                 self.voices.insert(id, clip);
             }
         }
@@ -2407,21 +2399,12 @@ mod tests {
     }
 
     fn prepared_voice() -> (resonance_content::field_audio::Voice, Arc<[u8]>) {
-        let mut wave = Cursor::new(Vec::new());
-        let mut writer = hound::WavWriter::new(
-            &mut wave,
-            hound::WavSpec {
-                channels: 1,
-                ..PCM_SPEC
-            },
-        )
-        .unwrap();
-        writer.write_sample(16384i16).unwrap();
-        writer.finalize().unwrap();
-        let bytes: Arc<[u8]> = wave.into_inner().into();
+        let bytes = resonance_asset_writer::flac::encode(1, RATE, &[16384], None)
+            .unwrap()
+            .into();
         (
             resonance_content::field_audio::Voice {
-                path: "audio/valid.wav".into(),
+                path: "audio/valid.flac".into(),
                 frames: 1,
                 sample_rate: RATE,
                 source_sample_rate: RATE,
@@ -2535,7 +2518,7 @@ mod tests {
     fn invalid_music_does_not_discard_healthy_effects_and_speech() -> Result<()> {
         use super::named_tests::{fixture, write};
         let root = fixture()?;
-        write(root.path(), "audio/music/test-song.wav", b"not a WAV")?;
+        write(root.path(), "audio/music/test-song.flac", b"not a FLAC")?;
         let library = resonance_content::library::Library::open(root.path(), &[])?;
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
@@ -3005,7 +2988,7 @@ mod tests {
 
     #[test]
     fn voice_loader_handles_metadata_missing_files_and_replaced_pcm() {
-        let (mut voice, mut bytes) = prepared_voice();
+        let (mut voice, bytes) = prepared_voice();
         let mut files = resonance_content::prepared::Files::default();
         files.insert(voice.path.clone(), bytes.clone());
         let load = |voice: &resonance_content::field_audio::Voice,
@@ -3028,8 +3011,9 @@ mod tests {
         files.remove(&voice.path);
         assert!(load(&voice, &files).is_err());
 
-        // Same valid WAV header and size, but new PCM is accepted directly.
-        *Arc::make_mut(&mut bytes).last_mut().unwrap() = 0x20;
+        let bytes = resonance_asset_writer::flac::encode(1, RATE, &[8192], None)
+            .unwrap()
+            .into();
         files.insert(voice.path.clone(), bytes);
         let replaced = load(&voice, &files).unwrap();
         assert_eq!(replaced.value(0), 8192);

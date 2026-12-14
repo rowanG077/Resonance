@@ -104,7 +104,7 @@ fn preparing_skit_voice() -> EventRuntime {
         42,
         resonance_content::skit::SkitMedia {
             voice: Some(resonance_content::field_audio::Voice {
-                path: "audio/speech/line.wav".into(),
+                path: "audio/speech/line.flac".into(),
                 frames: 32000,
                 sample_rate: 32000,
                 source_sample_rate: 32000,

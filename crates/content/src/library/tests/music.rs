@@ -6,10 +6,10 @@ fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata(
     let fixture = Fixture::new();
     fixture.write(
         "base/audio/music/mappings.json",
-        br#"{"1":"shared-song.wav","2":"shared-song.wav"}"#,
+        br#"{"1":"shared-song.flac","2":"shared-song.flac"}"#,
     );
-    fixture.write("base/audio/music/shared-song.wav", b"base recording");
-    fixture.write("mod/audio/music/shared-song.wav", b"first mod recording");
+    fixture.write("base/audio/music/shared-song.flac", b"base recording");
+    fixture.write("mod/audio/music/shared-song.flac", b"first mod recording");
     let library = fixture.open(&["mod"])?;
     let mut snapshot = library.snapshot();
     let first = snapshot.resolve(crate::music::MAPPINGS, 1, None)?;
@@ -17,10 +17,10 @@ fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata(
     assert_eq!(first, other);
     let mut captured = crate::music::capture(&mut snapshot, &first, &|| false)?;
     assert!(!snapshot.contains_key(&first));
-    fixture.write("mod/replacement.wav", b"second mod recording");
+    fixture.write("mod/replacement.flac", b"second mod recording");
     fs::rename(
-        fixture.0.path().join("mod/replacement.wav"),
-        fixture.0.path().join("mod/audio/music/shared-song.wav"),
+        fixture.0.path().join("mod/replacement.flac"),
+        fixture.0.path().join("mod/audio/music/shared-song.flac"),
     )?;
     let mut repeated = crate::music::capture(&mut snapshot, &other, &|| false)?;
     let mut bytes = Vec::new();

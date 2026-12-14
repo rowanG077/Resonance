@@ -89,6 +89,7 @@
               (python3.withPackages (p: [
                 p.numpy
                 p.scipy
+                p.soundfile
                 p.pillow
               ]))
               lz4

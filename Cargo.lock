@@ -1899,12 +1899,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "codec_ffv1"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b4c79f6d82b0846479d7c652fbf8839266ad2a416f919a6a462ca7227921583"
-
-[[package]]
 name = "codespan-reporting"
 version = "0.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4657,7 +4651,7 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "bcdec_rs",
- "hound",
+ "flacenc",
  "image",
  "ktx2",
  "resonance-asset-writer",
@@ -4675,7 +4669,6 @@ name = "resonance-audio"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "hound",
  "resonance-asset-writer",
  "resonance-content",
  "self_cell",
@@ -4722,10 +4715,10 @@ dependencies = [
  "anyhow",
  "glam 0.34.1",
  "gltf",
- "hound",
  "resonance-asset-writer",
  "serde",
  "serde_json",
+ "symphonia",
  "symphonia-constants",
  "tempfile",
  "tracing",
@@ -4793,12 +4786,10 @@ dependencies = [
  "encoding_rs",
  "glam 0.34.1",
  "h4m",
- "hound",
  "resonance-asset-writer",
  "resonance-audio",
  "resonance-audio-cook",
  "resonance-content",
- "resonance-media",
  "resonance-script-content",
  "serde",
  "serde_json",
@@ -4813,9 +4804,6 @@ name = "resonance-media"
 version = "0.7.0"
 dependencies = [
  "anyhow",
- "codec_ffv1",
- "ffv1",
- "flacenc",
  "h4m",
  "hound",
  "matroska-demuxer",
@@ -4826,6 +4814,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "symphonia",
+ "tempfile",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4846,11 +4836,12 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ffv1",
  "hound",
  "image",
  "libloading 0.9.0",
+ "matroska-demuxer",
  "resonance-content",
- "resonance-media",
  "serde",
  "serde_json",
  "sha2",
@@ -6734,4 +6725,19 @@ checksum = "481ada9c543b2323cbb7bbdbb5249177fbf0188ed959ed2c15e4b22421c84ed3"
 dependencies = [
  "cc",
  "pkg-config",
+]
+
+[[package]]
+name = "zune-core"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d56377fd46368984a170bc5aac5567e52ca5da874caa60bea39fcbca78fb658b"
+
+[[package]]
+name = "zune-jpeg"
+version = "0.5.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27bc9d5b815bc103f142aa054f561d9187d191692ec7c2d1e2b4737f8dbd7296"
+dependencies = [
+ "zune-core",
 ]

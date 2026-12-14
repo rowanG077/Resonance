@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use std::{
     collections::BTreeSet,
     fs,
+    io::BufWriter,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -52,6 +53,19 @@ pub(crate) fn take_documents(library: &Path) -> Vec<String> {
 
 pub(crate) fn json(path: &Path, document: &impl serde::Serialize) -> Result<()> {
     write(path, &resonance_asset_writer::json::encode(document)?)
+}
+
+pub(crate) fn flac(path: &Path, channels: u16, rate: u32, pcm: &[&[i16]]) -> Result<()> {
+    fs::create_dir_all(path.parent().context("asset output has no parent")?)?;
+    let encode = || {
+        let output = BufWriter::new(fs::File::create(path)?);
+        let mut writer = resonance_asset_writer::flac::Writer::new(output, channels, rate)?;
+        for samples in pcm {
+            writer.write(samples)?;
+        }
+        writer.finish(None)
+    };
+    encode().with_context(|| format!("write asset {}", path.display()))
 }
 
 pub(crate) fn redirect_paths(
