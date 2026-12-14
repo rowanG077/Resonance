@@ -158,8 +158,9 @@ its recorded reverb. Named presets live only in this file, with no extra catalog
 
 The Music volume setting uses the first 128 entries of `mix.volume` in
 `audio/synthesis.json`, the same volume curve as the effect mixer. It applies
-to recorded FLAC playback in fields, battles and the title screen. Script fades
-multiply that gain separately; setting Music to zero mutes it.
+to recorded FLAC playback in fields, battles and the title screen.
+Field and battle music fades follow that curve up to the Music setting.
+Setting Music to zero mutes the recording.
 
 A place's audio definition, the battle audio definition, a programmed cue or
 `audio/menu.json` can declare `reverbs` to override its default pair. Each of

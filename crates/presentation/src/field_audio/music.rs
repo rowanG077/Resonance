@@ -16,8 +16,16 @@ impl MusicPlayer {
         })
     }
 
-    pub(super) fn gain(&self, level: u8) -> f32 {
-        self.gains[usize::from(level)]
+    pub(super) fn gains(&self, master: Fade, fade: Fade, level: u8) -> [f32; CONTROLS_PER_BLOCK] {
+        let master = block_gains(master);
+        let fade = block_gains(fade.with_ceiling(level));
+        std::array::from_fn(|quantum| {
+            let position = (fade[quantum] * 127.).clamp(0., 127.);
+            let low = position as usize;
+            let high = (low + 1).min(127);
+            master[quantum]
+                * (self.gains[low] + (self.gains[high] - self.gains[low]) * position.fract())
+        })
     }
 
     pub(super) fn prepare(
@@ -26,7 +34,7 @@ impl MusicPlayer {
         frame: u64,
         block: &mut [[f32; 2]; BLOCK_FRAMES],
     ) -> Result<()> {
-        if frame.is_multiple_of(BLOCK_FRAMES as u64) && self.end.is_none() {
+        if self.end.is_none() {
             for (index, output) in block.iter_mut().enumerate() {
                 let Some(pcm) = self.player.next_frame()? else {
                     self.end = Some(frame + index as u64);
@@ -102,10 +110,12 @@ mod tests {
         let tables_path = resonance_audio::effect::recipe::TABLES;
         let original = std::fs::read(root.path().join(tables_path))?;
         let mut tables: serde_json::Value = serde_json::from_slice(&original)?;
+        tables["mix"]["volume"][0] = 0.01.into();
         tables["mix"]["volume"][64] = 0.125.into();
         write(root.path(), tables_path, &serde_json::to_vec(&tables)?)?;
         let changed = capture(&mut cache)?;
         assert!(!Arc::ptr_eq(&first.recordings[&7], &changed.recordings[&7]));
+        assert_eq!(changed.recordings[&7].gains[0], 0.);
         assert_eq!(changed.recordings[&7].gains[64], 0.125);
         write(root.path(), tables_path, b"invalid volume table")?;
         assert!(
