@@ -1148,426 +1148,134 @@ Character eligibility uses full keys. A preset has defaults and per-character
 overrides. Saved personal orders/preset names remain; Reset uses current defaults.
 Its nine ten-cell ASCII keyboard rows retain spaces as selectable cells.
 
-## Empty assets
+## World terrain, encounters and locations
 
-A speech mapping may contain a named silence clock, for example:
+`world/world.jsonc` selects continent documents, movement, encounters, readable
+scenario, audio and shared models. Each continent selects terrain cells by explicit
+coordinates. A cell's `terrain.jsonc` owns parts/collision; its optional story
+variant uses separate `alternate.jsonc` and media. Base and alternate remain
+independently editable, even if some initial geometry matches.
 
-```json
-{"name":"skits/whats-the-temple-like/colette-003","silence":{"frames":64000,"sample_rate":32000,"channels":1}}
+World collision GLBs use standard Y-up, custom surface/order properties and static
+triangles. Surfaces include barrier, grassland, road, wasteland, snowfield, desert,
+forest, deep_forest, beach, water, bridge and pier. Land/water/barrier control
+walking/shipping, while pier permits boarding. Barriers still affect flight/camera
+clearance. Export Custom Properties, preserve winding/query priority and disable
+collision animation. Overlapping water/land retains its ship-query behavior.
+
+`world/encounters.jsonc` owns each world's region grid, terrain-to-pool groups,
+arenas, story alternatives and ordered docks. The 24×18 grid uses 3200-unit cells,
+eastward columns and southward rows. Region IDs remain local grid selectors;
+group/arena values are full typed keys. A region can explicitly share another
+region's direct group definition; preserve early/later story behavior. Surface
+mapping can suppress encounters and Rheaird landing without changing collision.
+
+Dock endpoints use `[east,south]` and optional height. Last nearby endpoint wins;
+embarking can fall back to the first dock. Boarding requires pier, with the
+existing land/sea search extents. An empty dock list disables transfers.
+
+`world/locations/<name>/location.jsonc` owns world, order, position/radius, display
+name, interaction, optional marker/model, field/native task behavior, rewards,
+required character, guidepost, shops and entry overrides. Contact order sorts by
+order/key; overlapping first-match behavior remains. Resource identity is the
+key, not the list position. Map points use the same selected locations; map_listed
+controls visibility and visit_alias is another Location key.
+
+Positions use east/south map units. Omitted height follows terrain; explicit zero
+is sea level. Active/disabled/blocked interaction is independent of marker visibility.
+A marker is field_point, unmodeled or a Model key. Shops and story-dependent
+shop_variants reference Shop keys; the last matching threshold wins. Its `global`
+is a **word index** in saved script_globals, unlike dialogue state_i8/i16/i32 byte
+offsets. Keep explicit native event selectors when editing retained original
+behavior; they are not a new Location-ID registry.
+
+A location's `entry_overrides` is an ordered list; the first rule with an omitted
+or matching `direction` applies. Directions must be unique; omit direction only
+for a single unconditional rule. Directions 0–7 are east, southeast, south,
+southwest, west, northwest, north and northeast. Placement is a tagged object:
+`{"kind":"fixed","position":[10000,20000,0]}` in east/south/height units,
+`{"kind":"landmark_center","height":0}`, or
+`{"kind":"perimeter","allow_disabled":false}`. Optional `mount` is foot,
+noishe, ship or rheairds. Optional `heading` and `camera_yaw` are radians in
+[0,2π), then use the movement document's native quantization. Omission retains
+the ordinary return behavior rather than inventing a zero-angle override.
+
+`world/movement.jsonc` owns speeds, camera distances/zoom and clearance. Camera
+close/distant ranges distinguish foot/mounted. Optional location flight_floor
+adds height over its footprint+margin; active_only defaults true. Independent
+flight_zones add circular obstacles. Overlaps use maximum height and footprints
+wrap at world seams. Height+clearance must fit maximum altitude. Ground/ship probe
+extents require all four corners clear; overlapping land blocks ship travel.
+
+A camera GLB must contain exactly one animation and the named nodes
+`Camera position` and `Camera target`. It uses standard Y-up coordinates and
+seconds: gameplay `[x,y,height]` becomes GLB `[x,height,-y]`. Ordinary parent
+transforms contribute to the sampled trajectories. Export viewpoint rotation on
+`Camera position` as well as translation to preserve authored camera roll; the
+target has its separate trajectory. `bindings/cameras.jsonc` retains original
+requests. Cinematic resources own world, camera, keyed actors, timed dialogue,
+presentation overrides, completion
+and optional next cinematic. Actor controller slots remain local scalar roles.
+Audio order/repeats and scene gameplay clocks remain explicit; the camera GLB
+clock is separate. Copy shared artwork only when making an independent use.
+
+## Readable scenarios and authored entries
+
+Installed original scenarios are readable `scenario.sym` with `script scenario;`.
+The selected source is authoritative and compiled during preparation from the
+same captured modules/standard definitions as the rest of the scene. There is no
+runtime source/binary fallback. Edit that source at the same mod-relative path;
+ordinary playback neither compiles nor reads loose files.
+
+The existing tools can inspect/export original binary data outside the library:
+
+```sh
+cargo run -p symphonia-script-tools -- scenario decompile original.ssb work/scenario.sym --assets local/all-assets
+cargo run -p symphonia-script-tools -- scenario compile work/scenario.sym work/edited.ssb --assets local/all-assets
 ```
 
-This preserves timing without an empty FLAC or a PCM allocation. To add speech,
-replace the mapping value with the FLAC path relative to `audio/speech/`.
-Skits use this same mapping. Their catalogue selects voice IDs and a shared
-playback speed:
+Lossless disassemble/assemble commands remain useful for binary instruction
+inspection. Their raw headers/registry/auxiliary layouts are explicit; changing
+instruction sizes still requires keeping layout values consistent. An unchanged
+readable decompile/compile preserves native bytes, widths and registry ordering.
+Exporting an .ssb does not make it the installed resource: current entries select
+.sym. Keep source-platform diagnostics and binary working files outside the library.
 
-```json
-"media": {"ids": [131072, 131073], "speed": 1.000875}
-```
+Optional Field `entry` binds an ordinary module/task with typed arguments.
+`on:"arrival"` runs after arriving from another field; `on:"entry"` also runs
+after restoring a save. Both wait until presentation is ready and player control
+begins, retain foreground ownership while active and prevent saving while queued
+or running. Modules and std imports come from the same captured namespace.
+Use the [field-entry example](symphonia-script.md#running-authored-field-entries).
+Model/world hosts retain their own APIs and execution restrictions.
 
-Omit `speed` for normal playback. The multiplier applies to the current FLAC header
-or silence clock, rounding down to a whole playback sample rate. Imported skits
-use `1.000875` to preserve their original timing. To voice a silent skit, replace
-its speech mapping with a FLAC path. This requires no catalogue change or
-separate skit speech mapping. Changing that FLAC's length or rate updates playback and subtitle
-timing on the next preparation. The explicit ID list selects available lines;
-scenario scripts are not scanned at runtime.
-Silent effects share `audio/effects/silence-320-frames.json`, a small `kind: silence`
-definition with `frames` and `sample_rate`. Change a cue's mapping to give it an
-audible replacement. Programmed effects can contain silent instrument entries
-such as `"silence": {"frames": 16, "sample_rate": 22050}` instead of `path`.
-The sample's pitch and loop settings still apply; frame counts include any
-separate repeated-loop frames. No empty effect or instrument FLAC is needed.
+## Checking an edit
 
-Physical source directories use `null` for absent members. They do not create
-`empty.json` payload files or empty texture catalogues. Texture banks with real
-images, including intentional transparent artwork, remain editable KTX2 assets.
+Quit and restart with the intended base/mod order, then exercise the changed
+consumer. Preparations retain their selected bytes/stream handles and optional
+absence. A successful parse is not proof of valid image composition, rig binding,
+clock alignment or executable native behavior. Normal diagnostics can omit
+supported optional artwork/text failures; strict diagnostics exposes them as errors.
+Required gameplay and final-reference errors remain direct failures.
 
-## Unison attacks
-
-`battle/unison.json` keeps the team-attack rules together. `characters` uses the
-names from `battle/party/mappings.json`; each character chooses a named `opener`
-and an optional `voice`. Omit the voice for silence. `openers` contains the shared
-opening tracks, and `hits` contains their shared contact recipes. A shared edit
-affects every character using it. The team's `contact_ticks` interval defaults
-to the track's `duration`; Genis and Raine retain their distinct longer interval.
-Event times and durations are combat ticks.
-
-`placements` groups techniques that share their distance, altitude and duration.
-Names come from `game/techniques.json`. Altitude defaults to zero; a zero duration
-is an authored value and does not decide whether the technique is usable.
-
-```json
-{
-  "techniques": [
-    "demon-fang-lloyd",
-    { "technique": "demon-fang-zelos-and-kratos", "matches": "demon-fang-lloyd" }
-  ],
-  "distance": 350,
-  "duration": 65
-}
-```
-
-An ordinary name also names its matching group. `matches` makes another
-character's technique count as the same ingredient in combination recipes.
-The document's `mappings` bridges machine matching IDs to those group names.
-To change one technique's placement independently, move its selection to a new
-placement block. Keep its matching group when its recipe identity should stay
-the same. Distances and altitude use battlefield coordinates.
-
-`combinations` is an ordered list; earlier entries have selection priority.
-Each entry names its existing `battle/scenes/` scene and lists alternative
-recipes using matching-group names:
-
-```json
-{
-  "name": "Pow Blade",
-  "scene": "pow-blade-0301",
-  "recipes": [["tiger-blade", "pow-hammer"], ["tiger-rage", "pow-pow-hammer"]],
-  "duration": 100
-}
-```
-
-Ingredient order and repeated ingredients are meaningful. All alternatives need
-the same two-to-four participant count, inferred from their lengths. An empty
-recipe list disables selection and requires an explicit `participants` count.
-`camera_pitch` defaults to zero. The host settings retain the four relative
-party placements, spacing, distance limits, colors and prelude camera; each
-character's voice is edited beside its opener.
-
-## Battle formations
-
-`battle/formations.json` contains named groups under `formations`. The `mappings`
-object binds each machine request ID to one group. Several IDs can share the same
-formation; an edit to that named group affects all of them.
-
-```json
-{
-  "actors": [
-    { "enemy": "wolf-0017", "count": 2 },
-    { "enemy": "boar-0030", "position": [300, 100] }
-  ],
-  "escape_restricted": true
-}
-```
-
-Enemy names come from `battle/enemies/mappings.json`. Actors appear in the listed
-order; `count` repeats an identical actor consecutively. Omit `position` for
-automatic placement, or supply `[x, z]` in battlefield coordinates. `variant`
-selects the enemy's statistics variant; `texture_variant` and `weapon_variant`
-select appearance alternatives. All three default to zero. `hidden_name` hides
-that enemy's battle label and defaults to false. Optional `reserves` declare
-additional enemy kinds needed during the encounter, using the same `enemy` and
-`hidden_name` fields. They do not spawn actors.
-
-Music, victory celebration and entry voices are enabled by default. Set
-`play_music`, `celebrate` or `entry_voice` to false when needed. Escape is allowed
-unless `escape_restricted` is true. Explicit unsupported appearance instructions
-keep their `unsupported_reason`; these remain preparation errors when selected.
-
-Each entry in `pools` lists the machine pool `ids` sharing its ordered `choices`.
-A choice supplies a formation request ID and a positive relative `weight`:
-
-```json
-{
-  "ids": [0, 400],
-  "choices": [
-    { "formation": 102, "weight": 30 },
-    { "formation": 103, "weight": 70 }
-  ]
-}
-```
-
-Use `mappings` in this same document to look up each choice's named formation.
-Choices retain request IDs even when two IDs share a group, and their order
-controls which random draws choose each encounter. To edit one shared pool
-independently, move its ID to a new pool entry. Keep every existing formation
-and pool ID represented; adding a new formation uses the next request ID and
-its own mapping. No new files or media conversion are needed.
-
-## World encounters and docks
-
-`world/encounters.json` names the two worlds and each encounter region. A region's
-`id` is the number used by its world's 24-column, 18-row `grid` and the existing
-Noishe unlock flags. Grid columns increase east; rows increase south; each cell
-covers 3,200 map units. Renaming a region does not change its ID.
-
-`groups` uses terrain names such as `grassland`, `forest` and `beach`. A number
-selects the same battle encounter group for both enemy symbols; `[first, second]`
-selects their distinct groups. These are group IDs in `battle/formations.json`,
-not formation IDs. Omitted terrains use the document's explicit `default_group`.
-For example:
-
-```json
-"iselia": {
-  "id": 0,
-  "groups": {"grassland": [501, 502], "road": [503, 504], "forest": [505, 506], "bridge": [503, 504]}
-}
-```
-
-A string in `groups` shares another named region's inline groups in the same
-world. References are direct: there are no chains. Tethe'alla regions may supply
-`later` groups, selected when the story counter reaches `later_story`. Omitting
-`later` keeps that region's early groups. A string in `later` shares the target's
-later groups, or its early groups if it has no later override. Editing a shared
-owner updates its references; replace a reference with an object for a local edit.
-Each world's `arenas` maps all ten terrain names to battle arena IDs. Later
-encounters use the same arena selection.
-
-The shared `surface_terrain` map selects battle terrain by the named collision
-surface. For example, `"pier":"bridge"` uses bridge battles while retaining pier
-boarding behavior. An absent or null entry suppresses encounters and prevents
-Rheaird landing. A world's optional map overrides just the listed surfaces.
-
-`docks` is an ordered list of `land` and `sea` endpoints. Each endpoint has an
-integer `[east, south]` map `position` and optional `height` (default zero).
-Order matters: the last nearby endpoint wins, and embarking falls back to the
-first dock when no land endpoint is nearby. Docks have no fixed count; an empty
-list disables embarking/disembarking. Boarding requires a `pier` surface;
-land endpoints use a 2,000-unit search box and sea endpoints use a 200-unit box.
-Unused native endpoint words, source diagnostic labels, and unused original
-streaming-priority tables are not published.
-
-## World landmarks and guideposts
-
-`world/landmarks.json` contains ordered `sylvarant` and `tethe_alla` location
-lists. A location owns its optional `reward_item`, `required_character` and
-`guidepost`; there are no separate reward/party tables or guidepost file.
-`required_character` uses a party name (`lloyd`, `colette`, `genis`, `raine`,
-`sheena`, `zelos`, `presea`, `regal` or `kratos`). Rewards are one item, using the
-item IDs in the `mappings` object of `game/items.json`.
-
-Hidden developer labels use their established purpose: character affinity events,
-item discoveries, tutorials or guidepost regions. Unassigned disabled locations
-retain explicit identifiers. Two original development captions remain because
-field menus refer to them (locations 282 and 304); the source caption text is
-preserved. Event IDs, contact order and displayed location/region captions do not
-change when cooking these descriptive hidden labels.
-
-```json
-{
-  "id": 45,
-  "name": "Stone Marker",
-  "position": [10000, 20000],
-  "radius": 80,
-  "marker": "unmodeled",
-  "guidepost": {"region": "Triet Desert", "discovery_flag": 901}
-}
-```
-
-The map menu uses these same entries through its direct
-`world_map.landmarks` reference in `game/menu-data.json`. Rename a location or
-move its `position` here to change both world travel and the map display. Map
-points are derived at 200 world units per image pixel. `map_listed: true` includes
-the location in the menu once visited; omission hides it. The menu lists visited
-places in numeric ID order, independently of contact priority in this document.
-
-Locations can own `shops: [0, 1]`, referring through `world_map.mappings` to the named shops in
-`game/menu-data.json`. Omission means no shops. Optional `shop_variants` select a
-replacement list when a saved script global reaches a threshold, for example
-`{"global": 62, "at_least": 500000, "shops": [16, 50]}`. The last matching variant
-wins. `global` is the word index in saved `script_globals`; these numeric state
-selectors remain the stable references used by this landmark document; shop
-captions and stock are editable under their named menu owners. An optional
-`visit_alias` records another location's ID as visited, as the two ruined/rebuilt
-Luin entries do with location 7. Omission records this location's own ID.
-
-The position above is an editing example. Positions use `[east, south]` map
-coordinates. Omitted `height` follows terrain; explicit `height: 0` means sea
-level. Interaction defaults to `active`; `disabled` suppresses contact and
-`blocked` keeps the existing blocked-entry behavior. `automatic` defaults to
-false, and absent `entry_overrides` means ordinary return placement.
-
-A marker is `field_point`, `unmodeled`, or an object such as `{"model": 11}`.
-Model IDs use `world/markers/mappings.json`. Sylvarant uses the local ID;
-Tethe'alla adds 256, so local marker 16 uses mapping 272. This is the same world
-namespace convention used by locations. An omitted marker means
-`none`; marker visibility and interaction are independent. Field points retain
-the existing foot-only contact behavior; unmodeled locations retain their
-location behavior without drawing a marker model.
-
-Marker artwork lives in named folders such as `world/markers/novas-caravan/`,
-`luin-ruins/`, `luin-rebuilding/`, and `ozette-destroyed/`. Each has a `model.json`,
-its GLB and textures directly beside it. Animated portals also have a
-`portal-loop.glb`. The two worlds share `stone-guidepost/` and `discovery-point/`;
-their portal models remain distinct. Common `luin-cliffs.ktx2`,
-`ozette-ground.ktx2` and `portal-glow.ktx2` live directly in `world/markers/`.
-Editing one of these files changes all references to it. To customize just one
-use, copy the resource and change that model's path or its single mapping entry.
-For example, a mod containing `{"272":"my-guidepost"}` in the marker mappings
-changes Tethe'alla's guideposts while retaining every other base binding.
-
-The first matching location wins overlapping contact checks, so list order is
-intentional. IDs remain independent of position in the list: reordering entries
-does not retarget scripts, rewards or requirements. The current script/save
-namespace distinguishes Sylvarant and Tethe'alla. The current game services and
-save state accept IDs 1–98 and 257–337 respectively; adding locations beyond
-those ranges requires further runtime work. Keep existing IDs with their
-locations unless the referring scripts are edited too.
-
-A guidepost's `region` is its displayed caption. `discovery_flag` records that
-it has been read and is set along with optional `unlock_flags`. There are no
-null flag slots or source string-pointer IDs. The guidepost sequence follows
-location order across Sylvarant and then Tethe'alla; the world script iterates
-that sequence to update discovered markers.
-
-Entry overrides preserve their authored order. `direction`, when present, is
-0 east, 1 southeast, 2 south, 3 southwest, 4 west, 5 northwest, 6 north, or 7
-northeast. `heading` and `camera_yaw` are radians; an omitted value retains the
-ordinary return behavior. A mount override names `foot`, `noishe`, `ship` or
-`rheairds`. `placement` explicitly selects `fixed`, `landmark_center` or
-`perimeter`. Unknown/native placeholder location captions and marker-model
-names still need further review.
-
-## Camera animation and cinematic settings
-
-Camera motion is a standard GLB animation with two named animated points:
-`Camera position` and `Camera target`. The first carries the viewpoint and full
-camera rotation, including roll; the second carries the authored target point.
-These are animated scene nodes. Keep their names, but their node order and parent groups
-can change. Translating or rotating a parent group moves the corresponding path.
-The reader supports static transforms and linear, step and cubic interpolation.
-
-GLB coordinates use Y-up and timestamps use seconds. Gameplay coordinates
-`[x, y, height]` correspond to GLB `[x, height, -y]`. Each GLB contains one
-animation. In Blender, use 30 fps to match the resource-frame clock and export
-both points together as one animation (the **Active actions merged** export
-mode). Keep animations enabled. Retain the two points when adding an editor
-camera or a tracking constraint for preview. Export the position node's rotation
-as well as its translation. Runtime playback preserves that rotation, including
-roll. Actor-relative aiming overrides use the authored up direction.
-
-A field's `scene.json` maps its existing camera resource IDs directly to GLBs.
-A single trajectory normally uses `camera.glb`; multiple trajectories use
-`camera-1.glb`, `camera-2.glb`, etc. Rename the file and update that path to give
-an identified scene a more descriptive name. Script IDs stay unchanged. The two
-title backgrounds share their paths under `ui/title/`.
-
-`world/cinematics/mappings.json` selects named scene folders, such as
-`izoold-to-palmacosta`, `thoda-geyser-outbound` and `rheairds-run-out-of-mana`.
-Each actor's model, GLB and clips sit directly beside `cinematic.json`, with names
-such as `lloyd-rheaird.json` and `lloyd-rheaird-motion-0.glb`. The `actors` object
-maps local controller IDs to these model paths. Its separate presentation settings
-keep those same IDs; renaming a file does not change actor dispatch.
-
-Common textures live in `world/cinematics/artwork/`, named after their first
-scene/actor owner. A shared image edit affects every model that references it.
-Copy the image to a new path and update one model's texture reference to make
-an independent edit. Meshes, material choices and animation bindings remain
-independent: no complete cinematic body matched another byte for byte.
-The `unassigned-ranch-explosion` scene retains its unknown ranch identity;
-its explosion and smoke actors still have descriptive roles. The two ordinary
-world encounter symbols retain numbered variants because their narrower identities
-are unsupported by the existing evidence.
-
-World cinematics have a direct `camera` path and can contain timed `dialogue`
-lines in `cinematic.json`. Omitted dialogue means no lines. `presentation.actors`
-contains only overrides; omission keeps a model's ordinary depth/blend/opacity
-and UV behavior. Empty audio lists, false `before_dialogue`/`background`/`white`,
-absent intro fades and empty flash lists can be omitted. Audio events preserve
-list order, including deliberate repeats. Frame/tick numbers in these gameplay
-settings retain their documented clocks; the camera GLB itself uses seconds.
-
-## World movement and flight clearance
-
-`world/movement.json` owns shared movement and camera coefficients. Camera
-ranges name their view and mount category:
-
-```json
-"camera_distances": {
-  "close": {"foot": 1200, "mounted": 2800},
-  "distant": {"foot": 1800, "mounted": 3400}
-}
-```
-
-`mounted` covers Noishe, Rheairds and the ship. A view change or mount transition
-uses the existing `zoom_transition_ticks` easing. Distances use game world units;
-controller tick settings use the 60 Hz update clock. `heading_quantization` and
-`camera_yaw_quantization` are scene-transfer steps per radian.
-
-A location in `world/landmarks.json` can own an optional `flight_floor`:
-
-```json
-"flight_floor": {"height": 1000, "margin": 50}
-```
-
-It uses the location's position and radius, extended by `margin`. The example
-sets a minimum obstacle height of 1000; the movement document's shared
-`flight_clearance` is applied above that height. `active_only` defaults to true:
-the floor disappears when the location's interaction is disabled. Set
-`"active_only": false` for a permanent obstacle. Removing `flight_floor` removes
-this additional floor; terrain clearance still applies. Height plus the shared
-clearance must fit below `maximum_altitude`.
-
-Independent circular obstacles stay in `movement.json` under
-`flight_zones.sylvarant` or `flight_zones.tethe_alla`. Each contains `position`
-(`[east, south]`), `radius` and `height`; an omitted world list means no extra
-circles. Overlapping circles and location floors use the greatest height, and
-footprints wrap across world seams. Zone list order does not change the result.
-
-The `collision` object in `world/movement.json` contains the neighborhood
-`radius`, `ground_probe_half_extent` and `ship_probe_half_extent`, all in world
-units. Ground and ship queries require clearance at all four probe corners.
-There is no separate collision-rule file or numeric response matrix. Ship travel
-rejects overlapping land even when a water face is encountered first.
-
-## Victory selection, defense and recoil
-
-A character's victory costumes select `healthy-party`, `injured-leader`, `ordinary`,
-`rare` and `flawless` performances. These are gameplay selection roles, not names
-for the gestures. Colette's story state and Presea's recovery have existing special
-selection rules; Colette can also use the flawless slot regardless of party damage.
-The rare slot is the one-in-ten alternate to the ordinary slot. Independent costume
-clips remain separate; identical choreography still shares a named timeline.
-
-`battle/victory/groups.json` is an ordered list. Character, participant and optional
-leader names resolve through `battle/party/mappings.json`. Group IDs, conditions,
-priorities and encounter request IDs remain explicit. An ordinary group's gate
-specifies random sample bits: `{"set":[0]}` requires bit 0 to be one;
-`{"clear":[0,1,2]}` requires those three bits to be zero. These preserve the exact
-sample tests and correlations, not just the nominal probability. Voice bindings
-are unchanged.
-
-`battle/victory/lineups.json` contains the ground-plane `[x, z]` positions for
-the `two`, `three` and `four` featured characters. Each row has four slots.
-Dialogue participants take the first slots in their listed order. For an ordinary
-celebration the winner goes first, followed by active party members who gained a
-level, in party order. Spectators fill the remaining slots. A single featured
-character stands at the center of a party arc. A missing or malformed lineup
-file uses this arc with the selected speaker at its center in tolerant mode.
-Set `fixed_result_view` in an
-arena's `arena.json` to hold the camera directly in front throughout its zoom.
-
-`battle/defense-system.json` names its four component enemies through the existing
-enemy mapping. `arm_joints` lists the core GLB's four exact joint names in formation
-arm order. A model edit can rename these joints by updating the bindings too;
-there is no runtime dependency on a PA name prefix. Deployment uses a named body
-motion selector. Repair timings, percentages, placement and messages stay together.
-
-`battle/recoil.json` maps hit recoil request IDs to `horizontal` and `vertical`
-impulses. The IDs remain explicit so reordering JSON cannot redirect a hit.
-Guard recovery bonuses use character names from the party mapping. Only the nine
-playable characters have default bonuses; original unused catalogue rows are not
-published. Formation `statistics_variant` selects that enemy's independent stats
-and reward row. `texture_variant` selects an atlas row and `weapon_variant` a carried
-weapon variant. These three choices are independent; unsupported identities remain
-numbered rather than receiving invented names.
+Use the existing focused source, native fixture and installed rendering/audio
+checks appropriate to the domain. Preserve their assertions and comparison
+thresholds. The shipped example_mods gate checks all seven examples individually
+and together through acquisition, battle and save keys. The [cooking guide](cooking.md)
+explains fresh imports; the [quick start](editable-content.md#checking-an-edit)
+links the normal authoring tools. No export/resolve/build command is needed to
+make an ordinary filesystem edit visible after restart.
 
 ## Defaults and shared geometry
 
-Identical mesh parts within one model, equipment item or effect bank can reference
-one GLB. Their ordered part declarations, material settings, attachment roles and
-animation choices remain separate. Editing that GLB changes all its references;
-copy it and change one part's `mesh` path for an independent edit. Distinct model
-owners and the base/alternate world terrain remain independently editable.
+Omit only values whose actual schema default has the intended meaning. An empty
+native effect program retains its request slot; an empty behavior object can
+enable default behavior. Explicit zero colors, palette choices, rates and timing
+are real values. Empty overrides may clear inherited settings. Do not strip them
+indiscriminately to make a document shorter.
 
-Enemy actions omit an empty `policy`; its default has no special restrictions.
-Monster List entries omit empty `weaknesses` and `resistances`, and all-neutral
-`affinities`. Preview parts omit all-zero `uv_offsets`. Nonzero settings stay
-explicit. An absent UV list supplies zero for every material, while a provided
-list preserves material order, including any zero rows among nonzero rows.
-
-Other empty or zero values can be meaningful: an empty effect program keeps its
-request slot, an empty behavior object enables that behavior with defaults, and
-zero colors or palette selections are actual drawing values. Empty overrides may
-also intentionally clear inherited settings. Do not remove them indiscriminately.
+Within one model/equipment/effect owner, parts can explicitly share a GLB or image
+while keeping separate placement, material, animation and attachment settings.
+That edit reaches every reference. Copy the file and redirect a consumer for
+independence. Neither equal bytes nor a previous cook chooses another resource's
+owner; base/alternate terrain and unrelated owners remain independent.
