@@ -56,20 +56,11 @@ in `local/mods/000100-ghost-wolf`, which the game loads automatically. Use
 `--mods-directory DIRECTORY` on both executables to choose another mods directory.
 Custom authored versions can still be built with `prepare-arte-mod`.
 
-Progress is always written to stderr, with a numbered asset-type heading,
-indented `i/N jobs` lines and further-indented counters within each job:
+Progress goes to stderr. Each asset type has a numbered heading. Parallel jobs
+keep their names and numbers even when their log lines arrive out of order.
+Some jobs also report progress within the job, such as speech lines within an
+archive or models within a field.
 
-```text
-[asset type 48/65] Cooking Movies
-  Using 10 worker threads for 10 jobs
-  [1/10 jobs] Movie: opening
-    [300/1500 frames] opening: decoding
-```
-
-Each job retains its name and number when running concurrently; log lines can
-arrive out of order. Speech counts lines within an archive, field rigs count
-models within a field, and movies report decode/encode frames at roughly
-ten-second intervals while frames are processed. No verbosity flag is needed.
 Each completed pass prints a wall-clock duration with the same asset-type
 number and name, for example:
 
@@ -90,16 +81,15 @@ Independent work within a pass uses `std::thread::available_parallelism()` to
 detect the CPU allowance and start at most that many workers. Each pass finishes
 before the next starts. Parallel passes include field scripts/collision, battle
 party characters (each character's costumes remain ordered), battle equipment,
-arenas, scenes, skills, enemy rules, field definitions, animation bindings,
-music tracks and movies. Field source and
-scenery conversion, field-local rigs, enemy media and enemy effects also run in
-CPU-sized batches. Each batch converts concurrently and applies shared-owner
+arenas, scenes, skills, enemy rules, field definitions, animation bindings
+and music tracks. Field source and scenery conversion, field-local rigs, enemy
+media and enemy effects also run in CPU-sized batches. Each batch converts concurrently and applies shared-owner
 updates in the original order. Field actor finalization stays ordered, and field
 141's shared scenery motion is published before its consumers are prepared.
 Opened field archives are reused for actor finalization. Only one batch is held
 in memory; there is no temporary cooked library.
 
-Music/movie aliases are resolved before dispatch. Enemy motion and effect media
+Music aliases are resolved before dispatch. Enemy motion and effect media
 retain the same first owner as the sequential converter. Animation bindings
 are converted in batches, each with its own cache, and merged in the original
 order; other shared-owner passes keep their required ordering.
@@ -127,11 +117,9 @@ cargo run -p resonance-importer -- field-core local/extracted-discs local/field-
 
 That writes one field's script, messages and collision. It needs the appropriate
 shared dependencies for other selected owners. Do not rerun completed music,
-speech or movie conversion to check an unrelated fix.
+speech or movie imports to check an unrelated fix.
 
-Temporary disk data is allowed only when a converter needs it. Movie decoding
-retains reordered video frames and audio locally for the Rust MKV encoder, then
-removes the scratch directory. It does not publish an intermediate movie format.
+The importer copies original H4M movies directly, preserving all audio tracks.
 Cooking uses in-process codecs; FFmpeg, vgmstream and KTX command-line tools are
 not required. Audio interpolation filters are generated in Rust.
 
@@ -146,7 +134,7 @@ The [asset guide](cooked-library.md) describes the editable contract:
   animation GLBs live under their natural owners; fields select and bind them.
 - `audio/music/` contains shared WAVs with exact loop boundaries. Speech uses
   named WAVs; effects use WAVs or compact programmable definitions.
-- `movies/mappings.json` points directly to named MKVs.
+- `movies/mappings.json` points directly to named H4M files.
 - Models and animations use GLB; textures use KTX2, including authored mip levels.
 - `battle/`, `game/`, `ui/` and `world/` hold their own editable definitions.
 - `scripts/` contains maintained behaviors and generated known-ID definitions.

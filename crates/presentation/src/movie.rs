@@ -11,7 +11,7 @@ use bevy::{
 };
 use resonance_content::{HEIGHT, WIDTH};
 use resonance_media::{Format, MovieDecoder, MovieEvent, MovieStream, VideoFrame};
-use resonance_playback::Decodable;
+use resonance_playback::{Decodable, SOURCE_RATE};
 use std::{
     collections::VecDeque,
     sync::Arc,
@@ -47,6 +47,8 @@ pub(super) struct Playback {
     pub final_frame: Option<u32>,
     pub presented_frame: Option<u32>,
     pub presented_timestamp: Option<Duration>,
+    /// Ordered picture timestamps requested by the offline startup recorder.
+    capture_times: VecDeque<Duration>,
     decoder: Option<MovieDecoder>,
     pending_events: VecDeque<MovieEvent>,
     stream: Option<MovieStream>,
@@ -84,7 +86,7 @@ impl Prepared {
         let format = decoder.format();
         let mut events = VecDeque::new();
         let (mut video, mut audio, mut chunks) = (0, 0, 0);
-        let video_target = resonance_media::VIDEO_LOOKAHEAD;
+        let video_target = format.video_lookahead();
         let audio_target = u64::from(format.sample_rate) as usize;
         let started = Instant::now();
         loop {
@@ -99,7 +101,10 @@ impl Prepared {
                 events.push_back(MovieEvent::Video(frame));
                 video += 1;
             }
+            // Small FLAC packets can reach the chunk limit before half a second.
+            // The feed continues prebuffering after preparation.
             if audio < audio_target
+                && chunks < 64
                 && let Some(chunk) = decoder.try_audio()?
             {
                 audio += chunk.samples.len();
@@ -107,11 +112,10 @@ impl Prepared {
                 events.push_back(MovieEvent::Audio(chunk));
             }
             if (video >= video_target || decoder.video_complete())
-                && (audio >= audio_target || decoder.audio_complete())
+                && (audio >= audio_target || chunks >= 64 || decoder.audio_complete())
             {
                 break;
             }
-            ensure!(chunks < 64, "movie exceeds startup buffer limits");
             std::thread::sleep(Duration::from_millis(1));
         }
         Ok(Self { decoder, events })
@@ -119,6 +123,18 @@ impl Prepared {
 }
 
 impl Playback {
+    pub(super) fn schedule_capture(&mut self, time: Duration) {
+        self.capture_times.push_back(time);
+    }
+
+    pub(super) fn release_capture(&mut self) {
+        if let Some(time) = self.presented_timestamp
+            && self.capture_times.front() == Some(&time)
+        {
+            self.capture_times.pop_front();
+        }
+    }
+
     pub(super) fn video_timestamps(&self) -> Result<Vec<Duration>> {
         self.decoder
             .as_ref()
@@ -330,6 +346,7 @@ pub(super) fn update(
     mut movie: ResMut<Playback>,
     mut pending: ResMut<PendingInput>,
     mut cameras: Query<&mut Camera, With<MovieCamera>>,
+    display: Option<Res<crate::display::Display>>,
     mut surfaces: Query<(&mut Transform, &MeshMaterial2d<TitleText>), With<MovieSurface>>,
     mut materials: ResMut<Assets<TitleText>>,
     mut images: ResMut<Assets<Image>>,
@@ -351,8 +368,12 @@ pub(super) fn update(
         return;
     }
     if let Some(asset) = &movie.asset {
+        let viewport = display.as_deref().copied().unwrap_or_default().0.ui_size();
+        let size = Vec2::new(asset.width as f32, asset.height as f32);
+        // Preserve the original framing and fit larger replacements without cropping.
+        let scale = (viewport / size).min_element().min(1.);
         for (mut surface, material) in &mut surfaces {
-            surface.scale = Vec3::new(asset.width as f32, asset.height as f32, 1.);
+            surface.scale = (size * scale).extend(1.);
             if materials
                 .get(&material.0)
                 .is_some_and(|material| material.source != movie.texture)
@@ -397,6 +418,16 @@ pub(super) fn update(
     }
 }
 
+fn presentation_position(sink: &AudioSink) -> Duration {
+    // The audio clock stops at EOF. Retire any trailing pictures so even a
+    // full video queue can deliver its completion event or a duration error.
+    if sink.empty() {
+        Duration::MAX
+    } else {
+        sink.position()
+    }
+}
+
 fn advance(
     movie: &mut Playback,
     commands: &mut Commands,
@@ -415,7 +446,7 @@ fn advance(
         let stream = MovieStream::start(
             decoder,
             std::mem::take(&mut movie.pending_events),
-            asset.sample_rate,
+            SOURCE_RATE,
         )?;
         movie.buffer = stream.audio();
         movie.stream = Some(stream);
@@ -430,31 +461,37 @@ fn advance(
         );
         movie.reported_underruns = underruns;
     }
-    // Free stale presentation frames before draining the producer. Otherwise a
-    // long stall with a full local queue would flash an old frame for one update.
-    let mut latest = None;
-    if let Some(position) = movie
-        .audio_entity
-        .and_then(|entity| sinks.get(entity).ok())
-        .map(AudioSink::position)
+    let sink = movie.audio_entity.and_then(|entity| sinks.get(entity).ok());
+    let position = sink.map(presentation_position);
+    let lookahead = asset.video_lookahead();
+    let latest = if let Some(&target) = movie.capture_times.front()
+        && position.is_some_and(|time| time >= target)
     {
-        while movie
-            .frames
-            .front()
-            .is_some_and(|frame| frame.timestamp <= position)
-        {
-            if latest.is_some() {
-                movie.dropped_frames += 1;
-            }
-            latest = movie.frames.pop_front();
+        // The offline mixer can pass the requested picture in one update.
+        // Cap JPEG catch-up at its PTS and hold it through GPU readback, even at EOF.
+        if movie.presented_timestamp == Some(target) {
+            return Ok(());
         }
-    }
-    while movie.frames.len() < 32 {
-        let Some(frame) = stream.try_video()? else {
-            break;
-        };
-        movie.frames.push_back(frame);
-    }
+        let started = Instant::now();
+        loop {
+            if let Some(frame) = stream.advance_video(&mut movie.frames, lookahead, Some(target))?
+                && frame.timestamp == target
+            {
+                break Some(frame);
+            }
+            ensure!(
+                movie.frames.is_empty() && !stream.video_complete(),
+                "missing movie capture frame at {target:?}"
+            );
+            ensure!(
+                started.elapsed() < Duration::from_secs(30),
+                "timed out waiting for movie capture frame at {target:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    } else {
+        stream.advance_video(&mut movie.frames, lookahead, position)?
+    };
     if stream.video_complete() {
         movie.final_frame = movie
             .frames
@@ -463,11 +500,12 @@ fn advance(
             .or_else(|| latest.as_ref().map(|frame| frame.index))
             .or(movie.presented_frame);
     }
-    movie.ended = stream.complete();
+    // Keep the camera active for the last upload if audio has already ended.
+    movie.ended = stream.complete() && movie.frames.is_empty() && latest.is_none();
     if movie.audio_entity.is_none() {
         let buffered = movie.buffer.buffered();
-        if (movie.frames.len() >= resonance_media::VIDEO_LOOKAHEAD || stream.video_complete())
-            && (buffered >= u64::from(asset.sample_rate) / 2 || movie.buffer.finished())
+        if (movie.frames.len() >= lookahead || stream.video_complete())
+            && (buffered >= u64::from(SOURCE_RATE) / 2 || movie.buffer.finished())
         {
             let audio = MovieAudio {
                 buffer: movie.buffer.clone(),
@@ -494,36 +532,23 @@ fn advance(
                 "movie prebuffer timed out"
             );
         }
-    }
-    let Some(entity) = movie.audio_entity else {
-        return Ok(());
-    };
-    let Ok(sink) = sinks.get(entity) else {
+    } else if let Some(sink) = sink {
+        if movie.paused {
+            sink.pause();
+        } else {
+            sink.play();
+        }
+    } else {
         ensure!(
             movie
                 .started
                 .is_none_or(|started| started.elapsed() < Duration::from_secs(10)),
             "movie audio output did not start"
         );
-        return Ok(());
-    };
-    if movie.paused {
-        sink.pause();
-    } else {
-        sink.play();
-    }
-    let position = sink.position();
-    while movie
-        .frames
-        .front()
-        .is_some_and(|frame| frame.timestamp <= position)
-    {
-        if latest.is_some() {
-            movie.dropped_frames += 1;
-        }
-        latest = movie.frames.pop_front();
     }
     if let Some(frame) = latest {
+        let next = movie.presented_frame.map_or(0, |index| index + 1);
+        movie.dropped_frames += u64::from(frame.index - next);
         movie.presented_frame = Some(frame.index);
         movie.presented_timestamp = Some(frame.timestamp);
         images

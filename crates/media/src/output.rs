@@ -1,4 +1,4 @@
-//! Device-rate conversion is separate from the oracle-compatible native DSP.
+//! Stereo sample rate conversion for movie playback and device output.
 use anyhow::{Result, ensure};
 use resonance_playback::{Converter, SOURCE_BLOCK, SOURCE_RATE};
 use rubato::{
@@ -10,7 +10,8 @@ pub struct Resampler {
     context: Async<f32>,
     input: Vec<Vec<f32>>,
     output: Vec<Vec<f32>>,
-    rate: u32,
+    input_rate: u32,
+    output_rate: u32,
     input_frames: u64,
     output_frames: u64,
     finished: bool,
@@ -19,12 +20,16 @@ pub struct Resampler {
 }
 impl Resampler {
     pub fn new(rate: u32) -> Result<Self> {
+        Self::between(SOURCE_RATE, rate)
+    }
+
+    pub(crate) fn between(input_rate: u32, output_rate: u32) -> Result<Self> {
         ensure!(
-            (8000..=192000).contains(&rate),
-            "invalid output sample rate"
+            (8000..=192000).contains(&input_rate) && (8000..=192000).contains(&output_rate),
+            "invalid resampler sample rate"
         );
         let context = Async::new_sinc(
-            f64::from(rate) / f64::from(SOURCE_RATE),
+            f64::from(output_rate) / f64::from(input_rate),
             1.0,
             &SincInterpolationParameters {
                 sinc_len: 256,
@@ -42,7 +47,8 @@ impl Resampler {
             output: vec![vec![0.0; context.output_frames_max()]; 2],
             startup_delay: context.output_delay(),
             context,
-            rate,
+            input_rate,
+            output_rate,
             input_frames: 0,
             output_frames: 0,
             finished: false,
@@ -50,8 +56,8 @@ impl Resampler {
         })
     }
     fn target_frames(&self) -> u64 {
-        (self.input_frames * u64::from(self.rate) + u64::from(SOURCE_RATE) / 2)
-            / u64::from(SOURCE_RATE)
+        (self.input_frames * u64::from(self.output_rate) + u64::from(self.input_rate) / 2)
+            / u64::from(self.input_rate)
     }
     pub fn delay_frames(&self) -> i64 {
         self.target_frames().saturating_sub(self.output_frames) as i64
@@ -106,7 +112,7 @@ impl Converter for Resampler {
         ensure!(!self.finished, "output resampler is already finished");
         ensure!(
             !input.is_empty() && input.len() <= SOURCE_BLOCK,
-            "invalid native output block"
+            "invalid resampler input block"
         );
         self.input_frames += input.len() as u64;
         for frame in input {

@@ -16,7 +16,6 @@ resonance-audio.workspace = true
 resonance-audio-cook.workspace = true
 resonance-asset-writer = { workspace = true, features = ["encode"] }
 resonance-content.workspace = true
-resonance-media.workspace = true
 resonance-script-content.workspace = true
 serde.workspace = true
 serde_json.workspace = true

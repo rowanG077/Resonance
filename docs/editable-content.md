@@ -108,7 +108,7 @@ The JSON owns the coordinate dimensions. Texture bindings are prepared up front.
 
 ## Finding a resource
 
-A library starts with `content.json`: `{"version":117,"game":"tales-of-symphonia"}`.
+A library starts with `content.json`: `{"version":118,"game":"tales-of-symphonia"}`.
 It identifies the cooked format and semantic game, with no source platform,
 product code, revision, file inventory or checksums. A future Steam importer
 targets the same layout and resource contracts; actual gameplay determines save
@@ -357,8 +357,10 @@ several speakers uses names such as `kratos-and-genis-004.wav`. Unreferenced
 lines keep `line-NNN.wav`; audio groups without known script bindings keep
 explicit numeric fallback names.
 
-Movie mappings select `movies/opening.mkv`, etc. directly. There is no movie
-sidecar; playback uses the first audio track.
+Movie mappings select files such as `movies/opening.h4m` directly. To replace the
+opening, put your [Motion JPEG movie](cooked-library.md#movies) in
+`movies/opening.mkv` and set `movies/mappings/0.json` to `"opening.mkv"`.
+Playback uses the first audio track.
 
 ## Editing a field or model
 
