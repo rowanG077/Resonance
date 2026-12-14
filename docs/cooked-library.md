@@ -56,7 +56,7 @@ the pause after the music. The recording stays in shared `audio/music/`.
 | Audio mix | `audio/mix.json` | Shared dialogue volume curve, music reverb choices and default field/menu and battle acoustics. |
 | Speech | `audio/speech/` | Battle voices are grouped by speaker and purpose; events by descriptive scene and speaker; skits by displayed title and speaker. Stream IDs use `audio/speech/mappings.json`; cue IDs use `audio/mappings.json`. |
 | Effects | `audio/effects/` | `audio/mappings.json` selects WAVs or compact recipes. Character voices live under speech even when they use a recipe. |
-| Movies | `movies/mappings.json` | Direct scene-named MKVs, such as `mana-cannon-firing.mkv` and `worlds-reunited.mkv`; playback uses the first audio track. |
+| Movies | `movies/mappings.json` | Named H4M files such as `mana-cannon-firing.h4m` and `worlds-reunited.h4m`, or replacement MKVs. |
 | Battles | `battle/` | Named arenas, enemies, party costumes, scenes and shared combat rules. Equipment is under `meshes/equipment/`. |
 | Battle formations | `battle/formations.json` | Named enemy groups, spawn positions, encounter settings and weighted pools. Its `mappings` connects request IDs to named groups. |
 | World | `world/world.json` | Inline audio choices and references to movement, collision, encounters, landmarks and continent terrain. |
@@ -101,12 +101,9 @@ with `mipmapped: true` use the levels already present in their KTX texture.
 Ordinary materials sample the base level. Editing a camera's rotation controls
 its view; its separate target track remains available to script operations.
 
-Movies name their first audio track `Main soundtrack`, which is the track used
-for playback. `Alternate 1` retains the second soundtrack in each existing MKV.
-Its language or mix has not been established by the available movie headers or
-playback declarations; the label does not claim it is a dub or instrumental mix.
-Track names are ordinary Matroska metadata. Keep the desired game soundtrack
-first when editing a movie; changing its label alone does not change selection.
+Original H4M files keep all their soundtracks in source order. Playback selects
+the first audio track in either format.
+
 
 Mapping targets are relative to the directory containing that mapping. For
 example, `"1": "iselia-1"` in `fields/mappings.json` would select
@@ -1062,19 +1059,30 @@ names. `unassigned/` holds files whose owner is still unknown.
   A WAV needing
   explicit loop points can use `{"kind":"wave",
   "audio":"audio/effects/my-cue.wav","loop":{"start_frame":0,"end_frame":32000}}`.
-- **Movies:** use Matroska with RGB8 FFV1 version 3 video and stereo FLAC audio at 8–96 kHz.
-  The current limits are 1920×1080, frame durations of 10–100 ms, 100,000 video
-  frames and one hour. Mappings point directly to the movie; playback uses its
-  first audio track.
 
-For example, this FFmpeg command exports a replacement movie using the supported
-video profile and preserves its audio tracks. Keep the input dimensions, frame
-rate and audio rates within the limits above:
+## Movies
+
+The importer copies each original H4M once. To replace a movie, place an MKV
+under `movies/` and set the corresponding `movies/mappings/<id>.json` to its
+filename, for example `"opening.mkv"`. Each ID can select its own file.
+
+Use one Motion JPEG track with full-range 8-bit YCbCr frames up to 3840×2160
+and stereo FLAC audio at 8–96 kHz. Disable Matroska lacing so each video
+frame and audio packet has its own timestamp. Keep the first presentation at time zero,
+the default frame duration between 10 and 100 ms, and the audio and video
+lengths within 100 ms of each other. Movies can have up to 100,000 frames
+and last up to one hour. Playback speed at 4K depends on the CPU and storage.
+
+Story subtitles in `ui/story-subtitles.json` use one-based frame numbers at
+the default frame rate. Keep a constant frame rate for the story introduction
+so timestamp gaps do not shift cues relative to the pictures. If you change
+the frame rate, retime the cues as well.
+
+This FFmpeg example keeps the first soundtrack and exports a replacement movie.
 
 ```sh
-ffmpeg -i replacement.mp4 -map 0:v:0 -map 0:a -c:v ffv1 -level:v 3 \
-  -coder 1 -g 3 -slices 4 -slicecrc 1 -pix_fmt bgr0 \
-  -c:a flac -sample_fmt s16 -ac 2 replacement.mkv
+ffmpeg -i replacement.mp4 -map 0:v:0 -map 0:a:0 -c:v mjpeg -q:v 3 \
+  -pix_fmt yuvj420p -c:a flac -sample_fmt s16 -ac 2 replacement.mkv
 ```
 
 ## Texture-coordinate motion

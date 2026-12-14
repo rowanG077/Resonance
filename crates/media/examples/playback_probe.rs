@@ -1,7 +1,7 @@
 //! Real device stress test, unconditionally muted. Never writes to speakers.
 use anyhow::{Result, ensure};
 use resonance_media::{MovieDecoder, MovieStream};
-use resonance_playback::{Mixer, Worker};
+use resonance_playback::{Mixer, SOURCE_RATE, Worker};
 use std::{
     collections::VecDeque,
     path::PathBuf,
@@ -14,6 +14,7 @@ fn main() -> Result<()> {
     let root = PathBuf::from(args.next().unwrap_or_else(|| "local/all-assets".into()));
     let library = resonance_content::library::Library::open(&root, &[])?;
     let seconds: f64 = args.next().unwrap_or_else(|| "640".into()).parse()?;
+    let budget = Duration::try_from_secs_f64(seconds)?;
     let stall: u64 = args.next().unwrap_or_else(|| "200".into()).parse()?;
     let period: u32 = args.next().unwrap_or_else(|| "512".into()).parse()?;
     let device = resonance_audio_device::Device::with_period(period)?;
@@ -38,73 +39,72 @@ fn main() -> Result<()> {
     }
     let _device_stream = device.start(output.clone(), true)?;
     let began = Instant::now();
+    let remaining = || budget.saturating_sub(began.elapsed());
     let mut rounds = 0;
-    while began.elapsed().as_secs_f64() < seconds {
+    while !remaining().is_zero() {
         let id = rounds % 2;
         let decoder = MovieDecoder::load(&mut library.snapshot(), id)?;
-        let sample_rate = decoder.format().sample_rate;
-        let stream = MovieStream::start(decoder, VecDeque::new(), sample_rate)?;
+        let lookahead = decoder.format().video_lookahead();
+        let stream = MovieStream::start(decoder, VecDeque::new(), SOURCE_RATE)?;
         let pcm = stream.audio();
         let mut frames = VecDeque::new();
         let started = Instant::now();
-        while pcm.buffered() < u64::from(sample_rate) / 2
-            || frames.len() < resonance_media::VIDEO_LOOKAHEAD
-        {
+        while !remaining().is_zero() {
             stream.check()?;
-            while frames.len() < resonance_media::VIDEO_LOOKAHEAD {
-                let Some(frame) = stream.try_video()? else {
-                    break;
-                };
-                frames.push_back(frame);
-            }
-            if stream.complete() {
+            stream.advance_video(&mut frames, lookahead, None)?;
+            if (pcm.finished() || pcm.buffered() >= u64::from(SOURCE_RATE) / 2)
+                && (stream.video_complete() || frames.len() >= lookahead)
+            {
                 break;
             }
             ensure!(
                 started.elapsed() < Duration::from_secs(30),
                 "movie priming timeout"
             );
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(Duration::from_millis(1).min(remaining()));
+        }
+        if remaining().is_zero() {
+            break;
         }
         let source = pcm.clone();
         let handle = control.play(false, move || Ok(Box::new(source.source(false, 1.))))?;
         let mut selected = 0;
         let mut skipped = 0;
+        let mut next = 0;
         let mut previous = None;
         let mut updates = 0u64;
-        while !handle.empty() && began.elapsed().as_secs_f64() < seconds {
+        while !remaining().is_zero() {
             output.check()?;
             stream.check()?;
-            while let Some(frame) = stream.try_video()? {
-                frames.push_back(frame);
-            }
             let position = handle.position();
             if let Some(previous) = previous {
                 ensure!(position >= previous, "audible clock regressed");
             }
             previous = Some(position);
-            let mut latest = None;
-            while frames.front().is_some_and(|f| f.timestamp <= position) {
-                if latest.is_some() {
-                    skipped += 1;
-                }
-                latest = frames.pop_front();
-            }
-            if latest.is_some() {
+            let ended = handle.empty();
+            let due = if ended { Duration::MAX } else { position };
+            if let Some(frame) = stream.advance_video(&mut frames, lookahead, Some(due))? {
+                skipped += frame.index - next;
+                next = frame.index + 1;
                 selected += 1;
+            }
+            if ended && stream.complete() {
+                break;
             }
             updates += 1;
             // Simulate render-thread hitches while decoder, mixer and device run.
-            let wait = if stall > 0 && updates.is_multiple_of(30) {
+            let wait = if ended {
+                Duration::from_millis(1)
+            } else if stall > 0 && updates.is_multiple_of(30) {
                 Duration::from_millis(stall)
             } else {
                 Duration::from_micros(33_366)
             };
-            thread::sleep(wait);
+            thread::sleep(wait.min(remaining()));
         }
         println!(
-            "Movie {id}: complete={} selected={selected} skipped_due_to_stalls={skipped} decoded_underruns={} position={:?}",
-            handle.empty(),
+            "Movie {id}: complete={} selected={selected} skipped_due_frames={skipped} decoded_underruns={} position={:?}",
+            handle.empty() && stream.complete() && frames.is_empty(),
             pcm.underruns(),
             handle.position()
         );

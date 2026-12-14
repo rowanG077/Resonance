@@ -1,10 +1,12 @@
-use crate::{AudioChunk, DecodeResult, Format, VideoFrame, VideoReader, container};
+use crate::{
+    AudioChunk, DecodeResult, Format, StreamReader, VideoFrame, VideoReader, container, native,
+};
 use anyhow::{Context, Result, ensure};
 use matroska_demuxer::TrackType;
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::SyncSender,
     },
     time::Duration,
@@ -35,15 +37,16 @@ impl Completion {
     }
 }
 
-pub(crate) struct AudioReader {
+struct Flac {
     input: container::Input,
+    packet: matroska_demuxer::Frame,
     decoder: Box<dyn AudioDecoder>,
     id: u64,
     pub sample_rate: u32,
     pub frames: Option<u64>,
 }
 
-impl AudioReader {
+impl Flac {
     pub fn new(input: container::Input, selected: u16) -> Result<Self> {
         let track = input
             .tracks()
@@ -104,6 +107,7 @@ impl AudioReader {
         );
         Ok(Self {
             input,
+            packet: Default::default(),
             decoder,
             id,
             sample_rate,
@@ -111,22 +115,15 @@ impl AudioReader {
         })
     }
 
-    pub fn run(
-        mut self,
-        cancelled: &AtomicBool,
-        sender: &SyncSender<DecodeResult<AudioChunk>>,
-        completion: Completion,
-    ) -> Result<()> {
+    fn next_block(
+        &mut self,
+        audio_frames: u64,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Option<Vec<f32>>> {
         let scale = self.input.info().timestamp_scale().get();
-        let mut audio_frames = 0u64;
-        let mut packet = matroska_demuxer::Frame::default();
-        loop {
-            if cancelled.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if !self.input.next_frame(&mut packet)? {
-                break;
-            }
+        let packet = &mut self.packet;
+        while self.input.next_frame(packet)? {
+            ensure!(!cancelled(), "movie decoding cancelled");
             if packet.track != self.id {
                 continue;
             }
@@ -149,9 +146,77 @@ impl AudioReader {
                     && (1..=65536).contains(&decoded.frames()),
                 "unexpected movie audio block format"
             );
-            let count = decoded.frames() as u64;
             let mut samples = vec![0.0f32; decoded.samples_interleaved()];
             decoded.copy_to_slice_interleaved(&mut samples);
+            return Ok(Some(samples));
+        }
+        Ok(None)
+    }
+}
+
+enum Audio {
+    H4m(native::Audio),
+    Flac(Box<Flac>),
+}
+
+pub(super) struct AudioReader {
+    audio: Audio,
+    pub sample_rate: u32,
+    pub frames: Option<u64>,
+}
+
+impl AudioReader {
+    pub fn new(source: StreamReader, selected: u16, video: &VideoReader) -> Result<Self> {
+        match video {
+            VideoReader::H4m(_) => {
+                let audio = native::audio(source, selected)?;
+                Ok(Self {
+                    sample_rate: audio.metadata().sample_rate(),
+                    frames: None,
+                    audio: Audio::H4m(audio),
+                })
+            }
+            VideoReader::Mjpeg(_) => {
+                let audio = Flac::new(container::from_source(source)?, selected)?;
+                Ok(Self {
+                    sample_rate: audio.sample_rate,
+                    frames: audio.frames,
+                    audio: Audio::Flac(Box::new(audio)),
+                })
+            }
+        }
+    }
+
+    fn next_block(&mut self, start: u64, cancelled: impl Fn() -> bool) -> Result<Option<Vec<f32>>> {
+        match &mut self.audio {
+            Audio::Flac(reader) => reader.next_block(start, cancelled),
+            Audio::H4m(reader) => Ok(reader.next_block()?.map(|pcm| {
+                // The game's movie soundtrack swaps the decoder's stereo channels.
+                pcm.chunks_exact(2)
+                    .flat_map(|pair| [pair[1], pair[0]])
+                    .map(|s| f32::from(s) / 32768.)
+                    .collect()
+            })),
+        }
+    }
+
+    pub fn run(
+        mut self,
+        stop: &AtomicBool,
+        sender: &SyncSender<DecodeResult<AudioChunk>>,
+        completion: Completion,
+    ) -> Result<()> {
+        let cancelled = || stop.load(Ordering::Acquire);
+        let mut audio_frames = 0u64;
+        loop {
+            if cancelled() {
+                return Ok(());
+            }
+            let Some(samples) = self.next_block(audio_frames, cancelled)? else {
+                break;
+            };
+            let pts = Duration::from_secs_f64(audio_frames as f64 / f64::from(self.sample_rate));
+            let count = samples.len() as u64 / 2;
             let start_frame = audio_frames;
             audio_frames += count;
             ensure!(
@@ -183,30 +248,23 @@ impl AudioReader {
 pub(super) fn video(
     mut input: VideoReader,
     format: Format,
-    cancelled: &AtomicBool,
+    position: &AtomicU64,
+    stop: &AtomicBool,
     sender: &SyncSender<DecodeResult<VideoFrame>>,
     completion: Completion,
 ) -> Result<()> {
-    let mut frames = 0;
+    let cancelled = || stop.load(Ordering::Acquire);
     let mut end = Duration::ZERO;
-    while !cancelled.load(Ordering::Acquire) {
-        let Some(frame) = input.next_frame()? else {
-            ensure!(frames > 0, "movie contains no video frames");
+    while !cancelled() {
+        let clock = Duration::from_nanos(position.load(Ordering::Relaxed));
+        let Some(frame) = input.next_frame(clock, cancelled)? else {
+            ensure!(!end.is_zero(), "movie contains no video frames");
             return completion.finish(0, end);
         };
-        ensure!(
-            frames < 100_000 && frame.timestamp < Duration::from_secs(3600),
-            "movie video exceeds playback limits"
-        );
-        ensure!(
-            frames != 0 || frame.timestamp == Duration::ZERO,
-            "movie video must start at time zero"
-        );
         end = frame.timestamp + format.frame_duration;
         sender
             .send(Ok(Some(frame)))
             .context("movie consumer closed")?;
-        frames += 1;
     }
     Ok(())
 }

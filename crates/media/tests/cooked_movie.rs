@@ -10,6 +10,34 @@ use std::{
 };
 
 #[test]
+fn h4m_delivers_reordered_pictures_in_display_order() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/reordered.h4m");
+    let decoder = MovieDecoder::open(&path, 0).unwrap();
+    // The P picture (2) is decoded before the B picture (1).
+    let first_pixels = [[255, 121, 45, 255], [90, 100, 233, 255], [90, 129, 82, 255]];
+    let (mut video, mut audio) = (0, 0);
+    let started = Instant::now();
+    loop {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        match decoder.try_next().unwrap() {
+            Some(MovieEvent::Video(frame)) => {
+                assert_eq!(frame.index, video);
+                assert_eq!(frame.timestamp, Duration::from_micros(33_367) * video);
+                assert_eq!(&frame.rgba[..4], &first_pixels[video as usize]);
+                video += 1;
+            }
+            Some(MovieEvent::Audio(chunk)) => {
+                assert!(chunk.samples.chunks_exact(2).all(|s| s == [0.5, -0.25]));
+                audio += chunk.samples.len() / 2;
+            }
+            Some(MovieEvent::End) => break,
+            None => thread::sleep(Duration::from_millis(1)),
+        }
+    }
+    assert_eq!((video, audio), (3, 801));
+}
+
+#[test]
 #[ignore = "requires a locally cooked story movie; never opens an audio device"]
 fn cancellation_after_admission_releases_active_decoders() {
     let root = std::env::var_os("RESONANCE_COOKED_TEST_ROOT")
@@ -84,6 +112,8 @@ fn check_movie(id: u32) {
         }
     }
     let decoder = MovieDecoder::load(&mut library.snapshot(), id).unwrap();
+    let times = decoder.video_timestamps().unwrap();
+    assert_eq!(times.len(), source_frames as usize);
     let started = Instant::now();
     let mut frames = 0;
     let mut audio_frames = 0;
@@ -96,10 +126,14 @@ fn check_movie(id: u32) {
         match decoder.try_next().unwrap() {
             Some(MovieEvent::Video(video)) => {
                 assert_eq!(video.index, frames);
+                assert_eq!(video.timestamp, times[frames as usize]);
                 assert_eq!(video.rgba.len(), width * height * 4);
                 assert!(video.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
                 if id == 0 && video.index == 1137 {
-                    assert_eq!(video.rgba[(214 * 640 + 499) * 4], 217);
+                    // YUV (34, 128, 73) has a negative red contribution. It
+                    // must clip to black in that channel without wrapping.
+                    let at = (214 * 640 + 499) * 4;
+                    assert_eq!(&video.rgba[at..at + 4], &[0, 66, 21, 255]);
                 }
                 frames += 1;
             }
@@ -119,7 +153,7 @@ fn check_movie(id: u32) {
     assert_eq!(
         actual.finalize(),
         expected.finalize(),
-        "FLAC playback changed source PCM"
+        "H4M playback changed source PCM"
     );
     // A full output queue must not prevent cancellation when the user skips.
     let decoder = MovieDecoder::load(&mut library.snapshot(), id).unwrap();

@@ -1332,6 +1332,9 @@ fn record_live(
             )? {
                 captures.push(capture);
             }
+            app.world_mut()
+                .resource_mut::<crate::movie::Playback>()
+                .release_capture();
             app.world_mut().resource_mut::<ScenarioInput>().index += 1;
             continue;
         }

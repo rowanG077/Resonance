@@ -111,9 +111,8 @@ smoothing. Ordinary rendering and GPU uploads retain their allocation behavior.
 See [the smoothing notes](docs/performance.md#speculative-smoothing) for validation
 and profiling commands.
 
-Cooked content uses format 108 and requires explicit texture interpolation metadata.
-Recook existing assets; older cooked packages are rejected.
-
+Cooked content uses format 118 and includes the original H4M movies.
+[Recook existing assets](docs/cooking.md) before playing with this version.
 
 Customize → Display Mode selects Windowed, Borderless or Fullscreen. Resolution
 sets the render size and windowed size; borderless fills the desktop, and

@@ -224,7 +224,7 @@ pub fn cook_all(root: &Path, library: &Path) -> Result<()> {
     heading("Local animation rigs");
     crate::cook_local_animation_rigs(root, library).context("field-local animation rigs")?;
 
-    // The strict field and enemy conversions run before lengthy audio/movie
+    // The strict field and enemy conversions run before lengthy audio
     // rendering, so an unsupported native package fails without hours of work.
     heading("Music");
     crate::cook_music(root, library, None).context("music")?;
