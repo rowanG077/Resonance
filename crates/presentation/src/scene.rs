@@ -23,6 +23,29 @@ pub(super) struct AnimatedPart {
 #[derive(Component)]
 pub(super) struct PartRoot;
 
+/// Keep the title scene for a return to the menu, but take its meshes and
+/// skins out of per-frame rendering and bounds queries during gameplay.
+#[derive(Resource)]
+struct SuspendedTitle(residency::Dormant<TitleSurface>);
+
+pub(super) fn suspend_title(world: &mut World) {
+    if world.contains_resource::<SuspendedTitle>() {
+        return;
+    }
+    let roots = world
+        .query_filtered::<Entity, With<PartRoot>>()
+        .iter(world)
+        .collect::<Vec<_>>();
+    let dormant = residency::Dormant::suspend(world, roots.into_iter());
+    world.insert_resource(SuspendedTitle(dormant));
+}
+
+pub(super) fn resume_title(world: &mut World) {
+    if let Some(title) = world.remove_resource::<SuspendedTitle>() {
+        title.0.resume(world);
+    }
+}
+
 struct TitlePart {
     art: Part,
     root: Entity,
@@ -304,18 +327,15 @@ pub(super) fn update_materials(
     field: Res<FieldAssets>,
     mut surfaces: ResMut<Assets<TitleSurface>>,
 ) {
+    let Some(events) = events else { return };
+    let world = &events.0.world;
     for part in &field.parts {
         for (handle, spec) in part.materials.iter().zip(&part.art.spec.materials) {
             let depth_write = spec.depth_write
-                && events
-                    .as_ref()
-                    .and_then(|e| e.0.world.actor_for_resource(part.resource))
+                && world
+                    .actor_for_resource(part.resource)
                     .is_none_or(|actor| actor.depth_write);
             let [color, multiply] = [&spec.color, &spec.multiply].map(|binding| {
-                let Some(events) = &events else {
-                    return [0.; 2];
-                };
-                let world = &events.0.world;
                 field
                     .texture_animations
                     .iter()

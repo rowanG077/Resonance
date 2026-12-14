@@ -735,6 +735,7 @@ pub(super) fn activate(world: &mut World, mut session: Session) {
     for entity in title_art {
         world.entity_mut(entity).insert(Visibility::Hidden);
     }
+    super::scene::suspend_title(world);
     let held = world.resource::<PendingInput>().held;
     world.insert_resource(PendingInput {
         held,
