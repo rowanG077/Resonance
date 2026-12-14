@@ -320,6 +320,7 @@ mod tests {
         let session = new_game::Session::load_prepared(Arc::new(package), Some(checkpoint), None)?;
         let mut world = World::new();
         world.insert_resource(session);
+        world.init_resource::<crate::loading::Resident>();
         world.init_resource::<ButtonInput<KeyCode>>();
         world.init_resource::<field_view::Controls>();
         world.init_resource::<display::InteractiveDisplay>();
@@ -457,6 +458,7 @@ mod tests {
         )?;
         let mut world = World::new();
         world.insert_resource(owner);
+        world.init_resource::<crate::loading::Resident>();
         world.init_resource::<ButtonInput<KeyCode>>();
         world.init_resource::<field_view::Controls>();
         world.init_resource::<display::InteractiveDisplay>();
