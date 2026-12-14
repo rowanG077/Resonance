@@ -11,7 +11,6 @@
     },
     "3": {
       "name": "story",
-      "body": "default",
       "battle": "default"
     },
     "4": {
@@ -30,7 +29,7 @@
     },
     "3": {
       "name": "angel",
-      "body": "default"
+      "field": "story"
     },
     "4": {
       "name": "mermaid"
@@ -47,8 +46,7 @@
       "name": "katz-katz-katz"
     },
     "3": {
-      "name": "story",
-      "body": "katz-katz-katz"
+      "name": "story"
     },
     "4": {
       "name": "beach-comber"
@@ -65,8 +63,7 @@
       "name": "maiden"
     },
     "3": {
-      "name": "story",
-      "body": "maiden"
+      "name": "story"
     },
     "4": {
       "name": "no-not-the-sun"
@@ -100,8 +97,7 @@
       "name": "masked-swordsman"
     },
     "3": {
-      "name": "story",
-      "body": "masked-swordsman"
+      "name": "story"
     },
     "4": {
       "name": "pickup-artist"
@@ -135,8 +131,7 @@
       "name": "god-of-the-kitchen"
     },
     "3": {
-      "name": "story",
-      "body": "god-of-the-kitchen"
+      "name": "story"
     },
     "4": {
       "name": "swimmer"
@@ -153,8 +148,7 @@
       "name": "alternate"
     },
     "3": {
-      "name": "story",
-      "body": "alternate"
+      "name": "story"
     }
   }
 }
