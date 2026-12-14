@@ -184,17 +184,40 @@ pub(crate) struct AmbientMotion {
 impl crate::GameWorld {
     /// Update the actor's activity for an animation command. Return true if
     /// selection should keep the current pose for this update.
-    pub(crate) fn step_field_animation_decision(&mut self, id: i32) -> bool {
+    pub(crate) fn step_field_animation_decision(
+        &mut self,
+        id: i32,
+        resolve: &mut dyn FnMut(&mut Self, i32, [f32; 3]),
+    ) -> bool {
         if self.battle_event.is_some() || self.skit.is_some() {
             return false;
         }
         let player = self.actors.get(&self.controlled_actor).map(|a| a.position);
         let actor = self.actors.get_mut(&id).unwrap();
+        // A field animation change immediately updates the actor. Complete this
+        // walking step before a subsequent command can change its activity.
+        if actor.motion.is_some() {
+            if !actor.input_motion
+                && actor
+                    .enemy
+                    .as_ref()
+                    .is_none_or(|enemy| enemy.pause_ticks == 0)
+            {
+                let previous = actor.position;
+                actor.step_motion(false);
+                resolve(self, id, previous);
+                let actor = self.actors.get_mut(&id).unwrap();
+                actor.step_heading(
+                    self.input_enabled && id == self.controlled_actor,
+                    actor.motion.is_some() || actor.position[..2] != previous[..2],
+                );
+            }
+            return false;
+        }
         let Some(ai) = &mut actor.autonomy else {
             return false;
         };
-        actor.motion.is_none()
-            && !actor.pushable
+        !actor.pushable
             && actor.enemy.as_ref().is_none_or(|e| e.pause_ticks == 0)
             && !ai.conversing
             && ai.step_decision(

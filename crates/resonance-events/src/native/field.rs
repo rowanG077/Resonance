@@ -761,7 +761,7 @@ impl NativeHost<'_> {
                             speed > 0. || distance.abs() < 1.,
                             "actor movement has zero speed",
                         )?;
-                        actor.motion = Some(crate::world::ActorMotion { target, speed });
+                        actor.set_script_motion(crate::world::ActorMotion { target, speed });
                         actor.set_movement_speed(speed);
                         if a[4] != 0 {
                             actor.appearance.fixed_heading.get_or_insert(actor.heading);
@@ -784,7 +784,7 @@ impl NativeHost<'_> {
                         a[4] as f32
                     };
                     require(speed > 0. || distance < 1., "actor movement has zero speed")?;
-                    actor.motion = Some(crate::world::ActorMotion { target, speed });
+                    actor.set_script_motion(crate::world::ActorMotion { target, speed });
                     actor.set_movement_speed(speed);
                 }
             }
