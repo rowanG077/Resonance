@@ -77,30 +77,22 @@ pub(crate) fn fixture() -> (Fixture, serde_json::Value) {
         NEXT.fetch_add(1, Ordering::Relaxed)
     )));
     fs::create_dir(&root.0).unwrap();
-    let path = root.0.join("sample.wav");
+    let path = root.0.join("sample.flac");
     let loaded = prepared();
     let sample = &loaded.resources.samples[&2];
-    let mut wave = hound::WavWriter::create(
+    let pcm: Vec<_> = sample.pcm.iter().chain(&sample.loop_pcm).copied().collect();
+    fs::write(
         &path,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: u32::from(sample.rate),
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
+        resonance_asset_writer::flac::encode(1, u32::from(sample.rate), &pcm, None).unwrap(),
     )
     .unwrap();
-    for &value in sample.pcm.iter().chain(&sample.loop_pcm) {
-        wave.write_sample(value).unwrap();
-    }
-    wave.finalize().unwrap();
     let package = editable::Program {
         programs: loaded.resources.programs,
         samples: BTreeMap::from([(
             2,
             editable::Sample {
                 silence: None,
-                path: "sample.wav".into(),
+                path: "sample.flac".into(),
                 key: sample.key,
                 loop_start: sample.loop_start,
                 loop_length: sample.loop_length,
@@ -125,7 +117,7 @@ fn silent_instrument_preserves_rate_pitch_and_separate_loop_frames() -> Result<(
         .unwrap()
         .remove("path");
     value["samples"]["2"]["silence"] = serde_json::json!({"frames":6,"sample_rate":22050});
-    fs::remove_file(root.0.join("sample.wav"))?;
+    fs::remove_file(root.0.join("sample.flac"))?;
     let loaded = load(&root, &value)?;
     let sample = &loaded.resources().samples[&2];
     assert_eq!(
@@ -139,7 +131,7 @@ fn silent_instrument_preserves_rate_pitch_and_separate_loop_frames() -> Result<(
     );
     assert_eq!(sample.pcm, [0; 4]);
     assert_eq!(sample.loop_pcm, [0; 2]);
-    value["samples"]["2"]["path"] = "ambiguous.wav".into();
+    value["samples"]["2"]["path"] = "ambiguous.flac".into();
     assert!(load(&root, &value).is_err());
     Ok(())
 }
@@ -168,9 +160,9 @@ fn editable_program_has_one_authoritative_playback_environment() {
     let mut cache = SampleCache::default();
     // One preparation snapshot supplies the same captured bytes to both uses.
     // Distinct reads are not deduplicated by comparing their contents.
-    let captured: Arc<[u8]> = fs::read(root.0.join("sample.wav")).unwrap().into();
+    let captured: Arc<[u8]> = fs::read(root.0.join("sample.flac")).unwrap().into();
     let mut read = |path: &str, _: usize| {
-        assert_eq!(path, "sample.wav");
+        assert_eq!(path, "sample.flac");
         Ok(Arc::clone(&captured))
     };
     let standalone = program().prepare_editable(&mut read, &mut cache).unwrap();
@@ -2049,8 +2041,8 @@ fn fresh_banks_use_current_tuning_and_loop_metadata() {
             .prepare_editable(&mut |_, limit| Ok(vec![0; limit + 1].into()), &mut cache)
             .is_err()
     );
-    let sample_path = root.0.join("sample.wav");
-    fs::write(&sample_path, b"invalid WAV").unwrap();
+    let sample_path = root.0.join("sample.flac");
+    fs::write(&sample_path, b"invalid FLAC").unwrap();
     assert!(load_cached(&root, &value, &mut cache).is_err());
     fs::remove_file(sample_path).unwrap();
     assert!(load_cached(&root, &value, &mut cache).is_err());
@@ -2082,13 +2074,11 @@ fn sample_cache_releases_pcm_after_live_owners_drop_and_reprepares() {
 }
 
 #[test]
-fn sample_cache_tracks_current_wav_bytes() -> Result<()> {
+fn sample_cache_tracks_current_flac_bytes() -> Result<()> {
     let (root, value) = fixture();
-    let original: std::sync::Arc<[u8]> = fs::read(root.0.join("sample.wav"))?.into();
-    let mut edited = original.to_vec();
-    let end = edited.len();
-    edited[end - 2..].copy_from_slice(&1234i16.to_le_bytes());
-    let edited: std::sync::Arc<[u8]> = edited.into();
+    let original: std::sync::Arc<[u8]> = fs::read(root.0.join("sample.flac"))?.into();
+    let edited: Arc<[u8]> =
+        resonance_asset_writer::flac::encode(1, 32000, &[10, 20, 30, 40, 50, 1234], None)?.into();
     let mut cache = SampleCache::default();
     let mut prepare = |bytes: &std::sync::Arc<[u8]>| -> Result<Loaded> {
         let program: editable::Program = serde_json::from_value(value.clone())?;
@@ -2120,7 +2110,7 @@ fn editable_program_preserves_loop_pcm_and_rejects_invalid_content() {
     let cases = [
         ("/samples/2/loop_length", serde_json::json!(7)),
         ("/samples/2/loop_start", serde_json::json!(4)),
-        ("/samples/2/path", serde_json::json!("../sample.wav")),
+        ("/samples/2/path", serde_json::json!("../sample.flac")),
         ("/programs/1/0/sample", serde_json::json!(3)),
         ("/tables/coefficients", serde_json::json!([0])),
         ("/score/controls/0/paired/10", serde_json::json!(16384)),

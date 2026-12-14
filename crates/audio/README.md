@@ -4,7 +4,7 @@
 The importer, player and offline recorder share this core. It owns no device,
 thread, original bank reader or window.
 
-`package` validates versioned JSON and mono sample WAVs, including hashes, loop
+`package` validates versioned JSON and mono sample FLAC files, including hashes, loop
 ranges and references. Voices borrow shared samples. The resumable sequencer
 emits 160-frame blocks at 32028 Hz, retaining fractional clocks, held notes,
 controller state, voice allocation, modulation and reverb across loops.

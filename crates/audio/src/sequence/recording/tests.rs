@@ -69,28 +69,19 @@ fn score(looping: bool) -> Arc<Loaded> {
 }
 
 fn render_bytes(loaded: Arc<Loaded>) -> Result<(Rendered, Vec<i16>)> {
-    let mut bytes = Cursor::new(Vec::new());
-    let mut writer = hound::WavWriter::new(
-        &mut bytes,
-        hound::WavSpec {
-            channels: 2,
-            sample_rate: SOURCE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
+    let mut pcm = Vec::new();
     let result = render(
         loaded.clone(),
         loaded.reverbs(),
-        &mut writer,
+        &mut |frame| {
+            pcm.extend(frame);
+            Ok(())
+        },
         &mut Cursor::new(Vec::new()),
         || false,
     )?;
-    writer.finalize()?;
-    bytes.set_position(0);
-    let mut wave = hound::WavReader::new(bytes)?;
-    assert_eq!(u64::from(wave.duration()), result.frames);
-    Ok((result, wave.samples().collect::<Result<_, _>>()?))
+    assert_eq!(pcm.len() as u64, result.frames * 2);
+    Ok((result, pcm))
 }
 
 #[test]
@@ -132,20 +123,10 @@ fn rendered_music_matches_live_pcm_and_sequencer_boundaries_with_tempo_changes()
 fn music_rendering_cancels_and_bounds_unending_programs() -> Result<()> {
     let loaded = score(true);
     for cancelled in [false, true] {
-        let mut bytes = Cursor::new(Vec::new());
-        let mut writer = hound::WavWriter::new(
-            &mut bytes,
-            hound::WavSpec {
-                channels: 2,
-                sample_rate: SOURCE_RATE,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
         let result = render_bounded(
             loaded.clone(),
             loaded.reverbs(),
-            &mut writer,
+            &mut |_| Ok(()),
             &mut Cursor::new(Vec::new()),
             320,
             320,
@@ -298,20 +279,10 @@ fn repeating_dry_music_bakes_its_own_reverb_tail_without_editing_the_join() -> R
         (search_limit, false),
         (rendered.frames + WINDOW_FRAMES as u64, true),
     ] {
-        let mut bytes = Cursor::new(Vec::new());
-        let mut writer = hound::WavWriter::new(
-            &mut bytes,
-            hound::WavSpec {
-                channels: 2,
-                sample_rate: SOURCE_RATE,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
         let result = render_bounded(
             loaded.clone(),
             reverbs,
-            &mut writer,
+            &mut |_| Ok(()),
             &mut Cursor::new(Vec::new()),
             search_limit,
             ceiling,

@@ -2,21 +2,7 @@ use super::*;
 use crate::skit::document;
 
 fn wave(rate: u32, frames: u32) -> Result<Vec<u8>> {
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    let mut writer = hound::WavWriter::new(
-        &mut bytes,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for _ in 0..frames {
-        writer.write_sample(123i16)?;
-    }
-    writer.finalize()?;
-    Ok(bytes.into_inner())
+    resonance_asset_writer::flac::encode(1, rate, &vec![123; frames as usize], None)
 }
 
 fn fixture() -> Result<Fixture> {
@@ -47,11 +33,11 @@ fn fixture() -> Result<Fixture> {
     fixture.publish(
         "base",
         "audio/speech/mappings.json",
-        serde_json::json!({"100":"skits/line.wav","101":"skits/line.wav", "102":{
+        serde_json::json!({"100":"skits/line.flac","101":"skits/line.flac", "102":{
             "name":"skits/arrival/colette-001", "silence":{"frames":1000,"sample_rate":32000,"channels":1}
-        }, "999":"unselected-missing.wav"}),
+        }, "999":"unselected-missing.flac"}),
     );
-    fixture.write("base/audio/speech/skits/line.wav", &wave(32000, 16)?);
+    fixture.write("base/audio/speech/skits/line.flac", &wave(32000, 16)?);
     Ok(fixture)
 }
 
@@ -60,9 +46,9 @@ fn skit_media_uses_current_pcm_and_merged_mappings_with_shared_silent_clocks() -
     let fixture = fixture()?;
     fixture.write(
         "mod/audio/speech/mappings/100.json",
-        br#""skits/replacement.wav""#,
+        br#""skits/replacement.flac""#,
     );
-    fixture.write("mod/audio/speech/skits/replacement.wav", &wave(24000, 32)?);
+    fixture.write("mod/audio/speech/skits/replacement.flac", &wave(24000, 32)?);
     let library = fixture.open(&["mod"])?;
     let mut snapshot = library.snapshot();
     let captured = document::capture(&mut snapshot, &|| false)?;
@@ -97,7 +83,7 @@ fn skit_media_uses_current_pcm_and_merged_mappings_with_shared_silent_clocks() -
     );
     assert!(captured.media[&102].voice.is_none());
     assert!(!captured.resources[&1].allow_skip);
-    fixture.write("mod/audio/speech/skits/replacement.wav", &wave(48000, 64)?);
+    fixture.write("mod/audio/speech/skits/replacement.flac", &wave(48000, 64)?);
     let held = document::capture(&mut snapshot, &|| false)?;
     assert_eq!(held.media[&100].frames, 32);
     let fresh = document::capture(&mut fixture.open(&["mod"])?.snapshot(), &|| false)?;
@@ -134,10 +120,10 @@ fn silent_skit_can_be_voiced_by_changing_only_the_shared_mapping() -> Result<()>
     );
     fixture.write(
         "mod/audio/speech/mappings/102.json",
-        br#""skits/arrival/colette-001.wav""#,
+        br#""skits/arrival/colette-001.flac""#,
     );
     fixture.write(
-        "mod/audio/speech/skits/arrival/colette-001.wav",
+        "mod/audio/speech/skits/arrival/colette-001.flac",
         &wave(44100, 4410)?,
     );
     let fresh = document::capture(&mut fixture.open(&["mod"])?.snapshot(), &|| false)?;
@@ -145,14 +131,14 @@ fn silent_skit_can_be_voiced_by_changing_only_the_shared_mapping() -> Result<()>
     assert_eq!((line.frames, line.sample_rate), (4410, 44138));
     assert_eq!(
         line.voice.as_ref().unwrap().path,
-        "audio/speech/skits/arrival/colette-001.wav"
+        "audio/speech/skits/arrival/colette-001.flac"
     );
     assert!(
         document::capture(&mut snapshot, &|| false)?.media[&102]
             .voice
             .is_none()
     );
-    assert_eq!(fresh.media.len(), 3); // The missing, unselected WAV is never opened.
+    assert_eq!(fresh.media.len(), 3); // The missing, unselected FLAC is never opened.
     Ok(())
 }
 
@@ -161,13 +147,13 @@ fn invalid_skit_replacements_and_cancellation_do_not_reuse_old_media() -> Result
     let fixture = fixture()?;
     let library = fixture.open(&[])?;
     assert!(document::capture(&mut library.snapshot(), &|| true).is_err());
-    fixture.write("base/audio/speech/skits/line.wav", b"invalid WAV");
+    fixture.write("base/audio/speech/skits/line.flac", b"invalid FLAC");
     let error = format!(
         "{:#}",
         document::capture(&mut library.snapshot(), &|| false).unwrap_err()
     );
     assert!(
-        error.contains("decode skit speech 100: audio/speech/skits/line.wav"),
+        error.contains("decode skit speech 100: audio/speech/skits/line.flac"),
         "{error}"
     );
     Ok(())

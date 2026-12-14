@@ -2801,9 +2801,9 @@ mod tests {
         let mut field = mixer();
         // Only the impact produces negative samples, including when slot 4 plays alongside it.
         for (id, sample) in [(201, -16000), (237, 512)] {
-            let wav = super::super::named_tests::wav(&[sample; 8], RATE)?;
-            let mut read = |_: &str, _: usize| Ok(Arc::from(wav.as_slice()));
-            let cue = EffectDefinition::read("cue.wav", &mut read)?.prepare_in(
+            let flac = super::super::named_tests::flac(&[sample; 8], RATE)?;
+            let mut read = |_: &str, _: usize| Ok(Arc::from(flac.as_slice()));
+            let cue = EffectDefinition::read("cue.flac", &mut read)?.prepare_in(
                 Some(field.reverbs),
                 &mut read,
                 &mut Default::default(),

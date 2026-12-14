@@ -6,10 +6,7 @@ use resonance_content::{
     library::{Library, Mod},
     prepared::Files,
 };
-use std::{
-    io::Cursor,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 fn write(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     let path = root.join(path);
@@ -21,22 +18,7 @@ fn json(root: &Path, path: &str, value: serde_json::Value) -> Result<()> {
     write(root, path, &serde_json::to_vec_pretty(&value)?)
 }
 fn wave(rate: u32, frames: u32) -> Result<Vec<u8>> {
-    let mut bytes = Cursor::new(Vec::new());
-    let mut writer = hound::WavWriter::new(
-        &mut bytes,
-        hound::WavSpec {
-            channels: 2,
-            sample_rate: rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for _ in 0..frames {
-        writer.write_sample(2000i16)?;
-        writer.write_sample(-1000i16)?;
-    }
-    writer.finalize()?;
-    Ok(bytes.into_inner())
+    resonance_asset_writer::flac::encode(2, rate, &[2000, -1000].repeat(frames as usize), None)
 }
 fn picture(size: u32) -> Result<Vec<u8>> {
     Ok(resonance_asset_writer::ktx2::encode_rgba8(
@@ -98,10 +80,10 @@ fn fixture() -> Result<tempfile::TempDir> {
         "style":{"glyph_size":[16,16],"color":[255,255,255,255],"line_height":20,"tab_width":32},
         "scroll":{"height_pixels":1000,"speed_divisor_ticks":100,"stop_margin_pixels":100},
         "blocks":[{"lines":["Credits"],"align":"left"},{"image":"ui/credits/team.ktx2","size":[16,16]}],
-        "music":{"path":"audio/music/credits.wav"},"final_hold_ticks":180}),
+        "music":{"path":"audio/music/credits.flac"},"final_hold_ticks":180}),
     )?;
     write(p, "ui/credits/team.ktx2", &picture(16)?)?;
-    write(p, "audio/music/credits.wav", &wave(32000, 320)?)?;
+    write(p, "audio/music/credits.flac", &wave(32000, 320)?)?;
     write(p, "fields/ending/scenario.ssb", &script("push.s8 18")?)?;
     Ok(root)
 }
@@ -146,7 +128,7 @@ fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<(
     let modification = tempfile::tempdir()?;
     write(
         modification.path(),
-        "audio/music/credits.wav",
+        "audio/music/credits.flac",
         &wave(16000, 1600)?,
     )?;
     write(modification.path(), "ui/credits/team.ktx2", &picture(24)?)?;
@@ -204,7 +186,7 @@ fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<(
         second
             .overrides()
             .iter()
-            .any(|change| change.path == document::PATH || change.path.ends_with("credits.wav"))
+            .any(|change| change.path == document::PATH || change.path.ends_with("credits.flac"))
     );
     let first_pcm = audio(&original, &first)?.decoder().count();
     let second_pcm = audio(&changed, &second)?.decoder().count();
@@ -290,13 +272,13 @@ fn screen_capture_rejects_invalid_media_and_preserves_optional_background_policy
     let root = fixture()?;
     let library = Library::open(root.path(), &[])?;
     let first = prepare(&library, Diagnostics::new(true))?;
-    write(root.path(), "audio/music/credits.wav", b"invalid WAV")?;
+    write(root.path(), "audio/music/credits.flac", b"invalid FLAC")?;
     let error = prepare(&library, Diagnostics::new(true))
         .err()
         .context("invalid music was reused")?;
-    assert!(format!("{error:#}").contains("credits.wav"));
+    assert!(format!("{error:#}").contains("credits.flac"));
     assert_eq!(Manifest::load(&first)?.music.frames, 320);
-    write(root.path(), "audio/music/credits.wav", &wave(32000, 320)?)?;
+    write(root.path(), "audio/music/credits.flac", &wave(32000, 320)?)?;
     write(root.path(), "ui/credits/team.ktx2", b"broken KTX2")?;
     let error = prepare(&library, Diagnostics::new(true))
         .err()

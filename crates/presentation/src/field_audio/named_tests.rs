@@ -5,28 +5,12 @@ use resonance_content::{
 };
 use serde_json::json;
 
-pub(super) fn wav(values: &[i16], rate: u32) -> Result<Vec<u8>> {
-    let mut bytes = Cursor::new(Vec::new());
-    let mut writer = hound::WavWriter::new(
-        &mut bytes,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for &value in values {
-        writer.write_sample(value)?;
-    }
-    writer.finalize()?;
-    Ok(bytes.into_inner())
+pub(super) fn flac(values: &[i16], rate: u32) -> Result<Vec<u8>> {
+    resonance_asset_writer::flac::encode(1, rate, values, None)
 }
 
-pub(super) fn looped_wav(values: &[i16], rate: u32) -> Result<Vec<u8>> {
-    let mut bytes = Cursor::new(wav(values, rate)?);
-    resonance_asset_writer::wav::append_loop(&mut bytes, rate, 0..values.len() as u32)?;
-    Ok(bytes.into_inner())
+pub(super) fn looped_flac(values: &[i16], rate: u32) -> Result<Vec<u8>> {
+    resonance_asset_writer::flac::encode(1, rate, values, Some(0..values.len() as u32))
 }
 
 pub(super) fn write(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
@@ -55,7 +39,7 @@ pub(super) fn fixture() -> Result<tempfile::TempDir> {
             1,
             resonance_audio::package::editable::Sample {
                 silence: None,
-                path: "audio/instruments/test.wav".into(),
+                path: "audio/instruments/test.flac".into(),
                 key: 60,
                 loop_start: 0,
                 loop_length: 0,
@@ -89,7 +73,7 @@ pub(super) fn fixture() -> Result<tempfile::TempDir> {
                 }, "movies":[]
             }),
         ),
-        ("audio/music/mappings.json", json!({"7":"test-song.wav"})),
+        ("audio/music/mappings.json", json!({"7":"test-song.flac"})),
         (
             "audio/mappings.json",
             serde_json::to_value(
@@ -107,7 +91,7 @@ pub(super) fn fixture() -> Result<tempfile::TempDir> {
         ),
         (
             document::SPEECH,
-            json!({"7":"archive-a/line.wav", "65543":"archive-a/line.wav", "131079":"archive-b/line.wav"}),
+            json!({"7":"archive-a/line.flac", "65543":"archive-a/line.flac", "131079":"archive-b/line.flac"}),
         ),
         (
             resonance_content::field_audio::mix::PATH,
@@ -127,23 +111,23 @@ pub(super) fn fixture() -> Result<tempfile::TempDir> {
     }
     write(
         root.path(),
-        "audio/music/test-song.wav",
-        &looped_wav(&[16384; 128], RATE)?,
+        "audio/music/test-song.flac",
+        &looped_flac(&[16384; 128], RATE)?,
     )?;
     write(
         root.path(),
-        "audio/instruments/test.wav",
-        &wav(&[16384], RATE)?,
+        "audio/instruments/test.flac",
+        &flac(&[16384], RATE)?,
     )?;
     write(
         root.path(),
-        "audio/speech/archive-a/line.wav",
-        &wav(&[12000], RATE)?,
+        "audio/speech/archive-a/line.flac",
+        &flac(&[12000], RATE)?,
     )?;
     write(
         root.path(),
-        "audio/speech/archive-b/line.wav",
-        &wav(&[6000], RATE)?,
+        "audio/speech/archive-b/line.flac",
+        &flac(&[6000], RATE)?,
     )?;
     Ok(root)
 }
@@ -252,18 +236,18 @@ fn inline_speech_edits_change_only_selected_clocks_and_reject_ambiguity() -> Res
 }
 
 #[test]
-fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_wav() -> Result<()> {
+fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_flac() -> Result<()> {
     let root = fixture()?;
     write(
         root.path(),
         document::SPEECH,
         &serde_json::to_vec(&json!({
             "65543":{"name":"archive-a/pause", "silence":{"frames":64000,"sample_rate":32000,"channels":1}},
-            "131079":"archive-b/line.wav"
+            "131079":"archive-b/line.flac"
         }))?,
     )?;
     granular(root.path(), document::SPEECH)?;
-    fs::remove_file(root.path().join("audio/speech/archive-a/line.wav"))?;
+    fs::remove_file(root.path().join("audio/speech/archive-a/line.flac"))?;
     let diagnostics = Diagnostics::default();
     let base = Library::open(root.path(), &[])?;
     let assets = Cache::default().capture_test_field(
@@ -283,12 +267,12 @@ fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_wav() -> Result<()
     write(
         dub.path(),
         "audio/speech/mappings/65543.json",
-        br#""dub.wav""#,
+        br#""dub.flac""#,
     )?;
     write(
         dub.path(),
-        "audio/speech/dub.wav",
-        &wav(&[12000; 8], 32000)?,
+        "audio/speech/dub.flac",
+        &flac(&[12000; 8], 32000)?,
     )?;
     let modified = Library::open(
         root.path(),
@@ -315,7 +299,7 @@ fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_wav() -> Result<()
 fn missing_named_media_remains_isolated_and_capture_cancellation_is_fatal() -> Result<()> {
     let root = fixture()?;
     let library = Library::open(root.path(), &[])?;
-    fs::remove_file(root.path().join("audio/speech/archive-a/line.wav"))?;
+    fs::remove_file(root.path().join("audio/speech/archive-a/line.flac"))?;
     let diagnostics = Diagnostics::default();
     let assets = Cache::default().capture_test_field(
         "fields/iselia/field.json",
@@ -353,7 +337,7 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
             skits::PATH,
             json!({
                 "skits":[], "preview_order":[],
-                "media":{"ids":[42,43],"speed":1.000875}
+                "media":{"ids":[42,43,44],"speed":1.000875}
             }),
         ),
         (
@@ -364,16 +348,17 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
         (
             document::SPEECH,
             json!({
-                "42":"skits/arrival.wav",
+                "42":"skits/arrival.flac",
                 "43":{"name":"skits/arrival/silence", "silence":{"frames":2400,"sample_rate":24000,"channels":1}},
-                "65543":"archive-a/line.wav", "131079":"archive-b/line.wav"
+                "44":"skits/arrival.flac",
+                "65543":"archive-a/line.flac", "131079":"archive-b/line.flac"
             }),
         ),
     ] {
         write(root.path(), path, &serde_json::to_vec(&value)?)?;
     }
-    let path = "audio/speech/skits/arrival.wav";
-    write(root.path(), path, &wav(&[15000, 7500], 24000)?)?;
+    let path = "audio/speech/skits/arrival.flac";
+    write(root.path(), path, &flac(&[15000, 7500], 24000)?)?;
     let library = Library::open(root.path(), &[])?;
     let mut cache = Cache::default();
     let prepare = |cache: &mut Cache| -> Result<Arc<Assets>> {
@@ -386,6 +371,7 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
         )?;
         let skits = skits::capture(&mut snapshot, &|| false)?;
         Arc::make_mut(&mut assets).capture_skits(&skits, &mut snapshot, &|| false)?;
+        assert!(Arc::ptr_eq(&assets.voices[&42], &assets.voices[&44]));
         Ok(assets)
     };
     let first = prepare(&mut cache)?;
@@ -393,7 +379,7 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
     assert_eq!(first.voices[&42].rate, 24021);
     assert!(!first.voices.contains_key(&43));
     assert!(first.voices.contains_key(&65543));
-    write(root.path(), path, &wav(&[4000, 2000, 1000], 48000)?)?;
+    write(root.path(), path, &flac(&[4000, 2000, 1000], 48000)?)?;
     let edited = prepare(&mut cache)?;
     assert_eq!(edited.voices[&42].value(0), 4000);
     assert_eq!(edited.voices[&42].sample_count(), 3);
@@ -438,13 +424,13 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
     assert_eq!(before.voices[&65543].rate, 32028);
     write(
         root.path(),
-        "audio/instruments/test.wav",
-        &wav(&[8192, 4096], 22050)?,
+        "audio/instruments/test.flac",
+        &flac(&[8192, 4096], 22050)?,
     )?;
     write(
         root.path(),
-        "audio/speech/archive-a/line.wav",
-        &wav(&[5000, 4000, 3000], 22050)?,
+        "audio/speech/archive-a/line.flac",
+        &flac(&[5000, 4000, 3000], 22050)?,
     )?;
     let edited = prepare(&mut cache, &library)?;
     assert_eq!(
@@ -468,12 +454,12 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
     write(
         overlay.path(),
         "audio/music/mappings/7.json",
-        br#""replacement.wav""#,
+        br#""replacement.flac""#,
     )?;
     write(
         overlay.path(),
-        "audio/music/replacement.wav",
-        &wav(&[4000; 64], 48000)?,
+        "audio/music/replacement.flac",
+        &flac(&[4000; 64], 48000)?,
     )?;
     let modded = Library::open(
         root.path(),
@@ -538,28 +524,28 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
             .samples::<i16>()
             .any(|value| value.is_ok_and(|value| value != 0))
     );
-    fs::remove_file(root.path().join("audio/instruments/test.wav"))?;
+    fs::remove_file(root.path().join("audio/instruments/test.flac"))?;
     let failure = prepare(&mut cache, &library)
         .err()
         .context("missing sample was hidden by a warm cache")?;
-    assert!(format!("{failure:#}").contains("audio/instruments/test.wav"));
+    assert!(format!("{failure:#}").contains("audio/instruments/test.flac"));
     Ok(())
 }
 
 #[test]
-fn ordinary_wav_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> Result<()> {
+fn ordinary_flac_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> Result<()> {
     let root = fixture()?;
     granular(root.path(), document::EFFECTS)?;
     let overlay = tempfile::tempdir()?;
     write(
         overlay.path(),
         "audio/mappings/3.json",
-        br#""effects/door-close.wav""#,
+        br#""effects/door-close.flac""#,
     )?;
     write(
         overlay.path(),
-        "audio/effects/door-close.wav",
-        &wav(&[10000; 64], RATE)?,
+        "audio/effects/door-close.flac",
+        &flac(&[10000; 64], RATE)?,
     )?;
     let library = Library::open(
         root.path(),
@@ -593,8 +579,8 @@ fn ordinary_wav_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> Re
     assert!(render(&before)?[0] > 0.);
     write(
         overlay.path(),
-        "audio/effects/door-close.wav",
-        &wav(&[-8000; 96], 48000)?,
+        "audio/effects/door-close.flac",
+        &flac(&[-8000; 96], 48000)?,
     )?;
     let pinned = cache.capture_test_field(
         "fields/iselia/field.json",
@@ -613,9 +599,9 @@ fn ordinary_wav_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> Re
     assert!(render(&edited)?[0] < 0.);
     assert!(
         render(&before)?[0] > 0.,
-        "already prepared playback must retain its captured WAV"
+        "already prepared playback must retain its captured FLAC"
     );
-    fs::remove_file(overlay.path().join("audio/effects/door-close.wav"))?;
+    fs::remove_file(overlay.path().join("audio/effects/door-close.flac"))?;
     let error = cache
         .capture_test_field(
             "fields/iselia/field.json",
@@ -625,6 +611,6 @@ fn ordinary_wav_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> Re
         )
         .err()
         .context("warm recorded effect cache hid a missing file")?;
-    assert!(format!("{error:#}").contains("audio/effects/door-close.wav"));
+    assert!(format!("{error:#}").contains("audio/effects/door-close.flac"));
     Ok(())
 }

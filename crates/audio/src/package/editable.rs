@@ -1,9 +1,9 @@
-//! Expanded effect playback data and ordinary WAV sample bindings.
+//! Expanded effect playback data and ordinary FLAC sample bindings.
 //! Cooked effects enter through the compact recipe reader.
 use super::*;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::{io::Cursor, sync::Arc};
+use std::sync::Arc;
 
 pub const MAX_SAMPLE_BYTES: usize = 64 * 1024 * 1024 + 1024 * 1024;
 #[derive(Clone, Serialize)]
@@ -72,13 +72,13 @@ pub struct Sample {
     pub key: u8,
     #[serde(default, skip_serializing_if = "zero")]
     pub loop_start: u32,
-    /// Native repeated-loop PCM follows the first-pass PCM in the WAV. Keeping
+    /// Native repeated-loop PCM follows the first-pass PCM in the FLAC. Keeping
     /// these frames separately preserves the original decoder's loop history.
     #[serde(default, skip_serializing_if = "zero")]
     pub loop_length: u32,
 }
 
-/// Mono silence includes first-pass and repeated-loop frames, just like a WAV.
+/// Mono silence includes first-pass and repeated-loop frames, just like a FLAC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Silence {
@@ -124,7 +124,8 @@ impl Program {
         cache.prune();
         let mut captured = BTreeMap::new();
         let mut samples = BTreeMap::new();
-        let mut frames = 0u64;
+        const BUDGET_ERROR: &str = "music bank exceeds decoded frame budget";
+        let mut remaining = 32_000_000usize;
         for (id, sample) in self.samples {
             if let Some(clock) = sample.silence {
                 ensure!(
@@ -133,11 +134,9 @@ impl Program {
                         && clock.frames > sample.loop_length,
                     "invalid silent instrument"
                 );
-                frames += u64::from(clock.frames);
-                ensure!(
-                    frames <= 32_000_000,
-                    "music bank exceeds decoded frame budget"
-                );
+                remaining = remaining
+                    .checked_sub(clock.frames as usize)
+                    .context(BUDGET_ERROR)?;
                 samples.insert(
                     id,
                     Arc::new(super::Sample {
@@ -164,31 +163,6 @@ impl Program {
                     entry.insert(bytes).clone()
                 }
             };
-            let mut wave = hound::WavReader::new(Cursor::new(&*bytes))
-                .with_context(|| format!("decode instrument WAV {}", sample.path))?;
-            let spec = wave.spec();
-            frames = frames
-                .checked_add(u64::from(wave.duration()))
-                .context("music sample count overflow")?;
-            ensure!(
-                frames <= 32_000_000,
-                "music bank exceeds decoded frame budget"
-            );
-            ensure!(
-                spec.channels == 1
-                    && spec.bits_per_sample == 16
-                    && spec.sample_format == hound::SampleFormat::Int,
-                "instrument {} requires mono PCM16 WAV",
-                sample.path
-            );
-            let first_frames = wave
-                .duration()
-                .checked_sub(sample.loop_length)
-                .with_context(|| format!("loop waveform exceeds instrument {}", sample.path))?;
-            let rate = spec
-                .sample_rate
-                .try_into()
-                .context("unsupported instrument sample rate")?;
             // The weak input reference keeps its allocation address unique
             // while cached; this cache never compares file contents.
             let key = (
@@ -197,31 +171,44 @@ impl Program {
                 sample.loop_start,
                 sample.loop_length,
             );
-            let decoded =
-                if let Some(sample) = cache.0.get(&key).and_then(|(_, sample)| sample.upgrade()) {
-                    sample
-                } else {
-                    let mut pcm = wave
-                        .samples::<i16>()
-                        .collect::<std::result::Result<Vec<_>, _>>()?;
-                    ensure!(
-                        pcm.len() == wave.duration() as usize,
-                        "truncated instrument WAV"
-                    );
-                    let loop_pcm = pcm.split_off(first_frames as usize);
-                    let decoded = Arc::new(super::Sample {
-                        key: sample.key,
-                        rate,
-                        loop_start: sample.loop_start,
-                        loop_length: sample.loop_length,
-                        pcm,
-                        loop_pcm,
-                    });
-                    cache
-                        .0
-                        .insert(key, (Arc::downgrade(&bytes), Arc::downgrade(&decoded)));
-                    decoded
-                };
+            if let Some(cached) = cache.0.get(&key).and_then(|(_, sample)| sample.upgrade()) {
+                remaining = remaining
+                    .checked_sub(cached.pcm.len() + cached.loop_pcm.len())
+                    .context(BUDGET_ERROR)?;
+                samples.insert(id, cached);
+                continue;
+            }
+            let reader = resonance_content::flac::Reader::from_bytes(&bytes)
+                .with_context(|| format!("decode instrument {}", sample.path))?;
+            let spec = reader.format();
+            ensure!(spec.frames as usize <= remaining, BUDGET_ERROR);
+            ensure!(
+                spec.channels == 1,
+                "instrument {} requires mono PCM16 FLAC",
+                sample.path
+            );
+            let first_frames = spec
+                .frames
+                .checked_sub(sample.loop_length)
+                .with_context(|| format!("loop waveform exceeds instrument {}", sample.path))?;
+            let rate = spec
+                .sample_rate
+                .try_into()
+                .context("unsupported instrument sample rate")?;
+            let mut pcm = reader.decode(remaining)?;
+            remaining -= pcm.len();
+            let loop_pcm = pcm.split_off(first_frames as usize);
+            let decoded = Arc::new(super::Sample {
+                key: sample.key,
+                rate,
+                loop_start: sample.loop_start,
+                loop_length: sample.loop_length,
+                pcm,
+                loop_pcm,
+            });
+            cache
+                .0
+                .insert(key, (Arc::downgrade(&bytes), Arc::downgrade(&decoded)));
             samples.insert(id, decoded);
         }
         Loaded::new(

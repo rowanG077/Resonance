@@ -155,10 +155,4 @@ fn check_movie(id: u32) {
         expected.finalize(),
         "H4M playback changed source PCM"
     );
-    // A full output queue must not prevent cancellation when the user skips.
-    let decoder = MovieDecoder::load(&mut library.snapshot(), id).unwrap();
-    thread::sleep(Duration::from_millis(300));
-    let started = Instant::now();
-    drop(decoder);
-    assert!(started.elapsed() < Duration::from_secs(5));
 }

@@ -479,20 +479,17 @@ mod tests {
     fn disk_assets() -> tempfile::TempDir {
         use resonance_audio::data::{Command, Interpolation, ScoreOrigin};
         let root = tempfile::tempdir().unwrap();
-        let mut wave = hound::WavWriter::create(
-            root.path().join("sample.wav"),
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: resonance_audio::SOURCE_RATE,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
+        fs::write(
+            root.path().join("sample.flac"),
+            resonance_asset_writer::flac::encode(
+                1,
+                resonance_audio::SOURCE_RATE,
+                &[1000; 16],
+                None,
+            )
+            .unwrap(),
         )
         .unwrap();
-        for _ in 0..16 {
-            wave.write_sample(1000i16).unwrap();
-        }
-        wave.finalize().unwrap();
         let (mut resources, score, tables) =
             crate::field_audio::test_score_data(ScoreOrigin::SoundEffect);
         resources.programs.insert(
@@ -512,7 +509,7 @@ mod tests {
                 1,
                 resonance_audio::package::editable::Sample {
                     silence: None,
-                    path: "sample.wav".into(),
+                    path: "sample.flac".into(),
                     key: 60,
                     loop_start: 0,
                     loop_length: 0,
@@ -624,24 +621,14 @@ mod tests {
     #[test]
     fn menu_cues_accept_stereo_wave_replacements_and_finish() -> Result<()> {
         let root = disk_assets();
-        let mut wave = hound::WavWriter::create(
-            root.path().join("replacement.wav"),
-            hound::WavSpec {
-                channels: 2,
-                sample_rate: 48000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
+        fs::write(
+            root.path().join("replacement.flac"),
+            resonance_asset_writer::flac::encode(2, 48000, &[12000, -6000].repeat(480), None)?,
         )?;
-        for _ in 0..480 {
-            wave.write_sample(12000i16)?;
-            wave.write_sample(-6000i16)?;
-        }
-        wave.finalize()?;
         fs::write(
             root.path().join("cue.json"),
             br#"{
-            "kind":"wave", "audio":"replacement.wav"
+            "kind":"wave", "audio":"replacement.flac"
         }"#,
         )?;
         let mut assets = PlaybackAssets::load(root.path(), Diagnostics::new(true))?;
@@ -678,7 +665,7 @@ mod tests {
                         super::super::Recording::test(&vec![[0; 2]; 8000], None).unwrap();
                     // The first PCM page is retained. Truncation fails when the
                     // player later requests the next page from its open file.
-                    file.set_len(44).unwrap();
+                    file.set_len(0).unwrap();
                     assets.music = Some(TitleMusic {
                         music,
                         master_lead_ms: 1185,

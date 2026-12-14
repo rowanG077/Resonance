@@ -85,7 +85,7 @@ whole resolved document and its granular owners cannot coexist at the same path.
 This ownership format covers items, artes and learning, characters, titles and
 awards, cooking, EX skills, strategy/options, shops and crafting, menu catalogues,
 party combat settings, formations/pools, shared animation bindings, field actors
-and dialogue, skits/portraits, UI artwork, effect programs/templates, texture banks and world tiles/metadata. GLBs, WAVs, movies,
+and dialogue, skits/portraits, UI artwork, effect programs/templates, texture banks and world tiles/metadata. GLBs, FLAC files, movies,
 textures and other independent media remain ordinary replaceable resources.
 
 To split a separately authored document into source owners, use:
@@ -139,7 +139,7 @@ audio/
   mix/reverbs/field.json
   synthesis/mix/volume.json
   music/mappings.json
-  music/old-familiar-scent.wav
+  music/old-familiar-scent.flac
   effects/
   speech/mappings.json
 movies/mappings.json
@@ -175,7 +175,7 @@ like:
 Mapping targets are relative to the directory containing `mappings.json`.
 Here field ID 1 resolves to `fields/iselia-1/field.json`. The domain determines
 its entry filename. Direct file references inside documents use paths from the
-library root, such as `audio/music/old-familiar-scent.wav`.
+library root, such as `audio/music/old-familiar-scent.flac`.
 
 IDs belong to their gameplay scope. A speech ID and a model ID with the same
 number are unrelated. Renaming a directory
@@ -198,8 +198,8 @@ skeleton dumps, archive directories, camera storage and other source diagnostics
 stay under `reports/decoded/` outside the library. Decoding a source file does not
 publish another set of meshes, textures or animations.
 
-Speech mappings contain WAV paths or named silence clocks (frames, rate and channels).
-Silent recordings require no WAV file. Empty native speech slots and original
+Speech mappings contain FLAC paths or named silence clocks (frames, rate and channels).
+Silent recordings require no FLAC file. Empty native speech slots and original
 music arrangements without an instrument setup appear in the import diagnostics
 outside the library; they are not playable recordings. Native bank-table reports
 also stay there. The cooked library contains no disc metadata or import reports.
@@ -258,34 +258,31 @@ therefore changes every use that selects that recording.
 Songs use one `audio/music/mappings.json`, shared by fields, the world and battles.
 Original disc locations do not affect their names or runtime selection.
 
-Mappings point directly to named WAVs, for example:
+Mappings point directly to named FLAC files, for example:
 
 ```json
-{"7": "old-familiar-scent.wav"}
+{"7": "old-familiar-scent.flac"}
 ```
 
-Loop points are stored inside the WAV's standard `smpl` sampler chunk. Use an
-audio editor that preserves sampler loops when exporting. A loop is one endless
-forward interval with whole sample-frame boundaries. No per-song JSON or folder
-is needed. An exported WAV without a sampler loop plays once. The sampler
-layout and inclusive end follow the [standard WAV loop metadata](https://github.com/microsoft/DirectXTK/blob/main/Audio/WAVFileReader.cpp).
+Use mono or stereo 16-bit FLAC at 8–192 kHz. The file must declare its total
+sample frame count and be at most one hour long. Add two Vorbis comments to
+the song for a forward loop. For example, these tags play the first second
+once and repeat the next 59 seconds at 48 kHz.
 
-Use mono or stereo 16-bit integer PCM WAV, at 8–192 kHz, with a positive length
-of at most one hour. The player reads rate, channel count and length from the
-current file. You do not update a checksum, byte count, duration or dependency
-inventory after exporting a replacement.
+```text
+LOOPSTART=48000
+LOOPEND=2880000
+```
 
-Loop positions count sample frames, starting at zero. A stereo frame contains
-both channels. For example, set the start to 48,000 and the end to 2,879,999
-to play the introduction once, then repeat that interval. At 48 kHz those boundaries are 1 and 60 seconds.
-The WAV sampler stores the last included frame: 2,879,999 in this example.
-Remove the sampler loop for a one-shot. If an edit changes the sample
-rate, introduction or repeating section, update the frame positions accordingly.
+Positions count sample frames from zero. A stereo frame includes both
+channels. The start is included and the end is excluded. Omit both tags
+for a one-shot. Update both positions when changing the timing or sample
+rate. Keep the tags when exporting the edited file.
 
 A correct loop wraps continuously without a blend. Check the musical timing,
 notes crossing the boundary and the reverb tail. Matching the first and last
 sample values alone is insufficient. Resonance does not add a crossfade to hide
-an incorrect cut. Original tracks can contain several musical passes in one WAV
+an incorrect cut. Original tracks can contain several musical passes in one FLAC
 repeat when their timing or effect state requires it.
 
 The recording includes its intended music reverb. Playback does not apply that
@@ -293,46 +290,40 @@ reverb a second time. One recording serves every use. To select different music
 in a particular context, select another named recording through that context's
 music mapping. There is no special battle variant inside a song.
 
-Nine original placeholder IDs share `placeholder.wav`. The actual ending music
-is `credits.wav`; the old Sound Test label on a placeholder did not identify the
-recording played during credits. The title and Sound Test song 1 share
-`tales-of-symphonia.wav`.
+Nine original placeholder IDs share `placeholder.flac`. The actual ending music
+is `credits.flac`. The title and Sound Test song 1 share
+`tales-of-symphonia.flac`.
 
-Sound banks live under `audio/effects/<bank>/`, with their instrument WAVs under
-`audio/instruments/<bank>/`. Fields and battles use the same effects
-mapping. `battle/audio.json` holds the shared battle playback settings.
+Sound effects live under `audio/effects/`. Instrument samples live under
+`audio/effects/samples/` and battle voice samples under `audio/speech/battle/`.
+Fields and battles use the same effects mapping. `battle/audio.json` holds the shared battle playback settings.
 
 Footsteps follow walking/running animation contacts, using field material bits 5–8
 or world terrain to select sounds. They use Effects volume and work with existing
 imports; effects 11–23 and 27 are always prepared.
 
-Effect mappings point directly to a WAV, a compact JSON recipe, or a shared
-silence definition (`kind: silence`, `version`, `frames`, `sample_rate`). Silent
+Effect mappings point directly to a FLAC, a compact JSON recipe, or a shared
+silence definition (`kind: silence`, `frames`, `sample_rate`). Silent
 instruments use an inline `silence` clock instead of a `path` in their recipe's
 sample entry; pitch and loop settings remain beside it. This preserves timing
-without empty WAV files. Replace a WAV
-at the same path, or change a mapping to select your own WAV. There is no required
+without empty FLAC files. Replace a file at the same path or change a mapping
+to select your own FLAC. There is no required
 per-effect directory or descriptor. Recipes retain random timing, pitch changes,
-loops, release envelopes and other live behavior. Their sample references use
-`audio/instruments/`; shared synthesis tables occur once in `audio/synthesis.json`.
-Only referenced waveforms belong in `audio/instruments/<bank>/`; source-only
-program dumps, unused instruments and source sample-ID maps remain outside the
-library in importer diagnostics.
+loops, release envelopes and other live behavior. Shared synthesis tables live in
+`audio/synthesis.json`. Only referenced samples belong in the library.
 
 For a recorded effect needing loop or routing settings, use a small definition:
 
 ```json
 {
   "kind": "wave",
-  "version": 1,
-  "audio": "audio/effects/door-close.wav"
+  "audio": "audio/effects/door-close.flac"
 }
 ```
 
 Map the cue to that JSON file. The same definition works for field, battle and
-menu effects. Mono and stereo WAVs can use 8/16/24/32-bit integer PCM or
-32-bit float audio, at 8000–192000 Hz. Rate, channel count and length come from the
-current WAV; no stored hash or size needs updating. Already prepared playback
+menu effects. Use mono or stereo 16-bit FLAC at 8–192 kHz. Rate, channel count
+and length come from the current file. Already prepared playback
 keeps its captured bytes until the resource is prepared again.
 
 Omitting `loop` plays the recording once. An optional
@@ -348,13 +339,14 @@ and effect priorities still apply. A recording replaces the whole audible cue;
 keep synthesized programs for effects whose evolving instrument behavior you
 want to edit.
 
-Speech uses named WAV files and `audio/speech/mappings.json`. Silence is an explicit
-clock in that mapping, with a readable name and no audio file. Audible skit lines live in
-`audio/speech/skits/<displayed-title>/<speaker>-NNN.wav`. The embedded overworld event
-uses `audio/speech/world/01-lloyd.wav`, `02-sheena.wav`, etc., shared with its event
+Speech uses mono or stereo 16-bit FLAC at 8–96 kHz. The file
+`audio/speech/mappings.json` records silence as a named clock without an audio
+file. Audible skit lines live in
+`audio/speech/skits/<displayed-title>/<speaker>-NNN.flac`. The embedded overworld event
+uses `audio/speech/world/01-lloyd.flac`, `02-sheena.flac`, etc., shared with its event
 archive aliases. Line numbers preserve the original sequence. A track spanning
-several speakers uses names such as `kratos-and-genis-004.wav`. Unreferenced
-lines keep `line-NNN.wav`; audio groups without known script bindings keep
+several speakers uses names such as `kratos-and-genis-004.flac`. Unreferenced
+lines keep `line-NNN.flac`. Audio groups without known script bindings keep
 explicit numeric fallback names.
 
 Movie mappings select files such as `movies/opening.h4m` directly. To replace the

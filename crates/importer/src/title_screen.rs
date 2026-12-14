@@ -67,7 +67,7 @@ fn definition(sizes: &Sizes) -> Definition {
                 353.,
             ),
         ],
-        music: "audio/music/tales-of-symphonia.wav".into(),
+        music: "audio/music/tales-of-symphonia.flac".into(),
         cues: "audio/menu.json".into(),
     }
 }

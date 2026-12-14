@@ -105,7 +105,7 @@ fn subtitles_follow_media_time_when_video_is_held() {
 
 pub(crate) fn fixture() -> App {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
         PathBuf::from,
     );
     let options = RunOptions {
@@ -228,7 +228,7 @@ pub(crate) fn verify_surface(app: &mut App) {
 fn movie_play_time_excludes_preparation_and_pause() {
     use bevy::ecs::system::RunSystemOnce;
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
-        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"),
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
         PathBuf::from,
     );
     let mut app = App::new();
