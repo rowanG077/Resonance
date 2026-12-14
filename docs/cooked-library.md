@@ -993,495 +993,160 @@ or rebuilding a scalar cutout metadata file.
 
 ## Character names, starting state and growth
 
-`game/characters.json` contains named entries for the party and Noishe. The
-`mappings` object connects gameplay IDs to those names. Edit `name` to change the
-default display name in menus and dialogue. A saved custom name still takes
-precedence. `full_name` is an optional format such as `"{name} Irving"`; omit it
-to show only the current name. Original display spellings such as `LIoyd` are
-preserved; `I` and `l` have separate dialogue-font glyph entries.
+`characters/<name>/character.jsonc` owns name, optional full_name formatting,
+initial playable state, growth and references to battle/world appearances.
+A player's saved rename takes precedence over the default name. Keep intentional
+font spellings such as the original LIoyd when preserving imported text.
 
-Playable entries have `initial` and `growth`. For example:
+HP/TP stats use whole points; strength, defense, intelligence, evasion and accuracy
+support tenths. Growth uses inclusive ranges or a fixed number. Omitted gains
+are zero. A shared growth profile is a typed key under `growth-profiles/`, not an
+implicit second character definition. Title growth adds separately; ordinary
+growth still performs its usual random draws, including fixed gains.
 
-```json
-"lloyd": {
-  "name": "LIoyd",
-  "full_name": "{name} Irving",
-  "initial": {
-    "stats": {"hp": 200, "tp": 26, "strength": 44, "defense": 16,
-              "intelligence": 40, "evasion": 64, "accuracy": 76},
-    "equipment": {"weapon": "wooden-blade", "body": "soft-leather"}
-  },
-  "growth": {"hp": [58, 65], "tp": [4, 6], "strength": [3.8, 5],
-             "defense": [2, 2.4], "intelligence": [1.2, 2],
-             "evasion": [0.7, 1.3], "accuracy": [0.7, 1.3]}
-}
-```
+Initial state includes title/costume keys, owned titles, stats, equipment, level,
+luck, EXP, affinity, Over Limit, techniques, shortcuts, cooking mastery and EX
+skills. Equipment slots are weapon/body/head/accessory1/accessory2/arm; shortcuts
+are neutral/up/down/side. EX gem slots are physical 1–4, with level 5 meaning a Max
+gem. Defaults are level 1, luck 50 and zero for the optional counters. These apply
+on creation, not to an already saved party.
 
-Stat values are points: HP/TP are whole numbers; strength, defense, intelligence,
-evasion and accuracy support tenths. Growth ranges include both endpoints. A
-single number means a fixed gain. Omitted stats or gains are zero. Title growth
-is added separately from `game/titles.json`, including the initial-title bonus
-when no active title is supplied. Every stat keeps its usual random draw even
-when the gain is fixed.
+`game/party.jsonc` owns experience thresholds and fresh-party setup: members,
+formation, leader, chef, initial items/gald/recipes, starting Field/position/heading
+and New Game Plus start. Keep threshold indices and progression constraints.
+Noishe can remain a named nonplayable character without invented battle state.
 
-Zelos and Kratos use `"growth": "magic-swordsman"`, referring to the shared
-`growth_profiles` entry in this same file. Edit the profile to affect both, or
-replace either reference with a local stat/gain object to make it independent.
-Their starting stats and equipment remain separate.
+## Titles, costumes and awards
 
-In `initial`, omitted `level` means 1 and omitted `luck` means 50. Experience,
-affinity, Over Limit and technique balance default to zero. These are starting
-values; changes do not overwrite state already stored in a save. Equipment uses
-`weapon`, `body`, `head`, `accessory1`, `accessory2` and `arm`, with names from
-`game/items.json`. Missing slots start empty. Starting `techniques` is a list of
-names from `game/techniques.json`; `shortcuts` maps `neutral`, `up`, `down` and
-`side` to those names. Eligibility and level learning stay in the technique
-catalogue. Initial recipe mastery (`cooking`) uses names from `game/cooking.json`,
-for example `"cooking": {"sandwich": 3}`; `ex_gems` uses physical slots 1–4, each with `level` and an optional named `skill`. Level 5 means a Max gem.
-Compound-skill lists use names from the character’s EX compound mappings in
-`game/ex-skills.json`. Omit unused starting state.
+A Title entry owns its character, menu `order`, optional growth/costume, text and keyed awards.
+The menu sorts titles by ascending `order` (zero when omitted), then by title key.
+When several owned titles unlock the same costume, the first supplies its caption.
+Growth is whole HP/TP points and tenths for other stats. Omitted bonuses are zero.
+Awards carry `order` and a level/combo/equipment condition. All equipment
+requirements must match, while each requirement permits its listed items/slots.
+Keep order to preserve notice order; add contributions with typed patches.
+Imported role-specific battle achievements also retain their native controller
+rules; they are not all generic level/combo/equipment metadata conditions.
 
-The top-level `experience` object maps each level to its total required EXP.
-Preserve contiguous level keys. The final original thresholds are retained,
-including the terminal entry. Noishe needs only a name; it has no playable state.
-
-## Cooking recipes and ingredients
-
-`game/cooking.json` owns cooking rules and captions. The recipe `mappings` keep
-saved recipe IDs stable; edit named entries such as `sandwich`, `curry` and
-`paella`. Each recipe has `text`, one `effects` list, ordered `required`
-ingredients and nine named `cooks`. Effects use names such as `hp_recovery`,
-`revive` or `defense_boost`; their displayed captions live in `effect_names`.
-
-An ingredient is an item name, such as `"beef"`, or a named group selection,
-such as `{"any": "greens"}`. Groups contain a display `name`, an `icon` and an
-ordered list of item names. Group order affects which ingredient a random draw
-selects. Ingredient list order and repeated ingredients are meaningful: each
-entry consumes one item. There are no persistent group IDs.
-
-A cook has `stars`, three `recovery` values for mastery 0–2, 3–5 and 6–8,
-and an optional ordered `extras` list. Recovery is authored independently of
-stars. Extra ingredients can have inclusive `from_mastery` and `through_mastery`
-limits, omitted for 0 and 8 respectively. Bounds cover complete mastery grades.
-For example, Zelos's sandwich extras are:
-
-```json
-[
-  {"any": "meat-and-fish", "through_mastery": 2},
-  {"any": "seafood", "from_mastery": 3},
-  {"any": "greens"},
-  {"item": "tomato", "from_mastery": 3},
-  {"item": "cucumber", "from_mastery": 6}
-]
-```
-
-This changes the first ingredient at mastery 3 without repeating the rest of the
-list. There are no inherited recipe templates or patch operations. Missing
-extras means no extra ingredients. Empty ingredients are omitted.
-
-`preferences` uses character names with item-name `likes` and `dislikes`; an
-omitted character has neither. `genis_bonus_ex_skill` names a skill from `game/ex-skills.json`, normally
-`genis-personal`. Changing starting mastery in
-`game/characters.json` affects new games. Existing saves retain their recipe IDs,
-mastery, chef selection and fullness, and use the current recipe rules.
-
-## Options and preferences
-
-`game/options.json` owns all 23 option names/descriptions, editor labels, themes,
-reset defaults and arte-forgetting confirmations. Both field and title menus read
-this document through the active library, including enabled mods. Option keys are
-engine meanings, such as `message_speed`, `combined_battles`, `learn_both_arte_paths`,
-`display_mode`, `resolution`, `anti_aliasing`, `graphics_backend`, `vsync` and
-`experimental_high_fps`; their menu order
-is fixed by the engine.
-
-Defaults use names: `difficulty` is `normal`, `hard` or `mania`, and `window` is
-`plain`, `ornate` or `gold`, matching `ui/menu.json`. `background` is
-`cracked-stone`, `rough-stone`, `fine-grain`, `speckled`, `small-stones` or
-`window-fill`. The last uses the selected window's fill. The existing options
-menu cycles Normal/Hard; the Mania caption and saved value are retained.
-
-Themes contain seven named RGBA colors. Omit `defaults.colors` to use the selected
-window's theme. Include an explicit full color object for different reset colors.
-Changing window style in the menu resets colors to that style's theme and selects
-`window-fill`. Editing a theme therefore changes both style selection and the
-reset palette when that theme is the default; no copied default palette is needed.
-
-`defaults.controls` maps buttons to actions, for example:
-
-```json
-{
-  "a": "attack", "b": "techniques", "x": "defend", "y": "menu",
-  "l": "delay_spell", "r": "target_change", "z": "unison_attack"
-}
-```
-
-Each action occurs exactly once. The `actions` object owns their displayed
-captions. Button glyphs come from the named menu artwork; the options document
-contains no sprite numbers. `color_groups` and `volume_channels` use meaningful
-keys. Volumes retain the 0–127 scale, `message_speed` is updates per character
-(0 means immediate), and colors are `[r, g, b, a]`.
-`defaults.display_mode` is `windowed`, `borderless` or `fullscreen`;
-`defaults.resolution` is `[width, height]` in physical pixels (each 1–8192).
-Resolution opens a scrollable dropdown on Confirm; navigation only highlights a
-choice, and Confirm applies it. Anti-Aliasing uses the same dropdown interaction.
-Neither row responds to Left/Right. Accepted AA choices apply immediately and save
-on exiting Customize. Display Mode still uses Left/Right. Applied resolution and
-display-mode changes preview immediately in Customize. Keep accepts
-the preview; Revert, Cancel or 15 seconds without confirmation restores the previous
-settings. The timeout uses wall-clock time, independent of gameplay ticks and pause.
-Only confirmed settings can be saved on exiting Customize. Borderless fills the desktop;
-fullscreen selects the matching monitor mode with the highest refresh rate,
-or keeps the current monitor mode if the render size has no matching mode.
-Windowed uses the selected render size as its window size.
-Monitor-dependent modes wait until the window's monitor is known and target that
-monitor explicitly. On Wayland, Fullscreen uses borderless desktop fullscreen;
-the selected render resolution is retained without requesting an exclusive mode.
-The resolution choices combine common presets with the current monitor's physical
-desktop size (labelled Native) and advertised video modes, without duplicate sizes.
-Sizes exceeding the GPU or saved-settings limits are omitted. Changing monitors
-refreshes the choices without changing the selected resolution automatically.
-The current valid custom config/CLI size remains selectable, so accepting it
-without navigation preserves the size and does not open another confirmation.
-`defaults.graphics_backend` is `automatic` (the default), `dx12`, `vulkan` or
-`metal`; `opengl`, from before OpenGL was removed, reads as `automatic`. The selector offers Automatic plus compatible backends
-detected on the active GPU with the renderer's required features and limits.
-Software adapters on a different GPU are not offered. Automatic prefers DirectX 12 on
-Windows, Metal on macOS and Vulkan on Linux; a missing saved backend falls back
-to an available backend. Backend changes save when you exit Customize
-and take effect after restarting the game. The menu shows the current
-backend and whether `WGPU_BACKEND` overrides the saved choice. Discovery preserves
-the saved preference even when it is unavailable on the current GPU. Existing libraries
-may omit this option and default; the loader supplies them without re-cooking.
-
-`defaults.experimental_high_fps` is a boolean, false by default. Customize shows
-it as **Enable experimental high FPS**. It smooths movement above 60 FPS, applies
-immediately, and saves when leaving Customize. `--speculative` forces it on for
-the current run; replays and deterministic captures disable it. Existing options
-documents and saved preferences may omit it; no re-cook is needed.
-
-`defaults.anti_aliasing` is `off`, `smaa_low`, `smaa_medium`, `smaa_high`,
-`smaa_ultra`, `msaa2`, `msaa4` (the engine default), `msaa8` or `smaa_s2x`.
-One selector exposes only choices supported by the GPU's scene color and
-sampled depth formats. Unavailable MSAA choices fall back to 4× MSAA, or
-SMAA Ultra if necessary; unavailable S2x falls back to SMAA Ultra.
-The renderer uses spatial [SMAA](https://www.iryoku.com/smaa/) with real
-area/search lookup textures. All presets and S2x share one reconstruction pipeline. S2x preserves the two MSAA samples, calibrates
-hardware sample ordering, reconstructs each using its subpixel area tables,
-and averages the results in linear light. Edge detection uses encoded color; sRGB input reads are re-encoded for its thresholds.
-SMAA decodes filtering inputs and encodes the reconstructed output through sRGB
-views. S2x runs before scene effects;
-regular SMAA runs after those effects. No AA mode uses frame history or jitter.
-UI and movie cameras never run the morphological pass; shared scene/UI targets
-use matching MSAA counts to preserve composition. Refraction preserves
-per-sample depth coverage at MSAA silhouettes.
-
-The options document requires the desktop/AA options and their reset defaults.
-Re-cook `game/options.json` after updating the engine; the console screen-position
-option and offsets are no longer part of the schema.
-Empty option descriptions are omitted. Other descriptions and confirmation
-messages preserve explicit newline characters.
-
-The `confirmations` keys are `forget_elemental_artes`, `forget_arte_paths` and
-`forget_artes` (both). Their text is editable; the engine still decides when each
-confirmation is necessary and applies the same learning/forgetting rules.
-
-`defaults` defines the menu's Reset action. Existing config and saved gameplay
-preferences keep their current values and representation. Opening options does
-not apply a mod's reset defaults automatically. When no config exists, the engine
-still supplies its initial user-preference defaults. The library's options file
-is admitted when the page is opened, so a broken optional options document does
-not prevent unrelated gameplay.
-
-## Strategy
-
-`game/strategy.json` owns choices, captions, formation lanes, presets and the
-preset-name keyboard. Each named group (`action`, `skill_magic`, `position`) has
-its own `mappings` from saved choice ID to option name. These IDs also select
-engine behavior and menu order. Rename an option by updating its mapping and
-preset references; keep its ID stable for saved games.
-
-An option's `text` contains its display `name` and one or two `description` lines.
-Line breaks and spaces are intentional. `characters` lists eligible party names;
-omit it to allow every character. Restricted choices no longer use bitmasks.
-Fixed position choices have a `lane`: `front`, `middle` or `rear`. Position ID 0
-(`move-freely`) uses the nine named character `default_positions` instead.
-
-`preset_mappings` keeps the three saved preset IDs. A preset has a displayed
-`name` (up to seven ASCII characters), one set of named default orders, and
-optional character overrides containing only the changed choices. For example:
-
-```json
-"reserve": {
-  "name": "Reserve",
-  "default": {
-    "action": "attack-close",
-    "skill_magic": "save",
-    "position": "move-freely"
-  },
-  "characters": {
-    "raine": {"skill_magic": "keep-reserve"},
-    "zelos": {"skill_magic": "keep-reserve"},
-    "regal": {"skill_magic": "keep-reserve"},
-    "kratos": {"skill_magic": "keep-reserve"}
-  }
-}
-```
-
-The defaults apply to characters without an override; an override changes only
-its named choices. Existing saves keep personal strategies, edited presets and
-preset names. Resetting a preset uses the current library definition.
-
-`keyboard.rows` contains nine strings of ten ASCII cells. Keep spaces, including
-trailing spaces: they are selectable blank cells. `keyboard.actions` names the
-six action captions. The unused three mode captions are omitted when blank.
-`labels` owns the page title and Orders, Rename and Default captions. Invalid
-optional text is diagnosed independently from gameplay rules.
-
-## EX skills and foraging
-
-`game/ex-skills.json` owns EX skill rules, captions, character choices and gem
-items. `mappings` connects machine/saved skill IDs to names. Each skill has its
-`text` beside its rules. A skill’s `tendency` is `technical` or `strike`; omitted
-means a compound skill. Omitted `activation` means `constant`. Empty stat bonuses,
-absent save-point costs and absent combinations are omitted.
-
-`stat_bonuses` is a list of `{ "stat": "strength", "percent": 5 }` entries.
-Each bonus is rounded independently, so repeated entries are meaningful. Other
-stat names are `defense`, `accuracy`, `evasion`, `max_hp`, `max_tp`, `luck` and
-`intelligence`. `save_point_tp_cost` sets the special field-healing cost. Engine
-behaviors use the mapped skill identity; renaming its key requires updating its
-references and mapping. The nine Personal skills have character-specific keys,
-such as `genis-personal` and `presea-personal`, while retaining their game captions.
-
-Each character’s `levels` lists four named choices at gem levels 1–4, preserving
-menu order. `gem_items` names the inventory items for levels `1` through `4` and
-`max`. Each character’s `compounds` maps saved discovery IDs, starting at zero,
-to named compound skills. Keep these IDs stable when editing an existing game.
-
-A compound skill owns its `combinations`. Shared requirements appear once:
-
-```json
-{
-  "characters": ["lloyd", "sheena", "regal"],
-  "requires": ["strong", "tough"]
-}
-```
-
-Each mapped character needs exactly one combination for that skill. To give one
-character different requirements, move that character to a separate combination.
-Requirement order is preserved in the menu. Editing a shared combination changes
-all its listed characters. Initial gems, equipped skills and known/recent compound
-skills live in `game/characters.json`, using these same names. Existing saves
-retain their equipped IDs and compound discovery indices.
-
-`fields/foraging.json` owns Presea’s available food. `pools` lists item names;
-`areas` groups named fields with the ordered pool choices they share. Field names
-come from `fields/mappings.json`. There are no copied field IDs. Each field belongs
-to at most one area. The game selects a pool, then an item within it; a single
-pool skips the first random draw. Pool/item order and repeated choices affect
-selection and weighting. Keep the two stages when editing probabilities. Omitted
-fields have no foraging items. Source declarations without a field resource are
-not published.
-
-## Titles, growth and awards
-
-`game/titles.json` owns title captions and rules. Its `mappings` groups title IDs
-under character names. For example, `mappings.lloyd["22"]`, `mappings.zelos["12"]`
-and `mappings.kratos["10"]` select `tetra-slash`. Editing that definition affects
-all three. To make an independent version, copy the definition under a new name
-and change that character's mapping. Keep the numeric IDs for existing saves.
-
-```json
-"tetra-slash": {
-  "growth": {"hp": 2, "strength": 0.2},
-  "text": {"name": "Tetra Slash", "description": "Your title description."}
-}
-```
-
-Growth is added on every level. `hp` and `tp` use whole points; `strength`,
-`defense`, `intelligence`, `evasion` and `accuracy` use tenths of a point. Omitted
-stats add zero. Omitted `growth` means no bonus. Different definitions can have
-the same display name; `zelos-magic-swordsman` and `kratos-magic-swordsman` have
-different bonuses and remain independent.
-
-A title's optional `costume`, such as `"nobleman"`, unlocks an outfit from that
-character's `battle/party/<character>/mappings.json` in Status's separate costume
-selector when the title is owned. Equipping a title never changes the selected
-costume. Omit `costume` for titles that unlock no outfit. The selector's Default
-entry restores the story-selected outfit. A named alias selects the first matching
-costume ID.
-
-`awards.levels`, `awards.combos` and `awards.equipment` are ordered lists. Keep
-list order to preserve award notices. A level rule can be
-`{"character":"lloyd", "title":"grand-swordsman", "minimum":20}`.
-Equipment requirements use item names from `game/items.json` and slots `weapon`,
-`body`, `head`, `accessory1`, `accessory2` and `arm`. Each requirement matches any
-listed item in any listed slot; all requirements must match. Other event and
-battle achievements retain their existing behavior.
+A Costume entry owns its character and optional battle/field/world appearance
+keys. A title's costume must belong to that same character. Owning the title
+unlocks the separate costume selector; equipping a title does not change the
+selected costume. Default restores the story-selected appearance. Original title
+and costume selector bindings remain owner-qualified under `bindings/`.
 
 ## Item rules, captions and equipment eligibility
 
-`game/items.json` owns every item's rules and text. Its `mappings` object resolves
-machine IDs to the named entries in `items`, such as `apple-gel` or `wooden-blade`.
-Edit the named entry; menus, inventory and dialogue substitutions use that same
-entry. Editing a displayed name does not rename its stable key. Artwork remains
-under `meshes/equipment/`, with its own item-ID mappings.
+`items/<name>/item.jsonc` owns category, eligibility, stack limit, field/battle-use
+rules, statistics, properties, price, optional model/icon and text. Changing a
+caption does not change the key. A texture-only icon edit changes its KTX2 file;
+changing layout uses the entry's image/size/rect.
 
-An entry can look like this:
+Category selects inventory/equipment semantics. Eligibility uses full Character
+keys or the explicit all choice; omission permits nobody to equip it. Eligibility
+alone does not turn an unrelated category into equipment. Default stack limits
+are one for key items and twenty otherwise, unless overridden. Stats such as
+slash/thrust/defense/intelligence/accuracy/evasion/luck retain signed bonuses.
 
-```json
-{
-  "category": "gel",
-  "field_usable": true,
-  "battle_usable": true,
-  "price": 50,
-  "transforms_to": "lemon-gel",
-  "field_use": {"kind": "recover", "hp": 30},
-  "attention": "low_hp",
-  "text": {
-    "name": "Apple Gel",
-    "description": "A gelatin-based medication.",
-    "details": "Restores 30% of Max HP."
-  }
-}
-```
+Field and battle usability are independent flags with separate actions. Recovery,
+revival, cures, herbs, transformations and encounter-rate changes use their actual
+supported action types. HP/TP recovery percentages are whole numbers; herb stat
+points support tenths. `transforms_to` is another Item key. The battle effect
+determines its recipients. Set `records_gel_use` for gel history and
+`records_potion_use` for Potion King credit. A committed party use credits
+the recipient, including each ally reached by party recovery. Enemy uses,
+scans and battle-wide effects grant no Potion King credit. Optional
+view/attention select the associated menu or prompt.
 
-`category` selects the inventory category and equipment slot. Names include
-`gel`, `bottle`, `herb`, `dual_blades`, `staff`, `armor`, `helmet`, `shield`,
-`ring` and `key_item`. `characters` is a list such as `["lloyd", "kratos"]`,
-or `"all"`; omitted means nobody can equip it. Eligibility alone does not make
-an unclassified item equipment. A key item has a stack limit of one; other items
-have a limit of twenty. Set `stack_limit` to override it.
+The battle inventory groups items by category. Within a category it lists
+original items in their native order, followed by added items in key order.
+The same order breaks ties between equipment upgrades of equal strength.
 
-`stats` contains only the item's bonuses, using `slash`, `thrust`, `defense`,
-`intelligence`, `accuracy`, `evasion` and `luck`. For example,
-`"stats": {"slash": 100, "accuracy": -5}`. `properties` contains additional
-non-default effects, such as `"attack_element": "fire"`, elemental `resistance`,
-`immunities`, `hp_regeneration` or `tp_discount`. Omitted properties have no
-effect. `properties.descriptions` selects named status-page descriptions from
-`equipment_descriptions` in this same file:
+Equipment properties own their behavior: attack element, resistances/immunities,
+regeneration, TP changes, combo effects and supported conditional properties.
+Description keys select independent `equipment-descriptions/` entries. Their text
+and suppresses references control Status captions, not the gameplay effect.
+Lists retain deliberate order/repeats. The Momentum Ring and Echo Charm examples
+show property behavior, stacking/lifetime and descriptions with real acquisition.
 
-```json
-"equipment_descriptions": {
-  "third-tp-cost": "Consume 1/3 less TP",
-  "half-tp-cost": {
-    "text": "Consume 1/2 less TP",
-    "suppresses": ["third-tp-cost"]
-  }
-}
-```
+`price` is the base sale value. Shop purchase/sale multipliers and per-unit rounding
+remain gameplay rules. An added item needs no consecutive native ID. Add actual
+shop/reward/script acquisition separately, and do not reuse another item's icon,
+model or native behavior because transient indices happen to coincide.
 
-For example, an item can use `"descriptions": ["half-tp-cost"]`. Descriptions
-control only the Status page. Gameplay still comes from properties such as
-`tp_discount`. A shared text edit affects every item that selects it. Add a new
-name directly to this dictionary; descriptions have no machine IDs or mapping
-file. Use a plain string unless the description suppresses another. Suppression
-hides the other caption when both are equipped and does not change its gameplay
-effect. Description lists keep their order, including intentional repeats.
-Omit a description reference when an item needs no status-page text.
+## Cooking recipes and ingredients
 
-Field and battle usability are independent. `field_use` describes field actions:
-`recover` uses HP/TP percentages and optional `party: true`; `revive`, `cure` and
-`transform` select their named operations. A herb such as
-`{"kind":"herb", "stat":"strength", "amount":10}` adds ten stat points.
-Use `percent: true` for a percentage increase. Stat points support tenths;
-percentages are whole numbers. `encounter_rate` uses `aura: "holy"` or
-`aura: "dark"`. `transforms_to` names another mapped item; omitted means there
-is no transformation. Optional `view` selects an item-opened book or map, and
-`attention` selects its battle-use prompt.
+`cooking/recipes/<name>/recipe.jsonc` owns order, optional icon/text, effects,
+ordered required ingredients and Character-keyed cooks. Ingredient references
+are Item keys or explicit choices from `cooking/groups/<name>/group.jsonc`.
+A group owns its display name/icon and ordered item list. Each required entry
+consumes an item; repeated ingredients and group order are meaningful.
 
-`price` is the base sale value; shops apply their purchase multipliers. Missing
-flags are false, missing stats/prices are zero, and missing text description or
-details is empty. Preserve the mappings when changing captions. Adding an item
-requires the next consecutive ID and a unique named entry. The format contains
-no source-platform, archive, ownership or content-identity metadata.
+Each cook has stars, three recovery values for mastery 0–2/3–5/6–8, and ordered
+extra ingredients. Recovery is independent of stars. Inclusive from_mastery and
+through_mastery default to 0 and 8 and cover whole grades. Conditional extras
+can change one ingredient at a mastery boundary without repeating all others.
 
-## Technique rules, captions and learning
+`game/cooking.jsonc` owns shared labels/effect names, likes/dislikes, the bonus EX
+skill and affinity owner. Starting mastery belongs to the character's initial
+state; saves retain their mastery, chef and fullness while using current recipes.
 
-`game/techniques.json` owns each technique once. Its `mappings` connects menu and
-battle technique IDs to names such as `demon-fang-lloyd` and
-`demon-fang-zelos-and-kratos`. Identical captions do not imply identical rules;
-the owner suffix distinguishes these genuine variants. Change the displayed
-caption without changing the stable key.
+## Shops, crafting, EX skills and foraging
 
-Each entry under `techniques` contains `rules`, optional `menu` settings and
-`text` (name and description). For example, edit
-`techniques.demon-fang-lloyd.rules.tp_cost` to change its TP cost everywhere.
-Elements and learning references use names. Zero/false/absent ordinary settings
-are omitted. An omitted element means no element; the default target is `enemy`
-and the default casting effects are `standard`.
+Each `shops/<name>/shop.jsonc` owns name, stable stock contributions `{item,order}`
+and visited-shop references. Distinct shops keep independent stock even when
+initially identical. Adding stock uses an entry/overlay patch; adding a shop needs
+an actual field/script/location consumer, not an allocated shop slot.
 
-`menu` retains only separate choices: `tp_percent`, category marker `rank`,
-`event_only`, the ordered named `forget_with` list and a `field_use` action.
-Cost, element, level, parent and Unison eligibility come from the battle rules.
-Menu captions and script technique names use the same `text` entry. An invalid
-optional caption does not disable its rules or another technique's caption.
+Crafting Recipe entries own result Item and positive ingredient counts. Vendor
+entries own name and stable ordered offers pointing to CraftingRecipe keys.
+`game/menu/crafting.jsonc` supplies shared labels. Recipes can exist without being
+offered by a vendor; stock/offer acquisition is an independent contribution.
 
-`characters` maps the nine playable IDs to learning-list names. Each `learning`
-list contains ordered technique names. Automatic level learning selects entries
-with levels 1 through 250, no T/S or event-only route, and no parent or grouped
-prerequisites. This is separate from the battle `learn_on_level_up` flag.
-The session and menu documents no longer repeat these technique tables.
+`ex-skills/<name>/skill.jsonc` owns text, tendency, activation and supported rules.
+Technical/strike tendency is explicit; omitted tendency is compound. Activation
+defaults constant. Repeated stat-bonus entries retain independent rounding.
+A playable character's optional `ex` record lists the choices for each gem level
+and the compound skills in menu order. A character without that record can be
+browsed in the EX menu and cannot equip a gem. Shared labels and gem Item keys
+live in `game/ex-skills.jsonc`. Compound recipes name the eligible characters
+and required skills. Native discovery selectors resolve through character-local
+bindings. Equipped and saved skills use resource keys.
 
-The seven elemental variants have explicit editable entries. Runtime loading
-does not recreate them from their base technique. Their battle activation logic
-still uses the established elemental-variant rules. The unused zero slot is not
-stored. `unassigned-144` and the two numbered Colette Listra entries retain
-unresolved identities rather than invented names. Casting-scene IDs in party
-voice policies belong to a different namespace from this mapping.
+`game/foraging.jsonc` selects ordered pools of Item keys for named Fields. Selection
+remains two-stage: pool, then item; a single pool skips the first random draw.
+Repeated choices affect weighting. A field belongs to at most one area, and an
+omitted field has no foraging food. Preserve those stages when editing probability.
 
-## Martial techniques
+## Options and strategy
 
-`battle/party/techniques.json` keeps technique tracks in one document. Start at
-`techniques.demon-fang.variants.lloyd`, for example. Character variants are
-named; Rising Falcon distinguishes grounded, airborne and Rising Phoenix
-tracks. Each technique's `mappings` connects runtime variant IDs to these names;
-the top-level mapping names the technique owners. `bindings` retains the
-technique/character selections used by gameplay.
+`game/options.jsonc` owns captions, editor labels, themes, Reset defaults and
+arte-forgetting confirmations. Option keys express engine meanings. Volumes use
+0–127; message speed is updates per character (zero immediate). Window styles
+plain/ornate/gold select named menu art and seven-color themes. Explicit reset
+colors override the theme. Changing window style resets its colors and selects
+window-fill. Existing saved/config preferences are not replaced when a mod is
+installed or when Customize opens; Reset deliberately uses the edited defaults.
 
-Empty variant slots are absent. Real conversion failures retain an explicit
-`unsupported_reason`; successful tracks contain their settings directly. Event
-times, chaining, recovery and pose frames use the same units as normal attacks.
-The alternate hammer and successful theft events belong to the same technique.
+Controls map named physical buttons to actions, each action once. Prompt artwork
+resolves current bindings/device. Resolution uses physical pixels (1–8192 per
+axis); display mode is windowed/borderless/fullscreen. Resolution and AA choices
+use Confirm-driven dropdowns; navigating highlights rather than applies. Display
+mode uses left/right. Display previews require Keep, otherwise Revert/Cancel or
+15 wall-clock seconds restores the previous state. Only confirmed settings save.
 
-Repeated contacts and projectile releases use names in that technique's
-`contacts` or `projectiles` section, for example `[16, {"projectile":"projectile"}]`.
-Single-use definitions stay inline. Editing Demon Fang's shared projectile
-changes all three character versions. To make one release independent, replace
-its name with a copy of the definition. Shared definitions cannot reference
-other definitions or files. Omitting a projectile's `hit` inherits its existing
-hit recipe; explicit zero values remain meaningful.
+Backend choices are automatic/dx12/vulkan/metal/opengl, restricted to compatible
+available adapters; backend changes take effect after restart. An environment
+override remains visible. Anti-aliasing selects supported off/SMAA/MSAA/S2x modes
+with the engine's fallback behavior. These are rendering preferences, not content
+identity or a schema-compatibility mechanism. Confirmation strings can change
+without redefining the engine's forgetting conditions.
 
-`unassigned-action-51` and `unassigned-action-141` through `unassigned-action-145`
-preserve real tracks
-whose purpose has not yet been confirmed. Their numbered variants are an open
-naming gap, not guessed character or technique identities.
-
-## Enemy rules
-
-The `rules` section of `battle/enemies/<enemy>/enemy.json` keeps action choices
-and their named `attacks`, `projectiles` and `contacts` together. An action selects an attack
-such as `{"attack":"attack-1"}`. Its timeline uses events such as
-`[74,{"projectile":"projectile-1"}]`. Edit that projectile once to change every
-shot using it. Set `definition.contact.bypass_guard` on the shot to let a
-physical hit interrupt guard. Magic still allows special guard.
-Names are local to the file and can be renamed with their uses.
-These are ordinary names; there are no hashes, inheritance chains or extra files.
-
-Absent flags are false, optional values are absent, and lists are empty.
-Returning to formation defaults to true; body opacity defaults to 255 and model,
-shadow, effect and overlimit scales default to 1. Timing, damage and other required
-values remain explicit. Short numeric arrays and timeline entries stay on one
-line; longer numeric arrays wrap across lines.
-
-For a scripted entrance, `presentation.opening.entrance.reveal_at` sets the first
-update that shows the entering enemy and its equipment. Omitting it shows the
-enemy from the start. Movement and entrance effects continue before the reveal.
-When an entrance shows the HUD, `hide_combat_indicators` hides the target markers
-and Unison gauge until the entrance ends. It defaults to false.
-An `animation_rate` cue changes the speed of the enemy’s current pose. A rate of
-zero holds the pose while the camera and other actors continue moving.
+`game/strategy.jsonc` owns named action/skill-magic/position choices, captions,
+lanes, presets and rename keyboard. Fixed strategy choices retain explicit saved
+selector meanings; these are simulation modes, not resource catalogue positions.
+Character eligibility uses full keys. A preset has defaults and per-character
+overrides. Saved personal orders/preset names remain; Reset uses current defaults.
+Its nine ten-cell ASCII keyboard rows retain spaces as selectable cells.
 
 ## Empty assets
 
