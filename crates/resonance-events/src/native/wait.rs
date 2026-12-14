@@ -52,7 +52,7 @@ impl NativeHost<'_> {
             }
         };
         let command = Command::decode(code).ok_or_else(unsupported)?;
-        let actor = if value == crate::CONTROLLED_ACTOR {
+        let actor = if !skit && value == crate::CONTROLLED_ACTOR {
             self.world.controlled_actor
         } else {
             value
@@ -96,7 +96,7 @@ impl NativeHost<'_> {
                     Wait::Ready(dialogue.operation.clone())
                 }
             }
-            (ActorMotion | ActorExit, true) => return self.yield_update(),
+            (ActorExit, true) => return self.yield_update(),
             (MediaReady | MediaComplete | MediaLoaded | MediaPosition, true) => Wait::SkitMedia {
                 ready: command == MediaReady,
                 id: (command == MediaLoaded).then_some(value as u32),
@@ -105,7 +105,7 @@ impl NativeHost<'_> {
             (ActorExit, false) if actor != self.world.controlled_actor => {
                 Wait::DespawnAfterMotion(actor)
             }
-            (ActorMotion | ActorExit, false) => Wait::ActorMotion(actor),
+            (ActorMotion, _) | (ActorExit, false) => Wait::ActorMotion(actor),
             (ActorAnimation, false) => Wait::ActorAnimation(actor),
             (ActorHeading, false) => Wait::ActorHeading(actor),
             (Camera, false) => Wait::Camera {

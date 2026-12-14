@@ -80,7 +80,10 @@ impl Media {
 pub struct Portrait {
     pub id: i32,
     pub resource: u32,
-    pub position: [f32; 2],
+    pub position: [f32; 3],
+    /// Sampled after travel, before the next script writes to the position.
+    pub drawn_position: [f32; 2],
+    pub(crate) motion: Option<crate::ActorMotion>,
     pub size: [f32; 2],
     pub angle: f32,
     // The shared actor interface retains X/Y angles; flat portraits only use Z.
@@ -107,6 +110,21 @@ impl Portrait {
     }
 
     fn step(&mut self, asset: &PortraitAsset, recipe: Option<&PortraitRecipe>) -> Result<()> {
+        if let Some(motion) = &self.motion {
+            // Travel takes place in the portrait plane, even when the script
+            // supplies a depth coordinate for the duration calculation.
+            let dx = motion.target[0] - self.position[0];
+            let dy = motion.target[1] - self.position[1];
+            let distance = dx.hypot(dy);
+            if distance < 1. {
+                self.motion = None;
+            } else {
+                let fraction = (motion.speed / distance).min(1.);
+                self.position[0] += dx * fraction;
+                self.position[1] += dy * fraction;
+            }
+        }
+        self.drawn_position = [self.position[0], self.position[1]];
         self.opacity = (self.opacity + self.fade_step).clamp(0., self.color[3]);
         if (self.scale - self.scale_target).abs() <= self.scale_step.abs() {
             self.scale = self.scale_target;
@@ -240,7 +258,9 @@ mod tests {
         let portrait = Portrait {
             id: 0,
             resource: 0,
-            position: [0.; 2],
+            position: [0.; 3],
+            drawn_position: [0.; 2],
+            motion: None,
             size: [16.; 2],
             angle: 0.,
             tilt: [0.; 2],

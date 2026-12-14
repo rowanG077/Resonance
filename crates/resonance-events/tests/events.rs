@@ -91,6 +91,77 @@ fn skit_media_ready_clock_audio_and_drain_have_separate_boundaries() {
     );
 }
 
+#[test]
+fn skit_portraits_move_independently_until_the_scripted_actor_arrives() {
+    use resonance_content::skit::{PortraitAsset, PortraitImage, SkitCatalog};
+
+    let catalog = SkitCatalog {
+        skits: vec![],
+        preview_order: vec![],
+        resources: Default::default(),
+        portraits: [(
+            1,
+            PortraitAsset {
+                size: [8; 2],
+                scale: [1; 2],
+                images: vec![PortraitImage {
+                    texture: "portrait.png".into(),
+                    size: [8; 2],
+                }],
+            },
+        )]
+        .into(),
+        portrait_recipes: Default::default(),
+        media: Default::default(),
+    };
+    let calls: &[(Call, &[i32])] = &[
+        (
+            Call::CreatePortrait,
+            &[1, 1, 200, 200, -1, -1, 0, 255, 255, 255, 255, 1, -1],
+        ),
+        (
+            Call::CreatePortrait,
+            &[2, 1, 320, 180, -1, -1, 0, 255, 255, 255, 255, 1, -1],
+        ),
+        (Call::SetActorPosition, &[2, 420, 200, 0]),
+        // The 375-unit spatial distance sets the speed for a 300-unit planar slide.
+        (Call::MoveActor, &[1, -100, 200, 225, i32::MIN | 100]),
+        (Call::MoveActor, &[2, 420, 420, 0, 2]),
+        (Call::YieldCommand, &[4, 1]),
+        (Call::DespawnActor, &[1]),
+    ];
+    let mut events = runtime(
+        program(&script(calls), &[0x20ff]),
+        ResourceLibrary {
+            skits: Some(Arc::new(catalog)),
+            ..Default::default()
+        },
+        {
+            let mut world = GameWorld::default();
+            world.skit = Some(Default::default());
+            world
+        },
+    );
+    fn portrait(events: &EventRuntime, slot: u8) -> &skit::Portrait {
+        &events.world.skit.as_ref().unwrap().portraits[&slot]
+    }
+    assert_eq!(portrait(&events, 1).position, [420., 200., 0.]);
+    assert_eq!(portrait(&events, 1).drawn_position, [320., 180.]);
+    steps(&mut events, 1);
+    assert_eq!(portrait(&events, 1).drawn_position, [420., 202.]);
+    steps(&mut events, 39);
+    assert_eq!(portrait(&events, 0).drawn_position, [50., 200.]);
+    assert_eq!(portrait(&events, 1).drawn_position, [420., 280.]);
+    steps(&mut events, 40);
+    assert_eq!(portrait(&events, 0).position, [-100., 200., 0.]);
+    steps(&mut events, 1);
+    assert!(!events.main_finished());
+    steps(&mut events, 1);
+    assert!(events.main_finished());
+    assert_eq!(events.world.skit.as_ref().unwrap().portraits.len(), 1);
+    assert_eq!(portrait(&events, 1).drawn_position, [420., 364.]);
+}
+
 fn preparing_skit_voice() -> EventRuntime {
     let mut media = resonance_content::skit::SkitCatalog {
         skits: vec![],

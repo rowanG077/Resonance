@@ -82,6 +82,11 @@ struct Coverage {
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let point = vec2(in.world_position.x + 320.0, 240.0 - in.world_position.y);
+    @if(SKIT_PORTRAIT) {
+        if any(point < vec2(0.0)) || any(point >= vec2(640.0, 480.0)) {
+            discard;
+        }
+    }
     for (var i = 0u; i < coverage.count.x; i += 1u) {
         let quad = coverage.quads[i];
         let lower = min(quad.rect.xy, quad.rect.zw);
