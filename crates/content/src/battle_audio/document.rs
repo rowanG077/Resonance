@@ -20,7 +20,7 @@ pub const PATH: &str = "battle/audio.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
-    /// Only voices with a fixed clock need an entry; the rest use WAV rates.
+    /// Only voices with a fixed clock need an entry; the rest use FLAC rates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speech_rates: Vec<Speech>,
     /// Override the common battle acoustics from audio/mix.json.

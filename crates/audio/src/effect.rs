@@ -10,15 +10,12 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::Cursor,
-    sync::{Arc, Mutex},
-};
+use std::sync::{Arc, Mutex};
 
 pub mod bake;
 pub mod recipe;
 pub use recipe::Recipe;
-pub const MAX_WAVE_BYTES: usize = 65 * 1024 * 1024;
+pub const MAX_FLAC_BYTES: usize = 65 * 1024 * 1024;
 const MAX_SAMPLES: usize = 16_000_000;
 
 #[derive(Serialize, Deserialize)]
@@ -95,7 +92,7 @@ impl Definition {
         read: &mut impl FnMut(&str, usize) -> Result<Arc<[u8]>>,
     ) -> Result<Self> {
         crate::package::relative_path(path)?;
-        if path.ends_with(".wav") {
+        if path.ends_with(".flac") {
             Ok(Self::Wave(Wave {
                 audio: path.into(),
                 repeat: None,
@@ -107,7 +104,7 @@ impl Definition {
         } else {
             ensure!(
                 path.ends_with(".json"),
-                "effect must be a WAV or JSON recipe"
+                "effect must be a FLAC or JSON recipe"
             );
             Ok(serde_json::from_slice(&read(path, 16 * 1024 * 1024)?)?)
         }
@@ -222,48 +219,25 @@ impl Wave {
         for parameters in reverbs {
             crate::reverb::validate_parameters(parameters)?;
         }
-        let bytes = read(&self.audio, MAX_WAVE_BYTES)
+        let bytes = read(&self.audio, MAX_FLAC_BYTES)
             .with_context(|| format!("recorded effect {}", self.audio))?;
         ensure!(
-            bytes.len() <= MAX_WAVE_BYTES,
+            bytes.len() <= MAX_FLAC_BYTES,
             "recorded effect exceeds read budget"
         );
-        let mut wave = hound::WavReader::new(Cursor::new(&*bytes))
-            .with_context(|| format!("decode effect WAV {}", self.audio))?;
-        let spec = wave.spec();
-        let frames = wave.duration();
-        let samples = usize::try_from(frames)?
-            .checked_mul(usize::from(spec.channels))
-            .context("effect WAV sample count overflow")?;
-        ensure!(
-            (1..=2).contains(&spec.channels)
-                && (8_000..=192_000).contains(&spec.sample_rate)
-                && (1..=MAX_SAMPLES).contains(&samples),
-            "effect WAV requires nonempty mono/stereo audio at 8000–192000 Hz within the decoded budget"
-        );
-        let pcm = match (spec.sample_format, spec.bits_per_sample) {
-            (hound::SampleFormat::Int, bits @ (8 | 16 | 24 | 32)) => {
-                let scale = 2f64.powi(i32::from(bits) - 1);
-                wave.samples::<i32>()
-                    .map(|value| value.map(|value| (f64::from(value) / scale) as f32))
-                    .collect::<std::result::Result<Vec<_>, _>>()?
-            }
-            (hound::SampleFormat::Float, 32) => wave
-                .samples::<f32>()
-                .collect::<std::result::Result<Vec<_>, _>>()?,
-            _ => anyhow::bail!("effect WAV requires 8/16/24/32-bit PCM or 32-bit float audio"),
-        };
-        ensure!(
-            pcm.len() == samples
-                && pcm
-                    .iter()
-                    .all(|v| v.is_finite() && (-1.0..=1.0).contains(v)),
-            "truncated effect WAV or invalid sample amplitude"
-        );
+        let reader = resonance_content::flac::Reader::from_bytes(&bytes)
+            .with_context(|| format!("decode effect {}", self.audio))?;
+        let spec = reader.format();
+        let frames = spec.frames;
+        let pcm = reader
+            .decode(MAX_SAMPLES)?
+            .into_iter()
+            .map(|sample| f32::from(sample) / 32768.)
+            .collect();
         if let Some(repeat) = self.repeat {
             ensure!(
                 repeat.start_frame < repeat.end_frame && repeat.end_frame <= frames,
-                "effect loop exceeds the current WAV frame count"
+                "effect loop exceeds the current FLAC frame count"
             );
         }
         Ok(Recording {

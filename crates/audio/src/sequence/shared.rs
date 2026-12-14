@@ -254,7 +254,7 @@ impl State {
     }
 }
 
-/// Ordinary WAV effects occupy the same bounded effect slots as programs.
+/// Ordinary FLAC effects occupy the same bounded effect slots as programs.
 /// They do not have native macros, messages or an independent random source.
 pub(crate) struct EffectVoice {
     control: Control,

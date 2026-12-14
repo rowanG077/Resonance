@@ -33,7 +33,7 @@ impl Cache {
             Source::Wave(path) => path,
         };
         // Inspect the current source before reapplying the old, tighter bound:
-        // replacing a short recording with a longer valid WAV must stay valid.
+        // replacing a short recording with a longer valid FLAC must stay valid.
         let bytes = read(path, 129 * 1024 * 1024)?;
         let key = (path.clone(), voice.sample_rate);
         if let Some(entry) = self.entries.get(&key)
@@ -79,9 +79,9 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field_audio::named_tests::{fixture, wav, write};
+    use crate::field_audio::named_tests::{fixture, flac, write};
     use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
-    const PATH: &str = "audio/speech/cache-test.wav";
+    const PATH: &str = "audio/speech/cache-test.flac";
 
     fn prepare(
         cache: &mut Cache,
@@ -105,7 +105,11 @@ mod tests {
     #[test]
     fn cached_speech_reuses_views_and_tracks_wave_and_clock_edits() -> Result<()> {
         let root = fixture()?;
-        write(root.path(), PATH, &wav(&[1024, -1024, 2048, -2048], 32000)?)?;
+        write(
+            root.path(),
+            PATH,
+            &flac(&[1024, -1024, 2048, -2048], 32000)?,
+        )?;
         let library = Library::open(root.path(), &[])?;
         let mut cache = Cache::default();
         let (first, first_files) = prepare(&mut cache, &library, None)?;
@@ -120,7 +124,11 @@ mod tests {
         assert_eq!(clocked.rate, 24000);
         assert_eq!(first.rate, 32000);
         assert!(!Arc::ptr_eq(&first, &clocked));
-        write(root.path(), PATH, &wav(&[-4096, 4096, -8192, 8192], 22050)?)?;
+        write(
+            root.path(),
+            PATH,
+            &flac(&[-4096, 4096, -8192, 8192], 22050)?,
+        )?;
         let (edited, _) = prepare(&mut cache, &library, None)?;
         assert!(!Arc::ptr_eq(&first, &edited));
         assert_eq!(edited.rate, 22050);
@@ -128,15 +136,25 @@ mod tests {
         let (clocked_edit, _) = prepare(&mut cache, &library, Some(24000))?;
         assert_eq!(clocked_edit.rate, 24000);
         assert!(!Arc::ptr_eq(&clocked, &clocked_edit));
-        // This valid replacement exceeds the old recording's tight read limit.
-        write(root.path(), PATH, &wav(&vec![512; 800_000], 32000)?)?;
+        // Constant samples compress too well to exercise the cached read limit.
+        let previous_limit = cache.entries[&(PATH.to_owned(), None)].limit;
+        let mut state = 1u32;
+        let noise: Vec<_> = (0..550_000)
+            .map(|_| {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                (state >> 16) as i16
+            })
+            .collect();
+        let replacement = flac(&noise, 32000)?;
+        assert!(replacement.len() > previous_limit);
+        write(root.path(), PATH, &replacement)?;
         let (longer, _) = prepare(&mut cache, &library, None)?;
-        assert_eq!(longer.sample_count(), 800_000);
+        assert_eq!(longer.sample_count(), noise.len());
         std::fs::remove_file(root.path().join(PATH))?;
         assert!(prepare(&mut cache, &library, None).is_err());
         write(root.path(), PATH, b"invalid wave")?;
         assert!(prepare(&mut cache, &library, None).is_err());
-        write(root.path(), PATH, &wav(&[1024, -1024], 32000)?)?;
+        write(root.path(), PATH, &flac(&[1024, -1024], 32000)?)?;
         assert!(prepare(&mut cache, &library, Some(0)).is_err());
         Ok(())
     }

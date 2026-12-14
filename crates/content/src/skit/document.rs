@@ -27,7 +27,7 @@ pub struct Definition {
 #[serde(deny_unknown_fields)]
 pub struct Media {
     pub ids: BTreeSet<u32>,
-    /// Playback multiplier for both WAVs and silence clocks in the speech mapping.
+    /// Playback multiplier for both FLAC files and silence clocks in the speech mapping.
     #[serde(default = "normal_speed", skip_serializing_if = "is_normal_speed")]
     pub speed: f64,
 }

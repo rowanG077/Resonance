@@ -303,10 +303,16 @@ mod tests {
         let (started, started_rx) = mpsc::channel();
         let (release, release_rx) = mpsc::channel();
         let (finished, finished_rx) = mpsc::channel();
-        let track = Track::<()>::start("cancel-test", 1, move |cancelled, _| {
+        let track = Track::<()>::start("cancel-test", 1, move |cancelled, queue| {
+            // Fill the only slot before asking the caller to cancel playback.
+            queue.send(Ok(Some(())))?;
             started.send(())?;
             release_rx.recv()?;
-            finished.send(cancelled.load(Ordering::Acquire))?;
+            let closed = matches!(
+                queue.try_send(Ok(Some(()))),
+                Err(mpsc::TrySendError::Disconnected(_))
+            );
+            finished.send(cancelled.load(Ordering::Acquire) && closed)?;
             Ok(())
         })
         .unwrap();

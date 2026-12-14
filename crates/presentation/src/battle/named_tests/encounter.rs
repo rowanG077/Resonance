@@ -249,28 +249,13 @@ fn named_battle_worker_retains_mod_selection_and_rechecks_edits() -> Result<()> 
     let owner = modification.path().join("audio/music");
     fs::create_dir_all(&owner)?;
     fs::create_dir_all(owner.join("mappings"))?;
-    fs::write(owner.join("mappings/91.json"), br#""replacement.wav""#)?;
-    let mut wave = hound::WavWriter::create(
-        owner.join("replacement.wav"),
-        hound::WavSpec {
-            channels: 2,
-            sample_rate: 32000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for frame in 0..8i16 {
-        wave.write_sample(frame * 100)?;
-        wave.write_sample(-frame * 100)?;
-    }
-    wave.finalize()?;
-    resonance_asset_writer::wav::append_loop(
-        &mut fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(owner.join("replacement.wav"))?,
-        32000,
-        0..8,
+    fs::write(owner.join("mappings/91.json"), br#""replacement.flac""#)?;
+    let pcm: Vec<_> = (0..8i16)
+        .flat_map(|frame| [frame * 100, -frame * 100])
+        .collect();
+    fs::write(
+        owner.join("replacement.flac"),
+        resonance_asset_writer::flac::encode(2, 32000, &pcm, Some(0..8))?,
     )?;
     let library = Library::open_paths(&root, &[modification.path().into()])?;
     let field = new_game::FieldPackage::capture(
@@ -310,7 +295,7 @@ fn named_battle_worker_retains_mod_selection_and_rechecks_edits() -> Result<()> 
     assert_eq!(package.prepared.music, 91);
     let selected = resonance_audio::recording::Prepared::new(resonance_content::music::capture(
         &mut library.snapshot(),
-        "audio/music/replacement.wav",
+        "audio/music/replacement.flac",
         &|| false,
     )?)?;
     assert_eq!(selected.repeat(), Some(0..8));
@@ -328,8 +313,8 @@ fn named_battle_worker_retains_mod_selection_and_rechecks_edits() -> Result<()> 
 
     // A new preparation must validate current mod bytes even though the same
     // logical song was successfully prepared above and still has a live owner.
-    fs::write(owner.join("new.wav"), b"invalid current recording")?;
-    fs::rename(owner.join("new.wav"), owner.join("replacement.wav"))?;
+    fs::write(owner.join("new.flac"), b"invalid current recording")?;
+    fs::rename(owner.join("new.flac"), owner.join("replacement.flac"))?;
     let task =
         loading::BattlePending::battle(Entry::capture(&session, &request, &resident)?, &resident)?;
     let error = crate::test_support::await_preparation(&task)
@@ -344,7 +329,7 @@ fn named_battle_worker_retains_mod_selection_and_rechecks_edits() -> Result<()> 
 }
 
 #[test]
-#[ignore = "requires complete RESONANCE_TEST_ASSETS; prepares native encounters and their WAV audio"]
+#[ignore = "requires complete RESONANCE_TEST_ASSETS; prepares native encounters and their FLAC audio"]
 fn named_complete_encounters_prepare_from_current_library() -> Result<()> {
     let root = directory("RESONANCE_TEST_ASSETS")?;
     verify_encounters(Library::open(&root, &[])?, true)
@@ -443,7 +428,7 @@ fn verify_encounters(library: Library, with_audio: bool) -> Result<()> {
             combat |= current.combat_active;
         }
         assert!(event || combat, "ordinary encounter never entered combat");
-        // Capturing the selected stream proves current WAV bounds and ownership;
+        // Capturing the selected stream proves current FLAC bounds and ownership;
         // the field/battle audio tests exercise its mixer and handoff clocks.
         drop(audio);
         assert!(!diagnostics.has_errors());

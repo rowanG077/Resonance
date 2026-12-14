@@ -39,6 +39,7 @@ pub mod ex_skills;
 pub mod field;
 pub mod field_audio;
 pub mod figurine;
+pub mod flac;
 pub mod font;
 pub mod foraging;
 pub mod game_over;

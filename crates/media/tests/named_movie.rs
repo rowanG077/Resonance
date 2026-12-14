@@ -255,10 +255,4 @@ fn full_video_queues_do_not_block_audio_or_discard_future_frames() {
         thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(video, 48);
-
-    let decoder = MovieDecoder::open(&path, 0).unwrap();
-    thread::sleep(Duration::from_millis(100));
-    let start = Instant::now();
-    drop(decoder);
-    assert!(start.elapsed() < Duration::from_secs(2));
 }

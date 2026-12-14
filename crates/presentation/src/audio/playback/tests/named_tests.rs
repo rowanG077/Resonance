@@ -12,13 +12,13 @@ pub(super) fn write_startup(root: &Path) -> Result<startup::Definition> {
             game: resonance_content::library::GAME.into(),
         })?,
     )?;
-    write_music(&root.join("music.wav"), 16, 32028, [4000, -2000])?;
+    write_music(&root.join("music.flac"), 16, 32028, [4000, -2000])?;
     // Audio preparation intentionally does not load title images.
     let definition = startup::Definition {
         day_field: 474,
         night_field: 531,
         artwork: Vec::new(),
-        music: "music.wav".into(),
+        music: "music.flac".into(),
         cues: "cues.json".into(),
     };
     fs::create_dir_all(root.join("ui/title"))?;
@@ -46,25 +46,10 @@ fn write_music_loop(
     pcm: [i16; 2],
     repeat: Option<std::ops::Range<u32>>,
 ) -> Result<()> {
-    let mut wave = hound::WavWriter::create(
+    fs::write(
         path,
-        hound::WavSpec {
-            channels: 2,
-            sample_rate: rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
+        resonance_asset_writer::flac::encode(2, rate, &pcm.repeat(frames), repeat)?,
     )?;
-    for _ in 0..frames {
-        for sample in pcm {
-            wave.write_sample(sample)?;
-        }
-    }
-    wave.finalize()?;
-    if let Some(repeat) = repeat {
-        let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-        resonance_asset_writer::wav::append_loop(&mut file, rate, repeat)?;
-    }
     Ok(())
 }
 
@@ -82,7 +67,7 @@ fn title_recording_command_uses_selected_mod_music() -> Result<()> {
     definition(root.path())?;
     let modification = tempfile::tempdir()?;
     write_music(
-        &modification.path().join("music.wav"),
+        &modification.path().join("music.flac"),
         16,
         32028,
         [-6000, 3000],
@@ -117,19 +102,10 @@ fn named_title_audio_preserves_cue_pcm_and_captures_current_mod_samples() -> Res
     assert!(expected.iter().any(|sample| *sample != 0.));
 
     let modification = tempfile::tempdir()?;
-    let mut wave = hound::WavWriter::create(
-        modification.path().join("sample.wav"),
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: resonance_audio::SOURCE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
+    fs::write(
+        modification.path().join("sample.flac"),
+        resonance_asset_writer::flac::encode(1, resonance_audio::SOURCE_RATE, &[-2000; 16], None)?,
     )?;
-    for _ in 0..16 {
-        wave.write_sample(-2000i16)?;
-    }
-    wave.finalize()?;
     let library = Library::open(
         root.path(),
         &[Mod {
@@ -151,8 +127,8 @@ fn named_title_audio_preserves_cue_pcm_and_captures_current_mod_samples() -> Res
         expected
     );
     assert_ne!(
-        &*first.read("sample.wav", 1024)?,
-        &*second.read("sample.wav", 1024)?
+        &*first.read("sample.flac", 1024)?,
+        &*second.read("sample.flac", 1024)?
     );
     assert!(
         PlaybackAssets::capture(
@@ -171,7 +147,7 @@ fn named_title_audio_isolates_bad_cues_and_accepts_current_loop_edits() -> Resul
     let root = disk_assets();
     let definition = definition(root.path())?;
     write_music_loop(
-        &root.path().join("music.wav"),
+        &root.path().join("music.flac"),
         16,
         32028,
         [4000, -2000],
@@ -179,7 +155,7 @@ fn named_title_audio_isolates_bad_cues_and_accepts_current_loop_edits() -> Resul
     )?;
     assert!(PlaybackAssets::load(root.path(), Diagnostics::new(true)).is_ok());
     for (path, scope) in [
-        ("music.wav", "title music preparation"),
+        ("music.flac", "title music preparation"),
         ("cues.json", "title cue preparation"),
         ("back.json", "title cue back"),
     ] {
@@ -197,7 +173,7 @@ fn named_title_audio_isolates_bad_cues_and_accepts_current_loop_edits() -> Resul
                 assert_eq!(policy.entries().len(), 1);
                 assert_eq!(policy.entries()[0].scope, scope);
                 if let Ok(assets) = result {
-                    assert_eq!(assets.music.is_none(), path == "music.wav");
+                    assert_eq!(assets.music.is_none(), path == "music.flac");
                     assert_eq!(assets.cues.is_none(), path == "cues.json");
                     if let Some(cues) = assets.cues {
                         assert_eq!(cues.cues.contains_key("back"), path != "back.json");
@@ -226,7 +202,7 @@ fn named_title_audio_isolates_bad_cues_and_accepts_current_loop_edits() -> Resul
 }
 
 #[test]
-fn named_title_music_streams_current_wav_with_fades_and_retained_replacements() -> Result<()> {
+fn named_title_music_streams_current_flac_with_fades_and_retained_replacements() -> Result<()> {
     use crate::audio::MusicFrames;
     use resonance_audio::{CONTROL_FRAMES, SOURCE_RATE, volume::Startup};
     let root = disk_assets();
@@ -251,14 +227,14 @@ fn named_title_music_streams_current_wav_with_fades_and_retained_replacements() 
     // Atomic replacement changes the next capture, including rate and length.
     // The existing recording retains its opened file and independent cursor.
     write_music(
-        &root.path().join("replacement.wav"),
+        &root.path().join("replacement.flac"),
         48,
         48000,
         [-8000, 6000],
     )?;
     fs::rename(
-        root.path().join("replacement.wav"),
-        root.path().join("music.wav"),
+        root.path().join("replacement.flac"),
+        root.path().join("music.flac"),
     )?;
     let changed = PlaybackAssets::load(root.path(), Diagnostics::new(true))?
         .music
@@ -274,7 +250,7 @@ fn named_title_music_streams_current_wav_with_fades_and_retained_replacements() 
 
     // A one-shot replacement may finish; healthy menu cues remain available.
     write_music_loop(
-        &root.path().join("music.wav"),
+        &root.path().join("music.flac"),
         16,
         32028,
         [-8000, 6000],

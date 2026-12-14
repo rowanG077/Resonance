@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only voiced-content registration against finalized WAV recordings.
+"""Read-only voiced-content registration against captured recordings.
 
 This measures existing PCM; it neither cooks assets nor opens an audio device.
 Correlation identifies content, not a bit-exact or perceptual acceptance gate.
@@ -9,19 +9,19 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import wave
+import soundfile
 
 import numpy as np
 from scipy.signal import correlate
-from named_content import Snapshot
+from named_content import Snapshot, logical
 
 
 def read_channels(path):
-    with wave.open(io.BytesIO(path) if isinstance(path, bytes) else str(path)) as source:
-        if source.getsampwidth() != 2:
+    with soundfile.SoundFile(io.BytesIO(path) if isinstance(path, bytes) else path) as source:
+        if source.subtype != "PCM_16":
             raise ValueError("expected PCM16 recording")
-        pcm = np.frombuffer(source.readframes(source.getnframes()), dtype="<i2")
-        return pcm.reshape(-1, source.getnchannels()).astype(np.float64), source.getframerate()
+        pcm = source.read(dtype="int16", always_2d=True)
+        return pcm.astype(np.float64), source.samplerate
 
 
 def read(path):
@@ -77,7 +77,7 @@ def locate(recording, template):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--assets", type=Path, default=Path("local/cooked"))
+    parser.add_argument("--assets", type=Path, default=Path("local/all-assets"))
     parser.add_argument("--recording", type=Path, action="append", required=True)
     voices = parser.add_mutually_exclusive_group(required=True)
     voices.add_argument("--voice", type=int, action="append")
@@ -89,22 +89,29 @@ def main():
     snapshot = Snapshot(args.assets)
     field_path = snapshot.resolve("fields/mappings.json", 340, "field.json")
     field = snapshot.json(field_path)
-    spec = snapshot.json(field["audio"])
-    if field["version"] != 1 or spec["version"] != 1:
-        raise ValueError("unsupported field or audio definition")
-    available = {}
-    for archive in spec["speech"]:
-        for member, playback in archive["members"].items():
-            voice = archive["archive"] | int(member)
-            if voice in available:
+    speech = snapshot.json("audio/speech/mappings.json")
+    rates = {}
+    for group in field["audio"].get("speech", []):
+        for voice in group["ids"]:
+            if voice in rates:
                 raise ValueError(f"duplicate speech ID: {voice}")
-            available[voice] = (snapshot.resolve("audio/speech/mappings.json", voice), playback.get("sample_rate"))
+            rates[voice] = group.get("sample_rate")
     templates = {}
-    for voice in (available if args.all else args.voice):
-        path, clock = available[voice]
-        data = snapshot.read(path)
+    silent = {}
+    for voice in (rates if args.all else args.voice):
+        clock = rates[voice]
+        source = speech[str(voice)]
+        if isinstance(source, dict):
+            # Named silence has a playback clock but no waveform to correlate.
+            timing = source["silence"].copy()
+            if clock is not None:
+                timing["sample_rate"] = clock
+            silent[str(voice)] = {"name": logical(source["name"]), "silence": timing, "match": None}
+            continue
+        data = snapshot.read(f"audio/speech/{logical(source)}")
         pcm, rate = read(data)
-        rate = clock or rate
+        if clock is not None:
+            rate = clock
         # Use a short prefix that remains present even when dialogue is advanced.
         count = min(len(pcm), rate * 3 // 10)
         if not np.any(pcm[:count]):
@@ -117,7 +124,7 @@ def main():
         channels, rate = read_channels(path)
         pcm = channels.mean(axis=1)
         record = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-                  "sample_rate": rate, "frames": len(pcm), "voices": {}}
+                  "sample_rate": rate, "frames": len(pcm), "voices": silent.copy()}
         for voice, (template, count, expected_rate, digest) in templates.items():
             if rate != expected_rate:
                 raise ValueError("sample-rate mismatch; this tool does not resample")

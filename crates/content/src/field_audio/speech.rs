@@ -1,4 +1,4 @@
-//! Speech mappings contain WAV paths or exact silence clocks, never empty audio files.
+//! Speech mappings contain FLAC paths or exact silence clocks, never empty audio files.
 use crate::{
     library::{Snapshot, validate_path},
     preparation::JSON_LIMIT,

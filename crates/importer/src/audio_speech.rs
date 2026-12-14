@@ -1,4 +1,4 @@
-//! GameCube voice archives directly into named WAVs and silence clocks.
+//! GameCube voice archives directly into named FLAC files and silence clocks.
 //! Skit voices are authored as silence, so their headers suffice for timing.
 use crate::{dol, text};
 use anyhow::{Context, Result, ensure};
@@ -348,27 +348,9 @@ fn decode_adx(bytes: &[u8]) -> Result<(Clock, Vec<i16>)> {
     Ok((clock, samples))
 }
 
-fn write_wave(path: &Path, clock: Clock, samples: &[i16]) -> Result<()> {
-    fs::create_dir_all(path.parent().context("speech wave has no directory")?)?;
-    let mut writer = hound::WavWriter::create(
-        path,
-        hound::WavSpec {
-            channels: clock.channels,
-            sample_rate: clock.sample_rate,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for &sample in samples {
-        writer.write_sample(sample)?;
-    }
-    writer.finalize()?;
-    Ok(())
-}
-
-pub(crate) fn write_adx_wave(bytes: &[u8], path: &Path) -> Result<()> {
+pub(crate) fn write_adx_flac(bytes: &[u8], path: &Path) -> Result<()> {
     let (clock, samples) = decode_adx(bytes)?;
-    write_wave(path, clock, &samples)
+    crate::output::flac(path, clock.channels, clock.sample_rate, &[&samples])
 }
 
 fn publish_voice(
@@ -377,7 +359,7 @@ fn publish_voice(
     library: &Path,
     owners: &mut BTreeMap<String, Source>,
 ) -> Result<Source> {
-    let target = library.join("audio/speech").join(format!("{name}.wav"));
+    let target = library.join("audio/speech").join(format!("{name}.flac"));
     let (clock, samples) = match bytes.get(4) {
         Some(0x10 | 0x11) => decode_ahx(bytes)?,
         Some(2..=4) => decode_adx(bytes)?,
@@ -389,7 +371,7 @@ fn publish_voice(
             silence: clock,
         }
     } else {
-        Source::Wave(format!("{name}.wav"))
+        Source::Wave(format!("{name}.flac"))
     };
     source.resolve()?;
     if let Some(previous) = owners.get(&name) {
@@ -398,21 +380,19 @@ fn publish_voice(
             "voice owner {name} has conflicting definitions"
         );
         if matches!(&source, Source::Wave(_)) {
-            let mut existing = hound::WavReader::open(&target)?;
+            let bytes = fs::read(&target)?;
+            let existing = resonance_content::flac::Reader::from_bytes(&bytes)?;
             ensure!(
-                existing.spec().sample_rate == clock.sample_rate
-                    && existing.spec().channels == clock.channels
-                    && existing
-                        .samples::<i16>()
-                        .collect::<std::result::Result<Vec<_>, _>>()?
-                        == samples,
+                existing.format().sample_rate == clock.sample_rate
+                    && existing.format().channels == clock.channels
+                    && existing.decode(samples.len())? == samples,
                 "voice owner {name} has different audio"
             );
         }
     } else {
         if matches!(&source, Source::Wave(_)) {
-            write_wave(&target, clock, &samples)
-                .with_context(|| format!("write speech wave {}", target.display()))?;
+            crate::output::flac(&target, clock.channels, clock.sample_rate, &[&samples])
+                .with_context(|| format!("write speech recording {}", target.display()))?;
         }
         owners.insert(name, source.clone());
     }
@@ -420,7 +400,7 @@ fn publish_voice(
 }
 
 /// Convert event dialogue and the nine named overworld lines. Returns the
-/// entries for the shared speech mapping; WAVs are written to their final
+/// entries for the shared speech mapping; FLAC files are written to their final
 /// human-readable owners. A selected ID cooks only one line for quick review.
 pub fn cook_event_speech(root: &Path, library: &Path, selected: Option<u32>) -> Result<Mappings> {
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
@@ -594,10 +574,10 @@ pub fn cook_speech(root: &Path, library: &Path) -> Result<()> {
     {
         let path = library.join("audio/speech").join(path);
         let metadata = fs::symlink_metadata(&path)
-            .with_context(|| format!("missing speech wave {}", path.display()))?;
+            .with_context(|| format!("missing speech recording {}", path.display()))?;
         ensure!(
-            metadata.file_type().is_file() && metadata.len() >= 44,
-            "incomplete speech wave: {}",
+            metadata.file_type().is_file() && metadata.len() > 0,
+            "incomplete speech recording: {}",
             path.display()
         );
     }
@@ -676,7 +656,7 @@ pub fn speech_ids(root: &Path) -> Result<BTreeSet<u32>> {
 }
 
 /// Native 32 kHz AHX speech plays at the GameCube DAC's 32,028 Hz clock.
-/// Return only IDs needing that override; ordinary voices use their WAV rate.
+/// Return only IDs needing that override; ordinary voices use their FLAC rate.
 pub fn speech_playback_rates(
     root: &Path,
     ids: impl IntoIterator<Item = u32>,

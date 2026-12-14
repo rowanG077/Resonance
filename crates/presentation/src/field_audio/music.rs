@@ -50,7 +50,7 @@ impl MusicPlayer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::named_tests::{fixture, looped_wav, wav, write};
+    use super::super::named_tests::{fixture, flac, looped_flac, write};
     use super::*;
     use resonance_content::library::Library;
 
@@ -84,10 +84,10 @@ mod tests {
         let mut snapshot = library.snapshot();
         cache
             .recordings
-            .capture(&mut snapshot, "audio/music/test-song.wav", &|| false)?;
+            .capture(&mut snapshot, "audio/music/test-song.flac", &|| false)?;
         assert!(
-            !snapshot.contains_key("audio/music/test-song.wav"),
-            "a shared stream must not cache the whole WAV"
+            !snapshot.contains_key("audio/music/test-song.flac"),
+            "a shared stream must not cache the whole FLAC"
         );
         let mut a = first.recordings[&7].start()?;
         let mut b = second.recordings[&7].start()?;
@@ -116,12 +116,12 @@ mod tests {
 
         write(
             root.path(),
-            "replacement.wav",
-            &looped_wav(&[-6000; 128], RATE)?,
+            "replacement.flac",
+            &looped_flac(&[-6000; 128], RATE)?,
         )?;
         std::fs::rename(
-            root.path().join("replacement.wav"),
-            root.path().join("audio/music/test-song.wav"),
+            root.path().join("replacement.flac"),
+            root.path().join("audio/music/test-song.flac"),
         )?;
         let replacement = capture(&mut cache)?;
         assert!(!Arc::ptr_eq(
@@ -147,7 +147,7 @@ mod tests {
                 .recordings
                 .capture(
                     &mut library.snapshot(),
-                    "audio/music/test-song.wav",
+                    "audio/music/test-song.flac",
                     &|| true
                 )
                 .is_err()
@@ -169,11 +169,11 @@ mod tests {
     #[test]
     fn recordings_bypass_reverb_keep_queued_handoffs_and_retain_selected_files() -> Result<()> {
         let root = fixture()?;
-        let path = "audio/music/test-song.wav";
+        let path = "audio/music/test-song.flac";
         let samples: Vec<_> = (0..10000)
             .map(|i| ((i % 1000) * 20 - 9000) as i16)
             .collect();
-        write(root.path(), path, &looped_wav(&samples, RATE)?)?;
+        write(root.path(), path, &looped_flac(&samples, RATE)?)?;
         let assets = prepare(root.path())?;
         let (source, mut control) = assets.session();
         let mut frames = source.decoder();
@@ -191,13 +191,13 @@ mod tests {
 
         write(
             root.path(),
-            "replacement.wav",
-            &looped_wav(&[-6000; 10000], RATE)?,
+            "replacement.flac",
+            &looped_flac(&[-6000; 10000], RATE)?,
         )?;
-        fs::rename(root.path().join("replacement.wav"), root.path().join(path))?;
+        fs::rename(root.path().join("replacement.flac"), root.path().join(path))?;
         let replacement = prepare(root.path())?;
         control.enter_field(replacement)?;
-        // Cross a WAV page boundary after replacement. The playing capture must
+        // Cross a FLAC page boundary after replacement. The playing capture must
         // continue reading its retained file, not reopen the replacement path.
         for &sample in &samples[174..5003] {
             assert_eq!(frames.frame()?.unwrap(), value(sample));
@@ -222,12 +222,12 @@ mod tests {
         write(
             root.path(),
             "audio/music/mappings.json",
-            br#"{"7":"test-song.wav","8":"jingle.wav"}"#,
+            br#"{"7":"test-song.flac","8":"jingle.flac"}"#,
         )?;
         write(
             root.path(),
-            "audio/music/jingle.wav",
-            &wav(&[-5000; 240], RATE)?,
+            "audio/music/jingle.flac",
+            &flac(&[-5000; 240], RATE)?,
         )?;
         let mut definition = crate::field_audio::named_tests::read_choices(root.path())?;
         definition.music.insert(8);
@@ -261,7 +261,7 @@ mod tests {
         assert_eq!(
             player.position(),
             4320 % 128,
-            "movie muting must leave the WAV clock running"
+            "movie muting must leave the FLAC clock running"
         );
         control.movie(false)?;
         for _ in 0..RATE * 2 + BLOCK_FRAMES as u32 {

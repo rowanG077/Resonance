@@ -21,7 +21,9 @@ directory before writing the generated library, including prior media and obsole
 files. It leaves `local/extracted-discs` and the original disc images alone.
 Keep authored mods outside the output directory.
 
-v0.5.1 requires a full recook with the updated importer.
+Only complete imports are supported. Rebuild the whole library to switch to
+H4M movies and FLAC audio. Use regular files and directories throughout.
+Symbolic links are prohibited in content, including mods.
 
 Disc 1 is primary. Only five additional event-speech archives and four story
 movies are read from disc 2. Shared assets cook once and the
@@ -44,12 +46,8 @@ target/release/resonance-import cook-all
 to choose another directory.
 
 `cook-all` uses `--extracted local/extracted-discs` and `--output local/all-assets` by
-default. Category commands in `resonance-importer` can reuse that extraction
-without reading disc images again. They read existing granular documents as needed,
-overwrite generated output, and publish it back to source owners when finished.
-Cooking does not preserve source formatting or roll back failed writes. After an
-interrupted cook, rerun the category to overwrite its output, or run `cook-all` to
-replace the entire generated library. Keep authored mods outside the cook output.
+default. After an interrupted import, rerun `cook-all` to replace the entire
+generated library using the retained extraction.
 
 Full imports also install the bundled [Ghost Wolf mod](../mods/ghost-wolf/README.md)
 in `local/mods/000100-ghost-wolf`, which the game loads automatically. Use
@@ -109,19 +107,10 @@ pass. There is no interrupted-cook resume mode; rerun the cook after
 a failure. The command reports the failing owner, and files may be incomplete
 until the cook succeeds.
 
-Focused development conversions use the replacement owner's CLI:
-
-```sh
-cargo run -p resonance-importer -- field-core local/extracted-discs local/field-review 330
-```
-
-That writes one field's script, messages and collision. It needs the appropriate
-shared dependencies for other selected owners. Do not rerun completed music,
-speech or movie imports to check an unrelated fix.
-
 The importer copies original H4M movies directly, preserving all audio tracks.
-Cooking uses in-process codecs; FFmpeg, vgmstream and KTX command-line tools are
-not required. Audio interpolation filters are generated in Rust.
+The importer encodes music, speech, effects and instrument samples with the
+Rust `flacenc` library. No external codec executable is needed.
+Audio interpolation filters are generated in Rust.
 
 ## Library and field preparation
 
@@ -132,8 +121,8 @@ The [asset guide](cooked-library.md) describes the editable contract:
 - `fields/` contains named field definitions, scenery, actors, collision,
   messages, scenario bytecode and field-local model media. Shared meshes and
   animation GLBs live under their natural owners; fields select and bind them.
-- `audio/music/` contains shared WAVs with exact loop boundaries. Speech uses
-  named WAVs; effects use WAVs or compact programmable definitions.
+- `audio/music/` contains shared FLAC files with exact loop boundaries. Speech uses
+  named FLAC files. Effects use FLAC files or compact programmable definitions.
 - `movies/mappings.json` points directly to named H4M files.
 - Models and animations use GLB; textures use KTX2, including authored mip levels.
 - `battle/`, `game/`, `ui/` and `world/` hold their own editable definitions.
@@ -287,20 +276,14 @@ pressed states. Original controller images are neither loaded nor required.
 Menu and battle atlas cooking clears obsolete controller pixels to prevent
 accidental reuse.
 
-To add just these files to an existing library:
-
-```sh
-cargo run -p resonance-importer -- input-prompts local/extracted-discs local/all-assets
-```
-
-Like other cooking steps, this overwrites existing output. Edit the KTX2
+Run `cook-all` to install or update the icons as part of a complete import.
+This replaces the entire generated library. Edit the KTX2
 in place after cooking, or override it from a mod directory. The JSON's `size`
 must match the image. `icons` and `pressed` map each name to its normal and pressed
 `[x, y, width, height]` pixel rectangles. A mod can
 change those rectangles or add icons for additional keys. Keep the `button`
 fallback. Runtime preparation reads both files through the normal layered
-library; missing or invalid files report an error. Add these files to older
-libraries using the cooking command above.
+library and reports missing or invalid files.
 
 The final composed SVG is stored at `resources/input-prompts/atlas.svg` alongside
 the ready-to-cook KTX2 and layout. It is below 10 MB and uses normal Git storage.

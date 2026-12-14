@@ -472,12 +472,12 @@ fn mappings_reject_duplicate_or_ambiguous_ids_and_paths() {
         );
     }
     let mappings: Mappings =
-        serde_json::from_str(r#"{"12":"bell.wav","0":"silence.wav"}"#).unwrap();
+        serde_json::from_str(r#"{"12":"bell.flac","0":"silence.flac"}"#).unwrap();
     assert_eq!(
         mappings
             .resolve("audio/effects/church/mappings.json", 12, None)
             .unwrap(),
-        "audio/effects/church/bell.wav"
+        "audio/effects/church/bell.flac"
     );
     assert!(
         mappings
@@ -486,7 +486,7 @@ fn mappings_reject_duplicate_or_ambiguous_ids_and_paths() {
     );
     assert_eq!(
         serde_json::to_string(&mappings).unwrap(),
-        r#"{"0":"silence.wav","12":"bell.wav"}"#
+        r#"{"0":"silence.flac","12":"bell.flac"}"#
     );
 }
 
@@ -607,24 +607,24 @@ fn bank_scopes_are_independent_and_missing_targets_name_the_mapping() -> Result<
     let fixture = Fixture::new();
     fixture.write(
         "base/audio/effects/church/mappings.json",
-        br#"{"12":"bell.wav"}"#,
+        br#"{"12":"bell.flac"}"#,
     );
     fixture.write(
         "base/audio/effects/forest/mappings.json",
-        br#"{"12":"bird.wav"}"#,
+        br#"{"12":"bird.flac"}"#,
     );
-    fixture.write("base/audio/effects/church/bell.wav", b"bell");
+    fixture.write("base/audio/effects/church/bell.flac", b"bell");
     let mut snapshot = fixture.open(&[])?.snapshot();
     assert_eq!(
         snapshot.resolve("audio/effects/church/mappings.json", 12, None)?,
-        "audio/effects/church/bell.wav"
+        "audio/effects/church/bell.flac"
     );
     let error = snapshot
         .resolve("audio/effects/forest/mappings.json", 12, None)
         .unwrap_err();
     let error = format!("{error:#}");
     assert!(error.contains("audio/effects/forest/mappings.json ID 12"));
-    assert!(error.contains("audio/effects/forest/bird.wav"));
+    assert!(error.contains("audio/effects/forest/bird.flac"));
     Ok(())
 }
 

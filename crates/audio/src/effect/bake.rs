@@ -3,7 +3,7 @@
 use super::*;
 use crate::data::Command;
 
-pub fn simple_wave(loaded: Arc<Loaded>) -> Result<Option<Vec<u8>>> {
+pub fn simple_pcm(loaded: Arc<Loaded>) -> Result<Option<Vec<i16>>> {
     if loaded.score().first_events.is_empty()
         || loaded
             .resources()
@@ -49,19 +49,5 @@ pub fn simple_wave(loaded: Arc<Loaded>) -> Result<Option<Vec<u8>>> {
     if pcm.is_empty() {
         return Ok(None);
     }
-    let mut bytes = Cursor::new(Vec::new());
-    let mut wave = hound::WavWriter::new(
-        &mut bytes,
-        hound::WavSpec {
-            channels: 2,
-            sample_rate: SOURCE_RATE,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for sample in pcm {
-        wave.write_sample(sample)?;
-    }
-    wave.finalize()?;
-    Ok(Some(bytes.into_inner()))
+    Ok(Some(pcm))
 }
