@@ -1,43 +1,34 @@
 //! The overworld entry point references the final owners and their native audio IDs.
-use crate::{rel::Rel, scripts::Scenario, world_cinematic_rules};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use resonance_content::{
     field_audio::document as audio,
     overworld::{CinematicAudio, document as world},
 };
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, path::Path};
 use symphonia_constants::MusicId;
 
-pub fn cook(root: &Path, library: &Path) -> Result<()> {
-    let script = fs::read(root.join("disc1/files/field_sil.so"))?;
-    let audio = Scenario::read(&script).context("world scenario")?.audio()?;
-    let rel = Rel::read(fs::read(root.join("disc1/files/US_r_Top2field.rel"))?)?;
-    let scenes = world_cinematic_rules::read(&rel)?;
-
-    // These four native world travel tracks are selected by world state outside
-    // scenario bytecode, so the scenario's explicit music calls are additive.
-    let mut music: BTreeSet<u32> = [
-        MusicId::TheLandOfSylvarant,
-        MusicId::WalkingOnTetheAlla,
-        MusicId::TripOnTheShip,
-        MusicId::AviatorsRheaBird,
-    ]
-    .into_iter()
-    .map(|id| u32::from(id.raw()))
-    .collect();
-    music.extend(audio.music);
-
-    let mut effects = audio.effects;
-    effects.extend(world_cinematic_rules::retained_sounds()?);
-    let mut voices = audio.voices;
+/// Merge scenario, travel and cinematic audio in the same named world entry.
+pub fn publish(
+    library: &Path,
+    mut music: BTreeSet<u32>,
+    mut effects: BTreeSet<u32>,
+    mut voices: BTreeSet<u32>,
+    scenes: &std::collections::BTreeMap<u16, crate::world_cinematics::SceneRule>,
+) -> Result<()> {
+    music.extend(
+        [
+            MusicId::TheLandOfSylvarant,
+            MusicId::WalkingOnTetheAlla,
+            MusicId::TripOnTheShip,
+            MusicId::AviatorsRheaBird,
+        ]
+        .map(|id| u32::from(id.raw())),
+    );
     for scene in scenes.values() {
         voices.extend(scene.dialogue.iter().map(|line| line.voice));
         for sound in scene
             .presentation
-            .initial_audio
-            .iter()
-            .chain(scene.presentation.audio.iter().map(|event| &event.action))
-            .chain(&scene.presentation.end_audio)
+            .actions()
             .filter_map(CinematicAudio::sound)
         {
             effects.insert(u32::try_from(*sound)?);
