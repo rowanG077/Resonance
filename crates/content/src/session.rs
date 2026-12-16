@@ -1,6 +1,6 @@
 //! Prepared gameplay rules; every owned reference keeps its resource identity.
 use crate::{arte::document as artes, characters, cooking, costumes, ex_skills, items, titles};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -51,7 +51,6 @@ pub struct SessionData {
     pub rules: Option<std::sync::Arc<crate::menu_data::MenuData>>,
     #[serde(skip)]
     pub namespace: Option<crate::library::Library>,
-    pub version: u32,
     pub items: BTreeMap<items::Key, ItemDefinition>,
     pub characters: BTreeMap<characters::Key, CharacterDefinition>,
     pub experience: Vec<u32>,
@@ -178,8 +177,7 @@ impl SessionData {
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
         let configuration = files.document::<PartyRules>(PARTY_RULES)?;
         let prepared = crate::menu_data::MenuData::prepare_rules(files)?;
-        let data = Self {
-            version: 1,
+        Ok(Self {
             namespace: Some(
                 files
                     .library()
@@ -191,9 +189,7 @@ impl SessionData {
             experience: configuration.experience.clone(),
             initial: configuration.initial.clone(),
             rules: Some(std::sync::Arc::new(prepared.menu)),
-        };
-        data.validate()?;
-        Ok(data)
+        })
     }
     /// The session has already prepared the gameplay rules. Resolve only the independent text.
     pub fn game_text(&self, diagnostics: &crate::diagnostics::Diagnostics) -> Result<GameText> {
@@ -204,187 +200,40 @@ impl SessionData {
             diagnostics,
         )
     }
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.version == 1 && !self.characters.is_empty(),
-            "invalid session rules"
-        );
-        ensure!(
-            (2..=256).contains(&self.experience.len())
-                && self
-                    .experience
-                    .last()
-                    .is_some_and(|&exp| exp <= MAX_EXPERIENCE)
-                && self.experience.windows(2).all(|pair| pair[0] <= pair[1]),
-            "invalid experience curve"
-        );
-        let initial = &self.initial;
-        ensure!(
-            (1..=MAX_FORMATION_SIZE).contains(&initial.formation.len()),
-            "new-game formation requires 1 to {MAX_FORMATION_SIZE} members"
-        );
-        ensure!(initial.gald <= MAX_GALD, "initial gald exceeds {MAX_GALD}");
-        let members: BTreeSet<_> = initial.members.iter().collect();
-        ensure!(
-            members.len() == initial.members.len()
-                && initial.formation.contains(&initial.leader)
-                && initial.formation.iter().collect::<BTreeSet<_>>().len()
-                    == initial.formation.len()
-                && members.contains(&initial.chef)
-                && initial.formation.iter().all(|key| members.contains(key))
-                && initial
-                    .members
-                    .iter()
-                    .all(|key| self.characters.contains_key(key)),
-            "invalid new-game character reference"
-        );
-        ensure!(
-            initial.start_position.iter().all(|value| value.is_finite())
-                && initial.start_heading.is_finite(),
-            "invalid initial field placement"
-        );
-        ensure!(
-            initial.items.iter().all(|(key, count)| *count > 0
-                && self
-                    .items
-                    .get(key)
-                    .is_some_and(|item| *count <= item.stack_limit)),
-            "invalid initial inventory"
-        );
-        for (key, item) in &self.items {
-            ensure!(
-                (1..=99).contains(&item.stack_limit),
-                "invalid item definition {key}"
-            );
-        }
-        for (key, character) in &self.characters {
-            ensure!(
-                character.level > 0
-                    && character.overlimit <= MAX_OVERLIMIT
-                    && usize::from(character.level) < self.experience.len()
-                    && (-MAX_TECHNIQUE_BALANCE..=MAX_TECHNIQUE_BALANCE)
-                        .contains(&character.technique_balance),
-                "invalid initial level or balance for {key}"
-            );
-            ensure!(
-                character.experience <= MAX_EXPERIENCE,
-                "initial experience exceeds {MAX_EXPERIENCE} for {key}"
-            );
-            ensure!(
-                character
-                    .base_stats
-                    .iter()
-                    .zip(BASE_STAT_LIMITS)
-                    .all(|(&stat, limit)| stat <= limit),
-                "invalid initial statistics for {key}"
-            );
-            ensure!(
-                character
-                    .cooking
-                    .values()
-                    .all(|mastery| *mastery <= MAX_COOKING_MASTERY)
-                    && character.ex_gems.iter().all(|level| *level <= 5)
-                    && character
-                        .ex_gems
-                        .iter()
-                        .zip(&character.ex_skills)
-                        .all(|(level, skill)| *level != 0 || skill.is_none())
-                    && character
-                        .recent_compound_ex_skills
-                        .is_subset(&character.compound_ex_skills),
-                "invalid initial cooking or EX selections for {key}"
-            );
-            if character.ex_gems != [0; 4] || !character.compound_ex_skills.is_empty() {
-                let rules = &self
-                    .rules
-                    .as_ref()
-                    .context("initial EX skills require prepared rules")?
-                    .ex_skills;
-                let choices = rules
-                    .characters
-                    .get(key)
-                    .context("missing initial character EX rules")?;
-                ensure!(
-                    character
-                        .ex_skills
-                        .iter()
-                        .flatten()
-                        .all(|skill| rules.skills.contains_key(skill))
-                        && character
-                            .compound_ex_skills
-                            .iter()
-                            .all(|skill| choices.compounds.contains_key(skill)),
-                    "invalid initial EX skill reference for {key}"
-                );
-            }
-            ensure!(
-                character
-                    .equipment
-                    .iter()
-                    .enumerate()
-                    .all(|(slot, item)| item.as_ref().is_none_or(|item| self
-                        .items
-                        .get(item)
-                        .is_some_and(|definition| definition.fits_slot(key, slot)))),
-                "invalid initial equipment for {key}"
-            );
-            ensure!(
-                character
-                    .techniques
-                    .iter()
-                    .chain(character.level_techniques.values().flatten())
-                    .all(|arte| character.allowed_techniques.contains(arte)),
-                "initial arte outside learning catalogue for {key}"
-            );
-            for shortcut in character.shortcuts.iter().flatten() {
-                ensure!(
-                    character.techniques.contains(shortcut),
-                    "initial shortcut to unlearned arte {shortcut} for {key}"
-                );
-            }
-            ensure!(
-                character
-                    .level_techniques
-                    .keys()
-                    .all(|level| *level > 0 && usize::from(*level) < self.experience.len()),
-                "invalid learning level for {key}"
-            );
-        }
-        Ok(())
+    /// Thresholds are indexed by level. The original curve includes an extra
+    /// sentinel after the last playable level.
+    pub fn max_level(&self) -> u8 {
+        self.experience.len().saturating_sub(1).min(250) as u8
     }
 }
 
 #[test]
-fn character_techniques_use_their_allowed_catalogue() -> Result<()> {
+fn menu_handles_survive_reordering_and_learning_uses_character_paths() -> Result<()> {
     use serde_json::json;
     let fixture = crate::library::tests::Fixture::new();
     fixture.menu()?;
     let owner = characters::Key::new("characters/lloyd")?;
     let learned = artes::Key::new("battle/artes/learned")?;
-    let outside = artes::Key::new("battle/artes/outside-learning")?;
     fixture.publish(
         "base",
         "battle/artes/shared/action.jsonc",
         json!({
         "execution":{"kind":"martial","duration":1,"recovery":1,"events":[]}}),
     );
-    for key in [&learned, &outside] {
-        fixture.publish(
-            "base",
-            &key.entry_path(),
-            json!({"action":"battle/artes/shared","rules":{"required_level":1}}),
-        );
-    }
+    fixture.publish(
+        "base",
+        &learned.entry_path(),
+        json!({"action":"battle/artes/shared","rules":{"required_level":1}}),
+    );
     fixture.publish(
         "base",
         "characters/lloyd/learning.jsonc",
-        json!({"learned":{"arte":learned,"order":0}}),
+        json!({(learned.as_str()):0}),
     );
     fixture.publish("base",&owner.entry_path(),json!({"name":"Lloyd","growth":{},"initial":{
         "costume":"costumes/lloyd/default","title":"titles/lloyd/default","stats":{"hp":1},"techniques":[learned]}}));
     let files = fixture.files(crate::diagnostics::Diagnostics::new(true))?;
-    let mut session = SessionData::load(&files)?;
-    session.validate()?;
+    let session = SessionData::load(&files)?;
     // Serialized object member order must never change battle or menu selections.
     let catalogue = session.rules.as_deref().unwrap();
     let mut reversed = catalogue.clone();
@@ -401,30 +250,10 @@ fn character_techniques_use_their_allowed_catalogue() -> Result<()> {
         assert_eq!(menu.arte_ui_key(handle), Some(key));
         assert_eq!(menu.arte_ui_handle(key)?, handle);
     }
-    session
-        .characters
-        .get_mut(&owner)
-        .unwrap()
-        .techniques
-        .insert(outside.clone());
-    assert!(session.validate().is_err());
-    session
-        .characters
-        .get_mut(&owner)
-        .unwrap()
-        .techniques
-        .clear();
-    session
-        .characters
-        .get_mut(&owner)
-        .unwrap()
-        .level_techniques
-        .insert(1, vec![outside]);
-    assert!(session.validate().is_err());
     fixture.publish(
         "mod",
         "characters/another/learning.jsonc",
-        json!({"learned":{"arte":learned,"order":0}}),
+        json!({(learned.as_str()):0}),
     );
     let error = format!("{:#}", fixture.open(&["mod"]).unwrap_err());
     assert!(

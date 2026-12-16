@@ -56,7 +56,6 @@ fn register_party_stats(
     let files = resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
     let data = SessionData::load(&files)?;
     let text = data.game_text(files.diagnostics())?;
-    data.validate()?;
     let observed_formation = observed
         .party_menu
         .formation

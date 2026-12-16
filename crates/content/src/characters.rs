@@ -144,13 +144,8 @@ impl crate::resources::Resource for GrowthTable {
     const ROOT: &'static str = "growth-profiles";
     const ENTRY: &'static str = "growth.jsonc";
 }
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Learnable {
-    pub arte: crate::arte::document::Key,
-    pub order: i32,
-}
-pub type Learning = BTreeMap<String, Learnable>;
+
+pub type Learning = BTreeMap<crate::arte::document::Key, i32>;
 impl crate::resources::Resource for Learning {
     const FAMILY: &'static str = "learning";
     const ROOT: &'static str = "characters";
@@ -180,7 +175,7 @@ pub struct Entry {
     pub native_role: Option<crate::overworld::PartyCharacter>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_actor_slot: Option<i32>,
-    /// Reset outfit when carrying titles without an unlocking title for the old outfit.
+    /// Story outfit for a new run. The initial costume remains the base field and battle model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_carry_reset_costume: Option<crate::costumes::Key>,
     /// Optional status-page format. The current saved name replaces {name}.

@@ -79,8 +79,6 @@ pub enum Event<
         duration: u16,
         clearance: f32,
         /// Maximum planar travel, including the clearance beyond the target.
-        /// Older authored actions retain a finite, short-range lunge.
-        #[serde(default = "default_traversal_max_distance")]
         max_distance: f32,
     },
     /// Suppress hit reactions for this many updates; zero clears the protection.
@@ -108,6 +106,10 @@ pub enum Event<
 }
 
 impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
+    #[expect(
+        clippy::type_complexity,
+        reason = "Only the motion type changes across the seven event parameters."
+    )]
     pub fn try_map_motion<N, Error>(
         self,
         bind: impl FnMut(M) -> Result<N, Error>,
@@ -172,25 +174,16 @@ pub struct WeaponFlight {
     pub direction_y: f32,
 }
 
-fn default_traversal_max_distance() -> f32 {
-    200.
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn legacy_target_traversal_gets_a_bounded_default() -> anyhow::Result<()> {
-        let event: Event =
-            serde_json::from_str(r#"{"traverse_target":{"duration":9,"clearance":70.0}}"#)?;
-        assert!(matches!(
-            event,
-            Event::TraverseTarget {
-                max_distance: 200.,
-                ..
-            }
-        ));
+    fn target_traversal_requires_a_distance() -> anyhow::Result<()> {
+        assert!(
+            serde_json::from_str::<Event>(r#"{"traverse_target":{"duration":9,"clearance":70.0}}"#)
+                .is_err()
+        );
         let explicit: Event = serde_json::from_str(
             r#"{"traverse_target":{"duration":9,"clearance":70.0,"max_distance":120.0}}"#,
         )?;

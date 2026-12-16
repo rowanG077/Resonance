@@ -21,13 +21,21 @@ fn grant_title(
     }
 }
 
+pub(super) struct CompletedBattle<'a> {
+    pub roster: &'a [(ActorId, CharacterKey)],
+    pub actors: &'a [Actor],
+    pub ledger: &'a Ledger,
+}
+
 /// Grant every newly eligible title from the completed battle and final party state.
 pub(super) fn award(
     rules: &resonance_content::menu_data::TitleAwardRules,
     party: &mut Party,
-    roster: &[(ActorId, CharacterKey)],
-    actors: &[Actor],
-    ledger: &Ledger,
+    CompletedBattle {
+        roster,
+        actors,
+        ledger,
+    }: CompletedBattle<'_>,
     session: &SessionData,
     encounter: &resonance_content::battle_rules::FormationKey,
     level_difference: i8,
@@ -81,22 +89,27 @@ pub(super) fn award(
         }
         let manual = actor.is_some_and(|(_, actor)| actor.control != Control::Auto);
         let level = member.level;
-        let equipment = member.equipment.clone();
-        let mut earned = Vec::new();
         for rule in &rules.levels {
             if owner == rule.character && level >= rule.minimum {
-                grant_title(member, &owner, &rule.title, &mut earned);
+                grant_title(member, &owner, &rule.title, &mut notices);
             }
         }
         let Some((id, actor)) = actor else {
-            notices.extend(earned);
             continue;
         };
         for rule in &rules.combos {
             if owner == rule.character && ledger.maximum_combo >= rule.minimum {
-                grant_title(member, &owner, &rule.title, &mut earned);
+                grant_title(member, &owner, &rule.title, &mut notices);
             }
         }
+        let mut equipment = rules.equipment.iter();
+        let mut grant_equipment = |member: &mut Member, notices: &mut Vec<_>| {
+            for rule in equipment.by_ref() {
+                if owner == rule.character && rule.matches(&member.equipment) {
+                    grant_title(member, &owner, &rule.title, notices);
+                }
+            }
+        };
         let facts = &ledger.achievements[id.index()];
         if let Some(role) = catalogue.get(&owner)?.native_role {
             let namespace = session
@@ -127,6 +140,11 @@ pub(super) fn award(
                 0
             };
             let mut grant = |eligible: bool, title: TitleId| -> Result<()> {
+                // Zelos checks equipment between Casanova and Commander-in-Chief,
+                // even when neither achievement is earned.
+                if title == TitleId::ZelosCommanderInChief {
+                    grant_equipment(member, &mut notices);
+                }
                 if eligible {
                     let key = namespace
                         .document::<BTreeMap<CharacterKey, NativeBindings<titles::Entry>>>(
@@ -135,7 +153,7 @@ pub(super) fn award(
                         .get(&owner)
                         .context("native title owner is missing")?
                         .target(u32::from(title.local_id()))?;
-                    grant_title(member, &owner, key, &mut earned);
+                    grant_title(member, &owner, key, &mut notices);
                 }
                 Ok(())
             };
@@ -181,7 +199,7 @@ pub(super) fn award(
                     grant(manual && !facts.ran, TitleId::ColetteDontRun)?;
                     grant(
                         is_encounter(FormationId::Iubaris)?
-                            && !party.battles.has_death_this_run()
+                            && !party.battles.death_this_run
                             && roster.iter().all(|&(id, _)| ledger.deaths[id.index()] == 0),
                         TitleId::ColetteFriendshipFirst,
                     )?;
@@ -271,33 +289,7 @@ pub(super) fn award(
                 }
             }
         }
-        for rule in &rules.equipment {
-            if owner != rule.character
-                || !rule.matches(&equipment)
-                || !member.titles.insert(rule.title.clone())
-            {
-                continue;
-            }
-            let titles = session.catalogue::<titles::Entry>()?;
-            let order = (titles.get(&rule.title)?.order, &rule.title);
-            let mut position = earned.len();
-            for (index, notice) in earned.iter().enumerate() {
-                if let ResultNotice::Title { title, .. } = notice
-                    && (titles.get(title)?.order, title) > order
-                {
-                    position = index;
-                    break;
-                }
-            }
-            earned.insert(
-                position,
-                ResultNotice::Title {
-                    character: owner.clone(),
-                    title: rule.title.clone(),
-                },
-            );
-        }
-        notices.extend(earned);
+        grant_equipment(member, &mut notices);
     }
     Ok(notices)
 }
@@ -348,9 +340,11 @@ mod tests {
         super::award(
             rules,
             party,
-            &roster,
-            actors,
-            ledger,
+            CompletedBattle {
+                roster: &roster,
+                actors,
+                ledger,
+            },
             session(),
             &super::super::test_support::native_key(session(), u32::from(encounter)).unwrap(),
             level_difference,
@@ -618,15 +612,12 @@ mod tests {
         .enumerate()
         .map(|(i, c)| Ok((ActorId::from_index(i)?, c)))
         .collect::<anyhow::Result<Vec<_>>>()?;
-        let notices = award(
-            &award_rules(),
-            &mut party,
-            &roster,
-            &vec![actor; 4],
-            &ledger,
-            0,
-            0,
-        );
+        // A second equipment rule follows Gilgamesh despite its earlier menu position.
+        let mut rules = award_rules();
+        let mut extra = rules.equipment[0].clone();
+        extra.title = title(Character::Zelos, 11);
+        rules.equipment.push(extra);
+        let notices = award(&rules, &mut party, &roster, &vec![actor; 4], &ledger, 0, 0);
         assert_eq!(
             notices
                 .iter()
@@ -645,7 +636,7 @@ mod tests {
                     _ => unreachable!(),
                 })
                 .collect::<Vec<_>>(),
-            [12, 13, 14, 15, 16]
+            [12, 13, 14, 11, 15, 16]
         );
 
         let (mut party, mut actor, ledger) = fixture(Character::Sheena);
@@ -912,9 +903,12 @@ mod tests {
         ledger.deaths[0] = 1;
         assert!(!awarded(&mut party, Some(&actor), &ledger, 15).contains(&21));
         ledger.deaths[0] = 0;
-        party.battles.deaths.insert(character(Character::Sheena), 1);
+        party
+            .battles
+            .record_actor_result(&character(Character::Sheena), 0, 1, 0);
         assert!(!awarded(&mut party, Some(&actor), &ledger, 15).contains(&21));
-        party.battles.deaths.remove(&character(Character::Sheena));
+        // A new run can retain lifetime deaths without losing title eligibility.
+        party.battles.death_this_run = false;
         assert!(awarded(&mut party, Some(&actor), &ledger, 15).contains(&21));
     }
 }
