@@ -221,9 +221,7 @@ impl Equipment {
                         cue = Some(ServiceCue::Navigate);
                     } else {
                         let before = party.members[old_member].equipment.clone();
-                        party
-                            .optimize_equipment(session, data, old_member, false)
-                            .map_err(anyhow::Error::msg)?;
+                        party.optimize_equipment(session, data, old_member, false)?;
                         cue = (party.members[old_member].equipment != before)
                             .then_some(ServiceCue::Navigate);
                     }
@@ -244,9 +242,7 @@ impl Equipment {
                     cue = Some(ServiceCue::Navigate);
                 } else if action == Some(MenuAction::Confirm) {
                     let before = party.members[old_member].equipment.clone();
-                    party
-                        .optimize_equipment(session, data, old_member, thrust)
-                        .map_err(anyhow::Error::msg)?;
+                    party.optimize_equipment(session, data, old_member, thrust)?;
                     cue = (party.members[old_member].equipment != before)
                         .then_some(ServiceCue::Navigate);
                 }
@@ -263,9 +259,7 @@ impl Equipment {
                         {
                             cue = Some(ServiceCue::Error);
                         } else {
-                            party
-                                .equip_slot(session, old_member, SLOTS[self.slot], None)
-                                .map_err(anyhow::Error::msg)?;
+                            party.equip_slot(session, old_member, SLOTS[self.slot], None)?;
                             self.reset_list();
                             cue = Some(ServiceCue::Navigate);
                         }
@@ -293,17 +287,15 @@ impl Equipment {
                     let items = equipment_items_for(party, session, data, old_member, self);
                     if action == Some(MenuAction::Confirm) {
                         if let Some(&id) = items.get(self.row) {
-                            party
-                                .equip_slot(
-                                    session,
-                                    old_member,
-                                    SLOTS[self.slot],
-                                    Some(
-                                        data.item_ui_key(id)
-                                            .context("selected equipment is unavailable")?,
-                                    ),
-                                )
-                                .map_err(anyhow::Error::msg)?;
+                            party.equip_slot(
+                                session,
+                                old_member,
+                                SLOTS[self.slot],
+                                Some(
+                                    data.item_ui_key(id)
+                                        .context("selected equipment is unavailable")?,
+                                ),
+                            )?;
                             self.focus = Focus::Slots;
                             self.reset_list();
                             cue = Some(ServiceCue::Confirm);
@@ -480,8 +472,8 @@ pub fn equipment_items_for(
         .collect();
     let name = |id: u16| data.item_ui_text(id).ok().map(|text| text.name.as_str());
     items.sort_by(|a_id, b_id| {
-        let a = &*data.item_ui(*a_id).expect("listed equipment");
-        let b = &*data.item_ui(*b_id).expect("listed equipment");
+        let a = data.item_ui(*a_id).expect("listed equipment");
+        let b = data.item_ui(*b_id).expect("listed equipment");
         if state.by_parameter {
             let stat = if state.slot == 0 { 0 } else { 2 };
             b.equipment_stats[stat].cmp(&a.equipment_stats[stat])

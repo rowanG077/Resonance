@@ -1,5 +1,6 @@
 //! Atomic inventory operations shared by item and equipment menus.
 use super::{ItemKey, Party, stats::recover};
+use anyhow::{Context, bail};
 use resonance_content::{
     menu_data::{ItemUse, MenuData},
     session::SessionData,
@@ -7,6 +8,17 @@ use resonance_content::{
 use symphonia_constants::EquipmentClass;
 use symphonia_constants::EquipmentSlot;
 use symphonia_constants::ServiceCue;
+
+#[derive(Debug)]
+pub struct EquipmentInventoryFull;
+
+impl std::fmt::Display for EquipmentInventoryFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("There is no room in the inventory for the equipped item.")
+    }
+}
+
+impl std::error::Error for EquipmentInventoryFull {}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EncounterModifier {
@@ -73,11 +85,11 @@ impl Party {
         menus: &MenuData,
         member: usize,
         thrust: bool,
-    ) -> Result<bool, String> {
+    ) -> anyhow::Result<bool> {
         if self
             .members
             .get(member)
-            .ok_or("unknown party member")?
+            .context("unknown party member")?
             .knocked_out()
         {
             return Ok(false);
@@ -130,18 +142,18 @@ impl Party {
         member: usize,
         slot: usize,
         id: Option<&ItemKey>,
-    ) -> Result<bool, String> {
-        let target = self.members.get(member).ok_or("unknown party member")?;
+    ) -> anyhow::Result<bool> {
+        let target = self.members.get(member).context("unknown party member")?;
         let old = target
             .equipment
             .get(slot)
-            .ok_or("unknown equipment slot")?
+            .context("unknown equipment slot")?
             .clone();
         if old.as_ref() == id {
             return Ok(false);
         }
         if let Some(id) = id {
-            let item = data.items.get(id).ok_or("unknown item")?;
+            let item = data.items.get(id).context("unknown item")?;
             if !item.fits_slot(&target.character, slot)
                 || self.items.get(id).copied().unwrap_or(0) == 0
             {
@@ -149,92 +161,34 @@ impl Party {
             }
         }
         if let Some(old) = &old {
-            let item = data.items.get(old).ok_or("unknown equipped item")?;
+            let item = data.items.get(old).context("unknown equipped item")?;
             if self.items.get(old).copied().unwrap_or(0) >= self.item_limit(item) {
-                return Err("There is no room in the inventory for the equipped item.".into());
+                bail!(EquipmentInventoryFull);
             }
         }
         let mut next = self.clone();
-        if let Some(id) = id {
-            if !next.change_item(data, id, -1)? {
-                return Err("equipped item is no longer in the inventory".into());
-            }
+        if let Some(id) = id
+            && !next.change_item(data, id, -1).map_err(anyhow::Error::msg)?
+        {
+            bail!("equipped item is no longer in the inventory");
         }
-        if let Some(old) = &old {
-            if !next.change_item(data, old, 1)? {
-                return Err("equipped item cannot be returned to the inventory".into());
-            }
+        if let Some(old) = &old
+            && !next.change_item(data, old, 1).map_err(anyhow::Error::msg)?
+        {
+            bail!("equipped item cannot be returned to the inventory");
         }
         let character = &mut next.members[member];
         character.equipment[slot] = id.cloned();
         if let Some(rules) = &character.rules {
             for item in character.equipment.iter().flatten() {
                 if !rules.items.contains_key(item) {
-                    return Err(format!(
-                        "equipment properties were not prepared for item {item}"
-                    ));
+                    bail!("equipment properties were not prepared for item {item}");
                 }
             }
         }
         character.clamp_vitals();
         *self = next;
         Ok(true)
-    }
-
-    /// Native script writes retain retail inventory order; menu swaps remain atomic.
-    pub(crate) fn equip_from_script(
-        &mut self,
-        data: &SessionData,
-        member: usize,
-        id: &ItemKey,
-    ) -> Result<(), String> {
-        let item = data.items.get(id).ok_or("unknown item")?;
-        let character = self.members.get(member).ok_or("unknown party member")?;
-        if self.items.get(id).copied().unwrap_or(0) == 0
-            || !item.allowed_characters.contains(&character.character)
-        {
-            return Ok(());
-        }
-        let Some(slot) = item
-            .equipment_kind
-            .map(|kind| character.preferred_equipment_slot(kind))
-        else {
-            return Ok(());
-        };
-        let old = character.equipment[slot].clone();
-        if item.equipment_kind == Some(EquipmentClass::Accessory) {
-            self.change_item(data, id, -1)?;
-            if let Some(old) = &old {
-                self.change_item(data, old, 1)?;
-            }
-        } else {
-            if old.is_some() {
-                self.change_item(data, id, 1)?;
-            }
-            self.change_item(data, id, -1)?;
-        }
-        self.members[member].equipment[slot] = Some(id.clone());
-        self.members[member].clamp_vitals();
-        Ok(())
-    }
-    pub(crate) fn unequip_from_script(
-        &mut self,
-        data: &SessionData,
-        member: usize,
-        slot: usize,
-    ) -> Result<(), String> {
-        let old = self
-            .members
-            .get(member)
-            .and_then(|m| m.equipment.get(slot))
-            .ok_or("unknown equipment slot")?
-            .clone();
-        if let Some(old) = &old {
-            self.change_item(data, old, 1)?;
-        }
-        self.members[member].equipment[slot] = None;
-        self.members[member].clamp_vitals();
-        Ok(())
     }
 
     pub fn can_use_group_item(&self, menus: &MenuData, id: &ItemKey) -> bool {

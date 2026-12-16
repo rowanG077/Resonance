@@ -497,6 +497,7 @@ impl Menu {
                         party
                             .equip_slot(&resources.session, target, slot, Some(&key))
                             .map(|changed| (changed || equipped).then_some(ServiceCue::Confirm))
+                            .map_err(|error| error.to_string())
                     } else {
                         party.use_item(&resources.session, &resources.data, &key, target)
                     };

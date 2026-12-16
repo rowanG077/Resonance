@@ -105,6 +105,14 @@ impl GrowthStat {
         Self::Evasion,
         Self::Accuracy,
     ];
+
+    fn herb_scale(self, percent: bool) -> f64 {
+        if percent || matches!(self, Self::MaxHp | Self::MaxTp) {
+            1.0
+        } else {
+            10.0
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
@@ -149,13 +157,16 @@ impl TryFrom<ItemUse> for Action {
                 stat,
                 amount,
                 percent,
-            } => Self::Herb {
-                stat: *GrowthStat::ALL
+            } => {
+                let stat = *GrowthStat::ALL
                     .get(stat)
-                    .context("unknown herb statistic")?,
-                amount: f64::from(amount) / if percent { 1.0 } else { 10.0 },
-                percent,
-            },
+                    .context("unknown herb statistic")?;
+                Self::Herb {
+                    stat,
+                    amount: f64::from(amount) / stat.herb_scale(percent),
+                    percent,
+                }
+            }
             ItemUse::EncounterRate { rate } => Self::EncounterRate {
                 aura: match rate {
                     1 => EncounterAura::Holy,
@@ -166,10 +177,9 @@ impl TryFrom<ItemUse> for Action {
         })
     }
 }
-impl TryFrom<Action> for ItemUse {
-    type Error = anyhow::Error;
-    fn try_from(action: Action) -> Result<Self> {
-        Ok(match action {
+impl From<Action> for ItemUse {
+    fn from(action: Action) -> Self {
+        match action {
             Action::Recover { hp, tp, party } => Self::Recover { hp, tp, party },
             Action::Revive => Self::Revive,
             Action::Cure => Self::Cure,
@@ -178,26 +188,17 @@ impl TryFrom<Action> for ItemUse {
                 stat,
                 amount,
                 percent,
-            } => {
-                let value = amount * if percent { 1.0 } else { 10.0 };
-                ensure!(
-                    value.is_finite()
-                        && (0.0..=f64::from(u16::MAX)).contains(&value)
-                        && (value - value.round()).abs() < 1e-8,
-                    "herb amounts require whole percentages or tenths of a stat point"
-                );
-                Self::Herb {
-                    stat: stat as usize,
-                    amount: value.round() as u16,
-                    percent,
-                }
-            }
+            } => Self::Herb {
+                stat: stat as usize,
+                amount: (amount * stat.herb_scale(percent)).round() as u16,
+                percent,
+            },
             Action::EncounterRate { aura } => Self::EncounterRate {
                 rate: match aura {
                     EncounterAura::Holy => 1,
                     EncounterAura::Dark => 2,
                 },
             },
-        })
+        }
     }
 }
