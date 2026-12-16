@@ -23,7 +23,7 @@ fn movement_bonuses_and_heavy_condition_scale_walk_run_and_animation() {
         crate::tests::assert_close(movement.run_limit(10., conditions), run, 0.0001);
         crate::tests::assert_close(movement.motion_rate(0.5, conditions), motion, 0.0001);
     }
-    movement.haste = crate::ActionRate::new(20, 10).unwrap();
+    movement.haste = crate::ActionRate::new(20, 10);
     crate::tests::assert_close(
         movement.walk_speed(5., 1.25, ConditionSet::EMPTY),
         8.25,

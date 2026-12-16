@@ -1,5 +1,4 @@
 //! An encounter-local action clock. Status lifetime follows ordinary combat updates.
-use anyhow::{Result, ensure};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ActionRate {
@@ -9,13 +8,12 @@ pub struct ActionRate {
 }
 
 impl ActionRate {
-    pub fn new(percent: u8, updates: u16) -> Result<Self> {
-        ensure!(percent <= 100 && updates > 0, "invalid action rate");
-        Ok(Self {
+    pub fn new(percent: u8, updates: u16) -> Self {
+        Self {
             percent,
             remaining: updates,
             fraction: 0,
-        })
+        }
     }
 
     pub fn remaining(self) -> u16 {
@@ -30,15 +28,17 @@ impl ActionRate {
         }
     }
 
-    pub(crate) fn advance(&mut self) -> bool {
+    pub(crate) const MAX_EXTRA: usize = (u8::MAX as usize).div_ceil(100);
+
+    pub(crate) fn advance(&mut self) -> usize {
         if self.remaining == 0 {
-            return false;
+            return 0;
         }
         self.remaining -= 1;
         self.fraction += u16::from(self.percent);
-        let extra = self.fraction >= 100;
+        let extra = self.fraction / 100;
         self.fraction %= 100;
-        extra
+        usize::from(extra)
     }
 }
 

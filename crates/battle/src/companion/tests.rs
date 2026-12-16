@@ -17,7 +17,7 @@ fn selector<'a, 'r>(
     policy: Option<ResolvedPolicy>,
 ) -> selection::Selection<'a, 'r> {
     selection::Selection {
-        battle: &battle,
+        battle,
         owner,
         policy: policy.unwrap_or_else(|| battle.companion_policy(owner).unwrap()),
         random,
@@ -382,21 +382,28 @@ fn idle_charge_accumulates_once_per_visit_including_action_admission() -> Result
 
 #[test]
 fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result<()> {
-    use crate::Character::{Colette, Sheena};
+    use crate::Character::{Colette, Raine, Sheena};
     use crate::Element::{Fire, Water};
+    use crate::SpellBenefit::{Buff, Haste};
     use crate::conditions::Buff::{HolySong, Quartz};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
-    for (buff, party_level, known_water, should_cast) in [
-        (Quartz(Water), 20, false, false),
-        (Quartz(Water), 20, true, true),
-        (HolySong, 20, false, true),
-        (HolySong, 21, false, false),
+    let haste = Haste {
+        percent: 20,
+        updates: 1800,
+    };
+    for (benefit, party_level, known_water, hasted, should_cast) in [
+        (Buff(Quartz(Water)), 20, false, false, false),
+        (Buff(Quartz(Water)), 20, true, false, true),
+        (Buff(HolySong), 20, false, false, true),
+        (Buff(HolySong), 21, false, false, false),
+        (haste, 20, false, false, true),
+        (haste, 20, false, true, false),
     ] {
-        let (caster, scope, targets, cost) = if buff == HolySong {
-            (Colette, Group, crate::RecoveryTargets::LivingAllies, 35)
-        } else {
-            (Sheena, Single, crate::RecoveryTargets::Target, 14)
+        let (caster, scope, targets, cost) = match benefit {
+            Buff(HolySong) => (Colette, Group, crate::RecoveryTargets::LivingAllies, 35),
+            Haste { .. } => (Raine, Single, crate::RecoveryTargets::Target, 14),
+            _ => (Sheena, Single, crate::RecoveryTargets::Target, 14),
         };
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
             spell: true,
@@ -412,13 +419,13 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         policy.limits[3].tp_reserve_percent = 75;
         policy.limits[3].buff_max_level_advantage = 0;
         let spell = setup.techniques[0].action;
-        prepared.resources.actions.entries[spell.0] = Arc::new(recovery_cast(
-            crate::SpellBenefit::Buff(buff),
-            targets,
-            cost,
-        ));
+        prepared.resources.actions.entries[spell.0] =
+            Arc::new(recovery_cast(benefit, targets, cost));
         for actor in &mut prepared.actors {
             actor.equipment.stats.level = if actor.side == Side::Party {
+                if hasted {
+                    actor.haste = crate::ActionRate::new(20, 1800);
+                }
                 party_level
             } else {
                 20
@@ -444,10 +451,10 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
             .context("companion never started its opening action")?;
         assert_eq!(battle.target(owner), Some(ActorId(3)));
         if should_cast {
-            assert_eq!(action.action, spell, "{caster:?} {buff:?}");
+            assert_eq!(action.action, spell, "{caster:?} {benefit:?}");
             assert_eq!(battle.actors[action.target.index()].side, Side::Party);
         } else {
-            assert!(action.normal.is_some(), "{caster:?} {buff:?}");
+            assert!(action.normal.is_some(), "{caster:?} {benefit:?}");
             assert_eq!(action.target, ActorId(3));
         }
     }
@@ -661,7 +668,7 @@ fn grounded_normal_opening_preserves_rising_until_an_approach_reselects_it() -> 
         battle.request_approach(
             crate::ActionRequest {
                 actor: owner,
-                target: target,
+                target,
                 action: selected.action,
             },
             target,

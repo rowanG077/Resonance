@@ -426,7 +426,7 @@ fn casting_advances_through_local_hit_stop_but_menu_holds_the_cast() {
     let mut hasted = prepared_cast(Control::Auto, 1000, CASTER_TP)
         .finish()
         .unwrap();
-    hasted.actors[0].haste = crate::ActionRate::new(20, 1800).unwrap();
+    hasted.actors[0].haste = crate::ActionRate::new(20, 1800);
     ordinary.step(request()).unwrap();
     hasted.step(request()).unwrap();
     for _ in 0..20 {
@@ -1145,7 +1145,7 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
         assert!(!paid.cues.contains(&announcement));
         assert_eq!(caster_motion(&battle).clip, 1);
         assert_eq!(caster_motion(&battle).frame, 0.);
-        battle.actors[0].haste = crate::ActionRate::new(100, 1800)?;
+        battle.actors[0].haste = crate::ActionRate::new(100, 1800);
         let held = battle.step(BattleInput {
             paused: true,
             ..Default::default()

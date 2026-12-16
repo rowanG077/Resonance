@@ -50,6 +50,25 @@ fn terminal_checkpoint(retry: bool, recovery: u16) -> Result<(Battle, crate::Act
 }
 
 #[test]
+fn autonomous_first_checkpoint_can_follow_admission_in_the_same_update() -> Result<()> {
+    for percent in [0, 100] {
+        let (mut battle, id) = terminal_checkpoint(true, 0)?;
+        let action = battle.prepared.actor_setup[2].techniques[0].action;
+        battle.actors[2].movement.turning_disabled = true;
+        battle.actors[2].haste = crate::ActionRate::new(percent, 1);
+        battle.refresh_strategy(&rows(&battle, [1, 1, 6]))?;
+        if percent == 0 {
+            battle.step(crate::BattleInput::default())?;
+            assert_eq!(battle.action_age(id), Some(1));
+        }
+        battle.step(crate::BattleInput::default())?;
+        let (_, active) = battle.runtime[2].task().action().unwrap();
+        assert_eq!(active.action, action);
+    }
+    Ok(())
+}
+
+#[test]
 fn autonomous_end_checkpoints_remain_eligible_before_recovery() -> Result<()> {
     for retry in [false, true] {
         for recovery in [0, 3] {

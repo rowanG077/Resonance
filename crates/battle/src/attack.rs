@@ -2097,10 +2097,14 @@ mod tests {
             ),
             (0, AttackEvent::Braking(0.)),
         ])?;
+        let mut hasted = battle.clone();
         battle.step(movement_request())?;
         assert_eq!(battle.actors[0].position[0], 0.);
         battle.step(BattleInput::default())?;
         assert_eq!(battle.actors[0].position[0], 5.);
+        hasted.actors[0].haste = crate::ActionRate::new(100, 1);
+        hasted.step(movement_request())?;
+        assert_eq!(hasted.actors[0].position, battle.actors[0].position);
         Ok(())
     }
 

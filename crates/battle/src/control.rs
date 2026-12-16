@@ -1204,7 +1204,7 @@ impl Battle {
         if self.escape_ending_phase()
             || owner.control == Control::Enemy
             || owner.control_ex_state.counter_active && !owner.equipment.combo_traits.counter_combo
-            || sequence.started_at == self.update
+            || sequence.at_admission(self.update)
         {
             return None;
         }
