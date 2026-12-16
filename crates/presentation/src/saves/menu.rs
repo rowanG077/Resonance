@@ -229,6 +229,25 @@ fn party_vitals(
         .collect()
 }
 
+fn preview(
+    header: Header,
+    checkpoint: &SceneCheckpoint,
+    data: &resonance_content::session::SessionData,
+) -> Result<Slot> {
+    let state = checkpoint.validate(data)?;
+    let party = state.party.context("saved party is missing")?;
+    ensure!(
+        header.location.chars().all(|c| !c.is_control()),
+        "invalid slot location label"
+    );
+    Ok(Slot::Saved {
+        location: header.location,
+        played_ticks: header.played_ticks,
+        vitals: party_vitals(&party)?,
+        party: Box::new(party),
+    })
+}
+
 fn read_slots(
     store: &Store,
     resident: &loading::Resident,
@@ -248,28 +267,12 @@ fn read_slots(
             if existing.binary_search(&id).is_err() {
                 return Ok(Slot::Empty);
             }
-            let result = store
-                .read(&id)
-                .and_then(|bytes| {
-                    Ok(resonance_persistence::decode::<SceneCheckpoint>(&bytes)?.into_parts())
-                })
-                .and_then(|(header, checkpoint)| {
-                    let state = checkpoint.validate(&data)?;
-                    let party = state.party.context("saved party is missing")?;
-                    ensure!(
-                        header.location.chars().all(|c| !c.is_control()),
-                        "invalid slot location label"
-                    );
-                    let vitals = party_vitals(&party)?;
-                    Ok((header, party, vitals))
-                });
+            let result = store.read(&id).and_then(|bytes| {
+                let save = resonance_persistence::decode::<SceneCheckpoint>(&bytes)?;
+                preview(save.header, &save.state, &data)
+            });
             Ok(match result {
-                Ok((header, party, vitals)) => Slot::Saved {
-                    location: header.location,
-                    played_ticks: header.played_ticks,
-                    party: Box::new(party),
-                    vitals,
-                },
+                Ok(slot) => slot,
                 Err(error) => {
                     warn!("Cannot read save slot {}: {error:#}", id.as_str());
                     Slot::Invalid(
@@ -303,6 +306,10 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "archive.rs"]
+mod archive;
 
 #[cfg(test)]
 #[path = "keyed_worker.rs"]

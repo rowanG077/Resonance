@@ -30,6 +30,13 @@ pub fn write(root: &Path, path: &str, value: &impl serde::Serialize) -> Result<(
 pub fn library_with(
     extra: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<(tempfile::TempDir, Library)> {
+    library_with_roster(character, extra)
+}
+
+pub fn library_with_roster(
+    character: fn(u8) -> resonance_content::characters::Key,
+    extra: impl FnOnce(&Path) -> Result<()>,
+) -> Result<(tempfile::TempDir, Library)> {
     let root = tempfile::tempdir()?;
     let path = root.path();
     write(
