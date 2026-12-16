@@ -684,28 +684,31 @@ fn begin_audio(world: &mut World, scene: &Scene) -> Result<()> {
 }
 
 pub(super) fn retry_audio(world: &mut World) {
+    handoff_audio(world, None);
+}
+
+fn handoff_audio(world: &mut World, resume_field: Option<bool>) {
     use super::field_audio::{Control, recover_handoff};
     let Some(mut playback) = world.remove_resource::<super::battle_audio::Playback>() else {
         return;
     };
-    let mut result = world
-        .get_resource_mut::<Control>()
-        .map_or(Ok(true), |mut control| playback.retry(&mut control));
-    if matches!(result, Ok(false))
-        && playback.returning()
-        && world.resource_mut::<Control>().queue_stalled()
-    {
-        result = recover_handoff(world, anyhow::anyhow!("battle audio return stalled"));
+    let Some(mut control) = world.get_resource_mut::<Control>() else {
+        return;
+    };
+    let result = match resume_field {
+        Some(resume) => playback.finish(&mut control, resume),
+        None => playback.retry(&mut control),
+    };
+    // A timed-out or retired mixer can be replaced once the field owns audio again.
+    let result = match result {
+        Err(error) if playback.returning() => recover_handoff(world, error),
+        result => result,
+    };
+    if !matches!(result, Ok(true)) {
+        world.insert_resource(playback);
     }
-    match result {
-        Ok(true) => {}
-        Ok(false) => {
-            world.insert_resource(playback);
-        }
-        Err(error) => {
-            world.insert_resource(playback);
-            crate::diagnostics::fatal(world, "Battle audio handoff failed", error);
-        }
+    if let Err(error) = result {
+        crate::diagnostics::fatal(world, "Battle audio handoff failed", error);
     }
 }
 
@@ -1226,10 +1229,10 @@ fn restore_reader(world: &mut World) {
 }
 
 fn retire(world: &mut World, owner: Owner, resume: bool) {
-    if matches!(&owner.phase, Phase::Scene(scene) if scene.state == SceneState::Active) {
-        if let Some(to) = super::transition_metrics::Place::current(world) {
-            super::transition_metrics::begin(world, super::transition_metrics::Place::Battle, to);
-        }
+    if matches!(&owner.phase, Phase::Scene(scene) if scene.state == SceneState::Active)
+        && let Some(to) = super::transition_metrics::Place::current(world)
+    {
+        super::transition_metrics::begin(world, super::transition_metrics::Place::Battle, to);
     }
     dispose(world, owner, Some(resume));
     restore_reader(world);
@@ -1256,20 +1259,8 @@ fn dispose(world: &mut World, mut owner: Owner, audio_return: Option<bool>) {
         phase = "dispose"
     )
     .entered();
-    if let Some(resume) = audio_return
-        && let Some(mut playback) = world.remove_resource::<super::battle_audio::Playback>()
-    {
-        let result = world
-            .get_resource_mut::<super::field_audio::Control>()
-            .map_or(Ok(true), |mut control| {
-                playback.finish(&mut control, resume)
-            });
-        if !matches!(result, Ok(true)) {
-            world.insert_resource(playback);
-        }
-        if let Err(error) = result {
-            crate::diagnostics::fatal(world, "Battle audio return failed", error);
-        }
+    if audio_return.is_some() {
+        handoff_audio(world, audio_return);
     }
     if let Phase::Scene(scene) = owner.phase {
         let Scene {
@@ -1370,7 +1361,7 @@ fn advance(
     .entered();
     let result = (|| -> Result<()> {
         let mut playback = playback.context("active battle lost its audio owner")?;
-        let input = controls.sample(&scene.settings);
+        let input = controls.sample();
         if let Some(mut scenario) = scenario {
             scenario.acknowledge_input();
         }
@@ -2040,6 +2031,21 @@ mod fatal_tests;
 mod named_tests;
 
 #[cfg(test)]
+fn native_technique(
+    files: &resonance_content::prepared::Files,
+    technique: symphonia_constants::TechniqueId,
+) -> Result<TechniqueId> {
+    use resonance_content::arte::document::Entry;
+    let key = files
+        .library()
+        .context("battle namespace absent")?
+        .native_key::<Entry>(technique.into())?;
+    Ok(TechniqueId(u16::try_from(
+        files.catalogue::<Entry>()?.resolve(&key)?,
+    )?))
+}
+
+#[cfg(test)]
 fn owned_key<T: resonance_content::resources::Resource>(
     library: &resonance_content::library::Library,
     path: &str,
@@ -2055,6 +2061,21 @@ fn owned_key<T: resonance_content::resources::Resource>(
         .context("fixture owner has no native bindings")?
         .target(original)
         .cloned()
+}
+
+#[cfg(test)]
+pub(crate) fn entry_status(world: &World) -> (bool, bool) {
+    (
+        world
+            .get_resource::<Owner>()
+            .is_some_and(|owner| owner.presenting()),
+        world.contains_resource::<transition::State>(),
+    )
+}
+
+#[cfg(all(test, feature = "preparation-trace"))]
+pub(crate) fn skip_shatter_duration_for_benchmark(app: &mut App) {
+    app.insert_resource(transition::SkipMinimumDuration);
 }
 
 #[cfg(test)]
@@ -2097,7 +2118,7 @@ pub(crate) mod tests {
             .remove(&library.native_key::<resonance_content::arte::document::Entry>(201)?);
         party.validate(&data)?;
         let (assets, prepared, audio) = {
-            let mut snapshot = (&files)
+            let mut snapshot = files
                 .library()
                 .context("named library is required")?
                 .snapshot();
@@ -2116,7 +2137,7 @@ pub(crate) mod tests {
                     13,
                     resonance_events::battle::DefeatPolicy::GameOver,
                 )?,
-                (&files).diagnostics().clone(),
+                files.diagnostics().clone(),
                 &(|| false),
             )?;
             let (mut assets, prepared, selected) = inputs.prepare_named(
@@ -2201,17 +2222,7 @@ pub(crate) mod tests {
             &assets.files,
             &prepared.feedback,
         );
-        let acquired = assets
-            .files
-            .library()
-            .context("battle namespace absent")?
-            .native_key::<resonance_content::arte::document::Entry>(201)?;
-        let technique = TechniqueId(u16::try_from(
-            assets
-                .files
-                .catalogue::<resonance_content::arte::document::Entry>()?
-                .resolve(&acquired)?,
-        )?);
+        let technique = native_technique(&assets.files, symphonia_constants::TechniqueId::Mirage)?;
         let owner = prepared.results.actors[0].0;
         let mut battle = prepared.core;
         assert_eq!(battle.technique_is_current(owner, technique), Some(false));
@@ -2420,19 +2431,4 @@ pub(crate) mod tests {
         );
         Ok(())
     }
-}
-
-#[cfg(test)]
-pub(crate) fn entry_status(world: &World) -> (bool, bool) {
-    (
-        world
-            .get_resource::<Owner>()
-            .is_some_and(|owner| owner.presenting()),
-        world.contains_resource::<transition::State>(),
-    )
-}
-
-#[cfg(all(test, feature = "preparation-trace"))]
-pub(crate) fn skip_shatter_duration_for_benchmark(app: &mut App) {
-    app.insert_resource(transition::SkipMinimumDuration);
 }

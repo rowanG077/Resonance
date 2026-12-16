@@ -29,6 +29,11 @@ impl Playback {
     }
 
     #[cfg(test)]
+    pub(crate) fn assets(&self) -> Arc<Assets> {
+        self.control.assets.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn enter(&mut self, assets: Arc<Assets>, field: &mut FieldSession) -> Result<()> {
         self.control.leave_field()?;
         self.control.enter_field(assets)?;

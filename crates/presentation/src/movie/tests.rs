@@ -450,8 +450,24 @@ fn script_movie_fixture() -> (App, resonance_events::Operation) {
                 .unwrap();
             thread::sleep(Duration::from_millis(1));
         }
-        app.world_mut().run_system_once(new_game::advance).unwrap();
-        if app.world().resource::<Playback>().active {
+        if app
+            .world()
+            .resource::<new_game::Session>()
+            .field()
+            .events
+            .world
+            .blocked_by_movie()
+        {
+            let start = Instant::now();
+            while !app.world().resource::<Playback>().active {
+                app.world_mut().run_system_once(new_game::advance).unwrap();
+                assert!(app.should_exit().is_none(), "movie preparation failed");
+                assert!(
+                    start.elapsed() < Duration::from_secs(30),
+                    "movie preparation stalled"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
             break;
         }
     }

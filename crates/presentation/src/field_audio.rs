@@ -601,37 +601,59 @@ pub(crate) fn observe_source<T: std::any::Any + Send + Sync>(
     Arc::downgrade(&source)
 }
 impl Assets {
+    fn music_source(&self, key: music_resource::Key) -> Result<MusicSource> {
+        let recording = self
+            .named_recordings
+            .get(&key)
+            .with_context(|| format!("music {key} is not prepared"))?;
+        Ok(MusicSource {
+            recording: recording.clone(),
+            reverb: self.named_reverbs[&key],
+            key,
+        })
+    }
+
     /// Inspect the exact queued commands without consuming or reordering them.
     pub(super) fn missing_commands(&self, commands: &[AudioCommand]) -> Vec<AudioResource> {
+        let missing_music = |key: &music_resource::Key| {
+            (!self.named_recordings.contains_key(key)).then(|| AudioResource::Music(key.clone()))
+        };
+        let missing_sound = |key: &sound::Key, role| {
+            let ready = self.named_sounds.get(key).is_some_and(|source| match role {
+                sound::Role::Effect => source.effect().is_some(),
+                sound::Role::RecordedVoice => source.clip().is_some(),
+                sound::Role::ActionVoice => true,
+            });
+            (!ready).then(|| AudioResource::Sound(key.clone(), Some(role)))
+        };
         commands
             .iter()
             .filter_map(|command| match command {
-                AudioCommand::Named(NamedAudioCommand::Music { music, .. })
-                    if !self.named_recordings.contains_key(music) =>
-                {
-                    Some(AudioResource::Music(music.clone()))
+                // A binding may now select a different owner than the field preloaded.
+                AudioCommand::Music(MusicCommand::Play(id) | MusicCommand::PlayJingle(id)) => {
+                    let id = i16::try_from(*id).ok()?;
+                    missing_music(self.bindings.music.find(id as u32)?)
                 }
-                AudioCommand::Named(NamedAudioCommand::Sound { sound, .. })
-                    if !matches!(self.named_sounds.get(sound), Some(PreparedSound::Score(_))) =>
-                {
-                    Some(AudioResource::Sound(
-                        sound.clone(),
-                        Some(sound::Role::Effect),
-                    ))
+                AudioCommand::Sound { id, .. } | AudioCommand::RepeatSound { id, .. } => {
+                    missing_sound(self.bindings.sounds.find(*id as u32)?, sound::Role::Effect)
+                }
+                AudioCommand::Voice { resource, .. } => missing_sound(
+                    self.bindings.voices.find(*resource)?,
+                    sound::Role::RecordedVoice,
+                ),
+                AudioCommand::Named(NamedAudioCommand::Music { music, .. }) => missing_music(music),
+                AudioCommand::Named(NamedAudioCommand::Sound { sound, .. }) => {
+                    missing_sound(sound, sound::Role::Effect)
                 }
                 AudioCommand::Named(NamedAudioCommand::Voice {
                     sound, sample_rate, ..
-                }) if self
-                    .named_sounds
-                    .get(sound)
-                    .is_none_or(|source| sample_rate.is_some() && source.clip().is_none()) =>
-                {
+                }) => {
                     let role = if sample_rate.is_some() {
                         sound::Role::RecordedVoice
                     } else {
                         sound::Role::ActionVoice
                     };
-                    Some(AudioResource::Sound(sound.clone(), Some(role)))
+                    missing_sound(sound, role)
                 }
                 _ => None,
             })
@@ -675,24 +697,34 @@ impl Assets {
             )
             .collect()
     }
-    pub fn voice_key_durations(&self) -> Arc<BTreeMap<resonance_content::sound::Key, u32>> {
-        Arc::new(
+    /// Entry scripts can start a voice before the initial bank is installed.
+    /// Leave unprepared lines pending and preserve clocks already in progress.
+    pub(super) fn install_voice_clocks(&self, world: &mut resonance_events::GameWorld) {
+        use symphonia_script::authored::ScriptValue;
+        world.voice_key_durations = Arc::new(
             self.named_sounds
                 .iter()
                 .filter_map(|(key, source)| Some((key.clone(), source.clip()?.duration_ticks())))
                 .collect(),
-        )
-    }
-    pub fn voice_durations(&self) -> Arc<BTreeMap<u32, u32>> {
-        Arc::new(
+        );
+        world.voice_durations = Arc::new(
             self.bindings
                 .voices
                 .iter()
-                .filter_map(|(id, key)| {
-                    Some((id, self.named_sounds.get(key)?.clip()?.duration_ticks()))
-                })
+                .filter_map(|(id, key)| Some((id, *world.voice_key_durations.get(key)?)))
                 .collect(),
-        )
+        );
+        if let Some(voice) = &mut world.voice
+            && voice.end_tick.is_none()
+        {
+            let duration = match &voice.resource {
+                ScriptValue::Scalar(id) => world.voice_durations.get(&(*id as u32)),
+                ScriptValue::Asset(reference) => sound::Key::new(reference.key.clone())
+                    .ok()
+                    .and_then(|key| world.voice_key_durations.get(&key)),
+            };
+            voice.end_tick = duration.map(|ticks| world.tick.saturating_add(*ticks));
+        }
     }
     fn for_native_field(
         library: &resonance_content::library::Library,
@@ -779,7 +811,7 @@ fn voice_completion(command: &AudioCommand) -> Option<Arc<AtomicBool>> {
 enum Message {
     Battle(u64, battle::Command),
     LeaveField,
-    EnterField(Arc<Assets>),
+    FieldBank { assets: Arc<Assets>, entering: bool },
     Script(AudioCommand),
     Movie(bool),
     Stereo(bool),
@@ -803,18 +835,9 @@ impl Control {
         if matches!(
             error.downcast_ref::<mpsc::TrySendError<Message>>(),
             Some(mpsc::TrySendError::Full(_))
-        ) {
-            let frame = self.rendered_frames();
-            let (previous, since) = self
-                .stalled
-                .get_or_insert_with(|| (frame, std::time::Instant::now()));
-            if *previous != frame {
-                *previous = frame;
-                *since = std::time::Instant::now();
-            }
-            if since.elapsed() < QUEUE_STALL {
-                return Ok(false);
-            }
+        ) && !self.queue_stalled()
+        {
+            return Ok(false);
         }
         Err(error.context("audio handoff"))
     }
@@ -827,7 +850,7 @@ impl Control {
             .context("field audio queue is full or stopped")
     }
     // A running decoder drains its queue before advancing the frame count.
-    pub(super) fn queue_stalled(&mut self) -> bool {
+    fn queue_stalled(&mut self) -> bool {
         let frame = self.rendered_frames();
         let (previous, since) = self
             .stalled
@@ -847,7 +870,11 @@ impl Control {
     }
     fn enter_field(&mut self, assets: impl Into<Arc<Assets>>) -> Result<()> {
         let assets = assets.into();
-        self.enqueue(Message::EnterField(assets.clone()))?;
+        // Skits and lazy audio loads replace the bank within the current scene.
+        self.enqueue(Message::FieldBank {
+            assets: assets.clone(),
+            entering: !self.in_field,
+        })?;
         self.assets = assets;
         self.in_field = true;
         Ok(())
@@ -986,6 +1013,13 @@ struct Music {
     fade: Fade,
 }
 
+#[derive(Clone)]
+struct MusicSource {
+    key: music_resource::Key,
+    recording: Arc<crate::audio::Recording>,
+    reverb: Option<[f32; 5]>,
+}
+
 enum VoiceSource {
     Recorded(Arc<Clip>),
     Synthesized(ScorePlayer),
@@ -1031,8 +1065,8 @@ pub(super) struct Frames {
     consumed_settings: Arc<Mutex<Option<ConsumedSettings>>>,
     previous_settings: Option<ConsumedSettings>,
     music: Option<Music>,
-    /// Room score retained while the native inn jingle (97) plays.
-    background_music: Option<music_resource::Key>,
+    /// Resume may follow a field change or jingle in a bank without this track.
+    background_music: Option<MusicSource>,
     sounds: Vec<ScorePlayer>,
     /// Keep the cue for battle return even after its playback ends.
     sound_bindings: SoundBindings,
@@ -1121,7 +1155,8 @@ impl Frames {
                 let selected = match command {
                     MusicCommand::Play(id) | MusicCommand::PlayJingle(id) => {
                         let id = i16::try_from(id)?;
-                        Some(self.assets.bindings.music.target(id as u32)?.clone())
+                        let key = self.assets.bindings.music.target(id as u32)?;
+                        Some(self.assets.music_source(key.clone())?)
                     }
                     MusicCommand::Resume => self.background_music.clone(),
                     MusicCommand::Stop | MusicCommand::Suspend => None,
@@ -1254,7 +1289,10 @@ impl Frames {
                 self.start_voice(voice, completion, lease)?;
             }
             NamedAudioCommand::Music { music, mode } => {
-                self.play_music(Some(music), mode == MusicMode::Background)?;
+                self.play_music(
+                    Some(self.assets.music_source(music)?),
+                    mode == MusicMode::Background,
+                )?;
             }
         }
         Ok(())
@@ -1318,41 +1356,27 @@ impl Frames {
         self.sounds.push(player);
         Ok(())
     }
-    fn play_music(
-        &mut self,
-        selected: Option<music_resource::Key>,
-        background: bool,
-    ) -> Result<()> {
-        let source = selected
-            .as_ref()
-            .map(|key| {
-                self.assets
-                    .named_recordings
-                    .get(key)
-                    .with_context(|| format!("music {key} is not prepared"))
-            })
-            .transpose()?;
-        if self.music.as_ref().map(|music| &music.key) == selected.as_ref() {
-            if background {
-                self.background_music = selected;
-            }
-            return Ok(());
-        }
-        let prepared = source
-            .map(|recording| MusicPlayer::recording(recording))
-            .transpose()?;
-        if let Some(key) = &selected
-            && let Some(parameters) = self.assets.named_reverbs[key]
+    fn play_music(&mut self, selected: Option<MusicSource>, background: bool) -> Result<()> {
+        if self.music.as_ref().map(|music| &music.key)
+            != selected.as_ref().map(|source| &source.key)
         {
-            self.studio.set_music_reverb(parameters)?;
+            self.music = if let Some(source) = &selected {
+                let player = MusicPlayer::recording(&source.recording)?;
+                if let Some(parameters) = source.reverb {
+                    self.studio.set_music_reverb(parameters)?;
+                }
+                Some(Music {
+                    key: source.key.clone(),
+                    player,
+                    fade: Fade::new(0., 1., 100)?,
+                })
+            } else {
+                None
+            };
         }
-        let fade = Fade::new(0., 1., 100)?;
         if background {
-            self.background_music = selected.clone();
+            self.background_music = selected;
         }
-        self.music = selected
-            .zip(prepared)
-            .map(|(key, player)| Music { key, player, fade });
         Ok(())
     }
     fn replace_sound_slot(&mut self, slot: u16, cue: Option<BoundSound>) {
@@ -1385,14 +1409,16 @@ impl Frames {
                     self.sounds.clear();
                     self.stop_voice()?;
                 }
-                Ok(Message::EnterField(assets)) => {
+                Ok(Message::FieldBank { assets, entering }) => {
                     self.initialize_studio(&assets)?;
-                    self.sound_bindings.fill(None);
                     self.assets = assets;
                     // Music continues across fields, but scripted fades belong
                     // to the scene that requested them.
-                    if let Some(music) = &mut self.music {
-                        music.fade = Fade::new(1., 1., 0)?;
+                    if entering {
+                        self.sound_bindings.fill(None);
+                        if let Some(music) = &mut self.music {
+                            music.fade = Fade::new(1., 1., 0)?;
+                        }
                     }
                 }
                 Ok(Message::Script(command)) => {
@@ -2291,13 +2317,12 @@ mod tests {
                 let mut world = World::new();
                 world.insert_resource(crate::loading::Resident::default());
                 world.init_resource::<bevy::asset::Assets<FieldSource>>();
+                session.select_audio(assets.clone());
                 if recovered {
-                    let (source, control) = assets.clone().session();
+                    let (source, control) = assets.session();
                     drop(source.decoder());
                     world.insert_resource(control);
                     session.audio = None;
-                } else {
-                    session.audio = Some(assets);
                 }
                 session.events_mut().world.audio_commands = vec![
                     AudioCommand::Sound {
@@ -2309,19 +2334,6 @@ mod tests {
                     AudioCommand::voice(7),
                 ];
                 world.insert_resource(session);
-                if recovered {
-                    assert!(prepare_handoff(&mut world).is_err());
-                    assert!(
-                        world
-                            .resource::<crate::new_game::Session>()
-                            .events()
-                            .world
-                            .audio_commands
-                            .len()
-                            == 2
-                    );
-                    continue;
-                }
                 assert!(prepare_handoff(&mut world)?);
                 let handle = world
                     .query::<&AudioPlayer<FieldSource>>()
@@ -2374,6 +2386,7 @@ mod tests {
                 .preferences;
             settings.stereo = false;
             settings.event_voiceover = false;
+            session.select_audio(control.assets.clone());
             session.audio = None;
             let completion = Arc::new(AtomicBool::new(false));
             session.events_mut().world.audio_commands = vec![AudioCommand::Voice {
@@ -2386,7 +2399,10 @@ mod tests {
             world.insert_resource(control);
             world.init_resource::<Trace>();
             let result = prepare_handoff(&mut world);
-            assert!(!result?);
+            assert_eq!(result.is_err(), paranoid);
+            if !paranoid {
+                assert!(!result?);
+            }
             assert_eq!(
                 world
                     .resource::<crate::new_game::Session>()
@@ -2399,11 +2415,12 @@ mod tests {
             assert!(!completion.load(Ordering::Acquire));
             assert!(world.resource::<Trace>().0.is_empty());
             if stalled {
-                // A mixer which never drains fails without changing the scene owner.
+                // Retire a mixer that never drains while preserving its pending command.
                 world.resource_mut::<Control>().stalled.as_mut().unwrap().1 =
                     std::time::Instant::now() - QUEUE_STALL;
-                assert!(prepare_handoff(&mut world).is_err());
-                assert!(world.contains_resource::<Control>());
+                assert!(!prepare_handoff(&mut world)?);
+                assert!(!world.contains_resource::<Control>());
+                assert!(world.resource::<crate::new_game::Session>().audio.is_some());
                 assert_eq!(
                     world
                         .resource::<crate::new_game::Session>()
@@ -2435,6 +2452,7 @@ mod tests {
             let (source, control) = Arc::new(assets).session();
             let mut frames = source.decoder();
             let mut session = handoff_session()?;
+            session.select_audio(control.assets.clone());
             session.audio = None;
             session.events_mut().world.audio_commands =
                 vec![AudioCommand::StopVoice; command_count];
@@ -2474,16 +2492,16 @@ mod tests {
                     std::time::Instant::now() - QUEUE_STALL;
             }
 
-            assert!(leave_field(&mut world).is_err());
-            assert!(world.contains_resource::<Control>());
-            assert!(world.resource::<crate::new_game::Session>().audio.is_none());
+            assert_eq!(leave_field(&mut world)?, command_count == 0);
+            assert!(!world.contains_resource::<Control>());
+            assert!(world.resource::<crate::new_game::Session>().audio.is_some());
         }
         Ok(())
     }
 
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; no window or audio device"]
-    fn scene_bank_handoff_defers_queue_pressure_and_preserves_decoder_failure() -> Result<()> {
+    fn scene_bank_handoff_defers_queue_pressure_and_recovers_decoder_failure() -> Result<()> {
         for paranoid in [false, true] {
             let mut assets = synthetic_assets();
             assets.diagnostics = Diagnostics::new(paranoid);
@@ -2491,14 +2509,17 @@ mod tests {
             let (source, control) = Arc::new(assets).session();
             while control.enqueue(Message::Stereo(true)).is_ok() {}
             let mut session = handoff_session()?;
-            session.audio = Some(destination.clone());
+            session.select_audio(destination.clone());
             let mut world = World::new();
             world.insert_resource(crate::loading::Resident::default());
             world.init_resource::<bevy::asset::Assets<FieldSource>>();
             world.insert_resource(session);
             world.insert_resource(control);
             let result = prepare_scene(&mut world);
-            assert!(!result?);
+            assert_eq!(result.is_err(), paranoid);
+            if !paranoid {
+                assert!(!result?);
+            }
             assert!(Arc::ptr_eq(
                 world
                     .resource::<crate::new_game::Session>()
@@ -2518,11 +2539,20 @@ mod tests {
             ));
 
             drop(frames);
-            world.resource_mut::<crate::new_game::Session>().audio = Some(destination.clone());
-            assert!(prepare_scene(&mut world).is_err());
+            world
+                .resource_mut::<crate::new_game::Session>()
+                .select_audio(destination.clone());
+            let result = prepare_scene(&mut world);
+            assert_eq!(result.is_err(), paranoid);
             assert!(world.contains_resource::<crate::new_game::Session>());
-            assert!(world.resource::<crate::new_game::Session>().audio.is_some());
-            assert!(world.contains_resource::<Control>());
+            if paranoid {
+                assert!(world.resource::<crate::new_game::Session>().audio.is_some());
+                assert!(!world.contains_resource::<Control>());
+            } else {
+                assert!(result?);
+                world.resource::<Control>().check()?;
+                assert!(world.resource::<crate::new_game::Session>().audio.is_none());
+            }
         }
         Ok(())
     }
@@ -2533,12 +2563,14 @@ mod tests {
         for paranoid in [false, true] {
             let mut assets = synthetic_assets();
             assets.diagnostics = Diagnostics::new(paranoid);
+            test_insert_voice(&mut assets, 7, Arc::new(test_clip([16384; 64], RATE, 1)));
             let (source, control) = Arc::new(assets).session();
             for _ in 0..511 {
                 control.enqueue(Message::Stereo(true))?;
             }
             let completion = Arc::new(AtomicBool::new(false));
             let mut session = handoff_session()?;
+            session.select_audio(control.assets.clone());
             session.audio = None;
             session.events_mut().world.audio_commands = vec![
                 AudioCommand::StopSound(1),
@@ -2554,7 +2586,10 @@ mod tests {
             world.insert_resource(control);
             world.init_resource::<Trace>();
             let result = prepare_handoff(&mut world);
-            assert!(!result?);
+            assert_eq!(result.is_err(), paranoid);
+            if !paranoid {
+                assert!(!result?);
+            }
             let pending = &world
                 .resource::<crate::new_game::Session>()
                 .events()
@@ -3058,7 +3093,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires cooked fields; no window or audio device"]
-    fn idle_field_observes_decoder_failure_and_exits() -> Result<()> {
+    fn idle_field_observes_decoder_failure_and_recovers_or_exits() -> Result<()> {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").map_or_else(
             || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets"),
             std::path::PathBuf::from,
@@ -3072,6 +3107,7 @@ mod tests {
             let mut frames = source.decoder();
             let waiting = Arc::new(AtomicBool::new(false));
             let mut session = super::super::new_game::Session::load(&root)?;
+            session.select_audio(control.assets.clone());
             session.audio = None;
             session.field_mut().voice_feedback = true;
             session.field_mut().events.world.audio_commands = vec![AudioCommand::Voice {
@@ -3083,8 +3119,8 @@ mod tests {
             let mut app = App::new();
             app.add_plugins((MinimalPlugins, AssetPlugin::default()))
                 .init_asset::<Image>();
-            let art = crate::field_view::prepared_test_art(
-                session.field_assets(),
+            let art = crate::field_view::prepared_live_test_art(
+                &session,
                 app.world().resource::<AssetServer>(),
             );
             app.init_resource::<bevy::asset::Assets<FieldSource>>()
@@ -3121,10 +3157,49 @@ mod tests {
             );
             app.update();
             assert!(waiting.load(Ordering::Acquire));
-            assert!(!app.world().resource::<Messages<AppExit>>().is_empty());
-            assert!(app.world().contains_resource::<Control>());
-            assert!(app.world().get_entity(retired).is_ok());
-            assert!(app.world().resource::<Control>().check().is_err());
+            assert!(app.world().get_entity(retired).is_err());
+            assert_eq!(
+                !app.world().resource::<Messages<AppExit>>().is_empty(),
+                paranoid
+            );
+            if paranoid {
+                assert!(!app.world().contains_resource::<Control>());
+                continue;
+            }
+            let handle = {
+                let world = app.world_mut();
+                world
+                    .query::<&AudioPlayer<FieldSource>>()
+                    .single(world)?
+                    .0
+                    .clone()
+            };
+            let mut replacement = app
+                .world()
+                .resource::<bevy::asset::Assets<FieldSource>>()
+                .get(&handle)
+                .unwrap()
+                .decoder();
+            let completed = Arc::new(AtomicBool::new(false));
+            app.world_mut()
+                .resource_mut::<super::super::new_game::Session>()
+                .field_mut()
+                .events
+                .world
+                .audio_commands
+                .push(AudioCommand::Voice {
+                    resource: 7,
+                    completion: Some(completed.clone()),
+                });
+            app.update();
+            assert!(replacement.frame()?.unwrap()[0] > 0.);
+            for _ in 0..32 {
+                replacement.frame()?;
+            }
+            let control = app.world().resource::<Control>();
+            control.acknowledge_frames(replacement.frame);
+            assert!(completed.load(Ordering::Acquire));
+            control.check()?;
         }
         Ok(())
     }
@@ -3164,12 +3239,13 @@ mod tests {
                     .unwrap();
                 assert_eq!(request.map, native_field(&root, 340)?);
                 let operation = request.operation.clone();
-                session.audio = None;
                 session.field_mut().events.world.audio_commands.clear();
                 let mut assets = synthetic_assets();
                 assets.diagnostics = diagnostics.clone();
                 test_insert_voice(&mut assets, 7, Arc::new(test_clip([16384; 32], RATE, 1)));
                 let (source, control) = Arc::new(assets).session();
+                session.select_audio(control.assets.clone());
+                session.audio = None;
                 let mut decoder = Some(source.decoder());
                 let waiting = std::array::from_fn::<_, 2, _>(|_| Arc::new(AtomicBool::new(false)));
                 for (index, token) in waiting.iter().enumerate() {
@@ -3206,27 +3282,22 @@ mod tests {
                     .add(source);
                 let entity = app.world_mut().spawn(AudioPlayer(handle)).id();
                 app.update();
-                if stopped {
-                    assert!(
-                        app.world()
-                            .contains_resource::<new_game::TransitionFailure>()
-                    );
-                    assert!(app.world().resource::<Messages<AppExit>>().is_empty());
-                    assert_eq!(
-                        app.world().resource::<new_game::Session>().field_key(),
-                        Some(&opening)
-                    );
-                    assert!(operation.is_pending());
-                    assert!(waiting.iter().all(|token| token.load(Ordering::Acquire)));
-                    continue;
-                }
                 assert!(app.world().resource::<Messages<AppExit>>().is_empty());
-                let session = app.world().resource::<new_game::Session>();
-                assert_eq!(session.field_key(), Some(&opening));
-                assert!(session.field().events.world.field_transition.is_some());
-                assert!(operation.is_pending());
-                assert!(waiting.iter().all(|token| !token.load(Ordering::Acquire)));
-                decoder.as_mut().unwrap().frame()?;
+                if !stopped || paranoid {
+                    let session = app.world().resource::<new_game::Session>();
+                    assert_eq!(session.field_key(), Some(&opening));
+                    assert!(session.field().events.world.field_transition.is_some());
+                    assert!(operation.is_pending());
+                }
+                if let Some(frames) = &mut decoder {
+                    assert!(waiting.iter().all(|token| !token.load(Ordering::Acquire)));
+                    frames.frame()?;
+                }
+                if paranoid {
+                    app.world_mut()
+                        .resource_mut::<ButtonInput<KeyCode>>()
+                        .press(KeyCode::Enter);
+                }
                 app.update();
                 if !stopped {
                     let frames = decoder.as_mut().unwrap();
@@ -3779,7 +3850,12 @@ mod tests {
                 duration_ticks,
             })?;
             frames.frame()?;
+            let fade = frames.music.as_ref().unwrap().fade;
+            // A skit returns the base bank while its volume ramp is still running.
+            control.enter_field(assets.clone())?;
+            frames.frame()?;
             let previous = frames.music.as_ref().unwrap().fade.value();
+            assert_eq!(previous, fade.value_at(1));
             control.leave_field()?;
             frames.frame()?;
             assert!(frames.music.as_ref().unwrap().fade.value() <= previous);
