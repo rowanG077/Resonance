@@ -13,4 +13,5 @@ sha2.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
+serde.workspace = true
 symphonia-script-vm.workspace = true
