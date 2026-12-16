@@ -1,5 +1,6 @@
 script assets;
 use assets::Library;
+use assets::Enemy;
 use std;
 
 pub fn patch(original: Library) -> Library {
@@ -39,9 +40,9 @@ pub fn patch(original: Library) -> Library {
     golem.drop_chances[0] = 100;
     golem.preview = "models/previews/martel-chamber/hollow-bell";
     golem.location = "Glass Choir";
-    golem.statistics[0].hp = 3200;
-    golem.statistics[0].attack = 175;
-    golem.statistics[0].thrust = 175;
+    golem.statistics[0].hp = 4200;
+    golem.statistics[0].attack = 205;
+    golem.statistics[0].thrust = 205;
     golem.statistics[0].experience = 95;
     golem.statistics[0].gald = 90;
     library.monsters = std::map::insert(library.monsters, "monsters/martel-chamber/hollow-bell", golem);
@@ -56,11 +57,36 @@ pub fn patch(original: Library) -> Library {
         },
         None => {}
     }
-    let mut chime = warden.rules.actions.rows[0];
+
+    // Close the distance quickly and stay in the fight between attacks.
+    warden.rules.profile.walk_speed = 4.1;
+    warden.rules.profile.turn_ticks = 8;
+    warden.rules.profile.idle_ticks = 8;
+    warden.rules.profile.idle_variation = 5;
+    warden.rules.profile.stagger_ticks = 64;
+
+    // The first row doubles as the approach fallback when nothing else is in range.
+    let mut cut = warden.rules.actions.rows[0];
+    cut.return_to_formation = false;
+    cut.guard_chance = 12;
+    cut.requirements.predicates = [Enemy::EnemyPredicate::DoNotRepeat];
+    cut.execution = Some("battle/artes/enemies/martel-chamber/double-cut");
+    cut.range = [0, 180];
+    cut.approach_range = 64;
+    cut.weight = 38;
+
+    let mut chime = cut;
     chime.execution = Some("battle/artes/enemies/martel-chamber/shatter-chime");
-    chime.weight = 55;
-    chime.approach_range = 175;
-    warden.rules.actions.rows = std::list::push(warden.rules.actions.rows, chime);
+    chime.weight = 30;
+    chime.approach_range = 102;
+    chime.range = [0, 215];
+
+    let mut rush = cut;
+    rush.execution = Some("battle/artes/enemies/martel-chamber/prism-rush");
+    rush.weight = 80;
+    rush.range = [155, 0];
+    rush.approach_range = 560;
+    warden.rules.actions.rows = [cut, chime, rush];
     library.enemies = std::map::insert(library.enemies, "battle/enemies/martel-chamber/hollow-bell", warden);
     return library;
 }
