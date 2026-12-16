@@ -458,6 +458,7 @@ mod tests {
                 .init_asset::<Image>()
                 .init_asset::<Mesh>()
                 .init_resource::<crate::display::Display>()
+                .init_resource::<crate::field_view::Prediction>()
                 .init_resource::<crate::Clock>()
                 .init_resource::<crate::input_icons::DeviceTracker>()
                 .init_resource::<PendingInput>()

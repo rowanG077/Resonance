@@ -458,9 +458,7 @@ fn build_app(
             .disable::<bevy::gilrs::GilrsPlugin>();
     }
     app.insert_resource(Events(events));
-    let render_ready = RenderReady::default();
-    app.insert_resource(render_ready.clone())
-        .insert_resource(display::Display(resolution))
+    app.insert_resource(display::Display(resolution))
         .insert_resource(if no_window {
             display::OutputStage::Framebuffer
         } else {

@@ -21,7 +21,7 @@ pub(super) struct Prepared {
 }
 pub(super) enum Pending {
     Capturing(ResourceRequest, Task<Prepared>),
-    Loading(ResourceRequest, Prepared),
+    Loading(ResourceRequest, Box<Prepared>),
 }
 impl Pending {
     fn request(&self) -> &ResourceRequest {
@@ -44,7 +44,7 @@ pub(super) fn update(
         return;
     };
     let Some(mut art) = art else { return };
-    if session.field_key() != Some(&art.map) {
+    if !art.belongs_to(&session) {
         return;
     }
     if pending
@@ -99,7 +99,7 @@ pub(super) fn update(
                             None => assets.actors.push(actor),
                         }
                     }
-                    let captured = Files::from_snapshot(snapshot, &cancelled, diagnostics)?;
+                    let captured = Files::from_snapshot(snapshot, cancelled, diagnostics)?;
                     let mut files = (*current).clone();
                     files.extend(&captured)?;
                     let resources = resonance_game::field::prepare_resource(&assets, &files)?;
@@ -146,7 +146,7 @@ pub(super) fn update(
                 art.invalidate();
                 art.begin_model_load(&resident);
             }
-            *pending = Some(Pending::Loading(request, prepared));
+            *pending = Some(Pending::Loading(request, Box::new(prepared)));
         }
         if matches!(pending.as_ref(), Some(Pending::Loading(_, _))) && art.ready {
             let Some(Pending::Loading(request, prepared)) = pending.take() else {

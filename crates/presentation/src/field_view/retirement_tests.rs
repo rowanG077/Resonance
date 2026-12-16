@@ -62,11 +62,11 @@ fn failed_costume_loading_recovers_once_instead_of_resetting_readiness() -> Resu
     )?);
     let mut session =
         crate::new_game::Session::load_prepared(Arc::new(package), Some(checkpoint), None)?;
-    session.events_mut().world.actors.clear();
-    session
-        .events_mut()
-        .world
-        .insert_actor(1, resonance_events::Actor::new(resource, [0.; 3]));
+    // The test app has no GLTF loader. Only request the deliberately broken model.
+    let world = &mut session.events_mut().world;
+    world.party = None;
+    world.actors.clear();
+    world.insert_actor(1, resonance_events::Actor::new(resource, [0.; 3]));
 
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
@@ -80,10 +80,7 @@ fn failed_costume_loading_recovers_once_instead_of_resetting_readiness() -> Resu
         .insert_resource(crate::diagnostics::Diagnostics(
             resonance_content::diagnostics::Diagnostics::default(),
         ));
-    let mut art = prepared_test_art(
-        session.field_assets(),
-        app.world().resource::<AssetServer>(),
-    );
+    let mut art = prepared_live_test_art(&session, app.world().resource::<AssetServer>());
     art.unlit = true;
     art.disabled_shadows = true;
     app.insert_resource(art)
@@ -142,7 +139,11 @@ fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<(
         || false,
     )?;
     let manifest = &package.assets;
-    let mut field = package.enter(Default::default())?;
+    let progress = crate::test_support::field_checkpoint(&package.files)?.progress;
+    let mut field = package.enter(resonance_game::field::FieldEntry {
+        persistent: progress.into_state(&package.data)?,
+        ..Default::default()
+    })?;
     field.events.world.actors.clear();
     for id in [1, 2] {
         let mut actor = resonance_events::Actor::new(0, [0.; 3]);
@@ -170,7 +171,7 @@ fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<(
     .init_resource::<Applied>()
     .init_resource::<crate::loading::Resident>()
     .insert_resource(Session(field));
-    let mut art = prepared_test_art(&manifest, app.world().resource::<AssetServer>());
+    let mut art = prepared_test_art(manifest, app.world().resource::<AssetServer>());
     let mut roots = Vec::new();
     for id in [1, 2] {
         let entity = app

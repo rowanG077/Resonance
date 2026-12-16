@@ -359,6 +359,7 @@ pub(super) type CachedGraphics = Arc<Mutex<Option<Graphics>>>;
 #[derive(Resource)]
 pub(super) struct Art {
     cache: Weak<Mutex<Option<Graphics>>>,
+    cacheable: bool,
     pub(super) map: resonance_content::field::document::Key,
     pub(super) models: BTreeMap<u32, Vec<Part>>,
     pub(super) failed_models: BTreeSet<u32>,
@@ -368,7 +369,7 @@ pub(super) struct Art {
     instances: BTreeMap<i32, Vec<Entity>>,
     pub(super) ready: bool,
     pub(super) gpu: Option<u32>,
-    pub(super) model_revision: u64,
+    pub(super) model_revision: Arc<()>,
     pub(super) retaining_output: bool,
     pub(super) loads: super::loading::LoadTasks,
     pub(super) loading_since: Instant,
@@ -452,6 +453,17 @@ impl ActorPart {
         self.instance == actor.instance && Some(self.resource) == actor.model_resource()
     }
 
+    /// Local clips belong to the bound model, which a costume can replace.
+    pub(super) fn clip_index(
+        &self,
+        animation: &resonance_events::Animation,
+        clips: &[resonance_content::SceneClip],
+    ) -> Option<usize> {
+        clips
+            .iter()
+            .position(|clip| animation.matches(clip, self.resource))
+    }
+
     pub(super) fn disable(&mut self) {
         self.disabled = true;
         self.prepared = true;
@@ -519,6 +531,15 @@ pub(super) fn model_toon_ramp(
 }
 
 impl Art {
+    /// Re-entering the same map can capture a different script and set of models.
+    pub(super) fn belongs_to(&self, session: &super::new_game::Session) -> bool {
+        session.field_key() == Some(&self.map)
+            && std::ptr::eq(
+                self.cache.as_ptr(),
+                Arc::as_ptr(&session.field_package().graphics),
+            )
+    }
+
     fn has_actor_instances(&self, world: &resonance_events::GameWorld) -> bool {
         world.field_model_actors().all(|(id, actor)| {
             actor
@@ -538,7 +559,7 @@ impl Art {
 
     /// Script replacements belong to this live entry, not the captured package.
     pub(super) fn invalidate(&mut self) {
-        self.cache = Weak::new();
+        self.cacheable = false;
     }
     pub(super) fn begin_model_load(&mut self, resident: &super::loading::Resident) {
         // Only a running field has already published a frame for this scene.
@@ -547,7 +568,7 @@ impl Art {
             && resident.active.load(std::sync::atomic::Ordering::Acquire);
         self.ready = false;
         self.gpu = None;
-        self.model_revision += 1;
+        self.model_revision = Arc::new(());
         self.loading_since = Instant::now();
         resident
             .active
@@ -661,7 +682,7 @@ pub(super) fn reset_live(world: &mut World) {
     super::field_model_particles::retire(world);
     if let Some(mut art) = world.get_resource_mut::<Art>() {
         art.retaining_output = false;
-        art.model_revision += 1;
+        art.model_revision = Arc::new(());
         let instances = std::mem::take(&mut art.instances);
         for entity in instances.into_values().flatten() {
             world.despawn(entity);
@@ -707,7 +728,7 @@ pub(super) fn ready(world: &mut World) -> bool {
         .map(|p| art.models.get(&p.resource).map_or(1, Vec::len))
         .sum::<usize>();
     art.ready
-        && session.field_key() == Some(&art.map)
+        && art.belongs_to(session)
         && art.has_actor_instances(&session.field().events.world)
         && world
             .query::<&ActorPart>()
@@ -726,7 +747,7 @@ pub(super) fn retire_live(world: &mut World) {
         && session.is_field()
         && world
             .get_resource::<Art>()
-            .is_none_or(|art| session.field_key() == Some(&art.map))
+            .is_none_or(|art| art.belongs_to(session))
     {
         return;
     }
@@ -749,7 +770,9 @@ pub(super) fn retire_live(world: &mut World) {
         ui.despawn(world);
         effects.despawn(world);
         art.retaining_output = false;
-        if let Some(cache) = art.cache.upgrade() {
+        if art.cacheable
+            && let Some(cache) = art.cache.upgrade()
+        {
             *cache.lock().unwrap() = Some((art, effects));
         }
     }
@@ -860,8 +883,7 @@ fn load_live(
 }
 
 pub(super) fn gather_controls(
-    input: Res<ButtonInput<KeyCode>>,
-    pads: Query<&Gamepad>,
+    (input, pads): (Res<ButtonInput<KeyCode>>, Query<&Gamepad>),
     mut controls: ResMut<Controls>,
     testing: Option<Res<super::testing::Controls>>,
     mut session: Option<ResMut<super::new_game::Session>>,
@@ -1016,7 +1038,6 @@ mod control_tests {
             let mut gamepad = world.get_mut::<Gamepad>(pad).unwrap();
             gamepad.analog_mut().set(GamepadAxis::LeftStickX, x);
             gamepad.analog_mut().set(GamepadAxis::LeftStickY, y);
-            drop(gamepad);
             world.run_system_once(gather_controls).unwrap();
             let input = &world.resource::<Controls>().input;
             assert!(input.run, "stick {x}, {y}");
@@ -1210,7 +1231,7 @@ pub(super) fn advance_live(
         controls.clear_actions();
         return;
     }
-    let Some(art) = art.filter(|a| a.ready && session.field_key() == Some(&a.map)) else {
+    let Some(art) = art.filter(|a| a.ready && a.belongs_to(session)) else {
         return;
     };
     if !weapons.ready(&session.field().events.world) {
@@ -1581,11 +1602,10 @@ pub(super) fn party_costume_keys(
     party: &resonance_events::party::Party,
     namespace: &resonance_content::library::Library,
 ) -> Result<BTreeSet<resonance_content::field::document::ModelKey>> {
-    let costumes = namespace.catalogue::<resonance_content::costumes::Entry>()?;
     let mut selected = BTreeSet::new();
     for member in &party.members {
-        if let Some(model) = &costumes.get(&member.costume)?.field {
-            selected.insert(model.clone());
+        if let Some(model) = member.costume.field_model(namespace)? {
+            selected.insert(model);
         }
     }
     Ok(selected)
@@ -1643,7 +1663,7 @@ fn load_costumes(
     let Some(session) = session.filter(|s| s.is_field()) else {
         return;
     };
-    let Some(mut art) = art.filter(|a| session.field_key() == Some(&a.map)) else {
+    let Some(mut art) = art.filter(|a| a.belongs_to(&session)) else {
         return;
     };
     let files = session.files();
@@ -1725,6 +1745,7 @@ fn load_art_selected(
         .collect();
     Art {
         cache: Weak::new(),
+        cacheable: true,
         map: manifest.key.clone(),
         texture_animations: manifest.texture_animations.clone(),
         environment: manifest.environment.clone(),
@@ -1741,7 +1762,7 @@ fn load_art_selected(
         instances: BTreeMap::new(),
         ready: false,
         gpu: None,
-        model_revision: 0,
+        model_revision: Arc::new(()),
         retaining_output: false,
         loading_since: Instant::now(),
         unlit: false,
@@ -1755,6 +1776,16 @@ fn load_art_selected(
         toon_ramp: load_toon_ramp(manifest, server, &loads),
         loads,
     }
+}
+
+#[cfg(test)]
+pub(super) fn prepared_live_test_art(
+    session: &super::new_game::Session,
+    server: &AssetServer,
+) -> Art {
+    let mut art = prepared_test_art(session.field_assets(), server);
+    art.cache = Arc::downgrade(&session.field_package().graphics);
+    art
 }
 
 #[cfg(test)]
@@ -1821,18 +1852,11 @@ fn prepare(
                 .resolve(&mut assets)
                 .with_context(|| format!("model {resource}, {}", part.spec.mesh))?;
             if !resolved
-                && part.layout.is_some()
+                && let Some(layout) = &part.layout
                 && *resource == SCENERY_RESOURCE_BASE + u32::from(part.spec.resource)
                 && DrawStage::scenery(part.spec.resource) == Some(DrawStage::Foreground)
             {
-                for (primitives, material) in part
-                    .layout
-                    .as_ref()
-                    .unwrap()
-                    .meshes
-                    .iter()
-                    .zip(&mut part.spec.materials)
-                {
+                for (primitives, material) in layout.meshes.iter().zip(&mut part.spec.materials) {
                     // Translucent light panels must not occlude later scenery.
                     // Solid meshes keep depth between faces even if vertex opacity
                     // varies by one 4-bit alpha step, as on Flanoir’s statues.
@@ -2426,10 +2450,8 @@ fn pose(
             Visibility::Hidden
         };
         let animation = actor.field_model_animation().and_then(|a| {
-            part.spec
-                .clips
-                .iter()
-                .position(|c| a.matches(c, instance.resource))
+            instance
+                .clip_index(a, &part.spec.clips)
                 .map(|index| (a, index))
         });
         let draw_stage = if save_point.is_some() {
@@ -2934,15 +2956,6 @@ fn capture_field_cached(
     );
     super::renderer::configure(&mut app);
     super::field_warm::install_capture(&mut app);
-    let ready = super::RenderReady::default();
-    app.insert_resource(ready.clone());
-    app.get_sub_app_mut(bevy::render::RenderApp)
-        .context("render application unavailable")?
-        .insert_resource(ready)
-        .add_systems(
-            bevy::render::Render,
-            super::check_pipelines.in_set(bevy::render::RenderSystems::Cleanup),
-        );
     let failure = target
         .sequence
         .map(|s| sequence::install(&mut app, output, s))

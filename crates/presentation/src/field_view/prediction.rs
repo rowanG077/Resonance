@@ -18,10 +18,6 @@ pub(super) fn install(app: &mut App) {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "Battle input is compared on every render frame; keep it inline to avoid a per-frame allocation."
-)]
 pub(crate) enum Key {
     Battle {
         request: u64,
@@ -207,7 +203,7 @@ pub(super) fn update(mut prediction: ResMut<Prediction>, scene: Scene) {
                 || scene.images.as_ref().is_none_or(|images| !ui.ready(images))
         })
         || !art.ready
-        || session.field_key() != Some(&art.map)
+        || !art.belongs_to(&session)
         || !art.has_actor_instances(&session.field().events.world)
         || scene.parts.iter().any(|part| !part.prepared)
         || scene

@@ -74,7 +74,7 @@ pub(super) fn begin(state: State, art: Res<Art>, mut applied: ResMut<Applied>) {
         && state
             .live
             .as_ref()
-            .is_none_or(|s| s.ready_for_field && s.field_key() == Some(&art.map));
+            .is_none_or(|s| s.ready_for_field && art.belongs_to(s));
     applied.expected = expected(&state.get().events.world, |resource| {
         art.models.get(&resource).map_or(1, Vec::len)
     });

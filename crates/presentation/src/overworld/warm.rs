@@ -1,4 +1,4 @@
-//! Build and submit both ordinary worlds at boot through the live renderer.
+//! Warm up the live renderer at boot for worlds covered by the startup package.
 use super::*;
 use crate::native::MeshMaterial3d;
 
@@ -141,12 +141,13 @@ fn draw(world: &mut World) {
     if !world.contains_resource::<Draws>() {
         return;
     }
-    let roots: Vec<_> = world
-        .query_filtered::<Entity, With<WorldRoot>>()
-        .iter(world)
-        .collect();
-    for root in roots {
-        world.entity_mut(root).insert(Visibility::Hidden);
+    // Retired roots keep WorldRoot but lose Instance. Reinserting Visibility
+    // on those roots would restore their suspended ViewVisibility component.
+    for mut visibility in world
+        .query_filtered::<&mut Visibility, With<Instance>>()
+        .iter_mut(world)
+    {
+        visibility.set_if_neq(Visibility::Hidden);
     }
     let submitted = world.resource::<Draws>().gpu.clone();
     let mut report = submitted.0.lock().unwrap();
@@ -205,7 +206,7 @@ fn draw(world: &mut World) {
 
 pub(crate) struct Warm {
     package: Arc<game::Prepared>,
-    index: usize,
+    remaining: std::array::IntoIter<game::World, 2>,
     since: std::time::Instant,
 }
 impl Warm {
@@ -219,16 +220,34 @@ impl Warm {
         else {
             return Ok(None);
         };
-        let warm = Self {
+        let mut warm = Self {
             package,
-            index: 0,
+            remaining: [game::World::Sylvarant, game::World::TetheAlla].into_iter(),
             since: std::time::Instant::now(),
         };
-        warm.enter(world)?;
-        Ok(Some(warm))
+        Ok(warm.enter_next(world)?.then_some(warm))
     }
-    fn enter(&self, world: &mut World) -> Result<()> {
-        let selected = [game::World::Sylvarant, game::World::TetheAlla][self.index];
+    fn enter_next(&mut self, world: &mut World) -> Result<bool> {
+        while let Some(selected) = self.remaining.next() {
+            let session = self.session(selected)?;
+            let assets = session.events.persistent_assets()?;
+            // Defer this synthetic scene if it would need another world
+            // capture. Real entry prepares the models selected by live rules.
+            if Package::entry_model_request(&self.package, &session, &assets)?.is_some() {
+                continue;
+            }
+            world.insert_resource(capture::Scene(Scene::new(session, self.package.clone())?));
+            let gpu = crate::gpu_prepare::Shared::new(world);
+            world.insert_resource(Draws {
+                gpu,
+                candidate: false,
+                assets_ready: false,
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn session(&self, selected: game::World) -> Result<game::Session> {
         let persistent = resonance_events::PersistentState {
             party: Some(resonance_events::party::Party::new(
                 self.package
@@ -250,20 +269,12 @@ impl Warm {
             mount: Mount::Foot,
             altitude: 0.,
         };
-        let session = game::Session::enter(
+        game::Session::enter(
             self.package.assets(selected, &persistent)?,
             state,
             persistent,
             Default::default(),
-        )?;
-        world.insert_resource(capture::Scene(Scene::new(session, self.package.clone())?));
-        let gpu = crate::gpu_prepare::Shared::new(world);
-        world.insert_resource(Draws {
-            gpu,
-            candidate: false,
-            assets_ready: false,
-        });
-        Ok(())
+        )
     }
     pub(crate) fn update(&mut self, world: &mut World) -> Result<bool> {
         anyhow::ensure!(
@@ -280,11 +291,6 @@ impl Warm {
             }
         }
         retire(world);
-        self.index += 1;
-        if self.index < 2 {
-            self.enter(world)?;
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!self.enter_next(world)?)
     }
 }
