@@ -17,7 +17,6 @@ pub(super) fn charged_prepared(mode: Control, duration: u16) -> PreparedBattle {
     };
     let cast = casting_definition(&mut prepared);
     cast.threat = Some(crate::CastingThreat {
-        catalogue: TechniqueId(66),
         offensive: true,
         element: None,
     });

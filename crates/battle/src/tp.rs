@@ -6,18 +6,18 @@ impl crate::Battle {
         let owner = &mut self.actors[actor.index()];
         let (cost, lucky) = commit_spell_cost(owner, quote, || self.random.next_u16() % 100);
         owner.tp -= cost as u16;
-        self.settle_arte_payment(actor);
+        self.settle_arte_payment(actor, cost);
         lucky
     }
 
-    /// Payment is the only mutation point; previews and failed chants never draw.
-    pub(crate) fn settle_arte_payment(&mut self, actor: crate::ActorId) {
+    /// A committed arte consumes the pending benefit. Only a TP debit earns a roll.
+    pub(crate) fn settle_arte_payment(&mut self, actor: crate::ActorId, paid: u32) {
         if self.actors[actor.index()].side != Side::Party {
             return;
         }
         let chance = self.actors[actor.index()].equipment.free_arte_chance;
         self.runtime[actor.index()].free_arte_pending =
-            chance != 0 && self.random.next_u16() % 100 < u16::from(chance);
+            paid != 0 && chance != 0 && self.random.next_u16() % 100 < u16::from(chance);
     }
 
     pub fn free_arte_pending(&self, actor: crate::ActorId) -> bool {

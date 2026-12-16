@@ -80,6 +80,8 @@ fn modified_cost_admission_rejects_insufficient_tp_without_payment() {
     battle.enter_idle(ActorId(0));
     expected_random.next_u16(); // The existing idle transition resets automatic guard chance.
     assert_eq!(battle.random, expected_random);
+    // Re-equipping before the free arte cannot earn another roll.
+    battle.actors[0].equipment.free_arte_chance = 100;
     battle.step(request()).unwrap();
     assert_eq!(battle.actors[0].tp, 12);
     assert!(!battle.free_arte_pending(ActorId(0)));
