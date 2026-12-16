@@ -104,7 +104,15 @@ pub fn patch(original: Library) -> Library {
     choir.requirements.priority = true;
     choir.range = [0, 0];
     choir.approach_range = 250;
-    warden.rules.actions.rows = [cut, chime, rush, rain, choir];
+
+    // After the choir, break out of a crowd and leave a delayed blast behind.
+    let mut echo = rush;
+    echo.execution = Some("battle/artes/enemies/martel-chamber/afterimage");
+    echo.requirements.hp_percent = Some(60);
+    echo.range = [0, 200];
+    echo.approach_range = 140;
+    echo.weight = 38;
+    warden.rules.actions.rows = [cut, chime, rush, rain, choir, echo];
     library.enemies = std::map::insert(library.enemies, "battle/enemies/martel-chamber/hollow-bell", warden);
     return library;
 }
