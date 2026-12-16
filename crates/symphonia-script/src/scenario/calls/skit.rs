@@ -1,5 +1,8 @@
 //! Effects of the actual closed original skit program, never assumed host purity.
-use super::{Error, expressions::Expressions};
+use super::{
+    Error,
+    expressions::{Expressions, Memory},
+};
 use crate::{
     NativeCall, Op,
     message::{Expression, Message, Token},
@@ -13,7 +16,7 @@ pub(super) struct Effects {
     pub shared: Option<Writes>,
     pub calls: BTreeMap<u32, Writes>,
     subroutines: BTreeMap<u32, Option<Writes>>,
-    pub entries: BTreeMap<u32, BTreeMap<u16, u8>>,
+    pub entries: BTreeMap<u32, Memory>,
 }
 fn pure(expression: &Expression) -> bool {
     match expression {
@@ -69,12 +72,11 @@ impl Effects {
             for &pc in &block.instruction_pcs {
                 state.forget(None);
                 let op = analysis.instructions[&pc].operation()?;
-                if let Op::Native(opcode) = op {
-                    if let Some(signature) = registry.get(opcode) {
-                        if let Some(args) = state.arguments(signature.arguments.len()) {
-                            arguments.insert(pc, args);
-                        }
-                    }
+                if let Op::Native(opcode) = op
+                    && let Some(signature) = registry.get(opcode)
+                    && let Some(args) = state.arguments(signature.arguments.len())
+                {
+                    arguments.insert(pc, args);
                 }
                 state.step(op, registry);
             }
@@ -200,8 +202,8 @@ impl Effects {
         analysis: &scenario::Analysis,
         blocks: &BTreeMap<u32, &scenario::BasicBlock>,
         registry: &NativeRegistry,
-    ) -> Result<BTreeMap<u32, BTreeMap<u16, u8>>, Error> {
-        let mut outgoing = BTreeMap::<u32, BTreeMap<u16, u8>>::new();
+    ) -> Result<BTreeMap<u32, Memory>, Error> {
+        let mut outgoing = BTreeMap::<u32, Memory>::new();
         let mut entries = BTreeMap::new();
         let mut pending = analysis.roots.clone();
         while let Some(pc) = pending.pop_first() {
