@@ -244,8 +244,11 @@ impl Party {
         );
         Ok(())
     }
-    pub fn validate_links(&self, path: &str, library: &crate::library::Library) -> Result<()> {
-        self.validate()?;
+    pub(crate) fn validate_links(
+        &self,
+        path: &str,
+        library: &crate::library::Library,
+    ) -> Result<()> {
         for key in <[sound::Key; 8]>::from(self.elemental_contact_sounds.clone()) {
             for property in
                 library.reference_properties(path, &key, "$[\"elemental_contact_sounds\"]")

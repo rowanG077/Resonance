@@ -115,8 +115,11 @@ impl Unison {
         }
         Ok(())
     }
-    pub fn validate_links(&self, _path: &str, library: &crate::library::Library) -> Result<()> {
-        self.validate()?;
+    pub(crate) fn validate_links(
+        &self,
+        _path: &str,
+        library: &crate::library::Library,
+    ) -> Result<()> {
         for (owner, member) in &self.members {
             let action = library
                 .catalogue::<action::Definition>()?
