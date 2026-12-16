@@ -19,7 +19,11 @@ use std::{
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tower_http::{limit::RequestBodyLimitLayer, services::ServeFile, trace::TraceLayer};
+use tower_http::{
+    limit::RequestBodyLimitLayer,
+    services::{ServeDir, ServeFile},
+    trace::TraceLayer,
+};
 
 use crate::archive::validate as validate_archive;
 use crate::error::{Error, Result, bad, internal};
@@ -85,6 +89,7 @@ impl Config {
 struct App {
     config: Config,
     templates: Environment<'static>,
+    book_policy: HeaderValue,
     mutation_slots: Arc<tokio::sync::Semaphore>,
     upload_slots: Arc<tokio::sync::Semaphore>,
     releases: releases::ReleaseCache,
@@ -316,6 +321,35 @@ pub fn create_admin(config: &Config, username: &str, password: &str) -> anyhow::
 pub fn router(config: Config) -> anyhow::Result<Router> {
     router_with_releases(config, releases::ReleaseCache::new()?)
 }
+
+const PAGE_POLICY: &str = "default-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; script-src 'self'";
+
+// mdBook's printable page contains the shared startup scripts, the print
+// handler and each chapter's table styles. Allow their hashes on the book
+// only. The table of contents uses a same-origin frame without JavaScript.
+fn book_policy(print: &str) -> anyhow::Result<HeaderValue> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let hash = |source: &str| STANDARD.encode(Sha256::digest(source.replace("\r\n", "\n")));
+    let mut policy = PAGE_POLICY.replace("frame-ancestors 'none'", "frame-ancestors 'self'");
+    for (source, _) in print
+        .split("<script>")
+        .skip(1)
+        .filter_map(|s| s.split_once("</script>"))
+    {
+        policy.push_str(&format!(" 'sha256-{}'", hash(source)));
+    }
+    policy.push_str("; style-src-attr 'unsafe-hashes'");
+    let styles = print
+        .split(" style=\"")
+        .skip(1)
+        .filter_map(|s| s.split_once('"').map(|(style, _)| style))
+        .collect::<std::collections::BTreeSet<_>>();
+    for style in styles {
+        policy.push_str(&format!(" 'sha256-{}'", hash(style)));
+    }
+    Ok(policy.parse()?)
+}
+
 pub async fn maintain(config: Config) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
     loop {
@@ -360,15 +394,45 @@ fn router_with_releases(
     ] {
         templates.add_template(name, source)?;
     }
+    let book = std::env::var_os("RESONANCE_WEB_BOOK")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("modding/book"));
+    let print = book.join("print.html");
+    let (routes, book_policy) = if book.join("index.html").is_file()
+        && let Ok(source) = std::fs::read_to_string(&print).inspect_err(|error| {
+            tracing::warn!(path = %print.display(), %error, "Cannot read modding guide, linking to source");
+        })
+    {
+        let policy = book_policy(&source)?;
+        (
+            Router::new().nest_service("/modding/", ServeDir::new(book)),
+            policy,
+        )
+    } else {
+        let source = get(|| async {
+            Redirect::temporary(&format!(
+                "{REPO}/blob/main/apps/website/modding/src/SUMMARY.md"
+            ))
+        });
+        (
+            Router::new().nest_service("/modding/", source),
+            HeaderValue::from_static(PAGE_POLICY),
+        )
+    };
     let app = Arc::new(App {
         config,
         templates,
+        book_policy,
         mutation_slots: Arc::new(tokio::sync::Semaphore::new(8)),
         upload_slots: Arc::new(tokio::sync::Semaphore::new(2)),
         releases,
     });
-    Ok(Router::new()
+    Ok(routes
         .route("/", get(home))
+        .route(
+            "/modding",
+            get(|| async { Redirect::permanent("/modding/") }),
+        )
         .route("/download/{platform}", get(releases::download))
         .route("/healthz", get(|| async { "ok" }))
         .route("/mods", get(browse))
@@ -474,6 +538,7 @@ async fn limit_mutations(State(app): State<Shared>, request: Request, next: Next
     .unwrap_or_else(|error| internal(error).into_response())
 }
 async fn security(State(app): State<Shared>, mut request: Request, next: Next) -> Response {
+    let book = request.uri().path().starts_with("/modding/");
     let api = request.uri().path().starts_with("/api/") || request.uri().path() == "/manifest.json";
     let token = cookie(request.headers(), "resonance_csrf").filter(|v| valid_token(v));
     let fresh = token.is_none();
@@ -520,7 +585,14 @@ async fn security(State(app): State<Shared>, mut request: Request, next: Next) -
         "referrer-policy",
         HeaderValue::from_static("strict-origin-when-cross-origin"),
     );
-    headers.insert("content-security-policy", HeaderValue::from_static("default-src 'self'; style-src 'self'; img-src 'self'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"));
+    headers.insert(
+        "content-security-policy",
+        if book {
+            app.book_policy.clone()
+        } else {
+            HeaderValue::from_static(PAGE_POLICY)
+        },
+    );
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if app.config.public_url.starts_with("https://") {
         headers.insert(

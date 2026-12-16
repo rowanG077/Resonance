@@ -1034,6 +1034,7 @@ dependencies = [
  "anyhow",
  "argon2",
  "axum",
+ "base64 0.22.1",
  "getrandom 0.4.3",
  "hex",
  "http-body-util",
