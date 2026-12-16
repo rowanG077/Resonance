@@ -1,0 +1,8 @@
+--- a/fields/ossa-trail-0350/scenario.sym
++++ b/fields/ossa-trail-0350/scenario.sym
+@@ -1018,4 +1018,4 @@
+             formation_id: battle::FormationId::ClumsyAssassinAndGuardianWind,
+             arena_id: battle::ArenaId::OssaTrail1,
+             defeat_flags: battle::BattleDefeatPolicy::GameOver,
+-            music_id: music::MusicId::Fatalize,
++            music_id: "audio/music/ossa-duel/quickstep",
