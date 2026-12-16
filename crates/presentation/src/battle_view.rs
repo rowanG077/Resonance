@@ -6,6 +6,7 @@ use resonance_game::battle::encounter::{RenderEffect, RenderInstances, RenderMod
 mod effects;
 pub(super) mod interpolation;
 mod model_particles;
+pub(super) mod preview;
 pub(super) use model_particles::Stats as ModelParticleStats;
 mod accessories;
 mod resident_models;
@@ -812,8 +813,7 @@ impl View {
         self.effects.prepare(
             commands,
             &assets.geometry_mesh.0,
-            &mut assets.surfaces,
-            &mut assets.images,
+            (&mut assets.surfaces, &mut assets.images),
             &mut self.sampled,
             assets.effect_bindings.as_deref(),
             &mut warmup.0.lock().unwrap().draws,
@@ -2295,7 +2295,7 @@ mod tests {
     fn failed_image_recovery_keeps_source_ids_unavailable_to_other_owners() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut app = App::new();
-        crate::texture::decoded_files(&mut app, &root.path());
+        crate::texture::decoded_files(&mut app, root.path());
         app.add_plugins((
             MinimalPlugins,
             AssetPlugin {

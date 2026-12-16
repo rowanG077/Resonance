@@ -53,6 +53,7 @@ mod audio;
 mod audio_output;
 mod battle;
 mod battle_view;
+pub use battle_view::preview::preview_effect;
 mod boot;
 pub use audio::{CueEvent, record_title_music};
 pub mod anti_aliasing;
