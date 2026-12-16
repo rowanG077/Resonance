@@ -248,7 +248,7 @@ impl Volumes {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(default)]
+#[serde(deny_unknown_fields)]
 pub struct CustomizeSettings {
     /// Updates between characters; zero reveals the text immediately.
     pub message_speed: u8,
@@ -258,7 +258,6 @@ pub struct CustomizeSettings {
     pub colors: WindowColors,
     pub volumes: Volumes,
     pub stereo: bool,
-    pub button_map: [u8; 7],
     pub keymap: crate::input::Keymap,
     pub battle_voiceover: bool,
     pub event_voiceover: bool,
@@ -301,7 +300,6 @@ impl Default for CustomizeSettings {
                 battle_voice: 127,
             },
             stereo: true,
-            button_map: [0, 1, 2, 3, 4, 5, 6],
             keymap: Default::default(),
             battle_voiceover: true,
             event_voiceover: true,
@@ -323,18 +321,6 @@ impl Default for CustomizeSettings {
     }
 }
 impl CustomizeSettings {
-    /// Import the former seven-action permutation into the physical keymap.
-    pub fn migrate_button_map(&mut self) {
-        if self.button_map == [0, 1, 2, 3, 4, 5, 6] {
-            return;
-        }
-        let old = self.keymap.bindings.clone();
-        for (physical, &logical) in self.button_map.iter().enumerate() {
-            self.keymap.bindings[usize::from(logical)] = old[physical].clone();
-        }
-        self.button_map = [0, 1, 2, 3, 4, 5, 6];
-    }
-
     pub fn validate(&self) -> Result<()> {
         self.keymap.validate()?;
         ensure!(
@@ -343,13 +329,7 @@ impl CustomizeSettings {
                 && self.window < 3
                 && self.background < 6
                 && self.volumes.channels().iter().all(|&v| v <= 127)
-                && self.resolution.iter().all(|v| (1..=8192).contains(v))
-                && self
-                    .button_map
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    == (0..7).collect(),
+                && self.resolution.iter().all(|v| (1..=8192).contains(v)),
             "invalid customization settings"
         );
         Ok(())

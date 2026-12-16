@@ -74,7 +74,6 @@ fn convert(exe: &[u8]) -> Result<Document> {
             battle_voice: original[6],
         },
         stereo: enabled(2),
-        button_map: original[8..15].try_into()?,
         battle_voiceover: enabled(128),
         event_voiceover: enabled(64),
         skit_notifications: enabled(32),
@@ -84,13 +83,23 @@ fn convert(exe: &[u8]) -> Result<Document> {
         ..Default::default()
     };
     let themes: [_; 3] = std::array::from_fn(|i| colors(&theme_colors[i * 28..]));
+    let controls = options::BUTTONS
+        .into_iter()
+        .zip(&original[8..15])
+        .map(|(button, &index)| {
+            let action = options::ACTIONS
+                .get(usize::from(index))
+                .ok_or_else(|| anyhow::anyhow!("unknown action {index} for button {button}"))?;
+            Ok((button.into(), (*action).into()))
+        })
+        .collect::<Result<_>>()?;
     let document = Document {
         options: engine.options,
         difficulties: named(options::DIFFICULTIES, text::table(exe, 0x8019aa18)?),
         actions: named(options::ACTIONS, text::table(exe, 0x8019aa24)?),
         color_groups: named(options::COLOR_GROUPS, text::table(exe, 0x8019adcc)?),
         volume_channels: named(options::VOLUME_CHANNELS, text::table(exe, 0x8019ae48)?),
-        defaults: options::Defaults::from_settings(&defaults, &themes)?,
+        defaults: options::Defaults::from_settings(&defaults, &themes, controls)?,
         themes: named(options::WINDOWS, themes),
         labels,
         confirmations: engine.confirmations,

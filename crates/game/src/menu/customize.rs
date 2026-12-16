@@ -274,8 +274,7 @@ impl Customize {
         self.focus = Focus::Options;
     }
 
-    fn opening(mut preferences: CustomizeSettings) -> Self {
-        preferences.migrate_button_map();
+    fn opening(preferences: CustomizeSettings) -> Self {
         Self {
             transition: super::Transition::opening(),
             preview_shown: 1,
@@ -468,7 +467,6 @@ impl Menu {
                         } else {
                             state.original.clone()
                         };
-                        state.draft.migrate_button_map();
                         state.normalize_anti_aliasing();
                         if state.defaults {
                             state.draft.graphics_backend =
@@ -718,7 +716,6 @@ impl Menu {
                 }
                 if input == Some(Menu) {
                     state.draft.keymap = Default::default();
-                    state.draft.button_map = [0, 1, 2, 3, 4, 5, 6];
                     state.binding_message = Some("Default keymap restored.".into());
                     return Some(ServiceCue::Confirm);
                 }

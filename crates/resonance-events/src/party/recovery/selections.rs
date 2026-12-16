@@ -35,28 +35,6 @@ impl Party {
         if preferences.battle_rank > 2 {
             preferences.battle_rank = Default::default();
         }
-        preferences.message_speed = preferences.message_speed.min(9);
-        preferences.window = preferences.window.min(2);
-        preferences.background = preferences.background.min(5);
-        for channel in 0..preferences.volumes.channels().len() {
-            let volume = preferences.volumes.channel_mut(channel);
-            *volume = (*volume).min(127);
-        }
-        for size in &mut preferences.resolution {
-            *size = (*size).clamp(1, 8192);
-        }
-        if preferences
-            .button_map
-            .iter()
-            .copied()
-            .collect::<BTreeSet<_>>()
-            != (0..7).collect()
-        {
-            preferences.button_map = [0, 1, 2, 3, 4, 5, 6];
-        }
-        if preferences.keymap.validate().is_err() {
-            preferences.keymap = Default::default();
-        }
         if let Some(presets) = &mut self.strategy_presets {
             for preset in presets {
                 preset.name = preset
