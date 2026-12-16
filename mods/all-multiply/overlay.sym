@@ -1,6 +1,5 @@
 script assets;
 use assets::Library;
-use assets::Shop;
 use std;
 
 pub fn patch(original: Library) -> Library {
@@ -9,10 +8,7 @@ pub fn patch(original: Library) -> Library {
     item.icon = library.items["items/all-divide"].icon;
     library.items["items/all-multiply"] = item;
     let mut shop = library.shops["shops/halo"];
-    shop.stock = std::map::insert(shop.stock, "all-multiply", Shop::Stock {
-        item: "items/all-multiply",
-        order: 5000,
-    });
+    shop.stock = std::map::insert(shop.stock, "items/all-multiply", 5000);
     library.shops["shops/halo"] = shop;
     return library;
 }
