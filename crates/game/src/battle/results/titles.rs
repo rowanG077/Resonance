@@ -121,24 +121,25 @@ pub(super) fn award(
                     .native_asset_if_bound("formation", selector.into())?
                     .is_some_and(|asset| asset.key == encounter.as_str()))
             };
-            let steal_uses = if role == Character::Colette {
-                [TechniqueId::ItemThief, TechniqueId::ItemRover]
+            // Several original selectors can refer to the same learned arte.
+            let mut steal_uses = 0u32;
+            if role == Character::Colette
+                && namespace.contains_key(resonance_content::arte::document::BINDINGS)
+            {
+                let bindings = namespace
+                    .document::<NativeBindings<resonance_content::arte::document::Entry>>(
+                        resonance_content::arte::document::BINDINGS,
+                    )?;
+                let thief = bindings.find(TechniqueId::ItemThief.into());
+                let rover = bindings.find(TechniqueId::ItemRover.into());
+                for key in thief
                     .into_iter()
-                    .map(|selector| -> Result<u32> {
-                        let key = namespace
-                            .native_key::<resonance_content::arte::document::Entry>(
-                                selector.into(),
-                            )?;
-                        Ok(u32::from(
-                            member.technique_uses.get(&key).copied().unwrap_or_default(),
-                        ))
-                    })
-                    .collect::<Result<Vec<_>>>()?
-                    .into_iter()
-                    .sum()
-            } else {
-                0
-            };
+                    .chain(rover.filter(|key| Some(*key) != thief))
+                {
+                    steal_uses +=
+                        u32::from(member.technique_uses.get(key).copied().unwrap_or_default());
+                }
+            }
             let mut grant = |eligible: bool, title: TitleId| -> Result<()> {
                 // Zelos checks equipment between Casanova and Commander-in-Chief,
                 // even when neither achievement is earned.

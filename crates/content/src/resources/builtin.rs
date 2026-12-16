@@ -162,7 +162,7 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     registry.family::<characters::Learning>("learning", None)?;
     registry.family::<titles::Entry>("titles", None)?;
     registry.family::<costumes::Entry>("costumes", None)?;
-    registry.family::<arte::document::Entry>("artes", Some("bindings/artes.jsonc"))?;
+    registry.family::<arte::document::Entry>("artes", Some(arte::document::BINDINGS))?;
     registry.family::<crate::action::Definition>("actions", None)?;
     registry.family::<crate::effect::Particle>("particles", None)?;
     registry.family::<crate::action::Effect>("battle_effects", None)?;

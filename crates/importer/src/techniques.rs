@@ -61,7 +61,7 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
     }
     .write(
         destination,
-        [output::json_file("bindings/artes.jsonc", &bindings)?],
+        [output::json_file(arte::document::BINDINGS, &bindings)?],
     )
 }
 
