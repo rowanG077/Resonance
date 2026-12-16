@@ -62,8 +62,25 @@ pub struct Contact {
     pub blocked: bool,
 }
 
+// Landmark rules are pure for a given prepared world and progress. Compare
+// every input a mod can read, including named state and resource-valued globals.
+#[derive(Clone)]
+struct RefreshInputs {
+    definitions: Arc<Landmarks>,
+    rules: Arc<super::scripts::Rules>,
+    globals: Vec<u8>,
+    assets: Vec<symphonia_script_vm::AssetCell>,
+    items: BTreeMap<resonance_content::items::Key, u8>,
+    script_state: symphonia_script::authored::ScriptState,
+    visited: BTreeSet<Key>,
+    event_flags: BTreeSet<u16>,
+    formation: Vec<resonance_content::characters::Key>,
+    library: resonance_content::library::Library,
+}
+
 #[derive(Clone)]
 pub struct Locations {
+    last_refresh: Option<Arc<RefreshInputs>>,
     pub(super) definitions: Arc<Landmarks>,
     pub(super) guideposts: Vec<Key>,
     indices: BTreeMap<Key, (usize, usize)>,
@@ -96,6 +113,7 @@ impl Locations {
             .collect();
         let appearances = Self::default_appearances(&definitions, None);
         Ok(Self {
+            last_refresh: None,
             definitions,
             guideposts,
             indices,
@@ -264,7 +282,37 @@ impl Locations {
     /// Evaluate the prepared script against the current progress, publishing
     /// appearances only after the entire refresh succeeds.
     pub fn refresh(&mut self, p: &Progress<'_>) -> Result<()> {
+        use symphonia_script::scenario::STORY_GLOBALS;
+        let globals = p.memory.scalar_bytes(STORY_GLOBALS)?;
+        let assets = || p.memory.asset_cells(STORY_GLOBALS);
+        if let Some(last) = &self.last_refresh
+            && Arc::ptr_eq(&last.definitions, &self.definitions)
+            && Arc::ptr_eq(&last.rules, &self.story_rules)
+            && last.library.same_namespace(p.library)
+            && last.globals == globals
+            && &last.items == p.items
+            && &last.script_state == p.script_state
+            && &last.visited == p.visited
+            && &last.event_flags == p.event_flags
+            && last.formation == p.formation
+            && last.assets.iter().eq(assets()?)
+        {
+            return Ok(());
+        }
+        let inputs = RefreshInputs {
+            definitions: self.definitions.clone(),
+            rules: self.story_rules.clone(),
+            globals: globals.to_vec(),
+            assets: assets()?.cloned().collect(),
+            items: p.items.clone(),
+            script_state: p.script_state.clone(),
+            visited: p.visited.clone(),
+            event_flags: p.event_flags.clone(),
+            formation: p.formation.to_vec(),
+            library: p.library.clone(),
+        };
         self.appearances = self.story_rules.refresh(self, p)?;
+        self.last_refresh = Some(Arc::new(inputs));
         Ok(())
     }
 
