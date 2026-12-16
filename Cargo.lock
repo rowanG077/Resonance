@@ -5475,6 +5475,7 @@ name = "symphonia-script-compiler"
 version = "0.7.0"
 dependencies = [
  "encoding_rs",
+ "serde",
  "serde_json",
  "sha2",
  "symphonia-constants",

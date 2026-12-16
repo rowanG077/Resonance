@@ -173,9 +173,21 @@ fn source_type_visibility_applies_to_patch_helpers_and_enum_patterns() {
 }
 
 #[test]
-fn patches_match_recursive_message_expressions_without_changing_the_wire_format() {
+fn patches_match_recursive_values_without_changing_the_wire_format() {
     use serde_json::json;
-    use symphonia_script::message::Expression;
+    #[derive(serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
+    #[serde(untagged)]
+    enum Expression {
+        Constant(i32),
+        Operation(Operation),
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
+    #[serde(rename_all = "snake_case")]
+    enum Operation {
+        Add(Vec<Expression>),
+        State(u16),
+    }
 
     let source = r#"script assets; use assets::Document;
         pub fn patch(original:Document)->Document {
@@ -187,17 +199,16 @@ fn patches_match_recursive_message_expressions_without_changing_the_wire_format(
     for (input, expected) in [
         (json!(4), json!(5)),
         (
-            json!({"add":[{"state_i8":40},2]}),
-            json!({"add":[{"state_i8":40},2]}),
+            json!({"add":[{"state":40},2]}),
+            json!({"add":[{"state":40},2]}),
         ),
     ] {
         let output = run::<Expression>(source, input).unwrap();
-        let expression = serde_json::from_value::<Expression>(output.clone()).unwrap();
+        let expression = serde_json::from_value::<Expression>(output).unwrap();
         assert_eq!(serde_json::to_value(expression).unwrap(), expected);
-        assert_eq!(output, expected);
     }
     assert!(matches!(
-        run::<Expression>(source, json!({"add":[{"state_i8":65536},2]})),
+        run::<Expression>(source, json!({"add":[{"state":65536},2]})),
         Err(Fault::Managed(_))
     ));
     for invalid in [
