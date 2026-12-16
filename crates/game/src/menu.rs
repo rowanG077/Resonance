@@ -106,6 +106,13 @@ const MAIN_SLIDE_STEP: u8 = 25;
 const SYSTEM_SLIDE_STEP: u8 = 32;
 pub(crate) const DESCRIPTION_FADE_START: u8 = 240;
 
+/// Stable slot names shared by the save menu and import of retired quicksaves.
+pub fn save_slot_name(index: usize) -> anyhow::Result<String> {
+    anyhow::ensure!(index < SLOTS_PER_BANK * 2, "save slot is out of range");
+    let bank = if index < SLOTS_PER_BANK { 'a' } else { 'b' };
+    Ok(format!("{bank}-{:03}", index % SLOTS_PER_BANK + 1))
+}
+
 /// Advance the crossfade and return its current text opacity.
 pub(crate) fn fade_description(fade: &mut u8, changed: bool) -> u8 {
     if *fade == 0 && changed {
@@ -1014,6 +1021,14 @@ impl Menu {
                 }
             }
             Page::Slots(mode) => {
+                if self.slots.is_empty() {
+                    if input == Some(MenuAction::Confirm) {
+                        self.command = Some(Command::ReadSlots);
+                        self.busy = true;
+                        return Some(ServiceCue::Confirm);
+                    }
+                    return None;
+                }
                 if self.focus == SlotFocus::Bank {
                     if input == Some(MenuAction::Confirm) {
                         self.focus = SlotFocus::List;

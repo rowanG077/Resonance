@@ -24,7 +24,7 @@ use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
 pub use menu_probe::run_menu_probe;
 use resonance_game::field::FieldCheckpoint;
-use resonance_persistence::{Header, Kind, SlotId, Store};
+use resonance_persistence::{Header, SlotId, Store};
 use std::{
     path::PathBuf,
     time::{Instant, SystemTime, UNIX_EPOCH},

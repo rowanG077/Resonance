@@ -8,7 +8,7 @@ use crate::{field_audio::validation, game_over, loading, new_game, saves};
 use resonance_game::{
     battle::encounter::fixtures::native_formation, field::FieldCheckpoint, menu::SlotFocus,
 };
-use resonance_persistence::{Header, Kind, SlotId, Store};
+use resonance_persistence::{Header, SlotId, Store};
 use std::{
     path::{Path, PathBuf},
     sync::{Mutex, Weak},
@@ -146,7 +146,7 @@ impl Fixture {
             .prefix(&format!("resonance-host-{label}-"))
             .tempdir()?;
         let store = Store::new(directory.path());
-        store.write(Kind::Save, &SlotId::new("a-001")?, &bytes)?;
+        store.write(&SlotId::new("a-001")?, &bytes)?;
         let title = crate::title_field::prepare(&library, false, resident.diagnostics.clone())?;
         let manifest = title.art;
         let title_scene = title.scene;
@@ -424,29 +424,14 @@ impl Fixture {
 
     fn open_commands(&mut self, paranoid: bool) -> Result<()> {
         self.enter_combat()?;
-        let key = {
+        {
             let mut owner = self.app.world_mut().resource_mut::<Owner>();
             let Phase::Scene(scene) = &mut owner.phase else {
                 unreachable!()
             };
             scene.diagnostics = resonance_content::diagnostics::Diagnostics::new(paranoid);
-            let physical = scene
-                .settings
-                .button_map
-                .iter()
-                .position(|&action| action == 3)
-                .unwrap();
-            [
-                KeyCode::Enter,
-                KeyCode::Escape,
-                KeyCode::KeyX,
-                KeyCode::Tab,
-                KeyCode::KeyQ,
-                KeyCode::KeyE,
-                KeyCode::KeyZ,
-            ][physical]
-        };
-        self.press(key)
+        }
+        self.press(KeyCode::Tab)
     }
 
     fn enter_game_over(&mut self) -> Result<()> {
@@ -1389,7 +1374,7 @@ fn failed_fatal_load_stays_in_menu_and_cancel_restarts_title_once() -> Result<()
     fixture.wait_slots()?;
     // The actual load re-reads and validates a file changed after slot scanning.
     std::fs::write(
-        fixture.store.path(Kind::Save, &SlotId::new("a-001")?),
+        fixture.store.path(&SlotId::new("a-001")?),
         b"invalid checkpoint",
     )?;
     fixture.press(KeyCode::Enter)?;
@@ -1436,7 +1421,7 @@ fn fatal_quit_cancels_the_request_and_restarts_title_once() -> Result<()> {
     for saved in [true, false] {
         let mut fixture = Fixture::new("title")?;
         if !saved {
-            std::fs::remove_file(fixture.store.path(Kind::Save, &SlotId::new("a-001")?))?;
+            std::fs::remove_file(fixture.store.path(&SlotId::new("a-001")?))?;
         }
         fixture.enter_game_over()?;
         fixture.choose(true)?;
@@ -1632,18 +1617,20 @@ fn invalid_battle_music_keeps_field_audio_and_state() -> Result<()> {
 fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Result<()> {
     let mut fixture = Fixture::new("demon-fang-attachment")?;
     fixture.enter_combat()?;
+    let demon_fang = native_technique(
+        &fixture.app.world().resource::<new_game::Session>().files(),
+        symphonia_constants::TechniqueId::DemonFangLloyd,
+    )?;
     let actor = ActorId::from_index(0)?;
     {
         let mut owner = fixture.app.world_mut().resource_mut::<Owner>();
         let Phase::Scene(scene) = &mut owner.phase else {
             unreachable!()
         };
-        scene
-            .core
-            .record_technique_acquisition(actor, TechniqueId(1))?;
+        scene.core.record_technique_acquisition(actor, demon_fang)?;
         let action = scene
             .core
-            .prepared_technique(actor, TechniqueId(1))
+            .prepared_technique(actor, demon_fang)
             .context("Demon Fang was not prepared")?
             .action;
         scene
@@ -1659,7 +1646,7 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
     let initial_uses = fixture
         .scene()
         .core
-        .technique_uses(actor, TechniqueId(1))
+        .technique_uses(actor, demon_fang)
         .unwrap();
     let mut sampled_swing = false;
     for tick in 0..120 {
@@ -1669,7 +1656,7 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
             .world()
             .resource::<input::Controls>()
             .clone()
-            .sample(&scene.settings);
+            .sample();
         let before = scene.core.snapshot();
         let random = scene.core.random_state();
         let (predicted, sources) = measurements.measure(|storage| {
@@ -1734,7 +1721,7 @@ fn demon_fang_predicts_weapon_trails_without_changing_committed_battle() -> Resu
         fixture
             .scene()
             .core
-            .technique_uses(actor, TechniqueId(1))
+            .technique_uses(actor, demon_fang)
             .unwrap()
             > initial_uses,
         "Demon Fang did not execute: clock {:?}, activity {:?}",

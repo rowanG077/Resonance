@@ -131,7 +131,7 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
         "save/load menu lost its saved slot"
     );
     let store = Store::new(output.join("slots"));
-    let bytes = store.read(Kind::Save, &SlotId::new("b-009")?)?;
+    let bytes = store.read(&SlotId::new("b-009")?)?;
     let (_, SceneCheckpoint::Field(persisted)) =
         resonance_persistence::decode(&bytes)?.into_parts()
     else {
@@ -154,7 +154,7 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
         "loaded memory circle did not resume ordinary updates"
     );
     // The separate title-loading probe opens A-001 after starting a fresh process.
-    store.write(Kind::Save, &SlotId::new("a-001")?, &bytes)?;
+    store.write(&SlotId::new("a-001")?, &bytes)?;
     fs::write(
         output.join("result.json"),
         serde_json::to_vec_pretty(&serde_json::json!({
