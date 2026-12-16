@@ -53,19 +53,25 @@ struct Loadout {
     recent_compound_ex_skills: BTreeSet<ExSkillKey>,
 }
 
-// Remember relative positions so an unchanged loadout round trips in order.
-fn park<T>(active: &mut Vec<T>, inactive: &mut Vec<(usize, T)>, unavailable: impl Fn(&T) -> bool) {
-    if !active.iter().any(&unavailable) {
-        return;
+// Saved indices count both active and missing entries. Rebuild that order
+// before partitioning again, even if only one of several entries has returned.
+fn merge<T>(active: &mut Vec<T>, inactive: &mut Vec<(usize, T)>) {
+    for (index, value) in inactive.drain(..) {
+        active.insert(index.min(active.len()), value);
     }
-    for (index, value) in std::mem::take(active).into_iter().enumerate() {
-        if unavailable(&value) {
-            inactive.push((index, value));
-        } else {
-            active.push(value);
+}
+
+fn park<T>(active: &mut Vec<T>, inactive: &mut Vec<(usize, T)>, unavailable: impl Fn(&T) -> bool) {
+    debug_assert!(inactive.is_empty());
+    if active.iter().any(&unavailable) {
+        for (index, value) in std::mem::take(active).into_iter().enumerate() {
+            if unavailable(&value) {
+                inactive.push((index, value));
+            } else {
+                active.push(value);
+            }
         }
     }
-    inactive.sort_by_key(|(index, _)| *index);
 }
 
 fn reconcile<T: Ord>(
@@ -153,20 +159,16 @@ impl Party {
 
     fn recover_roster(&mut self, data: &SessionData) -> anyhow::Result<()> {
         let inactive = Arc::make_mut(&mut self.inactive);
-        park(&mut self.members, &mut inactive.members, |m| {
-            !data.characters.contains_key(&m.character)
-        });
-        park(&mut self.formation, &mut inactive.formation, |key| {
-            inactive.members.iter().any(|(_, m)| &m.character == key)
-        });
-        for (index, mut member) in inactive
-            .members
-            .extract_if(.., |(_, m)| data.characters.contains_key(&m.character))
-        {
+        for (_, member) in &mut inactive.members {
+            if !data.characters.contains_key(&member.character) {
+                continue;
+            }
+            // Recheck shortcuts against assignments made while the owner was absent.
             let saved = inactive
                 .loadouts
                 .entry(member.character.clone())
                 .or_default();
+            merge(&mut member.arte_bindings, &mut saved.arte_bindings);
             saved
                 .arte_bindings
                 .extend(member.arte_bindings.drain(..).enumerate());
@@ -178,16 +180,24 @@ impl Party {
                         .or_insert(member.strategy);
                 }
             }
-            self.members.insert(index.min(self.members.len()), member);
         }
-        for (index, key) in inactive
-            .formation
-            .extract_if(.., |(_, key)| data.characters.contains_key(key))
-        {
-            if self.formation.len() < MAX_FORMATION_SIZE {
-                self.formation.insert(index.min(self.formation.len()), key);
+        merge(&mut self.members, &mut inactive.members);
+        park(&mut self.members, &mut inactive.members, |m| {
+            !data.characters.contains_key(&m.character)
+        });
+        let missing =
+            |key: &CharacterKey| inactive.members.iter().any(|(_, m)| &m.character == key);
+        // Keep any new recruits the player added while the formation was smaller.
+        let mut occupied = self.formation.iter().filter(|key| !missing(key)).count();
+        inactive.formation.retain(|(_, key)| {
+            if missing(key) {
+                return true;
             }
-        }
+            occupied += 1;
+            occupied <= MAX_FORMATION_SIZE
+        });
+        merge(&mut self.formation, &mut inactive.formation);
+        park(&mut self.formation, &mut inactive.formation, missing);
         for (_, member) in &mut inactive.members {
             member.rules = None;
         }
@@ -229,6 +239,7 @@ impl Inactive {
                 member
                     .arte_bindings
                     .iter()
+                    .filter(|binding| !saved.techniques.contains(&binding.technique))
                     .filter_map(|binding| binding.chord.stored_inputs()),
             );
         }
@@ -247,23 +258,23 @@ impl Inactive {
                         .is_some_and(|owner| owner.allowed_techniques.contains(&s.technique))
                 });
             }
-            for (index, binding) in saved.arte_bindings.extract_if(.., |(_, binding)| {
-                member.techniques.contains(&binding.technique)
-            }) {
-                if !member
-                    .arte_bindings
-                    .iter()
-                    .any(|b| b.technique == binding.technique)
-                    && binding
-                        .chord
-                        .stored_inputs()
-                        .is_some_and(|inputs| assigned.insert(inputs))
-                {
-                    member
+            saved.arte_bindings.retain(|(_, binding)| {
+                !member.techniques.contains(&binding.technique)
+                    || (!member
                         .arte_bindings
-                        .insert(index.min(member.arte_bindings.len()), binding);
-                }
-            }
+                        .iter()
+                        .any(|b| b.technique == binding.technique)
+                        && binding
+                            .chord
+                            .stored_inputs()
+                            .is_some_and(|inputs| assigned.insert(inputs)))
+            });
+            merge(&mut member.arte_bindings, &mut saved.arte_bindings);
+            park(
+                &mut member.arte_bindings,
+                &mut saved.arte_bindings,
+                |binding| saved.techniques.contains(&binding.technique),
+            );
         }
         self.loadouts
             .retain(|_, saved| *saved != Loadout::default());
@@ -354,12 +365,6 @@ impl Loadout {
         for (slot, old) in member.shortcuts.iter_mut().zip(&mut self.shortcuts) {
             selection(slot, old, available);
         }
-        park(
-            &mut member.arte_bindings,
-            &mut self.arte_bindings,
-            |binding| !available(&binding.technique),
-        );
-
         let ex = data
             .rules
             .as_ref()
