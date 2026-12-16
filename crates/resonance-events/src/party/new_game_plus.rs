@@ -75,7 +75,7 @@ impl Party {
                 .ok_or_else(|| anyhow::anyhow!("EX gem definitions are missing"))?;
             for id in &rules.ex_skills.gem_items {
                 if let Some(&count) = self.items.get(id) {
-                    next.change_item(data, id, count as i8)
+                    next.change_item(data, id, i32::from(count))
                         .map_err(anyhow::Error::msg)?;
                 }
             }
@@ -96,7 +96,7 @@ impl Party {
             next.monster_book_complete = self.monster_book_complete;
         }
         if has(Benefit::CollectorsBook) {
-            next.found_items = self.found_items.clone();
+            next.found_items.extend(self.found_items.iter().cloned());
             next.collectors_book_complete = self.collectors_book_complete;
         }
         if has(Benefit::WorldMap) {
@@ -134,13 +134,6 @@ impl Party {
                     .is_some_and(|rules| previous.costume_title(&rules.titles).is_some())
                 {
                     member.costume = previous.costume.clone();
-                } else if let Some(namespace) = &data.namespace
-                    && let Some(costume) = &namespace
-                        .catalogue::<resonance_content::characters::Entry>()?
-                        .get(&member.character)?
-                        .title_carry_reset_costume
-                {
-                    member.costume = costume.clone();
                 }
             }
             if has(Benefit::Tech) {
@@ -203,12 +196,12 @@ impl crate::GameWorld {
             .purchases
             .as_ref()
             .is_some_and(|selected| selected.contains(&Benefit::MiniGames));
-        let cleared = if keep_games {
-            vec![START..MINIGAME_GLOBALS.start, MINIGAME_GLOBALS.end..END]
+        let cleared: &[_] = if keep_games {
+            &[START..MINIGAME_GLOBALS.start, MINIGAME_GLOBALS.end..END]
         } else {
-            vec![START..END]
+            std::slice::from_ref(&(START..END))
         };
-        for range in &cleared {
+        for range in cleared {
             // Check both boundaries before changing the party or its memory.
             let _ = memory.asset_cells(range.clone())?;
         }
@@ -223,7 +216,7 @@ impl crate::GameWorld {
         });
         let zero = symphonia_script_vm::Memory::default();
         for range in cleared {
-            memory.copy_from(&zero, range)?;
+            memory.copy_from(&zero, range.clone())?;
         }
         if !has(Benefit::PlayTime) {
             self.played_ticks = 0;
@@ -247,20 +240,13 @@ mod tests {
         let mut party = Party::new(&data, Default::default()).unwrap();
         party.battles.total = 500;
         party.battles.maximum_combo = 99;
-        party.battles.deaths.insert(key(0), 250);
+        party.battles.record_actor_result(&key(0), 0, 250, 0);
         party.battles.battle_gel_used = true;
         party.battles.lloyd_non_wooden_blade_used = true;
         party.battles.ordinary_escape_used = true;
         party.battles.hunting_symbol = Some(key(42));
         party.battles.hunting_streak = 4;
-        // Saves predating the separate eligibility flag retain their restrictions.
-        let mut old_save = serde_json::to_value(&party).unwrap();
-        old_save["battles"]
-            .as_object_mut()
-            .unwrap()
-            .remove("death_this_run");
-        let mut party: Party = serde_json::from_value(old_save).unwrap();
-        assert!(party.battles.has_death_this_run());
+        assert!(party.battles.death_this_run);
         party.new_game_plus.purchases = Some([Benefit::BattleInfo].into());
         party.start_new_game_plus(&data).unwrap();
         let mut party: Party =
@@ -272,12 +258,12 @@ mod tests {
         assert!(!party.battles.battle_gel_used);
         assert!(!party.battles.lloyd_non_wooden_blade_used);
         assert!(!party.battles.ordinary_escape_used);
-        assert!(!party.battles.has_death_this_run());
+        assert!(!party.battles.death_this_run);
         assert_eq!(party.battles.hunting_symbol, None);
         party.battles.record_actor_result(&key(0), 0, 0, 0);
-        assert!(!party.battles.has_death_this_run());
+        assert!(!party.battles.death_this_run);
         party.battles.record_actor_result(&key(0), 0, 1, 0);
-        assert!(party.battles.has_death_this_run());
+        assert!(party.battles.death_this_run);
         assert_eq!(party.battles.deaths[&key(0)], 250);
     }
 
@@ -312,6 +298,7 @@ mod tests {
             (true, 2, 1, true),
         ] {
             let mut party = Party::new(&data, Default::default()).unwrap();
+            assert_eq!(party.members[6].costume, presea_story);
             let equipped = if equipped == 1 {
                 default_title.clone()
             } else {
@@ -354,14 +341,7 @@ mod tests {
                 party.members[1].costume,
                 costumes::Key::new("costumes/test-2").unwrap()
             );
-            assert_eq!(
-                party.members[6].costume,
-                if carry {
-                    presea_story.clone()
-                } else {
-                    costumes::Key::new("costumes/test-7").unwrap()
-                }
-            );
+            assert_eq!(party.members[6].costume, presea_story);
             let loaded: Party =
                 serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
             assert_eq!(loaded.members[0].costume, party.members[0].costume);
@@ -370,8 +350,8 @@ mod tests {
 
     #[test]
     fn a_new_run_keeps_only_purchased_progress_and_resets_story_and_vitals() {
-        let data = crate::party::tests::data();
         for carry in [false, true] {
+            let mut data = crate::party::tests::data();
             let mut party = Party::new(&data, Default::default()).unwrap();
             party.game_clears = 2;
             party.grade_hundredths = 12345;
@@ -393,6 +373,7 @@ mod tests {
                     Benefit::MemoryCircles,
                     Benefit::MiniGames,
                     Benefit::ThirtyItems,
+                    Benefit::CollectorsBook,
                 ]
                 .into()
             } else {
@@ -411,6 +392,7 @@ mod tests {
             memory
                 .write(0x188, symphonia_script::Width::S32, 200)
                 .unwrap();
+            data.initial.items.insert(key(3), 1);
             world.start_new_game_plus(&mut memory, &data).unwrap();
             assert_eq!(memory.read(0x40, symphonia_script::Width::S32).unwrap(), 0);
             assert_eq!(
@@ -432,7 +414,9 @@ mod tests {
             assert!(!party.new_game_plus.cleared);
             assert!(party.new_game_plus.purchases.is_none());
             assert_eq!(party.gald, if carry { 789 } else { 0 });
-            assert!(party.items.is_empty());
+            assert_eq!(party.items, data.initial.items);
+            assert!(party.found_items.contains(&key(3)));
+            assert_eq!(party.found_items.contains(&key(1)), carry);
             let member = &party.members[0];
             assert_eq!(member.name.as_deref(), Some("Player"));
             assert_eq!(member.ailments, Default::default());

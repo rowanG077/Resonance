@@ -1,6 +1,8 @@
-//! Save admission repairs amounts with unambiguous bounds; IDs still validate.
+//! Adapt saved progress to the active content before validating live gameplay state.
 use super::*;
 
+mod inactive;
+pub(crate) use inactive::Inactive;
 mod numbers;
 mod selections;
 pub(super) use numbers::{array, counts, number};
@@ -9,8 +11,13 @@ mod tests;
 
 impl Party {
     /// Clamp edited save values to gameplay limits, then validate the result.
-    /// This never substitutes unknown characters, equipment, skills or locations.
     pub fn recover(&mut self, data: &SessionData) -> anyhow::Result<()> {
+        // Scripts may briefly remove the last member, but a saved scene needs a leader.
+        anyhow::ensure!(
+            !self.formation.is_empty(),
+            "saved party has no active members"
+        );
+        self.recover_content(data)?;
         self.bind_rules(data);
         self.gald = self.gald.min(MAX_GALD);
         self.grade_hundredths = self.grade_hundredths.min(MAX_GRADE);
@@ -37,10 +44,8 @@ impl Party {
         // Vitals depend on equipment and EX skills. Check their references before
         // calculating maxima so a broken save produces an error rather than a panic.
         self.recover_selections();
-        let max_level = data.experience.len().saturating_sub(1).min(255) as u8;
+        let max_level = data.max_level();
         anyhow::ensure!(max_level > 0, "missing experience levels");
-        let mut saved_combos = BTreeSet::new();
-        let mut assigned_slots = BTreeSet::new();
         for member in &mut self.members {
             member.level = member.level.clamp(1, max_level);
             member.experience = member.experience.min(MAX_EXPERIENCE);
@@ -59,31 +64,6 @@ impl Party {
             }
             member.validate_loadout(data)?;
             member.clamp_vitals();
-            let mut assigned_artes = BTreeSet::new();
-            for mut binding in std::mem::take(&mut member.arte_bindings) {
-                let mut saved_inputs = binding.chord.0.clone();
-                saved_inputs.sort();
-                // Migration must not hide malformed or unknown assignments.
-                anyhow::ensure!(
-                    member.techniques.contains(&binding.technique)
-                        && binding.chord.validate_shape().is_ok()
-                        && assigned_artes.insert(binding.technique.clone())
-                        && saved_combos.insert(saved_inputs),
-                    "invalid saved arte assignment"
-                );
-                if !binding
-                    .chord
-                    .single_direction_per_source(&self.settings.preferences.keymap)
-                {
-                    continue;
-                }
-                binding.chord = binding.chord.normalized(&self.settings.preferences.keymap);
-                // Old left/right bindings can merge. Keep the first saved owner;
-                // later conflicting slots become visibly unassigned in the menu.
-                if assigned_slots.insert(binding.chord.0.clone()) {
-                    member.arte_bindings.push(binding);
-                }
-            }
         }
         self.validate(data)
     }

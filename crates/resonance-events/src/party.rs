@@ -33,7 +33,7 @@ mod techniques;
 mod travel;
 pub use conditions::{Ailments, Poison, StatBuff};
 pub use cooking::{Cooking, CookingError, Meal};
-pub use items::EncounterModifier;
+pub use items::{EncounterModifier, EquipmentInventoryFull};
 pub use stats::{EquipmentTraits, Stats};
 pub use travel::Travel;
 
@@ -55,7 +55,6 @@ pub struct Member {
     pub title: TitleKey,
     pub titles: BTreeSet<TitleKey>,
     /// Negative favors technical arts; positive favors strike arts.
-    #[serde(default)]
     #[serde(deserialize_with = "recovery::number")]
     pub technique_balance: i8,
     pub affinity: i32,
@@ -78,7 +77,6 @@ pub struct Member {
     pub equipment: [Option<ItemKey>; 6],
     pub techniques: BTreeSet<ArteKey>,
     pub shortcuts: [Option<ArteKey>; 4],
-    #[serde(default)]
     pub unison_arte: Option<ArteKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub arte_bindings: Vec<resonance_content::input::ArteBinding>,
@@ -87,16 +85,12 @@ pub struct Member {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(deserialize_with = "recovery::counts")]
     pub technique_uses: BTreeMap<ArteKey, u16>,
-    #[serde(default)]
     pub assist_shortcuts: [Option<TechniqueShortcut>; 2],
     /// Action, skill/magic policy, and starting position.
-    #[serde(default)]
     pub strategy: [u8; 3],
-    #[serde(default, deserialize_with = "recovery::counts")]
+    #[serde(deserialize_with = "recovery::counts")]
     pub cooking: BTreeMap<RecipeKey, u8>,
-    #[serde(default)]
     pub ex_skills: [Option<ExSkillKey>; 4],
-    #[serde(default)]
     pub ex_gems: [u8; 4],
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub compound_ex_skills: BTreeSet<ExSkillKey>,
@@ -120,10 +114,21 @@ impl Member {
             .characters
             .get(key)
             .ok_or_else(|| anyhow::anyhow!("character {key} is not playable"))?;
+        // The session keeps the preloaded base costume even when the story
+        // starts this member in another outfit.
+        let starting_outfit = if let Some(namespace) = &data.namespace {
+            namespace
+                .catalogue()?
+                .get(key)?
+                .title_carry_reset_costume
+                .as_ref()
+        } else {
+            None
+        };
         let member = Self {
             character: key.clone(),
             name: None,
-            costume: character.costume.clone(),
+            costume: starting_outfit.unwrap_or(&character.costume).clone(),
             rules: data.rules.clone(),
             title: character.title.clone(),
             titles: character.titles.clone(),
@@ -146,11 +151,7 @@ impl Member {
                 .as_ref()
                 .and_then(|rules| {
                     character.allowed_techniques.iter().find(|id| {
-                        character.techniques.contains(id)
-                            && rules
-                                .techniques
-                                .get(*id)
-                                .is_some_and(|tech| tech.unison_usable)
+                        character.techniques.contains(id) && rules.can_assign_unison(key, id)
                     })
                 })
                 .cloned(),
@@ -263,8 +264,7 @@ pub struct TechniqueShortcut {
 }
 
 #[cfg(test)]
-#[path = "../../game/tests/common/menu_fixture.rs"]
-mod native_test_source;
+use crate::menu_fixture as native_test_source;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -334,11 +334,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn native_data() -> SessionData {
-        static SOURCE: std::sync::OnceLock<(
-            tempfile::TempDir,
-            resonance_content::library::Library,
-        )> = std::sync::OnceLock::new();
-        let (_, library) = SOURCE.get_or_init(|| {
+        static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
+            std::sync::OnceLock::new();
+        let library = SOURCE.get_or_init(|| {
             native_source::library_with(|root| {
                 let path = resonance_content::session::PARTY_RULES;
                 let mut rules: serde_json::Value =
@@ -355,6 +353,7 @@ pub(crate) mod tests {
                 Ok(())
             })
             .unwrap()
+            .1
         });
         SessionData::load(&native_source::files(library).unwrap()).unwrap()
     }
@@ -369,7 +368,6 @@ pub(crate) mod tests {
         SessionData {
             rules: None,
             namespace: None,
-            version: 1,
             experience: vec![0, 0, 10, 30, 60],
             initial: resonance_content::session::NewGameDefaults {
                 start_field: key(0),
@@ -500,40 +498,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn initial_party_must_satisfy_save_limits() {
+    fn saved_overlimit_is_a_percentage() {
         let mut data = data();
-        data.initial.formation = data.initial.members.clone();
-        assert!(data.validate().is_err());
-        data.initial.formation.truncate(MAX_FORMATION_SIZE);
-        data.initial.gald = MAX_GALD + 1;
-        assert!(data.validate().is_err());
-        data.initial.gald = MAX_GALD;
-        data.experience.push(MAX_EXPERIENCE + 1);
-        assert!(data.validate().is_err());
-        data.experience.pop();
-        data.characters.get_mut(&key(0)).unwrap().experience = MAX_EXPERIENCE + 1;
-        assert!(data.validate().is_err());
-        data.characters.get_mut(&key(0)).unwrap().experience = MAX_EXPERIENCE;
-        data.characters.get_mut(&key(0)).unwrap().shortcuts[0] = Some(key(10));
-        assert!(data.validate().is_err());
-        data.characters
-            .get_mut(&key(0))
-            .unwrap()
-            .techniques
-            .insert(key(10));
         for percentage in [0, 100] {
             data.characters.get_mut(&key(0)).unwrap().overlimit = percentage;
-            data.validate().unwrap();
             let mut party = Party::new(&data, Default::default()).unwrap();
             party.validate(&data).unwrap();
             for invalid in [101, 255] {
                 party.members[0].overlimit = invalid;
                 assert!(party.validate(&data).is_err());
             }
-        }
-        for invalid in [101, 255] {
-            data.characters.get_mut(&key(0)).unwrap().overlimit = invalid;
-            assert!(data.validate().is_err());
         }
     }
 
@@ -556,14 +530,17 @@ pub(crate) mod tests {
         let definition = character.clone();
         data.characters.insert(added.clone(), definition);
         let mut party = Party::new(&data, Default::default()).unwrap();
+        party.formation = data.initial.members[..MAX_FORMATION_SIZE].to_vec();
+        assert!(!party.add_member(&data, &added).unwrap());
         assert!(party.member(&added).is_none());
+        party.formation = data.initial.formation.clone();
         assert!(party.add_member(&data, &added).unwrap());
         assert!(!party.add_member(&data, &added).unwrap());
         assert_eq!(party.members.last().unwrap().character, added);
         party.members[0].technique_uses.insert(key(11), 42);
         let saved = crate::SavedProgress {
             script_globals: vec![0; 0x100],
-            legacy_assets: Vec::new(),
+            script_assets: Vec::new(),
             party,
             event_flags: Default::default(),
             event_records: Default::default(),
@@ -582,21 +559,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn technique_catalogues_validate_membership_without_import_mask_limits() {
+    fn starting_techniques_are_not_limited_to_a_64_bit_mask() {
         let mut data = data();
         let character = data.characters.get_mut(&key(0)).unwrap();
         character.allowed_techniques = (1..=65).map(key).collect();
         character.techniques = character.allowed_techniques.iter().cloned().collect();
         character.level_techniques = [(2, character.allowed_techniques.clone())].into();
-        data.validate().unwrap();
-        data.characters
-            .get_mut(&key(0))
-            .unwrap()
-            .level_techniques
-            .get_mut(&2)
-            .unwrap()
-            .push(key(66));
-        assert!(data.validate().is_err());
+        let party = Party::new(&data, Default::default()).unwrap();
+        assert_eq!(party.members[0].techniques.len(), 65);
     }
 
     #[test]
@@ -1007,7 +977,7 @@ pub(crate) mod tests {
         }
         loaded.settings.preferences.learn_both_arte_paths = false;
         let encoded = serde_json::to_value(&loaded).unwrap();
-        assert!(encoded["settings"].get("learn_both_arte_paths").is_none());
+        assert_eq!(encoded["settings"]["learn_both_arte_paths"], false);
         let restored: Party = serde_json::from_value(encoded).unwrap();
         assert!(!restored.settings.preferences.learn_both_arte_paths);
         restored.validate(&data).unwrap();
@@ -1266,7 +1236,7 @@ pub(crate) mod tests {
 
         let error = party.equip_slot(&data, 0, 0, Some(&key(1))).unwrap_err();
 
-        assert_eq!(error, "unknown equipped item");
+        assert_eq!(error.to_string(), "unknown equipped item");
         assert_eq!(serde_json::to_value(&party).unwrap(), before);
 
         party.members[0].equipment[0] = None;
@@ -1275,7 +1245,10 @@ pub(crate) mod tests {
         party.validate(&data).unwrap();
         let before = serde_json::to_value(&party).unwrap();
         assert_eq!(
-            party.equip_slot(&data, 0, 0, Some(&key(1))).unwrap_err(),
+            party
+                .equip_slot(&data, 0, 0, Some(&key(1)))
+                .unwrap_err()
+                .to_string(),
             "equipment properties were not prepared for item items/test-1"
         );
         assert_eq!(serde_json::to_value(&party).unwrap(), before);
@@ -1552,27 +1525,44 @@ pub(crate) mod tests {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(from = "SavedSettings")]
 pub struct Settings {
-    // Save difficulty and whether both arte paths were enabled, so loading an
-    // older party after disabling that option can remove its opposite-path artes.
-    #[serde(flatten, serialize_with = "save_gameplay_settings")]
     pub preferences: resonance_content::menu_data::CustomizeSettings,
     /// Manual 0, semi-auto 1, auto 2; one entry per battle controller.
     pub battle_controls: [u8; 4],
 }
-fn save_gameplay_settings<S: serde::Serializer>(
-    preferences: &resonance_content::menu_data::CustomizeSettings,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeMap;
-    let mut map =
-        serializer.serialize_map(Some(1 + usize::from(preferences.learn_both_arte_paths)))?;
-    map.serialize_entry("battle_rank", &preferences.battle_rank)?;
-    if preferences.learn_both_arte_paths {
-        map.serialize_entry("learn_both_arte_paths", &true)?;
+
+/// Only the difficulty and arte-path choice affect restoring this playthrough.
+/// Device and display settings belong to config.toml.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedSettings {
+    battle_controls: [u8; 4],
+    battle_rank: u8,
+    learn_both_arte_paths: bool,
+}
+impl serde::Serialize for Settings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SavedSettings {
+            battle_controls: self.battle_controls,
+            battle_rank: self.preferences.battle_rank,
+            learn_both_arte_paths: self.preferences.learn_both_arte_paths,
+        }
+        .serialize(serializer)
     }
-    map.end()
+}
+impl From<SavedSettings> for Settings {
+    fn from(saved: SavedSettings) -> Self {
+        Self {
+            battle_controls: saved.battle_controls,
+            preferences: resonance_content::menu_data::CustomizeSettings {
+                battle_rank: saved.battle_rank,
+                learn_both_arte_paths: saved.learn_both_arte_paths,
+                ..Default::default()
+            },
+        }
+    }
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -1584,27 +1574,23 @@ impl Default for Settings {
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Party {
+    /// Progress for unavailable content travels with the party, outside live gameplay.
+    #[serde(default, skip_serializing_if = "recovery::Inactive::is_empty")]
+    pub(crate) inactive: std::sync::Arc<recovery::Inactive>,
     /// Saved Unison gauge; battle units are this value shifted left four.
-    #[serde(default)]
     #[serde(deserialize_with = "recovery::number")]
     pub unison_gauge: u8,
     pub battles: BattleStatistics,
-    #[serde(default)]
     pub new_game_plus: new_game_plus::State,
     /// Completed playthroughs, queried by original field scripts.
-    #[serde(default)]
     #[serde(deserialize_with = "recovery::number")]
     pub game_clears: u8,
-    #[serde(default)]
     pub battle_rules: crate::battle::Rules,
-    #[serde(default)]
     pub figurines: BTreeSet<resonance_content::figurine::Key>,
-    #[serde(default)]
     pub figurine_reserved_flags: BTreeSet<u16>,
-    #[serde(default)]
     pub monsters: BTreeMap<resonance_content::monster::Key, MonsterKnowledge>,
-    #[serde(default)]
     pub travel: Travel,
     pub cooking: Cooking,
     /// Unedited saves use the cooked defaults.
@@ -1615,13 +1601,11 @@ pub struct Party {
     /// Movement phase survives field transitions, but is not saved progression.
     #[serde(skip)]
     pub(crate) field_steps: u16,
-    #[serde(default)]
     pub viewed_skits:
         BTreeSet<resonance_content::resources::Key<resonance_content::skit::document::Definition>>,
     pub members: Vec<Member>,
     pub formation: Vec<CharacterKey>,
     pub field_leader: Option<CharacterKey>,
-    #[serde(default)]
     pub leader_locked: bool,
     #[serde(deserialize_with = "recovery::counts")]
     pub items: BTreeMap<ItemKey, u8>,
@@ -1630,14 +1614,10 @@ pub struct Party {
     #[serde(deserialize_with = "recovery::number")]
     pub gald: u32,
     /// Grade is stored in hundredths; script purchases use whole Grade amounts.
-    #[serde(default)]
     #[serde(deserialize_with = "recovery::number")]
     pub grade_hundredths: u32,
-    #[serde(default)]
     pub collectors_book_complete: bool,
-    #[serde(default)]
     pub monster_book_complete: bool,
-    #[serde(default)]
     pub figurine_book_complete: bool,
     #[serde(deserialize_with = "recovery::number")]
     pub spent_gald: u32,
@@ -1723,13 +1703,13 @@ impl Party {
     }
 
     pub fn add_member(&mut self, data: &SessionData, key: &CharacterKey) -> Result<bool, String> {
-        self.acquire_member(data, key)?;
-        let added = !self.formation.contains(key) && self.formation.len() < MAX_FORMATION_SIZE;
-        if added {
-            self.formation.push(key.clone());
+        if self.formation.len() >= MAX_FORMATION_SIZE || self.formation.contains(key) {
+            return Ok(false);
         }
+        self.acquire_member(data, key)?;
+        self.formation.push(key.clone());
         self.restore_field_leader();
-        Ok(added)
+        Ok(true)
     }
 
     pub fn restore_field_leader(&mut self) -> Option<CharacterKey> {
@@ -1794,12 +1774,19 @@ impl Party {
                     .all(|m| m.cooking.values().all(|&v| v <= MAX_COOKING_MASTERY)),
             "invalid saved cooking state"
         );
-        ensure!(
-            self.strategy_presets
-                .as_ref()
-                .is_none_or(|presets| presets.iter().all(|p| p.validate().is_ok())),
-            "invalid saved strategy presets"
-        );
+        if let Some(presets) = &self.strategy_presets {
+            for preset in presets {
+                preset.validate()?;
+                for member in &self.members {
+                    ensure!(
+                        preset.members.contains_key(&member.character),
+                        "saved strategy preset {} lacks orders for {}",
+                        preset.name,
+                        member.character
+                    );
+                }
+            }
+        }
         ensure!(
             !self.members.is_empty()
                 && self
@@ -1881,18 +1868,11 @@ impl Party {
                 member.arte_bindings.iter().all(|binding| member
                     .techniques
                     .contains(&binding.technique)
-                    && binding.chord.validate_shape().is_ok()
+                    && assigned_artes.insert(binding.technique.clone())
                     && binding
                         .chord
-                        .single_direction_per_source(&self.settings.preferences.keymap)
-                    && assigned_artes.insert(binding.technique.clone())
-                    && assigned_combos.insert(
-                        binding
-                            .chord
-                            .clone()
-                            .normalized(&self.settings.preferences.keymap)
-                            .0
-                    )),
+                        .stored_inputs()
+                        .is_some_and(|inputs| assigned_combos.insert(inputs))),
                 "invalid saved arte assignment"
             );
             let [max_hp, max_tp] = member.vitals_with_rules(data.rules.as_deref());
@@ -1905,7 +1885,7 @@ impl Party {
                         .all(|(v, count)| usize::from(*v) < count)
                     && (-MAX_TECHNIQUE_BALANCE..=MAX_TECHNIQUE_BALANCE)
                         .contains(&member.technique_balance)
-                    && usize::from(member.level) < data.experience.len()
+                    && member.level <= data.max_level()
                     && member.experience <= MAX_EXPERIENCE
                     && member.hp <= max_hp
                     && member.tp <= max_tp
@@ -1920,14 +1900,11 @@ impl Party {
                         .flatten()
                         .all(|id| member.techniques.contains(id))
                     && member.disabled_techniques.is_subset(&member.techniques)
+                    // A saved choice can outlive its member's opener or its placement.
                     && member
                         .unison_arte
                         .as_ref()
-                        .is_none_or(|id| member.techniques.contains(id)
-                            && data.rules.as_ref().is_none_or(|rules| rules
-                                .techniques
-                                .get(id)
-                                .is_some_and(|t| t.unison_usable)))
+                        .is_none_or(|id| member.techniques.contains(id))
                     && member
                         .technique_uses
                         .iter()
@@ -1942,7 +1919,6 @@ impl Party {
     }
 
     pub fn new(data: &SessionData, settings: Settings) -> anyhow::Result<Self> {
-        data.validate()?;
         Ok(Self {
             new_game_plus: Default::default(),
             game_clears: 0,
@@ -1966,6 +1942,7 @@ impl Party {
             battle_rules: Default::default(),
             monsters: BTreeMap::new(),
             figurines: BTreeSet::new(),
+            inactive: Default::default(),
             figurine_reserved_flags: BTreeSet::new(),
             travel: Travel::default(),
             field_leader: Some(data.initial.leader.clone()),
@@ -1973,7 +1950,7 @@ impl Party {
             strategy_presets: None,
             viewed_skits: BTreeSet::new(),
             items: data.initial.items.clone(),
-            found_items: BTreeSet::new(),
+            found_items: data.initial.items.keys().cloned().collect(),
             recent_items: Vec::new(),
             gald: data.initial.gald,
             grade_hundredths: 0,
@@ -1988,7 +1965,7 @@ impl Party {
         &mut self,
         data: &SessionData,
         id: &ItemKey,
-        delta: i8,
+        delta: i32,
     ) -> Result<bool, String> {
         let item = data.items.get(id).ok_or("unknown item")?;
         let limit = self.item_limit(item);
@@ -1996,7 +1973,9 @@ impl Party {
         if delta > 0 && previous == limit || delta <= 0 && previous == 0 {
             return Ok(false);
         }
-        let count = (i16::from(previous) + i16::from(delta)).clamp(0, i16::from(limit)) as u8;
+        let count = i32::from(previous)
+            .saturating_add(delta)
+            .clamp(0, i32::from(limit)) as u8;
         if count == 0 {
             self.items.remove(id);
         } else {
@@ -2016,7 +1995,9 @@ impl Party {
         member: usize,
         slot: usize,
     ) -> Result<(), String> {
-        self.equip_slot(data, member, slot, None).map(|_| ())
+        self.equip_slot(data, member, slot, None)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
     pub fn equip(&mut self, data: &SessionData, member: usize, id: &ItemKey) -> Result<(), String> {
         let item = data.items.get(id).ok_or("unknown item")?;
@@ -2032,7 +2013,9 @@ impl Party {
         else {
             return Ok(());
         };
-        self.equip_slot(data, member, slot, Some(id)).map(|_| ())
+        self.equip_slot(data, member, slot, Some(id))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
     pub fn add_gald(&mut self, amount: i32) -> u32 {
         let previous = self.gald;
@@ -2090,7 +2073,7 @@ impl Party {
         title_growth: Option<[u8; 7]>,
         mut random: impl FnMut() -> u32,
     ) -> Result<(), String> {
-        if level == 0 || usize::from(level) >= data.experience.len() {
+        if level == 0 || level > data.max_level() {
             return Err("invalid target level".into());
         }
         let member = self.members.get_mut(index).ok_or("unknown party member")?;
@@ -2126,11 +2109,8 @@ impl Party {
             .ok_or("unknown character definition")?;
         member.experience = member.experience.saturating_add(amount).min(MAX_EXPERIENCE);
         let mut learned = ExperienceGain::default();
-        while member.level < 250
-            && data
-                .experience
-                .get(usize::from(member.level) + 1)
-                .is_some_and(|&threshold| member.experience >= threshold)
+        while member.level < data.max_level()
+            && member.experience >= data.experience[usize::from(member.level) + 1]
         {
             member.grow_level(definition, Some(title_growth), &mut random);
             let techniques = member.acquire_level_techniques(definition, &can_learn)?;

@@ -21,7 +21,7 @@ impl Poison {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(deny_unknown_fields)]
 pub struct Ailments {
     pub poison: Poison,
     pub paralysis: bool,

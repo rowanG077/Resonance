@@ -33,9 +33,7 @@ impl Member {
     pub fn technique_cost(&self, data: &MenuData, id: &ArteKey, at_save_point: bool) -> u16 {
         if at_save_point
             && let Some(cost) = self
-                .ex_skills
-                .iter()
-                .flatten()
+                .equipped_ex(&data.ex_skills)
                 .filter_map(|skill| data.ex_skills.skills.get(skill)?.save_point_tp_cost)
                 .min()
         {
@@ -59,15 +57,10 @@ impl Party {
         technique: Option<ArteKey>,
     ) -> Result<bool, String> {
         let target = self.members.get_mut(member).ok_or("Unknown character.")?;
-        if let Some(id) = &technique {
-            if !target.techniques.contains(id)
-                || !data
-                    .techniques
-                    .get(id)
-                    .is_some_and(|tech| tech.unison_usable)
-            {
-                return Err("Choose a learned arte available for Unison.".into());
-            }
+        if let Some(id) = &technique
+            && (!target.techniques.contains(id) || !data.can_assign_unison(&target.character, id))
+        {
+            return Err("Choose a learned arte available for Unison.".into());
         }
         let changed = target.unison_arte != technique;
         target.unison_arte = technique;
@@ -313,10 +306,11 @@ impl Party {
             character: target.character.clone(),
             technique: technique.clone(),
         };
-        if let Some(owner) = self.arte_binding_owner(&chord) {
-            if owner != destination && Some(owner.clone()) != replace {
-                return Err("This combo is assigned to another arte.".into());
-            }
+        if let Some(owner) = self.arte_binding_owner(&chord)
+            && owner != destination
+            && Some(owner.clone()) != replace
+        {
+            return Err("This combo is assigned to another arte.".into());
         }
         if target
             .arte_bindings
@@ -347,7 +341,7 @@ mod binding_tests {
     use resonance_content::input::{InputChord, PhysicalInput, StandardAction};
     #[test]
     fn one_combo_per_arte_replaces_roundtrips_and_is_cleared_when_forgotten() {
-        let (_, _, mut party) = fixture();
+        let (data, _, mut party) = fixture();
         party.members[0].techniques.insert(arte(10));
         let map = party.settings.preferences.keymap.clone();
         for action in StandardAction::ALL {
@@ -391,6 +385,20 @@ mod binding_tests {
         restored.remove_technique(0, &arte(10));
         assert_eq!(restored.members[0].unison_arte, None);
         assert!(restored.members[0].arte_bindings.is_empty());
+
+        // The default movement keys are ordinary keys after rebinding.
+        let key = |name: &str| PhysicalInput::Key(name.into());
+        let map = &mut party.settings.preferences.keymap;
+        map.assign(StandardAction::MoveLeft, key("KeyJ"));
+        map.assign(StandardAction::MoveUp, key("KeyI"));
+        let chord = InputChord(vec![key("KeyA"), key("KeyW")]);
+        party
+            .assign_arte_binding(0, arte(10), chord.clone())
+            .unwrap();
+        let mut loaded: Party =
+            serde_json::from_slice(&serde_json::to_vec(&party).unwrap()).unwrap();
+        loaded.recover(&data).unwrap();
+        assert_eq!(loaded.members[0].arte_bindings[0].chord, chord);
     }
     #[test]
     fn global_combo_transfer_requires_the_current_owner_and_is_atomic() {
@@ -501,7 +509,7 @@ mod binding_tests {
         party.members[1].techniques.insert(arte(10));
         let chord = InputChord(vec![
             PhysicalInput::Key("Enter".into()),
-            PhysicalInput::Key("KeyW".into()),
+            PhysicalInput::Key("ArrowUp".into()),
         ]);
         party
             .assign_arte_binding(0, arte(10), chord.clone())

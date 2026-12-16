@@ -1,36 +1,16 @@
 //! Knowledge acquired about an encountered enemy; catalogue data stays in content.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MonsterKnowledge {
     pub seen: bool,
     pub scanned: bool,
-    #[serde(default)]
     pub weakness_known: bool,
-    #[serde(default)]
     pub resistance_known: bool,
     pub drops: [bool; 2],
     pub steal: bool,
     pub location: bool,
     /// Highest encountered repeat-battle variant, zero for the base statistics.
     pub variant: u8,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn elemental_knowledge_round_trips_script_flags_and_old_saves_default_to_unknown() {
-        let old = r#"{"seen":true,"scanned":false,"drops":[false,false],"steal":false,"location":false,"variant":0}"#;
-        let mut knowledge: MonsterKnowledge = serde_json::from_str(old).unwrap();
-        assert!(!knowledge.weakness_known && !knowledge.resistance_known);
-        for flags in [0, 1, 0x40, 0x80, 0xc0, 0xff] {
-            knowledge.set_script_flags(flags);
-            assert_eq!(knowledge.script_flags(), flags);
-            let decoded: MonsterKnowledge =
-                serde_json::from_slice(&serde_json::to_vec(&knowledge).unwrap()).unwrap();
-            assert_eq!(decoded.script_flags(), flags);
-        }
-    }
 }
 
 impl Default for MonsterKnowledge {
@@ -83,5 +63,23 @@ impl MonsterKnowledge {
         self.location = location;
         self.weakness_known = weakness;
         self.resistance_known = resistance;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elemental_knowledge_round_trips_script_flags() {
+        let mut knowledge = MonsterKnowledge::default();
+        assert!(!knowledge.weakness_known && !knowledge.resistance_known);
+        for flags in [0, 1, 0x40, 0x80, 0xc0, 0xff] {
+            knowledge.set_script_flags(flags);
+            assert_eq!(knowledge.script_flags(), flags);
+            let decoded: MonsterKnowledge =
+                serde_json::from_slice(&serde_json::to_vec(&knowledge).unwrap()).unwrap();
+            assert_eq!(decoded.script_flags(), flags);
+        }
     }
 }
