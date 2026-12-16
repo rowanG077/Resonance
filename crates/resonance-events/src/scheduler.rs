@@ -3,10 +3,10 @@ use crate::ResourceLibrary;
 use crate::native::{EventAction, EventCommand, NativeHost};
 use crate::operation::Wait;
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 use symphonia_constants::{EventKind, GlobalId};
-use symphonia_script::Program;
 use symphonia_script::scenario::known_global_address;
+use symphonia_script::{Program, authored::AssetReference};
 use symphonia_script_vm::{Memory, RunEvent, Vm};
 
 struct Instance {
@@ -131,6 +131,9 @@ impl EventRuntime {
         }
     }
 
+    pub fn program(&self) -> &Program {
+        &self.program
+    }
     pub fn resources(&self) -> &ResourceLibrary {
         &self.resources
     }
@@ -213,11 +216,10 @@ impl EventRuntime {
             return Ok(self.world.resource_requests.is_empty());
         }
         let library = self.resources.namespace().map_err(anyhow::Error::msg)?;
-        let costumes = library.catalogue::<resonance_content::costumes::Entry>()?;
         let models = party
             .members
             .iter()
-            .map(|member| Ok(costumes.get(&member.costume)?.field.clone()))
+            .map(|member| member.costume.field_model(library))
             .collect::<Result<std::collections::BTreeSet<_>>>()?;
         for model in models.into_iter().flatten() {
             let selection = ResourceSelection::Model {
@@ -479,11 +481,23 @@ impl EventRuntime {
         self.world.script_state = saved.script_state.clone();
         Ok(())
     }
-    /// Resource references actually inherited by a selected skit's shared-memory copy.
-    pub fn assets(&self) -> Result<Vec<symphonia_script::authored::AssetReference>> {
+    /// Fields and worlds retire the source scene's locals. A skit suspends its
+    /// parent and can read the local bank as well.
+    pub const PERSISTENT_MEMORY: Range<u16> = 0..crate::persistent::GLOBAL_BYTES;
+    pub const SKIT_MEMORY: Range<u16> = 0..0x2000;
+
+    pub fn persistent_assets(&self) -> Result<Vec<AssetReference>> {
+        self.inherited_assets(Self::PERSISTENT_MEMORY)
+    }
+
+    pub fn skit_assets(&self) -> Result<Vec<AssetReference>> {
+        self.inherited_assets(Self::SKIT_MEMORY)
+    }
+
+    fn inherited_assets(&self, range: Range<u16>) -> Result<Vec<AssetReference>> {
         Ok(self
             .memory
-            .asset_cells(0..0x2000)?
+            .asset_cells(range)?
             .map(|cell| cell.asset.clone())
             .chain(
                 self.world
@@ -548,11 +562,11 @@ impl EventRuntime {
     }
     pub fn save_progress(&self) -> Result<crate::SavedProgress> {
         ensure!(!self.failed, "cannot save a failed event runtime");
-        let (script_globals, legacy_assets) =
+        let (script_globals, script_assets) =
             crate::persistent::capture_script_memory(&self.memory)?;
         Ok(crate::SavedProgress {
             script_globals,
-            legacy_assets,
+            script_assets,
             party: self
                 .world
                 .party
@@ -571,7 +585,7 @@ impl EventRuntime {
     pub fn persistent_state(&self) -> Result<crate::PersistentState> {
         ensure!(!self.failed, "cannot transfer a failed event runtime");
         let mut memory = Memory::default();
-        memory.copy_from(&self.memory, 0..crate::persistent::GLOBAL_BYTES)?;
+        memory.copy_from(&self.memory, Self::PERSISTENT_MEMORY)?;
         Ok(crate::PersistentState {
             memory,
             gameplay_random: self.world.gameplay_random,
@@ -813,8 +827,12 @@ impl EventRuntime {
             .clone();
         match event {
             Some(LocationEvent::Task { function }) => {
+                let program = function
+                    .rsplit_once("::")
+                    .and_then(|(module, _)| self.resources.landmark_modules.get(module))
+                    .with_context(|| format!("unprepared landmark task {function}"))?;
                 self.start_authored(
-                    self.program.clone(),
+                    program.clone(),
                     &function,
                     &[
                         crate::ResourceLibrary::asset(key),
@@ -879,7 +897,7 @@ impl EventRuntime {
         }
         Ok(true)
     }
-    /// Queue a prepared source program in the same foreground pool as legacy events.
+    /// Queue a prepared source program in the same foreground pool as scenario events.
     /// Compilation and asset preparation belong to the caller before this boundary.
     pub fn start_authored(
         &mut self,
@@ -1201,16 +1219,16 @@ impl EventRuntime {
         {
             self.world.rumble = None;
         }
-        if let Some(scene) = &mut self.world.skit {
-            if let Some(command) = scene.step(
+        if let Some(scene) = &mut self.world.skit
+            && let Some(command) = scene.step(
                 self.resources
                     .skits
                     .as_ref()
                     .context("skit catalog missing")?,
                 self.world.tick,
-            )? {
-                self.world.audio_commands.push(command);
-            }
+            )?
+        {
+            self.world.audio_commands.push(command);
         }
         for dialogue in self.world.dialogue.values_mut() {
             if let Some(id) = dialogue.opening_actor
