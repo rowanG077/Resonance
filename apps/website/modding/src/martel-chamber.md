@@ -775,15 +775,16 @@ to see how the two [battle records](enemies.md) work together.
 1. Make a copy of `monsters/golem-0058`. Give it the next unused
    number above the current Monster Book entries, the name Glass Golem
    and the location Glass Choir. Change its first statistics row to
-   3,200 HP, 175 attack and thrust, 95 experience and 90 Gald.
+   4,200 HP, 205 attack and thrust, 95 experience and 90 Gald.
    Insert it under `monsters/martel-chamber/hollow-bell`.
 2. Copy `battle/enemies/golem-0058`, point its `monster` at the new
    record and insert it under the enemy key used in the formation.
-   Keep its skeleton, motions and two attacks. Give the copy a
-   faceted glass surface and a third move, **Shatter Chime**. The
-   [next chapter](shatter-chime.md) walks through the model, warning
-   circle, hit timing and sound. Ordinary Golems keep their original
-   art, moves and statistics.
+   Keep the skeleton and motions. Give the copy a faceted glass
+   surface, raise `walk_speed` to 4.1 and replace its action list
+   with six moves. At 60% HP the boss plays the four bands from the
+   puzzle as a sequence of blows. The [next chapter](shatter-chime.md)
+   shows how to time those blows and teach the boss when to use each
+   move. Ordinary Golems keep their original art, moves and statistics.
 
 The Glass Golem awards the [Momentum Ring](equipment.md) through
 the ordinary battle results screen. Replace the first drop on the

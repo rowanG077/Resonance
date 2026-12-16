@@ -135,21 +135,46 @@ and shrink both dimensions of the seal to match the new range.
 
 ## Let the boss choose
 
-At the end of the overlay, `chime` copies the first AI row and keeps
-its `"walk"` approach and difficulty settings. The overlay raises
-`approach_range` from 160 to 175 units, the maximum gap at which the
-guardian can stop walking and start the attack. The action itself
-sets the damage radius to 210 units.
+At the end of `overlay.sym`, `cut` copies the first row from the ordinary
+Golem. It keeps the walking approach and difficulty settings. Setting
+`return_to_formation` to `false` lets the guardian keep pressing forward
+between swings. Every other row inherits that choice and the
+`DoNotRepeat` rule.
 
-Point `execution` at the new action and append the row to the copied
-enemy's list.
-Its weight of 55 competes with the two original weights of 50 when
-all three actions are eligible. It doesn't mean a 55% chance.
-
-For a quick rehearsal, temporarily replace the line containing
-`std::list::push(warden.rules.actions.rows, chime)` with
+Follow the three distances for Shatter Chime.
 
 ```text
+let mut chime = cut;
+chime.execution = Some("battle/artes/enemies/martel-chamber/shatter-chime");
+chime.weight = 30;
+chime.approach_range = 102;
+chime.range = [0, 215];
+```
+
+The boss can **choose** Chime when the gap between bodies is at most
+215 units. It then **walks** until the gap is at most 102. When the
+fist lands, the action checks for **contact** within 210 units of the
+Golem's center. A player who backs away during the windup can escape.
+
+| Move | Eligible when | What to watch for |
+|---|---|---|
+| Double Cut | Gap 0–180 | A quick spin at tick 14, then an interruptible overhead blow at 35 |
+| Shatter Chime | Gap 0–215 | A slow, protected slam that hits all around the boss |
+| Prism Rush | Gap 155 or more | Light gathers, then the Golem spins through the target and turns around |
+| Crystal Rain | HP 88% or less | Three delayed strikes aimed at the farthest party member |
+| Glass Choir | HP 60% or less, once | Four rising notes with alternating danger zones |
+| Afterimage | HP 60% or less, gap 0–200 | A dash leaves a gold trap behind, then the Golem swings back |
+
+If only Double Cut and Shatter Chime qualify, Chime gets 30 chances
+out of 68. The first row also serves as a fallback when the target is
+out of range. Keep a basic attack there.
+
+**Rehearse one move.** Replace the final assignment to
+`warden.rules.actions.rows` with these lines. Clearing the predicate
+allows the single remaining move to repeat.
+
+```text
+chime.requirements.predicates = [];
 warden.rules.actions.rows = [chime];
 ```
 
@@ -160,7 +185,68 @@ the puzzle. Try guarding once and moving clear once.
 ./resonance --no-default-mods --mod workshop/choir-full --save-directory local/modding-player
 ```
 
-Restore the append before sharing the mod. Check that the guardian
-can also use its two original attacks and that a regular Golem never
-uses Shatter Chime. Check that victory
+Restore the full list before the next exercise.
+
+```text
+warden.rules.actions.rows = [cut, chime, rush, rain, choir, echo];
+```
+
+## Turn the puzzle into an attack
+
+The four bands from the pillars return in order from widest to narrowest.
+Each bell gives the player 42 ticks to read the floor. Try the effect
+from above with **V**.
+
+```sh
+./resonance --no-default-mods --mod workshop/choir-full --preview-effect battle/effects/martel-chamber/glass-choir
+```
+
+| Hollow ring on beats 1 and 3 | Filled disk on beats 2 and 4 |
+|---|---|
+| ![A cyan ring leaves bare stone at the Golem's feet.](images/choir-outer.png) | ![The gold disk covers the center and leaves the party safe outside it.](images/choir-inner.png) |
+| Get close or stay beyond the outer edge. | Back away or guard. |
+
+Open [the action](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/artes/enemies/martel-chamber/glass-choir/action.jsonc)
+beside [the effect](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/effects/martel-chamber/glass-choir/effect.jsonc).
+The first and third contacts use a `ring` with radius 235 and width 250.
+The bright band runs from 235 to 485 units. The other two contacts
+use a `cylinder` of radius 187. Players can read the attack by shape
+even with the sound off.
+
+The bells ring 46 ticks apart. Contacts start at 42, 88, 134 and 180.
+Each group of `spire` particles starts one tick earlier in the effect
+to account for the delay before its first update. The camera pulls back
+for all four beats. Reaction armor ends on the last beat, leaving time
+to counterattack while the Golem recovers.
+
+**Try it first.** In the overlay, temporarily change
+`choir.requirements.hp_percent` to `Some(100)`. The `priority` flag
+makes the boss choose Choir as soon as it qualifies. Keep
+`once_per_battle` enabled so you can also see it return to its other
+moves. Restore `Some(60)` afterward.
+
+## Leave a trap on the floor
+
+Crystal Rain plays three bells in descending order. At ticks 0, 21
+and 42 it places a projectile at the target's feet. Open
+`battle/projectiles/martel-chamber/fall/projectile.jsonc`.
+
+```json
+{{#include ../../../../mods/martel-chamber/battle/projectiles/martel-chamber/fall/projectile.jsonc}}
+```
+
+`target_floor` takes the target's position when the projectile appears.
+Zero velocity keeps the mark there as the target runs. At age 39 the
+crystal lands. With `survives_contact` and `repeat_limit` set this way,
+two characters standing together can each be hit once per crystal.
+Try interrupting the Golem after the first bell. Watch what happens to
+the marks it has already placed.
+
+Compare this with `mirror/projectile.jsonc` in the same directory.
+Afterimage uses `actor` as its origin, leaving the gold mark where
+the Golem started. The dash itself is harmless. The mark bursts at
+39 and the swing comes at 57, giving the player time to turn and guard.
+
+Finish by checking that a regular Golem still uses its original attacks
+and that victory in the chamber
 [restores the teleporters](martel-chamber.md#power-both-pads-and-preserve-the-original-story).

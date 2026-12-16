@@ -27,6 +27,13 @@ Glass Golem. On later visits the room remains part of the route in both
 directions. Disabling the mod while saved here returns you to the world
 map. Enabling it again restores any Glass Orb you were carrying.
 
+The Glass Golem rushes through the front line and calls down crystals on
+the farthest party member. Once its HP falls to 60%, listen for four
+rising notes. Each note lights up one of the puzzle bands on the floor.
+The hollow rings leave room to fight at its feet. Back away or guard
+when the center fills in. Watch for a gold mark when it slips past you
+afterward. The mark bursts just before the Golem swings back.
+
 The Glass Golem always drops the [Momentum Ring](items/momentum-ring/item.jsonc).
 Anyone can equip it. Each prior hit in the target's current combo adds
 0.3% damage, reaching 15% on hit 51. A new combo starts at zero.
@@ -37,7 +44,8 @@ Follow the [room tutorial](https://resonance-project.net/modding/martel-chamber.
 or start with the [entry patch](fields/martel-temple-0307/scenario.sym.patch),
 [field documents](fields/martel-chamber/), [scenario](fields/martel-chamber/scenario.sym)
 and [skit](skits/martel-chamber-impressions/). The [overlay](overlay.sym)
-gives the guardian its own glass material and [Shatter Chime](battle/artes/enemies/martel-chamber/shatter-chime/action.jsonc).
+gives the guardian its own glass material and chooses between
+[six attacks](battle/artes/enemies/martel-chamber/) by distance and HP.
 The Golem rig and clips come from the player's library. The
 [Glass Orb drawing](source/glass-orb.svg) is editable in a vector editor.
 
@@ -48,10 +56,12 @@ and [dialogue](fields/martel-chamber/dialogue.sym). To change just the gate
 from a later mod, patch `fields/martel-chamber/puzzles/gate.sym` with a
 `gate.sym.patch` in the same relative directory.
 
-To see the warning circle and the burst in isolation, run
+Preview the warning and impact for Shatter Chime or the four bands of
+Glass Choir with either command.
 
 ```sh
 ./resonance --no-default-mods --mod mods/martel-chamber --preview-effect battle/effects/martel-chamber/shatter-chime
+./resonance --no-default-mods --mod mods/martel-chamber --preview-effect battle/effects/martel-chamber/glass-choir
 ```
 
 The mod includes the generated models. To rebuild them, use Python 3.10+
