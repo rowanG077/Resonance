@@ -379,6 +379,14 @@ impl<'a> Page<'a> {
             .copied()
             .unwrap_or(2)
     }
+    fn cycle_control(self, action: MenuAction) -> Edit {
+        let slot = self.context.control_slot(self.state.character);
+        let step = if action == MenuAction::Left { 2 } else { 1 };
+        Edit::Control {
+            slot,
+            value: (self.party.settings.battle_controls[slot] + step) % 3,
+        }
+    }
     pub fn tech_auto(self) -> bool {
         self.control_mode() == 2
     }
@@ -529,7 +537,7 @@ impl Tech {
             state.character = 0;
         }
         state.validate(party, context)?;
-        state.reset_focus(party, session, data, context);
+        state.reset_focus();
         Ok(state)
     }
     pub fn page<'a>(
@@ -567,13 +575,7 @@ impl Tech {
         }
         Ok(())
     }
-    fn reset_focus(
-        &mut self,
-        _party: &Party,
-        _session: &SessionData,
-        _data: &MenuData,
-        _context: Context<'_>,
-    ) {
+    fn reset_focus(&mut self) {
         self.unison = false;
         self.slot = 0;
         self.row = 0;
@@ -607,7 +609,7 @@ impl Tech {
             }
         }
         if old != self.character {
-            self.reset_focus(party, session, data, context);
+            self.reset_focus();
         }
         if skip_ko {
             self.focus = Focus::Character;
@@ -847,17 +849,7 @@ impl Tech {
                     self.close(None);
                     cue = Some(ServiceCue::Cancel);
                 } else if matches!(action, MenuAction::Left | MenuAction::Right) {
-                    let value = (party.settings.battle_controls
-                        [context.control_slot(self.character)]
-                        + if action == MenuAction::Left { 2 } else { 1 })
-                        % 3;
-                    return Ok((
-                        None,
-                        Some(Edit::Control {
-                            slot: context.control_slot(self.character),
-                            value,
-                        }),
-                    ));
+                    return Ok((None, Some(page.cycle_control(action))));
                 } else if action == MenuAction::Confirm || action == MenuAction::Down {
                     self.focus = Focus::Character;
                     cue = Some(ServiceCue::Navigate);
@@ -869,17 +861,7 @@ impl Tech {
                     cue = Some(ServiceCue::Cancel);
                 } else if action == MenuAction::Details {
                     if self.character < 4 {
-                        let value = (party.settings.battle_controls
-                            [context.control_slot(self.character)]
-                            + 1)
-                            % 3;
-                        return Ok((
-                            None,
-                            Some(Edit::Control {
-                                slot: context.control_slot(self.character),
-                                value,
-                            }),
-                        ));
+                        return Ok((None, Some(page.cycle_control(action))));
                     }
                 } else if action == MenuAction::Menu {
                     if page.tech_unison_available() {
@@ -897,7 +879,7 @@ impl Tech {
                     }
                 } else if action == MenuAction::Confirm || action == MenuAction::Down {
                     if page.tech_auto() {
-                        self.reset_focus(party, session, data, context);
+                        self.reset_focus();
                     } else {
                         self.focus = Focus::Shortcuts;
                         self.slot = 0;
@@ -1207,16 +1189,7 @@ impl Tech {
                     ),
                     Up if self.character < 4 => self.focus = Focus::Control,
                     Details if self.character < 4 => {
-                        return Ok((
-                            None,
-                            Some(Edit::Control {
-                                slot: context.control_slot(self.character),
-                                value: (party.settings.battle_controls
-                                    [context.control_slot(self.character)]
-                                    + 1)
-                                    % 3,
-                            }),
-                        ));
+                        return Ok((None, Some(page.cycle_control(action))));
                     }
                     Confirm | Down => self.focus = Focus::List,
                     _ => return Ok((None, None)),
@@ -1226,16 +1199,7 @@ impl Tech {
             Focus::Control => {
                 match action {
                     Left | Right | Details => {
-                        return Ok((
-                            None,
-                            Some(Edit::Control {
-                                slot: context.control_slot(self.character),
-                                value: (party.settings.battle_controls
-                                    [context.control_slot(self.character)]
-                                    + if action == Left { 2 } else { 1 })
-                                    % 3,
-                            }),
-                        ));
+                        return Ok((None, Some(page.cycle_control(action))));
                     }
                     Cancel | Confirm | Down => self.focus = Focus::Character,
                     _ => return Ok((None, None)),
