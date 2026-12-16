@@ -453,10 +453,10 @@ fn held_directions_cannot_restart_a_display_preview_until_released() -> anyhow::
                 // The presentation host calls this on wall-clock expiry.
                 menu.customize.revert_display_change();
             } else {
-                if close == "revert" {
-                    if let Focus::DisplayConfirmation { keep, .. } = &mut menu.customize.focus {
-                        *keep = false;
-                    }
+                if close == "revert"
+                    && let Focus::DisplayConfirmation { keep, .. } = &mut menu.customize.focus
+                {
+                    *keep = false;
                 }
                 let mut input = if close == "cancel" { Cancel } else { Accept }.input();
                 input.direction = direction.input().direction;
@@ -635,11 +635,7 @@ fn backend_dropdown_selects_without_a_countdown_and_applies_on_restart() -> anyh
 
 #[test]
 fn graphics_options_require_named_rows_and_keep_declared_defaults() -> anyhow::Result<()> {
-    let mut doc = serde_json::to_value(data())?;
-    for key in ["graphics_backend", "vsync"] {
-        doc["defaults"].as_object_mut().unwrap().remove(key);
-    }
-    let doc: options::Document = serde_json::from_value(doc)?;
+    let doc = data();
     let defaults = doc.validated_defaults()?;
     assert_eq!(doc.options.len(), CUSTOMIZE_OPTIONS);
     assert_eq!(doc.option_name(GRAPHICS_BACKEND_OPTION), "graphics_backend");
@@ -654,15 +650,14 @@ fn graphics_options_require_named_rows_and_keep_declared_defaults() -> anyhow::R
             format!("missing option entry {key}")
         );
     }
-    let mut saved = serde_json::to_value(CustomizeSettings::default())?;
-    saved.as_object_mut().unwrap().remove("vsync");
-    saved
-        .as_object_mut()
-        .unwrap()
-        .remove("experimental_high_fps");
-    let saved: CustomizeSettings = serde_json::from_value(saved)?;
-    assert!(!saved.vsync);
-    assert!(!saved.experimental_high_fps);
+    for key in ["graphics_backend", "vsync", "experimental_high_fps"] {
+        let mut defaults = serde_json::to_value(&doc.defaults)?;
+        defaults.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<options::Defaults>(defaults).is_err());
+        let mut saved = serde_json::to_value(CustomizeSettings::default())?;
+        saved.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<CustomizeSettings>(saved).is_err());
+    }
     Ok(())
 }
 

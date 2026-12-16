@@ -1,4 +1,5 @@
 //! Named menu options and reset defaults; saved preferences keep their own values.
+use crate::input::{Keymap, StandardAction};
 use crate::menu_data::{
     AntiAliasing, CUSTOMIZE_OPTIONS, CustomizeOption, CustomizeSettings, DisplayMode,
     GraphicsBackend, Volumes, WindowColors,
@@ -45,7 +46,7 @@ pub const BACKGROUNDS: [&str; 6] = [
     "window-fill",
 ];
 pub const BUTTONS: [&str; 7] = ["a", "b", "x", "y", "l", "r", "z"];
-pub const ACTIONS: [&str; 7] = [
+pub const ACTIONS: [&str; StandardAction::BATTLE.len()] = [
     "attack",
     "techniques",
     "defend",
@@ -116,12 +117,9 @@ pub struct Defaults {
     pub combined_battles: bool,
     pub learn_elemental_artes: bool,
     pub learn_both_arte_paths: bool,
-    #[serde(default)]
     pub graphics_backend: GraphicsBackend,
     pub anti_aliasing: AntiAliasing,
-    #[serde(default)]
     pub vsync: bool,
-    #[serde(default)]
     pub experimental_high_fps: bool,
     pub display_mode: DisplayMode,
     pub resolution: [u32; 2],
@@ -148,9 +146,15 @@ fn index(name: &str, names: &[&str]) -> Result<u8> {
 impl Defaults {
     pub fn prepare(&self, themes: &BTreeMap<String, WindowColors>) -> Result<CustomizeSettings> {
         require_names(&self.controls, BUTTONS)?;
-        let mut button_map = [0; 7];
-        for (slot, name) in button_map.iter_mut().zip(BUTTONS) {
-            *slot = index(&self.controls[name], &ACTIONS)?;
+        let mut keymap = Keymap::default();
+        let defaults = StandardAction::BATTLE
+            .map(|action| std::mem::take(&mut keymap.bindings[action as usize]));
+        for (name, bindings) in BUTTONS.into_iter().zip(defaults) {
+            let action = &self.controls[name];
+            let target = StandardAction::BATTLE[usize::from(index(action, &ACTIONS)?)];
+            let slot = &mut keymap.bindings[target as usize];
+            ensure!(slot.is_empty(), "duplicate control action {action}");
+            *slot = bindings;
         }
         let settings = CustomizeSettings {
             message_speed: self.message_speed,
@@ -165,8 +169,7 @@ impl Defaults {
             ),
             volumes: self.volumes,
             stereo: self.stereo,
-            button_map,
-            keymap: Default::default(),
+            keymap,
             battle_voiceover: self.battle_voiceover,
             event_voiceover: self.event_voiceover,
             skit_notifications: self.skit_notifications,
@@ -187,7 +190,11 @@ impl Defaults {
         settings.validate()?;
         Ok(settings)
     }
-    pub fn from_settings(settings: &CustomizeSettings, themes: &[WindowColors; 3]) -> Result<Self> {
+    pub fn from_settings(
+        settings: &CustomizeSettings,
+        themes: &[WindowColors; 3],
+        controls: BTreeMap<String, String>,
+    ) -> Result<Self> {
         settings.validate()?;
         Ok(Self {
             message_speed: settings.message_speed,
@@ -198,11 +205,7 @@ impl Defaults {
                 .then(|| settings.colors.clone()),
             volumes: settings.volumes,
             stereo: settings.stereo,
-            controls: BUTTONS
-                .into_iter()
-                .zip(settings.button_map)
-                .map(|(button, id)| (button.into(), ACTIONS[usize::from(id)].into()))
-                .collect(),
+            controls,
             battle_voiceover: settings.battle_voiceover,
             event_voiceover: settings.event_voiceover,
             skit_notifications: settings.skit_notifications,

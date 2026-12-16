@@ -49,10 +49,10 @@ fn named_option_defaults_and_confirmations_reach_the_menu() -> Result<()> {
     assert_eq!(menu.customize.draft.window, 2);
     assert_eq!(menu.customize.draft.background, 3);
     assert_eq!(menu.customize.draft.battle_rank, 1);
-    assert_eq!(menu.customize.draft.button_map, [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(menu.customize.draft.keymap, defaults.keymap);
     assert_eq!(
         menu.customize.draft.keymap.bindings[0],
-        defaults.keymap.bindings[1]
+        settings.keymap.bindings[1]
     );
     assert_eq!(menu.customize.draft.colors.menu, [2, 4, 6, 8]);
     assert_eq!(
