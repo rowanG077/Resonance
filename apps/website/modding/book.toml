@@ -1,0 +1,15 @@
+[book]
+title = "Resonance Modding Guide"
+description = "Build a first mod, combine layers and create items, battles, stories and artwork for Resonance."
+language = "en"
+src = "src"
+
+[build]
+create-missing = false
+
+[output.html]
+site-url = "/modding/"
+git-repository-url = "https://github.com/rowanG077/Resonance"
+additional-css = ["theme/guide.css"]
+additional-js = ["theme/layers.js"]
+preferred-dark-theme = "navy"
