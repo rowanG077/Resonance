@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
 };
 use symphonia_script::{
-    NativeCall, Op, Program, message, scenario::calls, semantics::NativeRegistry,
+    NativeCall, Op, Program, message, scenario::calls, semantics::NativeProcedure,
 };
 use symphonia_script_compiler::scenario::{self, Context, Definitions, MessageIdentityUse};
 
@@ -21,11 +21,7 @@ fn corpus() -> PathBuf {
         })
 }
 
-fn check_message_operands(
-    bytes: &[u8],
-    identities: &[MessageIdentityUse],
-    registry: &NativeRegistry,
-) {
+fn check_message_operands(bytes: &[u8], identities: &[MessageIdentityUse]) {
     if identities.is_empty() {
         return;
     }
@@ -75,7 +71,7 @@ fn check_message_operands(
             };
             assert_eq!(id.domain, domain);
         } else {
-            let native = registry.get_by_name(&id.native).unwrap();
+            let native = NativeProcedure::get_by_name(&id.native).unwrap();
             assert_eq!(operation, Op::Native(native.opcode));
             let index = native
                 .arguments
@@ -96,7 +92,6 @@ fn original_items_flags_and_dialogue_keep_their_reviewed_operand_meanings() {
     let root = corpus();
     let paths = support::files(&root, "ssb").expect("read original GQSEAF scenarios");
     let definitions = Definitions::from_sources(&resonance_script_content::modules()).unwrap();
-    let registry = NativeRegistry::gqseaf();
     let (mut bytes, mut item_uses, mut message_item_uses, mut message_uses) = (0, 0, 0, 0);
     let (mut debug_flag_uses, mut invalid_property_uses) = (0, 0);
     let mut items = BTreeSet::new();
@@ -117,7 +112,7 @@ fn original_items_flags_and_dialogue_keep_their_reviewed_operand_meanings() {
         );
         bytes += original.len();
         message_uses += result.message_identities.len();
-        check_message_operands(&original, &result.message_identities, registry);
+        check_message_operands(&original, &result.message_identities);
         for identity in &result.identities {
             if identity.domain == "items::ItemId" {
                 assert!(

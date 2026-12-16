@@ -12,7 +12,7 @@ use std::{
 use symphonia_script::{
     Op, Width,
     scenario::{self, Instruction},
-    semantics::{self, CalculatorSpec, NativeRegistry, OperatorForm},
+    semantics::{self, CalculatorSpec, NativeProcedure, OperatorForm},
 };
 
 pub struct Decompilation {
@@ -76,7 +76,6 @@ impl Rendering {
         context: Context,
         operand_profiles: super::operand_profiles::OperandProfiles,
     ) -> Result<Self, Diagnostic> {
-        let registry = NativeRegistry::gqseaf();
         let globals = analysis
             .instructions
             .values()
@@ -97,7 +96,7 @@ impl Rendering {
             .filter_map(|i| operand_profiles.global_role(i).map(|domain| (i.pc, domain)))
             .collect();
         let (snapshot_origins, copies) =
-            super::provenance::analyze(analysis, labels, tasks, &globals, &global_roles, registry);
+            super::provenance::analyze(analysis, labels, tasks, &globals, &global_roles);
         let mut constant_domains = BTreeMap::new();
         let mut identities = global_constants(
             analysis,
@@ -183,7 +182,7 @@ impl Rendering {
             constant_domains,
             snapshot_origins,
             global_roles,
-            reset_slots: super::bank_reset::analyze(analysis, labels, registry, definitions),
+            reset_slots: super::bank_reset::analyze(analysis, labels, definitions),
             message_count: 0,
             operand_profiles,
             context,
@@ -277,7 +276,6 @@ pub(super) fn decompile_with_profiles(
     operand_profiles: super::operand_profiles::OperandProfiles,
 ) -> Result<Decompilation, Diagnostic> {
     let mut analysis = scenario::Analysis::decode(bytes).map_err(|e| error(e.to_string()))?;
-    let registry = NativeRegistry::gqseaf();
     let base = analysis.header.code_base();
     let retained = analysis.recover_retained();
     let mut labels = BTreeMap::new();
@@ -506,14 +504,9 @@ pub(super) fn decompile_with_profiles(
                 let switch = regions.switch(first, |at, guard| {
                     let pc = analysis.at_offset(at)?.pc;
                     let saved = rendering.identities.len();
-                    if let Some((after, Lifted::Branch(test, target))) = lift(
-                        pc,
-                        &analysis,
-                        &labels,
-                        registry,
-                        definitions,
-                        &mut rendering,
-                    ) && guard.is_none_or(|next| target == next && after <= next)
+                    if let Some((after, Lifted::Branch(test, target))) =
+                        lift(pc, &analysis, &labels, definitions, &mut rendering)
+                        && guard.is_none_or(|next| target == next && after <= next)
                     {
                         Some((after, test, target))
                     } else {
@@ -533,14 +526,9 @@ pub(super) fn decompile_with_profiles(
             }
             let start = offset;
             let identity_count = rendering.identities.len();
-            let statement = if let Some((end, statement)) = lift(
-                i.pc,
-                &analysis,
-                &labels,
-                registry,
-                definitions,
-                &mut rendering,
-            ) {
+            let statement = if let Some((end, statement)) =
+                lift(i.pc, &analysis, &labels, definitions, &mut rendering)
+            {
                 offset = end;
                 statement
             } else {
@@ -565,9 +553,8 @@ pub(super) fn decompile_with_profiles(
                         "arg" => "argument result;".into(),
                         "proc" => {
                             intrinsic += 1;
-                            let name = registry
-                                .get(i.operand as u8)
-                                .map(|n| n.name.clone())
+                            let name = NativeProcedure::get(i.operand as u8)
+                                .map(|n| n.name.to_owned())
                                 .unwrap_or_else(|| format!("0x{:02X}", i.operand));
                             format!("vm::native({name});")
                         }
@@ -600,14 +587,7 @@ pub(super) fn decompile_with_profiles(
                         let before = rendering.identities.len();
                         if let Some((first, test, update)) =
                             regions.counted_loop(start, offset, |pc| {
-                                lift(
-                                    pc,
-                                    &analysis,
-                                    &labels,
-                                    registry,
-                                    definitions,
-                                    &mut rendering,
-                                )
+                                lift(pc, &analysis, &labels, definitions, &mut rendering)
                             })
                         {
                             writeln!(
@@ -1134,7 +1114,6 @@ fn lift(
     start: u32,
     analysis: &scenario::Analysis,
     labels: &BTreeMap<usize, String>,
-    registry: &NativeRegistry,
     definitions: &Definitions,
     rendering: &mut Rendering,
 ) -> Option<(usize, Lifted)> {
@@ -1257,7 +1236,7 @@ fn lift(
                 values.push(expression);
             }
             Op::Native(opcode) => {
-                let native = registry.get(opcode)?;
+                let native = NativeProcedure::get(opcode)?;
                 let at = arguments.len().checked_sub(native.arguments.len())?;
                 let mut args = arguments.split_off(at);
                 let argument_values: Vec<_> = args.iter().map(|arg| arg.constant).collect();
@@ -1305,7 +1284,7 @@ fn lift(
                     {
                         rendering.identities.push(IdentityUse {
                             pc: i.pc,
-                            native: native.name.clone(),
+                            native: native.name.to_owned(),
                             parameter: "reward_base".into(),
                             domain: "treasure::TreasureRewardEncoding".into(),
                             value: 1024,
@@ -1340,9 +1319,9 @@ fn lift(
                             native: if spelling == Spelling::IndexedBase {
                                 format!("indexed::{}", native.name)
                             } else {
-                                native.name.clone()
+                                native.name.to_owned()
                             },
-                            parameter: native.arguments[index].clone(),
+                            parameter: native.arguments[index].to_owned(),
                             domain: domain.into(),
                             value,
                             symbolic: spelling != Spelling::Numeric,
@@ -1354,7 +1333,7 @@ fn lift(
                     "native::{}({})",
                     native.name,
                     args.iter()
-                        .zip(&native.arguments)
+                        .zip(native.arguments)
                         .map(|(a, name)| {
                             if name.starts_with("arg") && name[3..].parse::<u32>().is_ok() {
                                 a.text.clone()
@@ -1470,14 +1449,9 @@ pub(super) fn message_expression(
         context,
         Default::default(),
     )?;
-    let Some((end, Lifted::Eval(mut expression))) = lift(
-        0,
-        &analysis,
-        &labels,
-        NativeRegistry::gqseaf(),
-        definitions,
-        &mut rendering,
-    ) else {
+    let Some((end, Lifted::Eval(mut expression))) =
+        lift(0, &analysis, &labels, definitions, &mut rendering)
+    else {
         return Ok(None);
     };
     if end + 2 != bytes.len()

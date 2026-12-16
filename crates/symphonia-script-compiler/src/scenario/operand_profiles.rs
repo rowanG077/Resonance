@@ -121,12 +121,12 @@ impl OperandProfiles {
         value: Option<i32>,
         definitions: &Definitions,
     ) -> Option<&'static str> {
-        if native.argument_types.get(index).map(String::as_str) != Some("story::StoryFlag") {
+        if native.argument_types.get(index).copied() != Some("story::StoryFlag") {
             return None;
         }
         self.entries.get(&pc)?.iter().find_map(|entry| {
             (entry.native == native.name
-                && native.arguments.get(index).map(String::as_str) == Some(entry.parameter)
+                && native.arguments.get(index).copied() == Some(entry.parameter)
                 && value == Some(entry.value)
                 && definitions.name(entry.domain, entry.value).is_some())
             .then_some(entry.domain)

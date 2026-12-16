@@ -388,6 +388,10 @@ fn portrait_input_ids_stay_named_while_returned_handle_comparisons_stay_scalar()
             .all(|id| id.native == "load_portrait" && id.parameter == "resource_id")
     );
 
-    let registry = symphonia_script::semantics::NativeRegistry::gqseaf();
-    assert_eq!(registry.get(0x58).unwrap().result_type, None);
+    assert_eq!(
+        symphonia_script::semantics::NativeProcedure::get(0x58)
+            .unwrap()
+            .result_type,
+        None
+    );
 }

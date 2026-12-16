@@ -140,7 +140,7 @@ pub(super) fn argument<'a>(
     {
         return None;
     }
-    let declared = native.argument_types.get(index).map(String::as_str);
+    let declared = native.argument_types.get(index).copied();
     if declared == Some("story::StoryFlag")
         && let Some(domain) =
             at(index).and_then(|value| definitions.scoped_flag_domain(context, value))
@@ -175,10 +175,10 @@ pub(super) fn argument<'a>(
     {
         return Some("scenario::ActorSelector");
     }
-    let name = &native.arguments[index];
+    let name = native.arguments[index];
     let actor = name.ends_with("actor_id")
         || matches!(
-            name.as_str(),
+            name,
             "portrait_id" | "actor" | "source_actor" | "enemy_actor" | "owner_id"
         );
     // The fourth dialogue operand is either an actor, a grid cell or screen Y.
@@ -434,7 +434,7 @@ pub(super) fn result<'a>(native: &'a NativeProcedure, values: &[Option<i32>]) ->
         {
             Some("characters::CharacterId")
         }
-        _ => native.result_type.as_deref().filter(|t| t.contains("::")),
+        _ => native.result_type.filter(|t| t.contains("::")),
     }
 }
 

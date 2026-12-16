@@ -136,6 +136,7 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
         let mut arguments = Vec::new();
         let mut types = Vec::new();
         let mut families = Vec::new();
+        let mut actors = Vec::new();
         for arg in &sig.inputs {
             let FnArg::Typed(arg) = arg else {
                 return Err(syn::Error::new_spanned(arg, "unexpected self parameter"));
@@ -145,12 +146,20 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
             };
             let mut kinds = Vec::new();
             for attr in &arg.attrs {
-                if !attr.path().is_ident("asset") {
-                    return Err(syn::Error::new_spanned(attr, "expected #[asset(...)]"));
+                if attr.path().is_ident("actor") {
+                    actors.push(arguments.len());
+                    if matches!(attr.meta, syn::Meta::Path(_)) {
+                        continue;
+                    }
+                } else if !attr.path().is_ident("asset") {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "expected #[actor] or #[asset(...)]",
+                    ));
                 }
                 kinds.push(attr.parse_args::<syn::LitStr>()?);
             }
-            families.push(quote!(strings(&[#(#kinds),*])));
+            families.push(quote!(&[#(#kinds),*]));
             if pat.by_ref.is_some() || pat.mutability.is_some() || pat.subpat.is_some() {
                 return Err(syn::Error::new_spanned(
                     arg,
@@ -178,8 +187,7 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
                 ));
             }
             ReturnType::Type(_, ty) => {
-                let result =
-                    type_name(ty)?.map_or_else(|| quote!(None), |v| quote!(Some(#v.into())));
+                let result = type_name(ty)?.map_or_else(|| quote!(None), |v| quote!(Some(#v)));
                 (quote!(Some(true)), result)
             }
         };
@@ -187,21 +195,23 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
         let available = !native.authoring_unavailable;
         let writes = native
             .writes
-            .map_or_else(|| quote!(None), |words| quote!(Some(Vec::from(#words))));
+            .map_or_else(|| quote!(None), |words| quote!(Some(&#words)));
         rows.push(quote! {
-            NativeProcedure {
+            assert!(entries[#opcode as usize].is_none(), "duplicate native opcode");
+            entries[#opcode as usize] = Some(NativeProcedure {
                 opcode: #opcode,
-                name: #name.into(),
-                arguments: strings(&[#(#arguments),*]),
-                argument_types: strings(&[#(#types),*]),
-                asset_families: vec![#(#families),*],
+                name: #name,
+                arguments: &[#(#arguments),*],
+                argument_types: &[#(#types),*],
+                asset_families: &[#(#families),*],
+                actors: &[#(#actors),*],
                 result_type: #result,
                 authoring_available: #available,
                 returns_value: #returns,
                 yields: #yields,
                 control_flow: #control_flow,
                 memory_writes: #writes,
-            }
+            });
         });
     }
     Ok(quote! {
@@ -220,12 +230,11 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
             }
         }
 
-        pub(super) fn procedures() -> Vec<NativeProcedure> {
-            fn strings(words: &[&str]) -> Vec<String> {
-                words.iter().map(|word| (*word).into()).collect()
-            }
-            vec![#(#rows),*]
-        }
+        pub(super) static PROCEDURES: [Option<NativeProcedure>; 256] = {
+            let mut entries = [None; 256];
+            #(#rows)*
+            entries
+        };
     })
 }
 

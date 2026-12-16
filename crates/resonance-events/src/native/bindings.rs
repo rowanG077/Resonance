@@ -264,7 +264,6 @@ mod tests {
 
     #[test]
     fn registered_signatures_match_the_script_analysis_catalog() {
-        let catalog = symphonia_script::semantics::NativeRegistry::gqseaf();
         let bindings = NativeHost::NATIVES;
         for opcode in 0..=u8::MAX {
             if opcode == crate::battle_party::BATTLE_PARTY_CHECK {
@@ -273,8 +272,7 @@ mod tests {
             let Some(binding) = bindings.get(opcode) else {
                 continue;
             };
-            let spec = catalog
-                .get(opcode)
+            let spec = symphonia_script::semantics::NativeProcedure::get(opcode)
                 .expect("registered call is missing from the catalog");
             assert!(!spec.control_flow);
             assert_eq!(
