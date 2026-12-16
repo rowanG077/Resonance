@@ -64,12 +64,12 @@ some time and requires free disk space for temporary extraction and cooked asset
 The game reads `local/all-assets` by default. A full import clears its output
 directory, so keep your mods and original disc images elsewhere.
 
-Libraries in format 141 or earlier need a full recook. The importer keeps
+Libraries in format 143 or earlier need a full recook. The importer keeps
 existing Ghost Wolf files. To upgrade that mod, move `local/mods/000100-ghost-wolf`
 outside `local/mods` before recooking the base library. Keep the moved copy if
 you edited it. The importer installs the current Ghost Wolf format automatically
-in `local/mods/000100-ghost-wolf`. This release requires a new game for
-v0.5.1 saves.
+in `local/mods/000100-ghost-wolf`. A full import also upgrades existing
+Resonance saves, including v0.5.1 saves.
 
 These builds are unsigned. On macOS, if Gatekeeper blocks a binary you trust,
 allow it in **System Settings → Privacy & Security → Open Anyway**. You may need
@@ -96,8 +96,6 @@ selected resolution.
 The Controls keymap can reassign or clear Fullscreen, Performance Overlay (F3),
 Save Performance Snapshot (F4), Double Speed (F6), Pause / Resume (F7), and Skip Event (F8).
 Pause displays a visible panel and resumes with the same configured control.
-Existing keymaps keep their assignments; newly added actions remain unbound
-until assigned in Controls.
 
 Use **Customize** in the game to change display mode, resolution, graphics
 backend, anti-aliasing and controls. Saves and `config.toml` normally live in:
@@ -106,10 +104,61 @@ backend, anti-aliasing and controls. Saves and `config.toml` normally live in:
 - macOS: `~/Library/Application Support/Resonance`
 - Linux: `$XDG_DATA_HOME/resonance`, or `~/.local/share/resonance` by default
 
-For a specific save location, launch with `--save-directory "/path/to/saves"`.
-Keep your cooked assets and saves when replacing the executables with a newer
-release. If a newer release reports an unsupported cooked layout, import the
-discs again into a fresh directory using its importer.
+For a custom location, pass `--save-directory "/path/to/player-data"` to both
+executables. Choose the parent directory of `saves/`.
+
+Close the game before importing. Once the assets are ready, the importer
+upgrades version 10 and 30 saves to version 31. It keeps the original files
+under `backups/before-save-v31-*/` in your player data directory. It reports
+any saves it cannot convert and leaves those files in place. Use
+`--skip-save-migration` to import assets only.
+
+If you already imported the assets, run `resonance-import migrate-saves`
+from the game directory. See [save migration](cooking.md#saves-after-format-changes)
+for custom paths and old quicksaves.
+
+### Upgrade your preferences
+
+Save migration leaves `config.toml` unchanged. Back up this file before
+editing it. If you used v0.5.1 or a recent build of `main` and the game
+reports an unknown `button_map` field, remove only the following entry,
+including the closing bracket. Keep `[keymap]` and all your other settings.
+
+```toml
+button_map = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+]
+```
+
+For v0.5.1, also check the top-level settings before the first table header.
+If `experimental_high_fps` is missing, add `experimental_high_fps = false`
+there. If you see `graphics_backend = "opengl"`, change it to
+`graphics_backend = "automatic"`.
+
+If the numbers differ or the file still fails to load, keep the backup
+outside the player data directory and start without `config.toml`. Loading
+a save then preserves its learned artes and T/S choice. You can restore
+your other settings in **Customize**.
+
+**Learn Elemental Artes** and **Both T/S Arte Paths** apply to every save.
+If you used either option, enable it in **Customize** on the title screen
+before saving a new configuration or loading other slots. A saved setting
+of Off can make party members forget those artes and clear their shortcuts
+on load, including when you use `--load`.
+
+You can load and save with mods disabled. Unavailable items, characters
+and artes stay in the save and return when you enable the same content.
+If a saved field is missing, the party returns to the last world-map
+position or, before the first world visit, outside Iselia. Keep the
+original slot to return to the exact spot in the modded room.
+
+An unsupported cooked layout requires a fresh import from the discs.
 
 For more details, see the
 [cooking guide](https://github.com/rowanG077/Resonance/blob/main/docs/cooking.md),

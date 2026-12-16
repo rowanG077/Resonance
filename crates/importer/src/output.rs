@@ -8,6 +8,24 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+pub(crate) type AssetFile = (String, Vec<u8>);
+pub(crate) type AssetFiles = Vec<AssetFile>;
+
+/// Preserve source order and reject duplicate keys before a map can hide them.
+pub(crate) fn ordered<T: Resource>(
+    keys: impl IntoIterator<Item = Key<T>>,
+) -> Result<BTreeMap<Key<T>, i32>> {
+    let mut order = BTreeMap::new();
+    for (index, key) in keys.into_iter().enumerate() {
+        ensure!(
+            order.insert(key.clone(), i32::try_from(index)?).is_none(),
+            "duplicate entry {key}"
+        );
+    }
+    Ok(order)
+}
+
+#[cfg(test)]
 /// Convert a relative filesystem path into the portable spelling used in assets.
 pub(crate) fn asset_path(path: &Path) -> Result<String> {
     let logical = path
@@ -173,15 +191,15 @@ impl Destination {
 }
 
 /// Check all participating roots before a multi-step import clears any of them.
-pub fn check_mods_directory(mods: &Path, protected: &[&Path]) -> Result<()> {
-    let mods = checked(mods)?;
+pub fn check_separate_directory(directory: &Path, protected: &[&Path]) -> Result<()> {
+    let directory = checked(directory)?;
     ensure!(
-        !mods.try_exists()? || mods.is_dir(),
-        "expected mods directory: {}",
-        mods.display()
+        !directory.try_exists()? || directory.is_dir(),
+        "expected directory: {}",
+        directory.display()
     );
     for path in protected {
-        require_disjoint(&mods, &checked(path)?)?;
+        require_disjoint(&directory, &checked(path)?)?;
     }
     Ok(())
 }
@@ -280,7 +298,7 @@ impl Scope<'static> {
 #[derive(Default)]
 pub(crate) struct Publication<'a> {
     pub scopes: Vec<Scope<'a>>,
-    pub files: Vec<(String, Vec<u8>)>,
+    pub files: AssetFiles,
 }
 
 impl Publication<'_> {
