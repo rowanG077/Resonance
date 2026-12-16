@@ -157,9 +157,7 @@ fn command_atlas(sheet: &Sheet, art: &mut CommandArt) -> Result<Vec<u8>> {
     for (i, rect) in art.faces.iter_mut().enumerate() {
         copy(32 + i, rect)?;
     }
-    Ok(resonance_asset_writer::gpu::encode_rgba8(
-        512, 1024, &pixels,
-    )?)
+    resonance_asset_writer::gpu::encode_rgba8(512, 1024, &pixels)
 }
 
 fn convert(disc: &Path) -> Result<Vec<(String, Vec<u8>)>> {

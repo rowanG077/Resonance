@@ -261,7 +261,9 @@ fn convert(root: &Path) -> Result<Table> {
     let module = Rel::read(fs::read(disc.join("US_r_Top2Btl.rel"))?)?;
     let reset_scale = float(module.slice(4, 0xce8, 4)?, 0)?;
     let records = rows
-        .chunks_exact(400)
+        .as_chunks::<400>()
+        .0
+        .iter()
         .map(|row| scene_record(row, reset_scale))
         .collect::<Result<_>>()?;
     let mut resident_spells = BTreeMap::new();

@@ -17,7 +17,9 @@ pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let defaults = rel.slice(4, 0x10ef, 11)?;
     let impulses = rel
         .slice(5, 0x5600, 19 * 8)?
-        .chunks_exact(8)
+        .as_chunks::<8>()
+        .0
+        .iter()
         .map(|row| [number(&row[..4]), number(&row[4..])])
         .collect();
     let table = Table {

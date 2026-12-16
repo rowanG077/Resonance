@@ -137,11 +137,13 @@ fn model_artwork(
     Ok(models)
 }
 
+type PaletteSelection = (BTreeSet<u8>, BTreeSet<(u8, u8)>);
+
 fn requested_palettes(
     bank: &NativeBank<'_>,
     programs: &[Vec<resonance_content::battle_effect::ScheduledEvent>],
-) -> Result<BTreeMap<u8, (BTreeSet<u8>, BTreeSet<(u8, u8)>)>> {
-    let mut requested = BTreeMap::<u8, (BTreeSet<u8>, BTreeSet<(u8, u8)>)>::new();
+) -> Result<BTreeMap<u8, PaletteSelection>> {
+    let mut requested = BTreeMap::<u8, PaletteSelection>::new();
     for (actor, mut selected) in battle_effect_recipes::palette_selectors(programs) {
         if let Declaration::Particle { visual, template } =
             bank.simple_particle(actor).with_context(|| {
@@ -209,13 +211,12 @@ fn convert(
     let requests = if let Some(bank) = &bank {
         let requested = requested_palettes(bank, &programs)?;
         for event in programs.iter().flatten() {
-            if let EffectOperation::Spawn { particle, .. } = event.operation {
-                if let Declaration::ModelParticle { binding, .. } =
+            if let EffectOperation::Spawn { particle, .. } = event.operation
+                && let Declaration::ModelParticle { binding, .. } =
                     bank.simple_particle(particle)
                         .with_context(|| format!("enemy effect actor {particle}"))?
-                {
-                    used_models.insert(binding.slot);
-                }
+            {
+                used_models.insert(binding.slot);
             }
         }
         requested
@@ -265,7 +266,8 @@ fn convert(
         for row in rows
             .get(..attached * 40)
             .context("truncated enemy attached models")?
-            .chunks_exact(40)
+            .as_chunks::<40>()
+            .0
         {
             used_models.insert(row[0]);
             if row[1] != 0 {
