@@ -1,0 +1,27 @@
+script assets;
+use assets::Library;
+use std;
+
+pub fn patch(original: Library) -> Library {
+    let mut library = original;
+    let mut pass = library.fields["fields/ossa-trail-0351"];
+    pass.script = "fields/moonlit-pass/scenario.sym";
+    pass.entry = None;
+    library.fields = std::map::insert(library.fields, "fields/moonlit-pass", pass);
+
+    let mut wolf = library.monsters["monsters/wolf-0017"];
+    let mut highest = wolf.number;
+    for monster in std::map::values(library.monsters) {
+        if monster.number > highest {
+            highest = monster.number;
+        }
+    }
+    wolf.number = highest + 1;
+    wolf.name = "Moon Wolf";
+    wolf.location = "Moonlit Pass";
+    library.monsters = std::map::insert(library.monsters, "monsters/moonlit-pass/wolf", wolf);
+    let mut enemy = library.enemies["battle/enemies/wolf-0017"];
+    enemy.monster = "monsters/moonlit-pass/wolf";
+    library.enemies = std::map::insert(library.enemies, "battle/enemies/moonlit-pass/wolf", enemy);
+    return library;
+}
