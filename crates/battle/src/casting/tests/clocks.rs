@@ -3,6 +3,34 @@ use crate::CastingTraits;
 use crate::conditions::{Condition, ConditionSet};
 
 #[test]
+fn haste_release_visits_new_spells_without_repeating_the_world_update() -> Result<()> {
+    let mut prepared = prepared_cast(Control::Manual, 1, CASTER_TP);
+    casting_definition(&mut prepared).release_pose = CastReleasePose::Authored(None);
+    let mut battle = prepared.finish()?;
+    let target = Arc::new(crate::tests::model_definition(7, [(0, 10.)]));
+    battle.set_models(crate::tests::models(battle.actors(), [None, Some(target)])?);
+    battle.dispatch_spell(
+        ActorId(0),
+        CAST,
+        crate::SpellSlot::Secondary,
+        None,
+        &mut vec![],
+    )?;
+    battle.step(request())?;
+
+    // The ordinary visit finishes chanting. Haste releases on the extra visit.
+    battle.actors[0].haste = crate::ActionRate::new(100, 1);
+    battle.actors[1].movement.vertical = 4.;
+    let mut frame = battle.step(BattleInput::default())?;
+    battle.advance_models(&mut frame, crate::BattleClock::Running, true)?;
+    assert!(frame.actors[1].position[1] > 0.);
+    assert_eq!(frame.models[0].world[3][1], 0.);
+    let ages: Vec<_> = battle.volleys.values().map(|volley| volley.age).collect();
+    assert_eq!(ages, [2, 1]);
+    Ok(())
+}
+
+#[test]
 fn casting_modifiers_apply_once_at_entry() {
     let speed_cast = CastingTraits {
         speed_cast: true,

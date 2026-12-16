@@ -1188,7 +1188,6 @@ impl EquipmentAttributes {
     fn validate(&self) -> Result<()> {
         ensure!(self.max_hp > 0, "invalid battle HP");
         ensure!(self.normal_combo_limit > 0, "invalid normal combo limit");
-        ensure!(self.free_arte_chance <= 100, "invalid free arte chance");
         ensure!(
             self.damage
                 .weapon_species
@@ -1222,6 +1221,12 @@ enum ActionTransition {
     Advance,
     Recover { remaining: u32, landed: bool },
     FinishRecovery,
+}
+
+pub(crate) enum VolleyPass {
+    All,
+    Transitions,
+    ReleasedSince(ActionId),
 }
 
 impl Battle {
@@ -1921,7 +1926,7 @@ impl Battle {
         if self.unison.holds_world() && !self.clock.paused() {
             self.paused_actors.clear();
         } else if self.clock == BattleClock::SpellTransition {
-            self.advance_volleys(&mut cues, true)?;
+            self.advance_volleys(&mut cues, VolleyPass::Transitions)?;
         } else if self.clock.paused() {
             self.advance_timed_hold();
         } else {
@@ -1970,21 +1975,27 @@ impl Battle {
             }
         }
         self.advance_action_phase(&input.controllers, cues, items)?;
-        let paused = self.paused_actors.clone();
-        let mut extra = ActorSet::default();
+        let mut visits = [ActorSet::default(); crate::ActionRate::MAX_EXTRA];
         for index in 0..self.actors.len() {
             let actor = ActorId(index as u8);
             let previous_rate = self.actors[index].haste.multiplier();
-            if self.actors[index].haste.advance()
-                && !paused.contains(&actor)
+            let extra = self.actors[index].haste.advance();
+            if extra != 0
+                && !self.paused_actors.contains(&actor)
                 && self.haste_action_eligible(actor)
             {
-                extra.insert(actor);
+                for visit in &mut visits[..extra] {
+                    visit.insert(actor);
+                }
             }
             self.refresh_haste_motion(actor, previous_rate);
         }
-        if extra != ActorSet::default() && !self.summon_entry.active() {
-            self.action_substep = Some(extra);
+        for visit in visits {
+            if visit == ActorSet::default() || self.summon_entry.active() {
+                break;
+            }
+            let paused = self.paused_actors.clone();
+            self.action_substep = Some(visit);
             let result = self.advance_action_phase(&input.controllers, cues, items);
             self.action_substep = None;
             self.paused_actors = paused;
@@ -2026,13 +2037,22 @@ impl Battle {
         cues: &mut Vec<Cue>,
         items: &mut dyn crate::item::Provider,
     ) -> Result<()> {
+        // Existing spells have already advanced when Haste grants an extra action visit.
+        let volleys = if self.action_substep.is_some() {
+            VolleyPass::ReleasedSince(ActionId(self.next_action))
+        } else {
+            VolleyPass::All
+        };
         let mut contacts = Contacts::default();
         let mut transitions = BTreeMap::new();
         let body_positions: Vec<_> = self.actors.iter().map(|actor| actor.position).collect();
         let mut body_steps = vec![0.; self.actors.len()];
         if let Some(models) = &mut self.models {
             models.prepare_approach_geometry(&self.actors)?;
-            models.begin_draw_movement(&self.actors, self.update + 1);
+            // All action visits share the draw origin and visibility from the start of the update.
+            if self.action_substep.is_none() {
+                models.begin_draw_movement(&self.actors, self.update + 1);
+            }
         }
         self.sample_weapon_return_hands();
         self.defer_projectile_anchors = true;
@@ -2221,8 +2241,8 @@ impl Battle {
             }
         }
         self.advance_action_weapons(cues)?;
-        if resolve_contacts && self.action_substep.is_none() {
-            self.advance_volleys(cues, false)?;
+        if resolve_contacts {
+            self.advance_volleys(cues, volleys)?;
         }
         self.release_hosted_participants(cues)?;
         Ok(())
@@ -2355,17 +2375,16 @@ impl Battle {
     }
 
     /// Volleys run after contacts in release order, independently of their casters.
-    pub(crate) fn advance_volleys(
-        &mut self,
-        cues: &mut Vec<Cue>,
-        transitions_only: bool,
-    ) -> Result<()> {
+    pub(crate) fn advance_volleys(&mut self, cues: &mut Vec<Cue>, pass: VolleyPass) -> Result<()> {
         let first_projectile = ProjectileId(self.next_projectile);
         let ids: Vec<_> = self
             .volleys
             .iter()
-            .filter(|(_, volley)| !transitions_only || volley.transitioning())
-            .map(|(&id, _)| id)
+            .filter_map(|(&id, volley)| match pass {
+                VolleyPass::All => Some(id),
+                VolleyPass::Transitions => volley.transitioning().then_some(id),
+                VolleyPass::ReleasedSince(first) => (id >= first).then_some(id),
+            })
             .collect();
         for id in ids {
             let mut volley = self.volleys.remove(&id).unwrap();
@@ -2542,6 +2561,8 @@ impl Battle {
         owner.movement.validate()?;
         if self.action_substep.is_none() {
             self.advance_actor_common_after_action(index, action_advanced, cues)?;
+        } else {
+            self.advance_enemy_behavior(index, action_advanced)?;
         }
         Ok(step)
     }
@@ -2708,7 +2729,7 @@ impl Battle {
             if linked_normal {
                 return sequence.age == 0;
             }
-            sequence.started_at == self.update
+            sequence.at_admission(self.update)
                 && !self.enemy_physical_arte(actor, sequence.action)
                 && !(self.actors[index].side == Side::Party && self.actors[index].airborne())
                 && matches!(
@@ -2956,7 +2977,7 @@ impl Battle {
             return Ok(SequenceStep::Finished);
         }
         let index = sequence.actor.index();
-        if actor_action && sequence.started_at != self.update {
+        if actor_action && self.action_substep.is_none() && !sequence.at_admission(self.update) {
             self.sample_action_combo(sequence);
         }
         if actor_action && self.actors[index].hit_stop != 0 {
@@ -2974,11 +2995,12 @@ impl Battle {
             )
         {
             // A linked attack is selected one update before it plays its opening pose.
-            let cost = self.action_quote(sequence.actor, sequence.action);
+            let cost = self.action_quote(sequence.actor, sequence.tp_action);
             let owner = &mut self.actors[index];
-            owner.tp = u32::from(owner.tp).saturating_sub(cost) as u16;
+            let paid = cost.min(u32::from(owner.tp));
+            owner.tp -= paid as u16;
             if sequence.definition.normal.is_none() {
-                self.settle_arte_payment(sequence.actor);
+                self.settle_arte_payment(sequence.actor, paid);
             }
         }
         let landing_combo_visit = sequence.in_normal_landing_window();
@@ -3426,13 +3448,14 @@ impl Battle {
                 learning = true;
             } else {
                 ensure!(
-                    self.action_quote(request.actor, action)
+                    self.action_quote(request.actor, request.action)
                         <= u32::from(self.actors[request.actor.index()].tp),
                     "admitted action exceeds available TP"
                 );
             }
         }
         let (id, mut sequence) = self.allocate_sequence(action, request.actor, request.target)?;
+        sequence.tp_action = request.action;
         if action == selected
             && let Some(definition) = variation
         {
@@ -3789,8 +3812,8 @@ impl Battle {
         #[cfg(any(test, feature = "test-support"))]
         let input_key = crate::random_inputs::Key {
             clock: self.ledger.elapsed_ticks,
-            owner: owner,
-            target: target,
+            owner,
+            target,
             action: action.0,
             contact: crate::random_inputs::Contact::Projectile(id.0),
         };

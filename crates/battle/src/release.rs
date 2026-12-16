@@ -259,15 +259,13 @@ pub enum SpellBenefit {
 impl SpellBenefit {
     fn valid(self) -> bool {
         match self {
-            Self::Hp(percent) => percent > 0,
             Self::HpByDistance {
                 percent,
                 distance_step,
                 penalty_per_step,
                 maximum_penalty,
             } => percent > 0 && distance_step > 0 && penalty_per_step > 0 && maximum_penalty > 0,
-            Self::Tp(amount) => amount > 0,
-            Self::Haste { percent, updates } => percent <= 100 && updates > 0,
+            Self::Hp(_) | Self::Tp(_) | Self::Haste { .. } => true,
             Self::Cure(_) | Self::Buff(_) | Self::Sacrifice(_) | Self::DefenseDown { .. } => true,
             Self::Resurrect(percent) => percent <= 100,
             Self::Stat {
@@ -305,7 +303,7 @@ impl SpellBenefit {
         match self {
             Self::Hp(percent) => battle.recover(target, i16::from(percent), cues)?,
             Self::Haste { percent, updates } => {
-                battle.set_haste(target, crate::ActionRate::new(percent, updates)?)
+                battle.set_haste(target, crate::ActionRate::new(percent, updates))
             }
             Self::HpByDistance {
                 percent,
@@ -484,6 +482,10 @@ fn apply_buff(
 pub enum SpellOrigin {
     Caster,
     CasterRoot,
+    /// Available on tick zero, independent of stored scene initialization.
+    FixedAtRelease {
+        position: [f32; 3],
+    },
     /// Capture the ground point immediately, offset toward the caster.
     GroundAtRelease {
         toward_caster: f32,
@@ -740,7 +742,9 @@ impl PreparedSpell {
                     distance,
                     minimum_height,
                 } => distance.is_finite() && distance >= 0. && minimum_height.is_finite(),
-                SpellOrigin::SceneFixed { position } => position.iter().all(|v| v.is_finite()),
+                SpellOrigin::FixedAtRelease { position } | SpellOrigin::SceneFixed { position } => {
+                    position.iter().all(|v| v.is_finite())
+                }
                 SpellOrigin::SceneTargetPlane {
                     height,
                     toward_caster,
@@ -1082,7 +1086,9 @@ impl Volley {
                         point[2] + cos * distance,
                     ]
                 }
-                SpellOrigin::SceneFixed { position } => position,
+                SpellOrigin::FixedAtRelease { position } | SpellOrigin::SceneFixed { position } => {
+                    position
+                }
                 SpellOrigin::SceneTargetPlane {
                     height,
                     toward_caster,

@@ -314,10 +314,13 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
     battle.step(BattleInput::default())?;
     let normal = actor_sequence(&battle).0;
     assert_eq!(actor_sequence(&battle).1.age, 0);
-    for (attack, technique) in [(true, false), (false, true)] {
-        let mut early = battle.clone();
-        early.step(player_buttons(attack, technique, false, [0; 2]))?;
-        assert!(early.runtime[0].combo.buffered.is_none());
+    for percent in [0, 100] {
+        for (attack, technique) in [(true, false), (false, true)] {
+            let mut early = battle.clone();
+            early.actors[0].haste = crate::ActionRate::new(percent, 1);
+            early.step(player_buttons(attack, technique, false, [0; 2]))?;
+            assert!(early.runtime[0].combo.buffered.is_none());
+        }
     }
     let entry = battle.actors[0].position;
     battle.actors[0].movement.forward = 2.;

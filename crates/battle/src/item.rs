@@ -187,20 +187,6 @@ impl PreparedBattle {
                 && definition.targets.len() == self.actors.len(),
             "item/actor count differs"
         );
-        for policy in definition.policies.values() {
-            if let Effect::Haste { percent, updates } = policy.effect {
-                ensure!(
-                    percent <= 100 && updates > 0,
-                    "invalid action speed benefit"
-                );
-            }
-            if let Effect::Recover { hp, tp } | Effect::PartyRecover { hp, tp } = policy.effect {
-                ensure!(
-                    hp <= 100 && tp <= 100 && (hp != 0 || tp != 0),
-                    "invalid item recovery percentages"
-                );
-            }
-        }
         for (actor, binding) in self.actors.iter().zip(&definition.actors) {
             ensure!(
                 binding.is_none() || actor.side == Side::Party,

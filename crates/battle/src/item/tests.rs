@@ -895,7 +895,7 @@ fn item_release_commits_once_and_finishes_without_a_pose() {
         if other_active {
             battle.actors[0].overlimit = crate::OverLimit::active(1000).unwrap();
         }
-        battle.actors[1].haste = crate::ActionRate::new(100, 1000).unwrap();
+        battle.actors[1].haste = crate::ActionRate::new(100, 1000);
         let mut storage = Storage::new(600, 1);
         use_item(&mut battle, &mut storage, request(600, 1));
         assert!(storage.inventory.is_empty());

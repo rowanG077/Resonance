@@ -286,10 +286,7 @@ impl Battle {
         match policy.effect {
             Effect::AllMultiply => self.items.all_multiply = true,
             Effect::Haste { percent, updates } => {
-                self.set_haste(
-                    request.target,
-                    crate::ActionRate::new(percent, updates).expect("prepared action rate"),
-                );
+                self.set_haste(request.target, crate::ActionRate::new(percent, updates));
             }
             Effect::UnisonGauge if self.prepared.unison_available => {
                 self.unison_gauge = crate::MAX_UNISON_GAUGE;

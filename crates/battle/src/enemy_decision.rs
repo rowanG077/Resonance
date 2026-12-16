@@ -601,7 +601,7 @@ impl Battle {
         }
         let actor = sequence.actor;
         if self.actors[actor.index()].control != crate::Control::Enemy
-            || sequence.started_at == self.update
+            || sequence.at_admission(self.update)
             || sequence
                 .combo
                 .is_none_or(|window| sequence.age < window.opens_at)
@@ -826,8 +826,8 @@ impl Battle {
         if self.request_approach(
             crate::ActionRequest {
                 actor: owner,
-                target: target,
-                action: action,
+                target,
+                action,
             },
             target,
             parameters,
@@ -1168,12 +1168,13 @@ mod tests {
 
     #[test]
     fn enemy_followup_attempts_once_and_starts_the_next_group_on_the_next_update() -> Result<()> {
-        for (chance, group, disabled, chains) in [
-            (100, 2, false, true),
-            (0, 2, false, false),
-            (100, 1, false, false),
-            (100, 3, false, false),
-            (100, 2, true, false),
+        for (chance, group, disabled, chains, hasted) in [
+            (100, 2, false, true, false),
+            (100, 2, false, true, true),
+            (0, 2, false, false, false),
+            (100, 1, false, false, false),
+            (100, 3, false, false, false),
+            (100, 2, true, false, false),
         ] {
             let mut first = choice(crate::ActionKey(0), 1);
             first.chain_group = 1;
@@ -1191,12 +1192,19 @@ mod tests {
                     .push(EnemyChoiceId(1));
             }
             prepared.actors[1].movement.turning_disabled = true;
+            // Recorded handoff: action time 40 + blend 4 + two held visits.
+            let (checkpoint, handoff) = if hasted {
+                prepared.actors[1].haste = crate::ActionRate::new(100, 1);
+                (1, 1)
+            } else {
+                (44, 47)
+            };
             for (index, definition) in prepared.resources.actions.entries.iter_mut().enumerate() {
                 std::sync::Arc::make_mut(definition).execution =
                     crate::ActionExecution::Attack(crate::PreparedAttack {
                         contact_recovery: None,
                         opening: None,
-                        chain_at: (index == 0).then_some(44),
+                        chain_at: (index == 0).then_some(checkpoint),
                         chain_retry_at: None,
                         combo_input_until: None,
                         recovery_pose: None,
@@ -1217,8 +1225,7 @@ mod tests {
                 },
                 &mut Vec::new(),
             )?;
-            // Recorded handoff: action time 40 + blend 4 + two held visits.
-            for tick in 1..=47 {
+            for tick in 1..=handoff {
                 if tick == 20 {
                     battle.actors[1].hit_stop = 2;
                 }
@@ -1234,7 +1241,7 @@ mod tests {
                 });
                 assert_eq!(
                     started,
-                    chains && tick == 47,
+                    chains && tick == handoff,
                     "chance={chance}, group={group}, tick={tick}"
                 );
             }

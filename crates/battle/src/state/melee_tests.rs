@@ -496,7 +496,7 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() {
     // Compressed action ticks resolve independently, so a second window cannot be lost.
     for (percent, expected_hits) in [(0, 1), (100, 2)] {
         let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
-        prepared.actors[0].haste = crate::ActionRate::new(percent, 10).unwrap();
+        prepared.actors[0].haste = crate::ActionRate::new(percent, 10);
         prepared.actors[0].conditions.apply_stat_condition(
             crate::conditions::Condition::AttackUp,
             10,
