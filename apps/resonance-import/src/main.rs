@@ -138,6 +138,11 @@ fn main() -> Result<()> {
             );
             let root = saves::directory(args.save_directory, &[&assets, &args.mods_directory])?
                 .context("specify --save-directory")?;
+            resonance_importer::upgrade_ghost_wolf(
+                &assets,
+                &args.mods_directory.join("000100-ghost-wolf"),
+            )
+            .context("upgrade bundled Ghost Wolf mod")?;
             saves::migrate(&root, &assets, &args.mods_directory)?;
         }
         Action::InspectEnemyProjectiles {

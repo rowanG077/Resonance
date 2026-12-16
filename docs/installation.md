@@ -64,12 +64,12 @@ some time and requires free disk space for temporary extraction and cooked asset
 The game reads `local/all-assets` by default. A full import clears its output
 directory, so keep your mods and original disc images elsewhere.
 
-Libraries in format 143 or earlier need a full recook. The importer keeps
-existing Ghost Wolf files. To upgrade that mod, move `local/mods/000100-ghost-wolf`
-outside `local/mods` before recooking the base library. Keep the moved copy if
-you edited it. The importer installs the current Ghost Wolf format automatically
-in `local/mods/000100-ghost-wolf`. A full import also upgrades existing
-Resonance saves, including v0.5.1 saves.
+Libraries in format 143 or earlier need a full recook. The importer installs
+the current Ghost Wolf example in `local/mods/000100-ghost-wolf`. If it finds
+the earlier generated JSON version there, it moves the entire old directory
+to `local/mods/.before-ghost-wolf-*/000100-ghost-wolf` first. The game skips
+these hidden backups. You can copy your edits from the backup into the new
+format. The importer leaves other nonempty mod directories alone.
 
 These builds are unsigned. On macOS, if Gatekeeper blocks a binary you trust,
 allow it in **System Settings → Privacy & Security → Open Anyway**. You may need

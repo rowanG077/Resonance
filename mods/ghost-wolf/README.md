@@ -1,8 +1,10 @@
 # Ghost Wolf modding example
 
 Ghost Wolf is an additive arte for Lloyd. Full imports install it automatically
-when the destination is missing or empty. Move an existing copy outside the mods
-directory before importing to get the latest bundled files.
+when the destination is missing or empty. The importer also archives and
+replaces copies generated in the old JSON format, preserving any edits in
+a hidden backup under the mods directory. To refresh a current-format copy,
+move it outside the mods directory before importing.
 To try edits in this source directory without loading the installed copy, run
 
 ```sh

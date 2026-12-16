@@ -91,7 +91,7 @@ mod menu_ui_labels;
 pub mod menu_world_map;
 pub mod mesh_mappings;
 mod modding_examples;
-pub use modding_examples::install_ghost_wolf;
+pub use modding_examples::{install_ghost_wolf, upgrade_ghost_wolf};
 pub mod movies;
 mod native_archive;
 pub mod options;
