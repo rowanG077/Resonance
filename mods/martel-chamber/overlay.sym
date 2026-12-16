@@ -87,6 +87,15 @@ pub fn patch(original: Library) -> Library {
     rush.range = [155, 0];
     rush.approach_range = 560;
 
+    // Lock each mark onto the floor under the farthest opponent.
+    let mut rain = cut;
+    rain.execution = Some("battle/artes/enemies/martel-chamber/crystal-rain");
+    rain.target_policy = Some(Enemy::TargetPolicy::Farthest);
+    rain.weight = 22;
+    rain.range = [0, 0];
+    rain.approach_range = 2800;
+    rain.requirements.hp_percent = Some(88);
+
     // Play the four colors from the pillars once, at the turn of the fight.
     let mut choir = cut;
     choir.execution = Some("battle/artes/enemies/martel-chamber/glass-choir");
@@ -95,7 +104,7 @@ pub fn patch(original: Library) -> Library {
     choir.requirements.priority = true;
     choir.range = [0, 0];
     choir.approach_range = 250;
-    warden.rules.actions.rows = [cut, chime, rush, choir];
+    warden.rules.actions.rows = [cut, chime, rush, rain, choir];
     library.enemies = std::map::insert(library.enemies, "battle/enemies/martel-chamber/hollow-bell", warden);
     return library;
 }
