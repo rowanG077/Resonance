@@ -1,7 +1,6 @@
 use super::*;
+use crate::menu_fixture as native_source;
 use resonance_battle::VerticalRecoil;
-#[path = "../common/menu_fixture.rs"]
-pub(super) mod native_source;
 use resonance_content::{
     battle_profile::{ProfileTraits, RecoilWeight},
     battle_recoil,

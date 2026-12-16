@@ -2,16 +2,13 @@
 use anyhow::Result;
 use resonance_content::{
     library::{DESCRIPTOR, Descriptor, GAME, Library, VERSION},
-    menu_data::{MenuData, STRATEGY_COUNTS},
+    menu_data::STRATEGY_COUNTS,
     prepared::Files,
     resources::Key,
-    session::SessionData,
 };
-use resonance_events::party::Party;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
 
-pub const SPARE_WEAPON: u16 = 2;
 pub fn item(id: u16) -> resonance_content::items::Key {
     Key::new(format!("items/test-{id:03}")).unwrap()
 }
@@ -81,8 +78,10 @@ pub fn library_with(
             .map(|id| (id.to_string(), item(id)))
             .collect::<std::collections::BTreeMap<_, _>>(),
     )?;
-    let mut rules: resonance_content::arte::Definition = Default::default();
-    rules.required_level = 1;
+    let mut rules = resonance_content::arte::Definition {
+        required_level: 1,
+        ..Default::default()
+    };
     rules.capabilities.offensive = true;
     write(
         path,
@@ -105,6 +104,21 @@ pub fn library_with(
         &(1..=12)
             .map(|id| (id.to_string(), arte(id)))
             .collect::<std::collections::BTreeMap<_, _>>(),
+    )?;
+    write(
+        path,
+        resonance_content::battle_unison::PATH,
+        &json!({
+            "host":{"placement":[[0,0,-1],[-1,0,0],[1,0,0],[0,0,1]],
+                "minimum_distance":25,"short_weapon_penalty":40,"restore_height":0.1,
+                "windup_rate":0.5,"windup_color":[16,16,16],
+                "prelude":{"first_x":-75,"spacing":150,"camera_eye":[0,200,1500],
+                    "camera_target":[0,75,0],"color":[64,64,64]}},
+            "members":{(character(1).as_str()):{"opener":"battle/artes/test","contact_ticks":1}},
+            "placements":(2..=12).map(|id| (arte(id), json!({"distance":80,"duration":1})))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            "combinations":[]
+        }),
     )?;
     for id in 1..=9 {
         let owner = character(id);
@@ -143,10 +157,7 @@ pub fn library_with(
                     } else {
                         order + 1
                     };
-                    (
-                        format!("entry-{order:02}"),
-                        json!({"arte":arte(id),"order":order}),
-                    )
+                    (arte(id), order)
                 })
                 .collect::<std::collections::BTreeMap<_, _>>(),
         )?;
@@ -224,9 +235,10 @@ pub fn library_with(
     write(
         path,
         resonance_content::menu_data::CRAFTING_PATH,
-        &resonance_content::menu_data::crafting::document::Document {
-            labels: Default::default(),
-        },
+        &json!({"labels":{
+            "heading":"Craft", "confirmation":"Craft this?", "yes":"Yes", "no":"No",
+            "missing_materials":"Missing materials", "inventory_full":"Inventory full"
+        }}),
     )?;
     write(
         path,
@@ -262,19 +274,4 @@ pub fn files(library: &Library) -> Result<Arc<Files>> {
         || false,
         resonance_content::diagnostics::Diagnostics::new(false),
     )?))
-}
-
-pub fn fixture() -> (Arc<SessionData>, MenuData, Party) {
-    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, Library)> = std::sync::OnceLock::new();
-    let (_, library) = SOURCE.get_or_init(|| library_with(|_| Ok(())).unwrap());
-    let files = files(library).unwrap();
-    let data = Arc::new(SessionData::load(&files).unwrap());
-    let menu = MenuData::load(&files).unwrap();
-    let mut party = Party::new(&data, Default::default()).unwrap();
-    party.formation = (1..=8).map(character).collect();
-    party.members[0].technique_uses.insert(arte(3), 7);
-    for member in &mut party.members {
-        member.unison_arte = None;
-    }
-    (data, menu, party)
 }

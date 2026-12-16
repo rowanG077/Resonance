@@ -1,6 +1,6 @@
 //! Strategy behavior uses small fixtures; authored masks and names use cooked data.
 mod common;
-#[path = "common/menu_fixture.rs"]
+#[path = "common/menu_party.rs"]
 mod menu_fixture;
 use resonance_content::{menu_data::MenuData, prepared::Files, session::SessionData};
 use resonance_events::{SavedProgress, party::Party};
@@ -39,7 +39,7 @@ fn field_menu(session: Arc<SessionData>, data: Arc<MenuData>, party: Party) -> M
             camera: Some(common::checkpoint_camera()),
             played_ticks: 17,
             progress: SavedProgress {
-                legacy_assets: Default::default(),
+                script_assets: Default::default(),
                 script_state: Default::default(),
                 script_globals: vec![0; 256],
                 party,
@@ -325,7 +325,7 @@ fn strategy_scroll_keeps_rows_visible_and_preset_cancel_restores_character_focus
 #[test]
 fn equipment_pages_through_reserves_and_accepts_edits_during_transitions() {
     use menu::equipment::{Equipment, Focus as EquipmentFocus, equipment_items_for};
-    use menu_fixture::SPARE_WEAPON;
+    const SPARE_WEAPON: u16 = 2;
     let (session, data, mut party) = fixture();
     party
         .change_item(&session, &menu_fixture::item(SPARE_WEAPON), 1)

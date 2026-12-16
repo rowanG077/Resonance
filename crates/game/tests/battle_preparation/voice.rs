@@ -9,8 +9,7 @@ fn resolve(sound: Sound) -> Result<Option<Sound>> {
     Ok(Some(sound))
 }
 
-#[path = "../common/menu_fixture.rs"]
-mod source;
+use crate::menu_fixture as source;
 pub(super) use source::character;
 
 pub(super) fn sound(id: u16) -> resonance_content::sound::Key {
