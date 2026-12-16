@@ -926,13 +926,19 @@ fn rheairds_descend_and_zoom_during_field_entry_and_save_a_grounded_return() -> 
 fn rheairds_stay_aloft_at_floating_and_automatic_field_entrances() -> Result<()> {
     use resonance_content::overworld::{EntryOverride, EntryPlacement};
 
-    for automatic in [false, true] {
+    // Approach from the east (direction 0).
+    for (automatic, direction, lands) in [
+        (false, None, false),
+        (false, Some(0), false),
+        (false, Some(4), true),
+        (true, None, false),
+    ] {
         let mut landmarks = definitions();
         let landmark = &mut landmarks.worlds[0][0];
         landmark.automatic = automatic;
         if !automatic {
             landmark.entry_overrides.push(EntryOverride {
-                direction: None,
+                direction,
                 mount: Some(Mount::Rheairds),
                 placement: EntryPlacement::LandmarkCenter { height: 500. },
                 heading: None,
@@ -940,7 +946,9 @@ fn rheairds_stay_aloft_at_floating_and_automatic_field_entrances() -> Result<()>
             });
         }
         let mut session = start(landmarks, vec![])?;
-        session.travel = Travel::new(state(Mount::Rheairds), parameters())?;
+        let mut flight = state(Mount::Rheairds);
+        flight.position = flight.position.translated([20., 0., 0.])?;
+        session.travel = Travel::new(flight, parameters())?;
         let altitude = session.travel.state().altitude;
         session.step(Input {
             travel: travel::Input {
@@ -951,18 +959,26 @@ fn rheairds_stay_aloft_at_floating_and_automatic_field_entrances() -> Result<()>
             ..Default::default()
         })?;
         if !automatic {
-            assert!(matches!(session.prompt(), Some(Prompt::Enter { .. })));
+            assert!(matches!(
+                session.prompt(),
+                Some(Prompt::Enter { direction: 0, .. })
+            ));
             session.step(Input {
                 confirm: true,
                 ..Default::default()
             })?;
         }
+        if lands {
+            assert_eq!(session.travel.state().mount, Mount::Foot);
+            assert!(session.field_departure_fade().is_some());
+            continue;
+        }
+        assert_eq!(session.travel.state().mount, Mount::Rheairds);
         assert_eq!(
             session.events.world.field_transition.as_ref().unwrap().map,
             resonance_content::field::document::Key::new("fields/test")?
         );
         assert!(session.field_departure_fade().is_none());
-        assert_eq!(session.travel.state().mount, Mount::Rheairds);
         assert_eq!(session.travel.state().altitude, altitude);
     }
     Ok(())
@@ -1061,6 +1077,75 @@ fn entering_a_field_on_noishe_dismounts_during_the_fade_and_returns_on_foot() ->
 }
 
 #[test]
+fn keyed_landmark_tasks_and_travel_music_share_the_prepared_world() -> Result<()> {
+    use crate::overworld::{Prepared, scripts::Programs};
+    use resonance_content::overworld::landmarks::LocationEvent;
+    use resonance_events::{AudioCommand, NamedAudioCommand};
+
+    let mut data = definitions();
+    let mut camp = data.worlds[0][0].clone();
+    camp.key = location(999);
+    camp.event = Some(LocationEvent::Task {
+        function: "camp::enter".into(),
+    });
+    let (_root, library) = library_with(|root| {
+        menu_fixture::write(root, &camp.key.entry_path(), &camp.definition)?;
+        let song = serde_json::json!({"file":"audio/music/camp/theme.flac"});
+        menu_fixture::write(root, "audio/music/camp/music.jsonc", &song)
+    })?;
+    data.worlds[0].push(camp);
+    let initial = start_in(data, vec![], &library)?;
+    let mut package = super::super::package::test_prepared(&initial.assets)?;
+    let rules = r#"script field;
+        use game::world; use game::audio; use game::native;
+        asset Theme: audio::Music = "audio/music/camp";
+        pub fn music(mount: i32, bank: i32) -> audio::Music {
+            if mount == 0 { return Theme; }
+            return native::world::music(2);
+        }
+        pub fn refresh() {}
+        pub fn on_enter(world: i32) {}
+        pub fn records_visit(location: world::Location) -> bool { return false; }
+        pub fn terrain_variants(world: i32) {}
+    "#;
+    for bonus in [0, 10] {
+        let task = format!(
+            r#"script field;
+            use game::world;
+            state octant: i32 = 0;
+            pub task enter(location: world::Location, direction: i32) {{ octant = direction + {bonus}; }}
+        "#
+        );
+        let sources = std::collections::BTreeMap::from([
+            ("world::rules".into(), rules.into()),
+            ("camp".into(), task),
+        ]);
+        let native = (*initial.assets.program).clone();
+        let programs = Programs::prepare(native, &package.definition.landmarks, &sources)?;
+        package = Prepared::with_scripts(
+            package.definition,
+            package.files,
+            package.resources,
+            programs,
+        );
+        let persistent = initial.events.persistent_state()?;
+        let assets = package.assets(initial.assets.world, &persistent)?;
+        let mut scene = Session::enter(assets, state(Mount::Foot), persistent, Default::default())?;
+        let commands = &scene.events.world.audio_commands;
+        assert!(commands.iter().any(|cmd| matches!(cmd,
+            AudioCommand::Named(NamedAudioCommand::Music { music, .. }) if music.as_str() == "audio/music/camp")));
+        assert!(scene.events.enter_landmark(&location(999), 6)?);
+        scene.events.step()?;
+        assert_eq!(
+            scene.events.world.script_state["camp::octant"],
+            (6 + bonus).into()
+        );
+        assert!(scene.events.enter_landmark(&location(1), 2)?);
+    }
+    Ok(())
+}
+
+#[test]
 fn discovery_rewards_only_once_and_checkpoint_preserves_mount_and_flags() -> Result<()> {
     let mut landmarks = definitions();
     landmarks.worlds[0][62].reward_item = Some(item(2));
@@ -1134,33 +1219,35 @@ fn guidepost_sets_all_regional_flags_and_full_inventory_retains_discovery() -> R
     let mut data = definitions();
     data.worlds[0][0].reward_item = Some(item(2));
     let mut session = start(data, vec![])?;
-    session
-        .events
-        .world
-        .party
-        .as_mut()
-        .unwrap()
-        .items
-        .insert(item(2), 20);
+    Arc::make_mut(&mut session.locations.definitions).worlds[0][0].interaction =
+        Interaction::Blocked;
     session.step(Input::default())?;
-    assert_eq!(
-        session.prompt(),
-        Some(&Prompt::Item {
-            item: item(2),
-            received: false
-        })
-    );
-    assert!(
-        !session
-            .events
-            .world
-            .party
-            .as_ref()
-            .unwrap()
-            .travel
-            .visited_locations
-            .contains(&location(1))
-    );
+    assert!(session.prompt().is_none());
+    Arc::make_mut(&mut session.locations.definitions).worlds[0][0].interaction =
+        Interaction::Active;
+    for (count, received) in [(20, false), (19, true)] {
+        let party = session.events.world.party.as_mut().unwrap();
+        party.items.insert(item(2), count);
+        session.step(Input::default())?;
+        assert_eq!(
+            session.prompt(),
+            Some(&Prompt::Item {
+                item: item(2),
+                received
+            })
+        );
+        let party = session.events.world.party.as_ref().unwrap();
+        assert_eq!(
+            party.travel.visited_locations.contains(&location(1)),
+            received
+        );
+        let appearance = session.locations.appearance(&location(1)).unwrap();
+        assert_eq!(appearance.interaction == Interaction::Disabled, received);
+        session.step(Input {
+            confirm: true,
+            ..Default::default()
+        })?;
+    }
     let post = Guidepost {
         name: "Region".into(),
         discovery_flag: std::num::NonZeroU16::new(900).unwrap(),
@@ -1346,10 +1433,11 @@ fn restored_play_time_unlocks_overworld_skits_as_exploration_continues() -> Resu
 #[test]
 fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
     let key = resonance_content::skit::document::Key::new("skits/event-scene")?;
-    // Set flag 42, wait two updates, end. No notification definition is needed.
+    // Set flag 42, rest the party, wait two updates, end.
     let mut words = vec![4u16, 0, 0, 0];
     words.extend([
-        42, 0x3000, 0x4000, 0x2068, 0, 0x3000, 0x4000, 2, 0x3000, 0x4000, 0x2064, 0x20ff,
+        42, 0x3000, 0x4000, 0x2068, 0, 0x3000, 0x4000, 0x2034, 0, 0x3000, 0x4000, 2, 0x3000,
+        0x4000, 0x2064, 0x20ff,
     ]);
     words[2] = u16::try_from(words.len())?;
     words.extend([0, 0]); // An empty native message table follows the executable code.
@@ -1386,17 +1474,8 @@ fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
     })?;
     let mut session = start_in(definitions(), vec![], &namespace)?;
     let mut snapshot = namespace.snapshot();
-    let program = resonance_content::scenario::capture_program(
-        &mut snapshot,
-        "skits/event-scene/scenario.sym",
-        &|| false,
-    )?;
-    let catalog = resonance_content::skit::document::capture_selected(
-        &mut snapshot,
-        &key,
-        &program,
-        &|| false,
-    )?;
+    let (catalog, program) =
+        resonance_content::skit::document::capture_scenario(&mut snapshot, &key, &|| false)?;
     let files = resonance_content::prepared::Files::from_snapshot(
         snapshot,
         || false,
@@ -1415,8 +1494,15 @@ fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
         .queue_skit(key.clone(), true, false, None)
         .map_err(anyhow::Error::msg)?;
     assert!(session.pending_skit().is_some());
+    let mut expected = resonance_events::GameplayRandom::new(41);
+    session.events.world.gameplay_random = expected;
+    for _ in &session.events.world.party.as_ref().unwrap().members {
+        expected.next_u32(); // Rest rerolls each member's luck.
+    }
     session.activate_skit(prepared)?;
-    assert_eq!(session.active_skit.as_ref().unwrap().title, "Event scene");
+    let skit = session.active_skit.as_ref().unwrap();
+    assert_eq!(skit.title, "Event scene");
+    assert!(skit.events.resources().menu_data.is_some());
     assert!(session.checkpoint().is_err());
     session
         .active_skit
@@ -1472,6 +1558,7 @@ fn event_only_skit_suspends_world_and_returns_progress_once() -> Result<()> {
     assert_eq!(session.travel.state().position, position);
     assert_eq!(session.events.memory().read(0x40, Width::S32)?, 999);
     assert!(session.events.world.event_flags.contains(&42));
+    assert_eq!(session.events.world.gameplay_random, expected);
     assert_eq!(
         session.events.world.party.as_ref().unwrap().viewed_skits,
         [key].into()

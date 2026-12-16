@@ -31,10 +31,7 @@ pub(super) fn resolve(
         altitude: 0.,
     });
     state.world = world;
-    let rule = landmark.entry_overrides.iter().find(|rule| {
-        rule.direction
-            .is_none_or(|expected| i16::from(expected) == direction)
-    });
+    let rule = landmark.entry_override(direction);
     match rule
         .map(|rule| rule.placement)
         .unwrap_or(EntryPlacement::Perimeter {

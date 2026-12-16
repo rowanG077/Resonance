@@ -160,7 +160,7 @@ impl Session {
                     reward: b.reward.clone(),
                 }
             }),
-            portal: self.portal.clone(),
+            portal: self.portal,
             portal_contact: self.portal_contact,
             landing_requested: self.landing_requested,
             field_departure: self
@@ -469,7 +469,6 @@ impl Session {
             .request_battle(resonance_events::battle::Setup {
                 encounter,
                 arena,
-                native_arena: None,
                 defeat: resonance_events::battle::DefeatPolicy::GameOver,
                 music: None,
                 route: [0; 5],
@@ -885,10 +884,10 @@ impl Session {
                             let landmark = self.locations.definition(&location).unwrap();
                             // A floating destination keeps the party on its Rheairds.
                             self.landing_requested = self.travel.state().mount == Mount::Rheairds
-                                && !landmark.entry_overrides.iter().any(|entry| {
-                                    entry.direction.is_none()
-                                        && entry.mount == Some(Mount::Rheairds)
-                                });
+                                && landmark
+                                    .entry_override(i16::from(direction))
+                                    .and_then(|entry| entry.mount)
+                                    != Some(Mount::Rheairds);
                         }
                         Prompt::ChangeWorld { destination } => {
                             self.portal = Some(super::Portal::Departure {
@@ -1142,19 +1141,10 @@ impl Session {
             .events
             .memory()
             .read(known_global_address(GlobalId::WorldMusicBank), Width::S32)?;
-        let music = self.assets.story_rules.music(
-            mount,
-            bank,
-            self.assets
-                .resources
-                .namespace()
-                .map_err(anyhow::Error::msg)?,
-        )?;
         let music = self
             .assets
-            .resources
-            .key::<resonance_content::music::Definition>(&i32::from(music).into())
-            .map_err(anyhow::Error::msg)?;
+            .story_rules
+            .music(mount, bank, &self.assets.resources)?;
         self.events.world.audio_commands.push(AudioCommand::Named(
             resonance_events::NamedAudioCommand::Music {
                 music,
@@ -1243,6 +1233,9 @@ impl Session {
     fn contact(&mut self, contact: Contact, airborne: bool) -> Result<()> {
         self.travel.stop();
         if !airborne {
+            if contact.blocked {
+                return Ok(());
+            }
             if let Some(item) = self.locations.reward(&contact.key) {
                 let party = self
                     .events

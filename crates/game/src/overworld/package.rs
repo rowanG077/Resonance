@@ -26,7 +26,7 @@ impl Prepared {
         files: Arc<Files>,
         skits: Arc<resonance_content::skit::SkitCatalog>,
         available_fields: resonance_content::field::document::Catalogue,
-        programs: &crate::screen_resources::Programs,
+        programs: super::scripts::Programs,
     ) -> Result<Self> {
         definition.validate_content(|path| files.contains_key(path))?;
         let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
@@ -38,45 +38,34 @@ impl Prepared {
             session_data: Some(data),
             text,
             skits: Some(skits),
-            messages: files.json_or_default(definition.messages.as_deref())?,
             fields: available_fields,
             ..Default::default()
         });
-        let program = programs.program(&files, &definition.script)?;
-        for location in definition.landmarks.worlds.iter().flatten() {
-            if let Some(resonance_content::overworld::landmarks::LocationEvent::Task { function }) =
-                &location.event
-            {
-                let module = program
-                    .authored()
-                    .context("authored landmark task requires an authored world program")?;
-                let task = module
-                    .functions
-                    .iter()
-                    .find(|task| &task.name == function)
-                    .with_context(|| format!("landmark task {function} is missing"))?;
-                anyhow::ensure!(
-                    task.is_task && task.results == 0,
-                    "landmark handler must be a task without a result: {function}"
-                );
-                symphonia_script_vm::Vm::validate_values(
-                    &program,
-                    task.entry,
-                    &[ResourceLibrary::asset(&location.key), 0.into()],
-                )
-                .with_context(|| format!("landmark {} task {function}", location.key))?;
-            }
-        }
-
-        let story_rules =
-            super::scripts::Rules::prepare(&mut Default::default(), &files.script_sources()?)?;
-        Ok(Self {
-            story_rules,
-            definition: Arc::new(definition),
+        Ok(Self::with_scripts(
+            Arc::new(definition),
             files,
             resources,
-            program,
-        })
+            programs,
+        ))
+    }
+
+    /// Re-enter with fresh code while keeping the world geometry and session data.
+    pub fn with_scripts(
+        definition: Arc<Package>,
+        files: Arc<Files>,
+        mut resources: Arc<ResourceLibrary>,
+        programs: super::scripts::Programs,
+    ) -> Self {
+        if !programs.landmark_modules.is_empty() || !resources.landmark_modules.is_empty() {
+            Arc::make_mut(&mut resources).landmark_modules = programs.landmark_modules;
+        }
+        Self {
+            story_rules: programs.rules,
+            definition,
+            files,
+            resources,
+            program: Arc::new(programs.scenario),
+        }
     }
 
     /// Validate the actual completion placement against its staged persistent state.
@@ -240,7 +229,6 @@ pub(super) fn test_prepared(assets: &Assets) -> Result<Prepared> {
     Ok(Prepared {
         definition: Arc::new(Package {
             script: "world/scenario.sym".into(),
-            messages: None,
             movement: (*assets.movement).clone(),
             encounters: assets.rules.0.clone(),
             landmarks: (*assets.landmarks).clone(),

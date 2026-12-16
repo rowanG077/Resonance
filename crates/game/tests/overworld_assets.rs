@@ -153,7 +153,7 @@ fn original_worlds_prepare_every_base_and_alternate_tile() -> Result<()> {
                 variants += 1;
             }
         }
-        let terrain = Terrain::new(tiles, collision.clone())?;
+        let terrain = Terrain::new(tiles, *collision)?;
         // Exercise all tile centers, seams and quadrant corners, including wrap.
         for tile in world {
             for offset in [[0., 0.], [3200., 3200.], [6399., 6399.]] {
@@ -587,13 +587,18 @@ fn prepare_world(root: &std::path::Path) -> Result<resonance_game::overworld::Pr
         &mut snapshot,
         &|| false,
     )?);
-    let programs = resonance_game::screen_resources::capture(
+    let program = resonance_game::screen_resources::capture_program(
         &mut snapshot,
-        [world.script.as_str()],
+        &world.script,
         &diagnostics,
         &|| false,
     )?;
     let files = std::sync::Arc::new(Files::from_snapshot(snapshot, || false, diagnostics)?);
     let fields = files.catalogue()?.clone();
-    resonance_game::overworld::Prepared::from_prepared(world, files, skits, fields, &programs)
+    let programs = resonance_game::overworld::scripts::Programs::prepare(
+        program,
+        &world.landmarks,
+        &files.script_sources()?,
+    )?;
+    resonance_game::overworld::Prepared::from_prepared(world, files, skits, fields, programs)
 }
