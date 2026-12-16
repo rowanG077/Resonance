@@ -11,8 +11,8 @@ use symphonia_script::{
 
 struct Input<'a> {
     layer: &'a Layer,
-    ordinal: usize,
     path: &'a str,
+    edits: Vec<&'a Layer>,
     source: OnceLock<std::result::Result<String, String>>,
 }
 #[derive(Default)]
@@ -28,10 +28,18 @@ impl symphonia_script_compiler::SourceResolver for Sources<'_> {
                         .layer
                         .open(input.path)?
                         .with_context(|| format!("selected script disappeared: {}", input.path))?;
-                    String::from_utf8(file.read(crate::preparation::JSON_LIMIT)?.as_ref().to_vec())
-                        .with_context(|| {
-                            format!("{}: script is not UTF-8: {}", input.layer.name, input.path)
-                        })
+                    let mut bytes = file.read(crate::preparation::JSON_LIMIT)?;
+                    for edit in &input.edits {
+                        bytes = super::apply_script_patch(
+                            edit,
+                            input.path,
+                            &bytes,
+                            crate::preparation::JSON_LIMIT,
+                        )?;
+                    }
+                    String::from_utf8(bytes.as_ref().to_vec()).with_context(|| {
+                        format!("{}: script is not UTF-8: {}", input.layer.name, input.path)
+                    })
                 })()
                 .map_err(|error| format!("{error:#}"))
             })
@@ -278,15 +286,15 @@ impl Library {
         let metadata = &self.index.metadata;
         for (descriptor, documents) in checks {
             for native in &descriptor.native {
-                if let Some(check) = &native.check {
-                    if let Some(bindings) = self.index.typed(&native.path) {
-                        for (id, key) in (native.entries)(bindings) {
-                            let target = descriptor.pattern.path(key)?;
-                            let result = check(&metadata.catalogues[&descriptor.rust_type], key)
-                                .map_err(|error| self.attribute(&target, error));
-                            crate::resources::property(format!("$[\"{id}\"]"), result)
-                                .map_err(|error| self.attribute(&native.path, error))?;
-                        }
+                if let Some(check) = &native.check
+                    && let Some(bindings) = self.index.typed(&native.path)
+                {
+                    for (id, key) in (native.entries)(bindings) {
+                        let target = descriptor.pattern.path(key)?;
+                        let result = check(&metadata.catalogues[&descriptor.rust_type], key)
+                            .map_err(|error| self.attribute(&target, error));
+                        crate::resources::property(format!("$[\"{id}\"]"), result)
+                            .map_err(|error| self.attribute(&native.path, error))?;
                     }
                 }
             }
@@ -545,11 +553,22 @@ pub(super) fn compose(
                 path.strip_suffix(".sym").unwrap().replace('/', "::"),
                 Input {
                     layer,
-                    ordinal,
                     path,
+                    edits: Vec::new(),
                     source: OnceLock::new(),
                 },
             );
+        }
+        for patch in paths
+            .iter()
+            .filter_map(|path| path.strip_suffix(".sym.patch"))
+        {
+            let input = sources
+                .0
+                .get_mut(&patch.replace('/', "::"))
+                .context("missing inherited module")?;
+            input.edits.push(layer);
+            input.source.take();
         }
         for path in paths
             .iter()
@@ -606,16 +625,6 @@ pub(super) fn compose(
                 &Arc::new(layer.contribution("overlay.sym")),
             )
             .with_context(|| format!("{}: overlay.sym", layer.name))?;
-        }
-    }
-    // Imported metadata constants and runtime scripts must observe the same
-    // final selected source. Earlier shadowed layer versions are not inherited.
-    for input in sources.0.values() {
-        if let Some(Ok(text)) = input.source.get()
-            && let Some(selected) = index.files.get_mut(input.path)
-            && selected.layer == Some(input.ordinal)
-        {
-            selected.observed = Some(Arc::from(text.as_bytes()));
         }
     }
     index.files.retain(|path, _| {
