@@ -1,0 +1,65 @@
+# The Glass Choir
+
+A detour in Martel Temple sends the party to a spring below the altar.
+Climb the two flights around the water, explore the east treasury and
+find the inscription to the left of the glass block. Listen for the optional skit
+**The Last Word** once control returns.
+
+Run from the game directory with an imported library. This uses your usual
+save directory and keeps automatically installed mods such as Ghost Wolf
+enabled. Add `--no-default-mods` to play with the chamber alone.
+
+```sh
+./resonance --mod mods/martel-chamber
+```
+
+To play on a copy, follow the [test save instructions](https://resonance-project.net/modding/first-mod.html#use-an-existing-save)
+and add `--save-directory local/modding-player` to the command.
+
+Open the temple door with the Sorcerer's Ring, then take the
+teleporter in the hall. Start before Colette receives the oracle to
+see both story scenes. Bring supplies and keep a save outside the
+room. Step on the center of each floor seal. The first lights one
+eye at the gate. The second lowers the entire grille. After
+solving the puzzle, pick up the Glass Orb where it lands and examine
+the engraved block. Both teleporters come back to life when you defeat the
+guardian. On later visits the room remains part of the route in both
+directions. Disabling the mod while saved here returns you to the world
+map. Enabling it again restores any Glass Orb you were carrying.
+
+## Make your own version
+
+Follow the [room tutorial](https://resonance-project.net/modding/martel-chamber.html)
+or start with the [entry patch](fields/martel-temple-0307/scenario.sym.patch),
+[field documents](fields/martel-chamber/), [scenario](fields/martel-chamber/scenario.sym)
+and [skit](skits/martel-chamber-wrong-turn/). The [overlay](overlay.sym)
+gives the guardian its own glass material and [Shatter Chime](battle/artes/enemies/martel-chamber/shatter-chime/action.jsonc).
+The Golem rig and clips come from the player's library. The
+[Glass Orb drawing](source/glass-orb.svg) is editable in a vector editor.
+
+The field's [scenario.sym](fields/martel-chamber/scenario.sym) owns the event
+table and entry task. Follow its includes to the [gate](fields/martel-chamber/puzzles/gate.sym),
+[towers](fields/martel-chamber/puzzles/towers.sym), [cutscenes](fields/martel-chamber/cutscenes/)
+and [dialogue](fields/martel-chamber/dialogue.sym). To change just the gate
+from a later mod, patch `fields/martel-chamber/puzzles/gate.sym` with a
+`gate.sym.patch` in the same relative directory.
+
+To see the warning circle and the burst in isolation, run
+
+```sh
+./resonance --no-default-mods --mod mods/martel-chamber --preview-effect battle/effects/martel-chamber/shatter-chime
+```
+
+The mod includes the generated models. To rebuild them, use Python 3.10+
+from the repository root. The field generator reads the teleporter sockets
+from the temple hall in your imported library.
+
+```sh
+python3 tools/martel_chamber.py --assets local/all-assets
+python3 tools/martel_chamber_arena.py
+```
+
+The field and its [battle arena](battle/arenas/martel-chamber/arena.jsonc)
+read temple textures from the installed library. The spring uses jets
+and spray from Thoda Geyser. The pools use Palmacosta's animated water
+over an inlaid basin and submerged stonework.
