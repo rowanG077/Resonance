@@ -125,7 +125,7 @@ pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
     })
 }
 
-pub(crate) fn quote(value: &str) -> String {
+fn quote(value: &str) -> String {
     let mut text = String::from("\"");
     for character in value.chars() {
         match character {

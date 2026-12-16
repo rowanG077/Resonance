@@ -1,15 +1,18 @@
 use super::catalog::Spelling;
 use super::provenance::Origin;
-use super::{Context, Definitions, domains, error, literal_width};
+use super::{
+    Context, Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, domains, error, literal_width,
+};
 use crate::Diagnostic;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
 use symphonia_script::{
     Op, Width,
     scenario::{self, Instruction},
-    semantics::{self, NativeRegistry, OperatorForm},
+    semantics::{self, CalculatorSpec, NativeRegistry, OperatorForm},
 };
 
 pub struct Decompilation {
@@ -59,6 +62,7 @@ struct Rendering {
     snapshot_origins: BTreeMap<u32, Origin>,
     global_roles: BTreeMap<u32, &'static str>,
     reset_slots: BTreeMap<u32, super::bank_reset::Slot>,
+    message_count: usize,
     operand_profiles: super::operand_profiles::OperandProfiles,
     context: Context,
 }
@@ -180,6 +184,7 @@ impl Rendering {
             snapshot_origins,
             global_roles,
             reset_slots: super::bank_reset::analyze(analysis, labels, registry, definitions),
+            message_count: 0,
             operand_profiles,
             context,
         })
@@ -297,6 +302,11 @@ pub(super) fn decompile_with_profiles(
     tasks.insert(entry);
     for &pc in &retained {
         let i = &analysis.instructions[&pc];
+        // An unreachable jump after an early return often closes the true
+        // arm of an if/else. Splitting it into a task hides the enclosing branch.
+        if i.encoding.mnemonic == "jump" {
+            continue;
+        }
         if analysis
             .instructions
             .range(..pc)
@@ -420,8 +430,8 @@ pub(super) fn decompile_with_profiles(
             bytes,
             auxiliary,
             &analysis,
-            &mut labels,
-            &mut data,
+            &labels,
+            &data,
             (definitions, context),
         )?
     } else {
@@ -440,14 +450,16 @@ pub(super) fn decompile_with_profiles(
         operand_profiles,
     )?;
     rendering.imports.extend(imports);
-    // Gaps are data between tasks even if the next executable word has no label.
-    let mut boundaries = tasks.clone();
-    boundaries.extend(analysis.instructions.values().filter_map(|i| {
-        (!analysis.instructions.contains_key(&i.end_pc())).then(|| i.end_offset())
-    }));
-    let mut regions = Regions::default();
+    rendering.message_count = auxiliary_text.count;
+    let mut regions = regions::Regions::new(&analysis, &tasks);
     while offset < bytes.len() {
         regions.close(&mut body, offset, false);
+        if let Some(first) = regions.open_case(&mut body, offset)
+            && first != offset
+        {
+            offset = first;
+            continue;
+        }
         if let Some(label) = labels.get(&offset) {
             if in_data {
                 body.push_str("}\n\n");
@@ -465,8 +477,13 @@ pub(super) fn decompile_with_profiles(
                     writeln!(body, "{label}:").unwrap();
                 }
             } else {
-                writeln!(body, "{}{label}:", regions.indent()).unwrap();
+                regions.label(&mut body, offset, label);
             }
+        }
+        if offset == auxiliary && !auxiliary_text.table.is_empty() {
+            body.push_str(&auxiliary_text.table);
+            offset = auxiliary_text.end;
+            continue;
         }
         if let Some(i) = analysis.at_offset(offset) {
             if in_data {
@@ -478,8 +495,40 @@ pub(super) fn decompile_with_profiles(
                 in_task = true;
             }
             if regions.close(&mut body, offset, true) {
-                // The closing brace emits the loop's backward jump.
+                // The loop or else clause already emits this jump.
                 offset += i.encoding.size();
+                continue;
+            }
+            if i.encoding.mnemonic == "jump"
+                && let Some(first) = regions.shared_exit(offset, offset, false)
+            {
+                let before = rendering.identities.len();
+                let switch = regions.switch(first, |at, guard| {
+                    let pc = analysis.at_offset(at)?.pc;
+                    let saved = rendering.identities.len();
+                    if let Some((after, Lifted::Branch(test, target))) = lift(
+                        pc,
+                        &analysis,
+                        &labels,
+                        registry,
+                        definitions,
+                        &mut rendering,
+                    ) && guard.is_none_or(|next| target == next && after <= next)
+                    {
+                        Some((after, test, target))
+                    } else {
+                        rendering.identities.truncate(saved);
+                        None
+                    }
+                });
+                let keyword = if switch.is_some() {
+                    "switch"
+                } else {
+                    rendering.identities.truncate(before);
+                    "block"
+                };
+                writeln!(body, "{}{keyword} {{", regions.parent_indent()).unwrap();
+                offset = first;
                 continue;
             }
             let start = offset;
@@ -502,7 +551,7 @@ pub(super) fn decompile_with_profiles(
                     Lifted::Branch("result".into(), target())
                 } else {
                     let text = match i.encoding.mnemonic {
-                        "jump" => format!("goto {};", labels[&target()]),
+                        "jump" => regions.jump_text(target(), &labels[&target()]),
                         "call" => format!("call {};", labels[&target()]),
                         "ret" => "return;".into(),
                         "end" => "end;".into(),
@@ -513,10 +562,7 @@ pub(super) fn decompile_with_profiles(
                                 semantics::calculator_name(i.operand as u8).unwrap()
                             )
                         }
-                        "arg" => {
-                            intrinsic += 1;
-                            "vm::argument();".into()
-                        }
+                        "arg" => "argument result;".into(),
                         "proc" => {
                             intrinsic += 1;
                             let name = registry
@@ -537,13 +583,61 @@ pub(super) fn decompile_with_profiles(
                 }
             };
             let indent = regions.indent();
+            if let Lifted::Eval(expression) = &statement
+                && let Some(first) = regions.shared_exit(start, offset, true)
+            {
+                if expression.text == "1" {
+                    writeln!(body, "{indent}loop {{").unwrap();
+                } else {
+                    writeln!(body, "{indent}loop while ({}) {{", expression.text).unwrap();
+                }
+                offset = first;
+                continue;
+            }
             match statement {
-                Lifted::Eval(expression) => writeln!(body, "{indent}eval {};", expression.text),
+                Lifted::Eval(expression) => {
+                    if expression.operator.is_some_and(|op| op.writes_reference) {
+                        let before = rendering.identities.len();
+                        if let Some((first, test, update)) =
+                            regions.counted_loop(start, offset, |pc| {
+                                lift(
+                                    pc,
+                                    &analysis,
+                                    &labels,
+                                    registry,
+                                    definitions,
+                                    &mut rendering,
+                                )
+                            })
+                        {
+                            writeln!(
+                                body,
+                                "{indent}for ({}; {test}; {update}) {{",
+                                expression.text
+                            )
+                            .unwrap();
+                            offset = first;
+                            continue;
+                        }
+                        rendering.identities.truncate(before);
+                    }
+                    // Assignments and increments already finish a calculation.
+                    // Bare native calls leave the return value on the stack.
+                    let prefix = if expression.operator.is_some_and(|op| op.writes_reference)
+                        && !expression.text.starts_with("native::")
+                    {
+                        ""
+                    } else {
+                        "result = "
+                    };
+                    writeln!(body, "{indent}{prefix}{};", expression.text)
+                }
                 Lifted::Statement(text) => writeln!(body, "{indent}{text}"),
                 Lifted::Branch(condition, target) => {
-                    if let Some(keyword) = regions.branch(start, target, &analysis, &boundaries) {
+                    if let Some(keyword) = regions.branch(start, target) {
                         writeln!(body, "{indent}{keyword} ({condition}) {{")
                     } else {
+                        regions.target(target);
                         writeln!(
                             body,
                             "{indent}if_false ({condition}) goto {};",
@@ -567,14 +661,25 @@ pub(super) fn decompile_with_profiles(
                 offset += size;
             } else {
                 let start = offset;
+                let padding = bytes[offset..].starts_with(&[0; 4]);
                 offset += 1;
                 while offset < bytes.len()
-                    && offset - start < 32
                     && analysis.at_offset(offset).is_none()
                     && !data.contains_key(&offset)
                     && !labels.contains_key(&offset)
                 {
+                    if padding {
+                        if bytes[offset] != 0 {
+                            break;
+                        }
+                    } else if offset - start >= 32 || bytes[offset..].starts_with(&[0; 4]) {
+                        break;
+                    }
                     offset += 1;
+                }
+                if bytes[start..offset].iter().all(|&b| b == 0) {
+                    writeln!(body, "    zeros({});", offset - start).unwrap();
+                    continue;
                 }
                 let mut hex = String::new();
                 for b in &bytes[start..offset] {
@@ -584,6 +689,7 @@ pub(super) fn decompile_with_profiles(
             }
         }
     }
+    regions.close(&mut body, offset, false);
     if in_task || in_data {
         body.push_str("}\n");
     }
@@ -600,7 +706,7 @@ pub(super) fn decompile_with_profiles(
     if !structured_events {
         writeln!(source, "code_base = {};\n", analysis.header.code_base_words).unwrap();
     }
-    source.push_str(&wrap_calls(&body));
+    source.push_str(&wrap_calls(&regions.finish(&body)));
     // The input already passed VM admission. Exact byte equality below proves
     // the assembled source has the same program, including all event roots.
     let (restored, _) = super::encode::assemble_source("scenario", &source, definitions)?;
@@ -631,6 +737,7 @@ pub(super) fn decompile_with_profiles(
 #[derive(Default)]
 struct Expression {
     text: String,
+    operator: Option<CalculatorSpec>,
     constant: Option<i32>,
     literal_width: Option<&'static str>,
     value_domain: Option<String>,
@@ -646,9 +753,32 @@ impl Expression {
             ..Self::default()
         }
     }
+    fn operand(&self, minimum: u8) -> Cow<'_, str> {
+        let precedence = match self.operator {
+            None => u8::MAX,
+            Some(op) => match op.form {
+                OperatorForm::Prefix | OperatorForm::Noop => PREFIX_PRECEDENCE,
+                OperatorForm::Postfix | OperatorForm::Index => POSTFIX_PRECEDENCE,
+                _ => semantics::calculator_infix(op.symbol).unwrap().0,
+            },
+        };
+        if precedence < minimum {
+            Cow::Owned(format!("({})", self.text))
+        } else {
+            Cow::Borrowed(&self.text)
+        }
+    }
+    fn infix(symbol: &str, left: &Self, right: &Self) -> String {
+        let (precedence, _) = semantics::calculator_infix(symbol).unwrap();
+        // Only assignments associate to the right. Even associative arithmetic
+        // must preserve the instruction order of the original expression tree.
+        let left = left.operand(precedence + u8::from(precedence == 1));
+        let right = right.operand(precedence + u8::from(precedence != 1));
+        format!("{left} {symbol} {right}")
+    }
     fn binary(opcode: u8, symbol: &'static str, left: Self, right: Self) -> Self {
         Self {
-            text: format!("({} {symbol} {})", left.text, right.text),
+            text: Self::infix(symbol, &left, &right),
             constant: left
                 .constant
                 .zip(right.constant)
@@ -659,8 +789,16 @@ impl Expression {
         }
     }
     fn prefix(opcode: u8, symbol: &str, value: Self) -> Self {
+        // A leading minus followed by a number is a single signed push.
+        // Adjacent signs can also lex as increment or decrement.
+        let grouped = (symbol == "-" && value.text.starts_with(|c: char| c.is_ascii_digit()))
+            || (symbol.ends_with(['+', '-']) && value.text.starts_with(['+', '-']));
         Self {
-            text: format!("{symbol}({})", value.text),
+            text: if grouped {
+                format!("{symbol}({})", value.text)
+            } else {
+                format!("{symbol}{}", value.operand(PREFIX_PRECEDENCE))
+            },
             constant: value
                 .constant
                 .and_then(|n| super::constant::unary(opcode, n)),
@@ -692,7 +830,7 @@ impl Expression {
         } else {
             offset.name_indexed_base(definitions, imports, context)?
         };
-        self.text = format!("({} + {})", left.text, right.text);
+        self.text = Self::infix("+", left, right);
         Some(found)
     }
     fn treasure_reward(
@@ -709,7 +847,7 @@ impl Expression {
                 definitions,
                 imports,
             );
-            self.text = format!("({} + {})", left.text, right.text);
+            self.text = Self::infix("+", left, right);
             true
         } else {
             false
@@ -764,12 +902,13 @@ impl Expression {
             {
                 left.domain(Some(domain), definitions, imports);
                 right.domain(Some(domain), definitions, imports);
-                self.text = format!("({} | {})", left.text, right.text);
+                self.text = Self::infix("|", left, right);
             } else {
                 // Replacing a constant calculator tree with a push would change
                 // matching bytecode. The symbol is checked against the retained
                 // encoding, without emitting an extra literal or operation.
                 self.text = format!("encoded({name}, {})", self.text);
+                self.operator = None;
             }
             Some((domain, value, spelling))
         } else if domain == "story::StoryFlag" {
@@ -1010,6 +1149,8 @@ fn lift(
             continue;
         }
         match i.operation().ok()? {
+            // A standalone argument reuses the register, including across jumps.
+            Op::Argument if values.is_empty() => arguments.push(Expression::text("result".into())),
             Op::Calculate(0) => {
                 let argument = line.next_if(|i| i.encoding.mnemonic == "arg");
                 let expression = values.pop().or_else(|| {
@@ -1055,15 +1196,19 @@ fn lift(
                     OperatorForm::Postfix => {
                         let value = values.pop()?;
                         Expression::text(format!(
-                            "({}){}",
-                            value.text,
+                            "{}{}",
+                            value.operand(POSTFIX_PRECEDENCE),
                             if spec.opcode == 1 { "++" } else { "--" }
                         ))
                     }
                     OperatorForm::Index => {
                         let right = values.pop()?;
                         let left = values.pop()?;
-                        Expression::text(format!("({})[{}]", left.text, right.text))
+                        Expression::text(format!(
+                            "{}[{}]",
+                            left.operand(POSTFIX_PRECEDENCE),
+                            right.text
+                        ))
                     }
                     OperatorForm::Binary
                     | OperatorForm::Assignment
@@ -1100,6 +1245,7 @@ fn lift(
                     }
                     _ => return None,
                 };
+                expression.operator = Some(spec);
                 let annotation = rendering.constant_domains.get(&i.pc);
                 expression.domain_or_bound(
                     annotation.map(|d| d.name.as_str()),
@@ -1115,6 +1261,18 @@ fn lift(
                 let mut args = arguments.split_off(at);
                 let argument_values: Vec<_> = args.iter().map(|arg| arg.constant).collect();
                 for (index, arg) in args.iter_mut().enumerate() {
+                    if domains::message_slot(native.opcode, index, &argument_values)
+                        && let (Some(value), Some(width)) = (arg.constant, arg.literal_width)
+                        && (value as usize) < rendering.message_count
+                    {
+                        let name = super::auxiliary::line_name(value as usize);
+                        arg.text = if width == literal_width(value) {
+                            name
+                        } else {
+                            format!("{width}({name})")
+                        };
+                        continue;
+                    }
                     if index == 0
                         && let Some(slot) = rendering.reset_slots.get(&i.pc)
                         && let (Some(value), Some(width)) = (arg.constant, arg.literal_width)
@@ -1223,51 +1381,7 @@ fn lift(
     None
 }
 
-/// Each lexical region ends either at its target label or at a backward jump.
-#[derive(Default)]
-struct Regions(Vec<(usize, bool)>);
-
-impl Regions {
-    fn indent(&self) -> String {
-        "    ".repeat(self.0.len() + 1)
-    }
-
-    fn branch(
-        &mut self,
-        start: usize,
-        target: usize,
-        analysis: &scenario::Analysis,
-        boundaries: &BTreeSet<usize>,
-    ) -> Option<&'static str> {
-        // A lexical region cannot cross a gap, a task entry, or the end of its parent.
-        if target <= start
-            || boundaries.range(start + 1..=target).next().is_some()
-            || self.0.last().is_some_and(|&(end, _)| target > end)
-        {
-            return None;
-        }
-        if let Some(jump) = target.checked_sub(4).and_then(|at| analysis.at_offset(at))
-            && jump.encoding.mnemonic == "jump"
-            && analysis.header.code_base() + jump.operand as usize * 2 == start
-        {
-            self.0.push((jump.offset, true));
-            Some("while")
-        } else {
-            self.0.push((target, false));
-            Some("if")
-        }
-    }
-
-    fn close(&mut self, out: &mut String, at: usize, back_edge: bool) -> bool {
-        let mut closed = false;
-        while self.0.last() == Some(&(at, back_edge)) {
-            self.0.pop();
-            writeln!(out, "{}}}", self.indent()).unwrap();
-            closed = true;
-        }
-        closed
-    }
-}
+mod regions;
 
 /// Keep the large native configuration calls useful to edit one parameter at a
 /// time. Nested calls stay intact; splitting does not change token order.
@@ -1277,9 +1391,14 @@ pub(crate) fn wrap_calls(source: &str) -> String {
         let text = line.trim_start();
         let indent = &line[..line.len() - text.len()];
         if let Some(text) = text.strip_suffix(';') {
-            let (prefix, call) = text
-                .strip_prefix("eval ")
-                .map_or(("", text), |call| ("eval ", call));
+            let (prefix, call) = if text.starts_with("result = ")
+                || text.starts_with("memory::")
+                || text.starts_with("globals[")
+            {
+                text.split_at(text.find(" = ").map_or(0, |at| at + 3))
+            } else {
+                ("", text)
+            };
             if let Some(wrapped) = wrap_native_call(call, indent, prefix.len()) {
                 writeln!(output, "{indent}{prefix}{wrapped};").unwrap();
                 continue;
@@ -1292,28 +1411,40 @@ pub(crate) fn wrap_calls(source: &str) -> String {
 
 /// Wrap only outer arguments of a native call, leaving nested expressions intact.
 fn wrap_native_call(call: &str, indent: &str, prefix_len: usize) -> Option<String> {
-    if indent.len() + prefix_len + call.len() + 1 <= 120 || !call.starts_with("native::") {
+    if indent.len() + prefix_len + call.len() < 120 || !call.starts_with("native::") {
         return None;
     }
     let (name, arguments) = call.strip_suffix(')')?.split_once('(')?;
-    let mut depth = 0;
-    let mut parts = arguments.split(|character| {
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    let mut parts = Vec::new();
+    let mut start = 0;
+    for (index, character) in arguments.char_indices() {
         match character {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
             '(' | '[' => depth += 1,
-            ')' | ']' => depth -= 1,
-            ',' if depth == 0 => return true,
+            // An early outer ')' means the call is only part of a larger expression.
+            ')' | ']' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 => {
+                parts.push(arguments[start..index].trim());
+                start = index + 1;
+            }
             _ => {}
         }
-        false
-    });
-    let first = parts.next()?;
-    let second = parts.next()?;
-    let mut output = format!("{name}(\n{indent}    {}", first.trim());
-    for argument in std::iter::once(second).chain(parts) {
-        write!(output, ",\n{indent}    {}", argument.trim()).unwrap();
     }
-    write!(output, "\n{indent})").unwrap();
-    Some(output)
+    if quoted || depth != 0 || parts.is_empty() {
+        return None;
+    }
+    parts.push(arguments[start..].trim());
+    let separator = format!(",\n{indent}    ");
+    Some(format!(
+        "{name}(\n{indent}    {}\n{indent})",
+        parts.join(&separator)
+    ))
 }
 
 pub(super) struct MessageExpression {
@@ -1394,7 +1525,8 @@ pub(super) fn message_expression(
     }
     rendering.check_definitions(&analysis, definitions)?;
     Ok(Some(MessageExpression {
-        text: wrap_native_call(&expression.text, "    ", "eval ".len()).unwrap_or(expression.text),
+        text: wrap_native_call(&expression.text, "    ", "message_control(".len())
+            .unwrap_or(expression.text),
         imports: rendering.imports,
         identities: rendering.identities,
     }))
