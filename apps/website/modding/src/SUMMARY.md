@@ -25,6 +25,13 @@
 - [Battle and field effects](effects.md)
 - [Build an arte in Blender](prism-cross.md)
 
+# Exploration and story
+
+- [Add a field and connect its exits](fields.md)
+- [Overworld travel and encounters](world.md)
+- [Story events, quests and dialogue](story.md)
+- [Skits and portraits](skits.md)
+
 # Release
 
 - [Test, troubleshoot and share](sharing.md)
