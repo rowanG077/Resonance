@@ -78,8 +78,6 @@ pub struct Compilation {
     pub kind: ScriptKind,
     pub program: Program,
     pub assets: Vec<AssetReference>,
-    /// Exact transitive source inputs, useful for preparation-cache invalidation.
-    pub sources: BTreeMap<String, String>,
     /// Original-VM binary for a scenario module; authored modules use their IR.
     pub scenario_bytes: Option<std::sync::Arc<[u8]>>,
 }
@@ -98,21 +96,15 @@ pub fn compile(
     let mut input = syntax::Cursor::new(&tokens);
     if let Some(module) = input.authored_entry()? {
         drop(tokens);
-        return compile::compile(entry_module, sources, natives, Some((source, module)));
+        return compile::compile(entry_module, sources, natives, Some(module));
     }
-    let mut inputs = BTreeMap::from([(entry_module.into(), source.into())]);
-    let definitions = scenario::Definitions::read(|module| {
-        let source = sources.source(module)?;
-        inputs.insert(module.into(), source.into());
-        Some(source)
-    })?;
+    let definitions = scenario::Definitions::from_sources(sources)?;
     let (program, analysis) = scenario::compile_body(input, &definitions)?;
     Ok(Compilation {
         kind: ScriptKind::Scenario,
         assets: program.assets().to_vec(),
         scenario_bytes: program.assets().is_empty().then_some(analysis.data),
         program,
-        sources: inputs,
     })
 }
 

@@ -4,11 +4,10 @@ use resonance_game::authored::{Entry, PreparedEvent, Resources};
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
 use symphonia_script_compiler::AssetReference;
-use symphonia_script_tools::PreparationCache;
 use symphonia_script_vm::NativeValue;
 
 #[path = "common/menu_fixture.rs"]
-mod label_source;
+pub mod label_source;
 
 struct Available;
 impl Resources for Available {
@@ -57,14 +56,12 @@ fn prepare_edit_and_activate_use_immutable_programs_without_recooking() {
         task: "run",
         arguments: &[],
     };
-    let mut cache = PreparationCache::default();
-    let prepared = PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).unwrap();
+    let prepared = PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
     let mut events = runtime();
     prepared.start(&mut events).unwrap();
     events.step().unwrap();
     sources.insert("field::example".into(), original.replace("41", "42"));
-    let replacement =
-        PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).unwrap();
+    let replacement = PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
     events.step().unwrap();
     events.step().unwrap();
     assert!(events.world.event_flags.contains(&41));
@@ -76,7 +73,7 @@ fn prepare_edit_and_activate_use_immutable_programs_without_recooking() {
     assert!(events.world.event_flags.contains(&42));
     assert!(events.player_has_control());
     sources.insert("field::example".into(), "broken edit".into());
-    assert!(PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).is_err());
+    assert!(PreparedEvent::prepare(&sources, entry(), &mut Available).is_err());
     assert!(events.player_has_control());
 }
 
@@ -86,7 +83,6 @@ fn invalid_entry_or_missing_message_glyph_blocks_preparation() {
         "notice".into(),
         "script field; use game::field; pub task run() { await field::notice(\"Café\"); }".into(),
     )]);
-    let mut cache = PreparationCache::default();
     let entry = |task, arguments| Entry {
         module: "notice",
         task,
@@ -97,14 +93,14 @@ fn invalid_entry_or_missing_message_glyph_blocks_preparation() {
         entry("run", &[NativeValue::Scalar(1)]),
         entry("run", &[]),
     ] {
-        assert!(PreparedEvent::prepare(&mut cache, &sources, bad, &mut Available).is_err());
+        assert!(PreparedEvent::prepare(&sources, bad, &mut Available).is_err());
     }
     for kind in ["model", "library"] {
         let sources = BTreeMap::from([(
             "notice".into(),
             format!("script {kind}; pub task run() {{}}"),
         )]);
-        let error = PreparedEvent::prepare(&mut cache, &sources, entry("run", &[]), &mut Available)
+        let error = PreparedEvent::prepare(&sources, entry("run", &[]), &mut Available)
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "event entry must declare script field");
@@ -113,7 +109,6 @@ fn invalid_entry_or_missing_message_glyph_blocks_preparation() {
 
 #[test]
 fn external_entry_arguments_are_validated_before_activation() {
-    let mut cache = PreparationCache::default();
     for (ty, valid, invalid) in [
         ("bool", 1, 2),
         ("ticks", 0, -1),
@@ -130,8 +125,8 @@ fn external_entry_arguments_are_validated_before_activation() {
         };
         let valid = [NativeValue::Scalar(valid)];
         let invalid = [NativeValue::Scalar(invalid)];
-        PreparedEvent::prepare(&mut cache, &sources, entry(&valid), &mut Available).unwrap();
-        let error = PreparedEvent::prepare(&mut cache, &sources, entry(&invalid), &mut Available)
+        PreparedEvent::prepare(&sources, entry(&valid), &mut Available).unwrap();
+        let error = PreparedEvent::prepare(&sources, entry(&invalid), &mut Available)
             .err()
             .unwrap();
         assert!(
@@ -157,22 +152,21 @@ fn message_preparation_checks_literals_and_typed_label_banks() {
             Available.substitution(ty)
         }
     }
-    let mut cache = PreparationCache::default();
     let mut sources = BTreeMap::from([("message".into(), "script field; use game::field; message count(value:i32) = \"Count: {value}\"; pub task run() { await field::notice(count(-2)); }".into())]);
     let entry = || Entry {
         module: "message",
         task: "run",
         arguments: &[],
     };
-    PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).unwrap();
+    PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
     sources.insert("message".into(), "script field; use game::field; use game::text; use game::items; asset Item: items::Item = \"items/test-001\"; message found(value:text::Item) = \"Found: {value}\"; pub task run() { await field::notice(found(text::item(Item))); }".into());
     let (_root, library) = label_source::library_with(|_| Ok(())).unwrap();
-    let error = PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Labels(library))
+    let error = PreparedEvent::prepare(&sources, entry(), &mut Labels(library))
         .err()
         .unwrap();
     assert_eq!(error.to_string(), "label glyphs are unavailable");
     sources.insert("message".into(), "script field; use game::field; message count(value:i32) = \"Café {value}\"; pub task run() { await field::notice(count(2)); }".into());
-    assert!(PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).is_err());
+    assert!(PreparedEvent::prepare(&sources, entry(), &mut Available).is_err());
 }
 
 #[test]
@@ -201,16 +195,14 @@ fn field_bindings_reload_edits_and_define_restore_timing() {
         Ok(())
     })
     .unwrap();
-    let mut cache = PreparationCache::default();
-    let mut prepare =
-        |snapshot: &mut Snapshot, key: &document::Key| -> Result<Option<FieldEvent>> {
-            let definition = document::Definition::read(snapshot, key)?;
-            let Some(binding) = definition.entry else {
-                return Ok(None);
-            };
-            let sources = preparation::scripts(snapshot, &|| false)?;
-            FieldEvent::prepare(&mut cache, &binding, &sources, &mut Available).map(Some)
+    let prepare = |snapshot: &mut Snapshot, key: &document::Key| -> Result<Option<FieldEvent>> {
+        let definition = document::Definition::read(snapshot, key)?;
+        let Some(binding) = definition.entry else {
+            return Ok(None);
         };
+        let sources = preparation::scripts(snapshot, &|| false)?;
+        FieldEvent::prepare(&binding, &sources, &mut Available).map(Some)
+    };
     assert!(
         prepare(&mut library.snapshot(), &other_field)
             .unwrap()

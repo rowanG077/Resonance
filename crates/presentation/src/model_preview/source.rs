@@ -4,7 +4,6 @@ use bevy::{
     prelude::*,
 };
 use std::{
-    collections::BTreeMap,
     path::Path,
     sync::{Arc, RwLock},
 };
@@ -12,7 +11,7 @@ pub(super) struct Prepared {
     pub key: resonance_content::model_preview::Key,
     pub model: Arc<resonance_content::model_preview::ModelPreview>,
     pub files: Arc<resonance_content::prepared::Files>,
-    pub sources: BTreeMap<String, String>,
+    pub behavior: Option<resonance_model_behavior::PreparedBehavior>,
 }
 
 #[derive(Resource, Clone)]
@@ -69,11 +68,14 @@ fn capture(
     }) {
         snapshot.read(document::TOON_RAMP, preparation::ASSET_LIMIT)?;
     }
-    let sources = if model.behavior.is_some() {
-        preparation::scripts(&mut snapshot, &cancelled)?
-    } else {
-        BTreeMap::new()
-    };
+    let behavior = model
+        .behavior
+        .as_ref()
+        .map(|binding| {
+            let sources = preparation::scripts(&mut snapshot, &cancelled)?;
+            resonance_model_behavior::PreparedBehavior::prepare(&sources, binding, &model)
+        })
+        .transpose()?;
     let files = resonance_content::prepared::Files::from_snapshot(
         snapshot,
         cancelled,
@@ -83,7 +85,7 @@ fn capture(
         key: key.clone(),
         model: Arc::new(model),
         files: Arc::new(files),
-        sources,
+        behavior,
     })
 }
 impl AssetReader for Source {
@@ -173,9 +175,15 @@ mod tests {
         assert_eq!(first.model.parts[0].scene.clips[0].duration_seconds, 1.);
         assert!(first.model.parts[0].scene.clips[0].pose_chains.is_empty());
         assert_eq!(&*first.files.read(&texture)?, b"original texture");
-        assert!(first.sources.is_empty());
+        assert!(first.behavior.is_none());
 
         definition["scale"] = 2.into();
+        definition["behavior"] = serde_json::json!({"module":"appearance", "function":"apply"});
+        let script = modification.join("scripts/appearance.sym");
+        fs::create_dir_all(script.parent().unwrap())?;
+        let source =
+            "script model; use model; pub fn apply() { model::set_translation(0.0, 0.0, 2.0); }";
+        fs::write(&script, source)?;
         fs::write(
             modification.join(&descriptor),
             serde_json::to_vec(&definition)?,
@@ -197,6 +205,12 @@ mod tests {
             }],
         )?;
         let second = capture(&library, &key, || false)?;
+        fs::write(&script, source.replace("2.0", "3.0"))?;
+        let edited = capture(&library, &key, || false)?;
+        for (prepared, height) in [(&second, 2.), (&edited, 3.)] {
+            let pose = prepared.behavior.as_ref().unwrap().evaluate(|_| false)?;
+            assert_eq!(pose.translation, Some([0., 0., height]));
+        }
         assert_eq!(second.model.scale, 2.);
         assert_eq!(second.model.parts[0].scene.clips[0].duration_seconds, 3.);
         for (preview, frames) in [(&first, 30.), (&second, 90.)] {
@@ -263,7 +277,7 @@ mod tests {
         files.clear();
         assert_eq!(
             sources,
-            BTreeMap::from([("model::appearance".into(), "verified".into())])
+            std::collections::BTreeMap::from([("model::appearance".into(), "verified".into())])
         );
         files.insert("scripts/model/broken.sym".into(), Arc::from(&b"\xff"[..]));
         assert!(files.script_sources().is_err());

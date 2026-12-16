@@ -152,7 +152,7 @@ pub(super) fn compile(
     root: &str,
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
-    entry: Option<(&str, syntax::Module)>,
+    entry: Option<syntax::Module>,
 ) -> Result<Compilation, Diagnostic> {
     compile_profile(root, sources, natives, entry, None)
 }
@@ -168,7 +168,7 @@ fn compile_profile(
     root: &str,
     sources: &impl SourceResolver,
     natives: &[NativeDeclaration],
-    entry: Option<(&str, syntax::Module)>,
+    entry: Option<syntax::Module>,
     managed: Option<(
         &symphonia_script::schema::Graph,
         symphonia_script::schema::TypeId,
@@ -180,23 +180,21 @@ fn compile_profile(
         column: 1,
     };
     let native_types = authored::validate_natives(natives).map_err(|message| at.error(message))?;
-    let (source, module) = match entry {
+    let module = match entry {
         Some(entry) => entry,
         None => {
             let source = sources
                 .source(root)
                 .ok_or_else(|| at.error(format!("module '{root}' was not found")))?;
-            (source, syntax::parse(root, source)?)
+            syntax::parse(root, source)?
         }
     };
     let mut graph = ModuleGraph::default();
-    graph.load(root, source, module, sources, &|import| {
+    graph.load(root, module, sources, &|import| {
         metadata::external(managed.map(|(graph, _)| graph), import)
             || native_import(natives, &native_types, import)
     })?;
-    let ModuleGraph {
-        modules, inputs, ..
-    } = graph;
+    let modules = graph.modules;
     let kind = modules[root].kind;
     if kind != ScriptKind::Library && modules[root].functions.is_empty() {
         return Err(at.error("field and model scripts must declare an entry function or task"));
@@ -305,7 +303,6 @@ fn compile_profile(
         kind,
         program,
         assets: compiler.assets,
-        sources: inputs,
         scenario_bytes: None,
     })
 }
@@ -313,7 +310,6 @@ fn compile_profile(
 #[derive(Default)]
 struct ModuleGraph {
     modules: BTreeMap<String, syntax::Module>,
-    inputs: BTreeMap<String, String>,
     visiting: BTreeSet<String>,
 }
 
@@ -321,7 +317,6 @@ impl ModuleGraph {
     fn load(
         &mut self,
         name: &str,
-        source: &str,
         module: syntax::Module,
         sources: &impl SourceResolver,
         external: &impl Fn(&str) -> bool,
@@ -340,13 +335,7 @@ impl ModuleGraph {
                     return Err(at.error(format!("import cycle through '{imported}'")));
                 }
                 if !self.modules.contains_key(imported) {
-                    self.load(
-                        imported,
-                        text,
-                        syntax::parse(imported, text)?,
-                        sources,
-                        external,
-                    )?;
+                    self.load(imported, syntax::parse(imported, text)?, sources, external)?;
                 }
                 check_import(module.kind, self.modules[imported].kind, imported, at)?;
             } else if !external(import) {
@@ -354,7 +343,6 @@ impl ModuleGraph {
             }
         }
         self.visiting.remove(name);
-        self.inputs.insert(name.into(), source.into());
         self.modules.insert(name.into(), module);
         Ok(())
     }

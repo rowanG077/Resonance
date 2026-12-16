@@ -3,11 +3,11 @@
 use anyhow::{Context, Result, ensure};
 use resonance_events::EventRuntime;
 use std::sync::Arc;
+use symphonia_script::Program;
 use symphonia_script::authored::{MessagePart, Type};
 pub use symphonia_script_compiler::AssetReference;
-use symphonia_script_compiler::SourceResolver;
 pub use symphonia_script_compiler::{ScriptKind, script_kind};
-use symphonia_script_tools::{PreparationCache, PreparedModule};
+use symphonia_script_compiler::{SourceResolver, compile};
 mod field;
 pub use field::FieldEvent;
 
@@ -29,7 +29,7 @@ pub trait Resources {
 }
 
 pub struct PreparedEvent {
-    module: Arc<PreparedModule>,
+    program: Arc<Program>,
     task: String,
     arguments: Vec<symphonia_script_vm::NativeValue>,
 }
@@ -38,40 +38,11 @@ impl PreparedEvent {
     /// Compile outside gameplay, then validate all resource requirements. A
     /// failed edit or unavailable glyph never returns a stale prepared event.
     pub fn prepare(
-        cache: &mut PreparationCache,
         sources: &impl SourceResolver,
         entry: Entry<'_>,
         resources: &mut impl Resources,
     ) -> Result<Self> {
-        let generation = cache.prepare(
-            [entry.module],
-            sources,
-            &resonance_events::authored::native_declarations(),
-        )?;
-        let module = generation
-            .module(entry.module)
-            .context("prepared entry module is missing")?
-            .clone();
-        ensure!(
-            module.kind == ScriptKind::Field,
-            "event entry must declare script field"
-        );
-        let authored = module
-            .program
-            .authored()
-            .context("expected an authored program")?;
-        let task = format!("{}::{}", entry.module, entry.task);
-        let function = authored
-            .functions
-            .iter()
-            .find(|function| function.name == task)
-            .with_context(|| format!("event entry {task} was not found"))?;
-        ensure!(
-            function.is_task && function.results == 0,
-            "event entry must be a task without a return value"
-        );
-        symphonia_script_vm::Vm::validate_values(&module.program, function.entry, entry.arguments)
-            .with_context(|| format!("invalid arguments for event entry {task}"))?;
+        let program = prepare_field(entry.module, sources, resources)?;
         for argument in entry.arguments {
             if let symphonia_script_vm::NativeValue::Asset(reference) = argument {
                 resources.asset(&AssetReference {
@@ -81,16 +52,39 @@ impl PreparedEvent {
                 })?;
             }
         }
-        prepare_resources(&module, resources)?;
+        Self::bind(
+            program,
+            format!("{}::{}", entry.module, entry.task),
+            entry.arguments,
+        )
+    }
+
+    fn bind(
+        program: Arc<Program>,
+        task: String,
+        arguments: &[symphonia_script_vm::NativeValue],
+    ) -> Result<Self> {
+        let authored = program.authored().context("expected an authored program")?;
+        let function = authored
+            .functions
+            .iter()
+            .find(|function| function.name == task)
+            .with_context(|| format!("event entry {task} was not found"))?;
+        ensure!(
+            function.is_task && function.results == 0,
+            "event entry must be a task without a return value"
+        );
+        symphonia_script_vm::Vm::validate_values(&program, function.entry, arguments)
+            .with_context(|| format!("invalid arguments for event entry {task}"))?;
         Ok(Self {
-            module,
+            program,
             task,
-            arguments: entry.arguments.to_vec(),
+            arguments: arguments.to_vec(),
         })
     }
 
-    pub fn module(&self) -> &PreparedModule {
-        &self.module
+    pub fn program(&self) -> &Arc<Program> {
+        &self.program
     }
 
     /// Activation performs no source reads, compilation, or asset loading.
@@ -103,8 +97,31 @@ impl PreparedEvent {
         events: &mut EventRuntime,
         arguments: &[symphonia_script_vm::NativeValue],
     ) -> Result<i32> {
-        events.start_authored(self.module.program.clone(), &self.task, arguments)
+        events.start_authored(self.program.clone(), &self.task, arguments)
     }
+}
+
+fn prepare_field(
+    module: &str,
+    sources: &impl SourceResolver,
+    resources: &mut impl Resources,
+) -> Result<Arc<Program>> {
+    let program = compile_field(module, sources)?;
+    prepare_resources(&program, resources)?;
+    Ok(program)
+}
+
+pub(crate) fn compile_field(module: &str, sources: &impl SourceResolver) -> Result<Arc<Program>> {
+    let compiled = compile(
+        module,
+        sources,
+        &resonance_events::authored::native_declarations(),
+    )?;
+    ensure!(
+        compiled.kind == ScriptKind::Field,
+        "event entry must declare script field"
+    );
+    Ok(Arc::new(compiled.program))
 }
 
 /// Compile a selected scene with the same declarations and resource checks as field events.
@@ -113,31 +130,24 @@ pub fn prepare_program(
     sources: &impl SourceResolver,
     resources: &mut impl Resources,
 ) -> Result<Arc<symphonia_script::Program>> {
-    let generation = PreparationCache::default().prepare(
-        [module],
+    let prepared = compile(
+        module,
         sources,
         &resonance_events::authored::native_declarations(),
     )?;
-    let prepared = generation
-        .module(module)
-        .context("selected scene module is missing")?;
     if prepared.program.authored().is_some() {
-        prepare_resources(prepared, resources)?;
+        prepare_resources(&prepared.program, resources)?;
     }
-    Ok(prepared.program.clone())
+    Ok(Arc::new(prepared.program))
 }
 
-pub(crate) fn prepare_resources(
-    module: &PreparedModule,
-    resources: &mut impl Resources,
-) -> Result<()> {
-    let authored = module
-        .program
-        .authored()
-        .context("expected authored program")?;
-    for asset in &module.assets {
+pub fn prepare_resources(program: &Program, resources: &mut impl Resources) -> Result<()> {
+    for asset in program.assets() {
         resources.asset(asset)?;
     }
+    let Some(authored) = program.authored() else {
+        return Ok(());
+    };
     for (index, text) in authored.texts.iter().enumerate() {
         if !authored.templates.contains_key(&(index as u32)) {
             resources.message(text)?;
@@ -168,29 +178,18 @@ pub struct FieldServices {
     pub station: Arc<PreparedEvent>,
 }
 impl FieldServices {
-    pub fn prepare(
-        cache: &mut PreparationCache,
-        sources: &impl SourceResolver,
-        resources: &mut impl Resources,
-    ) -> Result<Self> {
-        let mut prepare = |module, task, arguments| {
-            PreparedEvent::prepare(
-                cache,
-                sources,
-                Entry {
-                    module,
-                    task,
-                    arguments,
-                },
-                resources,
-            )
-            .map(Arc::new)
+    pub fn prepare(sources: &impl SourceResolver, resources: &mut impl Resources) -> Result<Self> {
+        let treasure = prepare_field("field::treasure", sources, resources)?;
+        let memory = prepare_field("field::memory", sources, resources)?;
+        let station = prepare_field("field::station", sources, resources)?;
+        let bind = |program, task: &str, args: &[symphonia_script_vm::NativeValue]| {
+            PreparedEvent::bind(program, task.into(), args).map(Arc::new)
         };
         Ok(Self {
-            treasure: prepare("field::treasure", "open", &[0.into()])?,
-            memory_tutorial: prepare("field::memory", "tutorial", &[])?,
-            memory_unlock: prepare("field::memory", "unlock", &[0.into()])?,
-            station: prepare("field::station", "interact", &[0.into()])?,
+            treasure: bind(treasure, "field::treasure::open", &[0.into()])?,
+            memory_tutorial: bind(memory.clone(), "field::memory::tutorial", &[])?,
+            memory_unlock: bind(memory, "field::memory::unlock", &[0.into()])?,
+            station: bind(station, "field::station::interact", &[0.into()])?,
         })
     }
 }

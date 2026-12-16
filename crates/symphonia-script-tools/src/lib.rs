@@ -1,10 +1,8 @@
 //! Source preparation and authoring tools, independent of the game and cooker.
-mod cache;
 mod cli;
 mod scenario;
 mod source;
 
-pub use cache::{Generation, PreparationCache, PreparedModule};
 pub use cli::run;
 pub use source::{SourceTree, StandardSources};
 

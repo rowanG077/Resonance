@@ -32,7 +32,6 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
-use symphonia_script_tools::PreparationCache;
 type Pending = crate::loading::Task<source::Prepared>;
 const LAYER: usize = 29;
 
@@ -176,7 +175,6 @@ struct Viewer {
     retired: Vec<Part>,
     started: Instant,
     status: PreviewStatus,
-    behaviors: PreparationCache,
     behavior: Option<PreparedBehavior>,
     behavior_tick: Option<u32>,
     overrides: PoseOverrides,
@@ -321,7 +319,6 @@ fn setup(
         retired: Vec::new(),
         started: Instant::now(),
         status: PreviewStatus::Loading,
-        behaviors: PreparationCache::default(),
         behavior: None,
         behavior_tick: None,
         overrides: PoseOverrides::default(),
@@ -416,6 +413,10 @@ fn prepare(
     let nodes = &entities.nodes;
     let result = (|| -> Result<()> {
         let Some(menu) = state.menu().filter(|m| m.preview().is_some()) else {
+            // Reopening a scripted preview must prepare its selected source again.
+            if viewer.behavior.take().is_some() || viewer.status == PreviewStatus::Unavailable {
+                viewer.requested = None;
+            }
             viewer.behavior_tick = None;
             commands.entity(viewer.quad).insert(Visibility::Hidden);
             commands
@@ -487,21 +488,8 @@ fn prepare(
                 key: prepared.key,
                 preview: prepared.model,
             };
-            let behavior = record
-                .preview
-                .behavior
-                .as_ref()
-                .map(|binding| {
-                    PreparedBehavior::prepare(
-                        &mut viewer.behaviors,
-                        &prepared.sources,
-                        binding,
-                        &record.preview,
-                    )
-                })
-                .transpose()?;
-            viewer.overrides = evaluate_behavior(behavior.as_ref(), menu)?;
-            viewer.behavior = behavior;
+            viewer.overrides = evaluate_behavior(prepared.behavior.as_ref(), menu)?;
+            viewer.behavior = prepared.behavior;
             viewer.behavior_tick = Some(menu.tick);
             viewer.record = Some(record.clone());
             *source.files.write().unwrap() = Some(prepared.files);

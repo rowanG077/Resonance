@@ -3,7 +3,6 @@ use anyhow::{Context, Result};
 use resonance_content::field::document::{EntryTask, EntryWhen};
 use std::sync::Arc;
 use symphonia_script_compiler::SourceResolver;
-use symphonia_script_tools::PreparationCache;
 
 #[derive(Clone)]
 pub struct FieldEvent {
@@ -13,13 +12,11 @@ pub struct FieldEvent {
 impl FieldEvent {
     /// The field binding and sources belong to one admitted library snapshot.
     pub fn prepare(
-        cache: &mut PreparationCache,
         binding: &EntryTask,
         sources: &impl SourceResolver,
         resources: &mut impl Resources,
     ) -> Result<Self> {
         let event = PreparedEvent::prepare(
-            cache,
             sources,
             Entry {
                 module: &binding.module,
