@@ -40,7 +40,10 @@ impl SavedAssetCell {
     }
 }
 
-pub(crate) fn capture_script_memory(memory: &Memory) -> Result<(Vec<i32>, Vec<SavedAssetCell>)> {
+pub(crate) fn capture_script_memory(
+    memory: &Memory,
+    party: &mut Party,
+) -> Result<(Vec<i32>, Vec<SavedAssetCell>)> {
     let range = STORY_GLOBALS_START..GLOBAL_BYTES;
     let assets = memory
         .asset_cells(range.clone())?
@@ -57,6 +60,11 @@ pub(crate) fn capture_script_memory(memory: &Memory) -> Result<(Vec<i32>, Vec<Sa
         .zip(memory.scalar_bytes(range)?.as_chunks::<4>().0)
     {
         *word = i32::from_be_bytes(*bytes);
+    }
+    if !party.inactive.script_assets.is_empty() {
+        std::sync::Arc::make_mut(&mut party.inactive)
+            .script_assets
+            .retain(|cell| memory.is_deferred(cell.offset));
     }
     Ok((words, assets))
 }
@@ -178,6 +186,9 @@ impl SavedProgress {
                 &NativeValue::Asset(cell.asset.clone()),
             )?;
         }
+        for cell in &self.party.inactive.script_assets {
+            memory.defer_asset(cell.offset, cell.native_width()?)?;
+        }
         Ok(memory)
     }
 
@@ -193,7 +204,8 @@ impl SavedProgress {
         );
         let mut memory = self.script_memory(data)?;
         memory.write(index * 4, Width::S32, value)?;
-        (self.script_globals, self.script_assets) = capture_script_memory(&memory)?;
+        (self.script_globals, self.script_assets) =
+            capture_script_memory(&memory, &mut self.party)?;
         Ok(())
     }
 

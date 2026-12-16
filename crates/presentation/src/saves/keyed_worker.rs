@@ -378,15 +378,14 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
     );
     super::start(app.world_mut(), resonance_game::menu::Command::Load(0))?;
     let pending = app.world_mut().remove_resource::<super::Loading>().unwrap();
-    let loaded = crate::test_support::await_preparation(&pending.0)?;
+    let mut loaded = crate::test_support::await_preparation(&pending.0)?;
     let checkpoint = loaded.field().checkpoint()?;
     assert_eq!(checkpoint.progress.script_assets.len(), 4);
     assert!(!checkpoint.progress.script_state.contains_key("worker/film"));
     let wire = serde_json::to_vec(&checkpoint.progress)?;
     let mut restored: resonance_events::SavedProgress = serde_json::from_slice(&wire)?;
-    restored.recover(&resonance_content::session::SessionData::load(
-        metadata(&after)?.as_ref(),
-    )?)?;
+    let returned = resonance_content::session::SessionData::load(metadata(&after)?.as_ref())?;
+    restored.recover(&returned)?;
     assert_eq!(restored.script_assets.len(), 5);
     assert_eq!(
         restored.script_state["worker/film"]
@@ -395,5 +394,11 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
             .key,
         movie_key.as_str()
     );
+    // A real zero write to an unavailable movie must defeat later restoration.
+    loaded.events_mut().set_global(0x344 / 4, 0)?;
+    let mut cleared = loaded.field().checkpoint()?.progress;
+    cleared.recover(&returned)?;
+    assert_eq!(cleared.script_assets.len(), 4);
+    assert!(cleared.script_state.contains_key("worker/film"));
     Ok(())
 }

@@ -562,16 +562,17 @@ impl EventRuntime {
     }
     pub fn save_progress(&self) -> Result<crate::SavedProgress> {
         ensure!(!self.failed, "cannot save a failed event runtime");
+        let mut party = self
+            .world
+            .party
+            .clone()
+            .context("party has not been initialized")?;
         let (script_globals, script_assets) =
-            crate::persistent::capture_script_memory(&self.memory)?;
+            crate::persistent::capture_script_memory(&self.memory, &mut party)?;
         Ok(crate::SavedProgress {
             script_globals,
             script_assets,
-            party: self
-                .world
-                .party
-                .clone()
-                .context("party has not been initialized")?,
+            party,
             event_flags: self.world.event_flags.clone(),
             script_state: self.world.script_state.clone(),
             event_records: self.world.event_records.clone(),
