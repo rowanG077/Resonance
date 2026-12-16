@@ -64,6 +64,11 @@ pub struct ServiceMotionBinding {
     pub motion: String,
     pub slot: u16,
 }
+impl ServiceMotionBinding {
+    pub fn matches(&self, clip: &crate::SceneClip) -> bool {
+        clip.motion == self.motion && clip.resource_slot == self.slot
+    }
+}
 
 /// One model part's authored material orders. Actor bodies and outlines use two parts.
 pub const MODEL_DRAW_SPAN: u32 = 1 << 16;
@@ -302,8 +307,6 @@ pub struct ActorAssets {
     pub character: Option<crate::characters::Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_resource: Option<u32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub service_motions: BTreeMap<ServiceMotion, ServiceMotionBinding>,
     pub parts: Vec<ScenePart>,
     pub collision: ModelCollision,
     /// Attachment geometry disabled when this field actor is created.

@@ -1298,16 +1298,13 @@ fn muzzle_height(
         .animation
         .as_ref()
         .context("ring animation is missing")?;
-    let clip = resources
-        .animation(animation)
-        .context("ring clip is missing")?;
     let pose = resources
         .attachment_pose(actor)
         .context("ring attachment pose is missing")?;
     let sample = animation.sample(
         world.tick,
         model.attachment_pose_delay,
-        clip.duration_ticks as f32,
+        animation.duration_ticks as f32,
     );
     Ok(pose.sample_offset(BONE, sample, offset)?[2] * actor.scale_percent[2] as f32 / 100.)
 }

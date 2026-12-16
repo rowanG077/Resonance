@@ -6,17 +6,14 @@ use resonance_content::test_support::solid_box;
 use std::sync::Arc;
 use symphonia_script::{NativeCall, Program, scenario};
 
-#[path = "../../../game/tests/common/menu_fixture.rs"]
-mod source;
+use crate::menu_fixture as source;
 
 fn data() -> Arc<resonance_content::session::SessionData> {
-    static SOURCE: std::sync::OnceLock<(
-        tempfile::TempDir,
-        Arc<resonance_content::session::SessionData>,
-    )> = std::sync::OnceLock::new();
+    static SOURCE: std::sync::OnceLock<Arc<resonance_content::session::SessionData>> =
+        std::sync::OnceLock::new();
     SOURCE
         .get_or_init(|| {
-            let (root, library) = source::library_with(|root| {
+            let (_, library) = source::library_with(|root| {
                 source::write(root, "models/field/bomb/model.jsonc", &serde_json::json!({"parts":[]}))?;
                 source::write(root, "models/field/leader/model.jsonc", &serde_json::json!({
                     "character":source::character(1),"parts":[{"mesh":"models/field/leader/model.glb"}]
@@ -40,9 +37,8 @@ fn data() -> Arc<resonance_content::session::SessionData> {
             let data =
                 resonance_content::session::SessionData::load(&source::files(&library).unwrap())
                     .unwrap();
-            (root, Arc::new(data))
+            Arc::new(data)
         })
-        .1
         .clone()
 }
 
@@ -203,7 +199,7 @@ fn enemy(position: [f32; 3]) -> Actor {
         sight_angle: 0.,
         sight_distance: 0.,
         alerted: false,
-        event_parameters: [0; 2],
+        event_parameters: Default::default(),
         pause_ticks: 0,
         pause_outside_view: false,
         script_flag: false,

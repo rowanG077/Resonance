@@ -10,7 +10,7 @@ use super::sparse_animation::affine::{Locals, Pose};
 use bevy::prelude::*;
 use frame::Frame;
 pub(super) use prediction::{prepare as prepare_prediction, present};
-use resonance_events::{Actor, Animation, Wings};
+use resonance_events::{Animation, Wings};
 use std::collections::BTreeSet;
 
 #[derive(Component)]
@@ -59,16 +59,15 @@ pub(super) fn bind(
         );
         if let Some(start) = state.get().events.world.field_model_start(part.actor) {
             let sample = ActorSample {
-                resource: start.resource,
+                part,
                 wings: start.wings.as_ref(),
                 tick: start.tick,
                 effect_tick: start.effect_tick,
-                pass: part.pass,
             };
             let weight = sample.wing_weight(start.animation.as_ref()).unwrap_or(1.);
             let echo = sample
                 .wings
-                .and_then(|w| w.layer(sample.pass, sample.effect_tick).echo);
+                .and_then(|w| w.layer(part.pass, sample.effect_tick).echo);
             let mut channels = vec![0; rig.bones.len()];
             for animation in start.animation.iter().chain(&start.scenery_animations) {
                 if let Some(clip) = sample.clip(artwork, animation, echo) {
@@ -106,11 +105,16 @@ struct SampledClip<'a> {
 fn sample_clips<'a>(
     model: &'a crate::field_view::Part,
     actor: &'a resonance_events::Actor,
-    pass: u8,
+    part: &'a ActorPart,
     world: &'a resonance_events::GameWorld,
     echo: Option<&'a resonance_events::WingEcho>,
 ) -> impl Iterator<Item = SampledClip<'a>> + 'a {
-    let sample = ActorSample::current(actor, world, pass);
+    let sample = ActorSample {
+        part,
+        wings: actor.wings.as_ref(),
+        tick: world.tick,
+        effect_tick: world.effect_tick,
+    };
     actor
         .field_model_animation()
         .into_iter()
@@ -142,27 +146,19 @@ fn sample_tracks<'a>(
 
 #[derive(Clone, Copy)]
 struct ActorSample<'a> {
-    resource: Option<u32>,
+    part: &'a ActorPart,
     wings: Option<&'a Wings>,
     tick: u32,
     effect_tick: u32,
-    pass: u8,
 }
 
 impl<'a> ActorSample<'a> {
-    fn current(actor: &'a Actor, world: &resonance_events::GameWorld, pass: u8) -> Self {
-        Self {
-            resource: actor.resource,
-            wings: actor.wings.as_ref(),
-            tick: world.tick,
-            effect_tick: world.effect_tick,
-            pass,
-        }
-    }
-
     fn wing_weight(self, animation: Option<&Animation>) -> Option<f32> {
         self.wings?
-            .entrance(self.pass, self.tick.saturating_sub(animation?.start_tick))
+            .entrance(
+                self.part.pass,
+                self.tick.saturating_sub(animation?.start_tick),
+            )
             .map(|entrance| entrance.weight)
     }
 
@@ -176,21 +172,21 @@ impl<'a> ActorSample<'a> {
             -1.
         } else {
             self.wings
-                .map_or(0., |w| w.layer(self.pass, self.effect_tick).pose_delay)
+                .map_or(0., |w| w.layer(self.part.pass, self.effect_tick).pose_delay)
         };
         let echo_weight = echo.and_then(|e| e.entrance_weight(self.tick));
-        let resource = self.resource?;
-        let index = model
-            .spec
-            .clips
-            .iter()
-            .position(|clip| animation.matches(clip, resource))?;
+        let index = self.part.clip_index(animation, &model.spec.clips)?;
         let spec = &model.spec.clips[index];
         let duration = spec.duration_seconds * resonance_content::ANIMATION_HZ;
         let mut time = animation.sample(self.tick, 0, duration);
         let delay = self
             .wings
-            .and_then(|w| w.entrance(self.pass, self.tick.saturating_sub(animation.start_tick)))
+            .and_then(|w| {
+                w.entrance(
+                    self.part.pass,
+                    self.tick.saturating_sub(animation.start_tick),
+                )
+            })
             .map_or(delay, |entrance| entrance.delay);
         if delay != 0. && duration > 0. {
             time -= delay;
@@ -367,7 +363,7 @@ impl Rig {
         );
         output.channels.resize(self.bones.len(), 0);
         output.channels.fill(0);
-        for clip in sample_clips(model, actor, part.pass, world, echo) {
+        for clip in sample_clips(model, actor, part, world, echo) {
             for frame in sample_tracks(
                 &self.bones,
                 &mut output.channels,

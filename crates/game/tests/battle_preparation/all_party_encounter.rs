@@ -83,7 +83,7 @@ fn all_costumes_prepare_bodies_actions_and_celebrations() -> Result<()> {
                 .into_iter()
                 .filter(|owner| {
                     costumes[owner]
-                        .find(u32::from(costume))
+                        .find(costume)
                         .is_some_and(|key| available.contains(&(owner.clone(), key.clone())))
                 })
                 .collect();
@@ -95,7 +95,7 @@ fn all_costumes_prepare_bodies_actions_and_celebrations() -> Result<()> {
             for owner in &formation {
                 let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
                 let member = &mut party.members[index];
-                member.costume = costumes[owner].target(u32::from(costume))?.clone();
+                member.costume = costumes[owner].target(costume)?.clone();
                 if let Some((key, _)) = fixture.menus.titles.iter().find(|(_, title)| {
                     title.character == *owner && title.costume.as_ref() == Some(&member.costume)
                 }) {
@@ -893,9 +893,8 @@ fn every_combined_unison_recipe_executes() -> Result<()> {
                         let entry = artes.get(arte)?;
                         let base = entry.menu.elemental_base.as_ref().unwrap_or(arte);
                         if catalogue
-                            .placements
-                            .get(base)
-                            .is_some_and(|placement| placement.matches == *ingredient)
+                            .ingredient(base)
+                            .is_some_and(|(key, _)| key == ingredient)
                             && fixture.menus.techniques[arte].unison_usable
                         {
                             result.push((owner.clone(), arte.clone()));
