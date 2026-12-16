@@ -56,10 +56,10 @@ impl NativeHost<'_> {
                 AudioCommand::StopVoice
             }
             NativeCall::PlayVoice => {
-                if let NativeValue::Scalar(id) = a[0] {
-                    if (id as u32 >> 16) == 0 {
-                        return Ok(NativeResult::Continue(None));
-                    }
+                if let NativeValue::Scalar(id) = a[0]
+                    && (id as u32 >> 16) == 0
+                {
+                    return Ok(NativeResult::Continue(None));
                 }
                 let key = self.media_key::<sound::Definition>(&a[0], "voice")?;
                 sound::require_role(
@@ -125,12 +125,22 @@ impl NativeHost<'_> {
                     AudioCommand::Music(MusicCommand::try_from(*value as i16)?)
                 }
                 value => {
-                    let mode = if *value == NativeValue::Scalar(MusicId::HaveASweatDream.into()) {
+                    let key = self.media_key::<music::Definition>(value, "music")?;
+                    // A background selector can share the jingle's recording.
+                    let jingle = match value {
+                        NativeValue::Scalar(id) => *id == i32::from(MusicId::HaveASweatDream),
+                        NativeValue::Asset(_) => self
+                            .resources
+                            .namespace()?
+                            .native_asset_if_bound("music", MusicId::HaveASweatDream.into())
+                            .map_err(|e| e.to_string())?
+                            .is_some_and(|theme| theme.key == key.as_str()),
+                    };
+                    let mode = if jingle {
                         MusicMode::Jingle
                     } else {
                         MusicMode::Background
                     };
-                    let key = self.media_key::<music::Definition>(value, "music")?;
                     AudioCommand::Named(NamedAudioCommand::Music { music: key, mode })
                 }
             },

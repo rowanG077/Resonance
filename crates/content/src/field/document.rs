@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 mod actors;
 mod common;
+pub mod script;
 pub use actors::{
     ANIMATION_BINDINGS, ANIMATIONS, Actor, Actors, AnimationBinding, AnimationJoint,
     AnimationMappings, AnimationTarget, JOINT_MAPPINGS, MODEL_GROUPS, MODELS, ModelBinding,
@@ -644,8 +645,7 @@ impl Model {
                         self.parts.first().is_some_and(|part| part
                             .clips
                             .iter()
-                            .filter(|clip| clip.motion == binding.motion
-                                && clip.resource_slot == binding.slot)
+                            .filter(|clip| binding.matches(clip))
                             .count()
                             == 1),
                         "service motion must select one primary clip: {binding:?}"

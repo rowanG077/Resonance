@@ -60,6 +60,37 @@ fn empty_collections_open_with_captured_and_validated_bindings() -> Result<()> {
 }
 
 #[test]
+fn named_scenery_tracks_are_editable_in_animation_patches() -> Result<()> {
+    use crate::field::document::script::{Animation, ScenerySection};
+    let f = Fixture::new();
+    f.publish(
+        "base",
+        "animations/water/animation.jsonc",
+        json!({"scenery": {"main": {"motion": "animations/water/calm.glb"}}}),
+    );
+    patch(
+        &f,
+        "mod",
+        "animations/water/animation.patch.sym",
+        r#"
+        script assets; use assets::Animation;
+        pub fn patch(original: Animation) -> Animation {
+            let mut bank = original;
+            bank.scenery["main"].motion = "animations/water/ripples.glb";
+            return bank;
+        }
+    "#,
+    );
+    let library = f.open(&["mod"])?;
+    let bank = &library.catalogue::<Animation>()?.entry(0)?.1;
+    assert_eq!(
+        bank.scenery[&ScenerySection::Main].motion,
+        "animations/water/ripples.glb"
+    );
+    Ok(())
+}
+
+#[test]
 fn independent_item_rules_text_and_additions_resolve_once_at_startup() -> Result<()> {
     let f = Fixture::new();
     item(&f, "base", "apple-gel", 100, json!({"name":"Apple Gel"}));

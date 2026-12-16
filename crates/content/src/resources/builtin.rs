@@ -164,6 +164,7 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     registry.family::<costumes::Entry>("costumes", None)?;
     registry.family::<arte::document::Entry>("artes", Some("bindings/artes.jsonc"))?;
     registry.family::<crate::action::Definition>("actions", None)?;
+    registry.family::<crate::effect::Particle>("particles", None)?;
     registry.family::<crate::action::Effect>("battle_effects", None)?;
     registry.family::<crate::action::Projectile>("projectiles", None)?;
     registry.family::<ex_skills::Skill>("ex_skills", Some("bindings/ex-skills.jsonc"))?;
@@ -313,6 +314,9 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
         &["game::field::Field"],
         Some(crate::library::FIELDS),
     )?;
+    registry.family::<field::document::script::Animation>("field_animations", None)?;
+    registry.family::<field::document::script::Camera>("field_cameras", None)?;
+    registry.family::<field::document::script::Overlay>("field_overlays", None)?;
     registry.family::<field::document::Model>("field_models", Some(field::document::MODELS))?;
     registry.family::<battle_model::document::PartyDefinition>("party_models", None)?;
     registry.family::<battle_model::document::WeaponDefinition>("equipment_models", None)?;
