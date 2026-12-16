@@ -1,0 +1,25 @@
+script field;
+use game::field;
+use game::text;
+use game::characters::Character;
+// This key stays the same when the player renames Lloyd.
+asset Lloyd: Character = "characters/lloyd";
+const Goal: i32 = 3;
+state visits: i32 = 0;
+message first(who: text::Character) = "{who} started a trail log.";
+message progress(n: i32, total: i32) = "Trail log: visit {n} of {total}.";
+fn page(n: i32) -> Message {
+    if n == 1 {
+        return first(text::character(Lloyd));
+    }
+    return progress(n, Goal);
+}
+// Count the visit once the player closes the notice.
+pub task arrive() {
+    if visits >= Goal {
+        return;
+    }
+    let next = visits + 1;
+    await field::notice(page(next));
+    visits = next;
+}
