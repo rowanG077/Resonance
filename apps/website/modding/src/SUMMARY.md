@@ -10,6 +10,14 @@
 - [Learn SymphoniaScript](symphonia-script.md)
 - [Patch and reload a script](scripts.md)
 
+# Items and party
+
+- [Stock a shop with a new item](items.md)
+- [Crafting, cooking and ingredients](recipes.md)
+- [Equipment and battle effects](equipment.md)
+- [Characters, growth and skills](characters.md)
+- [Costumes, models and animation](models.md)
+
 # Release
 
 - [Test, troubleshoot and share](sharing.md)
