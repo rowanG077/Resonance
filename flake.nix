@@ -132,6 +132,7 @@
               rustfmt
               clippy
               sqlite
+              mdbook
             ];
           };
           website-cross = pkgs.mkShell {
