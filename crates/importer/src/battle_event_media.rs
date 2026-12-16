@@ -4,11 +4,10 @@ use crate::{battle_party_model, character_models, dol, field_core, text, world_g
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     AppearanceTextures, AtlasChannel,
-    battle_audio::Selection,
     battle_event::document::{Actor, ActorSource, Definition},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     path::Path,
@@ -94,7 +93,7 @@ fn party_actor(root: &Path, exe: &[u8], character: u8, external: &[u32]) -> Resu
     })
 }
 
-fn soldier(root: &Path, exe: &[u8]) -> Result<(Actor, Vec<(String, Vec<u8>)>)> {
+fn soldier(root: &Path, exe: &[u8]) -> Result<(Actor, crate::output::AssetFiles)> {
     let package = resource(root, exe, 0x2005d)?;
     let body = field_core::optional_section(&package, 0)?.context("soldier body is absent")?;
     let (paths, alpha, _) = character_models::texture_paths(
@@ -169,38 +168,6 @@ fn actor_path(name: &str) -> String {
     format!("battle/events/actors/{name}/actor.jsonc")
 }
 
-/// Resource selections for the two fixed native SSB programs. Sound names are
-/// catalogue IDs; this small maintained list lives beside their event recipes.
-fn audio(library: &Path, rescue: bool) -> Result<Selection> {
-    let mut sounds: BTreeSet<u16> = [
-        1, 2, 3, 4, 6, 28, 29, 30, 31, 32, 33, 38, 41, 42, 43, 62, 87, 104, 107, 110, 129, 130,
-        132, 191, 194, 236, 263, 270, 272, 287, 289, 330, 414,
-    ]
-    .into_iter()
-    .collect();
-    let voices: BTreeSet<u32> = if rescue {
-        sounds.extend([54, 63, 72, 195, 199]);
-        [655401, 655402, 655403, 655404].into_iter().collect()
-    } else {
-        sounds.insert(111);
-        [655400].into_iter().collect()
-    };
-    Ok(Selection {
-        sounds: crate::authoring::native_keys(
-            library,
-            resonance_content::field_audio::document::EFFECTS,
-            sounds.into_iter().map(u32::from),
-        )?,
-        streams: BTreeSet::new(),
-        voices: crate::authoring::native_keys(
-            library,
-            resonance_content::field_audio::document::SPEECH,
-            voices,
-        )?,
-        music: BTreeSet::new(),
-    })
-}
-
 /// Convert shared actor references and the soldier's native local motions.
 pub fn cook(root: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
@@ -270,9 +237,8 @@ pub fn cook(root: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
         }
         let definition = Definition {
             script: format!("battle/events/{name}/scenario.sym"),
-            messages: Some(format!("battle/events/{name}/messages.jsonc")),
             blink: None,
-            audio: audio(library, event.raw() == 3)?,
+            audio: Default::default(),
             actors,
         };
         write(

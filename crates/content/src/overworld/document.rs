@@ -20,8 +20,6 @@ pub const LOCATIONS: &str = "bindings/world-locations.jsonc";
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     pub script: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "crate::field_audio::document::Definition::is_empty"
@@ -146,7 +144,6 @@ impl Definition {
         );
         for path in [&self.script, &self.movement, &self.encounters]
             .into_iter()
-            .chain(&self.messages)
             .chain(&self.dust)
             .chain(self.continents.values())
         {
@@ -183,7 +180,7 @@ pub fn capture(
     ensure!(!cancelled(), "world preparation cancelled");
     let definition =
         snapshot.capture_resource(&crate::resources::Key::<Definition>::new("world")?)?;
-    crate::scenario::capture(snapshot, &definition.script, cancelled)?;
+    crate::scenario::capture_inputs(snapshot, &definition.script, cancelled)?;
     let mut worlds: [Vec<TerrainTile>; 2] = Default::default();
     for (&world, path) in &definition.continents {
         let continent = snapshot.selected_json::<Continent>(path, JSON_LIMIT)?;
@@ -226,14 +223,13 @@ pub fn capture(
             )),
         cancelled,
     )?;
-    for path in definition.dust.iter().chain(definition.messages.iter()) {
+    for path in &definition.dust {
         snapshot
             .read(path, ASSET_LIMIT)
             .with_context(|| format!("{PATH} refers to {path}"))?;
     }
     let package = Package {
         script: definition.script.clone(),
-        messages: definition.messages.clone(),
         movement: Arc::unwrap_or_clone(snapshot.selected_json(&definition.movement, JSON_LIMIT)?),
         encounters: Arc::unwrap_or_clone(
             snapshot.selected_json(&definition.encounters, JSON_LIMIT)?,

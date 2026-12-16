@@ -1,7 +1,6 @@
 //! Room scripts own hazard recovery; exercise them through ordinary field updates.
 mod common;
 
-use common::cooked;
 use resonance_content::{field::FieldAssets, session::SessionData};
 use resonance_events::{PersistentState, input::Button, party::Party};
 use resonance_game::field::{FieldEntry, FieldInput, FieldSession};
@@ -54,13 +53,7 @@ fn room(map: u32, position: [f32; 3]) -> FieldSession {
         .memory
         .write(0x40, symphonia_script::Width::S32, 12_203_000)
         .unwrap();
-    let mut session = FieldSession::enter(
-        &script,
-        assets.messages.as_deref().map(cooked).unwrap_or_default(),
-        &assets,
-        entry,
-    )
-    .unwrap();
+    let mut session = FieldSession::enter(&script, &assets, entry).unwrap();
     for _ in 0..60 {
         step(&mut session, FieldInput::default());
     }

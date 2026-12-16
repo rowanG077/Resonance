@@ -92,7 +92,6 @@ fn mana_flames_stand_at_the_lamps_and_follow_camera_changes() -> anyhow::Result<
     let motion = Arc::new(Motion::decode(&files.read(&part.clips[0].motion)?)?);
     let mut field = resonance_game::field::FieldSession::enter_prepared(
         &resonance_game::field::PreparedProgram::new((*program).clone()),
-        vec![],
         &manifest,
         resonance_game::field::FieldEntry {
             persistent: resonance_events::PersistentState {

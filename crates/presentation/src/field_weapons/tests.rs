@@ -322,7 +322,6 @@ fn fixture(
         .collect();
     let mut field = resonance_game::field::FieldSession::enter(
         &script,
-        vec![],
         &manifest,
         resonance_game::field::FieldEntry {
             data: Some(data),

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn skit_availability_uses_names_and_omits_unconditional_defaults() -> Result<()> {
     let entry: Definition = serde_json::from_value(serde_json::json!({
-        "title":"A conversation","script":"skits/conversation/scenario.sym","messages":null,
+        "title":"A conversation","script":"skits/conversation/scenario.sym",
         "notification":{"trigger":"entry","party":["characters/lloyd","characters/colette"],
         "location":"sylvarant","condition":{"not":{"member":"characters/sheena"}}}
     }))?;
@@ -123,12 +123,7 @@ fn skit_media_defaults_to_source_speed_and_rejects_invalid_selection() -> Result
     for (name, _, rate) in skits {
         let skit = Key::new(format!("skits/{name}"))?;
         let mut snapshot = library.snapshot();
-        let program = crate::scenario::capture_program(
-            &mut snapshot,
-            &format!("{skit}/scenario.sym"),
-            &|| false,
-        )?;
-        let mut selected = capture_selected(&mut snapshot, &skit, &program, &|| false)?;
+        let (mut selected, _) = capture_scenario(&mut snapshot, &skit, &|| false)?;
         assert_eq!(selected.voices.len(), 1);
         assert!(selected.portraits.is_empty());
         assert_eq!(selected.voices[&key].sample_rate, 44100);

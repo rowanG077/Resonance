@@ -5,7 +5,7 @@ use resonance_content::skit::document::{Definition, Key};
 fn named_fields_and_saved_progress_control_actual_prompts() -> Result<()> {
     let make = |name: &str| -> Result<SkitCatalog> {
         let definition: Definition = serde_json::from_value(serde_json::json!({
-            "title":"A conversation", "script":"skits/conversation/scenario.sym", "messages":null,
+            "title":"A conversation", "script":"skits/conversation/scenario.sym",
             "notification":{"trigger":"entry", "location":{"field":name},
             "condition":{"all":[
                 {"range":{"value":"story_progress","min":100,"max":200}},

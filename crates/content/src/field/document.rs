@@ -26,6 +26,7 @@ pub fn capture_scene(
     cancelled: impl Fn() -> bool,
 ) -> Result<(Definition, FieldAssets)> {
     let definition = Definition::read(snapshot, key)?;
+    crate::scenario::capture_inputs(snapshot, &definition.script, &cancelled)?;
     let field = definition.capture_scene(snapshot, key, cancelled, None, &mut |_, _| Ok(()))?;
     Ok((definition, field))
 }
@@ -36,8 +37,6 @@ pub struct Definition {
     pub script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<EntryTask>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     pub scene: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collision: Option<String>,
@@ -174,7 +173,6 @@ impl Definition {
             common.prune();
         }
         let path = key.entry_path();
-        crate::scenario::capture(snapshot, &self.script, &cancelled)?;
         let namespace = snapshot.library().clone();
         let mut field = self
             .assemble_documents(
@@ -270,7 +268,6 @@ impl Definition {
     pub fn references(&self) -> impl Iterator<Item = &str> {
         [&self.script, &self.scene, &self.actors]
             .into_iter()
-            .chain(self.messages.iter())
             .chain(self.collision.iter())
             .map(String::as_str)
     }
@@ -356,7 +353,6 @@ impl Definition {
             ring_scenery: self.ring_scenery,
             battle_music: self.battle_music.clone(),
             script: self.script.clone(),
-            messages: self.messages.clone(),
             parts: scene.parts,
             panorama: scene.panorama,
             water: scene.water,

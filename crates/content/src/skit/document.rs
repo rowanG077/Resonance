@@ -21,8 +21,6 @@ pub struct Definition {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub title: String,
     pub script: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     #[serde(default = "allow_skip", skip_serializing_if = "is_allowed")]
     pub allow_skip: bool,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
@@ -167,9 +165,6 @@ impl Resource for Definition {
             self.script.ends_with(".sym"),
             "skit script must be readable SymphoniaScript"
         );
-        if let Some(path) = &self.messages {
-            crate::validate_asset_path(path)?;
-        }
         ensure!(
             self.title.chars().count() <= 80 && !self.title.chars().any(char::is_control),
             "invalid skit title"
@@ -374,81 +369,67 @@ pub fn capture_metadata(
     )
 }
 
-/// Discover dependencies from the one program compiled by the scene worker.
 pub fn capture_selected(
     snapshot: &mut Snapshot,
     key: &Key,
-    program: &symphonia_script::Program,
     cancelled: &impl Fn() -> bool,
 ) -> Result<SkitCatalog> {
-    use symphonia_script::{NativeCall, scenario::calls};
     let mut catalog = capture_metadata(snapshot, cancelled)?;
-    let definition = snapshot.capture_resource(key)?;
-    snapshot.read(&definition.script, 64 << 20)?;
-    if let Some(path) = &definition.messages {
-        snapshot.read(path, 64 << 20)?;
-    }
-    let mut resources = Vec::new();
-    if let Some(module) = program.authored() {
-        for asset in &module.assets {
-            resources.push(
-                snapshot
-                    .library()
-                    .asset_reference(&asset.kind, &asset.path)?,
-            );
-        }
-    } else {
-        let scenario = crate::scenario::capture_prepared(snapshot, &definition.script, cancelled)?;
-        let analysis = &scenario.analysis;
-        let voices = calls::analyzed_arguments(program, analysis, NativeCall::PlayVoice)?;
-        let [loads, creates] = calls::skit_calls(
-            analysis,
-            &analysis.messages()?,
-            [NativeCall::LoadPortrait, NativeCall::CreatePortrait],
-        )?;
-        for (call, observed, argument) in [
-            (NativeCall::PlayVoice, voices, 0),
-            (NativeCall::LoadPortrait, loads, 0),
-            (NativeCall::CreatePortrait, creates, 1),
-        ] {
-            let finite = if call != NativeCall::CreatePortrait
-                && observed.values().any(|args| args[argument].is_none())
-            {
-                calls::finite_arguments(program, analysis, call)
-            } else {
-                BTreeMap::new()
-            };
-            for (pc, args) in observed {
-                if call == NativeCall::PlayVoice {
-                    add_native_media(
-                        &catalog.voice_bindings,
-                        args[argument],
-                        finite.get(&pc),
-                        Some(-1),
-                        &mut resources,
-                    )?;
-                } else {
-                    add_native_media(
-                        &catalog.native_portraits.portraits,
-                        args[argument],
-                        finite.get(&pc),
-                        None,
-                        &mut resources,
-                    )?;
-                }
-            }
-        }
-    }
+    catalog.definitions.get(key)?;
     catalog.selected = Some(key.clone());
-    capture_assets(snapshot, &mut catalog, &resources, cancelled)?;
     Ok(catalog)
+}
+
+/// Use the same native instructions for dependency discovery and playback.
+pub fn capture_scenario(
+    snapshot: &mut Snapshot,
+    key: &Key,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(SkitCatalog, Arc<symphonia_script::Program>)> {
+    use symphonia_script::{NativeCall, scenario::calls};
+    let mut catalog = capture_selected(snapshot, key, cancelled)?;
+    let definition = catalog.definitions.get(key)?;
+    let scenario = crate::scenario::capture_prepared(snapshot, &definition.script, cancelled)?;
+    let program = &scenario.program;
+    let analysis = &scenario.analysis;
+    let mut resources = program
+        .assets()
+        .iter()
+        .filter(|asset| matches!(asset.kind.as_str(), "sound" | "portrait"))
+        .map(|asset| snapshot.library().asset_reference(&asset.kind, &asset.path))
+        .collect::<Result<Vec<_>>>()?;
+    let [voices, loads, creates] = calls::skit_selectors(
+        analysis,
+        program.messages(),
+        [
+            (NativeCall::PlayVoice, Some(0)),
+            (NativeCall::LoadPortrait, Some(0)),
+            (NativeCall::CreatePortrait, Some(1)),
+        ],
+    )?;
+    add_native_media(
+        &catalog.voice_bindings,
+        voices
+            .values()
+            .map(|args| args[0])
+            .filter(|id| *id != Some(-1)),
+        &mut resources,
+    )?;
+    add_native_media(
+        &catalog.native_portraits.portraits,
+        loads
+            .values()
+            .map(|args| args[0])
+            .chain(creates.values().map(|args| args[1])),
+        &mut resources,
+    )?;
+    capture_assets(snapshot, &mut catalog, &resources, cancelled)?;
+    Ok((catalog, Arc::new(scenario.program)))
 }
 
 fn add_native_media<T: Resource>(
     bindings: &NativeBindings<T>,
-    constant: Option<i32>,
-    finite: Option<&BTreeSet<i32>>,
-    skipped: Option<i32>,
+    selectors: impl Iterator<Item = Option<i32>>,
     resources: &mut Vec<symphonia_script::authored::AssetReference>,
 ) -> Result<()> {
     let mut add = |key: &crate::resources::Key<T>| {
@@ -457,25 +438,16 @@ fn add_native_media<T: Resource>(
             key: key.as_str().into(),
         })
     };
-    let mut select = |id: i32| -> Result<()> {
-        if skipped != Some(id) {
-            add(bindings.target(id as u32)?);
-        }
-        Ok(())
-    };
-    match (constant, finite) {
-        (Some(id), _) => select(id)?,
-        (None, Some(ids)) => {
-            for &id in ids {
-                select(id)?;
-            }
-        }
-        (None, None) => {
-            // An unknown selector can reach every resource in its declared bank.
+    for selector in selectors {
+        let Some(id) = selector else {
+            // Skits have no controlled field actor. An unknown selector can
+            // reach any resource in its bank, even after a party query.
             for (_, key) in bindings.iter() {
                 add(key);
             }
-        }
+            break;
+        };
+        add(bindings.target(id as u32)?);
     }
     Ok(())
 }

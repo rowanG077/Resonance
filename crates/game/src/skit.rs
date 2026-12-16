@@ -44,16 +44,16 @@ impl Prepared {
             key: key.clone(),
             allow_skip: definition.allow_skip,
             title: definition.title.clone(),
-            program,
             resources: Arc::new(ResourceLibrary {
                 library: Some(captured.clone()),
                 skits: Some(catalog.clone()),
                 text: resources.text.clone(),
                 session_data: resources.session_data.clone(),
-                messages: files.json_or_default(definition.messages.as_deref())?,
+                menu_data: resources.menu_data.clone(),
                 actor_names: resources.actor_names.clone(),
                 ..Default::default()
             }),
+            program,
         })
     }
 }
@@ -128,17 +128,21 @@ impl Playback {
         completion: Option<Operation>,
     ) -> Result<Self> {
         let mut memory = symphonia_script_vm::Memory::default();
-        memory.copy_from(parent.memory(), 0..0x2000)?;
+        memory.copy_from(parent.memory(), EventRuntime::SKIT_MEMORY)?;
         let mut world = resonance_events::GameWorld::default();
         world.inherit_prediction_allocator(&parent.world);
         world.current_field = parent.world.current_field.clone();
         world.played_ticks = parent.world.played_ticks;
         world.skit = Some(resonance_events::skit::Scene {
             definition: Some(prepared.key.clone()),
+            story_tick: parent.tick(),
             ..Default::default()
         });
         world.party = parent.world.party.clone();
+        world.gameplay_random = parent.world.gameplay_random;
         world.event_flags = parent.world.event_flags.clone();
+        world.event_records = parent.world.event_records.clone();
+        world.calendar_time = parent.world.calendar_time;
         world.script_state = parent.world.script_state.clone();
         world.random_state = parent.world.random_state;
         let mut events = EventRuntime::with_state(
@@ -242,7 +246,9 @@ impl Playback {
             // variables; dispatcher registers belong to each suspended VM.
             parent.copy_script_globals(&self.events)?;
             parent.world.party = self.events.world.party.take();
+            parent.world.gameplay_random = self.events.world.gameplay_random;
             parent.world.event_flags = std::mem::take(&mut self.events.world.event_flags);
+            parent.world.event_records = std::mem::take(&mut self.events.world.event_records);
             parent.world.script_state = std::mem::take(&mut self.events.world.script_state);
             parent
                 .world
@@ -277,32 +283,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn prepared_skip_policy_combines_with_caller_and_preserves_minimum_play_time() -> Result<()> {
+    fn prepared_skits_respect_skip_policy_and_commit_story_only_on_completion() -> Result<()> {
         // Both IDs share a script. Deliberately reverse their original permissions
         // to prove playback uses per-ID prepared data rather than an ID blacklist.
-        let mut words = vec![4u16, 0, 0, 0];
-        words.extend([
-            0, 0x3000, 0x4000, 0x0200, 1000, 0, 0x3000, 0x4000, 0x2064, 0x20ff,
-        ]);
-        words[2] = u16::try_from(words.len())?;
-        words.extend([0, 0]);
-        let bytes: Vec<_> = words.into_iter().flat_map(u16::to_be_bytes).collect();
-        let program = Arc::new(Program::decode(&bytes)?);
+        let source = "script scenario;
+            events { entry entry; }
+            pub task entry() {
+                native::set_synopsis_record(7, native::get_synopsis_status(7) + 1, 0);
+                native::yield_command(0, 121);
+                end;
+            }";
         let root = tempfile::tempdir()?;
         let write = |path: &str, bytes: &[u8]| -> Result<()> {
             let path = root.path().join(path);
             std::fs::create_dir_all(path.parent().unwrap())?;
             Ok(std::fs::write(path, bytes)?)
         };
-        let definitions = symphonia_script_compiler::scenario::Definitions::from_sources(
-            &resonance_script_content::modules(),
-        )?;
-        let source = symphonia_script_compiler::scenario::decompile_with_context(
-            &bytes,
-            &definitions,
-            symphonia_script_compiler::scenario::Context::Skit,
-        )?
-        .source;
         for (relative, source) in resonance_script_content::files() {
             write(&format!("scripts/{relative}"), source.as_bytes())?;
         }
@@ -322,22 +318,17 @@ mod tests {
             )?;
         }
         let library = resonance_content::library::Library::open(root.path(), &[])?;
-        let mut parent = EventRuntime::new(program, Arc::default())?;
+        let mut parent = crate::field::skit::tests::events();
+        parent.world.tick = 700;
+        parent.world.calendar_time = Some(1_700_000_000);
         let mut prepared = BTreeMap::new();
         for id in [472, 450] {
             let key = resonance_content::skit::document::Key::new(format!("skits/test-{id}"))?;
             let mut snapshot = library.snapshot();
-            let program = resonance_content::scenario::capture_program(
-                &mut snapshot,
-                "skits/shared/scenario.sym",
-                &|| false,
-            )?;
-            let catalog = resonance_content::skit::document::capture_selected(
-                &mut snapshot,
-                &key,
-                &program,
-                &|| false,
-            )?;
+            let (catalog, program) =
+                resonance_content::skit::document::capture_scenario(&mut snapshot, &key, &|| {
+                    false
+                })?;
             let files = Files::from_snapshot(
                 snapshot,
                 || false,
@@ -348,6 +339,15 @@ mod tests {
                 Prepared::load_one(Arc::new(catalog), &files, parent.resources(), &key, program)?,
             );
         }
+        let mut playback = Playback::start(&prepared[&472], &mut parent, true, false, None)?;
+        for _ in 0..120 {
+            assert!(!playback.step(&mut parent, Input::default())?);
+        }
+        assert!(parent.world.event_records.is_empty());
+        assert!(playback.step(&mut parent, Input::default())?);
+        let record = &parent.world.event_records[&7];
+        assert_eq!((record.value, record.tick), (1, 700));
+        assert_eq!(record.recorded_at, parent.world.calendar_time);
         for (id, caller_permission, expected) in [
             (472, true, true),
             (472, false, false),
@@ -357,6 +357,9 @@ mod tests {
             let mut playback =
                 Playback::start(&prepared[&id], &mut parent, caller_permission, true, None)?;
             assert_eq!(playback.skippable, expected);
+            assert_eq!(playback.events.world.event_records[&7].value, 2);
+            let before_preview = parent.world.gameplay_random;
+            playback.events.world.gameplay_random.next_u32();
             let input = Input {
                 skip: true,
                 ..Default::default()
@@ -365,6 +368,8 @@ mod tests {
                 assert!(!playback.step(&mut parent, input)?);
             }
             assert_eq!(playback.step(&mut parent, input)?, expected);
+            assert_eq!(parent.world.gameplay_random, before_preview);
+            assert_eq!(parent.world.event_records[&7].value, 1);
             if expected {
                 let commands = parent.world.audio_commands.len();
                 assert!(playback.step(&mut parent, input)?);
@@ -390,6 +395,7 @@ mod tests {
         active.cancel();
         let tick = playback.events.tick();
         assert!(playback.step(&mut parent, Input::default())?);
+        assert_eq!(parent.world.event_records[&7].value, 1);
         assert_eq!(
             playback.events.tick(),
             tick,

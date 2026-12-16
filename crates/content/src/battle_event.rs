@@ -13,8 +13,8 @@ pub struct Scene {
     #[serde(skip)]
     pub blink: Option<crate::effect::BlinkCycle>,
     pub script: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
+    #[serde(skip)]
+    pub program: std::sync::Arc<symphonia_script::Program>,
     pub audio: crate::battle_audio::Selection,
     pub actors: BTreeMap<u32, Model>,
     pub party_actors: BTreeMap<i32, crate::characters::Key>,

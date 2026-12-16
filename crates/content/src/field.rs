@@ -170,8 +170,6 @@ pub struct FieldAssets {
     pub ring_scenery: RingScenery,
     pub battle_music: Option<crate::music::Key>,
     pub script: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     /// Repeating panorama drawn behind the field scenery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panorama: Option<String>,
@@ -336,7 +334,6 @@ impl FieldAssets {
             &self.effects,
         ]
         .into_iter()
-        .chain(self.messages.iter())
         .chain(self.panorama.iter())
         .chain(self.environment.textures())
         .chain(
@@ -430,9 +427,6 @@ impl FieldAssets {
                     && (1. ..=180.).contains(&door.angle.abs()),
                 "invalid scenery door"
             );
-        }
-        if let Some(path) = &self.messages {
-            validate_asset_path(path)?;
         }
         if let Some(path) = &self.panorama {
             validate_asset_path(path)?;

@@ -7,11 +7,10 @@ use resonance_content::{
 };
 use std::{collections::BTreeSet, fs, path::Path};
 use symphonia_constants::MusicId;
-use symphonia_script::NativeCall;
 
 pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let script = fs::read(root.join("disc1/files/field_sil.so"))?;
-    let scenario = Scenario::read(&script).context("world scenario")?;
+    let audio = Scenario::read(&script).context("world scenario")?.audio()?;
     let rel = Rel::read(fs::read(root.join("disc1/files/US_r_Top2field.rel"))?)?;
     let scenes = world_cinematic_rules::read(&rel)?;
 
@@ -26,11 +25,11 @@ pub fn cook(root: &Path, library: &Path) -> Result<()> {
     .into_iter()
     .map(|id| u32::from(id.raw()))
     .collect();
-    music.extend(scenario.ids(NativeCall::AudioCommand, 0)?);
+    music.extend(audio.music);
 
-    let mut effects = scenario.effects()?;
+    let mut effects = audio.effects;
     effects.extend(world_cinematic_rules::retained_sounds()?);
-    let mut voices = scenario.voices()?;
+    let mut voices = audio.voices;
     for scene in scenes.values() {
         voices.extend(scene.dialogue.iter().map(|line| line.voice));
         for sound in scene
@@ -46,7 +45,6 @@ pub fn cook(root: &Path, library: &Path) -> Result<()> {
     }
     let definition = world::Definition {
         script: "world/scenario.sym".into(),
-        messages: (!scenario.messages.is_empty()).then(|| "world/messages.jsonc".into()),
         audio: audio::Definition {
             music: crate::authoring::native_keys(library, audio::MUSIC, music)?,
             effects: crate::authoring::native_keys(library, audio::EFFECTS, effects)?,
