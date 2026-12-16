@@ -584,14 +584,14 @@ pub(crate) fn resolve_contact(
         roll,
     );
     if !unison {
-        let bonus = owner
+        let bonus_basis_points = owner
             .equipment
             .combo_damage
             .iter()
-            .map(|curve| curve.bonus(target.reaction.combo_hits.max(0) as u32))
+            .map(|curve| curve.bonus_basis_points(target.reaction.combo_hits.max(0) as u32))
             .max()
             .unwrap_or(0);
-        amount += amount * i64::from(bonus) / 100;
+        amount += amount * i64::from(bonus_basis_points) / 10_000;
     }
     amount = match affinity {
         Affinity::Weak => amount * 3 / 2,
