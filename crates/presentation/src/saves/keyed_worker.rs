@@ -42,6 +42,42 @@ fn finish_menu(app: &mut App) -> Result<()> {
 }
 
 #[test]
+fn failed_listing_requires_a_successful_retry_before_selecting_a_slot() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let blocked = root.path().join("saves");
+    std::fs::write(&blocked, b"not a directory")?;
+    let mut app = App::new();
+    app.insert_resource(Persistence {
+        store: Store::new(root.path()),
+        selection: Default::default(),
+    })
+    .insert_resource(crate::test_support::run_options(root.path()))
+    .init_resource::<loading::Resident>()
+    .insert_resource(title::TitleMenu(Menu::new(
+        Page::Slots(resonance_game::menu::Mode::Save),
+        None,
+        true,
+    )));
+    super::update(app.world_mut());
+    finish_menu(&mut app)?;
+    let mut menu = super::current(app.world_mut()).unwrap();
+    assert!(menu.slots.is_empty() && !menu.busy);
+    std::fs::remove_file(blocked)?;
+    menu.step(resonance_game::field::FieldInput {
+        pressed_buttons: [resonance_events::input::Button::Accept].into(),
+        ..Default::default()
+    });
+    assert!(menu.busy && menu.confirmation.is_none());
+    super::update(app.world_mut());
+    finish_menu(&mut app)?;
+    assert!(matches!(
+        super::current(app.world_mut()).unwrap().slots[0],
+        Slot::Empty
+    ));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS; actual save/preview/load workers, no output devices"]
 fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> Result<()> {
     use resonance_content::{movie, music, overworld::document::cinematics, sound};
@@ -117,7 +153,7 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
         (0x344, 4, "movie", movie_key.as_str()),
         (0x349, 1, "world_cinematic", cinematic_key.as_str()),
     ];
-    checkpoint.progress.legacy_assets = cells
+    checkpoint.progress.script_assets = cells
         .iter()
         .map(
             |&(offset, width, family, key)| resonance_events::SavedAssetCell {
@@ -130,6 +166,12 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
             },
         )
         .collect();
+    checkpoint.progress.script_state.insert(
+        "worker/film".into(),
+        symphonia_script::authored::ScriptValue::Asset(
+            checkpoint.progress.script_assets[3].asset.clone(),
+        ),
+    );
     let mut session = new_game::Session::capture_start(
         &before,
         Some(checkpoint),
@@ -158,12 +200,12 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
     app.insert_resource(session);
     super::start(app.world_mut(), resonance_game::menu::Command::Save(0))?;
     finish_menu(&mut app)?;
-    let wire = store.read(Kind::Save, &super::slot_id(0)?)?;
+    let wire = store.read(&super::slot_id(0)?)?;
     let saved = resonance_persistence::decode::<SceneCheckpoint>(&wire)?
         .into_parts()
         .1;
     ensure!(
-        saved.progress().legacy_assets.len() == 5,
+        saved.progress().script_assets.len() == 5,
         "save worker lost packed cells"
     );
 
@@ -330,18 +372,28 @@ fn packed_keys_survive_catalogue_reallocation_in_preview_and_full_loading() -> R
     ensure!(
         matches!(
             super::current(app.world_mut()).unwrap().slots[0],
-            Slot::Invalid(_)
+            Slot::Saved { .. }
         ),
-        "preview worker kept the previous valid slot after its movie was removed"
+        "missing movie blocked the save preview"
     );
     super::start(app.world_mut(), resonance_game::menu::Command::Load(0))?;
     let pending = app.world_mut().remove_resource::<super::Loading>().unwrap();
-    let error = crate::test_support::await_preparation(&pending.0)
-        .err()
-        .context("load accepted a removed resource")?;
-    ensure!(
-        format!("{error:#}").contains(movie_key.as_str()),
-        "load failed without identifying the removed movie {movie_key}: {error:#}"
+    let loaded = crate::test_support::await_preparation(&pending.0)?;
+    let checkpoint = loaded.field().checkpoint()?;
+    assert_eq!(checkpoint.progress.script_assets.len(), 4);
+    assert!(!checkpoint.progress.script_state.contains_key("worker/film"));
+    let wire = serde_json::to_vec(&checkpoint.progress)?;
+    let mut restored: resonance_events::SavedProgress = serde_json::from_slice(&wire)?;
+    restored.recover(&resonance_content::session::SessionData::load(
+        metadata(&after)?.as_ref(),
+    )?)?;
+    assert_eq!(restored.script_assets.len(), 5);
+    assert_eq!(
+        restored.script_state["worker/film"]
+            .asset_ref()
+            .unwrap()
+            .key,
+        movie_key.as_str()
     );
     Ok(())
 }

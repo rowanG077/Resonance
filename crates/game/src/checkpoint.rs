@@ -15,13 +15,17 @@ impl Checkpoint {
         &self,
         data: &resonance_content::session::SessionData,
     ) -> anyhow::Result<resonance_events::PersistentState> {
-        match self {
-            Self::Field(field) => field.validate_location(data)?,
-            Self::World(world) => {
-                world.state()?;
-            }
-        }
+        self.validate_location()?;
         self.progress().clone().into_state(data)
+    }
+
+    /// Check the saved coordinates independently of whether the current library
+    /// still has this field or can place the player at the saved position.
+    pub fn validate_location(&self) -> anyhow::Result<()> {
+        match self {
+            Self::Field(field) => field.validate_location(),
+            Self::World(world) => world.state().map(drop),
+        }
     }
 
     pub fn progress(&self) -> &SavedProgress {
@@ -73,20 +77,22 @@ mod tests {
     #[test]
     fn field_and_world_save_shapes_preserve_resource_inventory_and_event_keys() -> anyhow::Result<()>
     {
-        let field: FieldCheckpoint = serde_json::from_value(serde_json::json!({
-            "field": "fields/house-of-salvation-0330", "position": [0, 0, 0], "heading": 0, "played_ticks": 100,
-            "progress": {
-                "legacy_assets": [], "script_globals": [], "event_flags": [22], "random_state": 0, "tick": 100,
-                "gameplay_random": resonance_events::GameplayRandom::default(),
-                "event_records": {"12": {"value": 1, "extra": 0, "tick": 50}},
-                "party": {
-                    "battles": resonance_events::party::BattleStatistics::default(),
-                    "field_leader":"characters/test", "cooking":{"known":[],"recipe":null,"chef":"characters/test","full":false}, "members": [], "formation": [], "items": {"items/test": 1},
-                    "found_items": ["items/test"], "recent_items": ["items/test"], "gald": 0, "spent_gald": 0,
-                    "settings": resonance_events::party::Settings::default()
-                }
-            }
-        }))?;
+        let mut field = FieldCheckpoint::fixture();
+        field.progress.event_flags.insert(22);
+        field.progress.event_records.insert(
+            12,
+            resonance_events::EventRecord {
+                value: 1,
+                extra: 0,
+                tick: 50,
+                level: None,
+                recorded_at: None,
+            },
+        );
+        let item = crate::menu_fixture::item(1);
+        field.progress.party.items.insert(item.clone(), 1);
+        field.progress.party.found_items.insert(item.clone());
+        field.progress.party.recent_items = vec![item];
         let state = resonance_content::overworld::TravelState {
             world: resonance_content::overworld::World::Sylvarant,
             position: resonance_content::overworld::Position::from_map([9770., 23500., 0.])?,

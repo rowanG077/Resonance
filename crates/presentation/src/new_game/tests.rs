@@ -83,20 +83,22 @@ fn malformed_optional_label_is_admitted_before_startup_and_rejected_on_use() -> 
     let shop: resonance_content::menu_data::world_map::ShopKey = native_key(namespace, 0)?;
     let bad_recipe: resonance_content::cooking::Key = native_key(namespace, 0)?;
     let good_recipe: resonance_content::cooking::Key = native_key(namespace, 1)?;
-    let mut document: serde_json::Value =
-        healthy.json(resonance_content::menu_data::PRESENTATION_PATH)?;
+    let mut source = namespace.snapshot();
+    let mut read = |path: &str| {
+        source.json::<serde_json::Value>(path, resonance_content::preparation::JSON_LIMIT)
+    };
+    let mut document = read(resonance_content::menu_data::PRESENTATION_PATH)?;
     document["labels"]["holy_aura"] = serde_json::json!({"unexpected": "object"});
-    let mut world_map: serde_json::Value =
-        healthy.json(resonance_content::menu_data::WORLD_MAP_PATH)?;
+    let mut world_map = read(resonance_content::menu_data::WORLD_MAP_PATH)?;
     world_map["names"]["sylvarant"] = serde_json::json!(false);
-    let mut titles: serde_json::Value = healthy.json(&bad_title.entry_path())?;
+    let mut titles = read(&bad_title.entry_path())?;
     titles["text"]["description"] = false.into();
-    let mut strategy: serde_json::Value = healthy.json(resonance_content::strategy::PATH)?;
+    let mut strategy = read(resonance_content::strategy::PATH)?;
     strategy["keyboard"]["rows"] = serde_json::json!([1, 2]);
-    let mut ex: serde_json::Value = healthy.json(resonance_content::ex_skills::PATH)?;
+    let mut ex = read(resonance_content::ex_skills::PATH)?;
     ex["labels"]["title"] = serde_json::json!({"unexpected": "object"});
     document["status"]["technical_type"] = false.into();
-    let mut cooking: serde_json::Value = healthy.json(&bad_recipe.entry_path())?;
+    let mut cooking = read(&bad_recipe.entry_path())?;
     cooking["text"]["description"] = false.into();
     let overrides = tempfile::tempdir()?;
     for (path, value) in [
@@ -354,20 +356,13 @@ fn authored_entries_prepare_on_loading_and_refresh_the_active_field() {
     saved.progress.event_flags.remove(&2000);
     saved.progress.event_flags.remove(&2001);
     let bytes = encode_field_save("Authored entry fixture", "Iselia", saved).unwrap();
-    let reopen = || -> Result<Resident> {
-        let library = resonance_content::library::Library::open_paths(
-            &root,
-            &[source_root.path().to_owned()],
-        )?;
-        let resident = Resident::default();
-        *resident.files.write().unwrap() = Some(Arc::new(Files::from_snapshot(
-            library.snapshot(),
-            || false,
-            resident.diagnostics.clone(),
-        )?));
-        Ok(resident)
-    };
-    let resident = reopen().unwrap();
+    let library =
+        resonance_content::library::Library::open_paths(&root, &[source_root.path().to_owned()])
+            .unwrap();
+    let resident = Resident::default();
+    *resident.files.write().unwrap() = Some(Arc::new(
+        Files::from_snapshot(library.snapshot(), || false, resident.diagnostics.clone()).unwrap(),
+    ));
     let mut session =
         finish(Pending::start(root.clone(), Some(bytes.clone()), None, &resident).unwrap())
             .unwrap();
@@ -386,8 +381,7 @@ fn authored_entries_prepare_on_loading_and_refresh_the_active_field() {
         source.replace("2000", "2001"),
     )
     .unwrap();
-    // Restart admits the edited layer; the running session retains its program.
-    let resident = reopen().unwrap();
+    // The same loader must read the edit while the running session keeps its program.
     let mut changed =
         finish(Pending::start(root.clone(), Some(bytes.clone()), None, &resident).unwrap())
             .unwrap();
@@ -405,7 +399,6 @@ fn authored_entries_prepare_on_loading_and_refresh_the_active_field() {
         "script field; use game::field; pub task run() { await field::notice(\"☃\"); }",
     )
     .unwrap();
-    let resident = reopen().unwrap();
     let rejected = finish(Pending::start(root, Some(bytes), None, &resident).unwrap());
     let message = format!("{:#}", rejected.err().unwrap());
     assert!(message.contains("prepare field entry"), "{message}");
@@ -1159,8 +1152,12 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
         Default::default(),
     )?;
     let saved = world.checkpoint()?;
-    let mut owner =
-        Session::load_world_prepared(package.clone(), saved, &mut Default::default(), || false)?;
+    let mut owner = Session::load_world_prepared(
+        package.clone(),
+        resonance_game::Checkpoint::World(saved),
+        &mut Default::default(),
+        || false,
+    )?;
     for id in 513..=526 {
         let position = owner.overworld().unwrap().session.travel.state().position;
         let resources = owner.events().resources().clone();
@@ -1177,7 +1174,7 @@ fn named_world_cinematics_prepare_chain_and_return_without_resuming_the_caller()
         let models = crate::overworld::Package::required_models(
             &library,
             owner.events().world.party.as_ref().unwrap(),
-            &owner.events().assets()?,
+            &owner.events().persistent_assets()?,
         )?;
         let selected = Arc::new(crate::overworld::Package::capture_for(
             &library,
@@ -1391,17 +1388,19 @@ fn original_world_landmarks_prepare_and_enter_their_fields() -> Result<()> {
                         .as_ref()
                         .and_then(|party| party.field_leader.as_ref())
                         .context("entered field has no leader")?;
+                    // Hima's entrance script immediately targets its cutscene anchor.
+                    // Check the field actor here and the follow target after the scene.
+                    let camera = actual
+                        .field_camera
+                        .as_ref()
+                        .context("entered field has no camera")?
+                        .current()
+                        .actor;
                     ensure!(
                         actual.party_actor(leader).map_err(anyhow::Error::msg)?
                             == Some(actual.controlled_actor)
-                            && actual
-                                .field_camera
-                                .as_ref()
-                                .context("entered field has no camera")?
-                                .current()
-                                .actor
-                                == actual.controlled_actor,
-                        "world camera retained a non-field actor for map {map}"
+                            && actual.actors.contains_key(&camera),
+                        "map {map} lost its leader or camera target {camera} on entry"
                     );
                 }
                 for _ in 0..2400 {
@@ -1419,6 +1418,20 @@ fn original_world_landmarks_prepare_and_enter_their_fields() -> Result<()> {
                     {
                         break;
                     }
+                }
+                if carried_camera && field.player_has_control() {
+                    let world = &field.events.world;
+                    let target = world
+                        .field_camera
+                        .as_ref()
+                        .context("field lost its camera")?
+                        .current()
+                        .actor;
+                    ensure!(
+                        target == world.controlled_actor,
+                        "map {map} left camera on actor {target} instead of {}",
+                        world.controlled_actor
+                    );
                 }
                 println!(
                     "Landmark {} ({}) entered map {map}; control={}",
@@ -1716,7 +1729,7 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
             (*prepared.resources).clone(),
             key.clone(),
             audio.clone(),
-            parent.assets()?,
+            parent.skit_assets()?,
             || false,
         )?;
         skits.insert(original, (key, selected.prepared));
@@ -1837,7 +1850,7 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
                 (*prepared.resources).clone(),
                 request.key,
                 audio.clone(),
-                scene.events.assets()?,
+                scene.events.skit_assets()?,
                 || false,
             )?;
             scene.activate_skit(selected.prepared)?;
@@ -1875,28 +1888,79 @@ fn original_world_discovery_skits_show_dialogue_and_complete_choices() -> Result
 #[ignore = "requires cooked setup script and menus; no window or audio device"]
 fn clear_save_runs_grade_shop_and_starts_a_fresh_story() -> Result<()> {
     use resonance_content::grade::Benefit;
-    use resonance_game::menu::Page;
-    let root = asset_root();
-    let mut session = Session::load(&root)?;
-    let mut progress = session.field().events.save_progress()?;
+    let setup = Session::load(&asset_root())?;
+    let library = setup.data().namespace.as_ref().unwrap();
+    let first = Arc::new(FieldPackage::capture(
+        library,
+        &library.native_key(340)?,
+        &mut Default::default(),
+        || false,
+        Default::default(),
+    )?);
+    let mut progress = setup.field().events.save_progress()?;
     progress.script_globals[0x40 / 4] = 1;
     progress.party.new_game_plus.cleared = true;
     progress.party.game_clears = 1;
     progress.party.grade_hundredths = 100_000;
     progress.party.gald = 9876;
-    session.reload(
-        &root,
-        FieldCheckpoint {
-            allow_incomplete_scripts: false,
-            field: session.data().initial.new_game_plus_field.clone(),
-            new_game_plus: true,
-            position: [0.; 3],
-            heading: 0.,
-            camera: None,
-            progress,
-            played_ticks: 9000,
-        },
-    )?;
+    progress.party.settings.preferences.battle_rank = 2;
+    progress.party.settings.preferences.learn_both_arte_paths = true;
+    let checkpoint = FieldCheckpoint {
+        allow_incomplete_scripts: false,
+        field: setup.data().initial.new_game_plus_field.clone(),
+        new_game_plus: true,
+        position: [0.; 3],
+        heading: 0.,
+        camera: None,
+        progress,
+        played_ticks: 9000,
+    };
+    let directory = tempfile::tempdir()?;
+    for benefit in [Benefit::PlayTime, Benefit::Gald] {
+        let session = Session::load_prepared(
+            setup.field_package().clone(),
+            Some(checkpoint.clone()),
+            None,
+        )?;
+        let mut title = World::new();
+        title.init_resource::<crate::loading::Resident>();
+        title.init_resource::<audio::MenuSounds>();
+        title.init_resource::<PendingInput>();
+        title.insert_resource(PendingAudio(None));
+        title.insert_resource(crate::config::Preferences::load(
+            directory.path().join("config.toml"),
+        )?);
+        activate(&mut title, session);
+        let mut session = title.remove_resource::<Session>().unwrap();
+        let party = session.events().world.party.as_ref().unwrap();
+        assert_eq!(party.settings.preferences.battle_rank, 2);
+        assert!(party.settings.preferences.learn_both_arte_paths);
+        let cost = buy_grade_shop_benefit(&mut session, benefit)?;
+        let party = session.events().world.party.as_ref().unwrap();
+        // The opening script grants another 500 Gald after applying carryover.
+        let inherited = if benefit == Benefit::Gald { 9876 } else { 0 };
+        assert_eq!(party.gald, inherited + 500);
+        assert_eq!(party.grade_hundredths, 100_000 - cost);
+        assert_eq!(party.new_game_plus.benefits, [benefit].into());
+        assert!(!party.new_game_plus.cleared);
+        assert_eq!(session.field().story_progress()?, 0);
+        let ticks = session.play_time().total();
+        assert_eq!(
+            ticks >= checkpoint.played_ticks,
+            benefit == Benefit::PlayTime
+        );
+        session.change_field(first.clone())?;
+        assert_eq!(session.play_time().total(), ticks);
+        assert_eq!(session.events().world.played_ticks, ticks);
+    }
+    Ok(())
+}
+
+fn buy_grade_shop_benefit(
+    session: &mut Session,
+    benefit: resonance_content::grade::Benefit,
+) -> Result<u32> {
+    use resonance_game::menu::Page;
     let accept = FieldInput {
         pressed_buttons: [Button::Accept].into(),
         skip_dialogue: true,
@@ -1915,39 +1979,24 @@ fn clear_save_runs_grade_shop_and_starts_a_fresh_story() -> Result<()> {
         .context("Grade Shop did not open")?;
     assert_eq!(menu.page, Page::GradeShop);
     let shop = &menu.resources.as_ref().unwrap().data.grade_shop;
-    let gald_row = shop
+    let row = shop
         .options
         .iter()
-        .position(|p| p.benefit == Benefit::Gald)
+        .position(|p| p.benefit == benefit)
         .unwrap();
-    let cost = shop.options[gald_row].price * 100;
-    menu.grade_shop.row = gald_row;
+    let cost = shop.options[row].price * 100;
+    menu.grade_shop.row = row;
     session.field_mut().step(accept)?;
-    assert!(
-        session
-            .field()
-            .menu
-            .as_ref()
-            .unwrap()
-            .grade_shop
-            .selected
-            .contains(&Benefit::Gald)
+    assert_eq!(
+        session.menu().unwrap().grade_shop.selected,
+        [benefit].into()
     );
     session.field_mut().step(FieldInput {
         pressed_buttons: [Button::Start].into(),
         ..Default::default()
     })?;
     session.field_mut().step(accept)?;
-    assert_eq!(
-        session
-            .field()
-            .menu
-            .as_ref()
-            .unwrap()
-            .grade_shop
-            .confirmation,
-        Some(false)
-    );
+    assert_eq!(session.menu().unwrap().grade_shop.confirmation, Some(false));
     session.field_mut().step(FieldInput {
         direction: [-1., 0.],
         ..Default::default()
@@ -1960,29 +2009,7 @@ fn clear_save_runs_grade_shop_and_starts_a_fresh_story() -> Result<()> {
         }
         session.field_mut().step(accept)?;
     }
-    let world = &session.field().events.world;
-    assert_eq!(
-        world
-            .field_transition
-            .as_ref()
-            .context("new story did not start")?
-            .map,
-        native_field(&root, 340)
-    );
-    let party = world.party.as_ref().unwrap();
-    // The opening script grants another 500 Gald after applying carryover.
-    assert_eq!(
-        (party.gald, party.grade_hundredths),
-        (9876 + 500, 100_000 - cost)
-    );
-    assert_eq!(party.new_game_plus.benefits, [Benefit::Gald].into());
-    assert!(!party.new_game_plus.cleared);
-    assert!(session.field().play_time.total() < 9000);
-    assert_eq!(
-        session.field().events.save_progress()?.script_globals[0x40 / 4],
-        0
-    );
-    Ok(())
+    Ok(cost)
 }
 
 #[test]
@@ -2200,7 +2227,12 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
                 crate::loading::Pending::start(root.clone(), Some(bytes), None, &resident)?;
             crate::test_support::await_preparation(&pending)?
         } else {
-            Session::load_world_prepared(package.clone(), saved, &mut Default::default(), || false)?
+            Session::load_world_prepared(
+                package.clone(),
+                resonance_game::Checkpoint::World(saved),
+                &mut Default::default(),
+                || false,
+            )?
         };
         let scene = restored.overworld().unwrap();
         let party = scene.session.events.world.party.as_ref().unwrap();
@@ -2363,7 +2395,7 @@ fn named_world_checkpoint_restores_all_mounts_without_running_field_entry() -> R
                 .namespace()
                 .map_err(anyhow::Error::msg)?
                 .clone();
-            let assets = restored.events().assets()?;
+            let assets = restored.events().persistent_assets()?;
             let models = crate::overworld::Package::required_models(
                 &library,
                 restored

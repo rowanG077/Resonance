@@ -7,7 +7,6 @@ use resonance_events::SavedProgress;
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FieldCheckpoint {
-    #[serde(default)]
     pub allow_incomplete_scripts: bool,
     pub field: resonance_content::field::document::Key,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -145,22 +144,26 @@ impl FieldSession {
     }
 }
 impl FieldCheckpoint {
+    #[cfg(test)]
+    pub(crate) fn fixture() -> Self {
+        Self {
+            allow_incomplete_scripts: false,
+            field: resonance_content::field::document::Key::new("fields/test").unwrap(),
+            new_game_plus: false,
+            position: [0.; 3],
+            heading: 0.,
+            camera: None,
+            progress: SavedProgress::new(crate::menu_fixture::fixture().2),
+            played_ticks: 0,
+        }
+    }
+
     pub fn starts_new_game_plus(&self) -> bool {
         self.new_game_plus && self.progress.party.new_game_plus.cleared
     }
-    pub(crate) fn validate_location(
-        &self,
-        data: &resonance_content::session::SessionData,
-    ) -> Result<()> {
-        data.namespace
-            .as_ref()
-            .context("saved field requires a content namespace")?
-            .catalogue::<resonance_content::field::document::Definition>()?
-            .get(&self.field)?;
+    pub(crate) fn validate_location(&self) -> Result<()> {
         ensure!(
-            (!self.new_game_plus
-                || self.progress.party.new_game_plus.cleared
-                    && self.field == data.initial.new_game_plus_field)
+            (!self.new_game_plus || self.progress.party.new_game_plus.cleared)
                 && self.position.iter().all(|v| v.is_finite())
                 && self.heading.is_finite()
                 && (0.0..360.0).contains(&self.heading),
@@ -171,20 +174,13 @@ impl FieldCheckpoint {
         }
         Ok(())
     }
-    pub fn entry(
-        self,
-        assets: &FieldAssets,
-        data: Arc<resonance_content::session::SessionData>,
-        available_fields: resonance_content::field::document::Catalogue,
-    ) -> Result<FieldEntry> {
-        self.validate_location(&data)?;
-        ensure!(
-            self.field == assets.key,
-            "saved field differs from prepared field"
-        );
-        let new_game_plus = self.starts_new_game_plus();
-        if !new_game_plus {
-            let ground = navigation::WalkMesh::new(&assets.ground)?;
+    /// Saved positions use the static field floor available before scripts run.
+    pub fn validate_ground(
+        &self,
+        ground: &[resonance_content::field::CollisionGroup],
+    ) -> Result<()> {
+        if !self.starts_new_game_plus() {
+            let ground = navigation::WalkMesh::new(ground)?;
             ensure!(
                 ground
                     .height(self.position, 32.)
@@ -192,13 +188,28 @@ impl FieldCheckpoint {
                 "saved player position is outside the field ground"
             );
         }
+        Ok(())
+    }
+
+    pub fn entry(
+        self,
+        assets: &FieldAssets,
+        data: Arc<resonance_content::session::SessionData>,
+        available_fields: resonance_content::field::document::Catalogue,
+    ) -> Result<FieldEntry> {
+        self.validate_location()?;
+        ensure!(
+            self.field == assets.key,
+            "saved field differs from prepared field"
+        );
+        self.validate_ground(&assets.ground)?;
         Ok(FieldEntry {
             effect_palette: Default::default(),
             rising_light_destination: None,
             services: None,
             attachments: Default::default(),
             allow_incomplete_scripts: self.allow_incomplete_scripts,
-            kind: if new_game_plus {
+            kind: if self.starts_new_game_plus() {
                 super::EntryKind::Arrival
             } else {
                 super::EntryKind::Restore
@@ -226,28 +237,16 @@ mod tests {
     use resonance_events::{
         GameplayRandom,
         camera::{CameraRig, EntryCamera},
-        party::BattleStatistics,
     };
 
     #[test]
     fn checkpoint_roundtrip_requires_playtime_and_gameplay_random() {
         let mut camera = CameraRig::default();
         *camera.current_mut() = EntryCamera::following(1).camera;
-        let saved = serde_json::json!({
-            "field": "fields/iselia-0340", "position": [0., 0., 0.], "heading": 0.,
-            "camera": camera.settings(1).unwrap(), "played_ticks": 1234,
-            "progress": {
-                "legacy_assets": [], "script_globals": vec![0; 256], "event_flags": [], "event_records": {},
-                "random_state": 7, "gameplay_random": GameplayRandom::new(42), "tick": 12,
-                "party": {
-                    "battles": BattleStatistics::default(),
-                    "field_leader":"characters/test", "cooking":{"known":[],"recipe":null,"chef":"characters/test","full":false}, "members": [], "formation": [], "items": {}, "found_items": [],
-                    "recent_items": [], "gald": 0, "spent_gald": 0,
-                    "settings": {"battle_controls": [1, 2, 2, 2]}
-                }
-            }
-        });
-        let checkpoint: FieldCheckpoint = serde_json::from_value(saved).unwrap();
+        let mut checkpoint = FieldCheckpoint::fixture();
+        checkpoint.camera = Some(camera.settings(1).unwrap());
+        checkpoint.played_ticks = 1234;
+        checkpoint.progress.gameplay_random = GameplayRandom::new(42);
         let encoded = serde_json::to_value(&checkpoint).unwrap();
         let restored: FieldCheckpoint = serde_json::from_value(encoded.clone()).unwrap();
         assert_eq!(serde_json::to_value(restored).unwrap(), encoded);
