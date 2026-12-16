@@ -18,6 +18,13 @@
 - [Characters, growth and skills](characters.md)
 - [Costumes, models and animation](models.md)
 
+# Battle
+
+- [Artes, actions and Unison](artes.md)
+- [Enemies, formations and drops](enemies.md)
+- [Battle and field effects](effects.md)
+- [Build an arte in Blender](prism-cross.md)
+
 # Release
 
 - [Test, troubleshoot and share](sharing.md)
