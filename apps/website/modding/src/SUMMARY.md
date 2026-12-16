@@ -32,6 +32,8 @@
 - [Story events, quests and dialogue](story.md)
 - [Skits and portraits](skits.md)
 - [Build a temple puzzle and boss room](martel-chamber.md)
+- [Give a boss a signature attack](shatter-chime.md)
+- [Write an original party skit](the-last-word.md)
 
 # Presentation
 
