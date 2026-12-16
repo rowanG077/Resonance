@@ -1605,8 +1605,8 @@ impl EventRuntime {
     ) -> Result<()> {
         const AUTHORED_BUDGET: u32 = 32_768;
         // Imported scenes may issue a large finite batch of native particle calls.
-        const LEGACY_BUDGET: u32 = 131_072;
-        const UPDATE_BUDGET: u32 = LEGACY_BUDGET * 4;
+        const SCENARIO_BUDGET: u32 = 131_072;
+        const UPDATE_BUDGET: u32 = SCENARIO_BUDGET * 4;
         self.reconcile_control();
         let mut update_budget = UPDATE_BUDGET;
         for slot in 0..self.instances.len() {
@@ -1770,7 +1770,7 @@ impl EventRuntime {
             let budget = if instance.program.authored().is_some() {
                 AUTHORED_BUDGET
             } else {
-                LEGACY_BUDGET
+                SCENARIO_BUDGET
             };
             let result = {
                 let mut host = NativeHost {

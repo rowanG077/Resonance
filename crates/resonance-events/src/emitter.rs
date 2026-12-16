@@ -1137,6 +1137,7 @@ impl GameWorld {
             result?;
         }
         let direction = normalized([camera[0], camera[1], 0.]);
+        let mut slots = None;
         for birth in output.items {
             match birth {
                 Birth::Sprite(mut p, tint) => {
@@ -1156,7 +1157,8 @@ impl GameWorld {
                         }
                         _ => {}
                     }
-                    let id = self.emit_billboard(p)?;
+                    let slots = slots.get_or_insert_with(|| self.effect_slots(|_| self.tick));
+                    let id = self.emit_billboard_in(p, slots)?;
                     for (channel, color) in self.billboards.get_mut(&id).unwrap().rgba[..3]
                         .iter_mut()
                         .zip(tint)
@@ -1170,7 +1172,8 @@ impl GameWorld {
                     self.emit_model_particle(p, self.tick)?;
                 }
                 Birth::Refraction(p) => {
-                    self.emit_refraction(p)?;
+                    let slots = slots.get_or_insert_with(|| self.effect_slots(|_| self.tick));
+                    self.emit_refraction_in(p, slots)?;
                 }
             }
         }

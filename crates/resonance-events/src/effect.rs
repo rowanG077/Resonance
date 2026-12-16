@@ -164,6 +164,28 @@ impl RefractionPulse {
     }
 }
 
+/// A single emitter's births share a tick and take the lowest free slots in
+/// order. Nothing else can retire an effect until the batch has been inserted.
+pub(crate) struct DrawSlots {
+    occupied: [bool; BILLBOARD_LIMIT],
+    cursor: usize,
+}
+
+impl DrawSlots {
+    fn take(&mut self, alive: bool) -> Result<usize, String> {
+        while self.occupied.get(self.cursor) == Some(&true) {
+            self.cursor += 1;
+        }
+        let order = self.cursor;
+        if order == BILLBOARD_LIMIT {
+            return Err("billboard effect limit exceeded".into());
+        }
+        // A birth that expires immediately leaves its slot available.
+        self.cursor += usize::from(alive);
+        Ok(order)
+    }
+}
+
 impl crate::GameWorld {
     pub(crate) fn emit_encounter_evasion(&mut self) -> Result<(), String> {
         let Some(actor) = self.actors.get(&self.controlled_actor) else {
@@ -306,7 +328,15 @@ impl crate::GameWorld {
         self.station_transfers = transfers;
         Ok(())
     }
-    pub fn emit_billboard(&mut self, mut effect: BillboardEffect) -> Result<i32, String> {
+    pub fn emit_billboard(&mut self, effect: BillboardEffect) -> Result<i32, String> {
+        let mut slots = self.effect_slots(|_| effect.born);
+        self.emit_billboard_in(effect, &mut slots)
+    }
+    pub(crate) fn emit_billboard_in(
+        &mut self,
+        mut effect: BillboardEffect,
+        slots: &mut DrawSlots,
+    ) -> Result<i32, String> {
         if let Some(index) = effect.palette.take() {
             let palette = self
                 .effect_palette
@@ -319,18 +349,26 @@ impl crate::GameWorld {
                 }
             }
         }
-        effect.draw_order = self.effect_draw_order(|_| effect.born)?;
+        effect.draw_order = slots.take(effect.alive(effect.born))?;
         let handle = self.allocate_effect()?;
         self.billboards.insert(handle, effect);
         Ok(handle)
     }
-    pub fn emit_refraction(&mut self, mut effect: RefractionPulse) -> Result<i32, String> {
-        effect.draw_order = self.effect_draw_order(|_| effect.born)?;
+    pub fn emit_refraction(&mut self, effect: RefractionPulse) -> Result<i32, String> {
+        let mut slots = self.effect_slots(|_| effect.born);
+        self.emit_refraction_in(effect, &mut slots)
+    }
+    pub(crate) fn emit_refraction_in(
+        &mut self,
+        mut effect: RefractionPulse,
+        slots: &mut DrawSlots,
+    ) -> Result<i32, String> {
+        effect.draw_order = slots.take(effect.alive(effect.born))?;
         let handle = self.allocate_effect()?;
         self.refractions.insert(handle, effect);
         Ok(handle)
     }
-    fn effect_draw_order(&self, tick: impl Fn(usize) -> u32) -> Result<usize, String> {
+    pub(crate) fn effect_slots(&self, tick: impl Fn(usize) -> u32) -> DrawSlots {
         let mut occupied = [false; BILLBOARD_LIMIT];
         // Deferred births may reuse particles that finish drawing this update.
         for order in self
@@ -347,10 +385,10 @@ impl crate::GameWorld {
         {
             occupied[order] = true;
         }
-        occupied
-            .iter()
-            .position(|used| !used)
-            .ok_or_else(|| "billboard effect limit exceeded".into())
+        DrawSlots {
+            occupied,
+            cursor: 0,
+        }
     }
     pub(crate) fn allocate_effect(&mut self) -> Result<i32, String> {
         self.next_particle = self
@@ -440,8 +478,9 @@ mod flutter_tests {
             ..Default::default()
         };
         let mut ordered = crate::GameWorld::default();
-        ordered.emit_billboard(flutter.clone()).unwrap();
-        ordered.emit_billboard(flutter.clone()).unwrap();
+        for _ in 0..3 {
+            ordered.emit_billboard(flutter.clone()).unwrap();
+        }
         let mut reused = crate::GameWorld::default();
         let hole = reused
             .emit_billboard(BillboardEffect {
@@ -451,7 +490,12 @@ mod flutter_tests {
             .unwrap();
         reused.emit_billboard(flutter.clone()).unwrap();
         reused.billboards.remove(&hole);
-        reused.emit_billboard(flutter).unwrap();
+        // A single burst fills slot 0, skips the live particle and takes slot 2.
+        let mut slots = reused.effect_slots(|_| reused.tick);
+        reused
+            .emit_billboard_in(flutter.clone(), &mut slots)
+            .unwrap();
+        reused.emit_billboard_in(flutter, &mut slots).unwrap();
         for tick in 1..=20 {
             for world in [&mut ordered, &mut reused] {
                 world.tick = tick;
@@ -1028,13 +1072,13 @@ impl crate::GameWorld {
                 trails.push((trail, effect.draw_order));
             }
         }
-        for (mut trail, head) in trails {
+        for (trail, head) in trails {
             // Reuse finished slots as drawing advances. A slot already drawn
             // this frame presents its new afterimage on the next frame.
-            let order = self.effect_draw_order(|order| self.tick + u32::from(order < head))?;
-            trail.born += u32::from(order <= head);
-            let handle = self.emit_billboard(trail)?;
-            self.billboards.get_mut(&handle).unwrap().draw_order = order;
+            let mut slots = self.effect_slots(|order| self.tick + u32::from(order < head));
+            let handle = self.emit_billboard_in(trail, &mut slots)?;
+            let trail = self.billboards.get_mut(&handle).unwrap();
+            trail.born += u32::from(trail.draw_order <= head);
         }
         Ok(())
     }
