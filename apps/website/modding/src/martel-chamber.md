@@ -2,11 +2,11 @@
 
 What would happen if the teleporter took Colette to the wrong room?
 We'll put a new room between two existing ones, lay out a path above
-a spring and build a puzzle with five bands of light. We'll use the same
+a spring and build a puzzle with four bands of light. We'll use the same
 field for a treasure chest, two roaming enemies, an optional inscription
 and a glass block that turns into a Golem.
 
-![Five bands of light surround the west pillar. An engraved block stands beyond the pillars.](images/glass-choir.png)
+![Four bands of light surround the west pillar. An engraved block stands beyond the pillars.](images/glass-choir.png)
 
 ## Play the finished room
 
@@ -501,7 +501,7 @@ and `unite` alongside the code in `operate`.
 
 ![A close view of the ancient inscription explains how to select a band.](images/choir-inscription.png)
 
-The five bands are moving trails of light. Watch a single color for
+The four bands are moving trails of light. Watch a single color for
 a few seconds. Two bright points sweep around opposite sides of its
 pillar. Old particles fade behind them. Call a band and the light
 streams out of the pillar, then curls around the party leader while
@@ -526,28 +526,28 @@ task. Look at how little state you need to store.
 | `0x0804` | Selected band, or −1 for none |
 | `0x0810` and `0x0814` | Count and narrowest band on that pillar |
 | `0x0820` | Whether the puzzle is complete |
-| `0x0840` | Five pillar numbers, one per band, widest first |
+| `0x0840` | Four pillar numbers, one per band, widest first |
 
-Start at the west pillar and press **Operate**. Scanning the five
-owners finds band 4 last. It's the narrowest. Over 18 ticks, `0x0918`
+Start at the west pillar and press **Operate**. Scanning the four
+owners finds band 3 last. It's the narrowest. Over 18 ticks, `0x0918`
 goes from 0 to 18. The current's center moves from the pillar to the
 leader. Even while the leader moves, the band still belongs to the
 west pillar.
 
 Choose the west pillar again to cancel. Choose an empty pillar to
 send the light there. Both actions let `0x0918` fall to zero, drawing
-the light back into its assigned pillar. Try to follow band 4 with
-band 3. The destination already holds a narrower band. The comparison
-`4 <= 3` fails, so the player keeps the selected light and can try
+the light back into its assigned pillar. Try to follow band 3 with
+band 2. The destination already holds a narrower band. The comparison
+`3 <= 2` fails, so the player keeps the selected light and can try
 another destination.
 
-The minimum is 31 transfers. The final one calls `condense`, removes
-the three Operate prompts and draws all five trails into a single
+The minimum is 15 transfers. The final one calls `condense`, removes
+the three Operate prompts and draws all four trails into a single
 Glass Orb above the golden pillar. This is where the original temple
 puzzle cue plays. Leave during an unfinished puzzle and the transfers
 reset. Once the orb forms, the solved state survives a reload.
 
-![Five streams meet above the golden pillar and form the Glass Orb.](images/choir-orb.png)
+![Four streams meet above the golden pillar and form the Glass Orb.](images/choir-orb.png)
 
 ### Animate a current
 

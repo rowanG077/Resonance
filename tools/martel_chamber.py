@@ -1062,8 +1062,9 @@ def socket(core, x, y, z, gilded):
         (538, 563, 30, 0),
     ]:
         core.band(x, y, z + lo, z + hi, r, s, (dark, rim), 12)
-    for i in range(5):
-        h = z + 88 + 103 * i
+    # Match the four currents in puzzles/towers.sym.
+    for i in range(4):
+        h = z + 88 + 137 * i
         core.band(x, y, h - 5, h + 5, 29, 29, rim, 12)
     if gilded:
         for i in range(8):

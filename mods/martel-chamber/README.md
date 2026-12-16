@@ -21,7 +21,7 @@ teleporter in the hall. Start before Colette receives the oracle to
 see both story scenes. Bring supplies and keep a save outside the
 room. Step on the center of each floor seal. The first lights one
 eye at the gate. The second lowers the entire grille. After
-solving the puzzle, pick up the Glass Orb where it lands and examine
+moving all four bands of light, pick up the Glass Orb where it lands and examine
 the engraved block. Both teleporters come back to life when you defeat the
 guardian. On later visits the room remains part of the route in both
 directions. Disabling the mod while saved here returns you to the world
