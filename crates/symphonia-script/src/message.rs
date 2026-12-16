@@ -1,6 +1,4 @@
-//! Scenario auxiliary messages, adapted from the author's message-table tooling.
-//! Source text and expressions are decoded once for cooking.
-mod document;
+//! Static dialogue and inline expressions from the scenario auxiliary section.
 mod expression;
 use encoding_rs::SHIFT_JIS;
 pub use expression::Expression;

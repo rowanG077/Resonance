@@ -88,8 +88,8 @@ characters/my-mod/hero/learning.jsonc
 battle/artes/ghost-wolf/{arte.jsonc,action.jsonc,ghost-wolf.glb}
 battle/effects/ghost-wolf/impact/effect.jsonc
 battle/arenas/my-mod/courtyard/arena.jsonc
-fields/my-mod/garden/{field.jsonc,actors.jsonc,messages.jsonc,scenario.sym}
-skits/portraits/{skit.jsonc,messages.jsonc,scenario.sym}
+fields/my-mod/garden/{field.jsonc,actors.jsonc,scenario.sym}
+skits/portraits/{skit.jsonc,scenario.sym}
 portraits/presea/neutral/{portrait.jsonc,states/resting.ktx2}
 audio/sounds/my-mod/impact/sound.jsonc
 bindings/{items,characters,fields,artes,portraits}.jsonc
@@ -133,7 +133,7 @@ pub fn patch(original: Item) -> Item {
 ```
 
 The interface is `patch(original: T) -> T`, including supporting documents such
-as messages and action timelines. Values, including nested collections, have
+as action timelines. Values, including nested collections, have
 copy semantics. Changing a copy must not mutate `original` or earlier layers.
 
 For each enabled mod, in the user's explicit order:
