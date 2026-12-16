@@ -87,6 +87,7 @@ pub struct Files {
     pub(crate) captured: Captured,
     diagnostics: Diagnostics,
     library: Option<crate::library::Library>,
+    #[cfg(any(test, feature = "test-support"))]
     // Keep the original selection for each outstanding explicit metadata edit.
     edited_metadata: BTreeMap<String, Option<Arc<[u8]>>>,
 }
@@ -96,7 +97,18 @@ impl Default for Files {
         Self::new(Diagnostics::new(true))
     }
 }
+
 impl Files {
+    pub fn new(diagnostics: Diagnostics) -> Self {
+        Self {
+            captured: Captured::default(),
+            diagnostics,
+            library: None,
+            #[cfg(any(test, feature = "test-support"))]
+            edited_metadata: BTreeMap::new(),
+        }
+    }
+
     pub fn catalogue<T: crate::resources::Resource>(
         &self,
     ) -> Result<&crate::resources::Catalogue<T>> {
@@ -146,21 +158,14 @@ impl Files {
             .context("prepared content namespace is unavailable")
     }
 
-    pub fn new(diagnostics: Diagnostics) -> Self {
-        Self {
-            captured: Captured::default(),
-            diagnostics,
-            library: None,
-            edited_metadata: BTreeMap::new(),
-        }
-    }
-
     /// The effective named namespace for a later, explicit preparation boundary
     /// such as a paused model viewer. Captured bytes themselves remain immutable.
     pub fn library(&self) -> Option<&crate::library::Library> {
-        self.library
-            .as_ref()
-            .filter(|_| self.edited_metadata.is_empty())
+        #[cfg(any(test, feature = "test-support"))]
+        if !self.edited_metadata.is_empty() {
+            return None;
+        }
+        self.library.as_ref()
     }
 
     pub(crate) fn startup_bytes(&self) -> Result<Arc<Bytes>> {
@@ -181,6 +186,7 @@ impl Files {
             captured: snapshot.captured,
             diagnostics,
             library: Some(snapshot.library),
+            #[cfg(any(test, feature = "test-support"))]
             edited_metadata: BTreeMap::new(),
         })
     }
@@ -198,6 +204,7 @@ impl Files {
             captured: snapshot.captured.clone(),
             diagnostics,
             library: Some(snapshot.library.clone()),
+            #[cfg(any(test, feature = "test-support"))]
             edited_metadata: BTreeMap::new(),
         })
     }
@@ -256,49 +263,6 @@ impl Files {
             .get(path)
             .cloned()
             .with_context(|| format!("unprepared cooked resource {path}"))
-    }
-    fn edit_metadata(&mut self, path: &str, replacement: Option<&Arc<[u8]>>) {
-        let Some(library) = &self.library else { return };
-        if !path.ends_with(".jsonc") {
-            return;
-        }
-        let original = match self.edited_metadata.get(path) {
-            Some(bytes) => bytes.as_ref(),
-            None => self.captured.get(path),
-        };
-        let unchanged = match (original, replacement) {
-            (Some(a), Some(b)) => crate::same_bytes(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if unchanged || replacement.is_some_and(|bytes| library.admitted_metadata(path, bytes)) {
-            self.edited_metadata.remove(path);
-        } else if !self.edited_metadata.contains_key(path) {
-            let original = original.cloned();
-            self.edited_metadata.insert(path.into(), original);
-        }
-    }
-    pub fn insert(&mut self, path: String, bytes: Arc<[u8]>) {
-        self.edit_metadata(&path, Some(&bytes));
-        Arc::make_mut(&mut self.captured.bytes).insert(path, bytes);
-    }
-    pub fn remove(&mut self, path: &str) {
-        self.edit_metadata(path, None);
-        // Explicit editing APIs materialize the inherited view locally. Runtime
-        // preparations keep startup bytes shared and immutable.
-        let bytes = Arc::make_mut(&mut self.captured.bytes);
-        if let Some(common) = self.captured.common.take() {
-            for (path, value) in common.iter().filter(|(path, _)| !path.ends_with(".sym")) {
-                bytes.entry(path.clone()).or_insert_with(|| value.clone());
-            }
-        }
-        bytes.remove(path);
-    }
-    pub fn clear(&mut self) {
-        self.library = None;
-        self.edited_metadata.clear();
-        self.captured.bytes = Default::default();
-        self.captured.common = None;
     }
     pub fn iter(&self) -> impl Iterator<Item = (&String, &Arc<[u8]>)> {
         let mut own = self.captured.bytes.iter().peekable();
@@ -360,6 +324,55 @@ impl Files {
     }
     pub fn overrides(&self) -> &[Override] {
         self.captured.overrides.rows()
+    }
+}
+
+// Only fixtures may edit individual bytes after preparation. In the game,
+// changes must pass through the library before capturing a new selection.
+#[cfg(any(test, feature = "test-support"))]
+impl Files {
+    fn edit_metadata(&mut self, path: &str, replacement: Option<&Arc<[u8]>>) {
+        let Some(library) = &self.library else { return };
+        if !path.ends_with(".jsonc") {
+            return;
+        }
+        let original = match self.edited_metadata.get(path) {
+            Some(bytes) => bytes.as_ref(),
+            None => self.captured.get(path),
+        };
+        let unchanged = match (original, replacement) {
+            (Some(a), Some(b)) => crate::same_bytes(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged || replacement.is_some_and(|bytes| library.admitted_metadata(path, bytes)) {
+            self.edited_metadata.remove(path);
+        } else if !self.edited_metadata.contains_key(path) {
+            let original = original.cloned();
+            self.edited_metadata.insert(path.into(), original);
+        }
+    }
+    pub fn insert(&mut self, path: String, bytes: Arc<[u8]>) {
+        self.edit_metadata(&path, Some(&bytes));
+        Arc::make_mut(&mut self.captured.bytes).insert(path, bytes);
+    }
+    pub fn remove(&mut self, path: &str) {
+        self.edit_metadata(path, None);
+        // Explicit editing APIs materialize the inherited view locally. Runtime
+        // preparations keep startup bytes shared and immutable.
+        let bytes = Arc::make_mut(&mut self.captured.bytes);
+        if let Some(common) = self.captured.common.take() {
+            for (path, value) in common.iter().filter(|(path, _)| !path.ends_with(".sym")) {
+                bytes.entry(path.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        bytes.remove(path);
+    }
+    pub fn clear(&mut self) {
+        self.library = None;
+        self.edited_metadata.clear();
+        self.captured.bytes = Default::default();
+        self.captured.common = None;
     }
 }
 
