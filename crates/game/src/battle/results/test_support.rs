@@ -103,9 +103,9 @@ pub(crate) fn native_battle(actors: Vec<resonance_battle::Actor>) -> Result<Batt
 use crate::menu_fixture as native_source;
 
 pub(crate) fn native_library() -> &'static resonance_content::library::Library {
-    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, resonance_content::library::Library)> =
+    static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
         std::sync::OnceLock::new();
-    &SOURCE.get_or_init(|| native_source::library_with(|root| {
+    SOURCE.get_or_init(|| native_source::library_with(|root| {
         crate::battle::party::projection_tests::extend_ex_source(root)?;
         use native_source::{arte, character, item, write};
         use serde_json::json;
@@ -124,7 +124,7 @@ pub(crate) fn native_library() -> &'static resonance_content::library::Library {
             row["initial"]["techniques"]=json!([]);
             row["growth"]=json!({"hp":[1,2],"tp":[1,2],"strength":[0.1,0.2],"defense":[0.1,0.2],"intelligence":[0.1,0.2],"evasion":[0.1,0.2],"accuracy":[0.1,0.2]});
             write(root,&path,&row)?;
-            write(root,&format!("{}/learning.jsonc",character(id)),&json!({"first":{"arte":arte(2),"order":0},"second":{"arte":arte(1),"order":1}}))?;
+            write(root,&format!("{}/learning.jsonc",character(id)),&json!({(arte(2).to_string()):0,(arte(1).to_string()):1}))?;
         }
         use resonance_content::menu_data::ex_effect as ex;
         use crate::battle::party::projection_tests::{effect,skill};
@@ -182,8 +182,11 @@ pub(crate) fn native_library() -> &'static resonance_content::library::Library {
         }
         write(root,"bindings/items.jsonc",&(1..=50).chain([238,239,288,330,366,375,444]).map(|id|(id.to_string(),item(id))).collect::<BTreeMap<_,_>>())?;
         for id in [1,2,223,224] {
-            let mut rules: resonance_content::arte::Definition=Default::default();
-            rules.required_level=if id<=2 {2} else {1}; rules.learn_on_level_up=id==1;
+            let rules = resonance_content::arte::Definition {
+                required_level: if id <= 2 { 2 } else { 1 },
+                learn_on_level_up: id == 1,
+                ..Default::default()
+            };
             write(root,&arte(id).entry_path(),&json!({"action":"battle/artes/test","rules":rules,"text":{"name":format!("Technique {id}"),"description":""}}))?;
         }
         write(root,"bindings/artes.jsonc",&(1..=12).chain([223,224]).map(|id|(id.to_string(),arte(id))).collect::<BTreeMap<_,_>>())?;
@@ -205,7 +208,7 @@ pub(crate) fn native_library() -> &'static resonance_content::library::Library {
         }))?;
         write(root,"bindings/monsters.jsonc",&json!({"0":"monsters/test-0"}))?;
         Ok(())
-    }).unwrap()).1
+    }).unwrap().1)
 }
 
 pub(crate) fn native_session() -> &'static SessionData {
@@ -284,12 +287,14 @@ pub(crate) fn native_fixture(
                 gald: 0,
                 drops: [None, None],
                 drop_chances: [0; 2],
+                bonus_drops: Default::default(),
             },
         }],
         level_difference: 0,
         actors: roster,
         formation: native_key::<resonance_content::battle_rules::Formation>(&session, 1)?,
         formation_count: 1,
+        formation_drops: Vec::new(),
         hunting_symbol: None,
         lineups: None,
         fixed_result_view: false,

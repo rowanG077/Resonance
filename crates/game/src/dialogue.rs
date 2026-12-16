@@ -634,10 +634,8 @@ mod tests {
         }
     }
     fn player(text: &str, flags: u16) -> (DialoguePlayer, resonance_events::EventRuntime) {
-        static SOURCE: std::sync::OnceLock<(
-            tempfile::TempDir,
-            resonance_content::library::Library,
-        )> = std::sync::OnceLock::new();
+        static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
+            std::sync::OnceLock::new();
         let library = SOURCE
             .get_or_init(|| {
                 source::library_with(|root| {
@@ -653,8 +651,8 @@ mod tests {
                     )
                 })
                 .unwrap()
+                .1
             })
-            .1
             .clone();
         let bytes = [4u16, 0, 0, 0, 1, 0x3000, 0x4000, 0x2054, 0x20ff]
             .into_iter()

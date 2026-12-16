@@ -49,11 +49,10 @@ pub(crate) fn definitions() -> Landmarks {
 }
 
 pub(crate) fn library() -> resonance_content::library::Library {
-    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, resonance_content::library::Library)> =
+    static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
         std::sync::OnceLock::new();
     SOURCE
-        .get_or_init(|| library_with(|_| Ok(())).unwrap())
-        .1
+        .get_or_init(|| library_with(|_| Ok(())).unwrap().1)
         .clone()
 }
 pub(crate) fn library_with(
@@ -455,6 +454,11 @@ fn wrapped_contact_preserves_source_priority_octants_and_mount_exclusions() -> R
 #[test]
 fn discoveries_party_requirements_and_guidepost_unlocks_change_contacts() -> Result<()> {
     let mut data = definitions();
+    let mut pickup = data.worlds[0][62].clone();
+    pickup.key = location(999);
+    pickup.interaction = Interaction::Active;
+    pickup.reward_item = Some(item(2));
+    data.worlds[0].push(pickup);
     data.worlds[0][44].interaction = Interaction::Active;
     data.worlds[0][44].guidepost = Some(Guidepost {
         name: "Region".into(),
@@ -464,24 +468,23 @@ fn discoveries_party_requirements_and_guidepost_unlocks_change_contacts() -> Res
     let mut locations = Locations::new(Arc::new(data), crate::overworld::scripts::fixture())?;
     let mut p = progress();
     locations.refresh(&p.view())?;
-    assert_eq!(
-        locations.appearance(&location(63)).unwrap().interaction,
-        Interaction::Active
-    );
+    let check = |locations: &Locations, expected| {
+        for id in [63, 999] {
+            assert_eq!(
+                locations.appearance(&location(id)).unwrap().interaction,
+                expected
+            );
+        }
+    };
+    check(&locations, Interaction::Active);
     p.formation = vec![character(1)];
     locations.refresh(&p.view())?;
-    assert_eq!(
-        locations.appearance(&location(63)).unwrap().interaction,
-        Interaction::Disabled
-    );
+    check(&locations, Interaction::Disabled);
     p.formation = vec![character(1), character(3)];
-    p.visited = [location(63)].into();
+    p.visited = [location(63), location(999)].into();
     p.event_flags = [901].into();
     locations.refresh(&p.view())?;
-    assert_eq!(
-        locations.appearance(&location(63)).unwrap().interaction,
-        Interaction::Disabled
-    );
+    check(&locations, Interaction::Disabled);
     assert_eq!(
         locations.appearance(&location(45)).unwrap().interaction,
         Interaction::Blocked

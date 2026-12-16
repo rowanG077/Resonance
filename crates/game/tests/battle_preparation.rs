@@ -4,6 +4,8 @@ use resonance_content::{menu_data::MenuData, prepared::Files, session::SessionDa
 use resonance_game::battle::{self, ActionDefinition, ActionResources, EffectResource};
 use std::sync::Arc;
 mod common;
+#[path = "common/menu_fixture.rs"]
+mod menu_fixture;
 
 #[path = "battle_preparation/companion_normals.rs"]
 mod companion_normals;
@@ -404,18 +406,18 @@ fn files() -> Files {
         templates: Vec::new(),
         template_names: Vec::new(),
     };
-    let (_root, library) = recoil::native_source::library_with(|root| {
-        recoil::native_source::write(
+    let (_root, library) = menu_fixture::library_with(|root| {
+        menu_fixture::write(
             root,
             resonance_content::battle_recoil::PATH,
             &recoil::source(),
         )?;
-        recoil::native_source::write(
+        menu_fixture::write(
             root,
             resonance_content::battle_effect::document::COMMON,
             &effects,
         )?;
-        recoil::native_source::write(
+        menu_fixture::write(
             root,
             resonance_content::battle_projectile::PATH,
             &serde_json::json!({

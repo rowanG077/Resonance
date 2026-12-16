@@ -5,31 +5,31 @@ use std::collections::BTreeMap;
 
 #[test]
 fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Result<()> {
-    let (_root, library) = recoil::native_source::library_with(|root| {
+    let (_root, library) = crate::menu_fixture::library_with(|root| {
         let rules = arte::Definition::default();
-        recoil::native_source::write(
+        crate::menu_fixture::write(
             root,
-            &recoil::native_source::arte(34).entry_path(),
+            &crate::menu_fixture::arte(34).entry_path(),
             &serde_json::json!({"action":"battle/artes/test", "rules":rules}),
         )?;
-        recoil::native_source::write(
+        crate::menu_fixture::write(
             root,
             "bindings/artes.jsonc",
             &(1..=12)
                 .chain([34])
-                .map(|id| (id.to_string(), recoil::native_source::arte(id)))
+                .map(|id| (id.to_string(), crate::menu_fixture::arte(id)))
                 .collect::<BTreeMap<_, _>>(),
         )
     })?;
-    let files = recoil::native_source::files(&library)?;
-    let character = recoil::native_source::character(1);
-    let technique = recoil::native_source::arte(1);
-    let guard_key = recoil::native_source::arte(34);
+    let files = crate::menu_fixture::files(&library)?;
+    let character = crate::menu_fixture::character(1);
+    let technique = crate::menu_fixture::arte(1);
+    let guard_key = crate::menu_fixture::arte(34);
     let id = technique_id(&files, 1)?;
     let guard_id = technique_id(&files, 34)?;
     let mut entries = BTreeMap::new();
     let original = files.catalogue::<arte::document::Entry>()?;
-    let allowed = vec![technique.clone(), recoil::native_source::arte(2), guard_key];
+    let allowed = vec![technique.clone(), crate::menu_fixture::arte(2), guard_key];
     for key in &allowed {
         let mut entry = original.get(key)?.clone();
         entry.rules = Default::default();
@@ -94,7 +94,7 @@ fn technique_metadata_shares_identity_and_validates_player_and_ai_ranges() -> Re
         battle::control::techniques(
             &files,
             &catalogue(&entries)?,
-            &recoil::native_source::character(2),
+            &crate::menu_fixture::character(2),
             Some(Character::Colette),
             &actions
         )

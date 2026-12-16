@@ -11,7 +11,7 @@ pub mod field;
 pub mod game_over;
 pub mod menu;
 #[cfg(test)]
-#[path = "../tests/common/menu_fixture.rs"]
+#[path = "../tests/common/menu_party.rs"]
 mod menu_fixture;
 pub mod overworld;
 pub mod replay;

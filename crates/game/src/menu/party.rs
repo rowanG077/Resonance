@@ -99,28 +99,12 @@ mod tests {
     use crate::field::FieldInput;
     use resonance_events::input::Button;
 
-    fn character(id: usize) -> resonance_content::characters::Key {
-        resonance_content::characters::Key::new(format!("characters/test-{id}")).unwrap()
-    }
+    use crate::menu_fixture::character;
 
-    fn menu(page: Page, length: usize) -> anyhow::Result<Menu> {
-        let checkpoint = serde_json::from_value(serde_json::json!({
-            "field": "fields/test", "position": [0, 0, 0], "heading": 0, "played_ticks": 0,
-            "progress": {
-                "script_globals": [], "legacy_assets": [], "event_flags": [], "random_state": 0, "tick": 0,
-                "gameplay_random": resonance_events::GameplayRandom::default(),
-                "event_records": {},
-                "party": {
-                    "battles": resonance_events::party::BattleStatistics::default(),
-                    "members": [], "formation": (1..=length).map(character).collect::<Vec<_>>(),
-                    "cooking": {"known": [], "recipe": null, "chef": character(1), "full": false},
-                    "items": {}, "found_items": [], "recent_items": [],
-                    "gald": 0, "spent_gald": 0,
-                    "settings": resonance_events::party::Settings::default()
-                }
-            }
-        }))?;
-        Ok(Menu::new(page, Some(Checkpoint::Field(checkpoint)), false))
+    fn menu(page: Page, length: usize) -> Menu {
+        let mut checkpoint = crate::field::FieldCheckpoint::fixture();
+        checkpoint.progress.party.formation.truncate(length);
+        Menu::new(page, Some(Checkpoint::Field(checkpoint)), false)
     }
 
     fn page_input(down: bool, shoulder: bool) -> FieldInput {
@@ -147,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn party_page_inputs_preserve_visible_row_and_stop_at_both_edges() -> anyhow::Result<()> {
+    fn party_page_inputs_preserve_visible_row_and_stop_at_both_edges() {
         for shoulder in [false, true] {
             for page in [
                 Page::Main,
@@ -160,7 +144,7 @@ mod tests {
                 // A partial final page must shift by the number of remaining
                 // members, not four, and retain the cursor's visible row.
                 for length in [4, 5, 6, 8] {
-                    let mut menu = menu(page, length)?;
+                    let mut menu = menu(page, length);
                     menu.character = 2;
                     let shift = length - VISIBLE_PARTY;
                     let expected = (shift != 0).then_some(0x26);
@@ -176,13 +160,12 @@ mod tests {
                 }
             }
         }
-        Ok(())
     }
 
     #[test]
-    fn exchange_origin_survives_page_inputs_and_cancel() -> anyhow::Result<()> {
+    fn exchange_origin_survives_page_inputs_and_cancel() {
         for shoulder in [false, true] {
-            let mut menu = menu(Page::Party, 8)?;
+            let mut menu = menu(Page::Party, 8);
             menu.character = 2;
             let exchange = FieldInput {
                 pressed_buttons: [Button::Menu].into(),
@@ -220,6 +203,5 @@ mod tests {
                 [1, 2, 7, 4, 5, 6, 3, 8].map(character)
             );
         }
-        Ok(())
     }
 }

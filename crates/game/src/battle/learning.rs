@@ -97,11 +97,9 @@ mod tests {
     use source::{arte, character};
 
     fn files() -> Arc<resonance_content::prepared::Files> {
-        static SOURCE: std::sync::OnceLock<(
-            tempfile::TempDir,
-            resonance_content::library::Library,
-        )> = std::sync::OnceLock::new();
-        let (_, library) = SOURCE.get_or_init(|| source::library_with(|root| {
+        static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
+            std::sync::OnceLock::new();
+        let library = SOURCE.get_or_init(|| source::library_with(|root| {
             for id in 1..=3 {
                 let path = arte(id).entry_path();
                 let mut row: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
@@ -114,7 +112,7 @@ mod tests {
                 source::write(root, &path, &row)?;
             }
             Ok(())
-        }).unwrap());
+        }).unwrap().1);
         source::files(library).unwrap()
     }
     fn catalogue() -> Arc<Catalogue> {

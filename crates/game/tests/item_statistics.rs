@@ -1,5 +1,5 @@
 //! Start changes item information without editing the selected equipment or party.
-#[path = "common/menu_fixture.rs"]
+#[path = "common/menu_party.rs"]
 mod menu_fixture;
 use resonance_events::{SavedProgress, input::Button};
 use resonance_game::{

@@ -21,6 +21,9 @@ macro_rules! profile_span {
 mod diagnostics;
 pub use diagnostics::{crash_context, write_crash_context_to};
 #[cfg(test)]
+#[path = "../../game/tests/common/menu_party.rs"]
+mod menu_fixture;
+#[cfg(test)]
 mod test_support;
 #[global_allocator]
 static ALLOCATOR: resonance_simulation_memory::Allocator = resonance_simulation_memory::Allocator;
