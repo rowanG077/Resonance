@@ -1674,7 +1674,7 @@ impl Assets {
                 Arc::make_mut(model).tint[..3].copy_from_slice(&self.stage.actor_color[..3]);
             }
         }
-        feedback.contact_art = tints.as_ref().map(|tints| {
+        feedback.contact_art = tints.as_deref().map(|tints| {
             let (feedback, members) = battle::contact_feedback::prepare(tints, common_id);
             common_members.extend(members);
             feedback
@@ -1731,7 +1731,7 @@ impl Assets {
                 .collect(),
             projectiles: &self.projectiles,
             item_policies: item_policies.clone(),
-            tints: tints.as_ref(),
+            tints: tints.as_deref(),
             voices: &voices,
             common: EffectResource {
                 bank: self.common_effects.clone(),
@@ -2329,7 +2329,7 @@ impl Assets {
         }
         let (mut items, item_feedback) = battle::items::prepare(
             &voices,
-            tints.as_ref(),
+            tints.as_deref(),
             rows.iter().map(|row| {
                 (
                     row.source.clone(),
@@ -2391,7 +2391,7 @@ impl Assets {
                     &effect.members,
                     // Elemental attack, casting and seal feedback use resident banks.
                     // Other banks retain the palettes selected by their programs.
-                    tints.as_ref().filter(|_| {
+                    tints.as_deref().filter(|_| {
                         effect.resource == common_id || effect.resource == techniques_id
                     }),
                     self.files.diagnostics(),
