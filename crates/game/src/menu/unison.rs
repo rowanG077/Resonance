@@ -1,9 +1,11 @@
 //! One independent Unison arte per party member; no physical shortcut slots.
 pub use super::Input;
-use super::techniques::{Edit, EditResult};
+use super::techniques::{ArteRow, Edit, EditResult, selected_row};
 use super::{MenuAction, VISIBLE_PARTY};
 use anyhow::{Result, ensure};
-use resonance_content::{menu_data::MenuData, session::SessionData};
+use resonance_content::{
+    arte::document::Key as ArteKey, menu_data::MenuData, session::SessionData,
+};
 use resonance_events::party::{Party, TechniqueShortcut};
 use symphonia_constants::ServiceCue;
 use symphonia_constants::{GlobalId, StoryStage};
@@ -49,35 +51,41 @@ impl<'a> Page<'a> {
             .member_index(self.party.formation.get(self.state.character)?)
             .ok()
     }
-    pub fn techniques(self) -> Vec<u16> {
-        let Some(member) = self.member_index() else {
-            return Vec::new();
-        };
-        let member = &self.party.members[member];
+    fn rows(self, index: usize) -> impl Iterator<Item = ArteRow<'a>> {
+        let member = &self.party.members[index];
         self.session
             .characters
             .get(&member.character)
+            .filter(|_| self.data.unison_members.contains(&member.character))
             .into_iter()
-            .flat_map(|c| c.allowed_techniques.iter())
-            .filter(|id| {
-                member.techniques.contains(*id)
-                    && self.data.can_assign_unison(&member.character, id)
-            })
-            .filter_map(|key| self.data.arte_ui_handle(key).ok())
+            .flat_map(|c| &c.allowed_techniques)
+            .filter(|key| member.techniques.contains(*key))
+            .filter_map(move |key| ArteRow::get(self.data, key))
+            .filter(|row| row.tech.unison_usable)
+    }
+    pub fn arte_keys(self, member: usize) -> impl Iterator<Item = &'a ArteKey> {
+        self.rows(member).map(|row| row.key)
+    }
+    pub fn techniques(self) -> Vec<u16> {
+        self.member_index()
+            .into_iter()
+            .flat_map(|index| self.rows(index))
+            .map(|row| row.id)
             .collect()
     }
-    pub fn selection(self) -> Option<TechniqueShortcut> {
-        let character = self.member_index()?;
-        let technique = if self.state.focus == Focus::List {
-            self.data
-                .arte_ui_key(*self.techniques().get(self.state.row)?)?
-                .clone()
-        } else {
-            self.party.members[character].unison_arte.clone()?
+    fn selected(self) -> Option<(usize, &'a ArteKey)> {
+        let member = self.member_index()?;
+        let key = match self.state.focus {
+            Focus::List => self.rows(member).nth(self.state.row)?.key,
+            Focus::Loadout => self.party.members[member].unison_arte.as_ref()?,
         };
+        Some((member, key))
+    }
+    pub fn selection(self) -> Option<TechniqueShortcut> {
+        let (member, key) = self.selected()?;
         Some(TechniqueShortcut {
-            character: self.party.members[character].character.clone(),
-            technique,
+            character: self.party.members[member].character.clone(),
+            technique: key.clone(),
         })
     }
     pub fn character_name(self, member: usize) -> Option<&'a str> {
@@ -173,19 +181,16 @@ impl Unison {
                 }
                 MenuAction::Confirm => {
                     let page = self.page(party, session, data);
-                    let choices = page.techniques();
-                    if choices.is_empty() {
+                    let Some(row) = page.member_index().and_then(|member| {
+                        selected_row(
+                            page.rows(member),
+                            party.members[member].unison_arte.as_ref(),
+                        )
+                    }) else {
                         visit.cue = Some(ServiceCue::Error);
                         return Ok(visit);
-                    }
-                    self.row = page
-                        .selection()
-                        .and_then(|s| {
-                            choices
-                                .iter()
-                                .position(|&id| data.arte_ui_key(id) == Some(&s.technique))
-                        })
-                        .unwrap_or(0);
+                    };
+                    self.row = row;
                     self.first = self.row.saturating_sub(VISIBLE_TECHNIQUES - 1);
                     self.focus = Focus::List;
                     visit.cue = Some(ServiceCue::Navigate);
@@ -195,18 +200,15 @@ impl Unison {
             return Ok(visit);
         }
         if action == MenuAction::Confirm {
-            let Some(selected) = self.page(party, session, data).selection() else {
+            let Some((member, key)) = self.page(party, session, data).selected() else {
                 visit.cue = Some(ServiceCue::Error);
                 return Ok(visit);
             };
-            let member = party
-                .member_index(&selected.character)
-                .map_err(anyhow::Error::msg)?;
             visit.changed = edit(
                 party,
                 Edit::Unison {
                     member,
-                    technique: Some(selected.technique),
+                    technique: Some(key.clone()),
                 },
             )?
             .changed;
@@ -214,7 +216,10 @@ impl Unison {
             visit.cue = Some(ServiceCue::Confirm);
             return Ok(visit);
         }
-        let count = self.page(party, session, data).techniques().len();
+        let page = self.page(party, session, data);
+        let count = page
+            .member_index()
+            .map_or(0, |index| page.rows(index).count());
         if count == 0 {
             self.row = 0;
             self.first = 0;
