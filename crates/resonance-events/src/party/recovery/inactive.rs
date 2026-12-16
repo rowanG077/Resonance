@@ -2,7 +2,7 @@
 //! only references used by gameplay. History such as use counts, mastery, flags
 //! and discoveries can keep its keys even while their definitions are absent.
 use super::*;
-use resonance_content::input::ArteBinding;
+use resonance_content::{grade::Benefit, input::ArteBinding};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -11,6 +11,9 @@ use std::sync::Arc;
 pub(crate) struct Inactive {
     members: Vec<(usize, Member)>,
     formation: Vec<(usize, CharacterKey)>,
+    // Missing recruits need their starting definitions before a new run can reset them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pending_recruits: BTreeMap<CharacterKey, BTreeSet<Benefit>>,
     loadouts: BTreeMap<CharacterKey, Loadout>,
     items: BTreeMap<ItemKey, u8>,
     recipes: BTreeSet<RecipeKey>,
@@ -24,6 +27,7 @@ impl Inactive {
     pub(crate) fn is_empty(&self) -> bool {
         self.members.is_empty()
             && self.formation.is_empty()
+            && self.pending_recruits.is_empty()
             && self.loadouts.is_empty()
             && self.items.is_empty()
             && self.recipes.is_empty()
@@ -163,6 +167,12 @@ impl Party {
             if !data.characters.contains_key(&member.character) {
                 continue;
             }
+            if let Some(benefits) = inactive.pending_recruits.remove(&member.character) {
+                let mut fresh = Member::new(data, &member.character)?;
+                fresh.apply_starting_hp(&self.new_game_plus.benefits);
+                fresh.inherit(member, &benefits, data);
+                *member = fresh;
+            }
             // Recheck shortcuts against assignments made while the owner was absent.
             let saved = inactive
                 .loadouts
@@ -226,6 +236,46 @@ impl Party {
 }
 
 impl Inactive {
+    pub(in crate::party) fn carry_over(&self, selected: &BTreeSet<Benefit>) -> Self {
+        let mut next = Self::default();
+        if selected.contains(&Benefit::Recipes) {
+            next.recipes.clone_from(&self.recipes);
+        }
+        if selected.contains(&Benefit::Figurines) {
+            next.figurines.clone_from(&self.figurines);
+        }
+        for (index, member) in &self.members {
+            let mut benefits = selected.clone();
+            if let Some(previous) = self.pending_recruits.get(&member.character) {
+                benefits.retain(|benefit| previous.contains(benefit));
+            }
+            next.pending_recruits
+                .insert(member.character.clone(), benefits);
+            next.members.push((*index, member.clone()));
+        }
+        for (owner, saved) in &self.loadouts {
+            let mut carried = Loadout::default();
+            if selected.contains(&Benefit::Tech) {
+                carried.techniques.clone_from(&saved.techniques);
+            }
+            if selected.contains(&Benefit::Titles) {
+                carried.title.clone_from(&saved.title);
+                carried.titles.clone_from(&saved.titles);
+            }
+            if selected.contains(&Benefit::ExSkills) {
+                carried.ex_gems = saved.ex_gems;
+                carried.ex_skills.clone_from(&saved.ex_skills);
+                carried
+                    .compound_ex_skills
+                    .clone_from(&saved.compound_ex_skills);
+            }
+            if carried != Loadout::default() {
+                next.loadouts.insert(owner.clone(), carried);
+            }
+        }
+        next
+    }
+
     fn recover_loadouts(
         &mut self,
         members: &mut [Member],

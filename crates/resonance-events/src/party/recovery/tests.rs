@@ -417,6 +417,15 @@ fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow:
     let round_trip =
         |party, data: &SessionData| load(serde_json::to_value(SavedProgress::new(party))?, data);
     let mut party = round_trip(party, &base)?;
+    let mut cleared = party.clone();
+    base.initial.members.retain(|id| id != &key(1));
+    cleared.new_game_plus.purchases = Some([resonance_content::grade::Benefit::Tech].into());
+    cleared.start_new_game_plus(&base)?;
+    let carried = round_trip(cleared, &data)?;
+    assert!(carried.members[0].techniques.contains(&key(11)));
+    assert!(carried.members[0].technique_uses.is_empty());
+    assert_eq!(carried.formation, base.initial.formation);
+    assert!(carried.member(&key(1)).is_some());
     assert_eq!(party.formation, [key(0)]);
     assert_eq!(party.field_leader, Some(key(0)));
     assert_eq!(party.cooking.chef, key(0));
