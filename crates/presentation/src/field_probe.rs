@@ -46,7 +46,6 @@ impl FieldCapture {
                 saves: SaveOptions {
                     directory: Some(output.with_extension("slots")),
                     load: self.checkpoint.clone(),
-                    ..Default::default()
                 },
                 silent: true,
                 paranoid: true,

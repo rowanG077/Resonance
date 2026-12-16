@@ -181,7 +181,7 @@ impl Emitter {
                 velocity_per_tick: velocity,
                 size,
                 color,
-            } if tick.is_multiple_of(u32::from(interval)) => {
+            } if tick.is_multiple_of(interval) => {
                 let mut sprite = BillboardEffect::default();
                 sprite.born = tick;
                 sprite.lifetime = lifetime;

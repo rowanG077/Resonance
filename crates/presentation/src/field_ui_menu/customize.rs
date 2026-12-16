@@ -958,8 +958,10 @@ fn keymap_is_icon_only_bounded_and_keeps_its_window_and_single_cursor() -> Resul
             }
             for (quad, uv) in batch
                 .positions
-                .chunks_exact(4)
-                .zip(batch.uv.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(batch.uv.as_chunks::<4>().0)
             {
                 let x = quad[0][0] + 320.;
                 let y = (240. - quad[0][1]) * 448. / 480.;

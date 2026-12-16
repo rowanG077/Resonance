@@ -652,7 +652,7 @@ mod loading_tests {
 
     fn image_app(root: &std::path::Path) -> App {
         let mut app = App::new();
-        crate::texture::decoded_files(&mut app, &root);
+        crate::texture::decoded_files(&mut app, root);
         app.add_plugins((
             MinimalPlugins,
             bevy::asset::AssetPlugin {

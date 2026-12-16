@@ -46,10 +46,10 @@ impl Lease {
     pub fn reset(&self, surfaces: &mut Assets<TitleSurface>) {
         let pool = self.pool.lock().unwrap();
         let baseline = &pool.entries[&self.key][self.slot].baseline;
-        if surfaces.get(&self.handle) != Some(baseline) {
-            if let Some(mut surface) = surfaces.get_mut(&self.handle) {
-                *surface = baseline.clone();
-            }
+        if surfaces.get(&self.handle) != Some(baseline)
+            && let Some(mut surface) = surfaces.get_mut(&self.handle)
+        {
+            *surface = baseline.clone();
         }
     }
 }

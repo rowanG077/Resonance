@@ -650,8 +650,10 @@ mod tests {
         fn covered(batch: &Batch, image: &Pixels, point: Vec2) -> usize {
             batch
                 .positions
-                .chunks_exact(4)
-                .zip(batch.uv.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(batch.uv.as_chunks::<4>().0)
                 .filter(|(positions, uv)| {
                     let a = Vec2::new(positions[0][0], positions[0][1]);
                     let b = Vec2::new(positions[2][0], positions[2][1]);

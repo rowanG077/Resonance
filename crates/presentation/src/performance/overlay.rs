@@ -252,7 +252,7 @@ mod tests {
         }
         let rgba = pixels(&monitor, resonance_playback::Speed::Tenth);
         assert!(
-            rgba.chunks_exact(4).any(|p| p == [255, 99, 109, 255]),
+            rgba.as_chunks::<4>().0.contains(&[255, 99, 109, 255]),
             "graph should identify stalls"
         );
         if let Some(path) = std::env::var_os("RESONANCE_PERFORMANCE_PANEL_CAPTURE") {

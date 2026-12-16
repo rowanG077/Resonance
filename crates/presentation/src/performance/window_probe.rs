@@ -198,7 +198,6 @@ fn run(
                     .map(|(save, _)| save.to_path_buf())
                     .or_else(|| save.map(Path::to_path_buf)),
                 directory: Some(output.join("slots")),
-                ..Default::default()
             },
             assets: root.into(),
             capture_at: None,

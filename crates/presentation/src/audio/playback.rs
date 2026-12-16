@@ -637,7 +637,9 @@ mod tests {
         assert_eq!(samples.len(), 1600);
         assert!(
             samples
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .any(|frame| frame[0] > 0. && frame[1] < 0.)
         );
         assert!(samples[1400..].iter().all(|sample| *sample == 0.));
