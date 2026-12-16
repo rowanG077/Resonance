@@ -26,12 +26,12 @@ use symphonia_script::{
     },
 };
 use symphonia_script_compiler::SourceResolver;
-use symphonia_script_tools::PreparationCache;
 use symphonia_script_vm::{Host, Memory, NativeBindings, NativeResult, NativeValue, RunEvent, Vm};
 
 const LOCATION: Type = Type::Asset("game::world::Location");
 const MODEL: Type = Type::Asset("game::world::Model");
 const ITEM: Type = Type::Asset("game::items::Item");
+const MUSIC: Type = Type::Asset("game::audio::Music");
 
 const fn native(
     opcode: u8,
@@ -204,13 +204,7 @@ impl Host for RuleHost<'_> {
                     .locations()?
                     .definition(&key)
                     .ok_or("unknown world location")?;
-                let progress = h.progress()?;
-                value(
-                    landmark
-                        .required_character
-                        .as_ref()
-                        .is_none_or(|character| progress.formation.contains(character)),
-                )
+                value(h.progress()?.party_available(landmark))
             },
         )
         .register_typed_values(
@@ -370,11 +364,57 @@ impl Host for RuleHost<'_> {
                         .any(|(id, target)| (first..=last).contains(&id) && target == &key),
                 )
             },
+        )
+        .register_typed_values(
+            native(82, "game::native::world::music", &[I32], Some(MUSIC)),
+            |h, a, _| h.native_asset::<resonance_content::music::Definition>(&a[0]),
         );
 }
 
 pub fn native_declarations() -> Vec<NativeDeclaration> {
     RuleHost::AUTHORED_NATIVES.declarations().collect()
+}
+
+/// One world entry owns its original dispatcher, rules and authored contact handlers.
+pub struct Programs {
+    pub(super) scenario: Program,
+    pub(super) rules: Arc<Rules>,
+    pub(super) landmark_modules: BTreeMap<String, Arc<Program>>,
+}
+
+impl Programs {
+    pub fn prepare(
+        scenario: Program,
+        landmarks: &resonance_content::overworld::Landmarks,
+        sources: &impl SourceResolver,
+    ) -> Result<Self> {
+        use resonance_content::overworld::landmarks::LocationEvent;
+        let mut landmark_modules = BTreeMap::new();
+        for location in landmarks.worlds.iter().flatten() {
+            if let Some(LocationEvent::Task { function }) = &location.event {
+                let (module, _) = function
+                    .rsplit_once("::")
+                    .context("missing landmark task module")?;
+                if !landmark_modules.contains_key(module) {
+                    landmark_modules.insert(
+                        module.to_owned(),
+                        crate::authored::compile_field(module, sources)?,
+                    );
+                }
+            }
+        }
+        Ok(Self {
+            scenario,
+            rules: Rules::prepare(sources)?,
+            landmark_modules,
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Program> {
+        [&self.scenario, self.rules.program.as_ref()]
+            .into_iter()
+            .chain(self.landmark_modules.values().map(Arc::as_ref))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -410,14 +450,9 @@ pub struct Rules {
     entries: [u32; Rule::ALL.len()],
 }
 impl Rules {
-    pub fn prepare(
-        cache: &mut PreparationCache,
-        sources: &impl SourceResolver,
-    ) -> Result<Arc<Self>> {
-        let generation = cache.prepare(["world::rules"], sources, &native_declarations())?;
-        let module = generation
-            .module("world::rules")
-            .context("world rules missing")?;
+    pub fn prepare(sources: &impl SourceResolver) -> Result<Arc<Self>> {
+        let module =
+            symphonia_script_compiler::compile("world::rules", sources, &native_declarations())?;
         let authored = module
             .program
             .authored()
@@ -444,7 +479,7 @@ impl Rules {
             entries[rule as usize] = function.entry;
         }
         Ok(Arc::new(Self {
-            program: module.program.clone(),
+            program: Arc::new(module.program),
             entries,
         }))
     }
@@ -515,24 +550,26 @@ impl Rules {
         )?;
         Ok(value.as_scalar().map_err(anyhow::Error::msg)? != 0)
     }
-    pub(super) fn music(&self, mount: Mount, bank: i32, library: &Library) -> Result<u16> {
+    pub(super) fn music(
+        &self,
+        mount: Mount,
+        bank: i32,
+        resources: &resonance_events::ResourceLibrary,
+    ) -> Result<resonance_content::music::Key> {
         let [value] = self.run(
             Rule::Music,
             &[(mount as i32).into(), bank.into()],
-            &mut RuleHost::Pure(library),
+            &mut RuleHost::Pure(resources.namespace().map_err(anyhow::Error::msg)?),
         )?;
-        value
-            .as_scalar()
-            .map_err(anyhow::Error::msg)?
-            .try_into()
-            .context("world music rule returned an invalid track")
+        resources.key(&value).map_err(anyhow::Error::msg)
     }
     pub(super) fn refresh(
         &self,
         locations: &Locations,
         progress: &Progress<'_>,
     ) -> Result<BTreeMap<LocationKey, Appearance>> {
-        let mut appearances = Locations::default_appearances(&locations.definitions);
+        let mut appearances =
+            Locations::default_appearances(&locations.definitions, Some(progress));
         self.run::<0>(
             Rule::Refresh,
             &[],
@@ -570,7 +607,7 @@ pub(crate) fn fixture() -> Arc<Rules> {
     RULES
         .get_or_init(|| {
             let sources = resonance_script_content::modules();
-            Rules::prepare(&mut PreparationCache::default(), &sources).unwrap()
+            Rules::prepare(&sources).unwrap()
         })
         .clone()
 }

@@ -5,7 +5,7 @@ use resonance_content::{
     CameraKey,
     overworld::{Cinematic, CinematicAudio},
 };
-use resonance_events::{AudioCommand, SceneDestination};
+use resonance_events::{AudioCommand, EventRuntime, SceneDestination};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -237,7 +237,9 @@ impl super::Session {
             script_state: persistent.script_state.clone(),
             ..Default::default()
         };
-        staged.memory.copy_from(&persistent.memory, 0..0x2000)?;
+        staged
+            .memory
+            .copy_from(&persistent.memory, EventRuntime::PERSISTENT_MEMORY)?;
         let mut seen = std::collections::BTreeSet::new();
         let mut next = Some(key.clone());
         while let Some(key) = next {

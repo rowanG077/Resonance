@@ -29,6 +29,13 @@ pub struct Progress<'a> {
 }
 
 impl<'a> Progress<'a> {
+    pub(super) fn party_available(&self, location: &Located) -> bool {
+        location
+            .required_character
+            .as_ref()
+            .is_none_or(|character| self.formation.contains(character))
+    }
+
     pub(super) fn new(
         memory: &'a symphonia_script_vm::Memory,
         party: &'a resonance_events::party::Party,
@@ -87,7 +94,7 @@ impl Locations {
             .filter(|entry| entry.guidepost.is_some())
             .map(|entry| entry.key.clone())
             .collect();
-        let appearances = Self::default_appearances(&definitions);
+        let appearances = Self::default_appearances(&definitions, None);
         Ok(Self {
             definitions,
             guideposts,
@@ -96,16 +103,27 @@ impl Locations {
             story_rules,
         })
     }
-    pub(super) fn default_appearances(definitions: &Landmarks) -> BTreeMap<Key, Appearance> {
+    pub(super) fn default_appearances(
+        definitions: &Landmarks,
+        progress: Option<&Progress<'_>>,
+    ) -> BTreeMap<Key, Appearance> {
         definitions
             .worlds
             .iter()
             .flatten()
             .map(|l| {
+                // Keyed pickups share discovery defaults. The world script may override them.
+                let unavailable = l.reward_item.is_some()
+                    && progress
+                        .is_some_and(|p| p.visited.contains(&l.key) || !p.party_available(l));
                 (
                     l.key.clone(),
                     Appearance {
-                        interaction: l.interaction,
+                        interaction: if unavailable {
+                            Interaction::Disabled
+                        } else {
+                            l.interaction
+                        },
                         marker: l.marker.clone(),
                     },
                 )

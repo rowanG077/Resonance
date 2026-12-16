@@ -216,6 +216,13 @@ pub struct ShopVariant {
 }
 
 impl Landmark {
+    pub fn entry_override(&self, direction: i16) -> Option<&EntryOverride> {
+        self.entry_overrides.iter().find(|rule| {
+            rule.direction
+                .is_none_or(|expected| i16::from(expected) == direction)
+        })
+    }
+
     /// Position on the 384 × 288 world-map image, derived from travel coordinates.
     pub fn map_point(&self) -> [i16; 2] {
         self.position.map(|value| (value / 200.).trunc() as i16)
