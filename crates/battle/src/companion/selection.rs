@@ -442,7 +442,11 @@ impl Selection<'_, '_> {
             !low_tp || self.random.next_u16() % 100 < 25
         } else {
             let level = actor.equipment.stats.level;
-            level < 30 && self.random.next_u16() % u16::from(level / 2 + 1) == 0
+            level < 30
+                && self
+                    .random
+                    .next_u16()
+                    .is_multiple_of(u16::from(level / 2 + 1))
         };
         ordinary || throwing && (!low_tp || self.random.next_u16() % 100 < 50)
     }
@@ -526,6 +530,9 @@ fn condition_benefit_needed(
                     && !actor.conditions.effective().contains(condition)
             }
             (None, SpellBenefit::Buff(buff)) => actor.conditions.needs_buff(buff),
+            (None, SpellBenefit::Haste { percent, .. }) => {
+                percent > 0 && actor.haste.remaining() == 0
+            }
             _ => false,
         }
 }

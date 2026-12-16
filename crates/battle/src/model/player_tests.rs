@@ -235,7 +235,21 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
     let owner = ActorId(0);
     let prepared = prepare_actors(vec![actor(Side::Party)], 1);
     let mut model = Arc::new(crate::tests::model_definition(7, [(0, 100.)]));
-    let part = |slot, resource| {
+    let body = Arc::make_mut(&mut model);
+    body.weapon_fallbacks.insert(0, 0);
+    body.skeleton.bones[0].name = "at01_hand".into();
+    use resonance_content::battle_action::ContactAttachments::{BodyBone, Groups};
+    let mut anchors = model.contact_anchors(&Groups(vec![0, 1]))?;
+    anchors.extend(model.contact_anchors(&BodyBone(0))?);
+    let part = |slot, resource, offset| {
+        let mut skeleton = model.skeleton.clone();
+        skeleton.bones[0].name = "at0".into();
+        skeleton.bones[0].bind.translation[0] = offset;
+        if slot == 0 {
+            let mut tip = skeleton.bones[0].clone();
+            tip.bind.translation[0] += 10.;
+            skeleton.bones.push(tip);
+        }
         Arc::new(crate::WeaponDefinition {
             slot: Some(WeaponSlot(slot)),
             attachment: Some(0),
@@ -244,7 +258,7 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
             layers: vec![crate::WeaponLayerDefinition {
                 texture_animation: None,
                 resource,
-                skeleton: model.skeleton.clone(),
+                skeleton,
                 motions: BTreeMap::new(),
                 playback: crate::WeaponPlayback::Rigid,
                 secondary_motion: vec![],
@@ -252,27 +266,73 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
             links: vec![],
         })
     };
-    let weapon = part(0, ResourceId(10));
-    let shield = part(1, ResourceId(11));
-    let temporary = part(0, ResourceId(12));
-    Arc::make_mut(&mut model).weapons.push(weapon.clone());
+    let weapon = part(0, ResourceId(10), 30.);
+    let shield = part(1, ResourceId(11), 20.);
+    let temporary = part(0, ResourceId(12), 60.);
     let mut battle = prepared.finish()?;
     let mut models = crate::Models::new(
         battle.actors(),
         vec![Some(model.clone())],
         BTreeMap::from([
-            ((owner, 0), model.weapons.clone()),
-            ((owner, 1), model.weapons.clone()),
+            ((owner, 0), vec![weapon.clone()]),
+            ((owner, 1), vec![weapon]),
             ((owner, 2), vec![shield]),
         ]),
         resonance_content::diagnostics::Diagnostics::new(true),
     )?;
-    for (weapon, arm, expected) in [
-        (Some(0), Some(2), vec![0, 1]),
-        (Some(1), Some(2), vec![0, 1]),
-        (Some(1), None, vec![0]),
-        (Some(99), Some(2), vec![1]),
-        (Some(99), None, vec![]),
+    let swing = Arc::new(crate::MeleeDefinition {
+        volume: crate::MeleeVolume::Attached {
+            anchors,
+            shape: crate::HitShape::Sphere,
+            radius: 1.,
+            half_height: 0.,
+        },
+        hit: crate::tests::hit(),
+        trail: None,
+    });
+    let mut probe = crate::tests::prepared(vec![actor(Side::Party)], 20);
+    let attack = crate::tests::attack_mut(Arc::make_mut(&mut probe.resources.actions.entries[0]));
+    attack.events.push((
+        0,
+        crate::AttackEvent::Contact {
+            definition: swing,
+            duration: 20,
+        },
+    ));
+    let mut probe = probe.finish()?;
+    probe.start_admitted_action(
+        crate::ActionRequest {
+            actor: owner,
+            action: crate::ActionKey(0),
+            target: owner,
+        },
+        &mut Vec::new(),
+    )?;
+    let mut sampled = |models: &Models| -> Result<Vec<f32>> {
+        probe.set_models(models.clone());
+        probe.step(BattleInput::default())?;
+        let (_, sequence) = probe.sequences().next().unwrap();
+        let window = sequence.melee.as_ref().unwrap();
+        Ok(window
+            .origins
+            .iter()
+            .map(|origin| {
+                let crate::contact::Origin::FrozenBone(point, _) = origin else {
+                    panic!()
+                };
+                point[0]
+            })
+            .collect())
+    };
+    // Slot 0 starts at the fallback hand. Slot 1 has a real body marker.
+    // The final explicit body bone stays independent of either weapon.
+    assert_eq!(sampled(&models)?, [0., 0., 0.]);
+    for (weapon, arm, expected, positions) in [
+        (Some(0), Some(2), vec![0, 1], vec![30., 40., 0., 20., 0.]),
+        (Some(1), Some(2), vec![0, 1], vec![30., 40., 0., 20., 0.]),
+        (Some(1), None, vec![0], vec![30., 40., 0., 0.]),
+        (Some(99), Some(2), vec![1], vec![0., 0., 20., 0.]),
+        (Some(99), None, vec![], vec![0., 0., 0.]),
     ] {
         battle.replace_equipment_batch(vec![EquipmentReplacement {
             actor: owner,
@@ -282,6 +342,13 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
         }])?;
         let mut frame = battle.publish(Vec::new());
         models.advance(&mut frame, crate::BattleClock::Held, false)?;
+        if weapon == Some(99) {
+            models.models[0]
+                .as_mut()
+                .unwrap()
+                .weapon_visible(Some(WeaponSlot(0)), true)?;
+        }
+        assert_eq!(sampled(&models)?, positions);
         let slots: Vec<_> = frame.weapons.iter().map(|part| part.slot).collect();
         assert_eq!(
             slots,
@@ -330,11 +397,13 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
     models.begin_unison_weapons();
     frame.actors[0].hidden_normal_weapons.clear();
     models.override_unison_weapons(owner, std::slice::from_ref(&temporary))?;
+    assert_eq!(sampled(&models)?, [60., 70., 0., 20., 0.]);
     let shown = models.models[0].as_ref().unwrap().weapon_frames();
     assert_eq!(shown[0].resource, ResourceId(12));
     assert!(shown[0].visible);
     assert_eq!(shown[1], ordinary[1]);
     models.restore_unison_weapons(owner);
+    assert_eq!(sampled(&models)?, [30., 40., 0., 20., 0.]);
     assert_eq!(models.models[0].as_ref().unwrap().weapon_frames(), ordinary);
 
     models.override_unison_weapons(owner, &[temporary])?;
@@ -355,6 +424,7 @@ fn equipment_publication_composes_available_art_without_blocking_stats() -> anyh
         [ResourceId(12), ResourceId(11)]
     );
     models.end_unison_weapons();
+    assert_eq!(sampled(&models)?, [0., 0., 20., 0.]);
     assert_eq!(
         models.models[0].as_ref().unwrap().weapon_frames(),
         vec![ordinary[1].clone()]

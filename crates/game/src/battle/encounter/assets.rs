@@ -24,6 +24,7 @@ use std::{
 #[derive(Clone, Copy)]
 pub(super) enum EquipmentKind {
     Weapon,
+    NonvisualWeapon,
     Shield,
 }
 
