@@ -135,19 +135,19 @@ class ArteTraceTests(unittest.TestCase):
             self.assertTrue(all(abs(selected - positions[slot][0]) > 20 for slot in (5, 6)))
         self.assertEqual(positions[4], [100, 25, 0])
 
-    def fixture(self):
+    def fixture(self, projectile_count=1):
         owner, target = 0x81000000, 0x81002000
         setup = dict(owner=0, target=1, actors=[dict(actor=0, side=0), dict(actor=1, side=1)],
             source_actor_map=[dict(actor=0, source_slot=0), dict(actor=1, source_slot=4)],
             input={}, initial_battle=dict(combat_tick=0, presentation_tick=0,
                 actors=[dict(slot=0, address=owner), dict(slot=4, address=target)]))
-        # Retained captures used a head-only observer; preserve that schema here.
-        row = {name: 0 for name in bridge.locations(contact_slot=0).values() if not name.endswith("_prev")}
+        locations = bridge.locations(contact_slot=0, projectile_count=projectile_count, particle_count=1,
+                                     program_count=1, alternate_count=1)
+        row = dict.fromkeys(locations.values(), 0)
         row["battle_pool"] = 0x80900000
-        for label, sentinel in (("projectile", 0x75c40), ("program", 0x75ec8), ("particle", 0x763d8)):
-            row[f"{label}_0_address"] = row["battle_pool"] + sentinel
-        row["effect_alternate_head"] = row["battle_pool"] + 0x76660
-        row["alternate_0_address"] = row["battle_pool"] + 0x76660
+        for label, offset in bridge.OBJECT_SENTINELS.items():
+            sentinel = row["battle_pool"] + offset
+            row[f"{label}_0_address"] = row[f"{label}_0_prev"] = sentinel
         row.update(battle_presentation_tick_word=1, battle_combat_tick_word=1,
                    battle_actor_0_hp=100, battle_actor_4_hp=100, actor_0_native=35)
         row["battle_actor_0_action"] = (5 << 24) | (1 << 16)
@@ -449,10 +449,12 @@ class ArteTraceTests(unittest.TestCase):
                 bridge.contact_protection_shift(after, changed, contact, setup, 1)
 
     def test_overflow_and_menu_are_explicit_observation_failures(self):
-        setup, row, _ = self.fixture()
+        setup, row, _ = self.fixture(projectile_count=bridge.PROJECTILES)
         row["battle_menu_flags_word"] = 0x80000000
         for index in range(bridge.PROJECTILES):
             row[f"projectile_{index}_address"] = 0x81200000 + index * 0x300
+            if index:
+                row[f"projectile_{index}_prev"] = row[f"projectile_{index - 1}_address"]
             row[f"projectile_{index}_next"] = 0x81200000 + (index + 1) * 0x300
         result = self.trace(setup, [row])
         self.assertTrue(any("linked list exceeds" in value for value in result["incomplete_observations"]))
@@ -858,10 +860,10 @@ class ArteTraceTests(unittest.TestCase):
 
     def test_circular_sentinel_is_not_a_live_particle(self):
         _, row, _ = self.fixture()
-        self.assertEqual(bridge.tracked_list(row, "particle", bridge.PARTICLES), ([], True))
+        self.assertEqual(bridge.tracked_list(row, "particle", 1), ([], True))
         row["particle_0_address"] = 0x81200000
         row["particle_0_next"] = row["battle_pool"] + 0x763d8
-        self.assertEqual(bridge.tracked_list(row, "particle", bridge.PARTICLES), ([(0, 0x81200000)], True))
+        self.assertEqual(bridge.tracked_list(row, "particle", 1), ([(0, 0x81200000)], True))
         head = row["battle_pool"] + 0x763d8
         fixed = dict(battle_pool=row["battle_pool"], particle_head=100, particle_tail=200,
                      particle_0_prev=head, particle_0_next=200, particle_0_10=1 << 24,
@@ -960,7 +962,8 @@ class ArteTraceTests(unittest.TestCase):
                       self.trace(setup,[row])["incomplete_observations"])
 
     def test_current_contact_queue_accepts_equal_rolls_but_not_stale_contexts(self):
-        setup, row, target = self.fixture()
+        setup, row, target = self.fixture(projectile_count=2)
+        del row["projectile_1_address"]
         owner, context = 0x81000000, 0x81001184
         row.update(contact_queue_counts=1 << 16, actor_4_fresh_contact_word=1 << 24,
                    actor_0_contact_target=target, contact_queue_0_0_owner=owner,
@@ -992,7 +995,7 @@ class ArteTraceTests(unittest.TestCase):
             bridge.queued_contact(row, setup, 0, 1)
         row["projectile_0_14"] = 1 << 24
         second = node + 0x300
-        row.update(projectile_0_next=second, projectile_1_address=second, projectile_1_next=sentinel,
+        row.update(projectile_0_next=second, projectile_1_address=second, projectile_1_prev=node, projectile_1_next=sentinel,
                    projectile_1_14=1 << 24, projectile_1_28=owner,
                    projectile_1_16c=0x81080200, projectile_1_170=0x81080300,
                    projectile_1_19c=20, contact_queue_counts=2 << 16,
@@ -1048,6 +1051,7 @@ class ArteTraceTests(unittest.TestCase):
 
         # A new pair of identical-rule body contacts must not discard the
         # changed first slot beside an unchanged persistent projectile.
+        del row["projectile_1_address"]
         row.update(contact_queue_counts=1 << 16, projectile_0_next=sentinel,
                    actor_0_contact_0_rule=0, actor_0_contact_0_template=0,
                    actor_0_contact_0_nominal=0)
@@ -1115,7 +1119,7 @@ class ArteTraceTests(unittest.TestCase):
         for key, value in previous.items():
             if key.startswith("program_0_"):
                 row[key.replace("program_0_", "program_1_", 1)] = value
-        row.update(program_1_14=2 << 24, program_1_278=(3 << 16) | 2)
+        row.update(program_1_prev=fresh, program_1_14=2 << 24, program_1_278=(3 << 16) | 2)
         for index in (1, 2):
             row.update({f"contact_queue_0_{index}_owner": owner,
                         f"contact_queue_0_{index}_context": fresh + 0x28,
@@ -1141,6 +1145,7 @@ class ArteTraceTests(unittest.TestCase):
         for key, value in row.items():
             if key.startswith("program_0_"):
                 prior_live[key.replace("program_0_", "program_1_", 1)] = value
+        prior_live["program_1_prev"] = node
         prior_live["program_1_next"] = previous["program_0_next"]
         self.assertIsNone(bridge.queued_contact(row, setup, 0, 1, prior_live))
 
@@ -1150,7 +1155,7 @@ class ArteTraceTests(unittest.TestCase):
         for key, value in list(row.items()):
             if key.startswith("program_0_"):
                 row[key.replace("program_0_", "program_2_", 1)] = value
-        row.update(program_1_next=third, program_2_address=third,
+        row.update(program_1_next=third, program_2_address=third, program_2_prev=node,
                    program_2_next=previous["program_0_next"],
                    program_2_30=third_binding["template"],
                    contact_queue_0_2_context=third + 0x28)
@@ -1746,6 +1751,7 @@ class ArteTraceTests(unittest.TestCase):
                 simultaneous = dict(running)
                 for index in range(total):
                     simultaneous.update({f"particle_{index}_address":0x81200000+index*0x288,
+                        f"particle_{index}_prev":0x81200000+(index-1)*0x288 if index else live["battle_pool"]+0x763d8,
                         f"particle_{index}_next":0x81200000+(index+1)*0x288 if index+1<total else live["battle_pool"]+0x763d8,
                         f"particle_{index}_10":1<<24, f"particle_{index}_28":4<<24})
                 self.assertEqual(bridge.baseline_tail(simultaneous, bridge.observation_counts(simultaneous),

@@ -224,7 +224,7 @@ def main():
                 actor_locations[f"{0x802cc5b8 + offset:08x}"] = f"status_menu_{offset:02x}_word"
             for offset in range(0, 0x20, 4):
                 actor_locations[f"{0x80227ee0 + offset:08x}"] = f"rename_menu_{offset:02x}_word"
-            for offset in range(0, 0x50, 4):
+            for offset in range(0, 0x4c, 4):
                 actor_locations[f"{0x802cdfc0 + offset:08x}"] = f"customize_menu_{offset:02x}_word"
             for offset in [0, 0xc, 0x10, 0x14, 0x18, 0x1c, 0x24, 0x28, 0x30]:
                 actor_locations[f"{0x80230724 + offset:08X}"] = f"inventory_menu_{offset:02x}_word"

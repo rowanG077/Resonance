@@ -1,5 +1,5 @@
 {
-  "version": 2,
+  "version": 3,
   "description": "Saved choice-window styles on the naturally reached New Game setup prompt. Separate question, choice-panel and cursor regions use tolerance 8 / 1%. Source checkpoint copies change only saved window style. The retained source sequence establishes a three-frame delay from the cursor memory observation to the dumped image. Plain dump 196 corresponds to VI 193 / UI clock 4097; ornamental/gold dump 189 corresponds to VI 186 / clock 4090. Both observations have zero trail segments. Native held ticks 305/322 use the same modulo-24 phases. Plain dumps 172 and 196 repeat the cursor region byte-for-byte one full cycle apart. This isolates artwork, compositing, highlight and position; opening timing and trails across input history remain separate checks.",
   "capture": {
     "kind": "setup",
@@ -36,83 +36,6 @@
   ],
   "tolerance": 8,
   "max_changed_fraction": 0.01,
-  "preferences": {
-    "background": 5,
-    "battle_auto_zoom": true,
-    "battle_rank": 0,
-    "battle_voiceover": true,
-    "button_map": [
-      0,
-      1,
-      2,
-      3,
-      4,
-      5,
-      6
-    ],
-    "colors": {
-      "choice": [
-        136,
-        40,
-        40,
-        232
-      ],
-      "dialogue": [
-        0,
-        72,
-        144,
-        232
-      ],
-      "menu": [
-        48,
-        104,
-        120,
-        216
-      ],
-      "popup": [
-        24,
-        88,
-        80,
-        232
-      ],
-      "selection": [
-        112,
-        144,
-        24,
-        128
-      ],
-      "shade_bottom": [
-        32,
-        80,
-        88,
-        216
-      ],
-      "shade_top": [
-        24,
-        48,
-        48,
-        216
-      ]
-    },
-    "event_voiceover": true,
-    "message_speed": 3,
-    "movie_subtitles": true,
-    "rumble": true,
-    "screen_position": [
-      0,
-      0
-    ],
-    "skit_notifications": true,
-    "stereo": true,
-    "volumes": {
-      "battle_effects": 127,
-      "battle_voice": 127,
-      "effects": 127,
-      "music": 127,
-      "voice": 127
-    },
-    "window": 1
-  },
   "variants": [
     {
       "window": 0,

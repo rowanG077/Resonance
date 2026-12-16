@@ -957,7 +957,7 @@ fn verify_frame_observations(frame: &Frame, source: &Value) -> Result<()> {
             0x20,
         ),
         (frame.equipment_state, "equipment", 0x14),
-        (frame.customize_state, "customize", 0x4c),
+        (frame.customize_state, "customize", 0x48),
     ] {
         if enabled {
             require("ui_clock")?;
@@ -1417,8 +1417,9 @@ fn audio_settings(source: &Value) -> Result<Value> {
 }
 
 fn customize_state(native: &Value, source: &Value) -> Result<Value> {
-    let mut bytes = Vec::with_capacity(0x50);
-    for offset in (0..0x50).step_by(4) {
+    use resonance_content::input::{Keymap, StandardAction};
+    let mut bytes = Vec::with_capacity(0x4c);
+    for offset in (0..0x4c).step_by(4) {
         let key = format!("customize_menu_{offset:02x}_word");
         bytes.extend(u32::try_from(observed_word(source, &key)?)?.to_be_bytes());
     }
@@ -1429,6 +1430,19 @@ fn customize_state(native: &Value, source: &Value) -> Result<Value> {
         .context("unknown source Customize panel")?;
     let mut audio = audio_settings(source)?;
     audio["levels"][0] = json!(bytes[0x22]);
+    // The source assigns a combat action to each controller button. Compare
+    // the corresponding bindings in the player's physical keymap.
+    let defaults = Keymap::default();
+    let mut controls = [None; StandardAction::BATTLE.len()];
+    for (button, &action) in StandardAction::BATTLE.into_iter().zip(&bytes[0x28..0x2f]) {
+        let slot = controls
+            .get_mut(usize::from(action))
+            .context("invalid source control")?;
+        ensure!(
+            slot.replace(defaults.get(button)).is_none(),
+            "duplicate source control"
+        );
+    }
     let expected = json!({
         "row":bytes[0], "defaults":bytes[1] != 0, "focus":focus,
         "component":bytes[3], "color_group":bytes[4], "channel":bytes[5],
@@ -1443,7 +1457,7 @@ fn customize_state(native: &Value, source: &Value) -> Result<Value> {
             "battle_voiceover":enabled(128), "event_voiceover":enabled(64),
             "skit_notifications":enabled(32), "movie_subtitles":enabled(16),
             "battle_auto_zoom":enabled(8), "rumble":enabled(4), "stereo":enabled(2),
-            "button_map":bytes[0x28..0x2f], "screen_position":[signed(0x4c), signed(0x4e)],
+            "controls":controls,
             "volumes":{"music":bytes[0x22], "effects":bytes[0x23], "voice":bytes[0x24],
                 "battle_effects":bytes[0x25], "battle_voice":bytes[0x26]},
             "colors":{"menu":bytes[0x30..0x34], "dialogue":bytes[0x34..0x38],
@@ -1453,6 +1467,17 @@ fn customize_state(native: &Value, source: &Value) -> Result<Value> {
         }
     });
     let mut actual = native["menu"]["customize"].clone();
+    let keymap: Keymap = serde_json::from_value(actual["draft"]["keymap"].clone())?;
+    actual["draft"]["controls"] = json!(StandardAction::BATTLE.map(|action| keymap.get(action)));
+    // Host-only controls and graphics preferences have no source observation.
+    actual["draft"]
+        .as_object_mut()
+        .context("missing Customize draft")?
+        .retain(|key, _| expected["draft"].get(key).is_some());
+    actual
+        .as_object_mut()
+        .context("missing Customize state")?
+        .retain(|key, _| expected.get(key).is_some());
     for (key, steps) in [("scroll", 5), ("color_scroll", 20)] {
         let value = actual[key]
             .as_i64()
@@ -3068,7 +3093,7 @@ mod tests {
             test_source::write(root,"items/test-011/item.jsonc",&json!({"category":"article","text":{"name":"Item 11","description":""}}))?;
             test_source::write(root,"bindings/items.jsonc",&(1..=7).chain([11]).map(|id|(id.to_string(),test_source::item(id))).collect::<BTreeMap<_,_>>())?;
             test_source::write(root,"shops/test/shop.jsonc",&json!({"name":"Shop","stock":{
-                "one":{"item":test_source::item(1),"order":0},"three":{"item":test_source::item(3),"order":1},"eleven":{"item":test_source::item(11),"order":2}}}))?;
+                (test_source::item(1).to_string()):0,(test_source::item(3).to_string()):1,(test_source::item(11).to_string()):2}}))?;
             test_source::write(root,"bindings/shops.jsonc",&json!({"1":"shops/test"}))
         }).unwrap();
         let native = json!({"presentation_counter":37784,"menu":null,"shop":{

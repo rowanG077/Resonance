@@ -456,9 +456,6 @@ def locations(actor_slots=None, particle_count=PARTICLES, projectile_count=PROJE
             elif label == "projectile":
                 for suffix, name in PROJECTILE_CONTACT_WORDS:
                     result[f"{node} {suffix}"] = prefix + "_" + name
-    # Retain the head also for normalization of older head-only observations.
-    if not alternate_count:
-        result[f"{POOL} {OBJECT_SENTINELS['alternate'] + 4:x}"] = "effect_alternate_head"
     if pool_base is not None:
         # Only the initialized pool anchor is fixed. Every dynamic linked-list
         # and actor-owned pointer suffix remains a live dereference.
@@ -1133,66 +1130,47 @@ def tracked_list(row, label, count, particle_addresses=None):
     if "object_lists" in row:
         records = row["object_lists"].get(label, [])
         return [tuple(record) for record in records], not row.get("object_pool_error")
-    if label == "alternate" and not count:
-        # Older captures observed only this group's head; only an empty list is complete.
-        return [], row.get("effect_alternate_head") == row["battle_pool"] + OBJECT_SENTINELS[label]
     nodes, seen = [], set()
     sentinel = row.get("battle_pool", 0) + OBJECT_SENTINELS[label]
     fixed = label == "particle" and "particle_head" in row
     if fixed and (particle_addresses is None or len(particle_addresses) != count or
                   len(set(particle_addresses)) != count):
         return [], False
-    backwards = [f"{label}_{index}_prev" in row for index in range(count)]
-    if any(backwards):
-        if not all(backwards):
-            return [], False
-        payloads = {str(index): {} for index in range(count)}
-        group = label + "_"
-        for key, value in row.items():
-            if key.startswith(group):
-                index, separator, field = key[len(group):].partition("_")
-                if separator and index in payloads:
-                    payloads[index][field] = value
-        by_address = {}
-        for index in range(count):
-            prefix = f"{label}_{index}_"
-            address = particle_addresses[index] if fixed else row.get(prefix + "address", 0)
-            if not address:
-                return [], False
-            if address == sentinel:
-                continue
-            values = payloads[str(index)]
-            previous = by_address.get(address)
-            if previous is not None and previous[1] != values:
-                return [], False
-            by_address.setdefault(address, (index, values))
-        address, previous = row.get("particle_head" if fixed else f"{label}_0_address"), sentinel
-        while address != sentinel:
-            if address in seen or address not in by_address:
-                return nodes, False
-            index, values = by_address[address]
-            if values.get("prev") != previous:
-                return nodes, False
-            nodes.append((index, address))
-            seen.add(address)
-            previous, address = address, values.get("next")
-        complete = (fixed or seen == by_address.keys()) and (
-            row.get("particle_tail" if fixed else f"{label}_{count - 1}_address") == previous)
-        return nodes, complete
+    if count < 1:
+        return [], False
+    payloads = {str(index): {} for index in range(count)}
+    group = label + "_"
+    for key, value in row.items():
+        if key.startswith(group):
+            index, separator, field = key[len(group):].partition("_")
+            if separator and index in payloads:
+                payloads[index][field] = value
+    by_address = {}
     for index in range(count):
-        prefix = f"{label}_{index}"
-        address = row.get(prefix + "_address", 0)
+        prefix = f"{label}_{index}_"
+        address = particle_addresses[index] if fixed else row.get(prefix + "address", 0)
+        if not address or prefix + "prev" not in row:
+            return [], False
         if address == sentinel:
-            return nodes, True
-        if not address:
+            continue
+        values = payloads[str(index)]
+        previous = by_address.get(address)
+        if previous is not None and previous[1] != values:
+            return [], False
+        by_address.setdefault(address, (index, values))
+    address, previous = row.get("particle_head" if fixed else f"{label}_0_address"), sentinel
+    while address != sentinel:
+        if address in seen or address not in by_address:
             return nodes, False
-        if address in seen:
+        index, values = by_address[address]
+        if values.get("prev") != previous:
             return nodes, False
-        seen.add(address)
         nodes.append((index, address))
-        if row.get(prefix + "_next", 0) == sentinel:
-            return nodes, True
-    return nodes, False
+        seen.add(address)
+        previous, address = address, values.get("next")
+    complete = (fixed or seen == by_address.keys()) and (
+        row.get("particle_tail" if fixed else f"{label}_{count - 1}_address") == previous)
+    return nodes, complete
 
 
 def observation_counts(row):
