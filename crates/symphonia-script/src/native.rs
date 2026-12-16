@@ -4,6 +4,8 @@
 
 use crate::semantics::NativeProcedure;
 
+/// An actor slot uses scene-dependent selectors. An optional family, as in
+/// `#[actor("character")]`, also accepts assets. Portrait slots are numeric.
 /// Signatures name the public script call and its arguments. An underscore marks
 /// an unaudited word type. A missing return annotation means void unless the
 /// return behavior is unknown. Missing writes are unknown; an empty list is audited.
@@ -27,7 +29,7 @@ trait Gqseaf {
         slot: scenario::DialogueSlot,
         flags: scenario::DialogueFlag,
         attachment: scenario::DialogueAnchor,
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         x: i32,
         y: i32,
         primary_message: i32,
@@ -39,12 +41,12 @@ trait Gqseaf {
     fn create_save_point(x: _, y: _, z: _, reserved: _);
     #[native(opcode = 0x0f)]
     fn start_enemy_battle(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         defeat_policy: battle::BattleDefeatPolicy,
     ) -> battle::BattleOutcome;
     #[native(opcode = 0x10)]
     fn spawn_actor(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
@@ -73,39 +75,39 @@ trait Gqseaf {
         arg13: _,
     );
     #[native(opcode = 0x12, writes = [])]
-    fn despawn_actor(#[asset("character")] actor_id: _);
+    fn despawn_actor(#[actor("character")] actor_id: _);
     #[native(opcode = 0x13)]
-    fn get_actor_heading(#[asset("character")] actor_id: _) -> _;
+    fn get_actor_heading(#[actor("character")] actor_id: _) -> _;
     #[native(opcode = 0x14)]
-    fn set_actor_heading(#[asset("character")] actor_id: _, value: _);
+    fn set_actor_heading(#[actor("character")] actor_id: _, value: _);
     #[native(opcode = 0x15)]
-    fn is_actor_moving(#[asset("character")] actor_id: _) -> _;
+    fn is_actor_moving(#[actor("character")] actor_id: _) -> _;
     #[native(opcode = 0x16, writes = [])]
-    fn move_actor(#[asset("character")] actor_id: _, x: _, y: _, z: _, speed_or_duration: _);
+    fn move_actor(#[actor("character")] actor_id: _, x: _, y: _, z: _, speed_or_duration: _);
     #[native(opcode = 0x17, unknown_return)]
     fn native_17(arg0: _, arg1: _);
     #[native(opcode = 0x18)]
     fn move_actor_relative(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         heading_degrees: _,
         distance: _,
         speed_or_duration: _,
         facing: _,
     );
     #[native(opcode = 0x19, writes = [])]
-    fn set_actor_position(#[asset("character")] actor_id: _, x: _, y: _, z: _);
+    fn set_actor_position(#[actor("character")] actor_id: _, x: _, y: _, z: _);
     #[native(opcode = 0x1a)]
-    fn face_actor_after_movement(#[asset("character")] actor_id: _, heading_degrees: _);
+    fn face_actor_after_movement(#[actor("character")] actor_id: _, heading_degrees: _);
     #[native(opcode = 0x1b)]
-    fn despawn_actor_after_movement(#[asset("character")] actor_id: _);
+    fn despawn_actor_after_movement(#[actor("character")] actor_id: _);
     #[native(opcode = 0x1c, writes = [])]
     fn get_actor_property(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         property: scenario::ActorProperty,
     ) -> _;
     #[native(opcode = 0x1d, writes = [])]
     fn set_actor_property(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         property: scenario::ActorProperty,
         #[asset("encounter-pool")]
         #[asset("arena")]
@@ -113,7 +115,7 @@ trait Gqseaf {
     ) -> _;
     #[native(opcode = 0x1e)]
     fn set_actor_path_point(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         point: _,
         x: _,
         y: _,
@@ -122,7 +124,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0x1f)]
     fn spawn_enemy_actor(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         #[asset("encounter-pool")] encounter_pool_id: _,
         #[asset("arena")] arena_id: _,
         x: _,
@@ -162,7 +164,7 @@ trait Gqseaf {
     fn find_party_member(#[asset("character")] character_or_slot: characters::CharacterId) -> _;
     #[native(opcode = 0x28)]
     fn set_actor_orientation(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         operation: scenario::HeadingOperation,
         value: i32,
     );
@@ -355,7 +357,7 @@ trait Gqseaf {
     fn shake_camera(amplitude: _, decay_ticks: _, hold_ticks: _);
     #[native(opcode = 0x4b)]
     fn create_overlay(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         #[asset("overlay")] resource: _,
         x: _,
         y: _,
@@ -397,7 +399,7 @@ trait Gqseaf {
     fn play_sound_simple(#[asset("sound")] sound_id: effects::EffectId, pan_offset: i32);
     #[native(opcode = 0x53)]
     fn set_actor_ambient_sound(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         #[asset("sound")] sound_id: effects::EffectId,
         volume: i32,
         radius: i32,
@@ -410,7 +412,7 @@ trait Gqseaf {
     fn play_voice(#[asset("sound")] media_id: _);
     #[native(opcode = 0x57, writes = [])]
     fn create_portrait(
-        portrait_id: i32,
+        #[actor] portrait_id: i32,
         #[asset("portrait")] resource_id: skits::PortraitId,
         x: i32,
         y: i32,
@@ -436,7 +438,7 @@ trait Gqseaf {
     ) -> _;
     #[native(opcode = 0x5c)]
     fn create_ring_station(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
@@ -446,7 +448,7 @@ trait Gqseaf {
     #[native(opcode = 0x5d)]
     fn return_field_control(action_id: _);
     #[native(opcode = 0x5e, writes = [])]
-    fn scale_portrait(portrait_id: _, scale_percent: _, ticks: _);
+    fn scale_portrait(#[actor] portrait_id: _, scale_percent: _, ticks: _);
     #[native(opcode = 0x5f)]
     fn map_camera_track_position(
         mode: _,
@@ -575,7 +577,7 @@ trait Gqseaf {
     #[native(opcode = 0x7f)]
     fn read_actor_local_offset(
         space: _,
-        #[asset("character")] actor: _,
+        #[actor("character")] actor: _,
         angle: _,
         x: _,
         y: _,
@@ -636,7 +638,7 @@ trait Gqseaf {
     #[native(opcode = 0x8f, unknown_return)]
     fn native_8f();
     #[native(opcode = 0x90, writes = [])]
-    fn actor_exists(#[asset("character")] actor_id: _) -> _;
+    fn actor_exists(#[actor("character")] actor_id: _) -> _;
     #[native(opcode = 0x91, unknown_return, yields)]
     fn open_rename_menu(character_id: characters::CharacterId);
     #[native(opcode = 0x92)]
@@ -700,7 +702,7 @@ trait Gqseaf {
     fn release_script_resource(encoded_resource: _) -> _;
     #[native(opcode = 0x9b)]
     fn configure_actor_animation(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         #[asset("animation")]
         #[asset("field_model")]
         resource_id: i32,
@@ -710,16 +712,16 @@ trait Gqseaf {
     );
     #[native(opcode = 0x9c)]
     fn set_actor_animation_flags(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         flags: scenario::AnimationFlag,
     );
     #[native(opcode = 0x9d)]
     fn native_9d(arg0: _) -> _;
     #[native(opcode = 0x9e)]
-    fn is_actor_animation_finished(#[asset("character")] actor_id: _) -> _;
+    fn is_actor_animation_finished(#[actor("character")] actor_id: _) -> _;
     #[native(opcode = 0x9f)]
     fn set_actor_animation_property(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         property: scenario::AnimationProperty,
         value: i32,
     ) -> _;
@@ -737,7 +739,7 @@ trait Gqseaf {
     #[native(opcode = 0xa5)]
     fn set_camera_orbit_angles(x_degrees: _, y_degrees: _, z_degrees: _);
     #[native(opcode = 0xa6)]
-    fn set_camera_target_actor(#[asset("character")] actor_id: _);
+    fn set_camera_target_actor(#[actor("character")] actor_id: _);
     /// Adds this offset to the followed actor's position when computing the target.
     #[native(opcode = 0xa7)]
     fn set_camera_target_offset(x: _, y: _, z: _);
@@ -777,23 +779,23 @@ trait Gqseaf {
     #[native(opcode = 0xb0)]
     fn measure_actor_geometry(
         operation: scenario::GeometryQuery,
-        #[asset("character")] first_actor_id: i32,
-        #[asset("character")] second_actor_id: i32,
+        #[actor("character")] first_actor_id: i32,
+        #[actor("character")] second_actor_id: i32,
     ) -> _;
     #[native(opcode = 0xb1)]
-    fn wait_actor_animation_frame(#[asset("character")] actor_id: _, frame: _);
+    fn wait_actor_animation_frame(#[actor("character")] actor_id: _, frame: _);
     #[native(opcode = 0xb2)]
-    fn set_actor_face(#[asset("character")] actor_id: _, mode: _);
+    fn set_actor_face(#[actor("character")] actor_id: _, mode: _);
     #[native(opcode = 0xb3)]
-    fn set_actor_mouth(#[asset("character")] actor_id: _, behavior: _);
+    fn set_actor_mouth(#[actor("character")] actor_id: _, behavior: _);
     #[native(opcode = 0xb4)]
     fn find_actor_body_part(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         body_part: scenario::BodyPartId,
     ) -> _;
     #[native(opcode = 0xb5)]
     fn configure_actor_bone_rotation(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         controller_slot: scenario::BoneControllerSlot,
         bone_index: i32,
         rotation_x: i32,
@@ -802,7 +804,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xb6)]
     fn turn_actor_head(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         neck_slot: _,
         head_slot: _,
         x: _,
@@ -811,15 +813,15 @@ trait Gqseaf {
     );
     #[native(opcode = 0xb7)]
     fn attach_actor_to_member(
-        #[asset("character")] actor_id: _,
-        #[asset("character")] owner_id: _,
+        #[actor("character")] actor_id: _,
+        #[actor("character")] owner_id: _,
         member_index: _,
     );
     #[native(opcode = 0xb8, writes = [])]
     fn read_mapped_input(player: _, mapping: _) -> _;
     #[native(opcode = 0xb9)]
     fn create_scene_actor(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
@@ -830,7 +832,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xba)]
     fn spawn_collision_actor(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
@@ -843,7 +845,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xbb)]
     fn spawn_scenery_actor(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
@@ -855,21 +857,21 @@ trait Gqseaf {
         speed: _,
     );
     #[native(opcode = 0xbc)]
-    fn find_actor_node(#[asset("character")] actor_id: _, name_index: _) -> _;
+    fn find_actor_node(#[actor("character")] actor_id: _, name_index: _) -> _;
     /// Reads one of six per-instance native result registers.
     #[native(opcode = 0xbd)]
     fn read_result_register(register: scenario::ResultRegister) -> _;
     #[native(opcode = 0xbe)]
     fn read_actor_offset(
         command: _,
-        #[asset("character")] actor: _,
+        #[actor("character")] actor: _,
         heading_offset: _,
         distance: _,
         unused: _,
     );
     #[native(opcode = 0xbf)]
     fn create_effect_emitter(
-        #[asset("character")] actor: i32,
+        #[actor("character")] actor: i32,
         x: i32,
         y: i32,
         z: i32,
@@ -895,7 +897,7 @@ trait Gqseaf {
     ) -> _;
     #[native(opcode = 0xc1)]
     fn configure_actor_attachment(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         controller_slot: scenario::BoneControllerSlot,
         bone_index: i32,
         rotation_x: i32,
@@ -905,7 +907,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xc2)]
     fn configure_actor_head_neck(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         neck_value: _,
         head_value: _,
         x: _,
@@ -915,7 +917,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xc3)]
     fn configure_actor_bone_translation(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         controller_slot: scenario::BoneControllerSlot,
         bone_index: i32,
         x: i32,
@@ -925,7 +927,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xc4)]
     fn configure_actor_bone_scale(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         controller_slot: scenario::BoneControllerSlot,
         bone_index: i32,
         scale_x_percent: i32,
@@ -935,11 +937,11 @@ trait Gqseaf {
     );
     /// Shows or hides a model node. Node index -1 skips the request.
     #[native(opcode = 0xc5)]
-    fn set_actor_node_visibility(#[asset("character")] actor_id: _, node_index: _, visible: _);
+    fn set_actor_node_visibility(#[actor("character")] actor_id: _, node_index: _, visible: _);
     #[native(opcode = 0xc6)]
     fn create_enemy_source(
-        #[asset("character")] source_actor: _,
-        #[asset("character")] enemy_actor: _,
+        #[actor("character")] source_actor: _,
+        #[actor("character")] enemy_actor: _,
         #[asset("encounter-pool")] encounter_pool_id: _,
         #[asset("arena")] arena: _,
         x: _,
@@ -974,14 +976,14 @@ trait Gqseaf {
     #[native(opcode = 0xcb)]
     fn transform_actor_node(
         operation: _,
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         node: _,
         x: _,
         y: _,
         z: _,
     );
     #[native(opcode = 0xcc)]
-    fn read_actor_attachment(#[asset("character")] actor_id: _, bone_index: _);
+    fn read_actor_attachment(#[actor("character")] actor_id: _, bone_index: _);
     #[native(opcode = 0xcd)]
     fn start_battle(
         #[asset("formation")] formation_id: battle::FormationId,
@@ -1073,7 +1075,7 @@ trait Gqseaf {
     ) -> _;
     #[native(opcode = 0xd6)]
     fn spawn_interaction_actor(
-        #[asset("character")] actor_id: _,
+        #[actor("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
@@ -1134,7 +1136,7 @@ trait Gqseaf {
     fn configure_sound(binding_index: i32, operation: scenario::SoundSlotOperation, value: i32);
     #[native(opcode = 0xe2)]
     fn play_actor_sound(
-        #[asset("character")] actor_id: i32,
+        #[actor("character")] actor_id: i32,
         #[asset("sound")] sound_id: effects::EffectId,
         volume: i32,
         radius: i32,
@@ -1173,13 +1175,13 @@ trait Gqseaf {
     #[native(opcode = 0xf0)]
     fn get_skit_ticks() -> _;
     #[native(opcode = 0xf1, writes = [])]
-    fn set_portrait_talking(portrait_id: i32, mode: skits::PortraitTalkMode);
+    fn set_portrait_talking(#[actor] portrait_id: i32, mode: skits::PortraitTalkMode);
     #[native(opcode = 0xf2, unknown_return)]
     fn discard_argument(value: _);
     #[native(opcode = 0xf3, unknown_return, yields)]
     fn wait_skit_ticks(tick: _);
     #[native(opcode = 0xf4)]
-    fn set_skit_subtitle(portrait_id: _, unused: _, message: _);
+    fn set_skit_subtitle(#[actor] portrait_id: _, unused: _, message: _);
 }
 
 impl TryFrom<u8> for NativeCall {
