@@ -18,6 +18,7 @@ impl Drawing<'_> {
             .data;
         let state = &menu.status;
         let index = menu.member_index();
+        let member = &menu.party().members[index];
         let fade = u32::from(state.page_fade);
         let backdrop = if menu.page == Page::Titles {
             255 - state.title_opacity
@@ -37,7 +38,7 @@ impl Drawing<'_> {
             self.portrait(&menu.party().members[previous], [328., 16.])?;
         }
         self.opacity = member_opacity;
-        self.portrait(menu.member(), [328., 16.])?;
+        self.portrait(member, [328., 16.])?;
         self.opacity = 255 - state.page_fade;
         self.heading(data.label("status")?)?;
         self.opacity = opacity;
@@ -75,7 +76,7 @@ impl Drawing<'_> {
             anchor[1] + if state.focus == Focus::Name { 0. } else { 2. },
         ];
         self.offset = [((fade * 312) / 256) as f32, 0.];
-        self.status_portrait(menu.member())?;
+        self.status_portrait(member)?;
         if let Some(previous) = state.previous.filter(|_| state.portrait_fade != 0) {
             self.plane = 2;
             self.opacity = backdrop_alpha(state.portrait_fade);
@@ -85,7 +86,7 @@ impl Drawing<'_> {
         self.offset = [0.; 2];
         self.opacity = 255;
         if menu.page == Page::Titles {
-            return self.titles(menu);
+            return self.titles(menu, member);
         }
         Ok(anchor)
     }
@@ -357,9 +358,13 @@ impl Drawing<'_> {
         Ok(())
     }
 
-    fn titles(&mut self, menu: &Menu) -> Result<[f32; 2]> {
+    fn titles(
+        &mut self,
+        menu: &Menu,
+        member: &resonance_events::party::Member,
+    ) -> Result<[f32; 2]> {
         let costumes = menu.status.focus == Focus::Costume;
-        let (choices, equipped) = menu.status_choices();
+        let (choices, equipped) = menu.status_choices_for(member);
         let data = &menu.resources.as_ref().unwrap().data;
         let first = menu.status.title_first;
         let fade = u32::from(255 - menu.status.title_opacity);
@@ -450,7 +455,7 @@ impl Drawing<'_> {
             };
             let current = &data
                 .titles
-                .get(&menu.member().title)
+                .get(&member.title)
                 .context("current title is unavailable")?
                 .growth;
             let growth = &data
