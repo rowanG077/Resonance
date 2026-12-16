@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 #[derive(Default, Clone)]
 pub struct Scene {
     pub definition: Option<resonance_content::skit::document::Key>,
+    /// The caller's story clock stays suspended while the skit clock advances.
+    pub story_tick: u32,
     pub portraits: BTreeMap<u8, Portrait>,
     /// Native LoadPortrait slots, allocated in call order for this skit.
     pub loaded_portraits: Vec<u32>,

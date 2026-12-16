@@ -264,7 +264,7 @@ impl FieldSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use resonance_content::skit::document::{Availability, Condition, Definition, Key};
 
@@ -287,11 +287,11 @@ mod tests {
         Key::new(format!("skits/test-{id}")).unwrap()
     }
 
-    pub(super) fn events() -> EventRuntime {
+    pub(crate) fn events() -> EventRuntime {
         let names = [
             "lloyd", "colette", "genis", "raine", "sheena", "zelos", "presea", "regal", "kratos",
         ];
-        let members = names.map(|name| character(name));
+        let members = names.map(character);
         let characters = names.into_iter().map(|name| (character(name).as_str().to_owned(), serde_json::json!({
             "costume":format!("costumes/{name}/default"),"title":format!("titles/{name}/default"),"titles":[],
             "cooking":{},"ex_skills":[null,null,null,null],"ex_gems":[0,0,0,0],
@@ -330,7 +330,6 @@ mod tests {
             Definition {
                 title: "Test skit".into(),
                 script: "scripts/test/scenario.sym".into(),
-                messages: None,
                 allow_skip: true,
                 order: 0,
                 replay_order: None,

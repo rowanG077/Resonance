@@ -266,8 +266,10 @@ fn straight_line_condition(code: &[u32], entry: u32, exit: u32) -> Option<Native
 fn preview_order(exe: &[u8]) -> Result<Vec<u16>> {
     let values = dol::slice(exe, 0x8020fffc, 0x2fc)?;
     let order = values
-        .chunks_exact(2)
-        .map(|word| u16::from_be_bytes(word.try_into().unwrap()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|word| u16::from_be_bytes(*word))
         .take_while(|&id| id != u16::MAX)
         .collect::<Vec<_>>();
     ensure!(
@@ -499,7 +501,6 @@ fn definition(key: &document::Key) -> document::Definition {
     document::Definition {
         title: String::new(),
         script: format!("{key}/scenario.sym"),
-        messages: None,
         allow_skip: true,
         order: 0,
         replay_order: None,
@@ -510,30 +511,21 @@ fn definition(key: &document::Key) -> document::Definition {
 
 fn prepare(
     key: &document::Key,
-    mut definition: document::Definition,
+    definition: document::Definition,
     path: &Path,
     scripts: bool,
     owners: &mut BTreeSet<document::Key>,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     ensure!(owners.insert(key.clone()), "duplicate skit owner {key}");
-    let package = Package::read(path)?;
-    let messages = format!("{key}/messages.jsonc");
-    let mut files = Vec::new();
-    let has_messages = if scripts {
-        files = crate::scripts::scenario_files(
-            key.as_str(),
-            package.code(),
-            symphonia_script_compiler::scenario::Context::Skit,
-        )?;
-        files.iter().any(|(path, _)| path == &messages)
-    } else {
-        !scenario::Analysis::decode(package.code())?
-            .messages()?
-            .is_empty()
-    };
-    definition.messages = has_messages.then_some(messages);
     definition.validate().with_context(|| key.entry_path())?;
-    files.insert(0, output::json_file(key.entry_path(), &definition)?);
+    let mut files = vec![output::json_file(key.entry_path(), &definition)?];
+    if scripts {
+        files.push(crate::scripts::scenario_file(
+            key.as_str(),
+            Package::read(path)?.code(),
+            symphonia_script_compiler::scenario::Context::Skit,
+        )?);
+    }
     Ok(files)
 }
 
@@ -606,12 +598,12 @@ pub(super) fn portrait_requests(root: &Path) -> Result<BTreeMap<u32, PortraitReq
             if let Some(actor) = args[0] {
                 actors.entry(actor).or_default().insert(resource);
             }
-            if let Some(resource) = resource {
-                if let Some(timeline) = args[12].map(|v| v as u32).filter(|v| v >> 16 == 13) {
-                    let request = requests.entry(resource).or_default();
-                    request.timelines.insert(timeline as u16);
-                    request.first_creation.get_or_insert(timeline as u16);
-                }
+            if let Some(resource) = resource
+                && let Some(timeline) = args[12].map(|v| v as u32).filter(|v| v >> 16 == 13)
+            {
+                let request = requests.entry(resource).or_default();
+                request.timelines.insert(timeline as u16);
+                request.first_creation.get_or_insert(timeline as u16);
             }
         }
         for args in properties.values() {
@@ -810,10 +802,8 @@ mod tests {
 
         fs::remove_file(&retired)?;
         output::write(&kept.join("scenario.sym"), b"stale output")?;
-        output::write(&kept.join("messages.jsonc"), b"stale messages")?;
         cook_unassigned_skits(&root, &library)?;
         assert!(!library.join("skits/unassigned/removed").exists());
-        assert!(!kept.join("messages.jsonc").exists());
         assert_eq!(fs::read(kept.join("skit.jsonc"))?, definition);
         assert_eq!(fs::read(kept.join("scenario.sym"))?, script);
         assert_eq!(fs::read(&bank)?, b"{}");
@@ -833,8 +823,7 @@ mod tests {
                 .is_err()
         );
 
-        // A focused native program needs only its selected source and retires
-        // the optional messages facet when that source no longer has messages.
+        // A focused script export preserves unrelated event artwork.
         let event = symphonia_constants::BattleEventId::VidarrOpening;
         let event_owner = format!("battle/events/{}", event.resource_name().unwrap());
         let event_source = root.join(format!("disc1/files/btl_ev{:03}.so", event.raw()));
@@ -842,9 +831,7 @@ mod tests {
         let event_directory = library.join(&event_owner);
         let event_art = event_directory.join("independent.glb");
         output::write(&event_art, b"independent art")?;
-        output::write(&event_directory.join("messages.jsonc"), b"stale messages")?;
         crate::battle_event_scripts::cook(&root, &library, Some(event.raw()))?;
-        assert!(!event_directory.join("messages.jsonc").exists());
         assert_eq!(
             fs::read(event_directory.join("scenario.sym"))?,
             fs::read(kept.join("scenario.sym"))?

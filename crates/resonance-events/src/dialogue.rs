@@ -25,19 +25,22 @@ use symphonia_script::message::Message;
 use symphonia_script_vm::Memory;
 
 #[cfg(test)]
-#[path = "../../game/tests/common/menu_fixture.rs"]
-mod source;
+use crate::menu_fixture as source;
 
 #[cfg(test)]
 #[test]
 fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
-    let message: Message = serde_json::from_str(
-        r#"[
-        {"actor_name":"controlled"}, ": ", {"item_name":3}, " x",
-        {"number":{"add":[{"state_i32":2064},1]}}, {"color":"red"}, {"voice":1179693}
-    ]"#,
-    )
-    .unwrap();
+    let lines = resonance_content::test_support::dialogue_program(
+        &[4, 0, 0, 0, 0x20ff],
+        r#"first = message_control(1, 999999) + j": " + message_control(4, 3) + j" x"
+            + message_control(5, memory::i32[0x0810] + 1) + message_control(3, 2)
+            + message_control(9, 1179693) + j"\0";
+           second = message_control(1, 1) + message_control(3, 4)
+            + message_control(9, -1) + j"\0";"#,
+    );
+    let [message, edit] = lines.messages() else {
+        panic!("expected two lines")
+    };
     let mut memory = Memory::default();
     memory.write(2064, symphonia_script::Width::S32, 4).unwrap();
     let (_source, library) = source::library_with(|root| {
@@ -66,7 +69,7 @@ fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
         symphonia_script_vm::message::evaluate_value(expression, memory)
             .map_err(|error| error.to_string())
     };
-    let resolved = resolve(&message, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
+    let resolved = resolve(message, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
     let prose: String = resolved
         .tokens
         .iter()
@@ -90,12 +93,7 @@ fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
             value: 1179693
         }
     ));
-    // Retained preparations keep their parsed values; a new edit replaces only
-    // the requested controls and still uses the current saved character name.
-    let edit: Message =
-        serde_json::from_str(r#"[{"actor_name":"lloyd"},{"color":"green"},{"voice":"stop"}]"#)
-            .unwrap();
-    let edited = resolve(&edit, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
+    let edited = resolve(edit, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
     assert!(matches!(&edited.tokens[0], TextToken::Text { text } if text == "Traveler"));
     assert!(matches!(
         edited.tokens[1],

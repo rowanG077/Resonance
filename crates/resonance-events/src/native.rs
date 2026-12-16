@@ -180,11 +180,16 @@ impl NativeHost<'_> {
     }
     pub(crate) fn resolve_message(
         &mut self,
-        message: &symphonia_script::message::Message,
+        index: i32,
         memory: &mut Memory,
     ) -> Result<crate::dialogue::ResolvedMessage, String> {
         use symphonia_script_vm::Host;
         let resources = self.resources;
+        let message = self
+            .program
+            .messages()
+            .get(usize::try_from(index).map_err(|_| "negative scenario message index")?)
+            .ok_or_else(|| format!("missing scenario message {index}"))?;
         let names = resources.names(self.world);
         let controlled = self.world.controlled_actor;
         crate::dialogue::resolve(
@@ -456,15 +461,8 @@ impl NativeHost<'_> {
                 if let Some(choice) = self.world.choices.remove(&(a[0] as u8)) {
                     choice.operation.cancel();
                 }
-                let message = |index| {
-                    self.resources
-                        .messages
-                        .get(usize::try_from(index).map_err(|_| "negative message index")?)
-                        .cloned()
-                        .ok_or("missing cooked message")
-                };
-                let speaker = self.resolve_message(&message(a[6])?, memory)?;
-                let body = self.resolve_message(&message(a[7])?, memory)?;
+                let speaker = self.resolve_message(a[6], memory)?;
+                let body = self.resolve_message(a[7], memory)?;
                 let placement = Anchor::try_from(a[2]);
                 let anchor = match placement {
                     Ok(Anchor::Actor) => DialogueAnchor::Actor(a[3]),

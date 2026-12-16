@@ -1,4 +1,4 @@
-//! Preserve the world's native script and its independently owned message facet.
+//! Publish world logic and dialogue together in the world scenario.
 use anyhow::Result;
 use std::{fs, path::Path};
 

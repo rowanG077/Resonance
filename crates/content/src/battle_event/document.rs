@@ -14,8 +14,6 @@ pub const MAPPINGS: &str = "bindings/battle-events.jsonc";
 pub struct Definition {
     pub script: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blink: Option<crate::effect::BlinkCycle>,
     pub audio: crate::battle_audio::Selection,
     pub actors: BTreeMap<u32, String>,
@@ -33,10 +31,7 @@ impl crate::resources::Resource for Definition {
             self.script.ends_with(".sym"),
             "battle event requires SymphoniaScript source"
         );
-        for path in std::iter::once(&self.script)
-            .chain(&self.messages)
-            .chain(self.actors.values())
-        {
+        for path in std::iter::once(&self.script).chain(self.actors.values()) {
             crate::library::validate_path(path)?;
         }
         Ok(())
@@ -84,11 +79,45 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<Scene> {
     ensure!(!cancelled(), "battle event preparation cancelled");
-    let definition = snapshot.capture_resource(key)?;
-    crate::scenario::capture(snapshot, &definition.script, cancelled)?;
-    if let Some(path) = &definition.messages {
-        snapshot.read(path, JSON_LIMIT)?;
+    let mut definition = snapshot.capture_resource(key)?;
+    let scenario = crate::scenario::capture_prepared(snapshot, &definition.script, cancelled)?;
+    let audio = &mut definition.audio;
+    for asset in scenario.program.assets() {
+        match asset.kind.as_str() {
+            // A named Sound can be an effect or a recording. The voices set accepts
+            // both, while streams requires recorded speech.
+            "sound" => {
+                audio
+                    .voices
+                    .insert(crate::sound::Key::new(asset.path.clone())?);
+            }
+            "music" => {
+                audio
+                    .music
+                    .insert(crate::music::Key::new(asset.path.clone())?);
+            }
+            _ => {}
+        }
     }
+    // Keep explicit selections for inputs computed at runtime.
+    let ids =
+        symphonia_script::scenario::calls::audio_selectors(&scenario.program, &scenario.analysis)?;
+    let bindings = crate::field_audio::document::Bindings::capture(snapshot)?;
+    audio.sounds.extend(
+        ids.effects
+            .into_iter()
+            .filter_map(|id| bindings.sounds.find(id).cloned()),
+    );
+    audio.streams.extend(
+        ids.voices
+            .into_iter()
+            .filter_map(|id| bindings.voices.find(id).cloned()),
+    );
+    audio.music.extend(
+        ids.music
+            .into_iter()
+            .filter_map(|id| bindings.music.find(id).cloned()),
+    );
     let settings =
         snapshot.document::<crate::field::settings::Settings>(crate::field::settings::PATH)?;
     let blink = definition.blink.unwrap_or_else(|| settings.blink.clone());
@@ -156,7 +185,7 @@ pub fn capture(
     Ok(Scene {
         joint_mappings: snapshot.json(crate::field::document::JOINT_MAPPINGS, JSON_LIMIT)?,
         script: definition.script,
-        messages: definition.messages,
+        program: std::sync::Arc::new(scenario.program),
         blink: Some(blink),
         audio: definition.audio,
         actors,

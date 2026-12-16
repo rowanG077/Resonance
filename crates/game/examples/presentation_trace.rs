@@ -52,7 +52,6 @@ fn main() -> Result<()> {
         || false,
         diagnostics,
     )?);
-    let messages = files.json_or_default(assets.messages.as_deref())?;
     let data = std::sync::Arc::new(resonance_content::session::SessionData::load(&files)?);
     let mut entry = if let Some(checkpoint) = checkpoint {
         checkpoint.entry(&assets, data.clone(), available_fields.clone())?
@@ -75,7 +74,6 @@ fn main() -> Result<()> {
     let program = resonance_content::scenario::program(&files, &assets.script)?;
     let mut session = FieldSession::enter_prepared(
         &resonance_game::field::PreparedProgram::new((*program).clone()),
-        messages,
         &assets,
         entry,
     )?;
@@ -274,7 +272,6 @@ fn main() -> Result<()> {
             let program = resonance_content::scenario::program(&next_files, &assets.script)?;
             let next = FieldSession::enter_prepared(
                 &resonance_game::field::PreparedProgram::new((*program).clone()),
-                next_files.json_or_default(assets.messages.as_deref())?,
                 &assets,
                 FieldEntry {
                     play_time: session.play_time,

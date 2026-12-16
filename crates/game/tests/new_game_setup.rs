@@ -52,7 +52,6 @@ fn field_entry_has_a_pose_before_the_first_update() {
                 .map_or(slot::IDLE, |binding| binding.slot);
             let session = FieldSession::enter_prepared(
                 &program,
-                vec![],
                 &assets,
                 FieldEntry {
                     idle_animation,
@@ -97,7 +96,6 @@ fn field_entry_binds_only_the_implicit_camera_to_the_restored_player() {
     for target in [resonance_events::CONTROLLED_ACTOR, 1, 20, 2] {
         let field = FieldSession::enter(
             &script,
-            vec![],
             &assets,
             FieldEntry {
                 persistent: PersistentState {
@@ -141,7 +139,6 @@ fn original_setup_initializes_party_and_both_settings_routes_reach_classroom() {
     let data = Arc::new(SessionData::load(&files).unwrap());
     let program = resonance_content::scenario::program(&files, &assets.script).unwrap();
     let mut resources = resonance_game::field::prepare_resource(&assets, &files).unwrap();
-    resources.messages = files.json_or_default(assets.messages.as_deref()).unwrap();
     resources.session_data = Some(data.clone());
     resources.fields = library
         .catalogue()

@@ -559,18 +559,6 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     registry
         .fixed("field_settings", field::settings::PATH)?
         .validate(field::settings::Settings::validate);
-    registry.documents::<Vec<symphonia_script::message::Message>>(
-        "messages",
-        &[
-            field::document::Definition::ROOT,
-            overworld::document::Definition::ROOT,
-            skit::document::Definition::ROOT,
-            battle_event::document::Definition::ROOT,
-            "battle/scripts",
-        ],
-        Some("messages.jsonc"),
-        "assets::Messages",
-    )?;
     registry.fixed::<BTreeMap<u16, skit::PortraitRecipe>>("portrait_tracks", portraits::TRACKS)?;
     registry.fixed::<BTreeMap<portraits::Key, portraits::CopySource>>(
         "portrait_copies",

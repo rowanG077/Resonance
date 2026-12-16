@@ -103,11 +103,7 @@ impl NativeHost<'_> {
             .ok_or("session definitions are missing")?;
         if op == NativeCall::SetCharacterName {
             let owner = self.character(&a[0])?;
-            let message = resources
-                .messages
-                .get(usize::try_from(scalar(1)?).map_err(|_| "invalid character name message")?)
-                .ok_or("character name message is missing")?;
-            let resolved = self.resolve_message(message, memory)?;
+            let resolved = self.resolve_message(scalar(1)?, memory)?;
             let mut name = String::new();
             for token in resolved.tokens {
                 let crate::dialogue::TextToken::Text { text } = token else {

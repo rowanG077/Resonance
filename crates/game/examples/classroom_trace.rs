@@ -19,7 +19,6 @@ fn main() -> Result<()> {
         resonance_content::diagnostics::Diagnostics::new(true),
     )?);
     let program = resonance_content::scenario::program(&files, &field.script)?;
-    let messages = files.json_or_default(field.messages.as_deref())?;
     if let Some(pc) = std::env::args().nth(1).filter(|a| !a.starts_with("--")) {
         let start = u32::from_str_radix(pc.trim_start_matches("0x"), 16)?;
         for pc in start..start + 200 {
@@ -32,7 +31,6 @@ fn main() -> Result<()> {
     let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
     let mut events = resonance_game::field::FieldSession::enter_prepared(
         &resonance_game::field::PreparedProgram::new((*program).clone()),
-        messages,
         &field,
         resonance_game::field::FieldEntry {
             persistent: resonance_events::PersistentState {

@@ -35,16 +35,8 @@ pub fn cook(extracted: &Path, library: &Path, id: u32) -> Result<()> {
         field_core::optional_section(&archive, 6)?.context("native field scenario is absent")?,
     )?;
     let scenario = Scenario::read(&bytes).with_context(|| format!("field {id} scenario"))?;
-    let messages_path = format!("{root}/messages.jsonc");
-    if !scenario.messages.is_empty() {
-        ensure!(
-            crate::authoring::document_exists(library, &messages_path),
-            "field {id} lacks {messages_path}"
-        );
-    }
-    let music = scenario.ids(NativeCall::AudioCommand, 0)?;
-    let effects = scenario.effects()?;
-    let voices = scenario.voices()?;
+    let audio = scenario.audio()?;
+    let voices = audio.voices;
     let movies = scenario.ids(NativeCall::PlayMovieBlocking, 0)?;
     let rates = if voices.is_empty() {
         BTreeMap::new()
@@ -62,7 +54,6 @@ pub fn cook(extracted: &Path, library: &Path, id: u32) -> Result<()> {
     let definition = Definition {
         entry: None,
         script,
-        messages: (!scenario.messages.is_empty()).then_some(messages_path),
         scene,
         collision: collision_data
             .ground
@@ -72,8 +63,8 @@ pub fn cook(extracted: &Path, library: &Path, id: u32) -> Result<()> {
             .then_some(collision),
         actors,
         audio: audio::Definition {
-            music: crate::authoring::native_keys(library, audio::MUSIC, music)?,
-            effects: crate::authoring::native_keys(library, audio::EFFECTS, effects)?,
+            music: crate::authoring::native_keys(library, audio::MUSIC, audio.music)?,
+            effects: crate::authoring::native_keys(library, audio::EFFECTS, audio.effects)?,
             speech: speech
                 .into_iter()
                 .map(|(sample_rate, ids)| {

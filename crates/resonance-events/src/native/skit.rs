@@ -231,13 +231,7 @@ impl NativeHost<'_> {
     ) -> Result<NativeResult, String> {
         if op == NativeCall::SetSkitSubtitle {
             require(self.world.skit.is_some(), "portrait service outside a skit")?;
-            let message = self
-                .resources
-                .messages
-                .get(usize::try_from(a[2]).map_err(|_| "invalid subtitle index")?)
-                .ok_or("skit subtitle missing")?
-                .clone();
-            let resolved = self.resolve_message(&message, memory)?;
+            let resolved = self.resolve_message(a[2], memory)?;
             let mut subtitle = String::new();
             for token in resolved.tokens {
                 match token {

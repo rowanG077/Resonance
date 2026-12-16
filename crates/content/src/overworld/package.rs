@@ -6,8 +6,6 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize)]
 pub struct Package {
     pub script: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     pub movement: MovementParameters,
     pub encounters: EncounterTables,
     pub landmarks: Landmarks,
@@ -115,11 +113,8 @@ impl Package {
     /// resources. Named documents have no cooker inventory or provenance gate.
     pub fn validate_content(&self, contains: impl Fn(&str) -> bool + Copy) -> Result<()> {
         crate::library::validate_path(&self.script)?;
-        if let Some(path) = &self.messages {
-            crate::library::validate_path(path)?;
-        }
         ensure!(
-            contains(&self.script) && self.messages.as_deref().is_none_or(contains),
+            contains(&self.script),
             "world event dependencies are incomplete"
         );
         self.movement.validate()?;

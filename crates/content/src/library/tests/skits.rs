@@ -62,9 +62,7 @@ fn fixture() -> Result<Fixture> {
 
 fn capture(snapshot: &mut Snapshot) -> Result<SkitCatalog> {
     let key = document::Key::new("skits/arrival")?;
-    let definition = snapshot.capture_resource(&key)?;
-    let program = crate::scenario::capture_program(snapshot, &definition.script, &|| false)?;
-    document::capture_selected(snapshot, &key, &program, &|| false)
+    Ok(document::capture_scenario(snapshot, &key, &|| false)?.0)
 }
 fn voice(catalog: &SkitCatalog, selector: u32) -> &SkitMedia {
     &catalog.voices[catalog.voice_bindings.target(selector).unwrap()]
@@ -98,6 +96,26 @@ fn skit_media_uses_current_pcm_and_merged_mappings_with_shared_silent_clocks() -
     let library = fixture.open(&["mod"])?;
     let mut snapshot = library.snapshot();
     let captured = capture(&mut snapshot)?;
+    // A named selector stays named in memory until a numeric selector replaces it.
+    fixture.write(
+        "base/skits/arrival/scenario.sym",
+        br#"script scenario;
+        asset Line: Sound = "audio/sounds/replacement";
+        events { entry entry; auxiliary messages; }
+        task entry() {
+            result = (memory::i32[0x0808] = Line);
+            if (memory::i32[0x080c]) { native::play_voice("audio/sounds/replacement"); }
+            native::play_voice(memory::i32[0x0808]);
+            result = (memory::i32[0x0808] = 102);
+            native::play_voice(memory::i32[0x0808]);
+            end;
+        }
+        messages: data { word(0); word(0); }"#,
+    );
+    let named = capture(&mut library.snapshot())?;
+    assert_eq!(named.voices.len(), 2);
+    assert_eq!(timing(&named, 100)?, (32, 24021));
+    assert_eq!(timing(&named, 102)?, (1000, 32028));
     assert_eq!(timing(&captured, 100)?, (32, 24021));
     assert_eq!(timing(&captured, 101)?, (16, 32028));
     assert_eq!(
@@ -183,6 +201,28 @@ fn invalid_skit_replacements_and_cancellation_do_not_reuse_old_media() -> Result
     let fixture = fixture()?;
     let library = fixture.open(&[])?;
     assert!(document::capture_metadata(&mut library.snapshot(), &|| true).is_err());
+    let mut active = library.snapshot();
+    let original = capture(&mut active)?;
+    let files = Arc::new(crate::prepared::Files::from_snapshot(
+        active,
+        || false,
+        crate::diagnostics::Diagnostics::default(),
+    )?);
+    let path = "skits/arrival/scenario.sym";
+    let source = files.read(path)?;
+    fixture.write(
+        "base/skits/arrival/scenario.sym",
+        b"script scenario;
+        events { entry entry; auxiliary messages; }
+        task entry() { end; }
+        messages: data { word(0); word(0); }",
+    );
+    let mut replay = library.snapshot();
+    replay.reuse(files.clone())?;
+    assert!(capture(&mut replay)?.voices.is_empty());
+    assert_eq!(original.voices.len(), 2);
+    fixture.write("base/skits/arrival/scenario.sym", &source);
+
     fixture.write("base/audio/speech/skits/line.flac", b"invalid FLAC");
     let error = format!("{:#}", capture(&mut library.snapshot()).unwrap_err());
     assert!(error.contains("audio/speech/skits/line.flac"), "{error}");
@@ -190,69 +230,60 @@ fn invalid_skit_replacements_and_cancellation_do_not_reuse_old_media() -> Result
 }
 
 #[test]
-fn skit_dialogue_can_be_added_by_a_mod_without_changing_its_identity() -> Result<()> {
+fn skit_dialogue_patches_reload_with_the_program() -> Result<()> {
     let fixture = fixture()?;
-    fs::create_dir(fixture.0.path().join("mod"))?;
-    let mut held = fixture.open(&["mod"])?.snapshot();
     let key = document::Key::new("skits/arrival")?;
-    assert!(
-        capture(&mut held)?
-            .definitions
-            .get(&key)?
-            .messages
-            .is_none()
+    fixture.write(
+        "base/skits/arrival/scenario.sym",
+        br#"script scenario;
+events { entry entry; auxiliary lines; }
+task entry() { native::set_skit_subtitle(1, -1, greeting); end; }
+lines: messages32 {
+    greeting = j"Hello\0";
+    reply = j"Hi\0";
+}
+"#,
     );
-    let path = "skits/arrival/messages.jsonc";
-    fixture.write(&format!("mod/{path}"), br#"["", "New dialogue", ""]"#);
-    fixture.publish(
-        "mod",
-        &key.entry_path(),
-        serde_json::json!({
-        "script":"skits/arrival/scenario.sym","messages":path,"allow_skip":false,
-        "replay_order":1,"media":{"speed":1.000875}}),
-    );
-    assert!(
-        capture(&mut held)?
-            .definitions
-            .get(&key)?
-            .messages
-            .is_none()
-    );
-    let mut fresh = fixture.open(&["mod"])?.snapshot();
+    let edit = |text| {
+        fixture.write(
+            "mod/skits/arrival/scenario.sym.patch",
+            format!(
+                r#"--- a/skits/arrival/scenario.sym
++++ b/skits/arrival/scenario.sym
+@@ -4,3 +4,3 @@
+ lines: messages32 {{
+-    greeting = j"Hello\0";
++    greeting = j"{text}\0";
+     reply = j"Hi\0";
+"#
+            )
+            .as_bytes(),
+        )
+    };
+    edit("Bonjour");
+    let library = fixture.open(&["mod"])?;
+    let load = || document::capture_scenario(&mut library.snapshot(), &key, &|| false);
+    let (_, first) = load()?;
+    edit("A longer greeting");
+    let (_, next) = load()?;
+    assert_eq!(first.string(0).as_deref(), Some("Bonjour"));
+    assert_eq!(next.string(0).as_deref(), Some("A longer greeting"));
+    assert_eq!(next.string(1).as_deref(), Some("Hi"));
+    let path = "skits/arrival/scenario.sym";
+    fixture.write(&format!("last/{path}"), b"replacement source");
+    let replaced = fixture.open(&["mod", "last"])?;
+    assert!(replaced.overrides().any(|entry| {
+        entry.path == path && entry.previous == "mod" && entry.replacement == "last"
+    }));
     assert_eq!(
-        capture(&mut fresh)?
-            .definitions
-            .get(&key)?
-            .messages
-            .as_deref(),
-        Some(path)
+        &*replaced.snapshot().read(path, 4096)?,
+        b"replacement source"
     );
-    let files = crate::prepared::Files::from_snapshot(
-        fresh,
-        || false,
-        crate::diagnostics::Diagnostics::new(true),
-    )?;
-    assert_eq!(files.json::<Vec<String>>(path)?, ["", "New dialogue", ""]);
-    let files = crate::prepared::Files::from_snapshot(
-        held,
-        || false,
-        crate::diagnostics::Diagnostics::new(true),
-    )?;
-    assert!(
-        document::read(&files)?
-            .definitions
-            .get(&key)?
-            .messages
-            .is_none()
-    );
-    assert!(!files.contains_key(path));
-    fixture.write(&format!("mod/{path}"), b"malformed JSON");
-    assert!(fixture.open(&["mod"]).is_err());
     Ok(())
 }
 
 #[test]
-fn optional_dialogue_does_not_make_the_scenario_optional() -> Result<()> {
+fn missing_skit_script_fails_preparation() -> Result<()> {
     let fixture = fixture()?;
     fs::remove_file(fixture.0.path().join("base/skits/arrival/scenario.sym"))?;
     let error = format!(
@@ -294,10 +325,9 @@ fn shared_skit_owners_keep_ids_and_allow_independent_mod_overrides() -> Result<(
         "mod",
         "skits/another/skit.jsonc",
         serde_json::json!({
-        "script":"skits/another/scenario.sym","messages":"skits/another/messages.jsonc"}),
+        "script":"skits/another/scenario.sym"}),
     );
     fixture.write("mod/skits/another/scenario.sym", b"replacement source");
-    fixture.write("mod/skits/another/messages.jsonc", br#"["Hello"]"#);
     let fresh = document::capture_metadata(&mut fixture.open(&["mod"])?.snapshot(), &|| false)?;
     assert_eq!(
         fresh.definitions.get(first)?.script,
@@ -306,11 +336,6 @@ fn shared_skit_owners_keep_ids_and_allow_independent_mod_overrides() -> Result<(
     assert_eq!(
         fresh.definitions.get(second)?.script,
         "skits/another/scenario.sym"
-    );
-    assert!(fresh.definitions.get(first)?.messages.is_none());
-    assert_eq!(
-        fresh.definitions.get(second)?.messages.as_deref(),
-        Some("skits/another/messages.jsonc")
     );
     assert_eq!(
         document::capture_metadata(&mut held, &|| false)?
