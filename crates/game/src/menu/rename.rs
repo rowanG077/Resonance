@@ -31,6 +31,16 @@ pub struct Rename {
     pub pending: bool,
 }
 
+impl Rename {
+    fn replace_cell(&mut self, text: &str) {
+        let mut chars = self.value.char_indices();
+        let start = chars
+            .nth(self.position)
+            .map_or(self.value.len(), |(i, _)| i);
+        self.value.replace_range(start..chars.offset(), text);
+    }
+}
+
 impl Menu {
     pub fn rename_data(&self) -> anyhow::Result<&menu_data::RenameData> {
         self.rename_data
@@ -141,9 +151,9 @@ impl Menu {
                     state.focus = Focus::Keyboard;
                     let key = state
                         .value
-                        .as_bytes()
-                        .get(state.position)
-                        .and_then(|c| data.keyboard.as_bytes().iter().position(|b| b == c))
+                        .chars()
+                        .nth(state.position)
+                        .and_then(|c| data.keyboard.chars().position(|key| key == c))
                         .unwrap_or(0);
                     state.column = key % 13;
                     state.row = key / 13;
@@ -159,21 +169,18 @@ impl Menu {
                     return Some(ServiceCue::Confirm);
                 }
                 if input == Some(Alternate) {
-                    if state.position < state.value.len() {
-                        state.value.remove(state.position);
-                    } else if state.position > 0 {
-                        state.position -= 1;
-                        state.value.truncate(state.position);
-                    } else {
+                    if state.value.is_empty() {
                         return None;
                     }
+                    state.position = state.position.min(state.value.chars().count() - 1);
+                    state.replace_cell("");
                     return Some(ServiceCue::Navigate);
                 }
                 if left && state.position > 0 {
                     state.position -= 1;
                     return Some(ServiceCue::Navigate);
                 }
-                if right && state.position < 5 && state.position < state.value.len() {
+                if right && state.position < 5 && state.position < state.value.chars().count() {
                     state.position += 1;
                     return Some(ServiceCue::Navigate);
                 }
@@ -184,13 +191,8 @@ impl Menu {
                     return Some(ServiceCue::Cancel);
                 }
                 if input == Some(Confirm) {
-                    if state.position < state.value.len() {
-                        state.value.remove(state.position);
-                    }
-                    state.value.insert(
-                        state.position,
-                        data.keyboard.as_bytes()[state.row * 13 + state.column] as char,
-                    );
+                    let key = state.row * 13 + state.column;
+                    state.replace_cell(&data.keyboard[key..key + 1]);
                     state.position = (state.position + 1).min(5);
                     return Some(ServiceCue::Confirm);
                 }
@@ -223,14 +225,15 @@ impl Menu {
                                 &mut self.checkpoint.as_mut()?.progress_mut().party.members
                                     [state.character];
                             self.party_changed |= state.value != original;
+                            // Only the saved override has a twelve-character limit.
                             member.name = (state.value != names[&member.character])
-                                .then(|| state.value.clone());
+                                .then(|| state.value.chars().take(12).collect());
                             state.closing = true;
                             return Some(ServiceCue::Confirm);
                         }
                         1 => {
                             state.value = original;
-                            state.position = state.position.min(state.value.len());
+                            state.position = state.position.min(state.value.chars().count());
                             return Some(ServiceCue::Confirm);
                         }
                         2 => {
