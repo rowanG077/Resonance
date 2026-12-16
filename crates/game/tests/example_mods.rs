@@ -78,13 +78,12 @@ fn purchase(
         page.step(FieldInput::default(), staged)?;
     }
     page.step(press(), staged)?;
-    let handle = resources.data.item_ui_handle(item)?;
     page.row = page
         .rows
         .iter()
-        .position(|row| row.id == handle)
+        .position(|row| &row.id == item)
         .context("example absent from real shop rows")?;
-    let price = page.unit_price(handle, staged);
+    let price = page.unit_price(item, staged);
     let before = staged.gald;
     page.step(press(), staged)?;
     page.step(press(), staged)?;
@@ -218,12 +217,9 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
     let lloyd = ActorId::from_index(0)?;
     let raine = ActorId::from_index(1)?;
     let enemy = ActorId::from_index(2)?;
-    for context in 0..=MODS.len() {
-        let selected: Vec<_> = if context == MODS.len() {
-            MODS.to_vec()
-        } else {
-            vec![MODS[context]]
-        };
+    let unmodded = common::menu_resources(common::gameplay(&Library::open(&base, &[])?, true)?)?;
+    let selections = MODS.chunks(1).chain(std::iter::once(MODS.as_slice()));
+    for (context, selected) in selections.enumerate() {
         eprintln!("running example context {context}: {selected:?}");
         let story = if selected.contains(&"unison-force") {
             symphonia_constants::StoryStage::UnisonAttackTutorialComplete.raw() as i32
@@ -533,14 +529,20 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             updates(&mut candidate, &mut core, 125)?;
         }
         let bytes = serde_json::to_vec(candidate.persistent_party())?;
-        let mut restored: Party = serde_json::from_slice(&bytes)?;
-        restored.bind_rules(session);
-        restored.validate(session)?;
+        // Play without any of the examples, save, then enable the same layers again.
+        let mut disabled: Party = serde_json::from_slice(&bytes)?;
+        disabled.recover(&unmodded.session)?;
+        let mut restored: Party = serde_json::from_slice(&serde_json::to_vec(&disabled)?)?;
+        restored.recover(session)?;
+        ensure!(
+            serde_json::to_vec(&restored)? == bytes,
+            "mod toggle changed party progress for {selected:?}"
+        );
         ensure!(
             restored.formation == [lloyd_key.clone(), raine_key.clone()],
             "save changed owner identity"
         );
-        for name in selected {
+        for &name in selected {
             ensure!(
                 String::from_utf8_lossy(&bytes).contains(name),
                 "save lost a learned, equipped or discovered mod resource key"
