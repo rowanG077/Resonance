@@ -1,0 +1,739 @@
+{
+  "light_position": [
+    300,
+    800,
+    -200
+  ],
+  "actor_color": [
+    64,
+    64,
+    68,
+    255
+  ],
+  "fog": {
+    "color": [
+      21,
+      24,
+      17,
+      255
+    ],
+    "start": 650,
+    "end": 4650
+  },
+  "fade_step": 255,
+  "layers": [
+    {
+      "name": "rotunda",
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/dais.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-00",
+      "joint": "bay-00",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-01",
+      "joint": "bay-01",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-02",
+      "joint": "bay-02",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-03",
+      "joint": "bay-03",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-04",
+      "joint": "bay-04",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-05",
+      "joint": "bay-05",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-06",
+      "joint": "bay-06",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-07",
+      "joint": "bay-07",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-08",
+      "joint": "bay-08",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-09",
+      "joint": "bay-09",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-10",
+      "joint": "bay-10",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    },
+    {
+      "name": "arch-11",
+      "joint": "bay-11",
+      "minimum_alpha": 0,
+      "model": {
+        "mesh": "battle/arenas/martel-chamber/arcade.glb",
+        "textures": [
+          "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+          "fields/martel-temple-0307/textures/part-0-texture-1.ktx2"
+        ],
+        "materials": [
+          {
+            "meshes": [
+              0
+            ],
+            "color": {
+              "texture": 0
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              1
+            ],
+            "color": {
+              "texture": 1
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              2
+            ],
+            "color": {
+              "texture": 2
+            },
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              3
+            ],
+            "cull": "none"
+          },
+          {
+            "meshes": [
+              4
+            ],
+            "blend": true,
+            "depth_write": false,
+            "cull": "none"
+          }
+        ]
+      }
+    }
+  ]
+}
