@@ -21,10 +21,10 @@ pub fn load(files: &Files, path: &str) -> Result<Option<Arc<SourceBank>>> {
     files.diagnostics().attempt(path, result.map(Arc::new))
 }
 
-pub fn load_tints(files: &Files) -> Result<Option<Tints>> {
+pub fn load_tints(files: &Files) -> Result<Option<Arc<Tints>>> {
     files
         .diagnostics()
-        .attempt(TINTS_PATH, files.json(TINTS_PATH))
+        .attempt(TINTS_PATH, files.document_arc(TINTS_PATH))
 }
 
 pub(super) fn validate_owner(

@@ -10,7 +10,7 @@ use resonance_content::{
     ScenePart,
     animation::Motion,
     battle_audio::Selection,
-    battle_effect::{SourceBank, document as effects},
+    battle_effect::{SourceBank, TINTS_PATH, Tints, document as effects},
     battle_model::{self, document as models},
     battle_scene::document as scenes,
     diagnostics::Diagnostics,
@@ -327,10 +327,7 @@ impl Common {
     /// Unsupported unused art remains subject to normal selected-encounter diagnostics.
     pub fn render_effects(&self) -> Vec<super::RenderEffect> {
         let diagnostics = Diagnostics::default();
-        let tints = self
-            .files
-            .json(resonance_content::battle_effect::TINTS_PATH)
-            .ok();
+        let tints = self.files.document_arc::<Tints>(TINTS_PATH).ok();
         self.banks
             .iter()
             .map(|(path, bank)| (bank, path == effects::COMMON || path == effects::TECHNIQUES))
@@ -344,7 +341,7 @@ impl Common {
                     resonance_battle::ResourceId(u32::try_from(index + 1).ok()?),
                     bank,
                     &programs,
-                    tints.as_ref().filter(|_| tinted),
+                    tints.as_deref().filter(|_| tinted),
                     &diagnostics,
                 )
                 .ok()?;
@@ -457,7 +454,7 @@ impl Common {
         {
             audio.select_key(&mut extra_sounds, key, Role::ActionVoice)?;
         }
-        snapshot.read(resonance_content::battle_effect::TINTS_PATH, JSON_LIMIT)?;
+        snapshot.read(TINTS_PATH, JSON_LIMIT)?;
         snapshot.read(
             resonance_content::model_preview::document::TOON_RAMP,
             ASSET_LIMIT,

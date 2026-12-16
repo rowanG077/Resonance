@@ -1,10 +1,6 @@
 //! Event-owned scripts and actor bindings, captured before combat is suspended.
 use super::*;
-use crate::{
-    diagnostics::Diagnostics,
-    library::Snapshot,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
-};
+use crate::{diagnostics::Diagnostics, library::Snapshot, preparation::ASSET_LIMIT};
 use anyhow::{Result, ensure};
 
 pub const MAPPINGS: &str = "bindings/battle-events.jsonc";
@@ -183,7 +179,7 @@ pub fn capture(
     }
     ensure!(!cancelled(), "battle event preparation cancelled");
     Ok(Scene {
-        joint_mappings: snapshot.json(crate::field::document::JOINT_MAPPINGS, JSON_LIMIT)?,
+        joint_mappings: snapshot.document_arc(crate::field::document::JOINT_MAPPINGS)?,
         script: definition.script,
         program: std::sync::Arc::new(scenario.program),
         blink: Some(blink),
