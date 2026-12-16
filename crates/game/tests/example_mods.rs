@@ -438,7 +438,7 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                     .equipment
                     .combo_damage
                     .iter()
-                    .any(|curve| curve.per_hit == 1 && curve.limit == 20),
+                    .any(|curve| curve.per_hit == 1.0 && curve.limit == 20),
                 "equipment combo policy did not reach the real actor"
             );
             ensure!(

@@ -85,7 +85,7 @@ fn all_divide_halves_damage_and_healing_on_both_sides() {
     ] {
         let mut owner = crate::tests::actor(Side::Party);
         owner.equipment.combo_damage = vec![resonance_content::menu_data::ComboDamage {
-            per_hit: 100,
+            per_hit: 100.0,
             limit: 100,
         }];
         let mut target = crate::tests::actor(Side::Enemy);
@@ -115,25 +115,33 @@ fn all_divide_halves_damage_and_healing_on_both_sides() {
     let mut owner = crate::tests::actor(Side::Party);
     owner.equipment.combo_damage = vec![
         resonance_content::menu_data::ComboDamage {
-            per_hit: 1,
-            limit: 20,
+            per_hit: 0.3,
+            limit: 15,
         },
         resonance_content::menu_data::ComboDamage {
-            per_hit: 3,
+            per_hit: 3.0,
             limit: 10,
         },
     ];
-    for (hits, expected) in [(0, 100), (2, 106), (15, 115), (100, 120)] {
+    for (hits, expected) in [
+        (0, 1000),
+        (2, 1060),
+        (15, 1100),
+        (48, 1144),
+        (49, 1147),
+        (50, 1150),
+        (51, 1150),
+    ] {
         let mut target = crate::tests::actor(Side::Enemy);
-        target.hp = 1000;
-        target.equipment.max_hp = 1000;
+        target.hp = 2000;
+        target.equipment.max_hp = 2000;
         target.reaction.combo_hits = hits;
         assert_eq!(
             damage::resolve_contact(
                 &owner,
                 &mut target,
                 Activity::Hurt,
-                rule(100),
+                rule(1000),
                 100,
                 [1., 0., 0.],
                 &mut |_| 0,

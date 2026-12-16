@@ -101,7 +101,7 @@ pub enum EquipmentRescue {
 }
 
 #[derive(
-    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
 )]
 #[serde(default, deny_unknown_fields)]
 pub struct EquipmentProperties {
@@ -174,26 +174,19 @@ pub struct EquipmentProperties {
 }
 
 #[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    symphonia_script::AssetSchema,
+    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
 )]
 #[serde(deny_unknown_fields)]
 pub struct ComboDamage {
-    pub per_hit: u8,
+    /// Percent per prior hit, rounded to the nearest hundredth of a percent.
+    pub per_hit: f64,
     pub limit: u8,
 }
 impl ComboDamage {
-    pub fn bonus(self, previous_hits: u32) -> u8 {
+    pub fn bonus_basis_points(self, previous_hits: u32) -> u32 {
         previous_hits
-            .saturating_mul(u32::from(self.per_hit))
-            .min(u32::from(self.limit)) as u8
+            .saturating_mul((self.per_hit * 100.0).round() as u32)
+            .min(u32::from(self.limit) * 100)
     }
 }
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
