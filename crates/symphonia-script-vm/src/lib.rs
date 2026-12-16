@@ -201,6 +201,7 @@ pub struct Vm {
     status: Status,
     values: Vec<Value>,
     arguments: Vec<Value>,
+    native_arguments: Vec<NativeValue>,
     calls: Vec<u32>,
     locals: Vec<Value>,
     frames: Vec<Frame>,
@@ -287,6 +288,7 @@ impl Vm {
             status: Status::Running,
             values: Vec::with_capacity(64),
             arguments: Vec::with_capacity(ARGUMENT_STACK_LIMIT),
+            native_arguments: Vec::new(),
             calls: Vec::with_capacity(16),
             locals,
             frames,
@@ -741,10 +743,15 @@ impl Vm {
                 let signature = binding.signature;
                 let start = self.argument_start(signature.arguments)?;
                 // Nested calls consume only their own tail, preserving outer args.
-                let mut arguments = self.arguments[start..]
-                    .iter()
-                    .map(Value::native_value)
-                    .collect::<Result<Vec<_>, _>>()?;
+                let mut arguments = std::mem::take(&mut self.native_arguments);
+                for argument in self.arguments.drain(start..) {
+                    let Payload::Native(value) = argument.payload else {
+                        return Err(Fault::Managed(
+                            "metadata value crossed the native ABI".into(),
+                        ));
+                    };
+                    arguments.push(value);
+                }
                 if let Some(declaration) = binding.declaration {
                     let mut offset = 0;
                     for &ty in declaration.parameters {
@@ -760,7 +767,8 @@ impl Vm {
                 let result = bindings
                     .invoke_values(opcode, host, &arguments, memory)
                     .map_err(Fault::Host)?;
-                self.arguments.truncate(start);
+                arguments.clear();
+                self.native_arguments = arguments;
                 let result_type = binding.declaration.and_then(|d| d.result);
                 let check_resource =
                     |asset: &AssetReference, kind: &str| host.validate_asset(asset, kind);
