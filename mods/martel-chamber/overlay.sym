@@ -4,6 +4,10 @@ use std;
 
 pub fn patch(original: Library) -> Library {
     let mut library = original;
+    let mut ring = library.items["items/momentum-ring"];
+    ring.icon = library.items["items/attack-ring"].icon;
+    library.items["items/momentum-ring"] = ring;
+
     let mut field = library.fields["fields/martel-chamber"];
     // Keep the hall's stone door, interaction, ring and teleport sounds.
     for cue in library.fields["fields/martel-temple-0307"].audio.effects {
@@ -22,23 +26,25 @@ pub fn patch(original: Library) -> Library {
     glass.parts[0].materials[0].blend = true;
     library.preview_models = std::map::insert(library.preview_models, "models/previews/martel-chamber/hollow-bell", glass);
 
-    let mut bell = library.monsters["monsters/golem-0058"];
-    let mut highest = bell.number;
+    let mut golem = library.monsters["monsters/golem-0058"];
+    let mut highest = golem.number;
     for monster in std::map::values(library.monsters) {
         if monster.number > highest {
             highest = monster.number;
         }
     }
-    bell.number = highest + 1;
-    bell.name = "Hollow Bell";
-    bell.preview = "models/previews/martel-chamber/hollow-bell";
-    bell.location = "Glass Choir";
-    bell.statistics[0].hp = 3200;
-    bell.statistics[0].attack = 175;
-    bell.statistics[0].thrust = 175;
-    bell.statistics[0].experience = 95;
-    bell.statistics[0].gald = 90;
-    library.monsters = std::map::insert(library.monsters, "monsters/martel-chamber/hollow-bell", bell);
+    golem.number = highest + 1;
+    golem.name = "Glass Golem";
+    golem.drops[0] = Some("items/momentum-ring");
+    golem.drop_chances[0] = 100;
+    golem.preview = "models/previews/martel-chamber/hollow-bell";
+    golem.location = "Glass Choir";
+    golem.statistics[0].hp = 3200;
+    golem.statistics[0].attack = 175;
+    golem.statistics[0].thrust = 175;
+    golem.statistics[0].experience = 95;
+    golem.statistics[0].gald = 90;
+    library.monsters = std::map::insert(library.monsters, "monsters/martel-chamber/hollow-bell", golem);
 
     let mut warden = library.enemies["battle/enemies/golem-0058"];
     warden.monster = "monsters/martel-chamber/hollow-bell";

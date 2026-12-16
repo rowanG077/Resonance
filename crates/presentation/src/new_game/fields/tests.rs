@@ -384,7 +384,7 @@ fn scenario_path_mods_enter_field_prepare_effect_and_battle_and_reload() -> Resu
         "moonlit-pass",
         "ossa-duel",
         "ghost-wolf",
-        "momentum-ring",
+        "martel-chamber",
     ]
     .map(|m| examples.join(m));
     let library = Library::open_paths(&root, &mods)?;

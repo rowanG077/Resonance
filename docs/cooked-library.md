@@ -133,8 +133,8 @@ operations return new values and must be assigned.
 
 A root `overlay.sym` uses `patch(original: Library) -> Library`. It can coordinate
 resources and references, including additions or removals through typed maps.
-For example, the shipped Momentum Ring overlay changes its item's icon using a
-base item and inserts its item path and display order into the shop’s `stock` map. Root maps
+For example, the Glass Choir overlay gives the Momentum Ring the Attack Ring's
+icon and sets it as the Glass Golem's guaranteed first drop. Root maps
 such as `items`, `characters`, `actions` and `learning` contain typed values;
 binary media remain ordinary files outside script execution.
 
@@ -1128,9 +1128,10 @@ Description keys select independent `equipment-descriptions/` entries. Their tex
 and suppresses references control Status captions, not the gameplay effect.
 Lists retain deliberate order/repeats.
 
-Momentum Ring's `combo_damage` adds `per_hit` percent for each prior hit in the
-target's current combo, up to `limit` percent. Each hit uses the largest bonus
-among equipped items. Unison attacks receive no combo bonus.
+`combo_damage` adds `per_hit` percent for each prior hit in the target's current
+combo, up to `limit` percent. The rate is rounded to a hundredth of a percent.
+The Momentum Ring's rate of 0.3 reaches its 15% limit on hit 51. Each hit uses
+the largest bonus among equipped items. Unison attacks receive no combo bonus.
 
 Echo Charm's `free_arte_chance` uses the highest equipped percentage. Each time
 the wearer spends TP on an arte, a successful roll makes their next arte in

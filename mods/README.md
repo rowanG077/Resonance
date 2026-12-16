@@ -9,12 +9,11 @@ Loading a save does not give the player new items or techniques.
 | --- | --- | --- |
 | [Ossa Duel](ossa-duel) | First Sheena battle | Selects a new track for this encounter only. |
 | [Moonlit Pass](moonlit-pass) | Take the Ossa Trail side path from the Sheena battle area (`0350`) toward `0351` | Adds a field, a textured beacon and a Moon Wolf encounter. |
-| [The Glass Choir](martel-chamber) | Use the altar teleporter on the first visit to Martel Temple after opening the ring door | Explore the spring, transfer bands of light between pillars and face the glass Golem. |
+| [The Glass Choir](martel-chamber) | Use the altar teleporter in Martel Temple after opening the ring door | Transfer four bands of light and defeat the Glass Golem for the Momentum Ring. It adds 0.3% damage per prior combo hit, capped at 15%. |
 | [Prism Cross](prism-cross) | Lloyd, level 4 | New Blender animation, two particle effects and a single contact. |
 | [Traveller](traveller) | Head east from the Ossa Trail save point into the next field | Gives Lloyd a new costume key, field model and greeting animation. |
 | [Ghost Wolf](ghost-wolf) | Lloyd, level 6 | Authored motion, two contacts and traversal. |
 | [Haste](haste) | Raine, level 12 | Ally action speed, named audio and a clock effect. |
-| [Momentum Ring](momentum-ring) | Fighting Spirit before Luin's expansion | +1% contact damage per prior combo hit, capped at 20%. |
 | [Echo Charm](echo-charm) | Snow White | A settled arte has a 20% chance to make its successor free. |
 | [All-Multiply](all-multiply) | Halo | Doubles contact damage for both sides. |
 | [Unison Force](unison-force) | Marble's | Fills the Unison gauge. |
@@ -35,8 +34,9 @@ replay an event or return to an exact position in a modded field.
 
 With a current imported library, these tests run without a display or audio
 device. The first exercises the three Ossa Trail examples together with Ghost
-Wolf and Momentum Ring. The second covers the seven item and technique mods
-individually and together through acquisition, battle and saving.
+Wolf and the Glass Choir. The second covers seven mods individually and
+together through acquisition, battle and saving, including the Glass
+Golem's victory reward.
 
 ```sh
 export RESONANCE_TEST_ASSETS="$PWD/local/all-assets"

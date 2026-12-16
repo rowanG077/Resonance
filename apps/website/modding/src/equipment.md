@@ -2,7 +2,7 @@
 
 A ring needs to appear in the right inventory category, be wearable by the
 right characters, and do what its description promises. The
-[Momentum Ring](https://github.com/rowanG077/Resonance/tree/main/mods/momentum-ring)
+[Momentum Ring](https://github.com/rowanG077/Resonance/tree/main/mods/martel-chamber/items/momentum-ring)
 and [Echo Charm](https://github.com/rowanG077/Resonance/tree/main/mods/echo-charm)
 examples separate those jobs.
 
@@ -11,44 +11,57 @@ examples separate those jobs.
 Run the following command and read the merged item.
 
 ```sh
-./resonance --no-default-mods --mod mods/momentum-ring --check-mods items/momentum-ring/item.jsonc
+./resonance --no-default-mods --mod mods/martel-chamber --check-mods items/momentum-ring/item.jsonc
 ```
 
-Open `mods/momentum-ring/items/momentum-ring/item.jsonc`. Four parts of
+Open `mods/martel-chamber/items/momentum-ring/item.jsonc`. Four parts of
 the definition matter here.
 
 | Property | Meaning |
 | --- | --- |
 | `"category": "ring"` | Treat this as a ring in the inventory and equipment system. |
 | `"characters": "all"` | Allow all characters. For a restricted item, use a list such as `["characters/lloyd"]`. Omitting eligibility allows nobody to equip it. |
-| `"combo_damage": {"per_hit": 1, "limit": 20}` inside `properties` | Add 1% for each prior hit in the target's current combo, up to 20%. |
+| `"combo_damage": {"per_hit": 0.3, "limit": 15}` inside `properties` | Add 0.3% for each prior hit in the target's current combo, up to 15%. |
 | `properties.descriptions` | Look up Status captions in separate description entries. |
 
-The shop contribution lives in `mods/momentum-ring/overlay.sym`. It borrows
-the Attack Ring icon and adds the ring to **Fighting Spirit** in Luin
-before the town's expansion.
+## Award the ring after a battle
 
-Copy `mods/momentum-ring` to `workshop/quick-ring`. If Luin's expansion
-has started in your save, the shop keeps its name but changes stock.
-In the copy's `overlay.sym`, change both occurrences of
-`shops/fighting-spirit` to `shops/fighting-spirit-2`.
+Open `mods/martel-chamber/overlay.sym`. The first few lines borrow the
+Attack Ring icon. Further down, the mod copies a Golem and changes the
+first item in its drop table.
+
+```text
+golem.drops[0] = Some("items/momentum-ring");
+golem.drop_chances[0] = 100;
+```
+
+The two zeroes select the same slot. A chance of 100 gives the party
+the ring every time this boss falls. Keep the two assignments above
+the line that inserts the Glass Golem into the library.
+
+Copy `mods/martel-chamber` to `workshop/quick-ring` and play
+[the Glass Choir](martel-chamber.md#play-the-finished-room) with a
+copy of a save from before the boss.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/quick-ring --save-directory local/modding-player
 ```
 
-Buy the ring and equip it. On a fresh combo, the first hit gets 0%, the
-second gets 1% and the twenty-first reaches the 20% cap. The engine takes
-the strongest eligible bonus among equipped items. Unison Attacks get no
-combo bonus.
+![The battle results show the Momentum Ring under Items Found.](images/momentum-ring.png)
+
+Defeat the Glass Golem, check the results screen and equip the ring.
+On a fresh combo, the first hit gets 0%, the second gets 0.3% and
+hit 51 reaches 15%. The bonus is applied to the damage of each hit,
+so a small bonus can round down to zero damage gained. The engine
+takes the strongest eligible bonus among equipped items. Unison
+Attacks get no combo bonus.
 
 ## Make a faster version
 
 Keep working in `workshop/quick-ring`. You're making a variant with the
 same item key, so load just the variant for this exercise.
 
-1. In `items/momentum-ring/item.jsonc`, change `per_hit` to 5 and `limit`
-   to 15. Update `text.description` and `text.details` to match.
+1. In `items/momentum-ring/item.jsonc`, change `per_hit` to 5. Keep `limit` at 15. Update `text.description` and `text.details` to match.
 2. In `equipment-descriptions/momentum-combo-damage/description.jsonc`,
    set the entire file to the following JSON string.
 
@@ -62,9 +75,10 @@ starting a new one. Test the rule in ordinary combat, allowing for damage
 variation, guarding and the power of each hit. Editing a caption alone
 never changes damage.
 
-To ship both versions together, give the variant its own item and
-description directories. Update the description key inside the item,
-then both the item lookups and the stock insertion in the overlay.
+To offer both rings in one mod, give the variant its own item and
+description directories. Update the description key inside the new
+item, assign its icon and choose a separate way to earn it. For
+example, you can [add it to a shop](items.md).
 
 ## Compare a chance-based effect
 

@@ -7,11 +7,17 @@ use resonance_battle::{
 use resonance_content::{
     characters, diagnostics::Diagnostics, items, library::Library, resources::Key,
 };
-use resonance_events::{battle::DefeatPolicy, input::Button, party::Party};
+use resonance_events::{
+    GameplayRandom,
+    battle::{DefeatPolicy, Encounter, Setup},
+    input::Button,
+    party::Party,
+};
 use resonance_game::{
     battle::{
         encounter::{Assets, PrepareOptions, fixtures::native_formation},
         results::Candidate,
+        rewards::{self, EnemyReward, RewardInput},
     },
     field::{FieldInput, shop::Shop},
 };
@@ -22,14 +28,13 @@ mod common;
 const MODS: [&str; 7] = [
     "ghost-wolf",
     "haste",
-    "momentum-ring",
+    "martel-chamber",
     "echo-charm",
     "all-multiply",
     "unison-force",
     "unlock-limit",
 ];
-const SHOPS: [(&str, &str); 5] = [
-    ("momentum-ring", "fighting-spirit"),
+const SHOPS: [(&str, &str); 4] = [
     ("echo-charm", "snow-white"),
     ("all-multiply", "halo"),
     ("unison-force", "marble-s"),
@@ -245,6 +250,59 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
         party.field_leader = Some(lloyd_key.clone());
         party.gald = 100_000;
         party.settings.battle_controls.fill(0);
+        if selected.contains(&"martel-chamber") {
+            let ring = items::Key::new("items/momentum-ring")?;
+            ensure!(
+                !party.items.contains_key(&ring),
+                "loading the mod granted the ring"
+            );
+            let boss = Assets::capture(
+                &mut library.snapshot_with(files)?,
+                menus,
+                session,
+                &party,
+                Setup {
+                    encounter: Encounter::Formation(Key::new(
+                        "battle/formations/martel-chamber/warden",
+                    )?),
+                    arena: Key::new("battle/arenas/martel-chamber")?,
+                    defeat: DefeatPolicy::GameOver,
+                    music: Some(Key::new("audio/music/the-struggle-to-survive")?),
+                    route: [0; 5],
+                },
+                Diagnostics::new(true),
+                &|| false,
+            )?;
+            let [spawn] = boss.enemies.spawns.as_slice() else {
+                anyhow::bail!("the Glass Golem should fight alone");
+            };
+            let enemy = &boss.enemies.resources[spawn.resource];
+            assert_eq!(enemy.monster.name, "Glass Golem");
+            let reward =
+                EnemyReward::from_monster(&enemy.monster_key, &enemy.monster, spawn.variant)?;
+            assert_eq!(
+                (&reward.drops[0], reward.drop_chances[0]),
+                (&Some(ring.clone()), 100)
+            );
+            party = rewards::award(
+                party,
+                session,
+                &boss.catalogue,
+                &menus.titles,
+                RewardInput {
+                    enemies: &[reward],
+                    formation_drops: &boss.enemies.formation_drops,
+                    formation_count: 1,
+                    maximum_combo: 0,
+                    technical_smash_bonus: 0,
+                    level_difference: 0,
+                    modifiers: Default::default(),
+                },
+                GameplayRandom::new(1),
+            )?
+            .party;
+            assert_eq!(party.items.get(&ring), Some(&1));
+        }
         for (name, shop) in SHOPS {
             if !selected.contains(&name) {
                 continue;
@@ -255,7 +313,13 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                 "loading the mod granted an item"
             );
             purchase(resources.clone(), &mut party, &item, shop)?;
-            if matches!(name, "momentum-ring" | "echo-charm") {
+        }
+        for (source, name) in [
+            ("martel-chamber", "momentum-ring"),
+            ("echo-charm", "echo-charm"),
+        ] {
+            if selected.contains(&source) {
+                let item = items::Key::new(format!("items/{name}"))?;
                 let member = party.member_index(&lloyd_key).map_err(anyhow::Error::msg)?;
                 party
                     .equip(session, member, &item)
@@ -268,7 +332,7 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                         .iter()
                         .flatten()
                         .any(|key| key == &item),
-                    "bought gear was not equipped"
+                    "acquired gear was not equipped"
                 );
             }
         }
@@ -291,7 +355,7 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             );
         }
         let basic_key = library.native_key::<resonance_content::arte::document::Entry>(1)?;
-        if selected.contains(&"momentum-ring") || selected.contains(&"echo-charm") {
+        if selected.contains(&"martel-chamber") || selected.contains(&"echo-charm") {
             let index = party.member_index(&lloyd_key).map_err(anyhow::Error::msg)?;
             let level = u8::try_from(
                 library
@@ -432,13 +496,14 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
                 "named voices were not selected"
             );
         }
-        if selected.contains(&"momentum-ring") {
+        if selected.contains(&"martel-chamber") {
             ensure!(
                 core.actors()[lloyd.index()]
                     .equipment
                     .combo_damage
                     .iter()
-                    .any(|curve| curve.per_hit == 1.0 && curve.limit == 20),
+                    .any(|curve| curve.bonus_basis_points(1) == 30
+                        && curve.bonus_basis_points(51) == 1500),
                 "equipment combo policy did not reach the real actor"
             );
             ensure!(
@@ -475,9 +540,10 @@ fn seven_examples_acquire_execute_and_save_alone_and_together() -> Result<()> {
             }
             ensure!(free, "Echo never prepared and settled a free successor");
         }
-        for (name, _) in SHOPS.into_iter().filter(|(name, _)| {
-            selected.contains(name) && !matches!(*name, "momentum-ring" | "echo-charm")
-        }) {
+        for (name, _) in SHOPS
+            .into_iter()
+            .filter(|(name, _)| selected.contains(name) && *name != "echo-charm")
+        {
             ready(&mut candidate, &mut core, lloyd)?;
             let key = items::Key::new(format!("items/{name}"))?;
             let item = menus.item_ui_handle(&key)?;
