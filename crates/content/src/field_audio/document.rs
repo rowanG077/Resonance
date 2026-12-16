@@ -151,6 +151,17 @@ impl Definition {
                 resolved.sounds.insert(key.clone(), definition);
             }
         }
+        // The battle transition plays this cue directly, outside the scene command queue.
+        if let Some(key) = resolved
+            .bindings
+            .sounds
+            .find(super::ServiceCue::BattleEntry as u32)
+            && !resolved.sounds.contains_key(key)
+        {
+            resolved
+                .sounds
+                .insert(key.clone(), snapshot.capture_resource(key)?);
+        }
         Ok(resolved)
     }
 }

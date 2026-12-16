@@ -66,7 +66,7 @@ pub fn test_fixture() -> Settings {
         effects: FieldEffects {
             emote_texture: sprite.texture.clone(),
             status_texture: sprite.texture.clone(),
-            flashback_mask: None,
+            flashback_mask: sprite.texture.clone(),
             sprites: effect::sprite::all()
                 .map(|id| (id, sprite.clone()))
                 .collect(),
