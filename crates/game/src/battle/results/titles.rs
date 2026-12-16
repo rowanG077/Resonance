@@ -4,7 +4,6 @@ use anyhow::{Context, Result};
 use resonance_battle::{Actor, ActorId, Control, Ledger};
 use resonance_content::{characters, resources::NativeBindings, session::SessionData, titles};
 use resonance_events::party::{Member, Party};
-use std::collections::BTreeMap;
 use symphonia_constants::{FormationId, TechniqueId, TitleId};
 
 fn grant_title(
@@ -147,11 +146,8 @@ pub(super) fn award(
                     grant_equipment(member, &mut notices);
                 }
                 if eligible {
-                    let key = namespace
-                        .document::<BTreeMap<CharacterKey, NativeBindings<titles::Entry>>>(
-                            "bindings/titles.jsonc",
-                        )?
-                        .get(&owner)
+                    let key = owner
+                        .bindings::<titles::Entry>(namespace)?
                         .context("native title owner is missing")?
                         .target(u32::from(title.local_id()))?;
                     grant_title(member, &owner, key, &mut notices);
@@ -307,14 +303,10 @@ mod tests {
         super::super::test_support::native_key(session(), u32::from(role as u8)).unwrap()
     }
     fn title(role: Character, selector: u8) -> TitleKey {
-        session()
-            .namespace
-            .as_ref()
+        character(role)
+            .bindings::<titles::Entry>(session().namespace.as_ref().unwrap())
             .unwrap()
-            .document::<BTreeMap<CharacterKey, NativeBindings<titles::Entry>>>(
-                "bindings/titles.jsonc",
-            )
-            .unwrap()[&character(role)]
+            .unwrap()
             .target(u32::from(selector))
             .unwrap()
             .clone()
@@ -453,14 +445,10 @@ mod tests {
         .into_iter()
         .map(|notice| match notice {
             ResultNotice::Title { title, .. } => u8::try_from(
-                session()
-                    .namespace
-                    .as_ref()
+                character(role)
+                    .bindings::<titles::Entry>(session().namespace.as_ref().unwrap())
                     .unwrap()
-                    .document::<BTreeMap<CharacterKey, NativeBindings<titles::Entry>>>(
-                        "bindings/titles.jsonc",
-                    )
-                    .unwrap()[&character(role)]
+                    .unwrap()
                     .original(&title)
                     .unwrap(),
             )
@@ -623,14 +611,10 @@ mod tests {
             notices
                 .iter()
                 .map(|notice| match notice {
-                    ResultNotice::Title { title: key, .. } => session()
-                        .namespace
-                        .as_ref()
+                    ResultNotice::Title { title: key, .. } => character(Character::Zelos)
+                        .bindings::<titles::Entry>(session().namespace.as_ref().unwrap())
                         .unwrap()
-                        .document::<BTreeMap<CharacterKey, NativeBindings<titles::Entry>>>(
-                            "bindings/titles.jsonc"
-                        )
-                        .unwrap()[&character(Character::Zelos)]
+                        .unwrap()
                         .original(key)
                         .unwrap()
                         as u8,

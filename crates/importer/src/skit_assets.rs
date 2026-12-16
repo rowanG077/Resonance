@@ -3,6 +3,7 @@
 //! never enter the cooked library.
 use crate::{dol, output, text};
 use anyhow::{Context, Result, ensure};
+use resonance_content::characters::CharacterBound;
 use resonance_content::{
     overworld::PartyCharacter,
     resources::{NativeBindings, Resource},
@@ -306,7 +307,10 @@ impl Projection {
             characters: crate::authoring::read_json(library, "bindings/characters.jsonc")?,
             fields: crate::authoring::read_json(library, "bindings/fields.jsonc")?,
             items: crate::authoring::read_json(library, "bindings/items.jsonc")?,
-            titles: crate::authoring::read_json(library, "bindings/titles.jsonc")?,
+            titles: crate::authoring::read_json(
+                library,
+                resonance_content::titles::Entry::BINDINGS,
+            )?,
             skits,
         })
     }

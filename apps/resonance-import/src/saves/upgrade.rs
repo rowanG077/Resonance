@@ -3,16 +3,11 @@
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     appearance, arte, battle_rules, characters, cooking, costumes, ex_skills, field, figurine,
-    items,
-    library::Library,
-    menu_data::world_map,
-    monster,
-    overworld::landmarks,
-    resources::{NativeBindings, Resource},
-    skit, titles,
+    items, library::Library, menu_data::world_map, monster, overworld::landmarks,
+    resources::Resource, skit, titles,
 };
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use symphonia_constants::{FieldId, PartyCharacterId, RecipeId};
 
 type Record = Map<String, Value>;
@@ -36,15 +31,13 @@ fn binding<T: Resource>(library: &Library) -> impl Fn(u32) -> Result<String> {
     |id| Ok(library.native_asset(T::FAMILY, id)?.key)
 }
 
-fn owned<'a, T: Resource>(
+fn owned<'a, T: characters::CharacterBound>(
     library: &'a Library,
-    path: &str,
     owner: &characters::Key,
 ) -> Result<impl Fn(u32) -> Result<String> + 'a + use<'a, T>> {
-    let bindings = library
-        .document::<BTreeMap<characters::Key, NativeBindings<T>>>(path)?
-        .get(owner)
-        .with_context(|| format!("{path} lacks {owner}"))?;
+    let bindings = owner
+        .bindings::<T>(library)?
+        .with_context(|| format!("{} lacks {owner}", T::BINDINGS))?;
     Ok(|id| bindings.target(id).map(ToString::to_string))
 }
 
@@ -112,10 +105,9 @@ fn member(
     story_flags: Option<&BTreeSet<u16>>,
 ) -> Result<()> {
     let character = library.native_key::<characters::Entry>(owner.into())?;
-    let title = owned::<titles::Entry>(library, "bindings/titles.jsonc", &character)?;
-    let costume = owned::<costumes::Entry>(library, "bindings/costumes.jsonc", &character)?;
-    let compound =
-        owned::<ex_skills::Skill>(library, "bindings/compound-ex-skills.jsonc", &character)?;
+    let title = owned::<titles::Entry>(library, &character)?;
+    let costume = owned::<costumes::Entry>(library, &character)?;
+    let compound = owned::<ex_skills::Skill>(library, &character)?;
     let arte = |id| {
         // The released importer shipped this additional arte with a fixed ID.
         if id == 260 {

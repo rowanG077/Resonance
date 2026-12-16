@@ -1,10 +1,10 @@
 //! Wrap a typed checkpoint in the current save format; never opens a device.
 use anyhow::{Context as ContextExt, Result, bail, ensure};
-use resonance_content::{library::Library, resources::NativeBindings, session::SessionData};
+use resonance_content::{library::Library, session::SessionData};
 use resonance_game::field::FieldCheckpoint;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{fs, path::Path};
 
 #[derive(Deserialize)]
 struct ObservedStats {
@@ -62,10 +62,6 @@ fn register_party_stats(
         .iter()
         .map(|id| library.native_key::<resonance_content::characters::Entry>(u32::from(*id)))
         .collect::<Result<Vec<_>>>()?;
-    let titles = files.document::<BTreeMap<
-        resonance_content::characters::Key,
-        NativeBindings<resonance_content::titles::Entry>,
-    >>("bindings/titles.jsonc")?;
     let party = &mut checkpoint.progress.party;
     ensure!(
         observed_formation == party.formation
@@ -94,8 +90,8 @@ fn register_party_stats(
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
-        let title = titles
-            .get(&owner)
+        let title = owner
+            .bindings::<resonance_content::titles::Entry>(&library)?
             .context("missing observed title bindings")?
             .target(u32::from(observed.title))?;
         ensure!(

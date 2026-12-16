@@ -7,6 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const PATH: &str = "game/ex-skills.jsonc";
 pub type Key = crate::resources::Key<Skill>;
+
+impl crate::characters::CharacterBound for Skill {
+    const BINDINGS: &'static str = "bindings/compound-ex-skills.jsonc";
+}
 impl crate::resources::Resource for Skill {
     const FAMILY: &'static str = "ex-skill";
     const ROOT: &'static str = "ex-skills";

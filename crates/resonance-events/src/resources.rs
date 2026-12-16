@@ -1,8 +1,9 @@
 use resonance_content::{
-    characters, costumes,
+    characters::{self, CharacterBound},
+    costumes,
     field::document::{Model, ModelKey, ResourceSelection},
     items,
-    resources::{Key, NativeBindings, Resource},
+    resources::{Key, Resource},
     titles,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,44 +141,14 @@ impl ResourceLibrary {
             .map_err(|e| format!("{e:#}"))
     }
 
-    fn character_bindings<T: Resource>(
-        &self,
-        path: &str,
-        owner: &characters::Key,
-    ) -> Result<Option<&NativeBindings<T>>, String> {
-        Ok(self
-            .namespace()?
-            .document::<BTreeMap<characters::Key, NativeBindings<T>>>(path)
-            .map_err(|e| e.to_string())?
-            .get(owner))
+    fn native_title(&self, number: i32) -> Result<Option<&titles::Key>, String> {
+        // Negative query sentinels are unbound even without a loaded library.
+        let Ok(packed) = u16::try_from(number) else {
+            return Ok(None);
+        };
+        titles::Key::from_native(self.namespace()?, packed).map_err(|e| e.to_string())
     }
 
-    fn native_title(&self, number: i32) -> Result<Option<titles::Key>, String> {
-        let Ok(number) = u16::try_from(number) else {
-            return Ok(None);
-        };
-        let library = self.namespace()?;
-        let Some(owner) = library
-            .native_asset_if_bound(characters::Entry::FAMILY, u32::from((number >> 8) + 1))
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(None);
-        };
-        if !library.contains_key("bindings/titles.jsonc") {
-            return Ok(None);
-        }
-        let owner = characters::Key::new(owner.key).map_err(|e| e.to_string())?;
-        let key = self
-            .character_bindings::<titles::Entry>("bindings/titles.jsonc", &owner)?
-            .and_then(|bindings| bindings.find(u32::from(number & 255)))
-            .cloned();
-        if let Some(key) = &key
-            && self.entry(key)?.character != owner
-        {
-            return Err("native title binding belongs to another character".into());
-        }
-        Ok(key)
-    }
     /// Bind an original selector in its command-specific domain, then require a prepared entry.
     pub(crate) fn native_key<T: Resource>(&self, domain: &str, id: u32) -> Result<Key<T>, String> {
         let reference = self
@@ -280,8 +251,9 @@ impl ResourceLibrary {
     ) -> Result<costumes::Key, String> {
         let key = match value {
             NativeValue::Asset(_) => self.key(value)?,
-            NativeValue::Scalar(id) => self
-                .character_bindings::<costumes::Entry>("bindings/costumes.jsonc", owner)?
+            NativeValue::Scalar(id) => owner
+                .bindings::<costumes::Entry>(self.namespace()?)
+                .map_err(|e| e.to_string())?
                 .ok_or("character has no native costume selectors")?
                 .target(*id as u32)
                 .map_err(|e| e.to_string())?
@@ -774,11 +746,12 @@ impl symphonia_script_vm::NativeAssetResolver for ResourceLibrary {
         if asset.family == costumes::Entry::FAMILY {
             let key = Key::<costumes::Entry>::new(asset.key.clone()).map_err(|e| e.to_string())?;
             let owner = &self.entry(&key)?.character;
-            if !library.contains_key("bindings/costumes.jsonc") {
+            if !library.contains_key(costumes::Entry::BINDINGS) {
                 return Ok(false);
             }
-            return Ok(self
-                .character_bindings::<costumes::Entry>("bindings/costumes.jsonc", owner)?
+            return Ok(owner
+                .bindings::<costumes::Entry>(library)
+                .map_err(|e| e.to_string())?
                 .and_then(|bindings| bindings.find(number as u32))
                 == Some(&key));
         }
@@ -796,25 +769,18 @@ impl symphonia_script_vm::NativeAssetResolver for ResourceLibrary {
         let library = self.namespace()?;
         library.validate_asset(asset).map_err(|e| e.to_string())?;
         if asset.family == titles::Entry::FAMILY {
-            let key = Key::<titles::Entry>::new(asset.key.clone()).map_err(|e| e.to_string())?;
-            let owner = &self.entry(&key)?.character;
-            let local = self
-                .character_bindings::<titles::Entry>("bindings/titles.jsonc", owner)?
-                .ok_or("character has no native title selectors")?
-                .original(&key)
-                .map_err(|e| e.to_string())?;
-            let original = library
-                .original_asset(Self::asset(owner).asset_ref().unwrap())
-                .map_err(|e| e.to_string())?;
-            if !(1..=256).contains(&original) || local > 255 {
-                return Err("native title selector exceeds packed16 layout".into());
-            }
-            return Ok((((original - 1) << 8) | local) as i32);
+            let key = titles::Key::new(asset.key.clone()).map_err(|e| e.to_string())?;
+            return key
+                .native_id(library)
+                .map(i32::from)
+                .map_err(|e| e.to_string());
         }
         let id = if asset.family == costumes::Entry::FAMILY {
             let key = Key::<costumes::Entry>::new(asset.key.clone()).map_err(|e| e.to_string())?;
             let owner = &self.entry(&key)?.character;
-            self.character_bindings::<costumes::Entry>("bindings/costumes.jsonc", owner)?
+            owner
+                .bindings::<costumes::Entry>(library)
+                .map_err(|e| e.to_string())?
                 .ok_or("character has no native costume selectors")?
                 .original(&key)
                 .map_err(|e| e.to_string())?

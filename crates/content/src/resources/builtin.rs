@@ -1,5 +1,6 @@
 //! The application registers each actual Rust document family once here.
 use super::{NativeBindings, Registry, Resource, Selectors, registry::DocumentRegistration};
+use crate::characters::CharacterBound;
 use crate::skit::document::portraits;
 use crate::{
     arte, battle_enemy, battle_event, battle_model, battle_rules, battle_stage, characters,
@@ -402,7 +403,7 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     registry
         .fixed::<BTreeMap<characters::Key, NativeBindings<titles::Entry>>>(
             "title_bindings",
-            "bindings/titles.jsonc",
+            titles::Entry::BINDINGS,
         )?
         .validate_links(|bindings, _, library| {
             characters::validate_bindings(bindings, |owner, title| {
@@ -412,7 +413,7 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     registry
         .fixed::<BTreeMap<characters::Key, NativeBindings<costumes::Entry>>>(
             "costume_bindings",
-            "bindings/costumes.jsonc",
+            costumes::Entry::BINDINGS,
         )?
         .validate_links(|bindings, _, library| {
             characters::validate_bindings(bindings, |owner, costume| {
@@ -422,7 +423,7 @@ fn build() -> Result<(Registry, symphonia_script::schema::TypeId)> {
     registry
         .fixed::<BTreeMap<characters::Key, NativeBindings<ex_skills::Skill>>>(
             "compound_ex_skill_bindings",
-            "bindings/compound-ex-skills.jsonc",
+            ex_skills::Skill::BINDINGS,
         )?
         .validate_links(|bindings, _, library| {
             // The native selector identifies a recipe. A mod can replace the

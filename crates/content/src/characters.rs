@@ -51,6 +51,22 @@ mod tests;
 
 pub type Key = crate::resources::Key<Entry>;
 
+/// Original selectors in these tables are local to one character.
+pub trait CharacterBound: crate::resources::Resource {
+    const BINDINGS: &'static str;
+}
+
+impl Key {
+    pub fn bindings<'a, T: CharacterBound>(
+        &self,
+        library: &'a crate::library::Library,
+    ) -> Result<Option<&'a crate::resources::NativeBindings<T>>> {
+        Ok(library
+            .document::<BTreeMap<Key, crate::resources::NativeBindings<T>>>(T::BINDINGS)?
+            .get(self))
+    }
+}
+
 /// Check the declared owner, without assuming that directory names or native
 /// selectors identify the character. Point to both documents on a mismatch.
 pub(crate) fn require_owner<T: crate::resources::Resource>(
