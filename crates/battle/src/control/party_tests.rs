@@ -57,7 +57,7 @@ fn unaffordable_assist_warns_on_the_recipient_once_per_press() -> Result<()> {
                 controllers: vec![input],
                 ..Default::default()
             })?;
-            assert_eq!(frame.cues, [rejection.clone()]);
+            assert_eq!(frame.cues, std::slice::from_ref(&rejection));
             assert_eq!(frame.actors[recipient.index()].tp, 0);
             assert!(battle.pending_technique(recipient).is_none());
             assert_eq!(battle.ledger.achievements[owner.index()].assist_commands, 0);

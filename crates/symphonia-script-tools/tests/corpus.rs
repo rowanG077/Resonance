@@ -117,7 +117,7 @@ fn original_items_flags_and_dialogue_keep_their_reviewed_operand_meanings() {
         );
         bytes += original.len();
         message_uses += result.message_identities.len();
-        check_message_operands(&original, &result.message_identities, &registry);
+        check_message_operands(&original, &result.message_identities, registry);
         for identity in &result.identities {
             if identity.domain == "items::ItemId" {
                 assert!(

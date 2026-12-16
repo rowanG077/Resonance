@@ -115,7 +115,7 @@ fn named_ex_combinations_starting_state_captions_and_foraging_are_editable() -> 
     party.validate(&data)?;
     assert_eq!(
         party.members[0].active_compound_ex(&menu.ex_skills),
-        [compound.clone()]
+        std::slice::from_ref(&compound)
     );
     assert_eq!(
         party.members[0].recent_compound_ex_skills,

@@ -40,7 +40,7 @@ fn repetitions_keep_fresh_and_shared_randomness_and_previous_particle_targets() 
         authored[0]["repeat"] = repetitions.into();
         let events = read(authored.clone())?;
         assert_eq!(events.len(), repetitions as usize * 3);
-        for (iteration, group) in events.chunks_exact(3).enumerate() {
+        for (iteration, group) in events.as_chunks::<3>().0.iter().enumerate() {
             assert_eq!(
                 group.iter().map(|e| e.at).collect::<Vec<_>>(),
                 [2, 4, 5].map(|t| t + iteration as u32 * 5)

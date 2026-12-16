@@ -291,7 +291,7 @@ mod tests {
             sight_angle: 90.,
             sight_distance: 600.,
             alerted: false,
-            event_parameters: [0; 2],
+            event_parameters: Default::default(),
             pause_ticks: 0,
             pause_outside_view: false,
             script_flag: false,

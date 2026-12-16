@@ -215,7 +215,7 @@ pub(crate) mod tests {
                 };
                 assert_eq!(contact.duration, 2);
                 assert_eq!(
-                    serde_json::to_value(&contact.hit)?,
+                    serde_json::to_value(contact.hit)?,
                     serde_json::to_value(&projectile.bindings.hit)?
                 );
             }

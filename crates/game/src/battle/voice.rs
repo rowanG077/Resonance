@@ -180,12 +180,11 @@ impl<'a> Resolver<'a> {
             (&sequence.chant, sequence.chant_ticks),
             (&sequence.fallback, sequence.fallback_ticks),
         ] {
-            if let Some(key) = key {
-                if let Some(sound) =
+            if let Some(key) = key
+                && let Some(sound) =
                     resolve(self.sound(key, resonance_content::sound::Role::ActionVoice)?)?
-                {
-                    return Ok(Some((sound, ticks)));
-                }
+            {
+                return Ok(Some((sound, ticks)));
             }
         }
         Ok(None)

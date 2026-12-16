@@ -6,6 +6,8 @@ use symphonia_script::schema::{AssetSchema, Field, Graph, Shape, TypeId};
 
 pub(crate) type Erased = Arc<dyn Any + Send + Sync>;
 pub(crate) type Admitted = Box<dyn Any + Send + Sync>;
+type NativeEntries = fn(&Erased) -> Box<dyn Iterator<Item = (u32, &str)> + '_>;
+
 type Admit = Box<dyn Fn(&Value) -> Result<Admitted> + Send + Sync>;
 type Collect = fn(Vec<(String, Admitted)>) -> Result<Erased>;
 type Links = Box<dyn Fn(&Erased, &str, &crate::library::Library) -> Result<()> + Send + Sync>;
@@ -21,7 +23,7 @@ pub(crate) enum Selectors<T> {
 pub(crate) struct NativeAdapter {
     pub path: String,
     pub target: fn(&Erased, u32) -> Option<&str>,
-    pub entries: fn(&Erased) -> Box<dyn Iterator<Item = (u32, &str)> + '_>,
+    pub entries: NativeEntries,
     pub projects_original: bool,
     pub check: Option<Predicate>,
 }
@@ -391,7 +393,6 @@ impl Registry {
                     .iter()
                     .map(|descriptor| Field {
                         name: descriptor.field.clone(),
-                        aliases: Vec::new(),
                         ty: descriptor.collection,
                         optional: false,
                         flatten: false,

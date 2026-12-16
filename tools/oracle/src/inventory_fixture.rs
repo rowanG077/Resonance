@@ -12,12 +12,12 @@ const RAM_SIZE: usize = 0x1800000;
 /// Original persistent-condition word, shared with the paired observation check.
 pub(super) fn conditions(member: &resonance_events::party::Member) -> u32 {
     let ailments = member.ailments;
-    u32::from(ailments.poison.has_mild()) * 0x20
-        | u32::from(ailments.poison.has_severe()) * 0x40
-        | u32::from(ailments.paralysis) * 0x80
-        | u32::from(ailments.petrified) * 0x100
-        | u32::from(ailments.curse) * 0x200
-        | u32::from(member.hp == 0) * 0x8000_0000
+    (u32::from(ailments.poison.has_mild()) * 0x20)
+        | (u32::from(ailments.poison.has_severe()) * 0x40)
+        | (u32::from(ailments.paralysis) * 0x80)
+        | (u32::from(ailments.petrified) * 0x100)
+        | (u32::from(ailments.curse) * 0x200)
+        | (u32::from(member.hp == 0) * 0x8000_0000)
 }
 fn set_conditions(member: &mut resonance_events::party::Member, bits: u32) -> Result<()> {
     use resonance_events::party::{Ailments, Poison};
@@ -501,8 +501,10 @@ pub(super) fn run(
         .map(item_key)
         .collect::<Result<BTreeSet<_>>>()?;
     let mut recent_ids = ram[session + 0x10e4..session + 0x1124]
-        .chunks_exact(2)
-        .map(|bytes| u16::from_be_bytes(bytes.try_into().unwrap()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|bytes| u16::from_be_bytes(*bytes))
         .take_while(|id| *id != 0)
         .collect::<Vec<_>>();
     let source_recent = recent_ids

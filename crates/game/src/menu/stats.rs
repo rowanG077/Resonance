@@ -5,10 +5,12 @@ use resonance_events::party::{Member, Stats};
 use std::collections::BTreeMap;
 use symphonia_constants::EquipmentSlot;
 
+type BattleRoster = [(resonance_battle::ActorId, CharacterKey)];
+
 #[derive(Clone, Copy, Default)]
 pub struct Projection<'a> {
     kills: Option<&'a BTreeMap<CharacterKey, u16>>,
-    pending: Option<(&'a [(resonance_battle::ActorId, CharacterKey)], &'a [u16])>,
+    pending: Option<(&'a BattleRoster, &'a [u16])>,
 }
 
 impl<'a> Projection<'a> {
@@ -21,7 +23,7 @@ impl<'a> Projection<'a> {
 
     pub(crate) fn with_battle(
         mut self,
-        roster: &'a [(resonance_battle::ActorId, CharacterKey)],
+        roster: &'a BattleRoster,
         ledger: &'a resonance_battle::Ledger,
     ) -> Self {
         self.pending = Some((roster, &ledger.kills));

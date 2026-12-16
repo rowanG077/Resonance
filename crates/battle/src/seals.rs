@@ -125,8 +125,8 @@ impl Battle {
                 inputs.seal(
                     crate::random_inputs::Key {
                         clock: self.ledger.elapsed_ticks,
-                        owner: owner,
-                        target: target,
+                        owner,
+                        target,
                         action: action.0,
                         contact,
                     },

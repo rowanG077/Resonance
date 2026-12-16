@@ -35,13 +35,15 @@ impl Placement {
     }
 }
 
+type Attraction<'a> = dyn Fn(usize, &Chain) -> f32 + 'a;
+
 pub(super) fn apply(
     chains: &[Chain],
     simulations: &mut [Simulation],
     pose: &mut Palette,
     placement: Placement,
     advance: bool,
-    body_attraction: Option<&dyn Fn(usize, &Chain) -> f32>,
+    body_attraction: Option<&Attraction<'_>>,
 ) -> Result<()> {
     if simulations.is_empty() {
         return Ok(());

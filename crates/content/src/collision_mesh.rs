@@ -181,7 +181,7 @@ fn read_node(
                 };
                 group.vertices.push(from_gltf(position));
             }
-            for triangle in indices.chunks_exact(3) {
+            for triangle in indices.as_chunks::<3>().0 {
                 let mut face = [0; 3];
                 for (slot, &index) in triangle.iter().enumerate() {
                     ensure!(
