@@ -331,6 +331,18 @@ fn recovery_uses_equipment_and_ex_skill_vital_bonuses() -> anyhow::Result<()> {
     value["party"]["members"][0]["tp"] = json!(9999);
     let party = load(value, &data)?;
     assert_eq!((party.members[0].hp, party.members[0].tp), (175, 35));
+    let mut without = data.clone();
+    std::sync::Arc::make_mut(without.rules.as_mut().unwrap())
+        .ex_skills
+        .characters
+        .remove(&key(0));
+    let round_trip =
+        |party, data: &SessionData| load(serde_json::to_value(SavedProgress::new(party))?, data);
+    let parked = round_trip(party, &without)?;
+    assert_eq!(parked.members[0].ex_gems, [0; 4]);
+    let restored = round_trip(round_trip(parked, &without)?, &data)?;
+    assert_eq!(restored.members[0].ex_gems, [1, 0, 0, 0]);
+    assert_eq!(restored.members[0].ex_skills[0], Some(key(31)));
     Ok(())
 }
 

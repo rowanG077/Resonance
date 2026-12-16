@@ -47,6 +47,7 @@ struct Loadout {
     unison_arte: Option<ArteKey>,
     arte_bindings: Vec<(usize, ArteBinding)>,
     assist_shortcuts: [Option<TechniqueShortcut>; 2],
+    ex_gems: [u8; 4],
     ex_skills: [Option<ExSkillKey>; 4],
     compound_ex_skills: BTreeSet<ExSkillKey>,
     recent_compound_ex_skills: BTreeSet<ExSkillKey>,
@@ -363,6 +364,13 @@ impl Loadout {
             .rules
             .as_ref()
             .and_then(|rules| rules.ex_skills.characters.get(owner));
+        if ex.is_none() {
+            if member.ex_gems != [0; 4] {
+                self.ex_gems = std::mem::take(&mut member.ex_gems);
+            }
+        } else if self.ex_gems != [0; 4] {
+            member.ex_gems = std::mem::take(&mut self.ex_gems);
+        }
         for (index, old) in self.ex_skills.iter_mut().enumerate() {
             // The player may have assigned this skill to another gem.
             if old.is_some() && member.ex_skills.contains(old) {
