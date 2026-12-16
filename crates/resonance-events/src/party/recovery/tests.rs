@@ -449,6 +449,33 @@ fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow:
 }
 
 #[test]
+fn partial_roster_restoration_preserves_battle_order() -> anyhow::Result<()> {
+    let mut data = super::super::tests::data();
+    let mut party = Party::new(&data, Default::default())?;
+    let original: Vec<_> = (0..5).map(key).collect();
+    party.formation = original.clone();
+    let second = data.characters.remove(&key(1)).unwrap();
+    let fourth = data.characters.remove(&key(3)).unwrap();
+    let resume =
+        |party, data: &SessionData| load(serde_json::to_value(SavedProgress::new(party))?, data);
+    party = resume(party, &data)?;
+    data.characters.insert(key(3), fourth);
+    party = resume(party, &data)?;
+    assert_eq!(party.formation, [key(0), key(2), key(3), key(4)]);
+    data.characters.insert(key(1), second);
+    party = resume(party, &data)?;
+    assert_eq!(party.formation, original);
+    assert!(
+        party
+            .members
+            .iter()
+            .map(|m| &m.character)
+            .eq(&data.initial.members)
+    );
+    Ok(())
+}
+
+#[test]
 fn optional_event_record_metadata_cannot_block_save_loading() -> anyhow::Result<()> {
     let data = super::super::tests::data();
     let mut value = saved(&data);
