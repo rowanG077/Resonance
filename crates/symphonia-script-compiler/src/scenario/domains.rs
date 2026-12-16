@@ -16,6 +16,18 @@ fn known<T: TryFrom<i32>>(value: Option<i32>) -> Option<T> {
     T::try_from(value?).ok()
 }
 
+/// Dialogue, actor node names and door names share the scenario string table.
+pub(super) fn message_slot(opcode: u8, index: usize, values: &[Option<i32>]) -> bool {
+    use symphonia_script::NativeCall::*;
+    match (symphonia_script::NativeCall::try_from(opcode), index) {
+        (Ok(ConfigureDialogue), 6 | 7)
+        | (Ok(SetCharacterName | FindActorNode), 1)
+        | (Ok(SetSkitSubtitle), 2) => true,
+        (Ok(FieldSystem), 1) => known(values[0]) == Some(FieldSystemCommand::SelectExitDoor),
+        _ => false,
+    }
+}
+
 fn shared_resource(id: i32) -> bool {
     id >= FIRST_SHARED_FIELD_RESOURCE as i32
 }
