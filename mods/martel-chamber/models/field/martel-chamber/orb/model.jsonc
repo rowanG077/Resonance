@@ -1,0 +1,37 @@
+{
+  "parts": [
+    {
+      "mesh": "models/field/martel-chamber/orb/orb.glb",
+      "materials": [
+        {
+          "meshes": [
+            0
+          ],
+          "cull": "none"
+        },
+        {
+          "meshes": [
+            1
+          ],
+          "cull": "none",
+          "blend": true,
+          "depth_write": false,
+          "draw_order": [
+            1
+          ]
+        },
+        {
+          "meshes": [
+            2
+          ],
+          "cull": "none",
+          "blend": true,
+          "depth_write": false,
+          "draw_order": [
+            2
+          ]
+        }
+      ]
+    }
+  ]
+}
