@@ -185,7 +185,7 @@ pub enum CaptureAt {
     TitleTick(u32),
     MovieFrame(u32),
     BootTick(u32),
-    LoadedField,
+    LoadedScene,
 }
 #[derive(Resource)]
 struct Replay(Option<resonance_game::replay::TitleReplay>);
@@ -275,7 +275,7 @@ pub fn run_with_display(
 ) -> Result<()> {
     let checkpoint = options
         .capture_at
-        .or_else(|| options.saves.load.as_ref().map(|_| CaptureAt::LoadedField))
+        .or_else(|| options.saves.load.as_ref().map(|_| CaptureAt::LoadedScene))
         .zip(options.capture.clone());
     let headless = options.headless();
     info!(

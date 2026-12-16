@@ -9,6 +9,7 @@ struct Args {
     root: PathBuf,
     resolution: resonance_presentation::Resolution,
     save_directory: Option<PathBuf>,
+    mods: Vec<PathBuf>,
     paranoid: bool,
     window: bool,
 }
@@ -17,6 +18,7 @@ impl Args {
     fn parse(mut args: impl Iterator<Item = String>) -> Result<Self> {
         let mut positionals = Vec::new();
         let mut save_directory = None;
+        let mut mods = Vec::new();
         let mut paranoid = false;
         let mut window = false;
         while let Some(arg) = args.next() {
@@ -24,6 +26,11 @@ impl Args {
                 "--window" => {
                     ensure!(!window, "duplicate --window");
                     window = true;
+                }
+                "--mod" => {
+                    let path = args.next().context("--mod PATH")?;
+                    ensure!(!path.starts_with("--"), "--mod PATH");
+                    mods.push(PathBuf::from(path));
                 }
                 "--save-directory" => {
                     ensure!(save_directory.is_none(), "duplicate --save-directory");
@@ -43,7 +50,7 @@ impl Args {
         }
         let mut args = positionals.into_iter();
         let save = args.next().context(
-            "SAVE REPLAY.json OUTPUT [COOKED_ROOT] [WIDTHxHEIGHT] [--save-directory PATH] [--paranoid] [--window]",
+            "SAVE REPLAY.json OUTPUT [COOKED_ROOT] [WIDTHxHEIGHT] [--mod PATH] [--save-directory PATH] [--paranoid] [--window]",
         )?.into();
         let spec = args.next().context("REPLAY.json")?.into();
         let output = args.next().context("OUTPUT")?.into();
@@ -65,6 +72,7 @@ impl Args {
             root,
             resolution,
             save_directory,
+            mods,
             paranoid,
             window,
         })
@@ -86,6 +94,7 @@ fn main() -> Result<()> {
         resonance_presentation::CheckpointRecordingOptions {
             resolution: args.resolution,
             save_directory: args.save_directory.as_deref(),
+            mods: &args.mods,
             paranoid: args.paranoid,
             gamepad: false,
         },
@@ -104,8 +113,11 @@ mod tests {
     fn default_tolerant_and_explicit_paranoid_share_other_options() {
         let normal = parse(&["save", "replay.json", "output"]).unwrap();
         assert!(!normal.paranoid);
+        assert!(normal.mods.is_empty());
         let strict = parse(&[
             "--paranoid",
+            "--mod",
+            "base",
             "save",
             "replay.json",
             "output",
@@ -113,9 +125,12 @@ mod tests {
             "640x480",
             "--save-directory",
             "slots",
+            "--mod",
+            "patch",
         ])
         .unwrap();
         assert!(strict.paranoid);
+        assert_eq!(strict.mods, [PathBuf::from("base"), PathBuf::from("patch")]);
         assert_eq!(strict.save_directory, Some(PathBuf::from("slots")));
         assert_eq!(
             strict.resolution,
@@ -129,6 +144,8 @@ mod tests {
             let base = ["save", "replay.json", "output"];
             for suffix in [
                 vec!["--typo"],
+                vec!["--mod"],
+                vec!["--mod", "--window"],
                 vec!["--save-directory"],
                 vec!["--save-directory", "--paranoid"],
             ] {

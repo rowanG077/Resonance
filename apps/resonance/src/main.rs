@@ -102,7 +102,7 @@ impl Args {
             .or_else(|| self.movie_frame.map(CaptureAt::MovieFrame))
             .or_else(|| self.boot_frame.map(CaptureAt::BootTick))
             .or_else(|| {
-                (self.load.is_some() && self.capture.is_some()).then_some(CaptureAt::LoadedField)
+                (self.load.is_some() && self.capture.is_some()).then_some(CaptureAt::LoadedScene)
             })
     }
 }
@@ -293,7 +293,7 @@ mod tests {
         );
         assert!(matches!(
             args.capture_target(),
-            Some(resonance_presentation::CaptureAt::LoadedField)
+            Some(resonance_presentation::CaptureAt::LoadedScene)
         ));
         for mode in ["--record-music", "--test-overworld"] {
             let mut arguments = vec!["resonance", "--mod", "mods/music", mode];
@@ -308,13 +308,13 @@ mod tests {
     }
 
     #[test]
-    fn loaded_save_capture_uses_the_field_runner_but_play_does_not() {
+    fn loaded_save_capture_uses_the_scene_runner_but_play_does_not() {
         let capture =
             Args::try_parse_from(["resonance", "--load", "save.json", "--capture", "field.png"])
                 .unwrap();
         assert!(matches!(
             capture.capture_target(),
-            Some(resonance_presentation::CaptureAt::LoadedField)
+            Some(resonance_presentation::CaptureAt::LoadedScene)
         ));
         let play = Args::try_parse_from(["resonance", "--load", "save.json"]).unwrap();
         assert!(play.capture_target().is_none());
