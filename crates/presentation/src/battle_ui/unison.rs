@@ -1,6 +1,8 @@
 //! Timed character confirmations execute the independent Unison loadout.
 use super::*;
-use resonance_battle::{ActionKey, ActorId, UnisonFrame, UnisonPhase, UnisonRecipeId};
+use resonance_battle::{
+    ActionKey, ActorAvailability, ActorId, UnisonFrame, UnisonPhase, UnisonRecipeId,
+};
 
 const BUTTONS: [[f32; 2]; 4] = [[528., 320.], [488., 340.], [568., 312.], [512., 288.]];
 const FACE_OFFSETS: [[f32; 2]; 4] = [[16., 16.], [-16., 16.], [16., -16.], [-16., -16.]];
@@ -219,18 +221,26 @@ impl Artwork {
                         [u, v, u + w, v + h],
                         tint,
                     );
-                    let character = frame
+                    if let Some((actor, character)) = frame
                         .actors
                         .iter()
                         .filter(|actor| actor.side == Side::Party)
                         .zip(party.characters)
                         .find(|(actor, _)| actor.control_slot.index() == slot)
-                        .map(|(_, character)| character);
-                    if let Some(character) = character
-                        && let Some(character) = self.character_role(character)?
                     {
                         let [dx, dy] = FACE_OFFSETS[slot];
-                        face(&mut batches, character, [x + dx, y + dy], tint);
+                        if let Some(role) = self.character_role(character)? {
+                            face(&mut batches, role, [x + dx, y + dy], tint);
+                        } else if actor.availability != ActorAvailability::Absent {
+                            party::formation_number(
+                                &mut batches[TEXT],
+                                &self.font,
+                                frame,
+                                slot,
+                                [x + dx + 6., y + dy + 4.],
+                                tint,
+                            )?;
+                        }
                     }
                 }
             }
@@ -252,6 +262,16 @@ impl Artwork {
                                 .characters
                                 .get(index)
                                 .context("Unison row actor is outside party")?,
+                        )
+                    },
+                    |batch, actor, position| {
+                        party::formation_number(
+                            batch,
+                            &self.font,
+                            frame,
+                            frame.actors[actor.index()].control_slot.index(),
+                            position,
+                            [1.; 4],
                         )
                     },
                     [x, y],
@@ -277,11 +297,14 @@ fn row_faces(
     batches: &mut [Batch],
     actors: &[ActorId],
     character: impl Fn(usize) -> Result<Option<Character>>,
+    number: impl Fn(&mut Batch, ActorId, [f32; 2]) -> Result<()>,
     [x, y]: [f32; 2],
 ) -> Result<f32> {
     let mut left = x;
     for actor in actors {
         let Some(character) = character(actor.index())? else {
+            left -= 32.;
+            number(&mut batches[TEXT], *actor, [left + 2., y])?;
             continue;
         };
         left -= notice::face_art(character).0;
@@ -355,7 +378,13 @@ mod tests {
         ] {
             let party = [pair[1].0, pair[0].0];
             let mut batches = vec![Batch::default(); FACES + Character::ALL.len()];
-            let left = row_faces(&mut batches, &actors, |i| Ok(Some(party[i])), [320., 240.])?;
+            let left = row_faces(
+                &mut batches,
+                &actors,
+                |i| Ok(Some(party[i])),
+                |_, _, _| unreachable!(),
+                [320., 240.],
+            )?;
             assert_eq!(left, 248.);
             for (character, u0, u1, x0, x1) in pair {
                 let batch = &batches[FACES + character.index()];

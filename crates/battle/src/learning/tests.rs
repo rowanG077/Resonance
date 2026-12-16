@@ -188,7 +188,8 @@ fn elemental_variant_learns_on_its_fiftieth_use_only_when_enabled() -> Result<()
 fn learns_bases_and_successors_from_eligible_usage() -> Result<()> {
     let mut data = catalogue();
     data.rules[2].learning.requires_story_unlock = true;
-    let mut learner = member(data, &[], 0, &[(1, 49)]);
+    let mut learner = member(data, &[], 0, &[(1, 49), (4, 20)]);
+    assert_eq!(learner.counts(), &[(TechniqueId(1), 49)].into());
     assert_eq!(
         learner.select_after_count(attempt(None), |_| true, || 0)?,
         Some(TechniqueId(1))
@@ -272,13 +273,32 @@ fn learning_requires_eligible_actions() -> Result<()> {
 
 #[test]
 fn excludes_opposite_successor_and_missing_prerequisites() -> Result<()> {
+    let mut data = catalogue();
+    data.rules.push(Default::default());
+    data.allowed.extend([key(4), key(5)]);
+    let successor = &mut data.rules[2].learning;
+    // Original successor links can disagree with the destination's route.
+    successor.route = Some(LearningRoute::Strike);
+    successor.prerequisites = vec![LearningPrerequisite {
+        any_of: vec![key(4)],
+        minimum_uses: 25,
+    }];
+    successor.excludes = vec![key(5)];
+    for (known, uses) in [(&[1, 4][..], 24), (&[1, 4, 5], 25), (&[1, 3, 4], 25)] {
+        let learner = member(data.clone(), known, 0, &[(1, 50), (4, uses)]);
+        assert_eq!(
+            learner.select_after_count(attempt(Some(1)), |_| true, || panic!("ineligible roll"))?,
+            None
+        );
+    }
+    let learner = member(data, &[1, 4], 0, &[(1, 50), (4, 25)]);
     assert_eq!(
-        member(catalogue(), &[1, 3], 0, &[(1, 50)]).select_after_count(
-            attempt(Some(1)),
-            |_| true,
-            || 0
-        )?,
+        learner.select_after_count(attempt(Some(1)), |_| true, || 99)?,
         None
+    );
+    assert_eq!(
+        learner.select_after_count(attempt(Some(1)), |_| true, || 0)?,
+        Some(TechniqueId(2))
     );
     let mut data = catalogue();
     data.rules[1].learning.prerequisites = vec![LearningPrerequisite {

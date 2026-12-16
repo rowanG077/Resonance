@@ -24,12 +24,12 @@ fn equip(candidate: &mut Candidate, weapon: u16) -> Result<()> {
         u32::from(weapon),
     )?;
     ensure!(
-        candidate
-            .menu_party
-            .as_mut()
-            .unwrap()
-            .equip_slot(&candidate.session, 0, 0, Some(&weapon))
-            .map_err(anyhow::Error::msg)?,
+        candidate.menu_party.as_mut().unwrap().equip_slot(
+            &candidate.session,
+            0,
+            0,
+            Some(&weapon)
+        )?,
         "weapon edit did not change inventory"
     );
     Ok(())

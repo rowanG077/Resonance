@@ -99,6 +99,35 @@ fn left(slot: usize) -> f32 {
     12. + slot as f32 * CARD_SPACING
 }
 
+/// Match the Strategy rows, which follow party rotation and omit absent actors.
+pub(super) fn formation_number(
+    batch: &mut Batch,
+    font: &BitmapFont,
+    frame: &BattleFrame,
+    slot: usize,
+    [x, y]: [f32; 2],
+    tint: [f32; 4],
+) -> Result<()> {
+    let row = frame
+        .actors
+        .iter()
+        .filter(|actor| {
+            actor.side == Side::Party
+                && actor.availability != resonance_battle::ActorAvailability::Absent
+                && actor.control_slot.index() < slot
+        })
+        .count();
+    let glyph = font
+        .glyphs
+        .get(&['1', '2', '3', '4'][row])
+        .context("missing formation number")?;
+    let [u, v, w, h] = glyph.rect.map(|n| n as f32);
+    let uv = [u, v, u + w, v + h];
+    batch.quad([x + 2., y + 2., x + 22., y + 26.], uv, [0., 0., 0., 0.5]);
+    batch.quad([x, y, x + 20., y + 24.], uv, tint);
+    Ok(())
+}
+
 pub(super) fn card_rect(slot: usize) -> [f32; 4] {
     let x = left(slot);
     [x, TOP + 8., x + CARD_SPACING, TOP + 72.]
@@ -447,7 +476,8 @@ impl Artwork {
                     .and_then(|n| n.frame.actors.get(id))
                     .map(|a| (a, time.visit)),
             );
-            if let Some(character) = self.character_role(character)?.map(|role| role.index())
+            let role = self.character_role(character)?;
+            if let Some(character) = role.map(|role| role.index())
                 && self.art.portraits[character].is_some()
             {
                 let source_top = f32::from(portrait.row) * 64.;
@@ -462,6 +492,15 @@ impl Artwork {
                     [1., source_top + 1., 63., source_top + 63.],
                     portrait.color,
                 );
+            } else if role.is_none() {
+                formation_number(
+                    &mut digits,
+                    &self.art.font,
+                    frame,
+                    slot,
+                    [x + 14., TOP + 22. + portrait.offset_y],
+                    portrait.color,
+                )?;
             }
             status_badges(
                 &mut stat_icons,
@@ -479,7 +518,7 @@ impl Artwork {
                     self.windows.input_atlas(),
                     &self.settings.keymap,
                     resonance_content::input::StandardAction::Confirm,
-                    self.numbers.presentation_tick / 8 % 2 != 0,
+                    !(self.numbers.presentation_tick / 8).is_multiple_of(2),
                     self.windows.prompt_device(),
                 )
                 .map(|v| v as f32);

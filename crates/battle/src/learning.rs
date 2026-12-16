@@ -144,12 +144,13 @@ impl LearningCatalogue {
             entry.level != 0 && entry.current.is_subset(&allowed),
             "invalid learning member"
         );
+        // Saved usage can outlive an arte's place on this character's learning list.
+        entry.counts.retain(|id, _| allowed.contains(id));
         ensure!(
             entry
                 .counts
-                .iter()
-                .all(|(id, count)| allowed.contains(id)
-                    && *count <= resonance_content::arte::MAX_USES),
+                .values()
+                .all(|count| *count <= resonance_content::arte::MAX_USES),
             "invalid technique usage history"
         );
         for &id in &entry.current {
@@ -290,11 +291,8 @@ impl LearningMember {
                 if !available(next)
                     || !self.eligible(next, attempt)
                     || self.count(current) < requirements.parent_uses
-                    || if both_paths {
-                        !self.base_eligible(requirements)
-                    } else {
-                        opposite.is_some_and(|id| self.learned(id))
-                    }
+                    || (!both_paths && opposite.is_some_and(|id| self.learned(id)))
+                    || !self.meets_arte_requirements(requirements)
                 {
                     continue;
                 }
@@ -330,19 +328,22 @@ impl LearningMember {
             None => true,
         };
         (route_matches || self.catalogue.learn_both_arte_paths)
-            && !rule.excludes.iter().any(|&id| {
-                let opposite_path = rule
-                    .route
-                    .zip(self.catalogue.row(id).learning.route)
-                    .is_some_and(|(candidate, excluded)| candidate != excluded);
-                self.learned(id) && !(self.catalogue.learn_both_arte_paths && opposite_path)
-            })
-            && rule.prerequisites.iter().all(|group| {
-                group
-                    .any_of
-                    .iter()
-                    .any(|&id| self.learned(id) && self.count(id) >= group.minimum_uses)
-            })
+            && self.meets_arte_requirements(rule)
+    }
+
+    fn meets_arte_requirements(&self, rule: &LearningRules<TechniqueId>) -> bool {
+        !rule.excludes.iter().any(|&id| {
+            let opposite_path = rule
+                .route
+                .zip(self.catalogue.row(id).learning.route)
+                .is_some_and(|(candidate, excluded)| candidate != excluded);
+            self.learned(id) && !(self.catalogue.learn_both_arte_paths && opposite_path)
+        }) && rule.prerequisites.iter().all(|group| {
+            group
+                .any_of
+                .iter()
+                .any(|&id| self.learned(id) && self.count(id) >= group.minimum_uses)
+        })
     }
 }
 
