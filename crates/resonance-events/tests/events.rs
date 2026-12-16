@@ -1442,28 +1442,28 @@ fn original_costumes_round_trip_each_characters_own_selectors() {
     }
 }
 
-#[test]
-fn costume_change_selects_a_body_and_survives_save() {
-    use resonance_content::{costumes, field::document, resources::Key, session::SessionData};
-    use symphonia_script_vm::NativeValue;
-    let owner = menu_source::character(4);
-    let original = costumes::Key::new("costumes/test-4").unwrap();
-    let selected = costumes::Key::new("costumes/test-4-variant").unwrap();
-    let base = document::ModelKey::new("models/field/costume-base").unwrap();
-    let variant = document::ModelKey::new("models/field/costume-variant").unwrap();
-    let (_source, library) = menu_source::library_with(|root| {
-        for (costume, body) in [(&original, &base), (&selected, &variant)] {
+fn costume_library(
+    owner: &resonance_content::characters::Key,
+    outfits: &[(
+        u32,
+        &resonance_content::costumes::Key,
+        &resonance_content::field::document::ModelKey,
+    )],
+) -> (tempfile::TempDir, resonance_content::library::Library) {
+    use serde_json::json;
+    menu_source::library_with(|root| {
+        let mut selectors = std::collections::BTreeMap::new();
+        for &(id, costume, body) in outfits {
+            selectors.insert(id, costume);
             menu_source::write(
                 root,
                 &costume.entry_path(),
-                &serde_json::json!({
-                    "character":owner,"field":body
-                }),
+                &json!({"character": owner, "field": body}),
             )?;
             menu_source::write(
                 root,
                 &body.entry_path(),
-                &serde_json::json!({
+                &json!({
                     "character":owner,"parts":[{"mesh":"models/field/fixture.glb"}]
                 }),
             )?;
@@ -1471,30 +1471,42 @@ fn costume_change_selects_a_body_and_survives_save() {
         menu_source::write(
             root,
             "bindings/costumes.jsonc",
-            &serde_json::json!({
-                (owner.as_str()): {"0":original,"2":selected}
-            }),
+            &json!({(owner.as_str()):selectors}),
         )
     })
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn costume_change_selects_a_body_and_survives_save() {
+    use resonance_content::{costumes, field::document, resources::Key, session::SessionData};
+    let owner = menu_source::character(4);
+    let original = costumes::Key::new("costumes/test-4").unwrap();
+    let selected = costumes::Key::new("costumes/test-4-variant").unwrap();
+    let base = document::ModelKey::new("models/field/costume-base").unwrap();
+    let variant = document::ModelKey::new("models/field/costume-variant").unwrap();
+    let (_source, library) =
+        costume_library(&owner, &[(0, &original, &base), (2, &selected, &variant)]);
     let data = Arc::new(SessionData::load(&menu_source::files(&library).unwrap()).unwrap());
     let models = library.catalogue::<document::Model>().unwrap();
-    let base_handle = u32::try_from(models.resolve(&base).unwrap()).unwrap();
-    let variant_handle = u32::try_from(models.resolve(&variant).unwrap()).unwrap();
+    let resource = |key: &document::ModelKey, hidden_nodes| {
+        let handle = u32::try_from(models.resolve(key).unwrap()).unwrap();
+        let body = ModelResource {
+            key: Some(key.clone()),
+            character: Some(owner.clone()),
+            hidden_nodes,
+            ..model([12], 20)
+        };
+        (handle, body)
+    };
+    let (base_handle, base_model) = resource(&base, Default::default());
+    let (variant_handle, variant_model) = resource(&variant, [38].into());
     assert_eq!(base_handle, 0, "model zero is a genuine prepared body");
     let resources = ResourceLibrary {
         library: Some(library.clone()),
         session_data: Some(data.clone()),
         dynamic_resources: true,
-        models: [(
-            base_handle,
-            ModelResource {
-                key: Some(base.clone()),
-                character: Some(owner.clone()),
-                ..model([12], 20)
-            },
-        )]
-        .into(),
+        models: [(base_handle, base_model)].into(),
         ..Default::default()
     };
     let start = |resources: &ResourceLibrary| {
@@ -1512,6 +1524,17 @@ fn costume_change_selects_a_body_and_survives_save() {
             resources.clone(),
             world,
         )
+    };
+    let current_costume = |events: &EventRuntime| {
+        events
+            .world
+            .party
+            .as_ref()
+            .unwrap()
+            .member(&owner)
+            .unwrap()
+            .costume
+            .clone()
     };
     let mut events = start(&resources);
     let request = events.world.resource_requests.first().unwrap().clone();
@@ -1532,33 +1555,14 @@ fn costume_change_selects_a_body_and_survives_save() {
     );
     assert!(!events.main_finished());
     assert_eq!(events.memory().read(0x20, Width::S32).unwrap(), 0);
-    assert_eq!(
-        events
-            .world
-            .party
-            .as_ref()
-            .unwrap()
-            .member(&owner)
-            .unwrap()
-            .costume,
-        original
-    );
+    assert_eq!(current_costume(&events), original);
     assert_eq!(events.world.actors[&4].model_resource(), Some(base_handle));
     events
         .install_resource(
             &request,
             ResourceLibrary {
                 library: Some(library.clone()),
-                models: [(
-                    variant_handle,
-                    ModelResource {
-                        key: Some(variant),
-                        character: Some(owner.clone()),
-                        hidden_nodes: [38].into(),
-                        ..model([12], 20)
-                    },
-                )]
-                .into(),
+                models: [(variant_handle, variant_model)].into(),
                 ..Default::default()
             },
         )
@@ -1662,17 +1666,7 @@ fn costume_change_selects_a_body_and_survives_save() {
         restored.memory().read_value(0x20, Width::S32).unwrap(),
         asset(&selected)
     );
-    assert_eq!(
-        restored
-            .world
-            .party
-            .as_ref()
-            .unwrap()
-            .member(&owner)
-            .unwrap()
-            .costume,
-        selected
-    );
+    assert_eq!(current_costume(&restored), selected);
     let mut cancelled = start(&resources);
     let pending = cancelled.world.resource_requests[0].operation.clone();
     let tick = cancelled.tick();
@@ -1685,17 +1679,7 @@ fn costume_change_selects_a_body_and_survives_save() {
         tick + 1,
         "cancelled preparation releases its clock gate"
     );
-    assert_eq!(
-        cancelled
-            .world
-            .party
-            .as_ref()
-            .unwrap()
-            .member(&owner)
-            .unwrap()
-            .costume,
-        original
-    );
+    assert_eq!(current_costume(&cancelled), original);
     assert_eq!(
         cancelled.world.actors[&4].model_resource(),
         Some(base_handle)
