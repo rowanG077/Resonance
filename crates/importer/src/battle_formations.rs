@@ -240,3 +240,44 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
         ],
     )
 }
+
+/// Audit the published selectors against the disc, independently of any mod layers.
+#[test]
+#[ignore = "requires RESONANCE_TEST_EXTRACTED pointing at the extracted GQSEAF discs"]
+fn formation_ids_match_original_groups() -> Result<()> {
+    use symphonia_constants::FormationId;
+    let root =
+        std::env::var_os("RESONANCE_TEST_EXTRACTED").context("set RESONANCE_TEST_EXTRACTED")?;
+    let usual = fs::read(Path::new(&root).join("disc1/files/BTL/BTLusual.dat"))?;
+    let table = Tables::read(&usual)?;
+    let names = table
+        .records
+        .iter()
+        .map(formation_name)
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(names.len(), FormationId::ALL.len());
+    let mut seen = BTreeSet::new();
+    let repeated: BTreeSet<_> = names.iter().filter(|name| !seen.insert(*name)).collect();
+    for (id, name) in names.iter().enumerate() {
+        let mut expected = String::new();
+        for part in name.split('-') {
+            let mut chars = part.chars();
+            expected.push(
+                chars
+                    .next()
+                    .context("empty formation name component")?
+                    .to_ascii_uppercase(),
+            );
+            expected.push_str(chars.as_str());
+        }
+        if repeated.contains(name) {
+            expected.push_str(&format!("Variant{id:04}"));
+        }
+        assert_eq!(
+            FormationId::try_from(u16::try_from(id)?)?.name(),
+            expected,
+            "formation {id}"
+        );
+    }
+    Ok(())
+}
