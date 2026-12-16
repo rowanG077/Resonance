@@ -60,14 +60,13 @@ impl Expression {
                 }
                 Op::Argument => arguments.push(result.take().ok_or("missing message argument")?),
                 Op::Native(opcode) => {
-                    let call = semantics::NativeRegistry::gqseaf()
-                        .get(opcode)
-                        .ok_or("unknown message call")?;
+                    let call =
+                        semantics::NativeProcedure::get(opcode).ok_or("unknown message call")?;
                     if call.arguments.len() != arguments.len() {
                         return Err(format!("invalid message arguments for {}", call.name));
                     }
                     stack.push(Self::Call {
-                        function: call.name.clone(),
+                        function: call.name.to_owned(),
                         arguments: std::mem::take(&mut arguments),
                     });
                 }

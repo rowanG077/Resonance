@@ -54,7 +54,7 @@ enum Tracking<'a> {
         globals: &'a BTreeSet<i32>,
         roles: &'a BTreeMap<u32, &'static str>,
     },
-    Copies(&'a semantics::NativeRegistry),
+    Copies,
 }
 
 impl State {
@@ -82,7 +82,7 @@ impl State {
     ) -> Option<Origin> {
         match i.operation().ok() {
             Some(Op::Push(number)) => self.values.push(Value {
-                fact: matches!(track, Tracking::Copies(_))
+                fact: matches!(track, Tracking::Copies)
                     .then_some(Fact::Literal { pc: i.pc, number }),
                 ..Value::default()
             }),
@@ -113,8 +113,7 @@ impl State {
                 let spec = semantics::calculator(op).unwrap();
                 // Missing stack operands at a block entry are unknown for a
                 // snapshot. A literal copy requires every operand to be proven.
-                if matches!(track, Tracking::Copies(_))
-                    && self.values.len() < usize::from(spec.inputs)
+                if matches!(track, Tracking::Copies) && self.values.len() < usize::from(spec.inputs)
                 {
                     *self = Self::default();
                     return None;
@@ -159,7 +158,7 @@ impl State {
                 }
             }
             Some(Op::Argument) => {
-                if matches!(track, Tracking::Copies(_)) {
+                if matches!(track, Tracking::Copies) {
                     self.arguments.push(self.expression);
                 }
             }
@@ -176,8 +175,8 @@ impl State {
                         });
                     }
                 }
-                Tracking::Copies(registry) => {
-                    let Some(native) = registry.get(op) else {
+                Tracking::Copies => {
+                    let Some(native) = semantics::NativeProcedure::get(op) else {
                         *self = Self::default();
                         return None;
                     };
@@ -192,17 +191,17 @@ impl State {
                             Some(Fact::Literal { pc, number }),
                             Some((address, Width::S32)),
                         ) = (v.copied, v.fact, v.reference)
-                            && let Some(domain) = native.argument_types.get(index)
-                            && matches!(domain.as_str(), "items::ItemId" | "story::StoryFlag")
+                            && let Some(&domain) = native.argument_types.get(index)
+                            && matches!(domain, "items::ItemId" | "story::StoryFlag")
                         {
                             copies.push(CopyUse {
                                 constant_pc: pc,
                                 value: number,
                                 use_pc: i.pc,
                                 address: i32::from(address),
-                                native: native.name.clone(),
-                                parameter: native.arguments[index].clone(),
-                                domain: domain.clone(),
+                                native: native.name.to_owned(),
+                                parameter: native.arguments[index].to_owned(),
+                                domain: domain.to_owned(),
                             });
                         }
                     }
@@ -228,7 +227,6 @@ pub(super) fn analyze(
     tasks: &BTreeSet<usize>,
     globals: &BTreeSet<i32>,
     roles: &BTreeMap<u32, &'static str>,
-    registry: &semantics::NativeRegistry,
 ) -> (BTreeMap<u32, Origin>, Vec<CopyUse>) {
     // Byte-for-byte rendering includes disabled code and holes. Start a fresh
     // block there even though the runtime cannot enter it.
@@ -299,7 +297,7 @@ pub(super) fn analyze(
             if let Some(origin) = state.step(instruction, snapshots, &mut copies) {
                 origins.insert(pc, origin);
             }
-            literals.step(instruction, Tracking::Copies(registry), &mut copies);
+            literals.step(instruction, Tracking::Copies, &mut copies);
         }
     }
     let mut domains = BTreeMap::<u32, BTreeSet<&str>>::new();

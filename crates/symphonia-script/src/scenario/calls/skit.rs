@@ -7,7 +7,7 @@ use crate::{
     NativeCall, Op,
     message::{Expression, Message, Token},
     scenario,
-    semantics::NativeRegistry,
+    semantics::NativeProcedure,
 };
 use std::collections::{BTreeMap, BTreeSet};
 type Writes = BTreeSet<u16>;
@@ -62,7 +62,6 @@ impl Effects {
         messages: &[Message],
         blocks: &[scenario::BasicBlock],
     ) -> Result<Self, Error> {
-        let registry = NativeRegistry::gqseaf();
         let blocks: BTreeMap<_, _> = blocks.iter().map(|block| (block.start_pc, block)).collect();
         // No inferred memory value can establish a child target or message index.
         // Only the existing value/argument evaluator and literal expression copies do.
@@ -73,12 +72,12 @@ impl Effects {
                 state.forget(None);
                 let op = analysis.instructions[&pc].operation()?;
                 if let Op::Native(opcode) = op
-                    && let Some(signature) = registry.get(opcode)
+                    && let Some(signature) = NativeProcedure::get(opcode)
                     && let Some(args) = state.arguments(signature.arguments.len())
                 {
                     arguments.insert(pc, args);
                 }
-                state.step(op, registry);
+                state.step(op);
             }
         }
         let mut calls = BTreeMap::new();
@@ -143,7 +142,7 @@ impl Effects {
                         Op::Native(op) if op == NativeCall::YieldCommand as u8 => Some(&empty),
                         _ => calls.get(&pc),
                     };
-                    state.step_with_effects(op, registry, effect);
+                    state.step_with_effects(op, effect);
                 }
                 writes.extend(state.writes()?);
             }
@@ -193,7 +192,7 @@ impl Effects {
             subroutines,
             entries: BTreeMap::new(),
         };
-        result.entries = result.memory_entries(analysis, &blocks, registry)?;
+        result.entries = result.memory_entries(analysis, &blocks)?;
         Ok(result)
     }
 
@@ -201,7 +200,6 @@ impl Effects {
         &self,
         analysis: &scenario::Analysis,
         blocks: &BTreeMap<u32, &scenario::BasicBlock>,
-        registry: &NativeRegistry,
     ) -> Result<BTreeMap<u32, Memory>, Error> {
         let mut outgoing = BTreeMap::<u32, Memory>::new();
         let mut entries = BTreeMap::new();
@@ -231,12 +229,7 @@ impl Effects {
             // Stacks are deliberately not inferred across a control-flow edge.
             let mut state = Expressions::with_memory(memory);
             for &pc in &block.instruction_pcs {
-                self.step(
-                    &mut state,
-                    analysis.instructions[&pc].operation()?,
-                    pc,
-                    registry,
-                );
+                self.step(&mut state, analysis.instructions[&pc].operation()?, pc);
             }
             let memory = state.memory().clone();
             if outgoing.get(&pc) != Some(&memory) {
@@ -247,14 +240,14 @@ impl Effects {
         Ok(entries)
     }
 
-    pub fn step(&self, state: &mut Expressions, op: Op, pc: u32, registry: &NativeRegistry) {
+    pub fn step(&self, state: &mut Expressions, op: Op, pc: u32) {
         state.forget(self.shared.as_ref());
         match op {
             Op::Jump(_) | Op::BranchFalse(_) => {}
             // Both edges are conservative: even entering the helper retains
             // only bytes that its complete reachable execution cannot write.
             Op::Call(_) => state.forget(self.subroutines.get(&pc).and_then(Option::as_ref)),
-            _ => state.step_with_effects(op, registry, self.calls.get(&pc)),
+            _ => state.step_with_effects(op, self.calls.get(&pc)),
         }
     }
 }

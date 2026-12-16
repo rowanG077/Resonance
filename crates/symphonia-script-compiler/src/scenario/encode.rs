@@ -10,7 +10,7 @@ use symphonia_script::{
     Program,
     authored::AssetDeclaration,
     scenario,
-    semantics::{self, NativeRegistry},
+    semantics::{self, NativeProcedure},
 };
 
 /// Compile readable original-VM source into a self-contained scenario resource.
@@ -89,7 +89,6 @@ struct Parser<'a> {
     offsets: Vec<usize>,
     input: Cursor<'a>,
     definitions: &'a Definitions,
-    registry: &'static NativeRegistry,
     bytes: Vec<u8>,
     code_base: Option<u16>,
     labels: BTreeMap<String, usize>,
@@ -181,7 +180,6 @@ impl<'a> Parser<'a> {
         Self {
             input,
             definitions,
-            registry: NativeRegistry::gqseaf(),
             syntax_only,
             bytes: Vec::new(),
             named: BTreeMap::new(),
@@ -409,18 +407,14 @@ impl<'a> Parser<'a> {
         native: &semantics::NativeProcedure,
         i: usize,
     ) -> Result<(), Diagnostic> {
-        let kinds = native
-            .asset_families
-            .get(i)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let kinds = native.asset_families.get(i).copied().unwrap_or_default();
         let index = match &self.input.token().kind {
             Kind::Text(path) => {
                 let roots = &self.definitions.asset_roots;
                 let kind = kinds
                     .iter()
                     .filter_map(|kind| {
-                        let root = *roots.get(kind.as_str())?;
+                        let root = *roots.get(*kind)?;
                         path.strip_prefix(root)
                             .filter(|suffix| suffix.starts_with('/'))
                             .map(|_| (root.len(), kind))
@@ -435,12 +429,12 @@ impl<'a> Parser<'a> {
                             i + 1
                         ))
                     })?;
-                self.asset(kind.clone())?
+                self.asset((*kind).to_owned())?
             }
             Kind::Word(name) if self.named.contains_key(name) => {
                 let index = self.named[name];
                 let kind = &self.assets[index as usize].kind;
-                if !kinds.contains(kind) {
+                if !kinds.contains(&kind.as_str()) {
                     return Err(self.input.at().error(format!(
                         "{} argument {} does not accept {kind}",
                         native.name,
@@ -479,10 +473,8 @@ impl<'a> Parser<'a> {
                 }
                 self.input.expect(":")?;
                 let ty = self.input.name()?;
-                let kind = self
-                    .registry
-                    .iter()
-                    .flat_map(|proc| proc.asset_families.iter().flatten())
+                let kind = NativeProcedure::iter()
+                    .flat_map(|proc| proc.asset_families.iter().copied().flatten())
                     .find(|kind| {
                         **kind == ty || kind.replace(['_', '-'], "").eq_ignore_ascii_case(&ty)
                     })
@@ -492,7 +484,7 @@ impl<'a> Parser<'a> {
                             .error(format!("unknown scenario resource type '{ty}'"))
                     })?;
                 self.input.expect("=")?;
-                let index = self.asset(kind.clone())?;
+                let index = self.asset((*kind).to_owned())?;
                 if self.named.insert(name, index).is_some() {
                     return Err(self.input.at().error("duplicate asset declaration"));
                 }
@@ -1001,8 +993,7 @@ impl<'a> Parser<'a> {
                     } else {
                         let name = self.input.name()?;
                         i64::from(
-                            self.registry
-                                .get_by_name(&name)
+                            NativeProcedure::get_by_name(&name)
                                 .ok_or_else(|| self.input.at().error("unknown native"))?
                                 .opcode,
                         )
@@ -1121,9 +1112,7 @@ impl<'a> Parser<'a> {
             self.input.expect("::")?;
             let at = self.input.at();
             let name = self.input.name()?;
-            let native = self
-                .registry
-                .get_by_name(&name)
+            let native = NativeProcedure::get_by_name(&name)
                 .ok_or_else(|| self.input.at().error(format!("unknown native '{name}'")))?;
             if native.control_flow {
                 return Err(self

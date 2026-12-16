@@ -1,6 +1,6 @@
 //! Observe native arguments across every decoded event branch. Unknown values
 //! remain unknown; this analysis never executes a script or guesses saved state.
-use crate::{NativeCall, Op, Program, ProgramError, scenario, semantics::NativeRegistry};
+use crate::{NativeCall, Op, Program, ProgramError, scenario};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod expressions;
@@ -160,9 +160,8 @@ fn observed_arguments<const N: usize>(
     mut operation: impl FnMut(u32) -> Result<Op, ProgramError>,
     effects: Option<&skit::Effects>,
 ) -> Result<[Arguments; N], Error> {
-    let registry = NativeRegistry::gqseaf();
     let queries = queries.map(|(call, selector)| {
-        let procedure = registry.get(call.into()).expect("catalogued native call");
+        let procedure = call.procedure();
         (call, procedure.arguments.len(), selector)
     });
     let mut values = queries.map(|_| Arguments::new());
@@ -190,9 +189,9 @@ fn observed_arguments<const N: usize>(
                 }
             }
             if let Some(effects) = effects {
-                effects.step(&mut expressions, op, pc, registry);
+                effects.step(&mut expressions, op, pc);
             } else {
-                expressions.step(op, registry);
+                expressions.step(op);
             }
         }
     }

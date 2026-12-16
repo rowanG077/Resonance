@@ -2,7 +2,7 @@
 //! Slots describe storage, without assigning a quest meaning to each bit.
 use super::Definitions;
 use std::collections::BTreeMap;
-use symphonia_script::{scenario::Analysis, semantics::NativeRegistry};
+use symphonia_script::{NativeCall, scenario::Analysis};
 
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
@@ -13,13 +13,9 @@ pub(super) struct Slot {
 pub(super) fn analyze(
     analysis: &Analysis,
     labels: &BTreeMap<usize, String>,
-    registry: &NativeRegistry,
     definitions: &Definitions,
 ) -> BTreeMap<u32, Slot> {
     let mut result = BTreeMap::new();
-    let Some(clear) = registry.get_by_name("clear_event_bit") else {
-        return result;
-    };
     for first in analysis.instructions.values() {
         let base = first.operand;
         // World entry documents these three 50-bit reusable banks. A declared
@@ -42,7 +38,7 @@ pub(super) fn analyze(
                     && calc.operand == 0
                     && arg.encoding.mnemonic == "arg"
                     && call.encoding.mnemonic == "proc"
-                    && call.operand == i32::from(clear.opcode))
+                    && call.operand == i32::from(NativeCall::ClearEventBit as u8))
                 .then_some((call.pc, Slot { base, index }))
             })
             .collect::<Option<Vec<_>>>();

@@ -217,8 +217,7 @@ impl NativeHost<'_> {
                     memory,
                     Some(resources),
                     &mut |name, args, memory| {
-                        let call = symphonia_script::semantics::NativeRegistry::gqseaf()
-                            .get_by_name(name)
+                        let call = symphonia_script::semantics::NativeProcedure::get_by_name(name)
                             .ok_or_else(|| format!("unknown message native {name}"))?;
                         Self::NATIVES.invoke_values(call.opcode, self, args, memory)
                     },
@@ -1748,10 +1747,7 @@ impl NativeHost<'_> {
             values[index] = match value {
                 NativeValue::Scalar(value) => *value,
                 NativeValue::Asset(asset) => {
-                    let signature = symphonia_script::semantics::NativeRegistry::gqseaf()
-                        .get(call as u8)
-                        .ok_or("missing native signature")?;
-                    if !signature.asset_families[index].contains(&asset.family) {
+                    if !call.procedure().asset_families[index].contains(&asset.family.as_str()) {
                         return Err(format!(
                             "{call:?} argument {index} requires a scalar or a matching asset"
                         ));

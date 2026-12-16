@@ -1,10 +1,5 @@
 //! Recovered calculator semantics and data-driven native-call naming.
 
-use std::collections::BTreeMap;
-
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorForm {
     Drop,
@@ -186,35 +181,47 @@ pub fn calculator_infix(symbol: &str) -> Option<(u8, u8)> {
     })
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+/// The same static declaration describes decoding, authoring and host dispatch.
+#[derive(Debug, Clone, Copy)]
 pub struct NativeProcedure {
     pub opcode: u8,
-    pub name: String,
-    #[serde(default)]
-    pub arguments: Vec<String>,
-    #[serde(default)]
-    pub argument_types: Vec<String>,
+    pub name: &'static str,
+    pub arguments: &'static [&'static str],
+    pub argument_types: &'static [&'static str],
     /// Allowed resource families per argument. The content schema disambiguates inline paths.
-    #[serde(default)]
-    pub asset_families: Vec<Vec<String>>,
-    #[serde(default)]
-    pub result_type: Option<String>,
-    #[serde(default = "default_true")]
+    pub asset_families: &'static [&'static [&'static str]],
+    pub actors: &'static [usize],
+    pub result_type: Option<&'static str>,
     pub authoring_available: bool,
-    #[serde(default)]
     pub returns_value: Option<bool>,
-    #[serde(default)]
     pub yields: bool,
-    #[serde(default)]
     pub control_flow: bool,
-    /// Host writes excluding the scalar or resource return value.
-    /// Missing effects are unknown; an empty list proves no direct memory writes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub memory_writes: Option<Vec<u16>>,
+    /// Excludes the VM's return word. None denotes unknown effects, Some(&[]) proves no writes.
+    pub memory_writes: Option<&'static [u16]>,
+}
+
+impl crate::NativeCall {
+    pub const fn procedure(self) -> &'static NativeProcedure {
+        NativeProcedure::get(self as u8).unwrap()
+    }
 }
 
 impl NativeProcedure {
+    pub const fn get(opcode: u8) -> Option<&'static Self> {
+        crate::native::PROCEDURES[opcode as usize].as_ref()
+    }
+
+    pub fn iter() -> impl Iterator<Item = &'static Self> {
+        crate::native::PROCEDURES.iter().flatten()
+    }
+
+    pub fn get_by_name(name: &str) -> Option<&'static Self> {
+        Self::iter().find(|call| call.name == name).or_else(|| {
+            // Numeric names also identify opcodes with unresolved semantic names.
+            Self::get(u8::from_str_radix(name.strip_prefix("native_")?, 16).ok()?)
+        })
+    }
+
     pub fn memory_effect(&self, arguments: &[Option<i32>]) -> Option<&[u16]> {
         // Resource readiness is checked synchronously by NativeHost::yield_values.
         if self.opcode == crate::NativeCall::YieldCommand as u8
@@ -222,142 +229,6 @@ impl NativeProcedure {
         {
             return Some(&[]);
         }
-        self.memory_writes.as_deref()
+        self.memory_writes
     }
-}
-
-const fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegistryDocument {
-    schema_version: u32,
-    game: String,
-    #[serde(default)]
-    dispatch_entry_count: Option<usize>,
-    #[serde(default)]
-    procedures: Vec<NativeProcedure>,
-}
-
-#[derive(Debug)]
-pub struct NativeRegistry {
-    pub game: String,
-    calls: BTreeMap<u8, NativeProcedure>,
-}
-
-#[derive(Debug, Error)]
-pub enum RegistryError {
-    #[error("invalid native registry JSON: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("unsupported native registry schema version {0}")]
-    Schema(u32),
-    #[error("duplicate native procedure opcode 0x{0:02X}")]
-    Duplicate(u8),
-    #[error("native procedure name {0:?} is not a valid SymphoniaScript identifier")]
-    InvalidName(String),
-    #[error("native procedure {name} has {arguments} arguments but {types} argument types")]
-    ArgumentTypes {
-        name: String,
-        arguments: usize,
-        types: usize,
-    },
-    #[error("native registry declares {declared} dispatch entries but contains {actual}")]
-    DispatchCount { declared: usize, actual: usize },
-}
-
-impl NativeRegistry {
-    /// Share the checked-in registry for the active retail revision.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if the registry shipped in this crate fails its own schema
-    /// validation, which is also covered by the test suite.
-    #[must_use]
-    pub fn gqseaf() -> &'static Self {
-        static REGISTRY: std::sync::LazyLock<NativeRegistry> = std::sync::LazyLock::new(|| {
-            NativeRegistry::from_procedures(
-                "Tales of Symphonia USA Rev 0 (GQSEAF)".into(),
-                crate::native::procedures(),
-            )
-            .expect("the checked-in native procedure registry must be valid")
-        });
-        &REGISTRY
-    }
-
-    /// Load and validate a game-specific native procedure registry.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid JSON, schema versions, opcodes, names or argument signatures.
-    pub fn from_json(source: &str) -> Result<Self, RegistryError> {
-        let document: RegistryDocument = serde_json::from_str(source)?;
-        if document.schema_version != 2 {
-            return Err(RegistryError::Schema(document.schema_version));
-        }
-        if let Some(declared) = document.dispatch_entry_count
-            && declared != document.procedures.len()
-        {
-            return Err(RegistryError::DispatchCount {
-                declared,
-                actual: document.procedures.len(),
-            });
-        }
-        Self::from_procedures(document.game, document.procedures)
-    }
-
-    fn from_procedures(
-        game: String,
-        procedures: Vec<NativeProcedure>,
-    ) -> Result<Self, RegistryError> {
-        let mut calls = BTreeMap::new();
-        for call in procedures {
-            if !valid_identifier(&call.name) {
-                return Err(RegistryError::InvalidName(call.name));
-            }
-            if !call.argument_types.is_empty() && call.argument_types.len() != call.arguments.len()
-            {
-                return Err(RegistryError::ArgumentTypes {
-                    name: call.name,
-                    arguments: call.arguments.len(),
-                    types: call.argument_types.len(),
-                });
-            }
-            let opcode = call.opcode;
-            if calls.insert(opcode, call).is_some() {
-                return Err(RegistryError::Duplicate(opcode));
-            }
-        }
-        Ok(Self { game, calls })
-    }
-
-    #[must_use]
-    pub fn get(&self, opcode: u8) -> Option<&NativeProcedure> {
-        self.calls.get(&opcode)
-    }
-
-    #[must_use]
-    pub fn get_by_name(&self, name: &str) -> Option<&NativeProcedure> {
-        if let Some(call) = self.calls.values().find(|call| call.name == name) {
-            return Some(call);
-        }
-        // Numeric names also identify opcodes with unresolved semantic names.
-        let opcode = name
-            .strip_prefix("native_")
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok())?;
-        self.calls.get(&opcode)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = &NativeProcedure> {
-        self.calls.values()
-    }
-}
-
-fn valid_identifier(name: &str) -> bool {
-    let mut characters = name.chars();
-    characters
-        .next()
-        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
-        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }

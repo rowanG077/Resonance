@@ -1,7 +1,7 @@
 //! Conservative expression values; no initial event-memory values are assumed.
 use crate::{
     NativeCall, Op, Program, Width, scenario,
-    semantics::{self, NativeRegistry},
+    semantics::{self, NativeProcedure},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -172,16 +172,11 @@ impl Expressions {
             .is_some_and(|slot| slot.value == Some(Value::Asset))
     }
 
-    pub(super) fn step(&mut self, op: Op, registry: &NativeRegistry) {
-        self.step_with_effects(op, registry, None);
+    pub(super) fn step(&mut self, op: Op) {
+        self.step_with_effects(op, None);
     }
 
-    pub(super) fn step_with_effects(
-        &mut self,
-        op: Op,
-        registry: &NativeRegistry,
-        effects: Option<&BTreeSet<u16>>,
-    ) {
+    pub(super) fn step_with_effects(&mut self, op: Op, effects: Option<&BTreeSet<u16>>) {
         match op {
             Op::Asset(_) => self.values.push(Slot {
                 value: Some(Value::Asset),
@@ -253,7 +248,7 @@ impl Expressions {
                 self.values.push(left);
             }
             Op::Native(op) => {
-                let Some(signature) = registry.get(op) else {
+                let Some(signature) = NativeProcedure::get(op) else {
                     *self = Self::default();
                     self.unknown_writes = true;
                     return;
@@ -362,7 +357,6 @@ struct Run {
 /// effects and cyclic paths cannot establish a resource declaration.
 fn run(
     program: &Program,
-    registry: &NativeRegistry,
     mut pc: u32,
     mut expressions: Expressions,
     query: Option<(u32, i32)>,
@@ -403,7 +397,7 @@ fn run(
                     && opcode == NativeCall::SelectPartyMember as u8
                     && expressions.arguments(1)? == [Some(-1)]
                 {
-                    expressions.step(op, registry);
+                    expressions.step(op);
                     expressions.values.last_mut()?.value = Some(Value::Scalar(member));
                     expressions.store(Slot {
                         reference: Reference::Memory(PARTY_QUERY_RESULT, Width::S32),
@@ -419,9 +413,9 @@ fn run(
                 if expressions.values.len() < usize::from(semantics::calculator(opcode)?.inputs) {
                     return None;
                 }
-                expressions.step(op, registry);
+                expressions.step(op);
             }
-            _ => expressions.step(op, registry),
+            _ => expressions.step(op),
         }
         pc = next;
     };
@@ -452,7 +446,6 @@ pub fn finite_arguments(
     analysis: &scenario::Analysis,
     call: NativeCall,
 ) -> BTreeMap<u32, BTreeSet<i32>> {
-    let registry = NativeRegistry::gqseaf();
     let flow = Flow::read(analysis);
     let mut output = BTreeMap::new();
     for &entry in analysis.instructions.keys() {
@@ -485,7 +478,6 @@ pub fn finite_arguments(
             .map(|member| {
                 run(
                     program,
-                    registry,
                     entry,
                     Expressions::default(),
                     Some((query, member)),
@@ -527,7 +519,7 @@ pub fn finite_arguments(
             }
             let callers = runs
                 .iter()
-                .map(|r| run(program, registry, next, r.expressions.clone(), None, call))
+                .map(|r| run(program, next, r.expressions.clone(), None, call))
                 .collect::<Option<Vec<_>>>();
             if let Some(callers) = callers
                 && flow.covers(next, &callers)
@@ -546,12 +538,12 @@ mod tests {
 
     #[test]
     fn portrait_identity_survives_indexed_store_but_not_unproved_native_writes() {
-        fn argument(state: &mut Expressions, registry: &NativeRegistry, value: i32) {
+        fn argument(state: &mut Expressions, value: i32) {
             for op in [Op::Push(value), Op::Calculate(0), Op::Argument] {
-                state.step(op, registry);
+                state.step(op);
             }
         }
-        fn portrait(state: &mut Expressions, registry: &NativeRegistry) -> Option<i32> {
+        fn portrait(state: &mut Expressions) -> Option<i32> {
             for index in 0..13 {
                 if index == 1 {
                     for op in [
@@ -561,17 +553,16 @@ mod tests {
                         Op::Calculate(0),
                         Op::Argument,
                     ] {
-                        state.step(op, registry);
+                        state.step(op);
                     }
                 } else {
-                    argument(state, registry, 0);
+                    argument(state, 0);
                 }
             }
             let resource = state.arguments(13).unwrap()[1];
-            state.step(Op::Native(NativeCall::CreatePortrait as u8), registry);
+            state.step(Op::Native(NativeCall::CreatePortrait as u8));
             resource
         }
-        let registry = NativeRegistry::gqseaf();
         let mut state = Expressions::default();
         assert_eq!(state.load(Reference::Memory(0x108, Width::S32)), None);
         for op in [
@@ -579,31 +570,31 @@ mod tests {
             Op::Push(2),
             Op::Calculate(0x0f),
         ] {
-            state.step(op, registry);
+            state.step(op);
         }
-        argument(&mut state, registry, 0xd0000);
+        argument(&mut state, 0xd0000);
         for op in [
             Op::Native(NativeCall::LoadPortrait as u8),
             Op::Calculate(0x10),
             Op::Calculate(0),
         ] {
-            state.step(op, registry);
+            state.step(op);
         }
-        argument(&mut state, registry, 1);
-        argument(&mut state, registry, 0xd0000);
-        state.step(Op::Native(NativeCall::YieldCommand as u8), registry);
-        assert_eq!(portrait(&mut state, registry), Some(0xd0000));
+        argument(&mut state, 1);
+        argument(&mut state, 0xd0000);
+        state.step(Op::Native(NativeCall::YieldCommand as u8));
+        assert_eq!(portrait(&mut state), Some(0xd0000));
         // Completing a choice overwrites the result slot, invalidating overlapping values.
         state.store(Slot {
             value: Some(Value::Scalar(7)),
             reference: Reference::Memory(0x23, Width::S32),
         });
         for value in [0, 1, 2, 0, 0] {
-            argument(&mut state, registry, value);
+            argument(&mut state, value);
         }
-        state.step(Op::Native(NativeCall::ShowChoice as u8), registry);
+        state.step(Op::Native(NativeCall::ShowChoice as u8));
         assert_eq!(state.load(Reference::Memory(0x23, Width::S32)), None);
-        assert_eq!(portrait(&mut state, registry), Some(0xd0000));
+        assert_eq!(portrait(&mut state), Some(0xd0000));
         for op in [
             Op::Asset(0),
             Op::Calculate(0),
@@ -611,14 +602,14 @@ mod tests {
             Op::Native(NativeCall::LoadPortrait as u8),
             Op::Calculate(0),
         ] {
-            state.step(op, registry);
+            state.step(op);
         }
         let result = Reference::Memory(0x20, Width::S32);
         assert_eq!(state.load(result), Some(Value::Asset));
-        argument(&mut state, registry, 0);
-        state.step(Op::Native(NativeCall::SpawnEvent as u8), registry);
+        argument(&mut state, 0);
+        state.step(Op::Native(NativeCall::SpawnEvent as u8));
         assert_eq!(state.load(result), None);
-        assert_eq!(portrait(&mut state, registry), None);
-        assert_eq!(portrait(&mut Expressions::default(), registry), None);
+        assert_eq!(portrait(&mut state), None);
+        assert_eq!(portrait(&mut Expressions::default()), None);
     }
 }
