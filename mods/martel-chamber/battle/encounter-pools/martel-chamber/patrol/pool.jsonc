@@ -1,0 +1,6 @@
+{
+  "choices": [
+    {"formation":"battle/formations/martel-chamber/patrol", "weight":2},
+    {"formation":"battle/formations/zombie", "weight":1}
+  ]
+}

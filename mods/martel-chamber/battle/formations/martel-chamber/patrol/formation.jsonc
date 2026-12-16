@@ -1,0 +1,6 @@
+{
+  "actors": [
+    {"enemy": "battle/enemies/zombie-0036", "statistics_variant": 1},
+    {"enemy": "battle/enemies/spider-0134"}
+  ]
+}
