@@ -22,9 +22,10 @@ directory before writing the generated library, including prior media and obsole
 files. It leaves `local/extracted-discs` and the original disc images alone.
 Keep authored mods outside the output directory.
 
-Recook libraries from format 141 or earlier in full. Format 142 includes FLAC
-recordings, original H4M movies, texture animation interpolation, battle item
-history rules and updated script symbols.
+Recook libraries from format 143 or earlier in full. Format 144 maps shop stock,
+crafting offers and learnable artes directly from full resource paths to their
+order. Unison placements only need `matches` when they alias another arte.
+Scenario dialogue lives in `scenario.sym` alongside its script.
 
 Disc 1 is primary. Only five additional event-speech archives and four story
 movies are read from disc 2. Shared assets cook once and the
@@ -134,7 +135,7 @@ cargo run -p resonance-importer -- field-core local/extracted-discs local/field-
 
 Here `local/field-review` must already be a current-format library containing the
 required shared prerequisites, for example a separate regular copy of your base.
-The command replaces one field's readable scenario, messages and collision; it
+The command replaces one field's readable scenario and collision. It
 does not create a standalone runnable library. Do not rerun completed music,
 speech or movie conversion to check an unrelated fix.
 
@@ -146,12 +147,12 @@ are generated in Rust.
 
 The [asset guide](cooked-library.md) describes the editable contract:
 
-- `content.jsonc` carries format **142** and the semantic game name.
+- `content.jsonc` carries format **144** and the semantic game name.
 - Typed resources are real directories with conventional entry files, such as
   `items/apple-gel/item.jsonc` and `fields/iselia-0332/field.jsonc`.
 - `bindings/*.jsonc` adapts original numeric requests to full typed resource keys;
   ordinary authored additions require no numeric allocation.
-- Fields reference real scenery, actors, collision, messages and `scenario.sym`.
+- Fields reference real scenery, actors, collision and `scenario.sym`.
   Shared models live under `models/field/`; GLB motion bindings stay explicit.
 - Music, sound and movie entries own their FLAC/recipe/H4M references under
   `audio/music/`, `audio/sounds/` and `movies/` respectively.
@@ -182,19 +183,53 @@ scripts at runtime. The two obsolete checked-VM workarounds are replaced by
 source-neutral VM semantics.
 
 The runtime reads current cooked formats directly. Original-format asset readers
-and compatibility adapters are not runtime fallbacks. Numbered directory/ZIP mods and
+and compatibility adapters are not runtime fallbacks. Numbered directory mods and
 explicit mod layers use the same current filesystem/Library contract. Other source importers must target that contract.
 
 ### Saves after format changes
 
-The current save format is version 30 (`resonance_persistence::VERSION`). Asset and
-gameplay edits do not invalidate saves. Loading checks the save version and prepares the resources needed by the
-saved state from the current library. There is no asset fingerprint, global
-compatibility scan or save-version migration tool. Required owned/active resources resolve by stable key; validation
-and bounded gameplay normalization happen before live state is published.
+The game reads version 31 (`resonance_persistence::VERSION`). A full import,
+including `cook-all`, converts version 10 and 30 slots after cooking the assets
+and installing Ghost Wolf. Extraction alone leaves saves untouched. Use
+`--skip-save-migration` for an asset-only cook. To upgrade separately, close the
+game and use the same paths as the player, for example
 
-Offline checkpoint replay preserves saved preferences; interactive loads apply
-the user's `config.toml` preferences.
+```sh
+resonance-import migrate-saves --assets local/all-assets --mods-directory local/mods --save-directory /path/to/player-data
+```
+
+Omit `--save-directory` to use the [default player directory](installation.md).
+The importer resolves old numbers through the base library's native bindings.
+It validates converted checkpoints against the installed numbered mods and
+checks the walkable ground for field saves. Before replacing a slot in
+`saves/`, it writes a byte-for-byte copy to `backups/before-save-v31-*/saves/`.
+Current slots are skipped. Unknown versions, missing resources and malformed
+saves are reported individually and left in place. Fix the issue and rerun
+`migrate-saves` to retry.
+
+Quicksaves go into vacant regular slots. The importer archives each original
+under the backup's `quicksaves/` directory after writing the new slot or
+finding a byte-for-byte copy of the converted save in a regular slot.
+Version 10 Niflheim quicksaves lack the temporary room and pre-challenge party
+order. These resume at the scripted exit in Sybak with the dungeon restrictions
+cleared. A solo challenge restores the available party in character order.
+
+Current saves resolve owned and active resources by stable key. The game
+validates them and normalizes bounded values before publishing live state.
+
+Save migration leaves `config.toml` untouched. Back it up first. For a recent
+`main` config with an obsolete `button_map` array containing 0 through 6 in
+order, remove only that entry through its closing `]`. Keep `[keymap]`.
+See [Upgrade your preferences](installation.md#upgrade-your-preferences)
+for the exact block and instructions for older configs.
+
+Saves record battle difficulty, controller modes and the T/S learning choice.
+Without `config.toml`, an interactive load keeps that choice and enables
+elemental learning if anyone knows an elemental variant. Loading alone does
+not write a config. Once you save preferences, **Learn Elemental Artes** and
+**Both T/S Arte Paths** apply to every slot. Turning either off can remove
+learned artes and shortcuts on load. Check both options in title-screen
+**Customize** before loading another slot that uses them.
 
 Stored battle scenes use the current typed scene representation. The Ray
 fixed-pattern recipe in
@@ -218,11 +253,12 @@ optional reference modules. Cooking generates only the few reviewed behavior
 aliases stored alongside the ID declarations, with no skeleton hash registry. See [the standard definitions](../scripts/std/README.md).
 Cooking checks entry types without executing behavior. Unknown resource IDs
 remain usable through raw numeric service boundaries.
-These sources are ordinary editable content. Edit them directly in the library or
-replace the same paths in an enabled mod, then restart the application.
-
-Runtime compiles the effective captured sources during preparation and caches
-the resulting programs. Current sources are compiled for use; they do not determine save compatibility.
+You can edit an existing gameplay script in the library or in the selected
+directory mod. Re-enter the field or replay the skit to run the new source.
+The loader compiles each scene's scripts and imports during preparation.
+Running tasks keep their original programs. Save compatibility is independent
+of these compilations. Restart after changing the mod order,
+adding a file or editing metadata and its patches.
 No stored hash or preload inventory must be repaired. Missing or invalid sources
 fail with a source diagnostic; runtime never substitutes embedded defaults. See
 the [language guide](symphonia-script.md) for the CLI, project layout and field

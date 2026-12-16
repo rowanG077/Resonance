@@ -6,6 +6,8 @@ use common::{SUPPLEMENT, image};
 fn import(root: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_resonance-import"))
         .current_dir(root)
+        .arg("--save-directory")
+        .arg(root.join("player"))
         .args(args)
         .output()
         .unwrap()
@@ -28,12 +30,23 @@ fn default_cook_reuses_extraction_and_clears_only_the_asset_library() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
     previous_cook(root);
+    let saves = root.join("player/saves");
+    fs::create_dir_all(&saves).unwrap();
+    let slot = saves.join("slot-a-001.json");
+    fs::write(&slot, b"existing save").unwrap();
+
+    let overlap = import(root, &["--output", "player"]);
+    assert!(!overlap.status.success());
+    assert!(String::from_utf8_lossy(&overlap.stderr).contains("overlaps protected input"));
+    assert_eq!(fs::read(&slot).unwrap(), b"existing save");
 
     let result = import(root, &[]);
 
     // The deliberately incomplete executable stops conversion after cleanup.
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("game and interface"));
+    assert_eq!(fs::read(&slot).unwrap(), b"existing save");
+    assert!(!root.join("player/backups").exists());
     assert!(!root.join("local/all-assets/obsolete.ktx2").exists());
     assert_eq!(
         fs::read(root.join("local/extracted-discs/disc1/sys/main.dol")).unwrap(),
@@ -203,6 +216,24 @@ fn succeeds(output: std::process::Output) {
 fn either_disc_extracts_fresh_independently_and_disc_two_keeps_disc_one() -> std::io::Result<()> {
     let root = tempfile::tempdir()?;
     image(&root.path().join("first.iso"), 0, &["keep.bin"])?;
+    let saves = root.path().join("player/saves");
+    fs::create_dir_all(&saves)?;
+    let slot = saves.join("slot-a-001.json");
+    fs::write(&slot, b"existing save")?;
+    let overlap = import(
+        root.path(),
+        &[
+            "extract",
+            "--disc",
+            "first.iso",
+            "--output",
+            "player/saves",
+            "--skip-save-migration",
+        ],
+    );
+    assert!(!overlap.status.success());
+    assert!(String::from_utf8_lossy(&overlap.stderr).contains("overlaps protected input"));
+    assert_eq!(fs::read(slot)?, b"existing save");
     let mut files = SUPPLEMENT.to_vec();
     files.push("unused.bin");
     image(&root.path().join("second.iso"), 1, &files)?;

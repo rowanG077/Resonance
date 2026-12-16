@@ -4796,9 +4796,13 @@ dependencies = [
  "clap",
  "nod",
  "resonance-content",
+ "resonance-game",
  "resonance-importer",
+ "resonance-persistence",
+ "serde",
  "serde_json",
  "sha2",
+ "symphonia-constants",
  "tempfile",
 ]
 

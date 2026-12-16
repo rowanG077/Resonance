@@ -11,6 +11,8 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod saves;
+
 #[derive(Parser)]
 #[command(
     name = "resonance-import",
@@ -30,12 +32,23 @@ struct Args {
     /// Automatic mods directory, matching the game's --mods-directory option.
     #[arg(long, global = true, default_value = "local/mods")]
     mods_directory: PathBuf,
+    /// Player data root containing saves/, matching the game's --save-directory.
+    #[arg(long, global = true)]
+    save_directory: Option<PathBuf>,
+    /// Cook assets without converting older player saves.
+    #[arg(long, global = true)]
+    skip_save_migration: bool,
     #[command(subcommand)]
     command: Option<Action>,
 }
 
 #[derive(Subcommand)]
 enum Action {
+    /// Upgrade older player saves using an already cooked library.
+    MigrateSaves {
+        #[arg(long, default_value = "local/all-assets")]
+        assets: PathBuf,
+    },
     /// Decode native effect declarations for an external observation.
     InspectEffectTemplates,
     /// Observe original projectile rows with their current declared artwork.
@@ -85,8 +98,12 @@ fn main() -> Result<()> {
     let args = Args::parse();
     let Some(command) = args.command else {
         let extracted = Path::new(EXTRACTED_DISCS);
+        let saves = saves::directory(
+            args.save_directory,
+            &[extracted, &args.output, &args.mods_directory],
+        )?;
         if let (Some(disc1), Some(disc2)) = (&args.disc1, &args.disc2) {
-            resonance_importer::check_mods_directory(
+            resonance_importer::check_separate_directory(
                 &args.mods_directory,
                 &[disc1, disc2, extracted, &args.output],
             )?;
@@ -100,15 +117,29 @@ fn main() -> Result<()> {
                 resonance_importer::Destination::new(&extracted.join(directory), &[disc1, disc2])?;
             }
             eprintln!("Reading disc 1: {}", disc1.display());
-            extract(disc1, None, Some(0), &args.mods_directory)?;
+            extract(disc1, None, Some(0))?;
             eprintln!("Reading disc 2 supplement: {}", disc2.display());
-            extract(disc2, None, Some(1), &args.mods_directory)?;
+            extract(disc2, None, Some(1))?;
         }
         eprintln!("Cooking asset library: {}", args.output.display());
-        cook(extracted, &args.output, &args.mods_directory)?;
+        cook(
+            extracted,
+            &args.output,
+            &args.mods_directory,
+            saves.as_deref().filter(|_| !args.skip_save_migration),
+        )?;
         return Ok(());
     };
     match command {
+        Action::MigrateSaves { assets } => {
+            ensure!(
+                !args.skip_save_migration,
+                "cannot skip migration with migrate-saves"
+            );
+            let root = saves::directory(args.save_directory, &[&assets, &args.mods_directory])?
+                .context("specify --save-directory")?;
+            saves::migrate(&root, &assets, &args.mods_directory)?;
+        }
         Action::InspectEnemyProjectiles {
             package,
             assets,
@@ -163,24 +194,36 @@ fn main() -> Result<()> {
             );
         }
         Action::CookAll { extracted, output } => {
-            cook(&extracted, &output, &args.mods_directory)?;
+            let saves = saves::directory(
+                args.save_directory,
+                &[&extracted, &output, &args.mods_directory],
+            )?;
+            cook(
+                &extracted,
+                &output,
+                &args.mods_directory,
+                saves.as_deref().filter(|_| !args.skip_save_migration),
+            )?;
         }
         Action::Extract { disc, output } => {
-            extract(&disc, output.as_deref(), None, &args.mods_directory)?
+            let target = output
+                .as_deref()
+                .unwrap_or_else(|| Path::new(EXTRACTED_DISCS));
+            saves::directory(args.save_directory, &[target])?;
+            resonance_importer::check_separate_directory(&args.mods_directory, &[target])?;
+            extract(&disc, output.as_deref(), None)?
         }
     }
     Ok(())
 }
 
-fn cook(extracted: &Path, output: &Path, mods: &Path) -> Result<()> {
-    resonance_importer::check_mods_directory(mods, &[extracted, output])?;
+fn cook(extracted: &Path, output: &Path, mods: &Path, saves: Option<&Path>) -> Result<()> {
+    resonance_importer::check_separate_directory(mods, &[extracted, output])?;
     resonance_importer::cook_all(extracted, output)?;
-    install_ghost_wolf(output, mods)?;
-    println!("Cooked assets: {}", output.display());
-    Ok(())
+    finish_cook(output, mods, saves)
 }
 
-fn install_ghost_wolf(assets: &Path, mods: &Path) -> Result<()> {
+fn finish_cook(assets: &Path, mods: &Path, saves: Option<&Path>) -> Result<()> {
     let output = mods.join("000100-ghost-wolf");
     if resonance_importer::install_ghost_wolf(assets, &output)
         .context("install bundled Ghost Wolf mod")?
@@ -188,6 +231,12 @@ fn install_ghost_wolf(assets: &Path, mods: &Path) -> Result<()> {
         println!("Installed Ghost Wolf: {}", output.display());
     } else {
         println!("Kept existing Ghost Wolf files: {}", output.display());
+    }
+    println!("Cooked assets: {}", assets.display());
+    if let Some(root) = saves
+        && let Err(error) = saves::migrate(root, assets, mods)
+    {
+        eprintln!("Warning: save migration incomplete: {error:#}. Retry with migrate-saves.");
     }
     Ok(())
 }
@@ -204,12 +253,7 @@ const SUPPLEMENT: [&str; 9] = [
     "MOV/s10.h4m",
 ];
 
-fn extract(
-    disc_path: &Path,
-    output: Option<&Path>,
-    expected_disc: Option<u8>,
-    mods: &Path,
-) -> Result<()> {
+fn extract(disc_path: &Path, output: Option<&Path>, expected_disc: Option<u8>) -> Result<()> {
     let disc = DiscReader::new(disc_path, &DiscOptions::default())
         .with_context(|| format!("open disc image {}", disc_path.display()))?;
     let header = disc.header();
@@ -232,7 +276,6 @@ fn extract(
     let output = output.map(Path::to_path_buf).unwrap_or_else(|| {
         Path::new(EXTRACTED_DISCS).join(format!("disc{}", u16::from(header.disc_num) + 1))
     });
-    resonance_importer::check_mods_directory(mods, &[&output])?;
     let supplement_only = header.disc_num == 1;
     let destination = resonance_importer::Destination::new(&output, &[disc_path])?;
     let mut partition =

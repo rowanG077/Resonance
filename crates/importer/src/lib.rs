@@ -97,7 +97,7 @@ mod native_archive;
 pub mod options;
 pub mod original_models;
 mod output;
-pub use output::{Destination, check_layout, check_mods_directory};
+pub use output::{Destination, check_layout, check_separate_directory};
 mod parallel;
 
 mod rel;
