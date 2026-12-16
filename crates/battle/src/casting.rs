@@ -139,7 +139,6 @@ pub(crate) struct CastInput {
 /// Prepared Special Guard threat parameters, published when casting releases.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CastingThreat {
-    pub catalogue: crate::TechniqueId,
     pub offensive: bool,
     pub element: Option<crate::Element>,
 }
@@ -226,6 +225,7 @@ impl Battle {
             pending.action = rule.output;
         }
         sequence.action = rule.output;
+        sequence.tp_action = rule.output;
         sequence.definition = Arc::clone(&self.prepared.actions[rule.output]);
         self.snapshot_technique_proficiency(actor, rule.output);
     }
@@ -633,7 +633,7 @@ impl CastRun {
             false
         } else {
             let owner = &battle.actors[actor.index()];
-            let quote = battle.action_quote(actor, sequence.action);
+            let quote = battle.action_quote(actor, sequence.tp_action);
             if u32::from(owner.tp) < quote {
                 battle.cancel_cast(actor, cues);
                 cues.push(Cue::Rejected {
@@ -817,17 +817,6 @@ impl CastRun {
         {
             models.preserve_pose_through(actor, battle.update + 1);
         }
-        if let Some(sound) = self.definition.release_voice {
-            cues.push(Cue::Voice {
-                timing: Default::default(),
-                actor,
-                action: Some(id),
-                sound,
-                priority: crate::VoicePriority::Action,
-                position: battle.actors[actor.index()].audio_position(),
-                centered: false,
-            });
-        }
         if let Some(threat) = self.definition.threat {
             battle.publish_special_guard_threat(actor, sequence.target, threat);
         }
@@ -962,7 +951,8 @@ impl CastRun {
             return Ok(Progress::Casting);
         }
         let step = battle.cast_inputs[battle.actors[index].control_slot.index()].support_step;
-        if step != 0
+        if battle.action_substep.is_none()
+            && step != 0
             && let Some(target) = self.support_target(battle, sequence, step)
         {
             self.support_cursor = Some(battle.actors[target.actor.index()].control_slot);

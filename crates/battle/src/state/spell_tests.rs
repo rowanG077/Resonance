@@ -863,7 +863,9 @@ fn scene_transition_holds_gameplay_while_release_feedback_advances() {
     };
     let positions: Vec<_> = battle.actors().iter().map(|a| a.position).collect();
     // A cast normally visits release age zero at the end of its gameplay update.
-    battle.advance_volleys(&mut vec![], false).unwrap();
+    battle
+        .advance_volleys(&mut vec![], VolleyPass::All)
+        .unwrap();
     for age in 1..=3 {
         assert!(!battle.command_admission_allowed());
         let frame = battle.step(BattleInput::default()).unwrap();
@@ -1099,7 +1101,9 @@ fn party_recovery_keeps_roster_models_separate_from_living_recipients() {
     };
     definition.validate().unwrap();
     release_primary(&mut battle, definition, ActorId(0), ActorId(0));
-    battle.advance_volleys(&mut vec![], false).unwrap();
+    battle
+        .advance_volleys(&mut vec![], VolleyPass::All)
+        .unwrap();
     let mut recovered = Vec::new();
     for elapsed in 1..=313 {
         if elapsed == 100 {

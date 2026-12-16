@@ -122,6 +122,7 @@ impl Battle {
             crate::CastPhase::Released
         };
         let release_pose = casting.release_pose;
+        let release_voice = casting.release_voice;
         let target = self.spell_target(actor, &release);
         let started = if let Some(summon) = &release.summon {
             slot == SpellSlot::Primary
@@ -167,6 +168,17 @@ impl Battle {
             action,
             phase,
         });
+        if let Some(sound) = release_voice {
+            cues.push(Cue::Voice {
+                timing: Default::default(),
+                actor,
+                action: parent,
+                sound,
+                priority: crate::VoicePriority::Action,
+                position: self.actors[actor.index()].audio_position(),
+                centered: false,
+            });
+        }
         Ok(true)
     }
 

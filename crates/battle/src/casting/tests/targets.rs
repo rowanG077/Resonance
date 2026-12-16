@@ -55,6 +55,8 @@ fn support_cursor_rebinds_on_input_and_resolves_the_heal_at_impact() -> Result<(
     input.assigned_arte = None;
     input.technique.held = true;
     let target = |actor, eligible| Some(crate::CastTarget { actor, eligible });
+    // The fifth update advances the cast twice, but moves the cursor only once.
+    battle.actors[caster.index()].haste = crate::ActionRate::new(20, 5);
     for (step, expected, eligible) in [
         (0, caster, true),
         (-1, first, true),
@@ -268,7 +270,6 @@ fn special_guard_can_cancel_the_retargeted_partys_unfinished_cast() {
         let mut prepared = spell_charge::charged_prepared(Control::Manual, 0);
         casting_definition(&mut prepared).duration = 30;
         casting_definition(&mut prepared).threat = Some(crate::CastingThreat {
-            catalogue: TechniqueId(66),
             offensive: true,
             element: Some(crate::Element::Water),
         });
