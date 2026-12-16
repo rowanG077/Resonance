@@ -16,7 +16,7 @@ struct Args {
     /// Skip automatic mods (explicit --mod directories still apply).
     #[arg(long)]
     no_default_mods: bool,
-    /// Enable a mod directory or ZIP archive. Repeat in priority order, last wins.
+    /// Enable a mod directory. Repeat in priority order, last wins.
     #[arg(long = "mod", value_name = "PATH")]
     mods: Vec<PathBuf>,
     /// Check metadata, patch scripts and links without launching. Optionally explain one asset.

@@ -196,9 +196,9 @@ impl Layer {
             path: path.into(),
         }
     }
-    fn open(&self, path: &str, limit: usize) -> Result<Option<Opened>> {
+    fn open(&self, path: &str) -> Result<Option<Opened>> {
         self.source
-            .open(path, limit)
+            .open(path)
             .with_context(|| format!("{} ({}): {path}", self.name, self.source.origin()))
     }
 }
@@ -217,7 +217,7 @@ fn ensure_regular(kind: fs::FileType, directory: bool, layer: &str, path: &str) 
     Ok(())
 }
 
-/// Discover regular mod directories and ZIP files in numeric priority order.
+/// Discover regular mod directories in numeric priority order.
 /// Other files and hidden editor state are ignored; enabled names use six digits.
 pub fn discover_mods(directory: &Path) -> Result<Vec<PathBuf>> {
     source::reject_links(directory)?;
@@ -238,19 +238,14 @@ pub fn discover_mods(directory: &Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         ensure_regular(kind, true, "mods", name)?;
-        if kind.is_file() && !name.to_ascii_lowercase().ends_with(".zip") {
+        if kind.is_file() {
             continue;
         }
-        let enabled = if kind.is_file() {
-            &name[..name.len() - 4]
-        } else {
-            name
-        };
         ensure!(
-            enabled.len() > 7
-                && enabled.as_bytes()[..6].iter().all(u8::is_ascii_digit)
-                && enabled.as_bytes()[6] == b'-'
-                && !enabled[7..].trim().is_empty(),
+            name.len() > 7
+                && name.as_bytes()[..6].iter().all(u8::is_ascii_digit)
+                && name.as_bytes()[6] == b'-'
+                && !name[7..].trim().is_empty(),
             "invalid mod directory {name:?}; expected NNNNNN-modname"
         );
         mods.push(entry.path());
@@ -563,11 +558,11 @@ impl Library {
             .map(|modification| {
                 Ok((
                     modification.name.clone(),
-                    Source::from_path(&modification.root)?,
+                    Source::directory(&modification.root)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        Self::from_sources(Source::from_path(root)?, &mods)
+        Self::from_sources(Source::directory(root)?, &mods)
     }
 
     /// All storage types share one ordered namespace, admission and capture path.
@@ -577,7 +572,7 @@ impl Library {
             source: base,
         };
         let descriptor = base
-            .open(DESCRIPTOR, 4096)?
+            .open(DESCRIPTOR)?
             .context("missing content.jsonc; recook the original game")?;
         let descriptor: Descriptor =
             decode(&descriptor.read(4096)?).context("decode content.jsonc")?;
@@ -598,7 +593,7 @@ impl Library {
                 source.origin()
             );
             ensure!(
-                source.open(DESCRIPTOR, 4096)?.is_none(),
+                source.open(DESCRIPTOR)?.is_none(),
                 "mod {name} cannot override content.jsonc"
             );
             layers.push(Layer {
@@ -1004,7 +999,7 @@ impl Snapshot {
             .layer
             .context("selected file has no source layer")?];
         let file = layer
-            .open(path, limit)?
+            .open(path)?
             .with_context(|| format!("selected content resource disappeared: {path}"))?;
         Ok(Some(file))
     }

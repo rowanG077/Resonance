@@ -17,7 +17,7 @@ resonance-audio.workspace = true
 symphonia-script.workspace = true
 symphonia-script-compiler.workspace = true
 symphonia-script-vm.workspace = true
-zip = { version = "=2.4.2", default-features = false, features = ["deflate"] }
+diffy = { version = "=0.5.2", features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Storage_FileSystem"] }
