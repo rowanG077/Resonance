@@ -34,7 +34,7 @@ fn sealed_save_points_name_only_the_persisted_unlock_flag() {
     let body = "native::create_sealed_save_point(s16(850), u16(491), s32(73), u16(850));
         native::create_sealed_save_point(0, 0, 0, (849 + 1));
         native::create_sealed_save_point(0, 0, 0, 9999);
-        eval 850;";
+        result = 850;";
 
     let result = check_body(
         body,
@@ -44,9 +44,9 @@ fn sealed_save_points_name_only_the_persisted_unlock_flag() {
             "y: u16(491),",
             "z: s32(73),",
             "unlock_flag: u16(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked)",
-            "encoded(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked, (849 + 1))",
+            "encoded(story::StoryFlag::TrietRuins0220MemoryCircleUnlocked, 849 + 1)",
             "unlock_flag: 9999",
-            "eval 850;",
+            "result = 850;",
         ],
         &[],
     );
@@ -77,10 +77,10 @@ fn battle_music_distinguishes_automatic_encodings_from_tracks_and_stop_controls(
         "s16(-1)", "u16(0)", "s32(87)", "(86 + 1)", "-2", "32768", "65535", "30000",
     ] {
         body.push_str(&format!(
-            "eval native::start_battle(4, 13, 0, {music}, 0, 0, 0, 0, 0, 0, 0, 0);"
+            "result = native::start_battle(4, 13, 0, {music}, 0, 0, 0, 0, 0, 0, 0, 0);"
         ));
     }
-    body.push_str("eval -1; eval 0;");
+    body.push_str("result = -1; result = 0;");
 
     check_body(
         &body,
@@ -89,13 +89,13 @@ fn battle_music_distinguishes_automatic_encodings_from_tracks_and_stop_controls(
             "music_id: s16(battle::BattleMusicSelection::Automatic)",
             "music_id: u16(battle::BattleMusicSelection::AutomaticEncodedZero)",
             "music_id: s32(music::MusicId::TheStruggleToSurvive)",
-            "encoded(music::MusicId::TheStruggleToSurvive, (86 + 1))",
+            "encoded(music::MusicId::TheStruggleToSurvive, 86 + 1)",
             "music_id: -2",
             "music_id: 32768",
             "music_id: 65535",
             "music_id: 30000",
-            "eval -1;",
-            "eval 0;",
+            "result = -1;",
+            "result = 0;",
         ],
         &["MusicControl::", "MusicId::Placeholder0"],
     );
@@ -103,11 +103,11 @@ fn battle_music_distinguishes_automatic_encodings_from_tracks_and_stop_controls(
 
 #[test]
 fn trigger_query_kinds_use_record_types_and_supplied_names() {
-    let body = "eval native::trigger_exists(u16(1), 1302);
-        eval native::trigger_exists(s32(2), 1302);
-        eval native::trigger_exists(3, 1302);
-        eval native::trigger_exists(0, 1302);
-        eval native::trigger_exists(4, 1302); eval 3;";
+    let body = "result = native::trigger_exists(u16(1), 1302);
+        result = native::trigger_exists(s32(2), 1302);
+        result = native::trigger_exists(3, 1302);
+        result = native::trigger_exists(0, 1302);
+        result = native::trigger_exists(4, 1302); result = 3;";
     let bytes = compile_body(body);
     assert_rendering(
         &bytes,
@@ -118,7 +118,7 @@ fn trigger_query_kinds_use_record_types_and_supplied_names() {
             "kind: scenario::TriggerKind::Confirmed",
             "kind: 0",
             "kind: 4",
-            "eval 3;",
+            "result = 3;",
         ],
         &["EventKind::"],
     );
@@ -148,7 +148,7 @@ fn dialogue_timer_and_yellow_flags_preserve_masks_widths_and_custom_definitions(
         native::configure_dialogue(0, u16(512), -2, 4, 0, 0, 0, 0);
         native::configure_dialogue(0, s32(513), -2, 4, 0, 0, 0, 0);
         native::configure_dialogue(0, s32(8704), -2, 4, 0, 0, 0, 0);
-        eval 512;";
+        result = 512;";
     let bytes = compile_body(body);
     let result = assert_rendering(
         &bytes,
@@ -157,7 +157,7 @@ fn dialogue_timer_and_yellow_flags_preserve_masks_widths_and_custom_definitions(
             "flags: scenario::DialogueFlag::TimedClose",
             "flags: u16(scenario::DialogueFlag::Yellow)",
             "s32(flags(scenario::DialogueFlag::TimedClose, scenario::DialogueFlag::Yellow))",
-            "eval 512;",
+            "result = 512;",
         ],
         &[],
     );
@@ -228,11 +228,11 @@ fn emitter_parameter_properties_preserve_slots_widths_and_supplied_names() {
     for slot in 0..10 {
         let property = 113 + slot;
         body.push_str(&format!(
-            "eval native::set_actor_property(3001, u16({property}), -1);\n\
-             eval native::get_actor_property(3001, s32({property}));\n"
+            "result = native::set_actor_property(3001, u16({property}), -1);\n\
+             result = native::get_actor_property(3001, s32({property}));\n"
         ));
     }
-    body.push_str("eval native::set_actor_property(113, 123, 122); eval 113;");
+    body.push_str("result = native::set_actor_property(113, 123, 122); result = 113;");
     let bytes = compile_body(&body);
     let result = assert_rendering(&bytes, Context::Unspecified, &[], &[]);
     for slot in 0..10 {
@@ -245,7 +245,7 @@ fn emitter_parameter_properties_preserve_slots_widths_and_supplied_names() {
             .source
             .contains("actor_id: 113, property: 123, value: 122")
     );
-    assert!(result.source.contains("eval 113;"));
+    assert!(result.source.contains("result = 113;"));
     assert_eq!(
         identities_in(&result, "scenario::ActorProperty")
             .filter(|id| id.symbolic)
@@ -282,7 +282,7 @@ fn treasure_save_flags_and_gald_encoding_keep_item_and_story_domains_separate() 
         "native::create_treasure_chest(22, 2, 0, 0, 0, 0, 0);
         native::create_treasure_chest(22, (1024 + 500), 0, 0, 0, 0, 0);
         native::create_treasure_chest(22, u16(1024), 0, 0, 0, 0, 0);
-        eval native::is_treasure_opened(22); native::mark_treasure_opened(22);
+        result = native::is_treasure_opened(22); native::mark_treasure_opened(22);
         native::set_event_bit(22);",
     )
     .replace("use std::story;", "use std::story; use std::treasure;");
@@ -293,7 +293,7 @@ fn treasure_save_flags_and_gald_encoding_keep_item_and_story_domains_separate() 
         &[
             "treasure::TreasureFlag::TrietRuins0219LemonGel",
             "items::ItemId::LemonGel",
-            "(treasure::TreasureRewardEncoding::GaldBase + 500)",
+            "reward: treasure::TreasureRewardEncoding::GaldBase + 500",
             "u16(treasure::TreasureRewardEncoding::GaldBase)",
             "story::StoryFlag::RheairdsAvailable",
         ],
@@ -366,17 +366,17 @@ fn ordinary_spawn_domains_follow_the_field_emote_and_battle_branches() {
 
 #[test]
 fn model_node_queries_name_field_selectors_and_distinguish_names_from_body_parts() {
-    let body = "eval native::find_actor_node(999996,u16(50));
-        eval native::find_actor_node(999998,memory::i32[0x810]);
-        eval native::find_actor_node(999997,0);
-        eval native::find_actor_node(999980,2);
-        eval native::find_actor_node(999999,52);
+    let body = "result = native::find_actor_node(999996,u16(50));
+        result = native::find_actor_node(999998,memory::i32[0x810]);
+        result = native::find_actor_node(999997,0);
+        result = native::find_actor_node(999980,2);
+        result = native::find_actor_node(999999,52);
         native::set_actor_node_visibility(999996,52,1);
         native::set_actor_node_visibility(999999,-1,0);
-        eval native::find_actor_body_part(999999,u16(2));
-        eval native::find_actor_body_part(999996,(1 + 1));
-        eval native::find_actor_body_part(2,56);
-        eval native::find_actor_body_part(0,2);";
+        result = native::find_actor_body_part(999999,u16(2));
+        result = native::find_actor_body_part(999996,(1 + 1));
+        result = native::find_actor_body_part(2,56);
+        result = native::find_actor_body_part(0,2);";
 
     let bytes = compile_body(body);
     for result in render_in(
@@ -388,7 +388,7 @@ fn model_node_queries_name_field_selectors_and_distinguish_names_from_body_parts
             "name_index: 52",
             "actor_id: 999999, node_index: -1, visible: 0",
             "body_part: u16(scenario::BodyPartId::Spine1)",
-            "encoded(scenario::BodyPartId::Spine1, (1 + 1))",
+            "encoded(scenario::BodyPartId::Spine1, 1 + 1)",
             "body_part: 56",
             "actor_id: characters::CharacterId::Colette",
         ],
@@ -441,7 +441,7 @@ fn attachment_queries_name_field_actors_and_preserve_battle_ignored_operands() {
         &bytes,
         [Context::Field, Context::FieldScene(511)],
         &[
-            "encoded(characters::CharacterId::Lloyd, (1 + 0))",
+            "encoded(characters::CharacterId::Lloyd, 1 + 0)",
             "actor_id: characters::CharacterId::Sheena",
             "bone_index: 84",
             "bone_index: memory::i32[0x0810]",
@@ -488,7 +488,7 @@ fn bone_rotation_and_scale_signatures_distinguish_axes_slots_and_duration() {
             "actor_id: scenario::ActorSelector::MainScenery",
             "actor_id: scenario::ActorSelector::ThirdScenery",
             "controller_slot: u16(scenario::BoneControllerSlot::Slot2)",
-            "encoded(scenario::BoneControllerSlot::Slot2, (1 + 1))",
+            "encoded(scenario::BoneControllerSlot::Slot2, 1 + 1)",
             "controller_slot: scenario::BoneControllerSlot::Slot7",
             "rotation_x: s32(10)",
             "rotation_z: u16(20)",
@@ -535,14 +535,16 @@ fn session_commands_type_only_consumed_toggle_values_and_keep_ignored_expression
     for command in [3, 4, 5, 12, 15] {
         for value in [-1, 0, 1, 2, 65535] {
             body.push_str(&format!(
-                "eval native::configure_session({command},{value});\n"
+                "result = native::configure_session({command},{value});\n"
             ));
         }
     }
     for command in [10, 11, 13, 14, 16, 18] {
-        body.push_str(&format!("eval native::configure_session({command},0);\n"));
+        body.push_str(&format!(
+            "result = native::configure_session({command},0);\n"
+        ));
     }
-    body.push_str("eval native::configure_session(9,-1); eval native::configure_session(memory::i32[0x810],-1); eval native::configure_session(11,native::random_mod(2)); eval native::configure_session((3 + 9),u16(1));");
+    body.push_str("result = native::configure_session(9,-1); result = native::configure_session(memory::i32[0x810],-1); result = native::configure_session(11,native::random_mod(2)); result = native::configure_session((3 + 9),u16(1));");
 
     let bytes = compile_body(&body);
     for context in [Context::Field, Context::Unspecified] {
@@ -566,7 +568,7 @@ fn session_commands_type_only_consumed_toggle_values_and_keep_ignored_expression
                 "command: memory::i32[0x0810], value: -1",
                 "command: scenario::SessionCommand::GameClearCount, value: 0",
                 "value: native::random_mod(",
-                "encoded(scenario::SessionCommand::LeaderLocked, (3 + 9))",
+                "encoded(scenario::SessionCommand::LeaderLocked, 3 + 9)",
                 "value: u16(scenario::SessionToggle::Enabled)",
             ],
         );
@@ -609,8 +611,8 @@ fn scenery_animation_domains_follow_each_handlers_layer_routing() {
             "channel: s16(scenario::SceneryAnimationChannel::Base)",
             "channel: scenario::SceneryAnimationChannel::Slot3",
             "resource_id: u16(resources::FieldAnimationId::UnassignedMotion178)",
-            "encoded(resources::FieldAnimationId::UnassignedMotion178, (177 + 1))",
-            "flags: (scenario::AnimationFlag::Paused | scenario::AnimationFlag::Once)",
+            "encoded(resources::FieldAnimationId::UnassignedMotion178, 177 + 1)",
+            "flags: scenario::AnimationFlag::Paused | scenario::AnimationFlag::Once",
             "flags: scenario::AnimationFlag::Default",
             "flags: scenario::AnimationFlag::None",
             "flags: flags(scenario::AnimationFlag::Once, 0x10000)",
@@ -728,10 +730,10 @@ fn ring_station_source_names_only_the_model_and_keeps_the_skipped_expression() {
             "y: s32(13)",
             "z: s16(-1)",
             "unused_4: 13",
-            "unused_4: (10 + 3)",
+            "unused_4: 10 + 3",
             "unused_4: native::random_mod(",
             "resource_id: u16(resources::FieldModelId::SorcerersRingStation)",
-            "encoded(resources::FieldModelId::SorcerersRingStation, (360 + 3))",
+            "encoded(resources::FieldModelId::SorcerersRingStation, 360 + 3)",
             "resource_id: memory::i32[0x0810]",
             "resource_id: 60000",
             "resource_id: resources::BuiltinFieldModelId::Sphere",
@@ -781,7 +783,7 @@ fn sound_argument_aliases_do_not_reorder_or_escape_their_native_signature() {
 #[test]
 fn location_caption_overlay_key_is_named_only_at_its_field_constructor() {
     let bytes = compile_body(
-        "native::create_overlay(999989, -1179648, 320, 240, -1, -1, 0, 255, 255, 255, 255, 1, (25 * 8 + 15)); native::create_overlay((1000000 - 11), -1179647, 320, 240, -1, -1, 0, 255, 255, 255, 255, 1, 240); native::create_overlay(123, -1179648, 320, 240, -1, -1, 0, 255, 255, 255, 255, 1, 999989); native::despawn_actor(999989); eval 999989;",
+        "native::create_overlay(999989, -1179648, 320, 240, -1, -1, 0, 255, 255, 255, 255, 1, (25 * 8 + 15)); native::create_overlay((1000000 - 11), -1179647, 320, 240, -1, -1, 0, 255, 255, 255, 255, 1, 240); native::create_overlay(123, -1179648, 320, 240, -1, -1, 0, 255, 255, 255, 255, 1, 999989); native::despawn_actor(999989); result = 999989;",
     );
     for context in [
         Context::Field,
@@ -804,7 +806,7 @@ fn location_caption_overlay_key_is_named_only_at_its_field_constructor() {
             assert!(
                 result
                     .source
-                    .contains("encoded(scenario::OverlayActorId::LocationCaption, (1000000 - 11))")
+                    .contains("encoded(scenario::OverlayActorId::LocationCaption, 1000000 - 11)")
             );
         }
         assert_contains_all(
@@ -813,7 +815,7 @@ fn location_caption_overlay_key_is_named_only_at_its_field_constructor() {
                 "resource: -1179648",
                 "actor_id: 123",
                 "depth_or_caption_hold: 999989",
-                "eval 999989;",
+                "result = 999989;",
             ],
         );
     }
@@ -853,11 +855,11 @@ fn automatic_animation_keeps_ignored_flags_numeric_and_preserves_their_encodings
                 "flags: s32(60)",
                 "flags: s16(16)",
                 "flags: 20",
-                "flags: (4 + 16)",
+                "flags: 4 + 16",
                 "flags: 1",
                 "flags: 0",
                 "flags: -1",
-                "flags: (memory::i32[0x0814] += 1)",
+                "flags: memory::i32[0x0814] += 1",
             ],
         );
         assert_eq!(
@@ -913,7 +915,7 @@ fn model_animation_slots_require_the_current_model_selector() {
                 &[
                     "resource_index: u16(scenario::AnimationSlot::Idle)",
                     "resource_index: s16(scenario::AnimationSlot::Default)",
-                    "encoded(scenario::AnimationSlot::Idle, (8 + 4))",
+                    "encoded(scenario::AnimationSlot::Idle, 8 + 4)",
                     "resource_index: u16(12)",
                     "resource_index: s32(12)",
                     "resource_index: s16(12)",
@@ -933,12 +935,12 @@ fn operand_context_distinguishes_resources_grid_coordinates_and_update_sentinels
         native::configure_actor_animation(1, 0, 0, 0, 0);
         native::configure_actor_animation(1, -1, 12, 0, 8);
         native::configure_actor_animation(1, -1, 0, 0, 8);
-        eval native::resolve_script_resource(65536);
-        eval native::resolve_script_resource(131072);
+        result = native::resolve_script_resource(65536);
+        result = native::resolve_script_resource(131072);
         native::audio_command(-3);
-        eval native::set_equipped_title(1, -1);
-        eval native::get_title(999999, 0);
-        eval native::get_title(4, 257);
+        result = native::set_equipped_title(1, -1);
+        result = native::get_title(999999, 0);
+        result = native::get_title(4, 257);
         native::configure_ex_gem(999999, 0, -1, -1);
         native::configure_ex_gem(1, 0, 0, 1);
         native::configure_ex_gem(1, 0, memory::i32[0x810], 1);
@@ -1002,7 +1004,7 @@ fn world_transfers_name_landmarks_without_retyping_field_coordinates() {
         Context::Unspecified,
         &[
             "scenario::WorldTransferId::Standard",
-            "encoded(scenario::WorldTransferId::Alternate, (3000 + 1))",
+            "encoded(scenario::WorldTransferId::Alternate, 3000 + 1)",
         ],
         &[],
     );
@@ -1024,7 +1026,7 @@ fn world_transfers_name_landmarks_without_retyping_field_coordinates() {
     assert!(
         result
             .source
-            .contains("encoded(locations::WorldLocationId::FoojiMountains, (260 + 7))")
+            .contains("encoded(locations::WorldLocationId::FoojiMountains, 260 + 7)")
     );
     assert!(
         result
@@ -1054,11 +1056,11 @@ fn world_transfers_name_landmarks_without_retyping_field_coordinates() {
 #[test]
 fn shared_overlay_resources_use_image_names_without_retyping_animation_sources() {
     let bytes = compile_body(
-        "eval native::resolve_script_resource(s32(68611));
-        eval native::resolve_script_resource((68600 + 14));
+        "result = native::resolve_script_resource(s32(68611));
+        result = native::resolve_script_resource((68600 + 14));
         native::configure_actor_animation(1, 68611, 12, 10, 0);
-        eval native::resolve_script_resource(68612);
-        eval 68611;",
+        result = native::resolve_script_resource(68612);
+        result = 68611;",
     );
     let mut sources = ModuleEdits::default();
     let renamed = sources.replace_members(
@@ -1071,9 +1073,9 @@ fn shared_overlay_resources_use_image_names_without_retyping_animation_sources()
         Context::Field,
         &[
             "packed_resource: resources::FieldOverlayId::RadialBurstForMod",
-            "encoded(resources::FieldOverlayId::OrnateRing, (68600 + 14))",
+            "encoded(resources::FieldOverlayId::OrnateRing, 68600 + 14)",
             "resource_id: 68611",
-            "eval 68611;",
+            "result = 68611;",
         ],
         &[],
     );
@@ -1132,7 +1134,7 @@ fn sound_default_selectors_follow_consuming_branches_and_preserve_encoding() {
         native::configure_sound(0, 102, 255);
         native::configure_sound(0, 255, 255);
         native::configure_sound(0, memory::i32[0x0810], 255);
-        eval 255;",
+        result = 255;",
         Context::Unspecified,
         &[],
         &[],
@@ -1148,8 +1150,8 @@ fn sound_default_selectors_follow_consuming_branches_and_preserve_encoding() {
             "pan_offset: 255",
             "volume: u16(scenario::SoundVolume::FieldDefault)",
             "binding_index: s32(scenario::SoundBinding::Unbound)",
-            "encoded(scenario::SoundVolume::FieldDefault, (250 + 5))",
-            "encoded(scenario::SoundBinding::Unbound, (250 + 5))",
+            "encoded(scenario::SoundVolume::FieldDefault, 250 + 5)",
+            "encoded(scenario::SoundBinding::Unbound, 250 + 5)",
             "volume: -1, binding_index: 65535",
             "volume: 511, binding_index: 511",
             "volume: 200, binding_index: 4",
@@ -1158,7 +1160,7 @@ fn sound_default_selectors_follow_consuming_branches_and_preserve_encoding() {
             "operation: scenario::SoundSlotOperation::Pan, value: 255",
             "operation: scenario::SoundSlotOperation::Stop, value: 255",
             "operation: 255, value: 255",
-            "eval 255;",
+            "result = 255;",
         ],
     );
     for (domain, count) in [("scenario::SoundVolume", 6), ("scenario::SoundBinding", 5)] {
@@ -1182,17 +1184,17 @@ fn sound_control_names_require_the_original_slot_branch_and_keep_encoding() {
         native::configure_sound(0, 101, 0);
         native::configure_sound(4, (100 + 2), 0);
         native::configure_sound(0, 255, 0);
-        eval -1;",
+        result = -1;",
         Context::Unspecified,
         &[
             "s16(scenario::SoundControl::StopSlot)",
-            "encoded(scenario::SoundControl::StopSlot, (0 - 1))",
+            "encoded(scenario::SoundControl::StopSlot, 0 - 1)",
             "scenario::MusicControl::Stop",
             "s16(scenario::SoundSlotOperation::Volume)",
             "scenario::SoundSlotOperation::Pan",
-            "encoded(scenario::SoundSlotOperation::Stop, (100 + 2))",
+            "encoded(scenario::SoundSlotOperation::Stop, 100 + 2)",
             "operation: 255",
-            "eval -1;",
+            "result = -1;",
         ],
         &[],
     );
@@ -1212,8 +1214,8 @@ fn sound_control_names_require_the_original_slot_branch_and_keep_encoding() {
 #[test]
 fn domain_metadata_resolves_selectors_catalogues_bitmasks_and_packed_titles() {
     let text = source("native::yield_command(0, 1);
-        eval native::set_actor_property(999999, 10, 1);
-        eval native::set_camera_property(10, 20);
+        result = native::set_actor_property(999999, 10, 1);
+        result = native::set_camera_property(10, 20);
         native::set_camera_orbit(330,0,270,1510);
         native::set_camera_target_actor(999999);
         native::set_camera_target_offset(0,0,87);
@@ -1222,8 +1224,8 @@ fn domain_metadata_resolves_selectors_catalogues_bitmasks_and_packed_titles() {
         native::configure_dialogue(0, s16(flags(scenario::DialogueFlag::AutoSide, scenario::DialogueFlag::Persistent)), -1, 1, 0, 0, u16(4), u16(5));
         native::learn_title(257); native::learn_technique(1, 1);
         native::learn_recipe(0); native::configure_ex_gem(1, 0, 1, 1);
-        eval native::set_equipped_title(2, 257);
-        eval native::load_portrait(851968);
+        result = native::set_equipped_title(2, 257);
+        result = native::load_portrait(851968);
         native::set_portrait_talking(1, 714523);")
         .replace("use std::story;", "use std::story; use std::scenario;");
     let bytes = scenario::compile("typed", &text, definitions()).unwrap();
@@ -1262,10 +1264,10 @@ fn camera_track_commands_name_only_playback_options_and_command_specific_ids() {
     );
     for command in 0..=14 {
         body.push_str(&format!(
-            "eval native::configure_camera_track(u16({command}),1);"
+            "result = native::configure_camera_track(u16({command}),1);"
         ));
     }
-    body.push_str("eval native::configure_camera_track((4 + 1),u16(0)); eval native::configure_camera_track(5,255); eval native::configure_camera_track(11,999999); eval native::configure_camera_track(12,999999); eval native::configure_camera_track(memory::i32[0x814],1); eval native::configure_camera_track(15,native::random_mod(2)); eval 1;");
+    body.push_str("result = native::configure_camera_track((4 + 1),u16(0)); result = native::configure_camera_track(5,255); result = native::configure_camera_track(11,999999); result = native::configure_camera_track(12,999999); result = native::configure_camera_track(memory::i32[0x814],1); result = native::configure_camera_track(15,native::random_mod(2)); result = 1;");
 
     let result = check_body(&body, Context::FieldScene(372), &[], &[]);
     command_names(
@@ -1288,7 +1290,7 @@ fn camera_track_commands_name_only_playback_options_and_command_specific_ids() {
             "repeat_mode: s16(scenario::CameraTrackRepeat::Loop)",
             "start_mode: -1, repeat_mode: 257",
             "start_mode: memory::i32[0x0810], repeat_mode: native::random_mod(",
-            "encoded(scenario::CameraTrackCommand::SetRepeat, (4 + 1))",
+            "encoded(scenario::CameraTrackCommand::SetRepeat, 4 + 1)",
             "value: u16(scenario::CameraTrackRepeat::Once)",
             "value: scenario::CameraTrackRepeat::Loop",
             "value: characters::CharacterId::Lloyd",
@@ -1297,7 +1299,7 @@ fn camera_track_commands_name_only_playback_options_and_command_specific_ids() {
             "operation: memory::i32[0x0814], value: 1",
             "operation: 15, value: native::random_mod(",
             "value: 255",
-            "eval 1;",
+            "result = 1;",
         ],
     );
     assert_eq!(
@@ -1316,10 +1318,10 @@ fn battle_camera_control_slots_and_relative_facing_keep_their_native_contexts() 
     let mut body = String::new();
     for command in 0..=11 {
         body.push_str(&format!(
-            "eval native::configure_battle_camera(u16({command}),{command},0,0,0,0,0);"
+            "result = native::configure_battle_camera(u16({command}),{command},0,0,0,0,0);"
         ));
     }
-    body.push_str("eval native::configure_battle_camera((3 + 1),0,0,0,(-2147483648 | 60),0,0); eval native::configure_battle_camera(memory::i32[0x810],1,0,0,0,0,0); native::move_actor_relative(999999,90,s16(5),(-2147483648 | 20),u16(1)); native::move_actor_relative(1,0,1,1,0); native::move_actor_relative(123,0,1,1,2); eval native::configure_battle_control(s16(1),u16(2)); eval native::configure_battle_control(4,-1); eval native::configure_battle_control(0,8); eval 2;");
+    body.push_str("result = native::configure_battle_camera((3 + 1),0,0,0,(-2147483648 | 60),0,0); result = native::configure_battle_camera(memory::i32[0x810],1,0,0,0,0,0); native::move_actor_relative(999999,90,s16(5),(-2147483648 | 20),u16(1)); native::move_actor_relative(1,0,1,1,0); native::move_actor_relative(123,0,1,1,2); result = native::configure_battle_control(s16(1),u16(2)); result = native::configure_battle_control(4,-1); result = native::configure_battle_control(0,8); result = 2;");
 
     let bytes = compile_body(&body);
     for context in [Context::Battle, Context::FieldScene(372)] {
@@ -1336,9 +1338,9 @@ fn battle_camera_control_slots_and_relative_facing_keep_their_native_contexts() 
                 "mode: u16(battle::BattleControlMode::Auto)",
                 "party_slot: battle::BattleControlSlot::Slot4, mode: battle::BattleControlMode::Query",
                 "party_slot: 0, mode: 8",
-                "heading_degrees: 90, distance: s16(5), speed_or_duration: (-2147483648 | 20)",
+                "heading_degrees: 90, distance: s16(5), speed_or_duration: -2147483648 | 20",
                 "command: memory::i32[0x0810]",
-                "eval 2;",
+                "result = 2;",
             ],
         );
         if context == Context::Battle {
@@ -1355,7 +1357,7 @@ fn battle_camera_control_slots_and_relative_facing_keep_their_native_contexts() 
                     "command: u16(0)",
                     "command: u16(1)",
                     "command: u16(11)",
-                    "encoded(battle::BattleCameraCommand::MoveBy, (3 + 1))",
+                    "encoded(battle::BattleCameraCommand::MoveBy, 3 + 1)",
                     "actor_id: 999999",
                     "facing: u16(1)",
                     "actor_id: 1",
@@ -1408,7 +1410,7 @@ fn scene_model_names_apply_only_to_consumed_model_operands_in_the_matching_field
         native::spawn_actor(-1, 0, 0, 0, 0, -1179641, 0, 0);
         native::spawn_actor(999999, 0, 0, 0, 0, -1179641, 0, 0);
         native::configure_actor_animation(500, -1179641, 80, 0, 8);
-        eval native::resolve_script_resource(-1179641);
+        result = native::resolve_script_resource(-1179641);
     "#,
     );
     for field in [520, 521] {
@@ -1421,7 +1423,7 @@ fn scene_model_names_apply_only_to_consumed_model_operands_in_the_matching_field
             &[
                 "x: -1179641",
                 &format!("resource_id: {small}"),
-                &format!("encoded({small}, (-1179640 - 1))"),
+                &format!("encoded({small}, -1179640 - 1)"),
             ],
             &[],
         );

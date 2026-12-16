@@ -8,7 +8,7 @@ fn message_controls_name_substitutions_and_preserve_expression_widths_and_side_e
         task entry() { end; }
         auxiliary: data { relative32(line, auxiliary); }
         line: data {
-            sjis(\"X\"); hex(\"1F\");
+            j\"X\\x1F\";
             message_control(scenario::MessageControl::CharacterName, u16(1));
             message_control(scenario::MessageControl::ItemName, s32(1));
             message_control(scenario::MessageControl::TitleName, s16(1));
@@ -37,7 +37,7 @@ fn message_controls_name_substitutions_and_preserve_expression_widths_and_side_e
             "techniques::TechniqueId::DemonFangLloyd",
             "scenario::MessageControl::Number, 1",
             "scenario::ActorSelector::Controlled",
-            "encoded(items::ItemId::MemoryGem, (490 + 1))",
+            "encoded(items::ItemId::MemoryGem, 490 + 1)",
             "scenario::MessageControl::ItemName, 20000",
             "memory::i32[0x0810] = native::get_item_count(item_id: items::ItemId::AppleGel)",
             "scenario::MessageControl::Voice, scenario::VoiceControl::Stop",
@@ -92,6 +92,10 @@ fn message_control_errors_and_supplied_names_are_checked_without_losing_unknown_
             "message_control(4, stack_depth());",
             "invalid message control expression",
         ),
+        (
+            r#"message_control(4, native::get_item_count("items/apple-gel"));"#,
+            "message controls cannot reference named assets",
+        ),
     ] {
         let result = scenario::compile(
             "invalid",
@@ -128,6 +132,48 @@ fn message_control_errors_and_supplied_names_are_checked_without_losing_unknown_
 }
 
 #[test]
+fn named_lines_resolve_forward_references_and_preserve_push_widths_and_padding() {
+    let text = r#"script scenario;
+        events { entry entry; auxiliary dialogue; }
+        task entry() {
+            native::configure_dialogue(0, 0, -1, 1, 0, 0, u16(speaker), s32(greeting));
+            native::set_skit_subtitle(1, -1, greeting);
+            native::set_character_name(1, speaker);
+            native::set_character_name(1, 99);
+            end;
+        }
+        dialogue: messages32 {
+            speaker = j"Lloyd\0";
+            greeting = j"Hello, \"World\"!\nあ\0";
+        }
+        data { j"\xFE\xFF\0"; zeros(63); }"#;
+    let bytes = scenario::compile("lines", text, definitions()).unwrap();
+    let numeric = text
+        .replace("u16(speaker), s32(greeting)", "u16(0), s32(1)")
+        .replace("-1, greeting", "-1, 1")
+        .replace("1, speaker", "1, 0");
+    assert_eq!(
+        scenario::compile("numeric", &numeric, definitions()).unwrap(),
+        bytes
+    );
+    assert_rendering(
+        &bytes,
+        Context::Unspecified,
+        &[
+            "primary_message: u16(line_0000)",
+            "secondary_message: s32(line_0001)",
+            "message: line_0001)",
+            "message: line_0000)",
+            "message: 99)",
+            r#"line_0001 = j"Hello, \"World\"!\nあ\0";"#,
+            r#"hex("FEFF");"#,
+            "zeros(64);",
+        ],
+        &["sjis("],
+    );
+}
+
+#[test]
 fn auxiliary_text_edits_relocate_both_table_widths_aliases_and_odd_byte_targets() {
     use symphonia_script::message::{self, Token};
     for width in [2, 4] {
@@ -150,11 +196,11 @@ fn auxiliary_text_edits_relocate_both_table_widths_aliases_and_odd_byte_targets(
             definitions(),
             Context::Unspecified,
             &[
-                &format!("relative{}(aux_0000, auxiliary)", width * 8),
-                "sjis(\"Hello!\")",
-                "あ\\\"\\\\\\nNext",
+                &format!("messages{} {{", width * 8),
+                r#"line_0000 = line_0001 = j"Hello!\0";"#,
+                r#"line_0002 = j"あ\"\\\nNext\0";"#,
             ],
-            &[],
+            &["sjis(", "relative", "hex("],
         );
         let edited = scenario::compile(
             "edited",
@@ -183,12 +229,10 @@ fn auxiliary_text_edits_relocate_both_table_widths_aliases_and_odd_byte_targets(
             [first, first, first + "A much longer greeting!".len() + 1]
         );
         assert_eq!(edited[..10], bytes[..10]);
-        if width == 4 {
-            assert_eq!(
-                Program::decode(&edited).unwrap().string(2).unwrap(),
-                "あ\"\\\nNext"
-            );
-        }
+        assert_eq!(
+            Program::decode(&edited).unwrap().string(2).unwrap(),
+            "あ\"\\\nNext"
+        );
     }
 }
 
@@ -206,11 +250,10 @@ fn auxiliary_text_preserves_controls_expressions_formatting_and_invalid_bytes() 
         &bytes,
         Context::Unspecified,
         &[
-            "sjis(\"Hello \")",
-            "sjis(\" item!\")",
-            "sjis(\"Next page\")",
+            r#"line_0000 = j"Hello \x1F" + message_control("#,
+            r#"+ j" item!\fNext page\0";"#,
         ],
-        &["sjis(\"0\")"],
+        &["sjis(", "hex("],
     );
     let edited = scenario::compile(
         "edited",
@@ -240,8 +283,8 @@ fn auxiliary_text_preserves_controls_expressions_formatting_and_invalid_bytes() 
     );
     // Keep invalid Shift-JIS raw. EEEF also stays raw because FA40 spells the same character.
     for (first_body, second_offset, expected) in [
-        (&[0x81, 0][..], 10, "8100"),
-        (&[0xee, 0xef, 0][..], 11, "EEEF00"),
+        (&[0x81, 0][..], 10, r#"j"\x81\0""#),
+        (&[0xee, 0xef, 0][..], 11, r#"j"\xEE\xEF\0""#),
     ] {
         let mut original = vec![0, 4, 0, 0, 0, 5, 0, 0, 0x20, 0xff];
         original.extend([0, 0, 0, 8, 0, 0, 0, second_offset]);
@@ -250,7 +293,7 @@ fn auxiliary_text_preserves_controls_expressions_formatting_and_invalid_bytes() 
         assert_rendering(
             &original,
             Context::Unspecified,
-            &["sjis(\"Good\")", expected],
+            &[r#"j"Good\0""#, expected],
             &[],
         );
     }
@@ -260,11 +303,13 @@ fn auxiliary_text_preserves_controls_expressions_formatting_and_invalid_bytes() 
 fn auxiliary_data_diagnoses_unrepresentable_text_and_invalid_relative_references() {
     let prefix = "script scenario; code_base = 4; data { word(4); pc(entry); word(0); word(0); } task entry() { end; } ";
     for (suffix, expected) in [
+        (r#"data { j"😀"; }"#, "cannot be represented in Shift-JIS"),
+        (r#"data { j"\x0"; }"#, "expected two hex digits"),
+        ("data { zeros(4194304); }", "invalid zero padding size"),
         (
-            "data { sjis(\"😀\"); }",
-            "cannot be represented in Shift-JIS",
+            r#"messages32 { line = j"A\0"; line = j"B\0"; }"#,
+            "duplicate message 'line'",
         ),
-        ("data { sjis(7); }", "expected Shift-JIS text literal"),
         (
             "data { relative32(missing, entry); }",
             "undefined label 'missing'",
@@ -285,7 +330,7 @@ fn auxiliary_data_diagnoses_unrepresentable_text_and_invalid_relative_references
     }
     let payload = "A".repeat(65536);
     let text =
-        format!("{prefix} base: data {{ relative16(target, base); sjis(\"{payload}\"); }} target:");
+        format!("{prefix} base: data {{ relative16(target, base); j\"{payload}\"; }} target:");
     assert!(
         scenario::compile("overflow", &text, definitions())
             .unwrap_err()
@@ -326,13 +371,13 @@ fn edits_relocate_branch_registry_default_and_auxiliary_offsets() {
             auxiliary auxiliary;
             on scenario::EventKind::Spawned(123) => event;
         }
-        task entry() { if (1) { eval 2; } call event; end; }
-        task event() { eval 9; return; }
+        task entry() { if (1) { result = 2; } call event; end; }
+        task event() { result = 9; return; }
         auxiliary: data { hex(\"1234AB\"); }";
     let original = scenario::compile("test", text, definitions()).unwrap();
     let edited = scenario::compile(
         "test",
-        &text.replace("eval 2;", "eval 200000; eval 4;"),
+        &text.replace("result = 2;", "result = 200000; result = 4;"),
         definitions(),
     )
     .unwrap();
@@ -406,7 +451,7 @@ fn structured_loops_story_globals_dead_code_and_duplicate_registry_keys_match() 
     let text = source(
         "while (globals[story::GlobalId::Story] < story::StoryStage::IseliaExile) {
         if (native::test_event_bit(bit: story::StoryFlag::ManualMovementLearned)) {
-            eval ++(globals[story::GlobalId::Story]);
+            result = ++(globals[story::GlobalId::Story]);
         }
     }",
     );
@@ -431,7 +476,7 @@ fn structured_loops_story_globals_dead_code_and_duplicate_registry_keys_match() 
             "events {",
             "on scenario::EventKind::Spawned(500) => spawned_500;",
             "on scenario::EventKind::Spawned(500) => spawned_500_r1;",
-            "eval 12;",
+            "result = 12;",
         ],
         &["code_base ="],
     );
@@ -445,7 +490,7 @@ fn cli_decompiles_and_recompiles_editable_sym_atomically() -> Result<(), Box<dyn
     let input = work.path().join("input.ssb");
     let target = work.path().join("output.ssb");
     let sym = work.path().join("source.sym");
-    let bytes = scenario::compile("test", &source("eval 7;"), definitions())?;
+    let bytes = scenario::compile("test", &source("result = 7;"), definitions())?;
     fs::write(&input, &bytes)?;
     for (operation, input, output) in [("decompile", &input, &sym), ("compile", &sym, &target)] {
         symphonia_script_tools::run(
@@ -491,7 +536,7 @@ fn cli_decompiles_and_recompiles_editable_sym_atomically() -> Result<(), Box<dyn
             &source(
                 "native::yield_command(1, 851968);
                  native::create_portrait(1, 852109, 0, 0, -1, -1, 0, 255, 255, 255, 255, 1, 852106);
-                 eval native::set_actor_property(1, 63, 852106);",
+                 result = native::set_actor_property(1, 63, 852106);",
             ),
             definitions(),
         )?,
@@ -536,7 +581,7 @@ fn message_voice_controls_name_archives_and_sentinels_without_typing_stream_poin
         Context::Unspecified,
         &[
             "voice_archive(resources::VoiceArchiveReference::EventScenes001Through009, 40)",
-            "encoded(voice_archive(resources::VoiceArchiveReference::EventScenes001Through009, 41), (655360 + 41))",
+            "encoded(voice_archive(resources::VoiceArchiveReference::EventScenes001Through009, 41), 655360 + 41)",
             "s16(scenario::VoiceControl::Stop)",
             "u16(scenario::VoiceControl::None)",
             "scenario::MessageControl::Voice, 1245270",

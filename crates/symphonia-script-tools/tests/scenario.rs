@@ -3,6 +3,23 @@ use symphonia_script::{Op, Program, scenario};
 use symphonia_script_tools::run;
 
 #[test]
+fn wrapping_a_calculated_call_preserves_quoted_resource_paths() {
+    let text = r#"script scenario;
+        events { entry entry; }
+        task entry() {
+            memory::i32[0x0810] = native::start_battle_simple("battle/formations/sentry, (second wave)", "battle/arenas/ossa-trail-1", native::random_mod(3));
+            end;
+        }"#;
+    let formatted = symphonia_script_compiler::format("scenario", text).unwrap();
+    assert!(formatted.contains("memory::i32[0x0810] = native::start_battle_simple(\n"));
+    assert!(formatted.contains(r#""battle/formations/sentry, (second wave)","#));
+    assert_eq!(
+        symphonia_script_compiler::format("scenario", &formatted).unwrap(),
+        formatted
+    );
+}
+
+#[test]
 fn scenario_editing_round_trips_raw_data_and_publishes_changed_instructions()
 -> Result<(), Box<dyn std::error::Error>> {
     let work = tempfile::tempdir()?;
@@ -80,7 +97,10 @@ fn readable_calls_preserve_operand_effects_and_only_name_proven_values() {
         let definitions = Definitions::from_sources(&modules).unwrap();
         for (barrier, outcome) in [
             ("", "memory::i32[0x0024] == battle::BattleOutcome::Victory"),
-            ("eval (memory::i8[0x0025] = 0);", "memory::i32[0x0024] == 2"),
+            (
+                "result = (memory::i8[0x0025] = 0);",
+                "memory::i32[0x0024] == 2",
+            ),
             ("call clear;", "memory::i32[0x0024] == 2"),
         ] {
             let source = format!(
@@ -90,10 +110,10 @@ fn readable_calls_preserve_operand_effects_and_only_name_proven_values() {
                 pub task entry() {{
                     native::play_sound_simple(sound_id: u16(189), pan_offset: (memory::i32[0x0810])++);
                     native::play_sound(385, pan_offset: s16(-2), volume: (80 + 10), binding_index: u16(1));
-                    eval native::start_enemy_battle(200, 123);
-                    eval native::start_battle_simple(4, 13, 1);
+                    result = native::start_enemy_battle(200, 123);
+                    result = native::start_battle_simple(4, 13, 1);
                     {barrier}
-                    eval (memory::i32[0x0024] == 2);
+                    result = (memory::i32[0x0024] == 2);
                     end;
                 }}
                 task clear() {{ return; }}
@@ -104,9 +124,9 @@ fn readable_calls_preserve_operand_effects_and_only_name_proven_values() {
             for token in [
                 expected,
                 outcome,
-                "pan_offset: (memory::i32[0x0810])++",
+                "pan_offset: memory::i32[0x0810]++",
                 "pan_offset: s16(-2)",
-                "volume: (80 + 10)",
+                "volume: 80 + 10",
                 "binding_index: u16(1)",
             ] {
                 assert!(

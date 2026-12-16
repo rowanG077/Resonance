@@ -6,9 +6,19 @@ mod support;
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let library = PathBuf::from(args.next().ok_or("expected source library")?);
-    let original = args.next().map(PathBuf::from);
+    let mut args = args.peekable();
+    let original = args.next_if(|s| s != "--write-sources").map(PathBuf::from);
+    let output = if args.next_if(|s| s == "--write-sources").is_some() {
+        let path = PathBuf::from(args.next().ok_or("missing output directory")?);
+        support::regular(&path)?;
+        Some(path)
+    } else {
+        None
+    };
     if args.next().is_some() {
-        return Err("expected SOURCE_LIBRARY [NORMALIZED_ORIGINALS]".into());
+        return Err(
+            "expected SOURCE_LIBRARY [NORMALIZED_ORIGINALS] [--write-sources DIRECTORY]".into(),
+        );
     }
     let definitions = Definitions::from_sources(&support::definitions(&library)?)?;
     if !support::files(&library, "ssb")?.is_empty() {
@@ -47,7 +57,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         // Binary export must retain the same meaning when read back into source.
-        scenario::decompile_with_context(&compiled, &definitions, Context::from_path(relative))?;
+        let result =
+            scenario::decompile_with_context(&compiled, &definitions, Context::from_path(relative))
+                .map_err(|error| format!("{}: {error}", relative.display()))?;
+        if let Some(output) = &output {
+            let target = output.join(relative);
+            support::regular(&target)?;
+            fs::create_dir_all(target.parent().unwrap())?;
+            // Leave edits in an existing output tree intact.
+            use std::io::Write;
+            fs::File::create_new(&target)
+                .and_then(|mut file| file.write_all(result.source.as_bytes()))
+                .map_err(|error| format!("{}: {error}", target.display()))?;
+        }
         bytes += compiled.len();
     }
     println!(

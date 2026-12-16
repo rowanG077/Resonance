@@ -52,9 +52,9 @@ fn complete_bank_resets_name_storage_slots_and_preserve_every_call_and_width() {
 fn flag_slot_is_a_checked_single_literal_constructor() {
     let annotated = source(
         "native::clear_event_bit(flag_slot(story::StoryFlagBase::WorldResetSceneBank150, 3));
-         eval u16(flag_slot(1700, 49)); eval s32(flag_slot(1800, 0));",
+         result = u16(flag_slot(1700, 49)); result = s32(flag_slot(1800, 0));",
     );
-    let literal = source("native::clear_event_bit(153); eval u16(1749); eval s32(1800);");
+    let literal = source("native::clear_event_bit(153); result = u16(1749); result = s32(1800);");
     assert_eq!(
         scenario::compile("slot", &annotated, definitions()).unwrap(),
         scenario::compile("slot", &literal, definitions()).unwrap()
@@ -71,7 +71,12 @@ fn flag_slot_is_a_checked_single_literal_constructor() {
         "u16(flag_slot(65535, 1))",
     ] {
         assert!(
-            scenario::compile("slot", &source(&format!("eval {invalid};")), definitions()).is_err(),
+            scenario::compile(
+                "slot",
+                &source(&format!("result = {invalid};")),
+                definitions()
+            )
+            .is_err(),
             "{invalid}"
         );
     }
@@ -96,7 +101,7 @@ fn incomplete_or_interrupted_clears_do_not_establish_whole_bank_resets() {
         ),
         full.replace(
             "native::clear_event_bit(u16(151));",
-            "eval 0; native::clear_event_bit(151);",
+            "result = 0; native::clear_event_bit(151);",
         ),
         format!(
             "goto interior; {}",
@@ -159,12 +164,12 @@ fn reset_bank_annotations_require_the_supplied_base_definitions() {
 fn world_and_field_flags_give_the_same_bit_distinct_scoped_names() {
     let bytes = compile_body(
         "native::set_event_bit(u16(1749));
-            eval native::test_event_bit((1740 + 9));
+            result = native::test_event_bit((1740 + 9));
             native::clear_event_bit(1749);
-            eval (memory::i32[0x0810] = s32(1749));
-            eval native::test_event_bit(memory::i32[0x0810]);
+            result = (memory::i32[0x0810] = s32(1749));
+            result = native::test_event_bit(memory::i32[0x0810]);
             native::set_event_bit((1749 + memory::i32[0x0820]));
-            eval native::get_item_count(1749);",
+            result = native::get_item_count(1749);",
     );
 
     for (context, domain, name) in [
@@ -190,9 +195,9 @@ fn world_and_field_flags_give_the_same_bit_distinct_scoped_names() {
             context,
             &[
                 &format!("u16({symbol})"),
-                &format!("encoded({symbol}, (1740 + 9))"),
+                &format!("encoded({symbol}, 1740 + 9)"),
                 &format!("memory::i32[0x0810] = s32({symbol})"),
-                "(1749 + memory::i32[0x0820])",
+                "bit: 1749 + memory::i32[0x0820]",
                 "get_item_count(item_id: 1749)",
             ],
             &[],
@@ -263,15 +268,15 @@ fn nested_flag_family_offsets_preserve_structure_and_field_banks() {
     let bytes = compile_body(
         "native::set_event_bit(((s32(150) + (memory::i32[0x0810] * 3)) + 1));
         native::clear_event_bit((2 + ((memory::i32[0x0810] * 3) + u16(150))));
-        eval native::test_event_bit(((150 + (memory::i32[0x0810] * 3)) + (1 + 1)));
+        result = native::test_event_bit(((150 + (memory::i32[0x0810] * 3)) + (1 + 1)));
         native::set_event_bit((((100 + 50) + (memory::i32[0x0810] * 3)) + 2));
         native::set_event_bit((((150 + memory::i32[0x0810]) + 1) + 2));
         native::set_event_bit((1 + ((150 + memory::i32[0x0810]) + 2)));
         native::set_event_bit(((150 + memory::i32[0x0810]) - 1));
         native::set_event_bit(((150 + memory::i32[0x0810]) * 2));
         native::set_event_bit(((150 + memory::i32[0x0810]) + memory::i32[0x0814]));
-        eval native::get_item_count(((150 + memory::i32[0x0810]) + 1));
-        eval ((150 + memory::i32[0x0810]) + 1);
+        result = native::get_item_count(((150 + memory::i32[0x0810]) + 1));
+        result = ((150 + memory::i32[0x0810]) + 1);
         native::set_event_bit(((623 + memory::i32[0x0810]) + 1));",
     );
     for context in [
@@ -295,18 +300,18 @@ fn nested_flag_family_offsets_preserve_structure_and_field_banks() {
             &bytes,
             context,
             &[
-                &format!("((s32({base}) + (memory::i32[0x0810] * 3)) + 1)"),
-                &format!("(2 + ((memory::i32[0x0810] * 3) + u16({base})))"),
-                &format!("(({base} + (memory::i32[0x0810] * 3)) + (1 + 1))"),
-                &format!("((encoded({base}, (100 + 50)) + (memory::i32[0x0810] * 3)) + 2)"),
-                &format!("((({base} + memory::i32[0x0810]) + 1) + 2)"),
-                &format!("(1 + (({base} + memory::i32[0x0810]) + 2))"),
-                "((150 + memory::i32[0x0810]) - 1)",
-                "((150 + memory::i32[0x0810]) * 2)",
-                "((150 + memory::i32[0x0810]) + memory::i32[0x0814])",
-                "get_item_count(item_id: ((150 + memory::i32[0x0810]) + 1))",
-                "eval ((150 + memory::i32[0x0810]) + 1);",
-                "story::StoryFlagBase::TempleOfDarknessGatheredShadows + memory::i32[0x0810]) + 1",
+                &format!("s32({base}) + memory::i32[0x0810] * 3 + 1"),
+                &format!("2 + (memory::i32[0x0810] * 3 + u16({base}))"),
+                &format!("{base} + memory::i32[0x0810] * 3 + (1 + 1)"),
+                &format!("encoded({base}, 100 + 50) + memory::i32[0x0810] * 3 + 2"),
+                &format!("{base} + memory::i32[0x0810] + 1 + 2"),
+                &format!("1 + ({base} + memory::i32[0x0810] + 2)"),
+                "bit: 150 + memory::i32[0x0810] - 1",
+                "bit: (150 + memory::i32[0x0810]) * 2",
+                "bit: 150 + memory::i32[0x0810] + memory::i32[0x0814]",
+                "get_item_count(item_id: 150 + memory::i32[0x0810] + 1)",
+                "result = 150 + memory::i32[0x0810] + 1;",
+                "story::StoryFlagBase::TempleOfDarknessGatheredShadows + memory::i32[0x0810] + 1",
             ],
             &[],
         );
@@ -335,19 +340,19 @@ fn nested_flag_banks_follow_selected_members_fallback_and_outer_precedence() {
     let outer =
         format!("{missing}\npub enum Field0211FlagBase {{ CustomBank = 150, OuterBase = 1 }}\n");
 
-    let fallback = "((story::StoryFlagBase::WorldResetSceneBank150 + memory::i32[0x0810]) + 1)";
+    let fallback = "bit: story::StoryFlagBase::WorldResetSceneBank150 + memory::i32[0x0810] + 1";
     let mut modules = ModuleEdits::default();
     for (story, expected) in [
         (
             rename("CustomBank = 150"),
-            "((story::Field0211FlagBase::CustomBank + memory::i32[0x0810]) + 1)",
+            "bit: story::Field0211FlagBase::CustomBank + memory::i32[0x0810] + 1",
         ),
         (rename("CustomBank = 151"), fallback),
         (missing, fallback),
-        (missing_all, "((150 + memory::i32[0x0810]) + 1)"),
+        (missing_all, "bit: 150 + memory::i32[0x0810] + 1"),
         (
             outer,
-            "((150 + memory::i32[0x0810]) + story::Field0211FlagBase::OuterBase)",
+            "bit: 150 + memory::i32[0x0810] + story::Field0211FlagBase::OuterBase",
         ),
     ] {
         *modules.edit("std::story") = story;
@@ -366,13 +371,13 @@ fn nested_flag_banks_follow_selected_members_fallback_and_outer_precedence() {
 fn scoped_indexed_flag_families_keep_field_context_and_arithmetic() {
     let bytes = compile_body(
         "native::set_event_bit((s32(164) + memory::i32[0x0810]));
-        eval native::test_event_bit((memory::i32[0x0810] + u16(164)));
+        result = native::test_event_bit((memory::i32[0x0810] + u16(164)));
         native::clear_event_bit(((160 + 4) + memory::i32[0x0810]));
         native::set_event_bit((164 - memory::i32[0x0810]));
         native::set_event_bit((164 * memory::i32[0x0810]));
         native::set_event_bit(164); native::set_event_bit((164 + 1));
-        eval native::get_item_count((164 + memory::i32[0x0810]));
-        eval (164 + memory::i32[0x0810]);
+        result = native::get_item_count((164 + memory::i32[0x0810]));
+        result = (164 + memory::i32[0x0810]);
         native::set_event_bit((623 + memory::i32[0x0810]));",
     );
     for context in [
@@ -389,10 +394,10 @@ fn scoped_indexed_flag_families_keep_field_context_and_arithmetic() {
             &bytes,
             context,
             &[
-                "(164 - memory::i32[0x0810])",
-                "(164 * memory::i32[0x0810])",
-                "get_item_count(item_id: (164 + memory::i32[0x0810]))",
-                "eval (164 + memory::i32[0x0810]);",
+                "bit: 164 - memory::i32[0x0810]",
+                "bit: 164 * memory::i32[0x0810]",
+                "get_item_count(item_id: 164 + memory::i32[0x0810])",
+                "result = 164 + memory::i32[0x0810];",
                 "story::StoryFlagBase::TempleOfDarknessGatheredShadows",
             ],
             &[],
@@ -410,7 +415,7 @@ fn scoped_indexed_flag_families_keep_field_context_and_arithmetic() {
                 &[
                     &format!("s32({base}) + memory::i32[0x0810]"),
                     &format!("memory::i32[0x0810] + u16({base})"),
-                    &format!("encoded({base}, (160 + 4)) + memory::i32[0x0810]"),
+                    &format!("encoded({base}, 160 + 4) + memory::i32[0x0810]"),
                 ],
             );
             assert!(
@@ -427,22 +432,22 @@ fn scoped_indexed_flag_families_keep_field_context_and_arithmetic() {
 #[test]
 fn bound_before_is_one_constant_push_with_checked_signed_arithmetic() {
     let text = source(
-        "eval bound_before(1000);
-        eval s32(bound_before(1000));
-        eval s8(bound_before(-127));
-        eval bound_before(0);
-        eval bound_before(-2147483647);
-        eval bound_before(2147483647);
-        eval encoded(bound_before(1000), (500 + 499));",
+        "result = bound_before(1000);
+        result = s32(bound_before(1000));
+        result = s8(bound_before(-127));
+        result = bound_before(0);
+        result = bound_before(-2147483647);
+        result = bound_before(2147483647);
+        result = encoded(bound_before(1000), (500 + 499));",
     );
     let reference = source(
-        "eval 999;
-        eval s32(999);
-        eval s8(-128);
-        eval -1;
-        eval -2147483648;
-        eval 2147483646;
-        eval (500 + 499);",
+        "result = 999;
+        result = s32(999);
+        result = s8(-128);
+        result = -1;
+        result = -2147483648;
+        result = 2147483646;
+        result = (500 + 499);",
     );
     let bytes = scenario::compile("bounds", &text, definitions()).unwrap();
     assert_eq!(
@@ -467,7 +472,7 @@ fn bound_before_is_one_constant_push_with_checked_signed_arithmetic() {
         assert!(
             scenario::compile(
                 "invalid-bound",
-                &source(&format!("eval {invalid};")),
+                &source(&format!("result = {invalid};")),
                 definitions()
             )
             .is_err(),
@@ -479,18 +484,18 @@ fn bound_before_is_one_constant_push_with_checked_signed_arithmetic() {
 #[test]
 fn bound_before_names_only_stage_upper_bounds_and_preserves_snapshot_reads() {
     let result = check_body(
-        "eval (globals[story::GlobalId::Story] <= s32(12802999));
-        eval (12802999 >= globals[story::GlobalId::Story]);
-        eval (globals[story::GlobalId::Story] < 12802999);
-        eval (globals[story::GlobalId::Story] == 12802999);
-        eval (globals[story::GlobalId::Story] = 12802999);
-        eval (memory::i32[0x0810] = globals[story::GlobalId::Story]);
+        "result = (globals[story::GlobalId::Story] <= s32(12802999));
+        result = (12802999 >= globals[story::GlobalId::Story]);
+        result = (globals[story::GlobalId::Story] < 12802999);
+        result = (globals[story::GlobalId::Story] == 12802999);
+        result = (globals[story::GlobalId::Story] = 12802999);
+        result = (memory::i32[0x0810] = globals[story::GlobalId::Story]);
         goto check; check:
-        eval (memory::i32[0x0810] <= 12802999);
-        eval (memory::i32[0x0810] <= (12802000 + 999));
-        eval (memory::i32[0x0814] <= 12802999);
-        eval (globals[story::GlobalId::ColetteAngelProgress] <= 12802999);
-        eval (globals[story::GlobalId::ColetteAngelProgress] <= 300);",
+        result = (memory::i32[0x0810] <= 12802999);
+        result = (memory::i32[0x0810] <= (12802000 + 999));
+        result = (memory::i32[0x0814] <= 12802999);
+        result = (globals[story::GlobalId::ColetteAngelProgress] <= 12802999);
+        result = (globals[story::GlobalId::ColetteAngelProgress] <= 300);",
         Context::Unspecified,
         &[
             "Story] <= bound_before(story::StoryStage::RaineSearchWithMithosAgreed)",
@@ -499,7 +504,7 @@ fn bound_before_names_only_stage_upper_bounds_and_preserves_snapshot_reads() {
             "Story] == 12802999",
             "Story] = 12802999",
             "memory::i32[0x0810] <= bound_before(story::StoryStage::RaineSearchWithMithosAgreed)",
-            "encoded(bound_before(story::StoryStage::RaineSearchWithMithosAgreed), (12802000 + 999))",
+            "encoded(bound_before(story::StoryStage::RaineSearchWithMithosAgreed), 12802000 + 999)",
             "memory::i32[0x0814] <= 12802999",
             "ColetteAngelProgress] <= 12802999",
             "ColetteAngelProgress] <= story::ColetteAngelStage::VoicelessEligibilityLowerBound",
@@ -516,7 +521,7 @@ fn bound_before_names_only_stage_upper_bounds_and_preserves_snapshot_reads() {
 
 #[test]
 fn bound_before_does_not_infer_unregistered_character_ids_from_the_next_id() {
-    let bytes = compile_body("eval (globals[story::GlobalId::FlanoirCompanion] <= 2);");
+    let bytes = compile_body("result = (globals[story::GlobalId::FlanoirCompanion] <= 2);");
     let mut modules = ModuleEdits::default();
     *modules.edit("std::characters") =
         "script library; pub enum CharacterId { ModCompanion = 3 }".into();
