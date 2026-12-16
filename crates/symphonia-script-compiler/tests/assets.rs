@@ -16,11 +16,19 @@ fn patch<T: AssetSchema>(source: &str) -> Result<Compilation, Diagnostic> {
 
 fn run<T: AssetSchema>(source: &str, input: serde_json::Value) -> Result<serde_json::Value, Fault> {
     let program = Arc::new(patch::<T>(source).unwrap().program);
-    let mut vm = Vm::with_managed_arguments(program.clone(), program.entry(), &[input])
+    let module = program.managed_module().unwrap();
+    let input = module
+        .graph
+        .normalize(module.result, input)
+        .map_err(Fault::Managed)?;
+    let mut vm = Vm::with_normalized_argument(program.clone(), module.result, &input.into())
         .map_err(|error| error.fault)?;
     vm.run(&mut Pure, &mut Memory::default(), 10_000)
         .map_err(|error| error.fault)?;
-    vm.into_managed_result()
+    module
+        .graph
+        .normalize(module.result, vm.into_managed_value()?.into())
+        .map_err(Fault::Managed)
 }
 
 #[test]
