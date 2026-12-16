@@ -83,6 +83,39 @@ fn recook_preserves_installed_edits_and_rejects_overlapping_mods_before_cleanup(
 }
 
 #[test]
+fn migration_preserves_physical_bindings_and_backs_up_preferences_once() {
+    use resonance_content::menu_data::CustomizeSettings;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let player = root.join("player");
+    fs::create_dir(&player).unwrap();
+    let path = player.join("config.toml");
+    let mut settings = CustomizeSettings::default();
+    settings.keymap.bindings[0].push(resonance_content::input::PhysicalInput::Key("KeyJ".into()));
+    let old = format!(
+        "button_map = [1, 0, 2, 3, 4, 5, 6]\n{}",
+        toml::to_string_pretty(&settings).unwrap()
+    );
+    fs::write(&path, &old).unwrap();
+    for _ in 0..2 {
+        let output = import(root, &["migrate-saves"]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let actual: CustomizeSettings = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    settings.keymap.bindings.swap(0, 1);
+    assert_eq!(actual, settings);
+    let mut backups = fs::read_dir(player.join("backups")).unwrap();
+    let backup = backups.next().unwrap().unwrap().path();
+    assert!(backups.next().is_none());
+    assert_eq!(fs::read_to_string(backup.join("config.toml")).unwrap(), old);
+    assert!(!root.join("local/mods").exists());
+}
+
+#[test]
 fn invalid_disc_images_leave_extraction_and_assets_alone() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();

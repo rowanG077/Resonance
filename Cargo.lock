@@ -4804,6 +4804,7 @@ dependencies = [
  "sha2",
  "symphonia-constants",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

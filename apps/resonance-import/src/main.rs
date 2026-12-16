@@ -35,7 +35,7 @@ struct Args {
     /// Player data root containing saves/, matching the game's --save-directory.
     #[arg(long, global = true)]
     save_directory: Option<PathBuf>,
-    /// Cook assets without converting older player saves.
+    /// Cook assets without converting older player saves and preferences.
     #[arg(long, global = true)]
     skip_save_migration: bool,
     #[command(subcommand)]
@@ -44,7 +44,7 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Action {
-    /// Upgrade older player saves using an already cooked library.
+    /// Upgrade older saves, preferences and bundled Ghost Wolf using an already cooked library.
     MigrateSaves {
         #[arg(long, default_value = "local/all-assets")]
         assets: PathBuf,
@@ -238,10 +238,10 @@ fn finish_cook(assets: &Path, mods: &Path, saves: Option<&Path>) -> Result<()> {
         println!("Kept existing Ghost Wolf files: {}", output.display());
     }
     println!("Cooked assets: {}", assets.display());
-    if let Some(root) = saves
-        && let Err(error) = saves::migrate(root, assets, mods)
-    {
-        eprintln!("Warning: save migration incomplete: {error:#}. Retry with migrate-saves.");
+    if let Some(root) = saves {
+        saves::migrate(root, assets, mods).context(
+            "assets cooked, but player data migration is incomplete. Retry with migrate-saves",
+        )?;
     }
     Ok(())
 }

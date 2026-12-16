@@ -119,32 +119,17 @@ for custom paths and old quicksaves.
 
 ### Upgrade your preferences
 
-Save migration leaves `config.toml` unchanged. Back up this file before
-editing it. If you used v0.5.1 or a recent build of `main` and the game
-reports an unknown `button_map` field, remove only the following entry,
-including the closing bracket. Keep `[keymap]` and all your other settings.
+Full imports and `resonance-import migrate-saves` also upgrade older
+`config.toml` files containing `button_map`. This works even if you have no
+saves. The importer backs up the original under `backups/before-save-v31-*/`,
+applies the old button order to your physical key bindings and keeps your
+other preferences. For older builds it sets a missing experimental high FPS
+option to off and replaces the retired OpenGL backend with Automatic.
 
-```toml
-button_map = [
-    0,
-    1,
-    2,
-    3,
-    4,
-    5,
-    6,
-]
-```
-
-For v0.5.1, also check the top-level settings before the first table header.
-If `experimental_high_fps` is missing, add `experimental_high_fps = false`
-there. If you see `graphics_backend = "opengl"`, change it to
-`graphics_backend = "automatic"`.
-
-If the numbers differ or the file still fails to load, keep the backup
-outside the player data directory and start without `config.toml`. Loading
-a save then preserves its learned artes and T/S choice. You can restore
-your other settings in **Customize**.
+If conversion fails, the importer leaves the original preferences in place.
+Check the reported setting, then run `resonance-import migrate-saves` again.
+To start with defaults, move `config.toml` out of the player data directory
+and restore your choices in **Customize**.
 
 **Learn Elemental Artes** and **Both T/S Arte Paths** apply to every save.
 If you used either option, enable it in **Customize** on the title screen

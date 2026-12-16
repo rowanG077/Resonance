@@ -220,11 +220,10 @@ cleared. A solo challenge restores the available party in character order.
 Current saves resolve owned and active resources by stable key. The game
 validates them and normalizes bounded values before publishing live state.
 
-Save migration leaves `config.toml` untouched. Back it up first. For a recent
-`main` config with an obsolete `button_map` array containing 0 through 6 in
-order, remove only that entry through its closing `]`. Keep `[keymap]`.
-See [Upgrade your preferences](installation.md#upgrade-your-preferences)
-for the exact block and instructions for older configs.
+The same migration converts `config.toml` files with the old `button_map` and
+backs them up alongside the original saves. A migration failure returns a
+nonzero exit status even when cooking succeeded. See
+[Upgrade your preferences](installation.md#upgrade-your-preferences).
 
 Saves record battle difficulty, controller modes and the T/S learning choice.
 Without `config.toml`, an interactive load keeps that choice and enables
