@@ -11,6 +11,7 @@ mod domains;
 mod encode;
 mod operand_profiles;
 mod provenance;
+mod source;
 
 pub use catalog::Definitions;
 pub(crate) use decode::wrap_calls;
@@ -18,7 +19,7 @@ pub use decode::{
     Decompilation, IdentityUse, MessageIdentityUse, decompile, decompile_with_context,
 };
 pub use encode::{compile, compile_program};
-pub(crate) use encode::{compile_body, validate_syntax};
+pub use source::Source;
 
 use crate::{Diagnostic, Location};
 use std::collections::BTreeMap;

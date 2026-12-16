@@ -46,15 +46,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = 0;
     for path in &paths {
         let relative = path.strip_prefix(&library)?;
-        let compiled = scenario::compile(
+        let compiled = scenario::Source::load(
             &path.display().to_string(),
             &fs::read_to_string(path)?,
-            &definitions,
-        )?;
-        if let Some(original) = &original {
-            if compiled != fs::read(original.join(relative).with_extension("ssb"))? {
-                return Err(format!("native bytes differ: {}", path.display()).into());
-            }
+            |part| {
+                support::regular(part.as_ref())?;
+                fs::read(part)
+            },
+        )?
+        .compile(&definitions)?;
+        if let Some(original) = &original
+            && compiled != fs::read(original.join(relative).with_extension("ssb"))?
+        {
+            return Err(format!("native bytes differ: {}", path.display()).into());
         }
         // Binary export must retain the same meaning when read back into source.
         let result =

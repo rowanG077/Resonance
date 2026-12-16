@@ -1,7 +1,7 @@
 use crate::{Error, SourceTree, module_id};
 use std::{fs, io::Write};
 use symphonia_script::authored::NativeDeclaration;
-use symphonia_script_compiler::{SourceResolver, check, format, native_reference};
+use symphonia_script_compiler::{SourceResolver, check, format_modules, native_reference};
 
 const USAGE: &str = "usage: symphonia-script check ROOT MODULE...\n       symphonia-script fmt [--check] ROOT [MODULE...]\n       symphonia-script api\n       symphonia-script scenario decompile INPUT.ssb OUTPUT.sym [--assets ROOT]\n       symphonia-script scenario compile INPUT.sym OUTPUT.ssb [--assets ROOT]\n       symphonia-script scenario disassemble INPUT.ssb OUTPUT.ssasm\n       symphonia-script scenario assemble INPUT.ssasm OUTPUT.ssb";
 
@@ -50,12 +50,8 @@ pub fn run(
         writeln!(output, "checked {} module(s)", modules.len())?;
     } else {
         let mut changes = Vec::new();
-        for module in modules {
-            let source = tree
-                .source(&module)
-                .ok_or_else(|| Error::Usage(format!("module not found: {module}")))?;
-            let formatted = format(&module, source)?;
-            if formatted != source {
+        for (module, formatted) in format_modules(&modules, &tree)? {
+            if tree.source(&module) != Some(&formatted) {
                 changes.push((module, formatted));
             }
         }

@@ -5,10 +5,9 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-use symphonia_script::scenario;
+use symphonia_script::scenario::{self, BINARY_LIMIT};
 
 const USAGE: &str = "usage: symphonia-script scenario decompile INPUT.ssb OUTPUT.sym [--assets ROOT]\n       symphonia-script scenario compile INPUT.sym OUTPUT.ssb [--assets ROOT]\n       symphonia-script scenario disassemble INPUT.ssb OUTPUT.ssasm\n       symphonia-script scenario assemble INPUT.ssasm OUTPUT.ssb";
-const BINARY_LIMIT: usize = 4 * 1024 * 1024;
 const SOURCE_LIMIT: usize = 64 * 1024 * 1024;
 
 pub(crate) fn run(
@@ -26,7 +25,6 @@ pub(crate) fn run(
     };
     let input = Path::new(input);
     let target = Path::new(target);
-    crate::source::reject_symlinks(input)?;
     crate::source::reject_symlinks(target)?;
     let (input_extension, output_extension, limit) = match command.as_str() {
         "disassemble" => ("ssb", "ssasm", BINARY_LIMIT),
@@ -50,20 +48,7 @@ pub(crate) fn run(
         path: input.into(),
         message,
     };
-    let mut bytes = Vec::new();
-    let file = fs::File::open(input).map_err(|source| Error::Io {
-        path: input.into(),
-        source,
-    })?;
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|source| Error::Io {
-            path: input.into(),
-            source,
-        })?;
-    if bytes.len() > limit {
-        return Err(invalid(format!("input exceeds {limit} bytes")));
-    }
+    let bytes = read_input(input, limit)?;
     let (encoded, diagnostics) = if command == "decompile" || command == "compile" {
         use symphonia_script_compiler::scenario::Definitions;
         let definitions = match assets {
@@ -92,11 +77,12 @@ pub(crate) fn run(
             .into_bytes()
         } else {
             let source = std::str::from_utf8(&bytes).map_err(|e| invalid(e.to_string()))?;
-            symphonia_script_compiler::scenario::compile(
+            symphonia_script_compiler::scenario::Source::load(
                 &input.display().to_string(),
                 source,
-                &definitions,
+                |part| read_input(Path::new(part), SOURCE_LIMIT),
             )?
+            .compile(&definitions)?
         };
         (encoded, Vec::new())
     } else if command == "disassemble" {
@@ -169,4 +155,26 @@ pub(crate) fn run(
         )?;
     }
     Ok(())
+}
+
+fn read_input(input: &Path, limit: usize) -> Result<Vec<u8>, Error> {
+    crate::source::reject_symlinks(input)?;
+    let mut bytes = Vec::new();
+    let file = fs::File::open(input).map_err(|source| Error::Io {
+        path: input.into(),
+        source,
+    })?;
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| Error::Io {
+            path: input.into(),
+            source,
+        })?;
+    if bytes.len() > limit {
+        return Err(Error::Scenario {
+            path: input.into(),
+            message: format!("input exceeds {limit} bytes"),
+        });
+    }
+    Ok(bytes)
 }

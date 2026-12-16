@@ -8,7 +8,7 @@ mod syntax;
 use std::collections::BTreeMap;
 use symphonia_script::{Program, authored::NativeDeclaration};
 
-pub use format::format;
+pub use format::{format, format_modules};
 
 /// A source module's execution host, declared before its imports and definitions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +99,8 @@ pub fn compile(
         return compile::compile(entry_module, sources, natives, Some(module));
     }
     let definitions = scenario::Definitions::from_sources(sources)?;
-    let (program, analysis) = scenario::compile_body(input, &definitions)?;
+    let scenario = scenario::Source::from_modules(entry_module, tokens, sources, |_| {})?;
+    let (program, analysis) = scenario.compile_program(&definitions)?;
     Ok(Compilation {
         kind: ScriptKind::Scenario,
         assets: program.assets().to_vec(),

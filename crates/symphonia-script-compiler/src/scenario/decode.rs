@@ -709,7 +709,7 @@ pub(super) fn decompile_with_profiles(
     source.push_str(&wrap_calls(&regions.finish(&body)));
     // The input already passed VM admission. Exact byte equality below proves
     // the assembled source has the same program, including all event roots.
-    let (restored, _) = super::encode::assemble_source("scenario", &source, definitions)?;
+    let (restored, _) = super::Source::single("scenario", &source)?.assemble(definitions)?;
     if restored != bytes {
         let at = restored
             .iter()
