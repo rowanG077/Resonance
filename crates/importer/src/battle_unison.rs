@@ -214,7 +214,9 @@ fn openers(module: &Rel) -> Result<Vec<Opener>> {
 fn combinations(exe: &[u8]) -> Result<Vec<Combination>> {
     let table = dol::slice(exe, 0x802086c8, UnisonRecipeId::ALL.len() * 64)?;
     table
-        .chunks_exact(64)
+        .as_chunks::<64>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, row)| {
             let participants = usize::from(dol::u16(row, 6)?);
@@ -223,7 +225,7 @@ fn combinations(exe: &[u8]) -> Result<Vec<Combination>> {
                 "invalid Unison combination row"
             );
             let mut recipes = Vec::new();
-            for source in row[8..56].chunks_exact(8) {
+            for source in row[8..56].as_chunks::<8>().0 {
                 if source.iter().all(|&byte| byte == 0) {
                     continue;
                 }
@@ -351,10 +353,13 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
         .placements
         .into_iter()
         .map(|(id, row)| {
+            let key = arte(id.into())?;
+            let ingredient = matching.target(row.native_id.into())?;
+            let matches = (ingredient != &key).then(|| ingredient.clone());
             Ok((
-                arte(id.into())?,
+                key,
                 unison::Placement {
-                    matches: matching.target(row.native_id.into())?.clone(),
+                    matches,
                     altitude: row.altitude,
                     distance: row.distance,
                     duration: row.duration,

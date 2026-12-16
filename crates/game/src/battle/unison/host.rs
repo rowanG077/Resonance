@@ -131,15 +131,11 @@ pub(crate) fn prepare_host(
         let mut artes = Vec::new();
         for (&handle, &action) in actor.techniques {
             let key = arte_catalogue.key(usize::from(handle))?;
-            let rule = resources.catalogue.definition(key)?;
-            if rule.capabilities.target != resonance_content::arte::TechniqueTarget::Enemy {
-                continue;
-            }
-            let Some(placement) = ingredient(catalogue, library, key)? else {
+            let entry = arte_catalogue.get(key)?;
+            let Some((ingredient, placement)) = catalogue.eligible_ingredient(key, entry) else {
                 continue;
             };
-            let elemental = arte_catalogue.get(key)?.menu.elemental_base.is_some();
-            let duration = if elemental
+            let duration = if entry.menu.elemental_base.is_some()
                 && let resonance_battle::ActionExecution::Attack(attack) =
                     &actions[action].execution
             {
@@ -149,7 +145,7 @@ pub(crate) fn prepare_host(
             };
             artes.push(UnisonArte {
                 action,
-                native_id: arte_id(&placement.matches)?,
+                native_id: arte_id(ingredient)?,
                 duration,
                 distance: f32::from(placement.distance),
                 altitude: placement.altitude as f32,
@@ -340,10 +336,11 @@ fn ordinary(
                     .collect::<Result<Vec<_>>>()?
                     .into_iter()
                     .flatten()
-                    .any(|placement| {
-                        combination.recipes.iter().any(|row| {
-                            row.get(usize::from(role.participant)) == Some(&placement.matches)
-                        })
+                    .any(|(key, _)| {
+                        combination
+                            .recipes
+                            .iter()
+                            .any(|row| row.get(usize::from(role.participant)) == Some(key))
                     });
                 if !eligible {
                     continue;

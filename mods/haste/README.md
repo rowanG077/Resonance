@@ -10,5 +10,7 @@ The Arte owns learning and targeting, the Action owns its 240-update cast,
 120-update recovery and 134-update release slot. Its benefit and clock start at
 release update 12. Explicit timed sounds follow the visual clock; the effect
 contains only visuals. The action references imported named sounds directly, with no audio copies.
-The original clock artwork and its editable PNG live under `battle/effects/haste`.
-Learning, chanting and Unison changes use ordinary typed SymphoniaScript patches.
+The mod uses `battle/effects/haste/clock.ktx2`. Its editable source is
+`tools/media/artwork/haste-clock.png` in the repository.
+Learning and chanting use typed SymphoniaScript patches. Haste targets an ally,
+so it cannot be selected for Unison Attacks.

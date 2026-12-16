@@ -131,7 +131,7 @@ fn learning_registrations_compose_with_explicit_order_and_removal() -> Result<()
             "execution":{"kind":"martial","duration":1,"recovery":1,"events":[]}
         }),
     );
-    for name in ["demon-fang", "sword-rain", "mod-flame", "mod-frost"] {
+    for name in ["demon-fang", "sword-rain", "flame/blade", "frost/blade"] {
         f.publish(
             "base",
             &format!("battle/artes/{name}/arte.jsonc"),
@@ -142,11 +142,12 @@ fn learning_registrations_compose_with_explicit_order_and_removal() -> Result<()
         "base",
         "characters/hero/learning.jsonc",
         json!({
-            "demon-fang":{"arte":"battle/artes/demon-fang","order":0},
-            "sword-rain":{"arte":"battle/artes/sword-rain","order":1000}
+            "battle/artes/demon-fang": 0,
+            "battle/artes/sword-rain": 1000
         }),
     );
-    for (layer, name, order) in [("first", "mod-flame", 5000), ("second", "mod-frost", 6000)] {
+    // Both mods use the same local name and order. The full path breaks the tie.
+    for (layer, name) in [("first", "frost/blade"), ("second", "flame/blade")] {
         patch(
             &f,
             layer,
@@ -155,9 +156,7 @@ fn learning_registrations_compose_with_explicit_order_and_removal() -> Result<()
                 r#"
             script assets; use assets::Learning; use std;
             pub fn patch(original: Learning) -> Learning {{
-                let mut entry = original["sword-rain"];
-                entry.arte = "battle/artes/{name}"; entry.order = {order};
-                return std::map::insert(original, "{name}", entry);
+                return std::map::insert(original, "battle/artes/{name}", 5000);
             }}
         "#
             ),
@@ -170,7 +169,7 @@ fn learning_registrations_compose_with_explicit_order_and_removal() -> Result<()
         r#"
         script assets; use assets::Learning; use std;
         pub fn patch(original: Learning) -> Learning {
-            return std::map::remove(original, "demon-fang");
+            return std::map::remove(original, "battle/artes/demon-fang");
         }
     "#,
     );
@@ -183,9 +182,25 @@ fn learning_registrations_compose_with_explicit_order_and_removal() -> Result<()
         entries.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
         [
             "battle/artes/sword-rain",
-            "battle/artes/mod-flame",
-            "battle/artes/mod-frost"
+            "battle/artes/flame/blade",
+            "battle/artes/frost/blade"
         ]
+    );
+    patch(
+        &f,
+        "dangling",
+        "characters/hero/learning.patch.sym",
+        r#"
+        script assets; use assets::Learning; use std;
+        pub fn patch(original: Learning) -> Learning {
+            return std::map::insert(original, "battle/artes/missing", 100);
+        }
+    "#,
+    );
+    let error = f.open(&["dangling"]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing arte resource battle/artes/missing"),
+        "{error:#}"
     );
     patch(
         &f,

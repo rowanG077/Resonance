@@ -53,18 +53,15 @@ impl<'a> Page<'a> {
         let Some(member) = self.member_index() else {
             return Vec::new();
         };
+        let member = &self.party.members[member];
         self.session
             .characters
-            .get(&self.party.members[member].character)
+            .get(&member.character)
             .into_iter()
             .flat_map(|c| c.allowed_techniques.iter())
             .filter(|id| {
-                self.party.members[member].techniques.contains(*id)
-                    && self
-                        .data
-                        .techniques
-                        .get(*id)
-                        .is_some_and(|t| t.unison_usable)
+                member.techniques.contains(*id)
+                    && self.data.can_assign_unison(&member.character, id)
             })
             .filter_map(|key| self.data.arte_ui_handle(key).ok())
             .collect()

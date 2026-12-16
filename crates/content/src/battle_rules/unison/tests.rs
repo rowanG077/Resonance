@@ -59,9 +59,9 @@ fn fixture() -> Result<(Unison, tempfile::TempDir)> {
             "characters/second":{"opener":"battle/artes/strike","contact_ticks":30},
             "characters/third":{"opener":"battle/artes/late-strike","contact_ticks":45,"voice":"audio/sounds/voice"}},
         "placements":{
-            "battle/artes/thrust":{"matches":"battle/artes/thrust","distance":350,"duration":65},
+            "battle/artes/thrust":{"distance":350,"duration":65},
             "battle/artes/other-thrust":{"matches":"battle/artes/thrust","distance":350,"duration":65},
-            "battle/artes/lightning":{"matches":"battle/artes/lightning","altitude":200,"distance":400,"duration":0}},
+            "battle/artes/lightning":{"altitude":200,"distance":400,"duration":0}},
         "combinations":[
             {"name":"Duet","scene":"battle/scenes/duet","participants":2,"recipes":[["battle/artes/thrust","battle/artes/lightning"]],"duration":100},
             {"name":"Trio","scene":"battle/scenes/duet","participants":3,"recipes":[["battle/artes/lightning","battle/artes/thrust","battle/artes/thrust"]],"duration":120}]
@@ -86,8 +86,8 @@ fn named_groups_preserve_shared_matching_and_order_without_native_table_sizes() 
     assert_eq!(document.placements.len(), 3);
     assert!(!document.placements.contains_key(&key("no-placement")?));
     for name in ["thrust", "other-thrust"] {
-        let placement = &document.placements[&key(name)?];
-        assert_eq!(placement.matches, key("thrust")?);
+        let (ingredient, placement) = document.ingredient(&key(name)?).unwrap();
+        assert_eq!(ingredient, &key("thrust")?);
         assert_eq!(
             (placement.altitude, placement.distance, placement.duration),
             (0, 350, 65)
@@ -170,7 +170,7 @@ fn shared_edits_and_renamed_bindings_keep_prepared_values_independent() -> Resul
     assert_eq!(alias.distance, 350);
     assert_eq!(
         alias.matches,
-        arte::document::Key::new("battle/artes/thrust")?
+        Some(arte::document::Key::new("battle/artes/thrust")?)
     );
     assert_eq!(
         current
@@ -215,7 +215,7 @@ fn invalid_named_dependencies_and_recipe_shapes_fail_preparation() -> Result<()>
             d.placements
                 .get_mut(&arte::document::Key::new("battle/artes/thrust").unwrap())
                 .unwrap()
-                .matches = arte::document::Key::new("battle/artes/missing").unwrap()
+                .matches = Some(arte::document::Key::new("battle/artes/missing").unwrap())
         },
         |d: &mut Unison| {
             d.combinations[0].recipes[0][0] =

@@ -27,13 +27,12 @@ Artes command and Unison loadout.
 | `battle/artes/ghost-wolf/ghost-wolf.glb` | Exported motion deltas on named identity nodes. |
 | `battle/effects/ghost-wolf/*/effect.jsonc` | Independent launch, vapor, impact, release and finisher effects, each with one root program. |
 | `characters/lloyd/learning.patch.sym` | Adds this arte to Lloyd's existing learning entries without replacing them. |
-| `battle/unison.patch.sym` | Adds this arte's keyed placement and matching identity. |
+| `battle/unison.patch.sym` | Adds Ghost Wolf’s placement for Unison Attacks. |
 | `source/ghost-wolf.blend` | Editable animation controls, with local links to the character and reference pose. |
 
-The patches use generated `assets::Learning::Learnable` and
-`assets::Unison::Placement` constructors from the actual Rust definitions.
-`order` sorts learning entries; it does not allocate an arte ID. Both patches
-preserve other mods' earlier contributions.
+The learning patch maps `battle/artes/ghost-wolf` to its display order.
+The Unison placement uses the same path for recipe matching by default.
+Both patches preserve other entries.
 
 The effects reference the imported texture
 `battle/effects/common/textures/atlas-0-0-palette-0.ktx2`; this mod does not bundle
