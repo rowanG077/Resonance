@@ -412,8 +412,10 @@ impl Resources<'_> {
                         self.spell_scenes
                             .get(&scene)
                             .context("missing summon scene artwork")?,
-                        &self.common,
-                        &self.techniques,
+                        battle::summons::EffectBanks {
+                            common: &self.common,
+                            techniques: &self.techniques,
+                        },
                         &mut self.prepared,
                         &mut self.sound,
                     )?

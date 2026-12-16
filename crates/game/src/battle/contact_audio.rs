@@ -38,8 +38,8 @@ pub fn prepare(
 ) -> Result<ContactAudio> {
     let source = resolver.party_table();
     let mut prepared = Vec::with_capacity(actors.len());
-    for actor in actors.iter().cloned() {
-        let neutral = match &actor {
+    for actor in actors {
+        let neutral = match actor {
             ModelSource::Party(owner) => resolver.sound(
                 &source.member(owner)?.contact_sound,
                 resonance_content::sound::Role::Effect,
@@ -47,7 +47,7 @@ pub fn prepare(
             ModelSource::Enemy(_) => Sound::from(BattleCue::EnemyContact),
             _ => anyhow::bail!("contact audio requires actor profiles"),
         };
-        let colette = resolver.original_role(&actor)? == Some(Character::Colette);
+        let colette = resolver.original_role(actor)? == Some(Character::Colette);
         let mut select = |field: fn(
             &resonance_content::battle_voice::Voices<resonance_content::sound::Key>,
         ) -> Option<resonance_content::sound::Key>| {

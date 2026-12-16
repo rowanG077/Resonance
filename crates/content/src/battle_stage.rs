@@ -47,7 +47,7 @@ impl TextureAnimation {
 impl Stage {
     /// Validate the resource structure independently of runtime presentation support.
     pub fn validate(&self) -> Result<()> {
-        self.validate_content(|path| crate::validate_asset_path(path))
+        self.validate_content(crate::validate_asset_path)
     }
 
     /// Named preparation validates current references without a cook-time inventory.

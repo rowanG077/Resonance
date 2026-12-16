@@ -188,7 +188,7 @@ impl ConditionText {
         ]
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WorldMapText {
     #[serde(with = "crate::ui_art::worlds")]

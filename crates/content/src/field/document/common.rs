@@ -3,11 +3,13 @@ use super::*;
 use std::sync::{Mutex, Weak};
 use symphonia_constants::PartyCharacterId;
 
+type WeakMotion = (Weak<[u8]>, Weak<crate::animation::NamedMotion>);
+
 pub struct Common {
     pub actors: Vec<ActorAssets>,
     pub defaults: Option<Defaults>,
     motions: Motions,
-    recent: Mutex<BTreeMap<String, (Weak<[u8]>, Weak<crate::animation::NamedMotion>)>>,
+    recent: Mutex<BTreeMap<String, WeakMotion>>,
     geometry: Mutex<BTreeMap<String, Weak<crate::field::attachments::Geometry>>>,
 }
 
@@ -158,18 +160,17 @@ impl Common {
         path: &str,
         bytes: &Arc<[u8]>,
     ) -> Result<Arc<crate::animation::NamedMotion>> {
-        if let Some((captured, motion)) = self.motions.get(path) {
-            if crate::same_bytes(captured, bytes) {
-                return Ok(motion.clone());
-            }
+        if let Some((captured, motion)) = self.motions.get(path)
+            && crate::same_bytes(captured, bytes)
+        {
+            return Ok(motion.clone());
         }
         let recent = self.recent.lock().unwrap();
-        if let Some((captured, motion)) = recent.get(path) {
-            if let Some((captured, motion)) = captured.upgrade().zip(motion.upgrade()) {
-                if crate::same_bytes(&captured, bytes) {
-                    return Ok(motion);
-                }
-            }
+        if let Some((captured, motion)) = recent.get(path)
+            && let Some((captured, motion)) = captured.upgrade().zip(motion.upgrade())
+            && crate::same_bytes(&captured, bytes)
+        {
+            return Ok(motion);
         }
         drop(recent);
         let motion = Arc::new(crate::animation::NamedMotion::decode(bytes)?);

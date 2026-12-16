@@ -185,7 +185,8 @@ fn whole(offsets: &[[f32; 2]]) -> Option<Motion> {
         .iter()
         .take_while(|&&value| equal(value, origin))
         .count();
-    if offsets.len() % interval != 0 || offsets.iter().flatten().any(|&value| value < 0.) {
+    if !offsets.len().is_multiple_of(interval) || offsets.iter().flatten().any(|&value| value < 0.)
+    {
         return None;
     }
     let mut grid = [1; 2];

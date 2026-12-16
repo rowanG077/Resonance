@@ -63,7 +63,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
         .clear();
     assert!(
         resonance_game::battle::encounter::Assets::capture(
-            &mut (&retained)
+            &mut retained
                 .library()
                 .context("named library is required")?
                 .snapshot(),
@@ -71,7 +71,7 @@ fn complete_opening_candidates_are_atomic_and_replay_the_same_prepared_generatio
             &data,
             &party,
             opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
-            (&retained).diagnostics().clone(),
+            retained.diagnostics().clone(),
             &(|| false)
         )
         .is_err(),

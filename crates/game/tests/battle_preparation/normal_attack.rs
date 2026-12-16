@@ -26,7 +26,7 @@ pub(super) fn resources(
         members: vec![],
         models: Default::default(),
     };
-    let profiles = resonance_content::battle_rules::party(&files)?;
+    let profiles = resonance_content::battle_rules::party(files)?;
     let tints = snapshot.json(
         resonance_content::battle_effect::TINTS_PATH,
         resonance_content::preparation::JSON_LIMIT,

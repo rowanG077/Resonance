@@ -54,11 +54,11 @@ impl Properties {
     }
 
     fn surface(&self) -> Result<u32> {
-        let flags = u32::from(self.ignore_characters) * IGNORE_CHARACTERS
-            | u32::from(self.ignore_enemies) * IGNORE_ENEMIES
-            | u32::from(self.ignore_blocks) * IGNORE_BLOCKS
-            | u32::from(self.no_block_support) * NO_BLOCK_SUPPORT
-            | u32::from(self.sliding) * super::SLIDING_SURFACE;
+        let flags = (u32::from(self.ignore_characters) * IGNORE_CHARACTERS)
+            | (u32::from(self.ignore_enemies) * IGNORE_ENEMIES)
+            | (u32::from(self.ignore_blocks) * IGNORE_BLOCKS)
+            | (u32::from(self.no_block_support) * NO_BLOCK_SUPPORT)
+            | (u32::from(self.sliding) * super::SLIDING_SURFACE);
         if self.role == Role::Lighting {
             ensure!(
                 self.light < 32 && flags == 0,

@@ -278,17 +278,17 @@ impl Actor {
         ) {
             return intent;
         }
-        if let Some(enemy) = &mut self.enemy {
-            if enemy.pause_ticks != 0 {
-                if enemy.pause_ticks > 0 {
-                    enemy.pause_ticks -= 1;
-                }
-                // Preserve the current clip while movement and decisions are paused.
-                intent.movement_paused = true;
-                intent.animation_paused = !free_control;
-                intent.selecting = true;
-                return intent;
+        if let Some(enemy) = &mut self.enemy
+            && enemy.pause_ticks != 0
+        {
+            if enemy.pause_ticks > 0 {
+                enemy.pause_ticks -= 1;
             }
+            // Preserve the current clip while movement and decisions are paused.
+            intent.movement_paused = true;
+            intent.animation_paused = !free_control;
+            intent.selecting = true;
+            return intent;
         }
         if self.motion.is_some() {
             ai.conversing = false;

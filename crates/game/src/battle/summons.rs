@@ -47,13 +47,17 @@ pub fn scene(catalogue: u16) -> Option<u16> {
         .find_map(|&(key, scene)| (key == catalogue).then_some(scene.raw()))
 }
 
+pub struct EffectBanks<'a> {
+    pub common: &'a EffectResource,
+    pub techniques: &'a EffectResource,
+}
+
 pub fn prepare(
     files: &Files,
     recoil: &recoil::Parameters,
     catalogue: u16,
     selected: &super::encounter::EncounterScene<EffectResource>,
-    common: &EffectResource,
-    techniques: &EffectResource,
+    EffectBanks { common, techniques }: EffectBanks<'_>,
     resources: &mut ActionResources,
     sound: &mut impl FnMut(voice::Sound) -> Result<Option<Sound>>,
 ) -> Result<PreparedSpell> {

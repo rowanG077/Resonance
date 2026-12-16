@@ -156,7 +156,7 @@ mod tests {
                 let start = ((row * image.width + x) * 4) as usize;
                 pixels.extend_from_slice(&image.rgba[start..start + (w * 4) as usize]);
             }
-            assert!(pixels.chunks_exact(4).any(|rgba| rgba[3] > 0));
+            assert!(pixels.as_chunks::<4>().0.iter().any(|rgba| rgba[3] > 0));
             pixels
         };
         for (name, &normal) in &atlas.icons {
@@ -193,7 +193,7 @@ mod tests {
         ] {
             let normal = region(atlas.icons[name], fixed);
             assert!(
-                normal.chunks_exact(4).any(|p| p[3] > 0),
+                normal.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
                 "empty fixed part: {name}"
             );
             assert!(
@@ -215,7 +215,7 @@ mod tests {
                 tile.extend_from_slice(&pixels.rgba[start..start + (w * 4) as usize]);
             }
             assert!(
-                tile.chunks_exact(4).any(|pixel| pixel[3] > 0),
+                tile.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0),
                 "empty icon {name}"
             );
             tile

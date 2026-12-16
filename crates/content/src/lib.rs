@@ -150,12 +150,14 @@ pub struct ScenePart {
 
 pub(crate) type MotionSources =
     std::collections::BTreeMap<String, (Arc<[u8]>, animation::NamedMotion)>;
+type PreparedClip = (SceneClip, Arc<[u8]>, Arc<animation::Motion>);
+
 type BoundMotion = (Arc<[u8]>, Arc<animation::Motion>);
 
 #[derive(Debug)]
 pub struct PreparedMotions {
     bones: Vec<String>,
-    clips: Vec<Option<(SceneClip, Arc<[u8]>, Arc<animation::Motion>)>>,
+    clips: Vec<Option<PreparedClip>>,
     _sources: Vec<Arc<animation::NamedMotion>>,
 }
 
@@ -196,10 +198,9 @@ impl ScenePart {
             .iter()
             .map(|bone| &bone.name)
             .eq(&self.bone_names)
+            && let Some(motion) = self.prepared_motion(index, bytes)
         {
-            if let Some(motion) = self.prepared_motion(index, bytes) {
-                return Ok(motion);
-            }
+            return Ok(motion);
         }
         let clip = self
             .clips
