@@ -102,14 +102,6 @@ impl Candidate {
     ) -> Result<EditResult> {
         match edit {
             Edit::Unison { member, technique } => {
-                let actor = Self::tech_actor(
-                    setup,
-                    &party
-                        .members
-                        .get(member)
-                        .context("Tech owner is missing")?
-                        .character,
-                )?;
                 let target = party
                     .members
                     .get_mut(member)
@@ -120,16 +112,18 @@ impl Candidate {
                         .is_none_or(|id| target.techniques.contains(id)),
                     "Unison arte is not learned"
                 );
-                let live = battle.prepare_unison_arte(
-                    actor,
-                    technique
-                        .as_ref()
-                        .map(|key| Self::technique_id(session, key))
-                        .transpose()?,
-                )?;
+                let id = technique
+                    .as_ref()
+                    .map(|key| Self::technique_id(session, key))
+                    .transpose()?;
+                match Self::tech_actor(setup, &target.character) {
+                    Ok(actor) => battle.prepare_unison_arte(actor, id)?.commit(),
+                    // Clearing a reserve only changes the saved loadout.
+                    Err(_) if id.is_none() => {}
+                    Err(error) => return Err(error),
+                }
                 let changed = target.unison_arte != technique;
                 target.unison_arte = technique;
-                live.commit();
                 Ok(EditResult { changed, cue: None })
             }
             Edit::RemoveBinding { member, technique } => {

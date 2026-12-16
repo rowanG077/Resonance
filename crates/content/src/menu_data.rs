@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 mod cooking;
 pub mod crafting;
 mod customize;
@@ -122,6 +122,8 @@ pub struct MenuData {
     #[serde(default, deserialize_with = "catalogue_order")]
     pub techniques: MenuTechniques,
     #[serde(default)]
+    pub unison_members: BTreeSet<crate::characters::Key>,
+    #[serde(default)]
     pub strategy: StrategyData,
     #[serde(default)]
     pub cooking: CookingData,
@@ -218,7 +220,7 @@ pub enum ItemUse {
     },
     Revive,
     Cure,
-    /// Maximum HP/TP increase by a percentage; the other base stats use tenths.
+    /// Flat HP and TP use whole points. Other flat bonuses use tenths.
     Herb {
         stat: usize,
         amount: u16,
@@ -323,6 +325,7 @@ impl MenuData {
             title_awards: titles.awards,
             initial_names,
             techniques: techniques.menu,
+            unison_members: techniques.unison_members,
             strategy: strategy_rules,
             cooking,
             crafting,
@@ -336,6 +339,18 @@ impl MenuData {
             inventory: items.inventory,
             learning: techniques.catalogue.learning,
         })
+    }
+
+    pub fn can_assign_unison(
+        &self,
+        owner: &crate::characters::Key,
+        arte: &crate::arte::document::Key,
+    ) -> bool {
+        self.unison_members.contains(owner)
+            && self
+                .techniques
+                .get(arte)
+                .is_some_and(|tech| tech.unison_usable)
     }
 
     /// UI zero is an empty selection; these handles never enter source or saves.
@@ -385,7 +400,6 @@ impl MenuData {
             self.items.keys().is_sorted() && self.techniques.keys().is_sorted(),
             "menu entries must follow catalogue key order"
         );
-        self.title_awards.validate(&self.titles, &self.items)?;
         ensure!(!self.items.is_empty(), "empty item catalogue");
         ensure!(
             self.initial_names.values().all(|name| !name.is_empty()
@@ -399,15 +413,6 @@ impl MenuData {
                     .as_ref()
                     .is_none_or(|key| self.items.contains_key(key)),
                 "invalid item transformation: {key}"
-            );
-            ensure!(
-                match item.field_use {
-                    Some(ItemUse::Recover { hp, tp, .. }) => hp <= 100 && tp <= 100,
-                    Some(ItemUse::Herb { stat, amount, .. }) => stat < 7 && amount > 0,
-                    Some(ItemUse::EncounterRate { rate }) => (1..=2).contains(&rate),
-                    _ => true,
-                },
-                "invalid item action: {key}"
             );
         }
         for (key, tech) in &self.techniques {

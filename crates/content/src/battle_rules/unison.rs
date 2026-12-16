@@ -29,7 +29,9 @@ pub struct Member {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
-    pub matches: arte::document::Key,
+    /// Only aliases need to name a different recipe ingredient.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<arte::document::Key>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub altitude: u32,
     pub distance: u16,
@@ -55,6 +57,28 @@ pub struct Combination {
     pub native: Option<NativeFamily>,
 }
 impl Unison {
+    /// Elemental variants inherit their base arte's placement and recipe identity.
+    pub fn eligible_ingredient(
+        &self,
+        key: &arte::document::Key,
+        entry: &arte::document::Entry,
+    ) -> Option<(&arte::document::Key, &Placement)> {
+        let capabilities = &entry.rules.capabilities;
+        if !capabilities.offensive || capabilities.target != arte::TechniqueTarget::Enemy {
+            return None;
+        }
+        self.ingredient(entry.menu.elemental_base.as_ref().unwrap_or(key))
+    }
+
+    /// Resolve the recipe identity while keeping this arte's own placement.
+    pub fn ingredient(
+        &self,
+        base: &arte::document::Key,
+    ) -> Option<(&arte::document::Key, &Placement)> {
+        let (key, placement) = self.placements.get_key_value(base)?;
+        Some((placement.matches.as_ref().unwrap_or(key), placement))
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.host.validate()?;
         ensure!(

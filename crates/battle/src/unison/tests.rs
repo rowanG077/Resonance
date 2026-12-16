@@ -34,6 +34,10 @@ fn hit(power: u16, finisher_grade: bool) -> Arc<MeleeDefinition> {
 }
 
 fn fixture(combination: bool) -> Battle {
+    party_fixture(combination, [0, 1])
+}
+
+fn party_fixture(combination: bool, participants: [u8; 2]) -> Battle {
     let mut attack = crate::tests::attack(12);
     attack.events = vec![
         (
@@ -58,11 +62,15 @@ fn fixture(combination: bool) -> Battle {
     }]
     .into();
     let normals = crate::tests::normal_controls(&mut actions, crate::tests::attack(1), [0., 120.]);
-    let actors = [Side::Party, Side::Party, Side::Enemy]
-        .into_iter()
+    let party_len = usize::from(participants[1]) + 1;
+    let actors = std::iter::repeat_n(Side::Party, party_len)
+        .chain([Side::Enemy])
         .enumerate()
         .map(|(index, side)| {
             let mut actor = crate::tests::actor(side);
+            if side == Side::Party {
+                actor.control_slot = crate::ControllerPort::from_index(index).unwrap();
+            }
             actor.control = if index == 0 {
                 Control::Manual
             } else {
@@ -94,10 +102,11 @@ fn fixture(combination: bool) -> Battle {
         .collect();
     let mut battle = crate::PreparedBattle::new(actors, actions, 1)
         .unwrap()
-        .with_technique_learning_members(vec![
-            crate::tests::counted_techniques(ActorId(0), &[1], &[(1, 0)]),
-            crate::tests::counted_techniques(ActorId(1), &[1], &[(1, 0)]),
-        ])
+        .with_technique_learning_members(
+            (0..party_len)
+                .map(|i| crate::tests::counted_techniques(ActorId(i as u8), &[1], &[(1, 0)]))
+                .collect(),
+        )
         .unwrap()
         .with_unison_gauge(0, true, true)
         .unwrap()
@@ -105,7 +114,8 @@ fn fixture(combination: bool) -> Battle {
         .unwrap();
     battle
         .configure_unison(UnisonDefinition {
-            members: (0..2)
+            members: participants
+                .into_iter()
                 .map(|index| UnisonMember {
                     actor: ActorId(index),
                     selected: Some(TechniqueId(1)),
@@ -149,7 +159,7 @@ fn fixture(combination: bool) -> Battle {
                     execution: Some(UnisonCombination {
                         roles: std::array::from_fn(|index| {
                             vec![UnisonRole {
-                                actor: ActorId(index as u8),
+                                actor: ActorId(participants[index]),
                                 action: ActionKey(0),
                                 placement: None,
                                 visible: index == 0,
@@ -223,6 +233,47 @@ fn contact(battle: &mut Battle, action: ActionId) {
         .melee(ActorId(0), action, &hit(1, false), &[])
         .unwrap();
     contacts.resolve(battle, &mut vec![], &[]).unwrap();
+}
+
+#[test]
+fn unison_uses_party_slots_across_a_nonparticipant() -> Result<()> {
+    let mut battle = party_fixture(false, [0, 2]);
+    let opener = opening(&mut battle);
+    contact(&mut battle, opener);
+    advance_to_phase(&mut battle, UnisonPhase::Selecting, 4);
+    let skipped = battle.step(select(0b010))?.unison.unwrap();
+    assert_eq!(skipped.blocked_slots, !0b101);
+    assert!(skipped.selected.is_empty());
+    let staged = battle.step(select(0b100))?.unison.unwrap();
+    assert_eq!(staged.selected, [ActorId(2)]);
+    assert_eq!(staged.blocked_slots, !0b001);
+    battle.step(Default::default())?;
+    assert!(battle.actors[2].position[2] < 0.);
+    Ok(())
+}
+
+#[test]
+fn partial_unison_support_keeps_normal_artes_and_allows_clearing() -> Result<()> {
+    let mut battle = party_fixture(false, [0, 2]);
+    Arc::make_mut(battle.unison.definition.as_mut().unwrap()).members[1]
+        .artes
+        .clear();
+    for actor in [ActorId(1), ActorId(2)] {
+        assert!(!battle.can_assign_unison_arte(actor, TechniqueId(1)));
+        battle.prepare_unison_arte(actor, None)?.commit();
+        assert_eq!(battle.unison_arte(actor), None);
+        battle.actors[actor.index()].tp = 9;
+        let request = ActionRequest {
+            actor,
+            action: battle
+                .prepared_technique(actor, TechniqueId(1))
+                .unwrap()
+                .action,
+            target: ActorId(3),
+        };
+        assert_eq!(battle.action_rejection(request)?, None);
+    }
+    Ok(())
 }
 
 #[test]

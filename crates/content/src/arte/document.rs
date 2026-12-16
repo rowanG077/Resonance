@@ -4,7 +4,7 @@ use crate::menu_data::{MenuTechniques, NamedText, Technique, TechniqueUse};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
     const FAMILY: &'static str = "arte";
@@ -56,6 +56,7 @@ impl crate::menu::Captioned for Entry {
 pub struct Prepared {
     pub catalogue: Catalogue,
     pub menu: MenuTechniques,
+    pub unison_members: BTreeSet<crate::characters::Key>,
 }
 pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
     load_namespace(
@@ -66,6 +67,9 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
 }
 pub fn load_namespace(library: &crate::library::Library) -> Result<Prepared> {
     let catalogue = Catalogue::from_library(library)?;
+    let unison = library
+        .document::<crate::battle_unison::Catalogue>(crate::battle_unison::PATH)
+        .ok();
     let mut menu = MenuTechniques::new();
     for (key, entry) in catalogue.entries.iter() {
         let rule = &entry.rules;
@@ -74,7 +78,7 @@ pub fn load_namespace(library: &crate::library::Library) -> Result<Prepared> {
             Technique {
                 tp: rule.tp_cost,
                 tp_percent: entry.menu.tp_percent,
-                unison_usable: rule.capabilities.offensive,
+                unison_usable: unison.is_some_and(|u| u.eligible_ingredient(key, entry).is_some()),
                 rank: entry.menu.rank,
                 element: rule.element_index(),
                 level: rule.required_level,
@@ -94,30 +98,31 @@ pub fn load_namespace(library: &crate::library::Library) -> Result<Prepared> {
             },
         );
     }
-    Ok(Prepared { catalogue, menu })
+    Ok(Prepared {
+        catalogue,
+        menu,
+        unison_members: unison
+            .into_iter()
+            .flat_map(|u| u.members.keys().cloned())
+            .collect(),
+    })
 }
 
 impl Catalogue {
     pub fn from_library(library: &crate::library::Library) -> Result<Self> {
         let entries = library.catalogue::<Entry>()?.clone();
         let mut learning = BTreeMap::new();
+        let sheets = library.catalogue::<crate::characters::Learning>()?;
         for (owner, character) in library.catalogue::<crate::characters::Entry>()?.iter() {
             if character.initial.is_none() {
                 continue;
             }
             let sheet = crate::resources::Key::new(owner.as_str())?;
-            let sheets = library.catalogue::<crate::characters::Learning>()?;
-            let mut rows = Vec::new();
-            if let Ok(sheet) = sheets.get(&sheet) {
-                rows.extend(sheet);
-                rows.sort_by_key(|(key, entry)| (entry.order, *key));
-            }
-            learning.insert(
-                owner.clone(),
-                rows.into_iter()
-                    .map(|(_, entry)| entry.arte.clone())
-                    .collect(),
-            );
+            let ordered = sheets
+                .get(&sheet)
+                .map(crate::resources::ordered_keys)
+                .unwrap_or_default();
+            learning.insert(owner.clone(), ordered);
         }
         let mut catalogue = Self::new(entries, learning)?;
         catalogue.native_priority = library.native_priorities::<Entry>("bindings/artes.jsonc")?;

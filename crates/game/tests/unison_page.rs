@@ -1,6 +1,6 @@
 //! The Unison loadout is independent of physical inputs and regular arte shortcuts.
 mod common;
-#[path = "common/menu_fixture.rs"]
+#[path = "common/menu_party.rs"]
 mod menu_fixture;
 use resonance_content::input::{
     ArteBinding, AxisDirection, InputChord, PhysicalInput, StandardAction,
@@ -64,9 +64,9 @@ fn selecting_unison_changes_only_the_independent_loadout() {
 
 #[test]
 fn choices_are_learned_unison_eligible_artes_in_catalogue_order() {
-    let (session, mut data, mut party) = menu_fixture::fixture();
+    let (session, data, mut party) = menu_fixture::fixture();
     let allowed = &session.characters[&party.members[0].character].allowed_techniques;
-    data.techniques.get_mut(&allowed[1]).unwrap().unison_usable = false;
+    assert_eq!(allowed[1], menu_fixture::arte(1)); // No Unison placement.
     party.members[0].techniques.remove(&allowed[2]);
     let state = Unison::opening(0, &party).unwrap();
     let expected: Vec<_> = allowed

@@ -34,17 +34,11 @@ impl Candidate {
     ) -> Result<Visit> {
         if input == Some(crate::menu::MenuAction::Confirm)
             && state.focus == crate::menu::unison::Focus::List
-            && self.unison_page(state).selection().is_some_and(|selected| {
-                Self::tech_actor(&self.setup, &selected.character)
-                    .ok()
-                    .and_then(|actor| {
-                        battle.prepared_technique(
-                            actor,
-                            Self::technique_id(&self.session, &selected.technique).ok()?,
-                        )
-                    })
-                    .is_none()
-            })
+            && let Some(selected) = self.unison_page(state).selection()
+            && !Self::tech_actor(&self.setup, &selected.character)
+                .ok()
+                .zip(Self::technique_id(&self.session, &selected.technique).ok())
+                .is_some_and(|(actor, id)| battle.can_assign_unison_arte(actor, id))
         {
             return Ok(Visit {
                 cue: Some(ServiceCue::Error),

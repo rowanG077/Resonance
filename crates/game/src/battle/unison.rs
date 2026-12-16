@@ -8,7 +8,10 @@ use resonance_battle::{
     WeaponDefinition,
 };
 use resonance_content::battle_scene::Scene;
-use resonance_content::{battle_scene, battle_unison, characters};
+use resonance_content::{
+    arte::document::Key as ArteKey, battle_rules::unison::Placement, battle_scene, battle_unison,
+    characters,
+};
 use std::{collections::BTreeSet, sync::Arc};
 
 mod action;
@@ -29,16 +32,10 @@ pub(crate) struct Participant<'a> {
 fn ingredient<'a>(
     catalogue: &'a battle_unison::Catalogue,
     library: &resonance_content::library::Library,
-    key: &resonance_content::arte::document::Key,
-) -> Result<Option<&'a resonance_content::battle_rules::unison::Placement>> {
+    key: &ArteKey,
+) -> Result<Option<(&'a ArteKey, &'a Placement)>> {
     let entries = library.catalogue::<resonance_content::arte::document::Entry>()?;
-    let base = entries
-        .get(key)?
-        .menu
-        .elemental_base
-        .as_ref()
-        .unwrap_or(key);
-    Ok(catalogue.placements.get(base))
+    Ok(catalogue.eligible_ingredient(key, entries.get(key)?))
 }
 
 /// Capture latent combinations through the same ingredient aliases used by the host.
@@ -61,7 +58,7 @@ pub(crate) fn scene_keys<'a>(
     let available: BTreeSet<_> = ingredients
         .into_iter()
         .flatten()
-        .map(|placement| &placement.matches)
+        .map(|(key, _)| key)
         .collect();
     Ok(unison
         .combinations
@@ -113,9 +110,10 @@ pub(crate) fn scene_actions(
             .flatten()
         {
             if combination.recipes.iter().any(|recipe| {
-                ingredients.iter().flatten().any(|placement| {
-                    recipe.get(usize::from(role.participant)) == Some(&placement.matches)
-                })
+                ingredients
+                    .iter()
+                    .flatten()
+                    .any(|&(key, _)| recipe.get(usize::from(role.participant)) == Some(key))
             }) {
                 result.insert(role.action.clone());
             }
