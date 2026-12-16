@@ -1,6 +1,6 @@
 use super::stats::recover;
 use super::*;
-use resonance_content::menu_data::{MenuData, TechniqueUse};
+use resonance_content::menu_data::{MenuData, Technique, TechniqueUse};
 use symphonia_constants::ServiceCue;
 
 impl Member {
@@ -31,6 +31,15 @@ impl Member {
     }
 
     pub fn technique_cost(&self, data: &MenuData, id: &ArteKey, at_save_point: bool) -> u16 {
+        self.technique_cost_for(data, &data.techniques[id], at_save_point)
+    }
+
+    pub fn technique_cost_for(
+        &self,
+        data: &MenuData,
+        tech: &Technique,
+        at_save_point: bool,
+    ) -> u16 {
         if at_save_point
             && let Some(cost) = self
                 .equipped_ex(&data.ex_skills)
@@ -39,7 +48,6 @@ impl Member {
         {
             return u16::from(cost);
         }
-        let tech = &data.techniques[id];
         let cost = if tech.tp_percent {
             self.maximum_vitals()[1] / 10
         } else {
@@ -198,43 +206,38 @@ impl Party {
         let Some(action) = tech.field_use else {
             return Ok(None);
         };
-        let cost = caster_data.technique_cost(data, id, at_save_point);
+        let cost = caster_data.technique_cost_for(data, tech, at_save_point);
         if !caster_data.can_lead_field()
             || !caster_data.techniques.contains(id)
             || caster_data.tp < cost
         {
             return Ok(None);
         }
-        let all = matches!(
-            action,
-            TechniqueUse::Recover { party: true, .. } | TechniqueUse::Cure { party: true }
-        );
         if !self.contains_member(caster) || !self.contains_member(target) {
             return Ok(None);
         }
-        let mut changed = false;
-        for id in &self.formation {
-            let index = self.member_index(id)?;
-            if !all && index != target {
-                continue;
+        let apply = |member: &mut Member| match action {
+            TechniqueUse::Recover { hp, .. } if !member.knocked_out() => {
+                let maximum = member.maximum_vitals()[0];
+                recover(&mut member.hp, maximum, hp.into())
             }
-            let member = &mut self.members[index];
-            let old = (member.hp, member.ailments);
-            match action {
-                TechniqueUse::Recover { hp, .. } if !member.knocked_out() => {
-                    let maximum = member.maximum_vitals()[0];
-                    recover(&mut member.hp, maximum, hp.into());
-                }
-                TechniqueUse::Cure { .. } if !member.knocked_out() => {
-                    member.ailments = Default::default();
-                }
-                TechniqueUse::Revive => {
-                    member.revive(30);
-                }
-                _ => (),
+            TechniqueUse::Cure { .. } if member.has_curable_ailment() => {
+                member.ailments = Default::default();
+                true
             }
-            changed |= old != (member.hp, member.ailments);
-        }
+            TechniqueUse::Revive => member.revive(30),
+            _ => false,
+        };
+        let changed = if action.targets_all() {
+            let mut changed = false;
+            for id in &self.formation {
+                let index = self.member_index(id)?;
+                changed |= apply(&mut self.members[index]);
+            }
+            changed
+        } else {
+            apply(&mut self.members[target])
+        };
         if changed {
             self.members[caster].tp -= cost;
         }
