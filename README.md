@@ -75,8 +75,15 @@ Move with WASD or the arrow keys, confirm with Enter, and open the field menu
 with Tab. Gamepads are also supported. Movement runs by default; hold Walk
 (Shift or L2 by default), or tilt the movement stick halfway or less, to walk.
 
-See the [cooking guide](docs/cooking.md) for import options and
-[editing guide](docs/editable-content.md) for modding.
+See the [cooking guide](docs/cooking.md) for import options. To make a mod,
+start with the [modding tutorial](apps/website/modding/src/index.md) or
+browse the [chapters](apps/website/modding/src/SUMMARY.md). The
+[editing guide](docs/editable-content.md) is a shorter reference.
+
+To see the code examples inline and try the interactive load order exercise,
+[set up mdBook](apps/website/README.md#development), run
+`mdbook serve apps/website/modding` from the repository root and open the
+address it prints.
 
 Customize → **Enable experimental high FPS** smooths motion above 60 FPS and
 saves the choice between sessions. `--speculative` forces smoothing on for a

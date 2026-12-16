@@ -30,7 +30,7 @@
       <div><label for="resonance_version">Tested Resonance version</label><input id="resonance_version" name="resonance_version" required maxlength="40" placeholder="0.4.0"></div>
       <div><label for="content_version">Content format</label><input id="content_version" name="content_version" type="number" min="1" max="99999999" required aria-describedby="version-help"></div>
     </div>
-    <small id="version-help">Versions use major.minor.patch. The content format is the version number in your imported library’s content.json.</small>
+    <small id="version-help">Versions use major.minor.patch. Find the content format in your imported library’s content.jsonc.</small>
     <label for="archive">ZIP archive</label>
     <div class="file-field">
       <input id="archive" type="file" name="archive" accept=".zip,application/zip" required aria-describedby="archive-help">
@@ -46,7 +46,7 @@
   </form>
   <aside class="window upload-guide">
     <h2>Preparing a ZIP</h2>
-    <p>Upload your mod as a ZIP archive and include installation instructions in its description.</p>
+    <p>Put the mod files at the root of your ZIP and include installation instructions. Players extract the archive to a folder before loading it.</p>
     <pre>my-mod.zip
 ├── battle/
 │   └── …
@@ -56,7 +56,7 @@
     <p>The website checks ZIP integrity and upload limits. An administrator reviews the contents before publication.</p>
     <h3>Updating a mod</h3>
     <p>Published archives cannot be replaced. To update a mod, add a release with a higher version number.</p>
-    <a class="inline-link" href="{{ repo }}/blob/main/docs/editable-content.md">Read the modding guide</a>
+    <a class="inline-link" href="/modding/sharing.html">How to test and share your mod</a>
   </aside>
 </section>
 {% endblock %}

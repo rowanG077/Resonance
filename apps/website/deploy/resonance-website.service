@@ -14,6 +14,7 @@ StateDirectoryMode=0750
 Environment=RESONANCE_WEB_LISTEN=127.0.0.1:3000
 Environment=RESONANCE_WEB_URL=https://resonance-project.net
 Environment=RESONANCE_WEB_DATA=/var/lib/resonance-website
+Environment=RESONANCE_WEB_BOOK=/opt/resonance-website/modding
 Environment=RESONANCE_WEB_REGISTRATION=false
 Environment=RESONANCE_WEB_TRUSTED_PROXIES=127.0.0.1,::1
 ExecStart=/opt/resonance-website/resonance-website
