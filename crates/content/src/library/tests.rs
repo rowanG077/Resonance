@@ -602,11 +602,12 @@ fn namespace_discovery_includes_mod_modules_and_pins_each_preparation() -> Resul
     input.write("patch/items/gel/item.patch.sym", b"script assets; use assets::Item; use scripts::shared; pub fn patch(original: Item) -> Item { let mut item = original; item.price = scripts::shared::price(); return item; }");
     for (base, patch) in input.layered_sources("patch")? {
         let origin = patch.origin();
+        let directory = matches!(base.origin(), SourceOrigin::Directory(_));
         let library = Library::from_sources(base, &[("patch".into(), patch)])?;
-        input.write(
-            "base/scripts/shared.sym",
-            b"script library; pub fn price() -> u32 { return 999; }",
-        );
+        let edited = "script library; pub fn price() -> u32 { return 999; }";
+        input.write("base/scripts/shared.sym", edited.as_bytes());
+        // The metadata patch already ran. A scene reads the selected live source.
+        let expected = if directory { edited } else { shared };
         let key = crate::items::Key::new("items/gel")?;
         assert_eq!(
             library.catalogue::<crate::items::Entry>()?.get(&key)?.price,
@@ -615,11 +616,11 @@ fn namespace_discovery_includes_mod_modules_and_pins_each_preparation() -> Resul
         let mut snapshot = library.snapshot();
         assert_eq!(
             &*snapshot.read("scripts/shared.sym", 4096)?,
-            shared.as_bytes()
+            expected.as_bytes()
         );
         assert_eq!(
             crate::preparation::scripts(&mut snapshot, &|| false)?["shared"],
-            shared
+            expected
         );
         assert_eq!(
             library

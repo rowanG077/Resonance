@@ -259,7 +259,6 @@ pub fn discover_mods(directory: &Path) -> Result<Vec<PathBuf>> {
 struct IndexedFile {
     layer: Option<usize>,
     overrides: Option<OverrideChain>,
-    observed: Option<Arc<[u8]>>,
     /// Composed documents are resolved once at startup, shared by preparations.
     resolved: Option<Box<metadata::Document>>,
 }
@@ -270,6 +269,7 @@ struct Index {
     layers: Vec<Layer>,
     files: BTreeMap<String, IndexedFile>,
     directories: BTreeSet<String>,
+    script_patches: BTreeMap<String, Vec<usize>>,
     metadata: metadata::Metadata,
 }
 
@@ -329,6 +329,7 @@ impl Library {
             layers: Vec::new(),
             files: BTreeMap::new(),
             directories: BTreeSet::new(),
+            script_patches: BTreeMap::new(),
             metadata: metadata::Metadata::new(registry),
         };
         let mut spelling = BTreeMap::new();
@@ -347,6 +348,10 @@ impl Library {
                         return Ok(());
                     }
                     ensure!(!path.ends_with(".json"), "metadata must use .jsonc: {path}");
+                    if path.ends_with(".sym.patch") {
+                        paths.push(path.to_owned());
+                        return Ok(());
+                    }
                     if path.ends_with(".sym") || path.ends_with(".jsonc") {
                         paths.push(path.to_owned());
                     }
@@ -356,6 +361,12 @@ impl Library {
                         return Ok(());
                     }
                     if let Some(previous) = selected.layer {
+                        // A full script replaces the patched source, including its last edit.
+                        let previous = index
+                            .script_patches
+                            .remove(path)
+                            .and_then(|mut edits| edits.pop())
+                            .unwrap_or(previous);
                         Arc::make_mut(selected.overrides.get_or_insert_with(Default::default))
                             .push(Override {
                                 path: path.to_owned(),
@@ -368,6 +379,30 @@ impl Library {
                 })
                 .with_context(|| format!("index {} ({})", layer.name, layer.source.origin()))?;
             paths.sort();
+            for patch in paths.iter().filter(|p| p.ends_with(".sym.patch")) {
+                let target = patch.strip_suffix(".patch").unwrap();
+                ensure!(
+                    target != "overlay.sym" && !target.ends_with(".patch.sym"),
+                    "cannot diff an already executed metadata patch: {patch}"
+                );
+                let file = index.files.get_mut(target).with_context(|| {
+                    format!("{}: {patch} needs an inherited script", layer.name)
+                })?;
+                let base = file.layer.context("script has no base layer")?;
+                ensure!(
+                    base != ordinal,
+                    "{} supplies both {target} and {patch}",
+                    layer.name
+                );
+                let edits = index.script_patches.entry(target.into()).or_default();
+                let previous = edits.last().copied().unwrap_or(base);
+                Arc::make_mut(file.overrides.get_or_insert_with(Default::default)).push(Override {
+                    path: target.into(),
+                    previous: layers[previous].name.clone(),
+                    replacement: layer.name.clone(),
+                });
+                edits.push(ordinal);
+            }
             layer_paths.push(paths);
         }
         let checks = metadata::compose(&mut index, &layers, &layer_paths, spelling, root)?;
@@ -484,6 +519,9 @@ impl Library {
             return Some(source);
         }
         let selected = self.index.files.get(path)?;
+        if let Some(edits) = self.index.script_patches.get(path) {
+            return Some(self.index.layers[*edits.last()?].contribution(&format!("{path}.patch")));
+        }
         let layer = &self.index.layers[selected.layer?];
         (selected.resolved.is_none() || property.starts_with('$')).then(|| layer.contribution(path))
     }
@@ -662,8 +700,10 @@ impl Library {
         );
         let mut snapshot = self.snapshot();
         snapshot.captured.common = Some(common.startup_bytes()?);
-        snapshot.captured.scenarios = common.captured.scenarios.clone();
-        snapshot.captured.overrides = common.captured.overrides.clone();
+        snapshot
+            .captured
+            .overrides
+            .include(&common.captured.overrides, |path| !path.ends_with(".sym"));
         Ok(snapshot)
     }
 }
@@ -812,21 +852,18 @@ impl Snapshot {
         self.observe(path, limit, true)
     }
 
-    /// A reused preparation or an input pinned while admitting the namespace
-    /// supplies both the bytes and the exact override chain to buffer and stream readers.
+    /// Reopen executable sources on each preparation. All readers within this
+    /// preparation still observe the same bytes via the shared snapshot.
     fn selected_bytes(&self, path: &str) -> Option<Arc<[u8]>> {
+        if path.ends_with(".sym") {
+            return None;
+        }
         if let Some(files) = &self.reused
             && let Some(bytes) = files.captured.get(path)
         {
             return Some(bytes.clone());
         }
-        let file = self.library.index.files.get(path)?;
-        let bytes = file
-            .resolved
-            .as_ref()
-            .map(|document| &document.bytes)
-            .or(file.observed.as_ref())?;
-        Some(bytes.clone())
+        Some(self.library.index.document(path)?.bytes.clone())
     }
 
     fn record_overrides(&mut self, path: &str) {
@@ -1001,8 +1038,39 @@ impl Snapshot {
         let file = layer
             .open(path)?
             .with_context(|| format!("selected content resource disappeared: {path}"))?;
+        if let Some(edits) = self.library.index.script_patches.get(path) {
+            let mut bytes = file.read(limit)?;
+            for ordinal in edits {
+                bytes =
+                    apply_script_patch(&self.library.index.layers[*ordinal], path, &bytes, limit)?;
+            }
+            return Ok(Some(Opened::Bytes(bytes)));
+        }
         Ok(Some(file))
     }
+}
+
+// Read through the regular layer boundary, including size and link checks.
+// Diff headers are descriptive only. They never select a path to open or write.
+fn apply_script_patch(layer: &Layer, path: &str, base: &[u8], limit: usize) -> Result<Arc<[u8]>> {
+    let patch = format!("{path}.patch");
+    let apply = || -> Result<_> {
+        let bytes = layer
+            .open(&patch)?
+            .context("missing script patch")?
+            .read(limit)?;
+        let text = std::str::from_utf8(&bytes)?.replace("\r\n", "\n");
+        let diff = diffy::Patch::from_str(&text)?;
+        ensure!(!diff.hunks().is_empty(), "empty script patch");
+        let base = std::str::from_utf8(base)?.replace("\r\n", "\n");
+        let result = diffy::apply(&base, &diff)?;
+        ensure!(
+            result.len() <= limit,
+            "patched script exceeds {limit} bytes"
+        );
+        Ok(result.into_bytes().into())
+    };
+    apply().with_context(|| format!("{}: applying {patch} to {path}", layer.name))
 }
 
 #[cfg(test)]
