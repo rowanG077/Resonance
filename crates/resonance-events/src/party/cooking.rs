@@ -217,7 +217,7 @@ impl Party {
                 self.formation
                     .iter()
                     .filter_map(|key| self.member(key))
-                    .any(|member| member.ex_skills.iter().flatten().any(|key| key == skill))
+                    .any(|member| member.equipped_ex(&data.ex_skills).any(|key| key == skill))
             })) * 5;
             for amount in meal.effects.values_mut() {
                 *amount = ((*amount + bonus) * percent + 50) / 100;

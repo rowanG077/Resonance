@@ -1,7 +1,7 @@
 use super::*;
 use resonance_content::menu_data::{ExEffect, ExSkillData, ExStatBonus};
 
-fn skill_allowed(choices: &[[ExSkillKey; 4]; 4], level: u8, skill: &ExSkillKey) -> bool {
+pub(super) fn skill_allowed(choices: &[[ExSkillKey; 4]; 4], level: u8, skill: &ExSkillKey) -> bool {
     match level {
         1..=4 => choices[usize::from(level - 1)].contains(skill),
         5 => choices.iter().flatten().any(|key| key == skill),
@@ -18,7 +18,11 @@ impl Member {
             .map(|(key, _)| key.clone())
             .collect()
     }
-    fn equipped_ex<'a>(&'a self, data: &'a ExSkillData) -> impl Iterator<Item = &'a ExSkillKey> {
+    /// Equipped skills and matching compounds take effect before discovery.
+    pub fn equipped_ex<'a>(
+        &'a self,
+        data: &'a ExSkillData,
+    ) -> impl Iterator<Item = &'a ExSkillKey> {
         self.ex_skills.iter().flatten().chain(
             data.characters
                 .get(&self.character)
@@ -96,12 +100,6 @@ impl Member {
     }
 }
 impl Party {
-    pub fn has_ex_skill(&self, character: &CharacterKey, skill: &ExSkillKey) -> bool {
-        self.formation.contains(character)
-            && self
-                .member(character)
-                .is_some_and(|member| member.ex_skills.iter().flatten().any(|key| key == skill))
-    }
     pub fn has_ex_effect(&self, effect: ExEffect) -> bool {
         self.formation
             .iter()
@@ -124,7 +122,7 @@ impl Party {
         let extended =
             self.has_ex_effect(resonance_content::menu_data::ex_effect::HOLY_BOTTLE_DURATION);
         if let Some(modifier) = &mut self.encounter_modifier {
-            if modifier.rate == 1 && extended && tick % 2 != 0 {
+            if modifier.rate == 1 && extended && !tick.is_multiple_of(2) {
                 return;
             }
             modifier.remaining = modifier.remaining.saturating_sub(1);
@@ -141,7 +139,7 @@ impl Party {
     ) -> Result<Option<ItemKey>, String> {
         use resonance_content::menu_data::ex_effect::{FIELD_FORAGING, FIELD_RECOVERY};
         self.field_steps = (self.field_steps + 1) % 4096;
-        if self.field_steps % 256 == 0 {
+        if self.field_steps.is_multiple_of(256) {
             for member in &mut self.members {
                 if self.formation.contains(&member.character)
                     && member.has_ex_effect(FIELD_RECOVERY)

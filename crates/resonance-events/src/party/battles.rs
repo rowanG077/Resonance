@@ -48,6 +48,7 @@ fn technique_drift(member: &super::Member, data: &MenuData) -> Result<i32> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BattleStatistics {
     /// No previous formation until the first encounter starts.
     pub previous_formation: Option<resonance_content::battle_rules::FormationKey>,
@@ -64,9 +65,7 @@ pub struct BattleStatistics {
     #[serde(deserialize_with = "super::recovery::number")]
     pub hard_victories: u16,
     /// Consecutive victories against the same field symbol while leading with Presea.
-    #[serde(default)]
     pub hunting_symbol: Option<resonance_content::field::document::ModelKey>,
-    #[serde(default)]
     #[serde(deserialize_with = "super::recovery::number")]
     pub hunting_streak: u8,
     #[serde(deserialize_with = "super::recovery::number")]
@@ -74,8 +73,7 @@ pub struct BattleStatistics {
     /// Duration of the most recently completed battle, not a cumulative clock.
     #[serde(deserialize_with = "super::recovery::number")]
     pub combat_ticks: u32,
-    /// Zero before a battle or in saves without this statistic.
-    #[serde(default)]
+    /// Zero before a battle.
     #[serde(deserialize_with = "super::recovery::number")]
     pub formation_count: u32,
     /// Signed hundredths, with a cap only on the positive total.
@@ -92,9 +90,8 @@ pub struct BattleStatistics {
     pub kills: BTreeMap<CharacterKey, u16>,
     #[serde(deserialize_with = "super::recovery::counts")]
     pub deaths: BTreeMap<CharacterKey, u8>,
-    /// Older saves use their death totals until a new playthrough resets eligibility.
-    #[serde(default)]
-    pub death_this_run: Option<bool>,
+    /// New Game Plus can retain lifetime deaths while resetting title eligibility.
+    pub death_this_run: bool,
     #[serde(deserialize_with = "super::recovery::counts")]
     pub items: BTreeMap<CharacterKey, u8>,
     /// Accepted victory voice groups, recorded at confirmation.
@@ -121,11 +118,6 @@ impl BattleStatistics {
         }
     }
 
-    pub fn has_death_this_run(&self) -> bool {
-        self.death_this_run
-            .unwrap_or_else(|| self.deaths.values().any(|&n| n != 0))
-    }
-
     /// Apply one actor's ledger to its persistent character. An unused counter stays absent.
     pub fn record_actor_result(
         &mut self,
@@ -134,7 +126,7 @@ impl BattleStatistics {
         deaths: u8,
         items: u8,
     ) {
-        self.death_this_run = Some(self.has_death_this_run() || deaths != 0);
+        self.death_this_run |= deaths != 0;
         if kills != 0 {
             let total = self.kills.entry(character.clone()).or_default();
             *total = total.saturating_add(kills).min(MAX_KILLS);
@@ -153,7 +145,7 @@ impl BattleStatistics {
             battle_gel_used: false,
             lloyd_non_wooden_blade_used: false,
             ordinary_escape_used: false,
-            death_this_run: Some(false),
+            death_this_run: false,
             hunting_symbol: None,
             hunting_streak: 0,
             combat_ticks: 0,
@@ -415,11 +407,6 @@ mod tests {
             (history.hunting_symbol.as_ref(), history.hunting_streak),
             (None, 0)
         );
-        let mut old = serde_json::to_value(&history)?;
-        old.as_object_mut().unwrap().remove("hunting_symbol");
-        old.as_object_mut().unwrap().remove("hunting_streak");
-        let restored: BattleStatistics = serde_json::from_value(old)?;
-        assert_eq!(restored, history);
         Ok(())
     }
 }

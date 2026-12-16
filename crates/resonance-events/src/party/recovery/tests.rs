@@ -22,7 +22,7 @@ fn load(value: Value, data: &SessionData) -> anyhow::Result<Party> {
 }
 
 #[test]
-fn old_horizontal_assignments_migrate_with_the_first_saved_owner() -> anyhow::Result<()> {
+fn conflicting_horizontal_assignments_are_rejected() -> anyhow::Result<()> {
     use resonance_content::input::{ArteBinding, AxisDirection::*, InputChord, PhysicalInput};
     let mut data = super::super::tests::data();
     data.characters.get_mut(&key(0)).unwrap().allowed_techniques = vec![key(10), key(11)];
@@ -55,33 +55,14 @@ fn old_horizontal_assignments_migrate_with_the_first_saved_owner() -> anyhow::Re
             });
             assert!(party.validate(&data).is_err());
             let value = serde_json::to_value(SavedProgress::new(party))?;
-            let mut restored = load(value, &data)?;
-            assert_eq!(
-                restored.members[0].arte_bindings,
-                [ArteBinding {
-                    technique: key(11),
-                    chord: chord(left.clone()).normalized(&restored.settings.preferences.keymap)
-                }]
-            );
-            assert_eq!(
-                restored
-                    .members
-                    .iter()
-                    .map(|m| m.arte_bindings.len())
-                    .sum::<usize>(),
-                1
-            );
-            assert!(restored.members[other_member].techniques.contains(&key(10)));
-            let admitted = serde_json::to_value(&restored)?;
-            restored.recover(&data)?;
-            assert_eq!(serde_json::to_value(&restored)?, admitted);
+            assert!(load(value, &data).is_err());
         }
     }
     Ok(())
 }
 
 #[test]
-fn horizontal_migration_does_not_hide_invalid_assignments() -> anyhow::Result<()> {
+fn invalid_saved_arte_assignments_are_rejected() -> anyhow::Result<()> {
     use resonance_content::input::{ArteBinding, AxisDirection::*, InputChord, PhysicalInput};
     let mut data = super::super::tests::data();
     data.characters.get_mut(&key(0)).unwrap().allowed_techniques = vec![key(10), key(11)];
@@ -111,32 +92,23 @@ fn horizontal_migration_does_not_hide_invalid_assignments() -> anyhow::Result<()
 }
 
 #[test]
-fn unsupported_combined_stick_assignments_become_unassigned_on_load() -> anyhow::Result<()> {
+fn combined_stick_assignments_are_rejected_on_load() -> anyhow::Result<()> {
     use resonance_content::input::{ArteBinding, AxisDirection::*, InputChord, PhysicalInput};
     let mut data = super::super::tests::data();
     data.characters.get_mut(&key(0)).unwrap().allowed_techniques = vec![key(10), key(11)];
     let mut party = Party::new(&data, Default::default())?;
     party.members[0].techniques.extend([key(10), key(11)]);
-    let free_binding = ArteBinding {
-        technique: key(11),
-        chord: InputChord(vec![PhysicalInput::Key("F11".into())]),
-    };
-    party.members[0].arte_bindings = vec![
-        ArteBinding {
-            technique: key(10),
-            chord: InputChord(vec![
-                PhysicalInput::Button("East".into()),
-                PhysicalInput::Axis(LeftLeft),
-                PhysicalInput::Axis(LeftUp),
-            ]),
-        },
-        free_binding.clone(),
-    ];
+    party.members[0].arte_bindings = vec![ArteBinding {
+        technique: key(10),
+        chord: InputChord(vec![
+            PhysicalInput::Button("East".into()),
+            PhysicalInput::Axis(LeftLeft),
+            PhysicalInput::Axis(LeftUp),
+        ]),
+    }];
     assert!(party.validate(&data).is_err());
     let value = serde_json::to_value(SavedProgress::new(party))?;
-    let restored = load(value, &data)?;
-    assert_eq!(restored.members[0].arte_bindings, [free_binding]);
-    assert!(restored.members[0].techniques.contains(&key(10)));
+    assert!(load(value, &data).is_err());
     Ok(())
 }
 
@@ -363,29 +335,19 @@ fn recovery_uses_equipment_and_ex_skill_vital_bonuses() -> anyhow::Result<()> {
 }
 
 #[test]
-fn valid_saves_are_unchanged_and_unknown_references_still_fail() -> anyhow::Result<()> {
+fn valid_saves_are_unchanged_and_structural_errors_still_fail() -> anyhow::Result<()> {
     let data = super::super::tests::data();
     let original = saved(&data);
     let party = load(original.clone(), &data)?;
     assert_eq!(serde_json::to_value(party)?, original["party"]);
+    let mut empty = original.clone();
+    empty["party"]["formation"] = json!([]);
+    empty["party"]["field_leader"] = json!(null);
+    assert!(load(empty, &data).is_err());
+    let mut incomplete = original.clone();
+    incomplete["party"]["strategy_presets"] = json!(vec![json!({"name":"Rush","members":{}}); 3]);
+    assert!(load(incomplete, &data).is_err());
     for (path, invalid) in [
-        ("/party/members/0/equipment/0", json!(key::<ItemEntry>(999))),
-        (
-            "/party/members/0/ex_skills/0",
-            json!(key::<resonance_content::ex_skills::Skill>(99)),
-        ),
-        (
-            "/party/members/0/title",
-            json!(key::<resonance_content::titles::Entry>(99)),
-        ),
-        (
-            "/party/members/0/techniques",
-            json!([key::<ArteEntry>(999)]),
-        ),
-        (
-            "/party/items",
-            json!({(key::<ItemEntry>(999).as_str()):999}),
-        ),
         ("/party/formation", json!([key::<CharacterEntry>(99)])),
         ("/party/members", json!([])),
         ("/script_globals", json!([])),
@@ -398,6 +360,79 @@ fn valid_saves_are_unchanged_and_unknown_references_still_fail() -> anyhow::Resu
         *edited.pointer_mut(path).unwrap() = invalid;
         assert!(load(edited, &data).is_err(), "{path}");
     }
+    Ok(())
+}
+
+#[test]
+fn disabled_content_survives_resaving_without_replacing_new_choices() -> anyhow::Result<()> {
+    use resonance_content::input::{ArteBinding, InputChord, PhysicalInput};
+    let mut data = super::super::tests::data();
+    data.characters
+        .get_mut(&key(0))
+        .unwrap()
+        .allowed_techniques
+        .push(key(11));
+    let mut party = Party::new(&data, Default::default())?;
+    party.formation = vec![key(1), key(0)];
+    party.field_leader = Some(key(1));
+    party.cooking.chef = key(1);
+    party.items.insert(key(1), 3);
+    let member = &mut party.members[0];
+    member.equipment[0] = Some(key(1));
+    member.techniques.extend([key(10), key(11)]);
+    member.technique_uses.insert(key(11), 73);
+    member.disabled_techniques.insert(key(11));
+    member.shortcuts[0] = Some(key(11));
+    member.unison_arte = Some(key(11));
+    let chord = InputChord(vec![PhysicalInput::Button("East".into())]);
+    member.arte_bindings.push(ArteBinding {
+        technique: key(11),
+        chord: chord.clone(),
+    });
+    party.members[2].assist_shortcuts[0] = Some(TechniqueShortcut {
+        character: key(0),
+        technique: key(11),
+    });
+    party.validate(&data)?;
+    let mut base = data.clone();
+    base.characters.remove(&key(1));
+    base.items.remove(&key(1));
+    base.characters
+        .get_mut(&key(0))
+        .unwrap()
+        .allowed_techniques
+        .pop();
+    let round_trip =
+        |party, data: &SessionData| load(serde_json::to_value(SavedProgress::new(party))?, data);
+    let mut party = round_trip(party, &base)?;
+    assert_eq!(party.formation, [key(0)]);
+    assert_eq!(party.field_leader, Some(key(0)));
+    assert_eq!(party.cooking.chef, key(0));
+    assert!(party.items.is_empty());
+    assert_eq!(party.member(&key(2)).unwrap().assist_shortcuts[0], None);
+    let member = &mut party.members[0];
+    assert_eq!(member.equipment[0], None);
+    assert_eq!(member.techniques, [key(10)].into());
+    assert!(member.arte_bindings.is_empty());
+    member.equipment[0] = Some(key(2));
+    member.shortcuts[0] = Some(key(10));
+    member.arte_bindings.push(ArteBinding {
+        technique: key(10),
+        chord,
+    });
+    let party = round_trip(round_trip(party, &base)?, &data)?;
+    assert!(party.formation.contains(&key(1)));
+    assert_eq!(party.items[&key(1)], 4);
+    let member = &party.members[0];
+    assert_eq!(member.equipment[0], Some(key(2)));
+    assert_eq!(member.shortcuts[0], Some(key(10)));
+    assert_eq!(member.arte_bindings.len(), 1);
+    assert_eq!(member.arte_bindings[0].technique, key(10));
+    assert_eq!(member.unison_arte, Some(key(11)));
+    assert_eq!(member.technique_uses[&key(11)], 73);
+    assert!(member.disabled_techniques.contains(&key(11)));
+    assert!(party.member(&key(2)).unwrap().assist_shortcuts[0].is_some());
+    assert!(party.inactive.is_empty());
     Ok(())
 }
 
