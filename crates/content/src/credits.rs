@@ -14,7 +14,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        let definition: document::Definition = files.json(document::PATH)?;
+        let definition = files.document_arc::<document::Definition>(document::PATH)?;
         definition.prepare(|path| files.read(path))
     }
 

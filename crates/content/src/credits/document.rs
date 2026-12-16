@@ -162,7 +162,7 @@ impl Definition {
 
 pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<()> {
     ensure!(!cancelled(), "credits preparation cancelled");
-    let definition: Definition = snapshot.json(PATH, preparation::JSON_LIMIT)?;
+    let definition = snapshot.document_arc::<Definition>(PATH)?;
     let manifest = definition.prepare(|path| {
         ensure!(!cancelled(), "credits preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)

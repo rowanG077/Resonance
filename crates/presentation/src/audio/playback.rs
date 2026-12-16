@@ -58,11 +58,9 @@ impl PlaybackAssets {
         diagnostics: Diagnostics,
     ) -> Result<Self> {
         let mut snapshot = library.snapshot();
-        let definition: resonance_content::startup::Definition = snapshot.json(
+        let definition = snapshot.document_arc::<resonance_content::startup::Definition>(
             resonance_content::startup::PATH,
-            resonance_content::preparation::JSON_LIMIT,
         )?;
-        definition.validate()?;
         Self::capture(&mut snapshot, &definition, diagnostics, &|| false)
     }
 
