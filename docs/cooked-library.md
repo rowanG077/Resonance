@@ -1,14 +1,16 @@
 # Editing the asset library
 
-The current library format is **142**. Its root `content.jsonc` identifies
-`"game":"tales-of-symphonia"` and `"version":142`. Keep the generated base separate
+The current library format is **144**. Its root `content.jsonc` identifies
+`"game":"tales-of-symphonia"` and `"version":144`. Keep the generated base separate
 from your mods: a full cook replaces its output. Older layouts require a fresh
 cook; changing the descriptor number does not convert their files.
 
 Use an editor and the filesystem to find, copy and change resources. Entry documents
 are real JSONC files, not resolved views of hidden scalar files. Related media stay
 with their owner; explicit references express intentional sharing. The repository's
-[quick start](editable-content.md) demonstrates one edit and the seven example mods.
+[quick start](editable-content.md) demonstrates one edit. The
+[modding tutorial](../apps/website/modding/src/index.md) walks through the
+examples and shows how to combine layers.
 
 ## Resource owners
 
@@ -41,7 +43,7 @@ family.
 | Formations; weighted encounter pools; arenas | `battle/formations/<name>/formation.jsonc`; `battle/encounter-pools/<name>/pool.jsonc`; `battle/arenas/<name>/arena.jsonc` |
 | Stored scenes; battle events | `battle/scenes/<name>/scene.jsonc`; `battle/events/<name>/event.jsonc` |
 | Shared combat settings | `battle/{unison,defense-system,recoil,projectiles,trails}.jsonc`; `battle/victory/groups.jsonc` |
-| Fields and their supporting files | `fields/<name>/field.jsonc`, with referenced `scene.jsonc`, `actors.jsonc`, `messages.jsonc`, `scenario.sym` and collision GLB |
+| Fields and their supporting files | `fields/<name>/field.jsonc`, with referenced `scene.jsonc`, `actors.jsonc`, `scenario.sym` and collision GLB |
 | Shared field models; previews | `models/field/<name>/model.jsonc`; `models/previews/<name>/model.jsonc` |
 | Shared field configuration | `fields/settings.jsonc` |
 | Skits; portrait artwork | `skits/<name>/skit.jsonc`; `portraits/<character>/<pose>/portrait.jsonc` |
@@ -66,10 +68,11 @@ change that consumer's reference.
 
 ## Mod layers and typed patches
 
-A mod is a regular directory or ZIP containing library-relative files, without a
-`content.jsonc`. Directory mods are convenient while editing. ZIP paths name the
-same root files directly. Symbolic links and nonregular content are rejected;
-use copied files/directories. Hidden editor state is ignored.
+A mod is a regular directory containing library-relative files, without a
+`content.jsonc`. Extract each download into its own directory before enabling it.
+Automatic discovery ignores files, including ZIP archives. An explicit `--mod`
+requires a directory. Use regular files and directories throughout the mod.
+The loader rejects symbolic links and ignores hidden editor state.
 
 Pass explicit mods in order:
 
@@ -78,9 +81,30 @@ resonance --assets /path/to/library --mod /path/to/translation --mod /path/to/ba
 ```
 
 Automatic mods come from `local/mods`, or `--mods-directory PATH`. Their names
-must be `NNNNNN-name` or `NNNNNN-name.zip`: exactly six priority digits, a hyphen
+must have the form `NNNNNN-name` with six priority digits, a hyphen
 and a nonempty name. They sort by full name; explicit `--mod` layers follow in
 command-line order. `--no-default-mods` disables automatic discovery.
+
+### Editing a script with a unified diff
+
+Place a single-file unified diff next to the path it edits. For example,
+[`fields/ossa-trail-0350/scenario.sym.patch`](../mods/ossa-duel/fields/ossa-trail-0350/scenario.sym.patch)
+changes one argument in the first Sheena battle. Include context that identifies
+the specific call. A patch can follow edits that shift the line numbers.
+The filename selects the script. Paths inside the diff header are informational.
+
+Layers apply in order. A later `.sym.patch` edits the current source, and a
+later full `.sym` replaces it, including earlier edits. The loader rejects a
+missing inherited file or a replacement and diff in the same layer. If the
+context no longer matches, preparation reports the failing layer and patch.
+Changing an existing scenario patch takes effect on the next preparation.
+Restart after adding or removing files.
+
+### Editing metadata
+
+Use `item.patch.sym` for a typed patch to `item.jsonc`. Reserve `overlay.sym`
+for a library-wide transformation. These scripts run during metadata composition
+and cannot themselves be targets of a `.sym.patch` diff.
 
 For each layer, Resonance applies full documents/media, then adjacent document
 patches, then its optional root `overlay.sym`. A full document intentionally
@@ -102,23 +126,25 @@ pub fn patch(original: Item) -> Item {
 ```
 
 Patch types and nested constructors are generated from the real Rust/Serde
-metadata definitions. Use `assets::Learning`, `assets::BattleProfile`,
-`assets::Messages` or the other registered document type for that target. Values
+metadata definitions. Use `assets::Learning`, `assets::BattleProfile`
+or the other registered document type for that target. Values
 have copy semantics; changing a copy cannot mutate earlier layers. Collection
 operations return new values and must be assigned.
 
 A root `overlay.sym` uses `patch(original: Library) -> Library`. It can coordinate
 resources and references, including additions or removals through typed maps.
 For example, the shipped Momentum Ring overlay changes its item's icon using a
-base item and inserts a `Shop::Stock` contribution into `library.shops`. Root maps
+base item and inserts its item path and display order into the shop’s `stock` map. Root maps
 such as `items`, `characters`, `actions` and `learning` contain typed values;
 binary media remain ordinary files outside script execution.
 
 Removing a resource also requires updating consumers that still reference it.
 Final cross-resource validation happens after all enabled layers, so independent
-additions can refer to one another. No automatic conflict repair runs. Ordered
-contributions carry `order` and sort by `(order, key)`; timelines, repeated
-weighted choices, ingredients and other meaningful lists retain their sequence.
+additions can refer to one another. Shop stock, vendor recipes and character learning use the full resource path as
+the map key and an integer order as the value. Lower numbers come first. Ties
+sort by the full path. Inserting a path again updates its order. Removing a path
+removes that offer or lesson. Repeated ingredients, weighted choices and
+timelines retain their sequence.
 
 Static files accept JSON comments and trailing commas. Duplicate object keys,
 unknown typed fields, invalid keys and required missing references are errors.
@@ -148,48 +174,41 @@ and script memory offsets remain scalar values where those are the real semantic
 Do not treat a prepared catalogue position as an original number.
 
 Saves store stable resource keys for owned and active content. Reordering files
-cannot redirect a saved item or location. Required missing content fails by key;
-installing a replacement mod does not allocate a substitute. New-game defaults
-apply only at creation. Installing a learning contribution does not grant an arte
+cannot redirect a saved item or location. Preview and load set unavailable
+content aside before calculating stats or preparing scene assets. A later
+save retains those keys for the next load with their definitions installed.
+Missing fields return the party to the world map. Installing a learning
+contribution does not grant an arte
 merely because a loaded party already exceeds its required level.
 
 Saves have their own explicit version. Current-format asset edits do not require
-a content fingerprint or whole-library compatibility scan. Unsupported save
-versions require a new game; changing a version number is not migration. Preview,
-load and resave use the current admitted keys and gameplay validation.
+a content fingerprint or whole-library compatibility scan. The importer
+[upgrades version 10 and 30 saves](cooking.md#saves-after-format-changes).
+Preview, load and resave use the current keys and gameplay validation.
 
 ## Dialogue text and controls
 
-A field's `messages` reference selects one ordered `messages.jsonc` list. Preserve
-positions, including empty strings, because original message requests select list
-indices. Replace the complete list for a full translation, or patch an inherited
-`assets::Messages` value to change selected entries. There is no file per message.
-A required messages path must name a real table; a consumer without dialogue may
-omit its optional reference.
+Fields, skits, battle events and world scenarios store their dialogue in
+[the script's named table](symphonia-script.md#editing-dialogue). Translations
+use the same [unified diffs](#editing-a-script-with-a-unified-diff) as gameplay
+edits. For example, put this change in
+`fields/iselia-0332/scenario.sym.patch` in your mod directory.
 
-A message is a string or an ordered list of strings and controls. `\n` starts a
-line and `\f` starts a page. Ordinary punctuation is literal text. For example:
-
-```json
-["Welcome to Iselia!", [{"actor_name":"colette"}, ", wait!"], ""]
+```diff
+--- a/fields/iselia-0332/scenario.sym
++++ b/fields/iselia-0332/scenario.sym
+@@ -2251 +2251 @@
+-    line_0016 = j"It's locked.\0";
++    line_0016 = j"The door is locked.\0";
 ```
 
-| Control | Meaning |
-| --- | --- |
-| `actor_name` | Current saved character/actor name; original controls retain their native selector form. |
-| `item_name`, `title_name`, `technique_name` | Corresponding localized label; preserve the existing expression/selector contract when editing original messages. |
-| `number` | Literal or calculated integer value. |
-| `color` | `white`, `blue`, `red`, `purple`, `green`, `cyan`, `yellow` or `flashing`. |
-| `delay` | Updates per revealed character; zero is immediate, −1 restores the player's setting. |
-| `voice` | Original voice selector, or `"stop"`; it crosses the explicit voice bindings. |
-| `number_input` | Editable digit count, 1–10. |
+Keep the line name, terminating `\0` and any embedded `message_control(...)`
+expressions. These expressions supply dynamic text, color, timing, voice cues
+and numeric input. The compiler recalculates offsets when the text length
+changes. Edit only the lines you need so other translations and gameplay
+patches can change other parts of the same script. Re-enter the field or
+replay the skit to pick up edits to an existing patch.
 
-Expressions such as `{"number":{"add":[{"state_i32":2064},1]}}` retain the scenario
-interpreter's arithmetic. `state_i8`, `state_i16` and `state_i32` use byte offsets
-in scenario state. Indexed references, comparisons, bitwise operations and
-assignments keep their ordered operands. `evaluate` executes without printing.
-These are retained native message expressions, not the asset patch interface.
-Unsupported original service calls report their named function and arguments.
 For new authored dialogue, use the checked message templates and typed
 substitutions in the [language guide](symphonia-script.md#message-templates).
 
@@ -352,10 +371,10 @@ must cover the model, rig, motions and bindings together.
 
 Battle bodies may provide `attachment_nodes`, mapping gameplay slots to exact
 GLB joint names. `independent_layers` selects components with their own rig and
-clock; ordinary outlines follow the primary part. Equipment documents under
-`meshes/equipment/` declare weapon/shield `kind`, inline parts, trails and UV
-behavior. An item's optional `model` selects that EquipmentModel key; omitting it
-means no visual attachment, without a placeholder model or native-ID allocation.
+clock. Ordinary outlines follow the primary part. Equipment documents under
+`meshes/equipment/` declare inline parts, trails and UV behavior. An item's
+category determines whether its optional `model` attaches as a weapon or shield.
+Omit `model` for equipment without a visual attachment.
 
 A model part's `materials` groups GLB mesh indices. For example,
 `{"meshes":[0,2,3],"color":{"texture":1}}` assigns one recipe to three meshes.
@@ -536,6 +555,11 @@ and `speech/world/` keep named source owners. Unidentified recordings stay
 explicitly numbered. Reused native selectors can target the same named owner;
 independent owners are not merged because their samples match.
 `bindings/sounds.jsonc` and `bindings/voices.jsonc` retain distinct native domains.
+Changing an existing binding redirects calls that use its numeric selector.
+Fields and the world load a replacement on first use, even when the original
+preload list names the previous sound. The battle transition plays its cue
+directly, so the scene prepares that replacement on entry. Calls that name a
+resource by path keep playing that resource.
 
 `audio/mix.jsonc` owns the 128-entry dialogue gain curve, named reverb presets and
 field/battle auxiliary-bus selections. Reverb coloration, mix and damping range
@@ -666,27 +690,38 @@ different native variants; equal display names do not imply equal rules.
 `menu` keeps TP-percent display, category rank, event-only visibility, ordered
 `forget_with`, field-use and elemental-base choices. Cost, level, element and
 Unison eligibility come from gameplay rules. An absent element is non-elemental;
-explicit elemental variants are separate entries. Optional caption failures are
-handled independently from valid rules.
+explicit elemental variants are separate entries. An automatic elemental swap
+costs the base arte's TP. Selecting a learned variant directly costs its own TP.
+Optional caption failures are handled independently from valid rules.
 
-`characters/<name>/learning.jsonc` is a map of stable contribution names to
-`{arte:<full key>,order:<integer>}`. Patch this map to add a learnable arte without
-replacing other contributions. Level/route/parent/grouped prerequisites remain
-rules on the referenced arte. Level-up learning and explicit acquisition retain
-their normal triggers; `initial.techniques` is a new-game choice, not a load hook.
+`characters/<name>/learning.jsonc` maps full arte paths to integer display orders,
+for example `{"battle/artes/ghost-wolf": 260000}`. Level, route, parent and
+grouped prerequisites remain on the referenced arte. Level-up learning and
+explicit acquisition retain their normal triggers. `initial.techniques` applies
+when a new game starts.
 
 An Action has local `motions` and `execution`. Authored `martial` actions have
 `duration`, `recovery`, optional `chain_at`, optional `pose_sequence` and ordered
 `[tick,event]` pairs. Authored `spell` actions have cast/recovery/duration,
 origin, optional chant/release poses, keyed projectiles/effects/sounds and timed
-benefits. Haste demonstrates the spell path; Ghost Wolf demonstrates martial
-traversal, contacts and local motion names.
+benefits. Ghost Wolf demonstrates martial traversal, contacts and local motion
+names.
 
-Timeline ages are gameplay updates. GLB pose frames/rates are animation units;
-ordinary native playback advances 0.5 clip frames per update. Hit-stop, action
+The Haste example uses `{"kind":"haste","percent":20,"updates":1800}`.
+The percentage is a bonus. During an uninterrupted cast, 20 grants one extra
+action tick every five battle updates and 150 grants three extra ticks every
+two updates. Battle items use `duration` for the same lifetime. Reapplying
+Haste replaces the active bonus and restarts its clock.
+
+Timeline ages are gameplay updates. GLB pose frames and rates use animation units.
+Ordinary native playback advances 0.5 clip frames per update. Hit-stop, action
 speed, spell-slot, condition and cosmetic clocks retain their distinct rules.
-Equal-time events retain order. Pose sequences account for authored blend holds;
-absolute event ages do not silently move when the clip changes.
+For authored martial actions, `events`, `duration` and `chain_at` use absolute
+gameplay ticks. Only `pose_sequence` adds earlier blend holds to its pose times.
+An `after_previous` pose follows the previous clip's final sample. Changing that
+clip can move the next pose while a contact scheduled for tick 12 still starts
+at tick 12.
+Events on the same tick run in listed order, followed by any sequence poses.
 
 `traverse_target` captures its endpoint at entry, uses a positive duration and
 clearance, and moves beginning on its scheduled tick. Events at start+duration
@@ -849,10 +884,12 @@ formations/pools do not need consecutive numbers or a global pool registration.
 
 `battle/unison.jsonc` owns character-keyed `members`, Arte-keyed `placements`,
 ordered combinations and host settings. A member selects an Action opener,
-contact interval and optional Sound voice. A placement selects `matches` (another
-Arte key), distance, altitude and duration; matching identity is separate from
-placement. Split/edit one placement without changing its match key when existing
-combination recipes should still recognize it.
+contact interval and optional Sound voice. A placement supplies distance, altitude and
+duration. Its arte key is also its recipe ingredient by default. Set `matches`
+only when the arte counts as a different ingredient. The alias keeps its own
+placement and timing. A member can select a learned offensive arte for Unison
+when it targets an enemy and has a placement. Elemental variants use their
+base arte’s placement. An arte without a placement remains usable in normal combat.
 
 Each combination has a keyed scene, explicit participant count, alternative
 ordered ingredient lists, duration and optional camera pitch/native provenance.
@@ -863,7 +900,14 @@ under `bindings/`; authored additions need no invented native identity.
 Stored scenes keep duration, action tracks, projectiles, camera and spell settings
 in `scene.jsonc`, with their selected effects. Capture dependencies before use;
 changing a descriptor does not implement an unsupported native scene controller.
-Battle event `event.jsonc` selects its actors, readable scenario and optional text.
+The `event.jsonc` file for a battle event selects its actors and readable
+scenario. The game prepares sounds and music named in the compiled script,
+including edits from `.sym.patch` files. It also resolves constant numeric
+selectors and inline voice cues through the active bindings. For example,
+changing a `play_sound` argument in Vidarr’s opening scene to
+`sound_id: "audio/sounds/my-mod/chime"` only requires the script edit and
+the new sound. If the script computes a selector at runtime, list its
+possible resources in the event’s `audio` section.
 
 Each party character's `victory.jsonc` maps costumes and gameplay selectors
 healthy-party/injured-leader/ordinary/rare/flawless to motion paths and named local
@@ -882,11 +926,11 @@ or array order must not redirect native requests.
 ## Fields, settings and atmosphere
 
 Start at `fields/<name>/field.jsonc`. It selects `script`, scene, actors, optional
-messages/collision, audio choices, movie keys and optional battle music. For
+collision, audio choices, movie keys and optional battle music. For
 example, `fields/iselia-0332/field.jsonc` is the original village field. Its adjacent
 files are independently editable supporting documents; follow their full paths.
 
-`fields/settings.jsonc` owns shared sprites, colors, mouth/blink cycles, contact
+`fields/settings.jsonc` owns shared sprites, colors, the flashback mask, mouth/blink cycles, contact
 shadow, toon ramp, fluttering particles, save-point notices and atmosphere defaults.
 A scene explicitly selects it and may override complete settings locally. Omitted
 values inherit where that schema defines inheritance; `{}` can deliberately
@@ -940,7 +984,7 @@ properties to remove the interaction; no parallel door list needs updating.
 
 ## Skit availability and names
 
-Each `skits/<name>/skit.jsonc` owns title, readable script, optional messages,
+Each `skits/<name>/skit.jsonc` owns title, readable script,
 skip permission, notification, order/replay_order and media. No global skit
 catalogue or portrait subdirectory registers it. `bindings/skits.jsonc` only
 preserves original request selectors. Display titles and resource keys are separate.
@@ -1011,9 +1055,17 @@ are neutral/up/down/side. EX gem slots are physical 1–4, with level 5 meaning 
 gem. Defaults are level 1, luck 50 and zero for the optional counters. These apply
 on creation, not to an already saved party.
 
-`game/party.jsonc` owns experience thresholds and fresh-party setup: members,
-formation, leader, chef, initial items/gald/recipes, starting Field/position/heading
-and New Game Plus start. Keep threshold indices and progression constraints.
+`game/party.jsonc` sets the experience thresholds, members, formation, leader,
+chef, starting inventory and gald, recipes, starting field, position, heading
+and New Game Plus start. The game uses those values directly. Save loading
+still applies the party limits. List experience thresholds in ascending order
+by level, starting at index zero.
+The last playable level is the final index or 250, whichever is lower. The
+original curve has a trailing entry at 251. Equal thresholds can grant multiple
+levels at once. Each gained level rolls growth for all seven stats, including HP
+and TP. If the current and next levels have the same threshold before battle
+EXP is awarded, the HP and TP growth skills skip their extra maximum HP and TP
+rolls for that battle.
 Noishe can remain a named nonplayable character without invented battle state.
 
 ## Titles, costumes and awards
@@ -1024,15 +1076,21 @@ When several owned titles unlock the same costume, the first supplies its captio
 Growth is whole HP/TP points and tenths for other stats. Omitted bonuses are zero.
 Awards carry `order` and a level/combo/equipment condition. All equipment
 requirements must match, while each requirement permits its listed items/slots.
-Keep order to preserve notice order; add contributions with typed patches.
-Imported role-specific battle achievements also retain their native controller
-rules; they are not all generic level/combo/equipment metadata conditions.
+Each character receives level notices first, then combo notices. Equipment
+notices follow native achievements except for Zelos, who checks equipment
+between Casanova and Commander-in-Chief. Within each kind, notices sort by
+award `order`, then title key and award key. A title unlocks once even when
+several conditions match. Add awards with typed patches.
 
 A Costume entry owns its character and optional battle/field/world appearance
-keys. A title's costume must belong to that same character. Owning the title
-unlocks the separate costume selector; equipping a title does not change the
-selected costume. Default restores the story-selected appearance. Original title
-and costume selector bindings remain owner-qualified under `bindings/`.
+keys. Omitted field and battle models use the character's `initial.costume`,
+even when a new run starts in another outfit. Omitted world models use the
+character's `world` model.
+
+A title's costume must belong to that same character. Owning the title unlocks
+the separate costume selector. Equipping a title leaves the selected costume
+unchanged. Default restores the story-selected appearance. Original title and
+costume selector bindings remain owner-qualified under `bindings/`.
 
 ## Item rules, captions and equipment eligibility
 
@@ -1049,24 +1107,34 @@ slash/thrust/defense/intelligence/accuracy/evasion/luck retain signed bonuses.
 
 Field and battle usability are independent flags with separate actions. Recovery,
 revival, cures, herbs, transformations and encounter-rate changes use their actual
-supported action types. HP/TP recovery percentages are whole numbers; herb stat
-points support tenths. `transforms_to` is another Item key. The battle effect
+supported action types. Use whole numbers for recovery percentages, herb
+percentages and flat HP or TP gains. Other flat herb bonuses support tenths
+of a point. `transforms_to` is another Item key. The battle effect
 determines its recipients. Set `records_gel_use` for gel history and
 `records_potion_use` for Potion King credit. A committed party use credits
 the recipient, including each ally reached by party recovery. Enemy uses,
 scans and battle-wide effects grant no Potion King credit. Optional
 view/attention select the associated menu or prompt.
 
-The battle inventory groups items by category. Within a category it lists
-original items in their native order, followed by added items in key order.
+Items from any inventory tab can appear in battle when they have both
+`battle_usable` and an explicit `battle_use` action. The battle inventory
+groups items by category. Within a category it lists original items in their
+native order, followed by added items in key order.
 The same order breaks ties between equipment upgrades of equal strength.
 
 Equipment properties own their behavior: attack element, resistances/immunities,
 regeneration, TP changes, combo effects and supported conditional properties.
 Description keys select independent `equipment-descriptions/` entries. Their text
 and suppresses references control Status captions, not the gameplay effect.
-Lists retain deliberate order/repeats. The Momentum Ring and Echo Charm examples
-show property behavior, stacking/lifetime and descriptions with real acquisition.
+Lists retain deliberate order/repeats.
+
+Momentum Ring's `combo_damage` adds `per_hit` percent for each prior hit in the
+target's current combo, up to `limit` percent. Each hit uses the largest bonus
+among equipped items. Unison attacks receive no combo bonus.
+
+Echo Charm's `free_arte_chance` uses the highest equipped percentage. Each time
+the wearer spends TP on an arte, a successful roll makes their next arte in
+that battle free. A free arte consumes the benefit without another roll.
 
 `price` is the base sale value. Shop purchase/sale multipliers and per-unit rounding
 remain gameplay rules. An added item needs no consecutive native ID. Add actual
@@ -1092,15 +1160,19 @@ state; saves retain their mastery, chef and fullness while using current recipes
 
 ## Shops, crafting, EX skills and foraging
 
-Each `shops/<name>/shop.jsonc` owns name, stable stock contributions `{item,order}`
-and visited-shop references. Distinct shops keep independent stock even when
-initially identical. Adding stock uses an entry/overlay patch; adding a shop needs
-an actual field/script/location consumer, not an allocated shop slot.
+Each `shops/<name>/shop.jsonc` owns its name, stock and visited-shop references.
+The `stock` map pairs each full item path with its display order. To add or
+reorder an offer in a patch, assign the returned map to the shop.
 
-Crafting Recipe entries own result Item and positive ingredient counts. Vendor
-entries own name and stable ordered offers pointing to CraftingRecipe keys.
-`game/menu/crafting.jsonc` supplies shared labels. Recipes can exist without being
-offered by a vendor; stock/offer acquisition is an independent contribution.
+```rust
+shop.stock = std::map::insert(shop.stock, "items/unison-force", 5000);
+```
+
+Distinct shops keep independent stock. A new shop needs a field, script or
+location that uses it. Crafting recipes define the resulting item and positive
+ingredient counts. Each vendor's `recipes` map pairs full crafting recipe paths
+with display orders. A vendor can offer several recipes for the same result.
+`game/menu/crafting.jsonc` supplies shared labels.
 
 `ex-skills/<name>/skill.jsonc` owns text, tendency, activation and supported rules.
 Technical/strike tendency is explicit; omitted tendency is compound. Activation
@@ -1127,14 +1199,16 @@ colors override the theme. Changing window style resets its colors and selects
 window-fill. Existing saved/config preferences are not replaced when a mod is
 installed or when Customize opens; Reset deliberately uses the edited defaults.
 
-Controls map named physical buttons to actions, each action once. Prompt artwork
-resolves current bindings/device. Resolution uses physical pixels (1–8192 per
+The `controls` defaults assign each of the seven disc button names to a unique
+action. Reset converts them to physical keyboard and controller bindings.
+The player stores one complete keymap in `config.toml`. Prompt artwork
+uses the current bindings and device. Resolution uses physical pixels (1–8192 per
 axis); display mode is windowed/borderless/fullscreen. Resolution and AA choices
 use Confirm-driven dropdowns; navigating highlights rather than applies. Display
 mode uses left/right. Display previews require Keep, otherwise Revert/Cancel or
 15 wall-clock seconds restores the previous state. Only confirmed settings save.
 
-Backend choices are automatic/dx12/vulkan/metal/opengl, restricted to compatible
+Backend choices are automatic/dx12/vulkan/metal, restricted to compatible
 available adapters; backend changes take effect after restart. An environment
 override remains visible. Anti-aliasing selects supported off/SMAA/MSAA/S2x modes
 with the engine's fallback behavior. These are rendering preferences, not content
@@ -1186,8 +1260,51 @@ is sea level. Active/disabled/blocked interaction is independent of marker visib
 A marker is field_point, unmodeled or a Model key. Shops and story-dependent
 shop_variants reference Shop keys; the last matching threshold wins. Its `global`
 is a **word index** in saved script_globals, unlike dialogue state_i8/i16/i32 byte
-offsets. Keep explicit native event selectors when editing retained original
-behavior; they are not a new Location-ID registry.
+offsets. Keep explicit native event selectors when editing original behavior.
+
+An active location with a `reward_item` key offers one pickup. An optional
+`required_character` key limits it to parties with that character in formation.
+A full inventory leaves the pickup available. A successful pickup records the
+location key and disables it on refresh. The world script can override these
+defaults in `world::rules::refresh`.
+
+To run a task on contact, set `"event": {"kind":"task","function":"camp::enter"}`
+and put the handler in `scripts/camp.sym`. Set `"automatic": true` to skip the
+entry prompt. The task receives the location key and the approach direction.
+
+```sym
+script field;
+use game::world;
+use game::audio;
+asset CampTheme: audio::Music = "audio/music/camp";
+
+pub task enter(location: world::Location, direction: i32) {
+    audio::music(CampTheme);
+}
+```
+
+World entry prepares the task modules alongside the original scenario and
+loads their declared audio. For travel music, `scripts/world/rules.sym` can
+keep returning `MusicId` or return `audio::Music` keys. For example, add
+`use game::audio;` and `use game::native;` to the existing imports, declare
+the track and replace the `music` function. Use `native::world::music` to keep
+an original track for a particular mount or region.
+
+```sym
+asset ShipTheme: audio::Music = "audio/music/ship-theme";
+pub fn music(mount: MountId, bank: MusicBankId) -> audio::Music {
+    if mount == MountId::Ship {
+        return ShipTheme;
+    }
+    if mount == MountId::Rheairds {
+        return native::world::music(i32(MusicId::AviatorsRheaBird));
+    }
+    if bank == MusicBankId::TetheAlla {
+        return native::world::music(i32(MusicId::WalkingOnTetheAlla));
+    }
+    return native::world::music(i32(MusicId::TheLandOfSylvarant));
+}
+```
 
 A location's `entry_overrides` is an ordered list; the first rule with an omitted
 or matching `direction` applies. Directions must be unique; omit direction only
@@ -1224,8 +1341,10 @@ clock is separate. Copy shared artwork only when making an independent use.
 Installed original scenarios are readable `scenario.sym` with `script scenario;`.
 The selected source is authoritative and compiled during preparation from the
 same captured modules/standard definitions as the rest of the scene. There is no
-runtime source/binary fallback. Edit that source at the same mod-relative path;
-ordinary playback neither compiles nor reads loose files.
+runtime source/binary fallback. Replace the source or supply a
+[unified diff](#editing-a-script-with-a-unified-diff). See
+[resource arguments](symphonia-script.md#resource-arguments-in-scenarios) for
+using named resources in these scripts.
 
 The existing tools can inspect/export original binary data outside the library:
 
@@ -1251,9 +1370,11 @@ Model/world hosts retain their own APIs and execution restrictions.
 
 ## Checking an edit
 
-Quit and restart with the intended base/mod order, then exercise the changed
-consumer. Preparations retain their selected bytes/stream handles and optional
-absence. A successful parse is not proof of valid image composition, rig binding,
+For existing gameplay scripts in the selected base or mod directory, save
+the source and re-enter the owning scene. The next preparation recompiles
+the program and its imports. Active scenes retain their selected bytes and
+stream handles. Restart to change the mod order, add paths
+or apply metadata edits, including asset patches and overlays. A successful parse is not proof of valid image composition, rig binding,
 clock alignment or executable native behavior. Normal diagnostics can omit
 supported optional artwork/text failures; strict diagnostics exposes them as errors.
 Required gameplay and final-reference errors remain direct failures.
