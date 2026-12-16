@@ -250,6 +250,7 @@ pub(super) fn body(
                 scale: shadow.scale,
                 color: shadow.color,
             }),
+        weapon_fallbacks: Default::default(),
         weapons: vec![],
         skeleton: rig.skeleton.clone(),
         body_spheres: marker_spheres(&rig.skeleton, actor.body.scale, &[b"mo"])?,

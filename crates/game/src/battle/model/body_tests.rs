@@ -180,6 +180,7 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
             ],
             drops: [const { None }; 2],
             drop_chances: [0; 2],
+            bonus_drops: Default::default(),
             grade: 0,
             steal: None,
             steal_chance: 0,

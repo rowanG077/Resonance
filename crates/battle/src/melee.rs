@@ -3,7 +3,7 @@ use crate::{ActorId, HitRule};
 use anyhow::{Result, ensure};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct MeleeAnchor {
     /// A grouped swing omits this group while its matching weapon is in flight.
     pub group: Option<u8>,

@@ -299,6 +299,10 @@ fn validate_model<'a>(
     binding: ModelBinding,
     slot: u8,
 ) -> Result<()> {
+    // Static artwork can be supplied by the current equipment at spawn time.
+    if binding.slot == slot && binding.animation.is_none() {
+        return Ok(());
+    }
     models(slot).with_context(|| format!("unprepared effect model {slot}"))?;
     if let Some(clip) = binding.animation {
         let source = models(binding.slot).context("unprepared declaration model")?;
@@ -494,6 +498,16 @@ impl Active {
                 if let Some(recorded) = &recorded {
                     self.samples[first_draw..].copy_from_slice(&recorded.samples);
                 }
+                // Preserve timeline indices and random draws for invisible equipment.
+                if let Some(binding) = definition.model
+                    && birth.model.is_none()
+                    && !effects.banks[&self.appearance.resource]
+                        .models
+                        .contains_key(&binding.slot)
+                {
+                    self.spawned.push(None);
+                    return Ok(());
+                }
                 let handle = effects.spawn_particle(
                     self.appearance.resource,
                     definition.clone(),
@@ -504,10 +518,10 @@ impl Active {
                 )?;
                 self.spawned.push(Some(handle));
                 #[cfg(feature = "test-support")]
-                if let Some(recorded) = recorded {
-                    if let Some(ordinal) = recorded.model_ordinal {
-                        effects.recorded_births.identities.insert(handle, ordinal);
-                    }
+                if let Some(recorded) = recorded
+                    && let Some(ordinal) = recorded.model_ordinal
+                {
+                    effects.recorded_births.identities.insert(handle, ordinal);
                 }
                 let result = (|| {
                     let particle = effects.particles.get_mut(&handle).unwrap();

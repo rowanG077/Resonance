@@ -510,6 +510,7 @@ impl Models {
         model
             .weapons
             .sort_by_key(|weapon| (weapon.slot().is_none(), weapon.slot()));
+        model.rebind_contacts();
         saved.overridden.extend(slots);
         Ok(())
     }

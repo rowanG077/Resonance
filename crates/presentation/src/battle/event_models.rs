@@ -180,6 +180,7 @@ impl State {
                     active_expression: [0; 4],
                     forced_eye_frame: None,
                     blinks: vec![],
+                    weapon_fallbacks: Default::default(),
                     weapons: vec![],
                     shadow: None,
                     suppress_root_translation: [false; 3],

@@ -13,6 +13,7 @@ mod lethal_rescue_tests;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone)]
 pub(crate) struct Contact {
     pub source: ContactSource,
     pub owner: ActorId,
@@ -170,6 +171,31 @@ impl Contacts {
         cues: &mut Vec<Cue>,
         placements: &[Option<resonance_content::animation::Matrix>],
     ) -> Result<()> {
+        // Equipment requests take effect after submission. Expand only fresh
+        // markers, leaving already sampled hit-stop positions unchanged.
+        if let Some(models) = &battle.models {
+            for index in (0..self.0.len()).rev() {
+                let contact = &mut self.0[index];
+                if let Origin::Bone(anchor) = contact.origin
+                    && let Some(markers) = models.replacement_markers(contact.owner, anchor)
+                {
+                    let Some((&first, rest)) = markers.split_first() else {
+                        self.0.remove(index);
+                        continue;
+                    };
+                    contact.origin = Origin::Bone(first);
+                    for &marker in rest.iter().rev() {
+                        self.0.insert(
+                            index + 1,
+                            Contact {
+                                origin: Origin::Bone(marker),
+                                ..self.0[index].clone()
+                            },
+                        );
+                    }
+                }
+            }
+        }
         // A hand's grouped swing is admitted before this update's catch. Store
         // only eligible origins when the action holds this pose for a hit.
         if !battle.weapon_flights.is_empty() {
