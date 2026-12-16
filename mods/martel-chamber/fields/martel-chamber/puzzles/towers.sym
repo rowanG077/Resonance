@@ -1,15 +1,14 @@
-// 0840 holds one owner per band, widest first. The five colors come
+// 0840 holds one owner per band, widest first. The four colors come
 // from the field effect palette. Only the puzzle in progress emits light.
 pub task towers() {
     if (memory::i32[0x0820] == 0) {
-        for (memory::i32[0x0808] = 0; memory::i32[0x0808] < 5; memory::i32[0x0808]++) {
+        for (memory::i32[0x0808] = 0; memory::i32[0x0808] < 4; memory::i32[0x0808]++) {
             memory::i32[0x0840][memory::i32[0x0808]] = 0;
         }
         memory::i32[0x0900][0] = 11;
         memory::i32[0x0900][1] = 9;
         memory::i32[0x0900][2] = 5;
-        memory::i32[0x0900][3] = 4;
-        memory::i32[0x0900][4] = 63;
+        memory::i32[0x0900][3] = 63;
         memory::i32[0x0918] = 0;
         memory::i32[0x091C] = 0;
         result = native::spawn_event(630);
@@ -30,11 +29,12 @@ pub task currents() {
         if (native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionY) > 3020) {
             memory::i32[0x0920] = (memory::i32[0x0920] + 5) % 360;
             memory::i32[0x094C] = (memory::i32[0x094C] + 4) % 360;
-            for (memory::i32[0x0924] = 0; memory::i32[0x0924] < 5; memory::i32[0x0924]++) {
+            for (memory::i32[0x0924] = 0; memory::i32[0x0924] < 4; memory::i32[0x0924]++) {
                 memory::i32[0x0928] = memory::i32[0x0840][memory::i32[0x0924]] * 576 - 576;
                 memory::i32[0x092C] = 4720;
-                memory::i32[0x0930] = 573 + memory::i32[0x0924] * 103;
-                memory::i32[0x0934] = 178 - memory::i32[0x0924] * 27;
+                // Match the four collars on each pillar in tools/martel_chamber.py.
+                memory::i32[0x0930] = 573 + memory::i32[0x0924] * 137;
+                memory::i32[0x0934] = 178 - memory::i32[0x0924] * 36;
                 memory::i32[0x0938] = memory::i32[0x0920] + memory::i32[0x0924] * 41;
                 if (memory::i32[0x0924] == memory::i32[0x0804]) {
                     memory::i32[0x0928] += (native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionX) - memory::i32[0x0928]) * memory::i32[0x0918] / 18;
@@ -89,7 +89,7 @@ pub task operate() {
     native::disable_mapped_input();
     memory::i32[0x0810] = 0;
     memory::i32[0x0814] = -1;
-    for (memory::i32[0x0808] = 0; memory::i32[0x0808] < 5; memory::i32[0x0808]++) {
+    for (memory::i32[0x0808] = 0; memory::i32[0x0808] < 4; memory::i32[0x0808]++) {
         if (memory::i32[0x0840][memory::i32[0x0808]] == memory::i32[0x0800]) {
             memory::i32[0x0814] = memory::i32[0x0808];
             memory::i32[0x0810]++;
@@ -114,7 +114,7 @@ pub task operate() {
                 native::yield_command(scenario::WaitCondition::Ticks, 1);
             }
             memory::i32[0x0804] = -1;
-            if (memory::i32[0x0800] == 2 && memory::i32[0x0810] == 5) {
+            if (memory::i32[0x0800] == 2 && memory::i32[0x0810] == 4) {
                 call condense;
             };
         };
