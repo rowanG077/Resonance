@@ -11,6 +11,58 @@ pub struct State {
 }
 
 impl Member {
+    pub(super) fn inherit(
+        &mut self,
+        previous: &Member,
+        selected: &BTreeSet<Benefit>,
+        data: &SessionData,
+    ) {
+        let has = |benefit| selected.contains(&benefit);
+        self.name = previous.name.clone();
+        if has(Benefit::ExSkills) {
+            self.ex_skills = previous.ex_skills.clone();
+            self.ex_gems = previous.ex_gems;
+            self.compound_ex_skills = previous.compound_ex_skills.clone();
+        }
+        if has(Benefit::Affection) {
+            self.affinity = previous.affinity;
+        }
+        if has(Benefit::CookingAbility) {
+            self.cooking = previous.cooking.clone();
+        }
+        if has(Benefit::Titles) {
+            self.title = previous.title.clone();
+            self.titles = previous.titles.clone();
+            // Carry the independently selected outfit only when a carried
+            // title unlocks it. Story variants restart with the new run.
+            if data
+                .rules
+                .as_ref()
+                .is_some_and(|rules| previous.costume_title(&rules.titles).is_some())
+            {
+                self.costume = previous.costume.clone();
+            }
+        }
+        if has(Benefit::Tech) {
+            self.techniques = previous.techniques.clone();
+            for shortcut in &mut self.shortcuts {
+                if shortcut
+                    .as_ref()
+                    .is_some_and(|key| !self.techniques.contains(key))
+                {
+                    *shortcut = None;
+                }
+            }
+            self.unison_arte = self
+                .unison_arte
+                .take()
+                .filter(|key| self.techniques.contains(key));
+        }
+        if has(Benefit::TechUsage) {
+            self.technique_uses = previous.technique_uses.clone();
+        }
+    }
+
     pub(super) fn apply_starting_hp(&mut self, benefits: &BTreeSet<Benefit>) {
         if benefits.contains(&Benefit::MinimumHp) {
             self.base_stats[0] = 160;
@@ -62,6 +114,7 @@ impl Party {
             next.acquire_member(data, &previous.character)
                 .map_err(anyhow::Error::msg)?;
         }
+        next.inactive = self.inactive.carry_over(selected).into();
         next.game_clears = self.game_clears;
         next.grade_hundredths = self.grade_hundredths;
         next.new_game_plus.benefits = selected.clone();
@@ -111,49 +164,7 @@ impl Party {
             let Some(previous) = self.member(&member.character) else {
                 continue;
             };
-            member.name = previous.name.clone();
-            if has(Benefit::ExSkills) {
-                member.ex_skills = previous.ex_skills.clone();
-                member.ex_gems = previous.ex_gems;
-                member.compound_ex_skills = previous.compound_ex_skills.clone();
-            }
-            if has(Benefit::Affection) {
-                member.affinity = previous.affinity;
-            }
-            if has(Benefit::CookingAbility) {
-                member.cooking = previous.cooking.clone();
-            }
-            if has(Benefit::Titles) {
-                member.title = previous.title.clone();
-                member.titles = previous.titles.clone();
-                // Carry the independently selected outfit only when a carried
-                // title unlocks it. Story variants restart with the new run.
-                if data
-                    .rules
-                    .as_ref()
-                    .is_some_and(|rules| previous.costume_title(&rules.titles).is_some())
-                {
-                    member.costume = previous.costume.clone();
-                }
-            }
-            if has(Benefit::Tech) {
-                member.techniques = previous.techniques.clone();
-                for shortcut in &mut member.shortcuts {
-                    if shortcut
-                        .as_ref()
-                        .is_some_and(|key| !member.techniques.contains(key))
-                    {
-                        *shortcut = None;
-                    }
-                }
-                member.unison_arte = member
-                    .unison_arte
-                    .take()
-                    .filter(|key| member.techniques.contains(key));
-            }
-            if has(Benefit::TechUsage) {
-                member.technique_uses = previous.technique_uses.clone();
-            }
+            member.inherit(previous, selected, data);
             [member.hp, member.tp] = member.maximum_vitals();
         }
         next.validate(data)?;
