@@ -1016,7 +1016,7 @@ impl<'a> Parser<'a> {
             // A native statement leaves its VM result on the operand stack. An
             // ordinary expression statement ends the calculator expression.
             let native = self.input.token().is("native");
-            self.expression(0)?;
+            self.parse_expression(0, true)?;
             if !native {
                 self.emit("calc", 0)?;
             }
@@ -1024,6 +1024,13 @@ impl<'a> Parser<'a> {
         self.input.expect(";")
     }
     fn expression(&mut self, minimum: u8) -> Result<Option<i32>, Diagnostic> {
+        self.parse_expression(minimum, false)
+    }
+    fn parse_expression(
+        &mut self,
+        minimum: u8,
+        statement: bool,
+    ) -> Result<Option<i32>, Diagnostic> {
         // Track a proven constant alongside the bytes for encoded(name, expression).
         let mut value = if self.input.take("(") {
             let inner = self.expression(0)?;
@@ -1112,6 +1119,7 @@ impl<'a> Parser<'a> {
             None
         } else if self.input.take("native") {
             self.input.expect("::")?;
+            let at = self.input.at();
             let name = self.input.name()?;
             let native = self
                 .registry
@@ -1155,6 +1163,9 @@ impl<'a> Parser<'a> {
                     "'{name}' expects {} arguments, received {count}",
                     native.arguments.len()
                 )));
+            }
+            if native.returns_value == Some(false) && !(statement && self.input.token().is(";")) {
+                return Err(at.error(format!("native::{name} does not return a value")));
             }
             self.emit("proc", native.opcode)?;
             None

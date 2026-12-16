@@ -765,6 +765,22 @@ fn ring_station_source_names_only_the_model_and_keeps_the_skipped_expression() {
 }
 
 #[test]
+fn void_natives_are_only_valid_as_statements() {
+    compile_body("native::enable_mapped_input();");
+    for body in [
+        "result = native::enable_mapped_input();",
+        "native::enable_mapped_input() + 1;",
+        "native::despawn_actor(native::enable_mapped_input());",
+    ] {
+        let error = scenario::compile("void-call", &source(body), definitions()).unwrap_err();
+        assert!(
+            error.to_string().contains("does not return a value"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn sound_argument_aliases_do_not_reorder_or_escape_their_native_signature() {
     for body in [
         "native::play_sound_simple(sound_id: 30, volume: 0);",
