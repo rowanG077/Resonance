@@ -181,7 +181,8 @@ impl Common {
         owner: &resonance_content::characters::Key,
         costume: &resonance_content::costumes::Key,
     ) -> Option<Arc<Body>> {
-        let key = (owner.clone(), costume.clone());
+        let appearance = costume.battle_costume(self.files.library()?).ok()?;
+        let key = (owner.clone(), appearance.clone());
         self.bodies
             .get(&key)
             .cloned()
@@ -547,7 +548,8 @@ impl BodyInputs {
         diagnostics: &Diagnostics,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
-        let variant = snapshot.capture_resource(costume)?;
+        let appearance = costume.battle_costume(snapshot.library())?.clone();
+        let variant = snapshot.capture_resource(&appearance)?;
         ensure!(
             &variant.character == character,
             "battle costume belongs to another character"
@@ -868,6 +870,10 @@ mod tests {
         let data = resonance_content::session::SessionData::load(&common.files)?;
         let menus = data.rules.as_ref().context("menu rules missing")?;
         let mut party = resonance_events::party::Party::new(&data, Default::default())?;
+        // Exercise all nine preloaded base bodies before Lloyd's alternate.
+        for member in &mut party.members {
+            member.costume = data.characters[&member.character].costume.clone();
+        }
         let owner = |id| library.native_key::<resonance_content::characters::Entry>(id);
         let lloyd = owner(1)?;
         let lloyd_index = party.member_index(&lloyd).map_err(anyhow::Error::msg)?;
@@ -896,7 +902,6 @@ mod tests {
             let setup = resonance_events::battle::Setup {
                 encounter: resonance_events::battle::Encounter::Formation(formation_key.clone()),
                 arena: arena.clone(),
-                native_arena: Some(13),
                 route: [0; 5],
                 music: None,
                 defeat: resonance_events::battle::DefeatPolicy::GameOver,
@@ -1011,7 +1016,6 @@ mod tests {
         let setup = resonance_events::battle::Setup {
             encounter: resonance_events::battle::Encounter::Formation(formation_key.clone()),
             arena: arena.clone(),
-            native_arena: Some(13),
             route: [0; 5],
             music: None,
             defeat: resonance_events::battle::DefeatPolicy::ResumeEvent,

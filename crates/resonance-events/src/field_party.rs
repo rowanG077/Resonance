@@ -13,7 +13,7 @@ impl GameWorld {
             .get(&self.controlled_actor)
             .is_some_and(|actor| {
                 actor.party_member
-                    && !actor.costume_override
+                    && actor.costume_override.is_none()
                     && actor.character.as_ref() == Some(owner)
             })
         {

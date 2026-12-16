@@ -98,7 +98,9 @@ fn selected<'a>(
             .characters
             .get(key)
             .with_context(|| format!("character {key} is unavailable"))?;
-        if defaults.costume != member.costume {
+        if defaults.costume != member.costume
+            && data.catalogue()?.get(&member.costume)?.battle.is_some()
+        {
             selected.insert(Key::Costume(key.clone(), member.costume.clone()));
         }
         for item in [

@@ -87,11 +87,10 @@ impl SharedBankBindings {
         motions: &AnimationMappings,
         models: &crate::resources::Catalogue<Model>,
         actors: &mut [ActorAssets],
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let Some(tracks) = self.tracks.get(&motions.resource(resource)?) else {
-            return Ok(false);
+            return Ok(());
         };
-        let mut applied = false;
         for actor in actors {
             let model = models.key(usize::try_from(actor.resource)?)?;
             for (part_index, target) in actor.parts.iter_mut().enumerate() {
@@ -166,9 +165,8 @@ impl SharedBankBindings {
                 } else {
                     target.clips.push(clip);
                 }
-                applied = true;
             }
         }
-        Ok(applied)
+        Ok(())
     }
 }

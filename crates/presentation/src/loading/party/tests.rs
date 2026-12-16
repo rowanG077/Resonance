@@ -2,8 +2,7 @@ use super::*;
 use resonance_content::session::SessionData;
 use serde_json::json;
 
-#[path = "../../../../game/tests/common/menu_fixture.rs"]
-mod menu_fixture;
+use crate::menu_fixture;
 use menu_fixture::{character, item};
 fn costume(owner: u8, variant: u8) -> resonance_content::costumes::Key {
     resonance_content::costumes::Key::new(format!("costumes/test-{owner}-alternate-{variant}"))
@@ -11,13 +10,23 @@ fn costume(owner: u8, variant: u8) -> resonance_content::costumes::Key {
 }
 fn party() -> Result<(Party, SessionData)> {
     let (_root, library) = menu_fixture::library_with(|root| {
-        for (owner, variant) in [(1, 1), (1, 2), (2, 2)] {
-            menu_fixture::write(
-                root,
-                &costume(owner, variant).entry_path(),
-                &json!({"character":character(owner)}),
-            )?;
+        menu_fixture::write(
+            root,
+            "battle/party/fixture/party.jsonc",
+            &json!({"parts":[{"mesh":"body.glb"}],"victory":{"file":"victory.jsonc","costume":"test"}}),
+        )?;
+        for (owner, variant) in [(1, 1), (1, 2), (2, 2), (7, 3)] {
+            let mut outfit = json!({"character":character(owner)});
+            if owner != 2 {
+                outfit["battle"] = "battle/party/fixture".into();
+            }
+            menu_fixture::write(root, &costume(owner, variant).entry_path(), &outfit)?;
         }
+        let path = character(7).entry_path();
+        let mut presea: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
+        presea["title_carry_reset_costume"] = json!(costume(7, 3));
+        menu_fixture::write(root, &path, &presea)?;
         for (id, category) in [
             (2, "shield"),
             (3, "armor"),
@@ -42,7 +51,7 @@ fn only_equipped_visual_items_and_selected_costumes_are_retained() -> Result<()>
     party.members[0].costume = costume(1, 1);
     party.members[0].equipment[0] = Some(item(1));
     party.members[0].equipment[5] = Some(item(3)); // Body armour is not a carried shield.
-    party.members[1].costume = costume(2, 2);
+    party.members[1].costume = costume(2, 2); // No battle override to load.
     party.members[1].equipment[0] = Some(item(4));
     party.members[5].equipment[5] = Some(item(2));
     party.items.insert(item(5), 1); // Owning an item does not warm it.
@@ -54,7 +63,7 @@ fn only_equipped_visual_items_and_selected_costumes_are_retained() -> Result<()>
         )?,
         [
             Key::Costume(character(1), costume(1, 1)),
-            Key::Costume(character(2), costume(2, 2)),
+            Key::Costume(character(7), costume(7, 3)),
             Key::Equipment(item(1)),
             Key::Equipment(item(2)),
             Key::Equipment(item(4)),

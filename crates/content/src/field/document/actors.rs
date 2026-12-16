@@ -329,7 +329,6 @@ impl Actors {
                 resource,
                 character: model.character,
                 native_resource: model.native_resource,
-                service_motions: model.service_motions,
                 parts: model.parts,
                 collision: match &model.collision {
                     Some(path) => collision_mesh::decode_model(&read(path)?)
@@ -374,7 +373,7 @@ impl Actors {
         Ok((actors, bindings))
     }
 
-    fn bind_animations(
+    pub(super) fn bind_animations(
         animations: BTreeSet<String>,
         local_animations: BTreeMap<u32, Vec<AnimationBinding>>,
         actors: &mut [ActorAssets],
@@ -436,11 +435,7 @@ impl Actors {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let fallback = definitions.fallback(resource, &motions, models, actors)?;
-                ensure!(
-                    fallback || !bindings.is_empty(),
-                    "animation bank {resource} has no bindings for the loaded actors"
-                );
+                definitions.fallback(resource, motions, models, actors)?;
                 banks.insert(resource, bindings);
             }
         }
@@ -448,10 +443,6 @@ impl Actors {
             let mut targets = BTreeSet::new();
             for binding in bank {
                 validate_path(&binding.motion)?;
-                ensure!(
-                    !binding.actors.is_empty() && !binding.parts.is_empty(),
-                    "animation bank {resource} has an empty target list"
-                );
                 for name in &binding.actors {
                     let actor = u32::try_from(models.resolve(name)?)?;
                     for part in &binding.parts {

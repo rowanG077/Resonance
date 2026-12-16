@@ -7,7 +7,7 @@ impl ResourceLibrary {
         let model_owner = self
             .actor_model(actor)
             .and_then(|model| model.character.as_ref());
-        let owner = if actor.costume_override {
+        let owner = if actor.costume_override.is_some() {
             model_owner
         } else {
             model_owner.or(actor.character.as_ref())
@@ -58,7 +58,7 @@ impl EventRuntime {
     pub(crate) fn angel_progress(&self) -> i32 {
         self.memory()
             .read(appearance::ANGEL_PROGRESS, symphonia_script::Width::S32)
-            .expect("angel progress is a valid global")
+            .unwrap_or_default()
     }
 
     pub fn eye_frame(&self, actor: &Actor) -> Result<u8> {
@@ -91,19 +91,20 @@ impl GameWorld {
             "costume changed while its preparation was pending"
         );
         party.members[index].costume = selected;
-        for actor in self
-            .actors
-            .values_mut()
-            .filter(|actor| actor.party_member && actor.character.as_ref() == Some(owner))
-        {
-            actor.costume_override = false;
+        for actor in self.actors.values_mut() {
+            if actor.party_member
+                && actor.character.as_ref() == Some(owner)
+                && actor.costume_override == Some(crate::world::CostumeOverride::Temporary)
+            {
+                actor.costume_override = None;
+            }
         }
         self.update_costumes(resources)
     }
     pub(crate) fn update_costumes(&mut self, resources: &ResourceLibrary) -> Result<()> {
         for (&id, actor) in &mut self.actors {
             if actor.party_member
-                && !actor.costume_override
+                && actor.costume_override.is_none()
                 && let Some(member) = actor
                     .character
                     .as_ref()
