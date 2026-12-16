@@ -86,7 +86,6 @@ impl Compiler<'_> {
                     .map(|(name, ty)| {
                         let Ty::Managed(ty) = ty else { unreachable!() };
                         Field {
-                            aliases: vec![],
                             name,
                             ty,
                             optional: false,
@@ -311,19 +310,18 @@ impl Body<'_, '_> {
             if let Some(Ty::Managed(id)) =
                 self.compiler
                     .qualified_type(self.source_module, &candidate, at)?
+                && let Shape::Variant { owner, index } = self.compiler.metadata_get(id)
             {
-                if let Shape::Variant { owner, index } = self.compiler.metadata_get(id) {
-                    let payload = self
-                        .compiler
-                        .metadata_graph()
-                        .variant(owner, index)
-                        .unwrap()
-                        .ty;
-                    if matches!(self.compiler.metadata_get(payload), Shape::Unit) {
-                        self.metadata_literal(serde_json::Value::Null, payload, at)?;
-                        self.metadata_emit(M::Construct(id), at);
-                        return Ok(Ty::Managed(id));
-                    }
+                let payload = self
+                    .compiler
+                    .metadata_graph()
+                    .variant(owner, index)
+                    .unwrap()
+                    .ty;
+                if matches!(self.compiler.metadata_get(payload), Shape::Unit) {
+                    self.metadata_literal(serde_json::Value::Null, payload, at)?;
+                    self.metadata_emit(M::Construct(id), at);
+                    return Ok(Ty::Managed(id));
                 }
             }
             if let Some((owner, binding)) = self.compiler.binding(&candidate) {
@@ -385,10 +383,10 @@ impl Body<'_, '_> {
         at: &Location,
     ) -> Result<(TypeId, TypeId), Diagnostic> {
         let graph = self.compiler.metadata_graph();
-        if let E::Text(name) = &index.kind {
-            if let Some(field) = graph.field(id, name) {
-                return Ok((self.compiler.metadata_named("string"), field.ty));
-            }
+        if let E::Text(name) = &index.kind
+            && let Some(field) = graph.field(id, name)
+        {
+            return Ok((self.compiler.metadata_named("string"), field.ty));
         }
         if let Some((key, value)) = graph.map_type(id) {
             return Ok((key, value));

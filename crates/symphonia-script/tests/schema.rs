@@ -13,7 +13,6 @@ fn rate() -> f64 {
 #[derive(Debug, PartialEq, Serialize, Deserialize, AssetSchema)]
 #[serde(rename_all = "snake_case")]
 enum Event {
-    #[serde(alias = "standing")]
     Pose {
         #[serde(default = "rate")]
         rate: f64,
@@ -37,16 +36,12 @@ mod recording {
 #[derive(Debug, PartialEq, Serialize, Deserialize, AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Choice {
-    #[serde(alias = "constant")]
-    Fixed {
-        #[serde(alias = "amount")]
-        value: u16,
-    },
+    Fixed { value: u16 },
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize, AssetSchema)]
 struct Entry {
-    #[serde(default, alias = "time")]
+    #[serde(default)]
     at: u16,
     #[serde(flatten)]
     event: Event,
@@ -101,22 +96,22 @@ enum MixedReferences {
     Tagged(Link),
     Pair(Link, u8),
     #[serde(untagged)]
-    Raw(BTreeMap<String, Link>),
-    #[serde(untagged)]
-    Flagged(BTreeMap<String, (Link, bool)>),
-    #[serde(untagged)]
-    Named(BTreeMap<String, (String, Link)>),
-    #[serde(untagged)]
     Current {
         target: Link,
         ready: bool,
     },
     #[serde(untagged)]
-    Legacy {
-        #[serde(alias = "old")]
+    ImplicitReady {
         target: String,
+        #[serde(default)]
         ready: bool,
     },
+    #[serde(untagged)]
+    Raw(BTreeMap<String, Link>),
+    #[serde(untagged)]
+    Flagged(BTreeMap<String, (Link, bool)>),
+    #[serde(untagged)]
+    Named(BTreeMap<String, (String, Link)>),
 }
 
 #[test]
@@ -213,8 +208,8 @@ fn rust_wire_graph_keeps_recursive_constructors_defaults_and_exact_map_values() 
         json!({"rate":3.0})
     );
     for input in [
-        json!({"standing": {}}),
-        json!({"nested": {"kind":"constant","amount":7}}),
+        json!({"pose": {}}),
+        json!({"nested": {"kind":"fixed","value":7}}),
     ] {
         let expected: Entry = serde_json::from_value(input.clone()).unwrap();
         assert_eq!(
@@ -222,11 +217,6 @@ fn rust_wire_graph_keeps_recursive_constructors_defaults_and_exact_map_values() 
             serde_json::to_value(expected).unwrap()
         );
     }
-    let aliased = json!({"time":4,"nested":{"kind":"constant","value":7}});
-    assert_eq!(
-        graph.normalize(entry, aliased.clone()).unwrap(),
-        serde_json::to_value(serde_json::from_value::<Entry>(aliased).unwrap()).unwrap()
-    );
     assert!(
         graph
             .normalize(entry, json!({"at":3,"time":4,"pose":{}}))
@@ -341,16 +331,16 @@ fn rust_wire_graph_keeps_recursive_constructors_defaults_and_exact_map_values() 
         found,
         [("link".into(), "selected".into(), "$[\"pair\"][1]".into())]
     );
-    // The canonical key selects Current when the saved wire is loaded again.
+    // The defaulted flag selects Current when the saved wire is loaded again.
     let (wire, found) = graph
         .checked()
         .unwrap()
-        .normalize_with_references(references, json!({"old":"legacy", "ready":true}), 0)
+        .normalize_with_references(references, json!({"target":"selected"}), 0)
         .unwrap();
-    assert_eq!(wire, json!({"target":"legacy", "ready":true}));
+    assert_eq!(wire, json!({"target":"selected", "ready":false}));
     assert_eq!(
         found,
-        [("link".into(), "legacy".into(), "$[\"target\"]".into())]
+        [("link".into(), "selected".into(), "$[\"target\"]".into())]
     );
     graph.check().unwrap();
     let unfinished = graph.reserve("unfinished");

@@ -55,13 +55,31 @@ fn count(ty: &Type, parameter_name: &syn::Ident) -> usize {
     }
 }
 fn map(ty: &Type, value: TokenStream, parameters: &[syn::Ident]) -> syn::Result<TokenStream> {
-    if let Some(index) = parameter(ty, parameters) {
-        let mapper = format_ident!("__try_map_{index}");
-        return Ok(quote!(#mapper(#value)?));
-    }
     if !contains(ty, parameters) {
         return Ok(value);
     }
+    let result = map_result(ty, value, parameters)?;
+    Ok(quote!(#result?))
+}
+
+// A nested callback returns the mapper's Result directly. Only the enclosing
+// field or aggregate needs to propagate the error with `?`.
+fn map_result(
+    ty: &Type,
+    value: TokenStream,
+    parameters: &[syn::Ident],
+) -> syn::Result<TokenStream> {
+    if let Some(index) = parameter(ty, parameters) {
+        let mapper = format_ident!("__try_map_{index}");
+        return Ok(quote!(#mapper(#value)));
+    }
+    if !contains(ty, parameters) {
+        return Ok(quote!(::core::result::Result::Ok::<_, __TryMapError>(#value)));
+    }
+    let callback = |ty: &Type| -> syn::Result<_> {
+        let result = map_result(ty, quote!(__try_map_value), parameters)?;
+        Ok(quote!(|__try_map_value| #result))
+    };
     let children = arguments(ty);
     let parts = |types: &[&Type]| -> syn::Result<_> {
         let names: Vec<_> = (0..types.len())
@@ -77,7 +95,7 @@ fn map(ty: &Type, value: TokenStream, parameters: &[syn::Ident]) -> syn::Result<
     Ok(match ty {
         Type::Tuple(_) => {
             let (names, mapped) = parts(&children)?;
-            quote!({ let (#(#names,)*) = #value; (#(#mapped,)*) })
+            quote!({ let (#(#names,)*) = #value; ::core::result::Result::Ok::<_, __TryMapError>((#(#mapped,)*)) })
         }
         Type::Array(array) => {
             let syn::Expr::Lit(syn::ExprLit {
@@ -92,27 +110,23 @@ fn map(ty: &Type, value: TokenStream, parameters: &[syn::Ident]) -> syn::Result<
             };
             let types = vec![array.elem.as_ref(); len.base10_parse::<usize>()?];
             let (names, mapped) = parts(&types)?;
-            quote!({ let [#(#names),*] = #value; [#(#mapped),*] })
+            quote!({ let [#(#names),*] = #value; ::core::result::Result::Ok::<_, __TryMapError>([#(#mapped),*]) })
         }
         Type::Path(path) => {
             let kind = &path.path.segments.last().unwrap().ident;
             if kind == "Option" || kind == "Vec" {
-                let inner = map(children[0], quote!(__try_map_value), parameters)?;
-                let mapped = quote!(|__try_map_value| ::core::result::Result::Ok::<_, __TryMapError>(#inner));
+                let mapped = callback(children[0])?;
                 if kind == "Option" {
-                    quote!(#value.map(#mapped).transpose()?)
+                    quote!(#value.map(#mapped).transpose())
                 } else {
-                    quote!(#value.into_iter().map(#mapped).collect::<::core::result::Result<_, __TryMapError>>()?)
+                    quote!(#value.into_iter().map(#mapped).collect::<::core::result::Result<_, __TryMapError>>())
                 }
             } else {
                 let callbacks = children
-                    .iter()
-                    .map(|ty| {
-                        let inner = map(ty, quote!(__try_map_value), parameters)?;
-                        Ok(quote!(|__try_map_value| ::core::result::Result::Ok::<_, __TryMapError>(#inner)))
-                    })
+                    .into_iter()
+                    .map(callback)
                     .collect::<syn::Result<Vec<_>>>()?;
-                quote!(#value.try_map(#(#callbacks),*)?)
+                quote!(#value.try_map(#(#callbacks),*))
             }
         }
         _ => return Err(syn::Error::new_spanned(ty, "unsupported mapped field type")),
@@ -231,8 +245,12 @@ pub fn expand(input: DeriveInput) -> syn::Result<TokenStream> {
         Data::Union(_) => unreachable!(),
     };
     let (implementation, arguments, constraints) = input.generics.split_for_impl();
+    let arity = (parameters.len() > 6).then(|| quote! {
+        #[expect(clippy::too_many_arguments, reason = "The generated method takes one mapper per type parameter.")]
+    });
     Ok(quote! {
         impl #implementation #name #arguments #constraints {
+            #arity
             pub fn try_map<#(#outputs),*, __TryMapError>(self, #(#callbacks),*) -> ::core::result::Result<#name<#(#outputs),*>, __TryMapError> {
                 ::core::result::Result::Ok(#body)
             }

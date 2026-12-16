@@ -69,7 +69,6 @@ impl Shape {
 #[derive(Clone, Debug)]
 pub struct Field {
     pub name: String,
-    pub aliases: Vec<String>,
     pub ty: TypeId,
     pub optional: bool,
     pub flatten: bool,
@@ -80,7 +79,6 @@ pub struct Field {
 pub struct Variant {
     pub name: String,
     pub wire: String,
-    pub aliases: Vec<String>,
     pub untagged: bool,
     pub ty: TypeId,
 }
@@ -91,7 +89,6 @@ impl Variant {
         Self {
             name: name.into(),
             wire: name.into(),
-            aliases: vec![],
             untagged: false,
             ty,
         }
@@ -313,10 +310,10 @@ impl Graph {
             }
         }
         for node in &self.nodes {
-            if let Shape::Variant { owner, index } = node.shape {
-                if self.variant(owner, index).is_none() {
-                    return Err(format!("invalid constructor {}", node.name));
-                }
+            if let Shape::Variant { owner, index } = node.shape
+                && self.variant(owner, index).is_none()
+            {
+                return Err(format!("invalid constructor {}", node.name));
             }
         }
         Ok(())
@@ -458,7 +455,6 @@ impl Graph {
                     {
                         fields.push(Field {
                             name: self.payload_key(*owner, *index).to_owned(),
-                            aliases: vec![],
                             ty: variant.ty,
                             optional: false,
                             flatten: false,
@@ -609,7 +605,7 @@ impl Graph {
                 tag: Tag::External,
                 ref variants,
             } if variants.iter().any(|variant| {
-                (variant.wire == text || variant.aliases.iter().any(|alias| alias == text))
+                variant.wire == text
                     && matches!(self.get(self.resolve_alias(variant.ty)).shape, Shape::Unit)
             }) =>
             {
@@ -743,12 +739,8 @@ impl Graph {
                 };
                 let mut result = Map::new();
                 let key_shape = COLLECT.then(|| &self.get(self.resolve_alias(*key)).shape);
-                // Enum aliases can change key order in the canonical map.
-                let reorder = matches!(key_shape, Some(Shape::Enum { variants, .. }) if variants.iter().any(|variant| !variant.aliases.is_empty()));
-                let mut by_key = BTreeMap::new();
                 for (wire, value) in values {
                     let name = Self::key_text(self.decode_key(*key, &wire)?)?;
-                    let start = refs.found.len();
                     let value = refs
                         .member(format_args!("[{name:?}]"), |child| {
                             if let Some(Shape::Reference { family }) = key_shape {
@@ -757,15 +749,9 @@ impl Graph {
                             self.normal_at(*ty, value, depth + 1, None, child)
                         })
                         .map_err(|e| format!("[{wire:?}]: {e}"))?;
-                    if reorder && refs.found.len() != start {
-                        by_key.insert(name.clone(), refs.found.split_off(start));
-                    }
                     if result.insert(name.clone(), value).is_some() {
                         return Err(format!("duplicate map key {name:?}"));
                     }
-                }
-                if reorder {
-                    refs.found.extend(by_key.into_values().flatten());
                 }
                 Value::Object(result)
             }
@@ -775,15 +761,7 @@ impl Graph {
                 };
                 let mut result = Map::new();
                 for field in fields.iter().filter(|f| !f.flatten) {
-                    let mut value = rest.remove(&field.name);
-                    for alias in &field.aliases {
-                        if let Some(aliased) = rest.remove(alias) {
-                            if value.replace(aliased).is_some() {
-                                return Err(format!("duplicate field {:?}", field.name));
-                            }
-                        }
-                    }
-                    let value = value.or_else(|| field.default.clone());
+                    let value = rest.remove(&field.name).or_else(|| field.default.clone());
                     if let Some(value) = value {
                         result.insert(
                             field.name.clone(),
@@ -956,11 +934,9 @@ impl Graph {
                       mut unused: Option<&mut Map<String, Value>>,
                       refs: &mut ReferencePath<'_, COLLECT>| {
             let find = |label: &str| {
-                variants.iter().position(|variant| {
-                    !variant.untagged
-                        && (variant.wire == label
-                            || variant.aliases.iter().any(|alias| alias == label))
-                })
+                variants
+                    .iter()
+                    .position(|variant| !variant.untagged && variant.wire == label)
             };
             let selected =
                 |label: &str| find(label).ok_or_else(|| format!("unknown variant {label:?}"));
@@ -1068,7 +1044,7 @@ impl Graph {
         };
         let start = refs.found.len();
         let (index, payload) = select(&value, unused, refs)?;
-        // A field alias or a default can make an earlier case match the canonical wire.
+        // A default can make an earlier case match the canonical wire.
         // Only this changed, ambiguous payload needs its reference ownership resolved again.
         if COLLECT
             && (variants[index].untagged || (matches!(tag, Tag::Untagged) && index > 0))
@@ -1160,7 +1136,7 @@ macro_rules! ranges {
             g.declare::<Self>(|g| {
                 let ty = g.register::<T>();
                 Shape::Record(["start", "end"].into_iter().map(|name| Field {
-                    name: name.into(), aliases: vec![], ty, optional: false, flatten: false, default: None
+                    name: name.into(), ty, optional: false, flatten: false, default: None
                 }).collect())
             })
         }
@@ -1227,7 +1203,6 @@ fn known_enum<T: symphonia_constants::KnownId + Serialize>(graph: &mut Graph) ->
             Variant {
                 name: value.name().into(),
                 wire,
-                aliases: vec![],
                 untagged: false,
                 ty: unit,
             }
