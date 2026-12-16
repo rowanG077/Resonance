@@ -1,6 +1,5 @@
 //! Native service shims registered by typed call ID. The VM knows neither
 //! actors nor assets; these handlers operate independently of scene/event IDs.
-use crate::animation::slot;
 use crate::world::{Fade, Overlay, OverlayKind, SpriteOverlay};
 use crate::{Actor, Animation, CameraTrack, GameWorld, ResourceKind, ResourceLibrary};
 use crate::{
@@ -150,8 +149,14 @@ impl NativeHost<'_> {
         args: &[NativeValue],
         memory: &mut Memory,
     ) -> Result<NativeResult, String> {
-        match self.optional_actor(&args[0])? {
-            Some(id) => self.dispatch(op, &[id], memory),
+        // Skit motion uses literal portrait IDs, even for the field leader alias.
+        let portrait_motion = op == NativeCall::IsActorMoving && self.world.skit.is_some();
+        let actor = match &args[0] {
+            NativeValue::Scalar(id) if portrait_motion => Some(*id),
+            value => self.optional_actor(value)?,
+        };
+        match actor {
+            Some(id) => self.dispatch(op, &[id], memory, args),
             None => Ok(NativeResult::Continue(Some(0))),
         }
     }
@@ -161,6 +166,14 @@ impl NativeHost<'_> {
         args: &[NativeValue],
         memory: &mut Memory,
     ) -> Result<NativeResult, String> {
+        if let Some(NativeValue::Asset(asset)) = args.get(2) {
+            let expected = match ActorProperty::try_from(args[1].as_scalar()?) {
+                Ok(ActorProperty::EnemyEventParameter0) => "encounter-pool",
+                Ok(ActorProperty::EnemyEventParameter1) => "arena",
+                _ => return Err("this actor property requires a scalar".into()),
+            };
+            require(asset.family == expected, "wrong enemy event parameter type")?;
+        }
         if matches!(&args[0], NativeValue::Asset(_)) {
             let owner = self.character(&args[0])?;
             let property = args[1].as_scalar()?;
@@ -176,7 +189,7 @@ impl NativeHost<'_> {
                 return Ok(NativeResult::Continue(Some(previous)));
             }
         }
-        self.invoke_scalar_values(op, args, memory, Self::dispatch, &[0], Some(0))
+        self.invoke_scalar_values(op, args, memory, Self::dispatch, Some(0))
     }
     pub(crate) fn resolve_message(
         &mut self,
@@ -286,6 +299,54 @@ impl NativeHost<'_> {
             .map(Ok)
             .unwrap_or_else(|| self.resources.resolve(script_id, kind))
     }
+    fn scene_binding(&self, value: &NativeValue) -> Result<(ResourceKind, u32), String> {
+        use resonance_content::field::document::script::{Animation, Camera, Overlay, handle};
+        use resonance_content::resources::Resource;
+        let NativeValue::Asset(asset) = value else {
+            let id = value.as_scalar()?;
+            return self
+                .world
+                .loaded_resources
+                .get(&id)
+                .copied()
+                .or_else(|| self.resources.binding(id))
+                .ok_or_else(|| format!("unmapped scene resource {id}"));
+        };
+        let library = self.resources.namespace()?;
+        let (kind, id) = match asset.family.as_str() {
+            Animation::FAMILY => (
+                ResourceKind::Animation,
+                handle(library, &self.resources.key::<Animation>(value)?),
+            ),
+            Camera::FAMILY => (
+                ResourceKind::Camera,
+                handle(library, &self.resources.key::<Camera>(value)?),
+            ),
+            Overlay::FAMILY => (
+                ResourceKind::Overlay,
+                handle(library, &self.resources.key::<Overlay>(value)?),
+            ),
+            _ => return Err(format!("invalid scene resource {}", asset.key)),
+        };
+        let id = id.map_err(|e| e.to_string())?;
+        let prepared = match kind {
+            ResourceKind::Animation => self.resources.animations.contains_key(&id),
+            ResourceKind::Camera => self.resources.camera_tracks.contains_key(&id),
+            _ => self.resources.bindings.get(&(id as i32)) == Some(&(kind, id)),
+        };
+        if !prepared {
+            return Err(format!("scene resource {} was not prepared", asset.key));
+        }
+        Ok((kind, id))
+    }
+    fn scene_resource(&self, value: &NativeValue, kind: ResourceKind) -> Result<u32, String> {
+        if let NativeValue::Scalar(id) = value {
+            return self.resolve(*id, kind);
+        }
+        let (actual, id) = self.scene_binding(value)?;
+        require(actual == kind, "wrong scene resource kind")?;
+        Ok(id)
+    }
     fn attachment(&self, id: i32, node: i32) -> Result<[i32; 3], String> {
         if !self.world.actors.contains_key(&id) {
             return Ok([0; 3]);
@@ -295,11 +356,26 @@ impl NativeHost<'_> {
             .attachment_point(self.resources, id, node)
             .map(|point| point.map(|v| v.trunc() as i32))
     }
+    fn model_argument(&self, value: &NativeValue) -> Result<u32, String> {
+        match value {
+            NativeValue::Scalar(id) => self.resolve(*id, ResourceKind::Model),
+            NativeValue::Asset(_) => {
+                let key = self
+                    .resources
+                    .key::<resonance_content::field::document::Model>(value)?;
+                self.resources
+                    .prepared_model(&key)?
+                    .ok_or_else(|| format!("unprepared model {key}"))
+            }
+        }
+    }
+
     fn dispatch(
         &mut self,
         op: NativeCall,
         a: &[i32],
         memory: &mut Memory,
+        args: &[NativeValue],
     ) -> Result<NativeResult, String> {
         let mut value = None;
         match op {
@@ -805,14 +881,29 @@ impl NativeHost<'_> {
                         i32::from(exchange(&mut actor.contact_event, flag))
                     }
                     ActorProperty::EnemyEventParameter0 | ActorProperty::EnemyEventParameter1 => {
-                        enemy.map_or(0, |enemy| {
-                            i32::from(exchange(
-                                &mut enemy.event_parameters[(selector.raw()
-                                    - ActorProperty::EnemyEventParameter0.raw())
-                                    as usize],
-                                write.map(|v| v as i16),
-                            ) as u16)
-                        })
+                        let Some(enemy) = enemy else {
+                            return Ok(NativeResult::Continue(Some(0)));
+                        };
+                        let index =
+                            (selector.raw() - ActorProperty::EnemyEventParameter0.raw()) as usize;
+                        let slot = &mut enemy.event_parameters[index];
+                        let previous = if let Some(value) = write {
+                            let next = match &args[2] {
+                                NativeValue::Scalar(_) => {
+                                    NativeValue::Scalar(i32::from(value as i16))
+                                }
+                                asset => asset.clone(),
+                            };
+                            std::mem::replace(slot, next)
+                        } else {
+                            slot.clone()
+                        };
+                        return Ok(match previous {
+                            NativeValue::Scalar(n) => {
+                                NativeResult::Continue(Some(i32::from(n as u16)))
+                            }
+                            asset => NativeResult::Resource(asset),
+                        });
                     }
                     ActorProperty::EnemyNormalSpeed => {
                         enemy.map_or(0, |enemy| exchange(&mut enemy.normal_speed, number) as i32)
@@ -1023,7 +1114,7 @@ impl NativeHost<'_> {
                 _ => return Err("render configuration command is not implemented".into()),
             },
             NativeCall::CreateOverlay => {
-                let resource = self.resolve(a[1], ResourceKind::Overlay)?;
+                let resource = self.scene_resource(&args[1], ResourceKind::Overlay)?;
                 self.world.insert_actor(
                     a[0],
                     Actor {
@@ -1249,7 +1340,7 @@ impl NativeHost<'_> {
                 if !self.world.actors.contains_key(&a[0]) {
                     return Ok(NativeResult::Continue(None));
                 }
-                if a[1] == 0 {
+                if args[1] == NativeValue::Scalar(0) {
                     let selecting = self
                         .world
                         .step_field_animation_decision(a[0], self.resolve_motion);
@@ -1280,7 +1371,15 @@ impl NativeHost<'_> {
                     }
                     return Ok(NativeResult::Continue(None));
                 }
-                let resolved = if a[1] == -1 {
+                let resolved = if matches!(&args[1], NativeValue::Asset(asset) if asset.family == "animation")
+                {
+                    Some((
+                        self.scene_resource(&args[1], ResourceKind::Animation)?,
+                        AnimationSource::Resource,
+                    ))
+                } else if matches!(args[1], NativeValue::Asset(_)) {
+                    Some((self.model_argument(&args[1])?, AnimationSource::Model))
+                } else if a[1] == -1 {
                     None
                 } else {
                     Some(match self.world.loaded_resources.get(&a[1]) {
@@ -1318,7 +1417,10 @@ impl NativeHost<'_> {
                         AnimationSlot::Idle.raw()
                     }
                 };
-                require(clips.contains_key(&slot), "animation slot is not cooked")?;
+                let duration = self
+                    .resources
+                    .clip_duration(actor, resource, source, slot)
+                    .ok_or("animation slot is not cooked")?;
                 require(
                     a[4] & !AnimationFlag::PLAYBACK_MASK == 0,
                     "animation playback flags are not implemented",
@@ -1333,14 +1435,14 @@ impl NativeHost<'_> {
                         1.
                     },
                     paused_rate: (a[4] & 2 != 0).then_some(1.),
-                    ..Animation::new(resource, slot, clips[&slot].duration_ticks, self.world.tick)
+                    ..Animation::new(resource, slot, duration, self.world.tick)
                 });
                 actor.scripted_animation = true;
                 self.world
                     .step_field_animation_decision(a[0], self.resolve_motion);
             }
             NativeCall::PlayCameraTrack => {
-                let resource = self.resolve(a[0], ResourceKind::Camera)?;
+                let resource = self.scene_resource(&args[0], ResourceKind::Camera)?;
                 let mut playback = CameraTrack::new(resource, self.world.tick);
                 playback.playing = a[1] == 0;
                 playback.repeat = u8::from(a[2] == 1);
@@ -1366,31 +1468,16 @@ impl NativeHost<'_> {
                 }
             }
             NativeCall::CreateSceneActor | NativeCall::SpawnInteractionActor => {
-                let locator = self.resources.locators.contains(&a[5]);
                 let interaction = op == NativeCall::SpawnInteractionActor;
-                let resource = if locator {
-                    a[5] as u32
-                } else {
-                    self.resolve(a[5], ResourceKind::Model)?
-                };
                 require(self.world.actors.len() < 4096, "actor limit exceeded")?;
+                let position = [a[1] as f32, a[2] as f32, a[3] as f32];
+                let base = self.spawn_body(&args[5], position, 0)?;
+                let locator = base.resource.is_none();
                 let key = self.world.scene_actor_key(a[0])?;
                 if key != a[0] {
                     self.world.duplicate_actors.insert(key, a[0]);
                 }
-                let position = [a[1] as f32, a[2] as f32, a[3] as f32];
-                let base = if locator {
-                    Actor::empty(position)
-                } else {
-                    self.resources
-                        .actor(resource, position, self.world.party.as_ref())?
-                };
                 let model = self.resources.actor_model(&base);
-                let animation = model
-                    .and_then(|model| model.clips.get(&slot::IDLE))
-                    .map(|clip| {
-                        Animation::new(resource, slot::IDLE, clip.duration_ticks, self.world.tick)
-                    });
                 self.world.insert_actor(
                     key,
                     Actor {
@@ -1404,11 +1491,6 @@ impl NativeHost<'_> {
                         casts_shadow: false,
                         visible: !locator,
                         interaction_anchor: locator,
-                        appearance: crate::Appearance {
-                            model: base.appearance.model,
-                            hidden_nodes: model.map(|m| m.hidden_nodes.clone()).unwrap_or_default(),
-                            ..Default::default()
-                        },
                         role: if interaction {
                             crate::ActorRole::Interaction
                         } else {
@@ -1432,7 +1514,6 @@ impl NativeHost<'_> {
                             a[7] as f32,
                             [a[1] as f32, a[2] as f32, a[3] as f32],
                         )),
-                        animation,
                         ..base
                     },
                 );
@@ -1579,6 +1660,9 @@ impl NativeHost<'_> {
                 }
             }
             NativeCall::CreateParticle => {
+                if matches!(args[0], NativeValue::Asset(_)) {
+                    return self.field(op, a, memory, args);
+                }
                 let rising = a[0] == i32::from(ParticleRecipe::RisingLeaf);
                 let recipe_id = if rising {
                     i32::from(ParticleRecipe::FallingLeaf)
@@ -1586,7 +1670,7 @@ impl NativeHost<'_> {
                     a[0]
                 };
                 let Some(kind) = self.resources.particles.get(&recipe_id) else {
-                    return self.field(op, a, memory);
+                    return self.field(op, a, memory, args);
                 };
                 require(
                     (0..=0x7fff).contains(&a[1])
@@ -1638,7 +1722,7 @@ impl NativeHost<'_> {
                 })?;
                 value = Some(handle);
             }
-            NativeCall::SetEffectProperty => return self.field(op, a, memory),
+            NativeCall::SetEffectProperty => return self.field(op, a, memory, args),
             _ => return Err(format!("unimplemented native {op:?}")),
         }
         Ok(NativeResult::Continue(value))
@@ -1650,19 +1734,35 @@ impl NativeHost<'_> {
         call: NativeCall,
         arguments: &[NativeValue],
         memory: &mut Memory,
-        handler: fn(&mut Self, NativeCall, &[i32], &mut Memory) -> Result<NativeResult, String>,
-        actor_arguments: &[usize],
+        handler: impl FnOnce(
+            &mut Self,
+            NativeCall,
+            &[i32],
+            &mut Memory,
+            &[NativeValue],
+        ) -> Result<NativeResult, String>,
         controlled: Option<usize>,
     ) -> Result<NativeResult, String> {
         let mut values = [0; symphonia_script_vm::ARGUMENT_STACK_LIMIT];
         for (index, value) in arguments.iter().enumerate() {
             values[index] = match value {
                 NativeValue::Scalar(value) => *value,
-                NativeValue::Asset(_) if actor_arguments.contains(&index) => {
-                    self.actor_value(value)?
-                }
-                NativeValue::Asset(_) => {
-                    return Err(format!("{call:?} argument {index} requires a scalar"));
+                NativeValue::Asset(asset) => {
+                    let signature = symphonia_script::semantics::NativeRegistry::gqseaf()
+                        .get(call as u8)
+                        .ok_or("missing native signature")?;
+                    if !signature.asset_families[index].contains(&asset.family) {
+                        return Err(format!(
+                            "{call:?} argument {index} requires a scalar or a matching asset"
+                        ));
+                    }
+                    // Character operands select live actors. Other typed operands
+                    // are consumed directly from the original argument slice.
+                    if asset.family == "character" {
+                        self.actor_value(value)?
+                    } else {
+                        0
+                    }
                 }
             };
         }
@@ -1679,16 +1779,17 @@ impl NativeHost<'_> {
                     | NativeCall::SetActorPathPoint
                     | NativeCall::GetActorProperty
             );
-        let aliased = controlled.filter(|&i| {
-            !portrait_call
-                && !(call == NativeCall::IsActorMoving && self.world.skit.is_some())
-                && values[i] == crate::CONTROLLED_ACTOR
-        });
+        let aliased =
+            controlled.filter(|&i| !portrait_call && values[i] == crate::CONTROLLED_ACTOR);
         if let Some(i) = aliased {
             values[i] = self.world.controlled_actor;
         }
-        let handler = if portrait_call { Self::skit } else { handler };
-        handler(self, call, values, memory).map_err(|error| {
+        if portrait_call {
+            self.skit(call, values, memory)
+        } else {
+            handler(self, call, values, memory, arguments)
+        }
+        .map_err(|error| {
             if let Some(i) = aliased {
                 values[i] = crate::CONTROLLED_ACTOR;
             }

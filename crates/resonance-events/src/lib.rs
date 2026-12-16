@@ -11,6 +11,9 @@ mod emitter;
 pub mod emote;
 mod enemy_source;
 mod environment;
+#[cfg(test)]
+#[path = "../../game/tests/common/menu_party.rs"]
+mod menu_fixture;
 pub use ambient::AmbientSound;
 pub mod battle;
 mod battle_party;
@@ -42,8 +45,9 @@ pub use world::{
     AudioCommand, BoneAdjustment, BoneScale, BoneTarget, CameraTrack, Emote, Enemy, EventRecord,
     Face, Fade, FieldModelPose, FieldModelStart, FieldTransition, FieldWeapon, GameWorld,
     MusicCommand, MusicMode, NamedAudioCommand, Overlay, OverlayKind, PlayerSize, SavePoint,
-    SceneDestination, SceneDissolve, SpriteOverlay, TreasureChest, TreasureKind, TreasureReward,
-    Trigger, TriggerShape, VoiceCompletion, VoicePlayback, WorldTarget, WorldTransition,
+    SceneDestination, SceneDissolve, SpriteOverlay, TreasureChest, TreasureId, TreasureKind,
+    TreasureReward, Trigger, TriggerShape, VoiceCompletion, VoicePlayback, WorldTarget,
+    WorldTransition,
 };
 mod operation;
 mod prediction;

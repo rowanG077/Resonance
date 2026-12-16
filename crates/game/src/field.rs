@@ -1,7 +1,8 @@
 //! Scene setup supplies the original script with cooked resource bindings.
 use anyhow::{Context, Result, ensure};
-use resonance_content::field::SCENERY_RESOURCE_BASE;
-use resonance_content::field::{FieldAssets, SLIDING_SURFACE};
+use resonance_content::field::{
+    FieldAssets, LOCAL_MODEL_RESOURCES, SCENERY_RESOURCE_BASE, SLIDING_SURFACE,
+};
 use resonance_events::input::{Button, Buttons};
 use resonance_events::{
     ACTOR_CONTACT_HEIGHT, Actor, AnimationClip, EventRuntime, ModelResource, ResourceKind,
@@ -295,17 +296,11 @@ impl FieldSession {
             symphonia_script::Width::S32,
         )?)
     }
-    pub fn enter(
-        script: &[u8],
-        messages: Vec<symphonia_script::message::Message>,
-        assets: &FieldAssets,
-        entry: FieldEntry,
-    ) -> Result<Self> {
-        Self::enter_prepared(&PreparedProgram::decode(script)?, messages, assets, entry)
+    pub fn enter(script: &[u8], assets: &FieldAssets, entry: FieldEntry) -> Result<Self> {
+        Self::enter_prepared(&PreparedProgram::decode(script)?, assets, entry)
     }
     pub fn enter_prepared(
         program: &PreparedProgram,
-        messages: Vec<symphonia_script::message::Message>,
         assets: &FieldAssets,
         entry: FieldEntry,
     ) -> Result<Self> {
@@ -327,7 +322,6 @@ impl FieldSession {
                 resources.session.items.len() == resources.data.items.len(),
                 "item definitions differ from the menu catalogue"
             );
-            resources.data.validate_gameplay()?;
             resources.data.world_map.validate_field(&assets.key)?;
             ensure!(
                 resources
@@ -352,7 +346,7 @@ impl FieldSession {
             play_time: entry.play_time,
             effect_clock: crate::clock::PresentationClock::new(entry.persistent.tick),
             field: assets.key.clone(),
-            events: start_with_entry(program, messages, assets, entry, &walkmesh)?,
+            events: start_with_entry(program, assets, entry, &walkmesh)?,
             authored_entry: None,
             menu: None,
             shop: None,
@@ -1379,45 +1373,45 @@ fn movement_heading([x, y]: [f32; 2]) -> f32 {
     (y.atan2(x).to_degrees() + 90.).rem_euclid(360.)
 }
 
-fn bind_clips(
+fn bind_clips<'a>(
     resources: &mut ResourceLibrary,
     owner: u32,
-    clips: &[resonance_content::SceneClip],
-) -> Result<()> {
+    clips: impl IntoIterator<Item = &'a resonance_content::SceneClip>,
+) {
+    let model = resources.models.entry(owner).or_default();
     for clip in clips {
-        let clips = match clip.animation_resource {
-            Some(resource) => resources.animations.entry(resource).or_default(),
-            None => &mut resources.models.entry(owner).or_default().clips,
-        };
-        let previous = clips.insert(clip.resource_slot, AnimationClip::from(clip));
-        ensure!(
-            previous.is_none_or(|value| value.duration_ticks == clip.duration_ticks()),
-            "animation {:?}/{} has inconsistent durations across models",
-            clip.animation_resource,
-            clip.resource_slot
-        );
+        let slot = clip.resource_slot;
+        if let Some(bank) = clip.animation_resource {
+            let shared = resources
+                .animations
+                .entry(bank)
+                .or_default()
+                .entry(slot)
+                .or_insert_with(|| AnimationClip::from(clip));
+            let duration = clip.duration_ticks();
+            if duration != shared.duration_ticks {
+                model.bank_durations.insert((bank, slot), duration);
+            }
+        } else {
+            model.clips.insert(slot, AnimationClip::from(clip));
+        }
     }
-    Ok(())
 }
 
-fn motion_binding(
+fn service_animation(
     model: &resonance_content::ScenePart,
     resource: u32,
-    binding: &resonance_content::field::ServiceMotionBinding,
+    declared: &resonance_content::SceneClip,
 ) -> Result<resonance_events::Animation> {
-    let mut selected = model
+    // A field can replace a bank's file or reuse it in a different bank.
+    let clip = model
         .clips
         .iter()
-        .filter(|clip| clip.motion == binding.motion && clip.resource_slot == binding.slot);
-    let clip = selected
-        .next()
-        .with_context(|| format!("missing clip {} at slot {}", binding.motion, binding.slot))?;
-    ensure!(
-        selected.next().is_none(),
-        "ambiguous clip {} at slot {}",
-        binding.motion,
-        binding.slot
-    );
+        .find(|clip| {
+            clip.animation_resource == declared.animation_resource
+                && clip.resource_slot == declared.resource_slot
+        })
+        .context("missing prepared service motion")?;
     let mut animation = resonance_events::Animation::new(
         clip.animation_resource.unwrap_or(resource),
         clip.resource_slot,
@@ -1482,22 +1476,26 @@ pub(crate) fn resources(
     }
     resources.locators.insert(24);
     for character in &assets.actors {
-        let model = character
+        let (model, secondary) = character
             .parts
-            .first()
+            .split_first()
             .ok_or_else(|| anyhow::anyhow!("character has no model"))?;
         let resource = character.resource;
-        let key = library
+        let (key, declaration) = library
             .catalogue::<resonance_content::field::document::Model>()?
-            .key(resource as usize)?
-            .clone();
-        let service_motions = character
+            .entry(resource as usize)?;
+        let service_motions = declaration
             .service_motions
             .iter()
             .map(|(&role, binding)| {
+                let declared = declaration
+                    .parts
+                    .first()
+                    .and_then(|part| part.clips.iter().find(|clip| binding.matches(clip)))
+                    .context("missing declared service motion")?;
                 Ok((
                     role,
-                    motion_binding(model, resource, binding)
+                    service_animation(model, resource, declared)
                         .with_context(|| format!("model {key} service_motions.{role:?}"))?,
                 ))
             })
@@ -1505,7 +1503,7 @@ pub(crate) fn resources(
         resources.models.insert(
             resource,
             ModelResource {
-                key: Some(key),
+                key: Some(key.clone()),
                 service_motions,
                 character: character.character.clone(),
                 native_resource: character.native_resource,
@@ -1520,7 +1518,12 @@ pub(crate) fn resources(
                 ..Default::default()
             },
         );
-        bind_clips(&mut resources, resource, &model.clips)?;
+        // Local slots belong to the primary part. External banks can target any part.
+        let external = secondary
+            .iter()
+            .flat_map(|part| &part.clips)
+            .filter(|clip| clip.animation_resource.is_some());
+        bind_clips(&mut resources, resource, model.clips.iter().chain(external));
     }
     for part in &assets.parts {
         let resource = SCENERY_RESOURCE_BASE + u32::from(part.resource);
@@ -1531,16 +1534,20 @@ pub(crate) fn resources(
                 ..Default::default()
             },
         );
-        bind_clips(&mut resources, resource, &part.clips)?;
+        bind_clips(&mut resources, resource, &part.clips);
         resources
             .bindings
             .insert(resource as i32, (ResourceKind::Model, resource));
     }
     for (&original, &handle) in &assets.model_bindings {
-        ensure!(
-            resources.models.contains_key(&handle),
-            "original model {original:#x} refers to an unprepared model handle {handle}"
-        );
+        let model = resources.models.get_mut(&handle).with_context(|| {
+            format!("original model {original:#x} refers to an unprepared model handle {handle}")
+        })?;
+        // Field-local models get their selector from this scene's bindings.
+        // Ring contacts use it to distinguish assemblies from individual targets.
+        if LOCAL_MODEL_RESOURCES.contains(&original) {
+            model.native_resource.get_or_insert(original);
+        }
         resources
             .bindings
             .insert(original as i32, (ResourceKind::Model, handle));
@@ -1588,7 +1595,6 @@ pub fn prepare_resource(
 
 fn start_with_entry(
     program: &PreparedProgram,
-    messages: Vec<symphonia_script::message::Message>,
     assets: &FieldAssets,
     mut entry: FieldEntry,
     walkmesh: &navigation::WalkMesh,
@@ -1604,14 +1610,10 @@ fn start_with_entry(
     }
     let mut resources = ResourceLibrary {
         rising_light_destination: entry.rising_light_destination,
-        station_script: entry
-            .services
-            .as_ref()
-            .map(|s| s.station.module().program.clone()),
+        station_script: entry.services.as_ref().map(|s| s.station.program().clone()),
         menu_data: entry.menu_data,
         text: entry.text,
         skits: entry.skits.clone(),
-        messages,
         session_data: entry.data,
         fields: entry.available_fields,
         movies: entry.available_movies,
@@ -1687,13 +1689,14 @@ fn start_with_entry(
             .find(|actor| actor.resource == resource)
             .and_then(|actor| actor.parts.first())
             .context("field leader model has no primary part")?;
-        let animation = motion_binding(part, resource, &binding)
-            .with_context(|| format!("field entry idle for {:?}", model.key))?;
         ensure!(
-            animation.source == resonance_events::animation::AnimationSource::Model,
-            "field entry idle must be a local model motion"
+            part.clips
+                .iter()
+                .any(|clip| clip.animation_resource.is_none() && binding.matches(clip)),
+            "missing local field entry idle {binding:?} for {:?}",
+            model.key
         );
-        player.idle_animation = animation.slot;
+        player.idle_animation = binding.slot;
     }
     // Field preparation can render before the first locomotion update.
     // Start in the entry pose rather than exposing the skeleton's bind pose.
@@ -1789,9 +1792,9 @@ mod tests {
             &mut resources,
             SCENERY_RESOURCE_BASE,
             &[own, shared.clone()],
-        )
-        .unwrap();
-        bind_clips(&mut resources, 1, &[shared.clone()]).unwrap();
+        );
+        shared.duration_seconds = 0.5;
+        bind_clips(&mut resources, 1, std::slice::from_ref(&shared));
         assert_eq!(
             resources.models[&SCENERY_RESOURCE_BASE]
                 .clips
@@ -1800,16 +1803,18 @@ mod tests {
                 .collect::<Vec<_>>(),
             [0]
         );
-        assert_eq!(
-            resources.animations[&0x10004][&12].duration_ticks,
-            shared.duration_ticks()
-        );
+        let source = resonance_events::animation::AnimationSource::Resource;
+        let duration =
+            |owner| resources.clip_duration(&Actor::new(owner, [0.; 3]), 0x10004, source, 12);
+        assert_eq!(duration(SCENERY_RESOURCE_BASE), Some(120));
+        assert_eq!(duration(1), Some(30));
+        assert_eq!(duration(2), Some(120));
         assert!(!resources.models.contains_key(&0x10004));
         let mut own = shared.clone();
         own.animation_resource = None;
         own.duration_seconds = 1.;
         shared.animation_resource = Some(8);
-        bind_clips(&mut resources, 8, &[own, shared.clone()]).unwrap();
+        bind_clips(&mut resources, 8, &[own, shared]);
         resources.bindings.insert(8, (ResourceKind::Model, 8));
         assert_ne!(
             resources.models[&8].clips[&12].duration_ticks,
@@ -1837,15 +1842,10 @@ mod tests {
         assert_eq!(resources.request(7).unwrap(), (ResourceKind::Model, 8));
         resources.local_resources.insert(8);
         assert_eq!(resources.request(8).unwrap(), (ResourceKind::Model, 8));
-        shared.duration_seconds = 3.;
-        assert!(bind_clips(&mut resources, 2, &[shared]).is_err());
     }
 
     use super::*;
-    use symphonia_script::{
-        NativeCall, Width,
-        message::{Message, Token},
-    };
+    use symphonia_script::{NativeCall, Width};
 
     fn native(words: &mut Vec<u16>, op: NativeCall, arguments: &[i32]) {
         for &value in arguments {
@@ -1884,16 +1884,16 @@ mod tests {
         native(&mut code, NativeCall::CloseDialogue, &[1]);
         native(&mut code, NativeCall::EnableMappedInput, &[]);
         code.push(0x20ff);
-        let resources = ResourceLibrary {
-            messages: ["", "Question?", "Yes\nNo"]
-                .into_iter()
-                .map(|text| Message {
-                    tokens: vec![Token::Text { text: text.into() }],
-                })
-                .collect(),
-            ..Default::default()
-        };
-        session(runtime(code, resources))
+        dialogue_session(
+            &code,
+            Default::default(),
+            r#"empty = j"\0"; question = j"Question?\0"; choices = j"Yes\nNo\0";"#,
+        )
+    }
+
+    fn dialogue_session(words: &[u16], resources: ResourceLibrary, lines: &str) -> FieldSession {
+        let program = resonance_content::test_support::dialogue_program(words, lines);
+        session(EventRuntime::new(Arc::new(program), Arc::new(resources)).unwrap())
     }
 
     fn runtime(words: Vec<u16>, resources: ResourceLibrary) -> EventRuntime {
@@ -2145,17 +2145,7 @@ mod tests {
         world.insert_actor(world.controlled_actor, Actor::new(1, [0.; 3]));
         world.input_enabled = true;
         world.field_camera = Some(Default::default());
-        world.party = Some(
-            serde_json::from_value(serde_json::json!({
-                "field_leader":"characters/test",
-                "cooking":{"known":[],"recipe":null,"chef":"characters/test","full":false},
-                "members": [], "formation": [], "items": {}, "found_items": [],
-                "recent_items": [], "gald": 0, "spent_gald": 0,
-                "battles": resonance_events::party::BattleStatistics::default(),
-                "settings": {"battle_controls": [1, 2, 2, 2]}
-            }))
-            .unwrap(),
-        );
+        world.party = Some(crate::menu_fixture::fixture().2);
         world
             .show_notice(
                 resonance_events::dialogue::ResolvedMessage::from_spans(&[]),
@@ -2206,22 +2196,17 @@ mod tests {
         }
         native(&mut code, NativeCall::CloseDialogue, &[0]);
         code.push(0x20ff);
-        let resources = ResourceLibrary {
-            messages: ["", "Ordinary dialogue", "100", "99", "98", "97"]
-                .into_iter()
-                .map(|text| Message {
-                    tokens: vec![
-                        Token::Control {
-                            opcode: 2,
-                            expression: symphonia_script::message::Expression::Constant(0),
-                        },
-                        Token::Text { text: text.into() },
-                    ],
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let mut field = session(runtime(code, resources));
+        let mut field = dialogue_session(
+            &code,
+            Default::default(),
+            r#"
+            empty = message_control(2, 0) + j"\0";
+            ordinary = message_control(2, 0) + j"Ordinary dialogue\0";
+            start = message_control(2, 0) + j"100\0";
+            tick1 = message_control(2, 0) + j"99\0";
+            tick2 = message_control(2, 0) + j"98\0";
+            tick3 = message_control(2, 0) + j"97\0";"#,
+        );
         for expected in ["99", "98", "97"] {
             field.step(FieldInput::default()).unwrap();
             let request = &field.events.world.dialogue[&0];
@@ -2261,15 +2246,13 @@ mod tests {
         let resources = ResourceLibrary {
             bindings: [(1, (ResourceKind::Model, 1))].into(),
             models: [(1, ModelResource::default())].into(),
-            messages: ["Mithos", "Everyone should become lifeless beings."]
-                .into_iter()
-                .map(|text| Message {
-                    tokens: vec![Token::Text { text: text.into() }],
-                })
-                .collect(),
             ..Default::default()
         };
-        let mut field = session(runtime(code, resources));
+        let mut field = dialogue_session(
+            &code,
+            resources,
+            r#"speaker = j"Mithos\0"; body = j"Everyone should become lifeless beings.\0";"#,
+        );
         let duplicate = *field
             .events
             .world
@@ -3803,15 +3786,7 @@ mod tests {
         }
         native(&mut code, NativeCall::YieldCommand, &[3, 0]);
         code.push(0x20ff);
-        let resources = ResourceLibrary {
-            messages: vec![Message {
-                tokens: vec![Token::Text {
-                    text: "Yeah!".into(),
-                }],
-            }],
-            ..Default::default()
-        };
-        let mut session = session(runtime(code, resources));
+        let mut session = dialogue_session(&code, Default::default(), r#"reply = j"Yeah!\0";"#);
         for _ in 0..60 {
             session.step(FieldInput::default()).unwrap();
         }
@@ -3945,17 +3920,7 @@ mod tests {
             native(&mut code, NativeCall::YieldCommand, &[0, 1]);
         }
         code.push(0x20ff);
-        let mut session = session(runtime(
-            code,
-            ResourceLibrary {
-                messages: vec![Message {
-                    tokens: vec![Token::Text {
-                        text: "A\u{c}B".into(),
-                    }],
-                }],
-                ..Default::default()
-            },
-        ));
+        let mut session = dialogue_session(&code, Default::default(), r#"pages = j"A\fB\0";"#);
         for expected in [4, 5, 0] {
             for _ in 0..30 {
                 session.step(FieldInput::default()).unwrap();
@@ -3995,26 +3960,13 @@ mod tests {
             code.extend([0x3000, 0x1200, 0x100, 0x1200, 0x20, 0x3010, 0x3000]);
             native(&mut code, NativeCall::CloseDialogue, &[1]);
             code.push(0x20ff);
-            let mut session = session(runtime(
-                code,
-                ResourceLibrary {
-                    messages: vec![
-                        Message { tokens: vec![] },
-                        Message {
-                            tokens: vec![
-                                Token::Text {
-                                    text: "Choose an amount.\u{c}Spend: ".into(),
-                                },
-                                Token::Control {
-                                    opcode: 8,
-                                    expression: symphonia_script::message::Expression::Constant(2),
-                                },
-                            ],
-                        },
-                    ],
-                    ..Default::default()
-                },
-            ));
+            let mut session = dialogue_session(
+                &code,
+                Default::default(),
+                r#"
+                empty = j"\0";
+                amount = j"Choose an amount.\fSpend: " + message_control(8, 2) + j"\0";"#,
+            );
             // An early confirmation advances the explanation, but cannot submit the number.
             for _ in 0..120 {
                 if session.dialogue.get(&1).is_some_and(|p| p.page == 1) {
@@ -4150,7 +4102,7 @@ mod tests {
             played_ticks: 0,
             progress: resonance_events::SavedProgress {
                 script_globals: globals,
-                legacy_assets: Vec::new(),
+                script_assets: Vec::new(),
                 script_state: Default::default(),
                 party: party.clone(),
                 event_flags: Default::default(),

@@ -2,34 +2,32 @@ use super::*;
 use resonance_content::menu_data::WorldMapData;
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Travel {
     /// Last world position and mount survive fields, battles and save/load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overworld: Option<resonance_content::overworld::TravelState>,
     /// Field ability mode and variant; ordinary world entry resets the ring.
-    #[serde(default)]
     pub sorcerers_ring: crate::ring::SorcerersRing,
-    #[serde(default)]
     pub ring_timer: u32,
     /// Native field clock: advances only while scenario input is unpaused.
-    #[serde(default)]
     pub field_ticks: u32,
     /// Scenario clock also advances while player input is suspended.
-    #[serde(default)]
     pub scenario_ticks: u32,
     /// Scenario countdown; continues while mapped input is disabled.
-    #[serde(default)]
     pub field_countdown: u32,
     /// Story and minigame scripts may suppress automatic skit announcements.
     pub skit_prompts_disabled: bool,
     /// Formation captured by a script, independent of later party changes.
-    #[serde(default)]
     pub saved_formation: Vec<resonance_content::characters::Key>,
     pub current_location: Option<resonance_content::overworld::landmarks::Key>,
     pub visited_locations: BTreeSet<resonance_content::overworld::landmarks::Key>,
     pub visited_shops: BTreeSet<resonance_content::menu_data::world_map::ShopKey>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub opened_treasures: BTreeSet<u16>,
+    /// Scenario flags and named chests share a namespace separate from native slots.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub named_flags: BTreeSet<String>,
 }
 
 impl Travel {
