@@ -137,6 +137,7 @@ jobs:
           cargo test --locked --profile release-fast -p resonance-importer --lib
           cargo test --locked --profile release-fast -p resonance-audio-cook --lib interpolation::tests::
           cargo test --locked --profile release-fast -p resonance-import-cli
+          cargo test --locked --profile release-fast -p symphonia-constants -p symphonia-script -p symphonia-script-compiler -p symphonia-script-tools -p symphonia-script-vm --tests
           cargo test --locked --profile release-fast -p resonance-playback --lib
           cargo test --locked --profile release-fast -p resonance-audio -p resonance-media
           cargo test --locked --profile release-fast -p resonance-oracle video::tests
