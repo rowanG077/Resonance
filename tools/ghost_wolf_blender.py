@@ -24,19 +24,9 @@ def sources(assets):
 
 
 def decode_texture(source, target):
-    from compression import zstd
-    from PIL import Image
-    data = source.read_bytes()
-    header = struct.unpack_from('<9I', data, 12)
-    fmt, size, width, height, depth, layers, faces, levels, compression = header
-    if data[:12] != b'\xabKTX 20\xbb\r\n\x1a\n' or (fmt, size, depth, layers, faces, compression) != (37, 1, 0, 0, 1, 2) or levels < 1:
-        raise ValueError(f'Expected imported RGBA8/Zstd KTX2: {source}')
-    offset, length, raw_length = struct.unpack_from('<3Q', data, 80)
-    pixels = zstd.decompress(data[offset:offset + length])
-    if len(pixels) != raw_length or raw_length != width * height * 4:
-        raise ValueError(f'Invalid texture dimensions: {source}')
-    target.parent.mkdir(parents=True, exist_ok=True)
-    Image.frombytes('RGBA', (width, height), pixels).save(target)
+    # Use the same decoder as the game for BC7, RGBA8 and mip selection.
+    subprocess.run(['cargo', 'run', '--quiet', '-p', 'resonance-media-tools', '--',
+                    'decode', str(source), '--output', str(target)], check=True)
 
 
 def preview_material(bpy, source, textures, output, label):

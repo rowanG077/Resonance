@@ -1,0 +1,14 @@
+{
+  "text": {
+    "name": "Prism Cross",
+    "description": "Cross two arcs of light in a single strike."
+  },
+  "action": "battle/artes/prism-cross",
+  "rules": {
+    "tp_cost": 7,
+    "required_level": 4,
+    "learn_on_level_up": true,
+    "action_range": 75.0,
+    "capabilities": { "family": "basic", "offensive": true }
+  }
+}
