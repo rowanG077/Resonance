@@ -202,17 +202,10 @@ impl Expressions {
             Op::Calculate(0) => self.result = self.values.pop(),
             Op::Calculate(op @ 1..=8) => {
                 if let Some(mut slot) = self.values.pop() {
-                    let changed = slot.scalar().map(|value| {
-                        Value::Scalar(match op {
-                            1 | 3 => value.wrapping_add(1),
-                            2 | 4 => value.wrapping_sub(1),
-                            5 => value.wrapping_neg(),
-                            6 => value,
-                            7 => !value,
-                            8 => i32::from(value == 0),
-                            _ => unreachable!(),
-                        })
-                    });
+                    let changed = slot
+                        .scalar()
+                        .and_then(|value| semantics::calculator_unary_value(op, value))
+                        .map(Value::Scalar);
                     if op <= 4 {
                         self.store(Slot {
                             value: changed,
