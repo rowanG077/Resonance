@@ -5,6 +5,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
+pub const BINDINGS: &str = "bindings/artes.jsonc";
 pub type Key = crate::resources::Key<Entry>;
 impl crate::resources::Resource for Entry {
     const FAMILY: &'static str = "arte";
@@ -125,7 +126,7 @@ impl Catalogue {
             learning.insert(owner.clone(), ordered);
         }
         let mut catalogue = Self::new(entries, learning)?;
-        catalogue.native_priority = library.native_priorities::<Entry>("bindings/artes.jsonc")?;
+        catalogue.native_priority = library.native_priorities::<Entry>(BINDINGS)?;
         Ok(catalogue)
     }
 }

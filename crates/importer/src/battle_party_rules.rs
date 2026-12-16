@@ -350,7 +350,10 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
     use resonance_content::{action, resources::NativeBindings};
     let mut audio = crate::battle_audio::sound_keys(destination.path())?;
     let arte_bindings: NativeBindings<resonance_content::arte::document::Entry> =
-        crate::authoring::read_json(destination.path(), "bindings/artes.jsonc")?;
+        crate::authoring::read_json(
+            destination.path(),
+            resonance_content::arte::document::BINDINGS,
+        )?;
     let mut artes = BTreeMap::new();
     for (_, key) in arte_bindings.iter() {
         if !artes.contains_key(key) {
