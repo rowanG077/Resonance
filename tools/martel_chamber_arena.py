@@ -1,0 +1,171 @@
+"""Rebuild the Glass Choir battle floor and the surrounding temple arcade."""
+
+import argparse
+import json
+from math import cos, pi, sin, tan, tau
+from pathlib import Path
+
+from martel_chamber import (
+    BLOCKS,
+    BORDER,
+    DEFAULT_OUTPUT,
+    PAVING,
+    TOP,
+    Mesh,
+    gallery,
+    panel,
+    polar,
+    round_tile,
+    shaft,
+)
+
+ARENA = "battle/arenas/martel-chamber"
+BAYS = 12
+WALL = 1430
+HALF = WALL * tan(pi / BAYS)
+
+
+def rotunda(out):
+    floor, seal, trim, shell = (Mesh(s) for s in ("stone", "seal", "edge", "vault"))
+    # Inlaid altar seal, clay paving and the same braid as the field.
+    round_tile(seal, 0, 0, -1, 397, (345, 348, 318), 0xFFFFEC)
+    trim.band(0, 0, -1, -1, 394, 411, (0xB28D48, 0xF5D487), 96)
+    for i in range(48):
+        a, b = tau * i / 48, tau * (i + 1) / 48
+        for r, s, rect, color in [
+            (410, 642, PAVING, 0xFCE7CE),
+            (642, 806, PAVING, 0xF2E0C0),
+            (806, 872, BORDER, 0xFFE6A5),
+            (872, 921, TOP, 0xEED8B0),
+        ]:
+            panel(
+                floor,
+                rect,
+                [
+                    polar(0, 0, -1, r, a),
+                    polar(0, 0, -1, r, b),
+                    polar(0, 0, -1, s, b),
+                    polar(0, 0, -1, s, a),
+                ],
+                color,
+            )
+        for z in range(-604, -4, 120):
+            panel(
+                floor,
+                BLOCKS,
+                [
+                    polar(0, 0, z, 929, a),
+                    polar(0, 0, z, 929, b),
+                    polar(0, 0, z + 120, 929, b),
+                    polar(0, 0, z + 120, 929, a),
+                ],
+                0x756349,
+            )
+    for r, s in [(639, 645), (803, 809), (870, 876)]:
+        trim.band(0, 0, 0, 0, r, s, (0x433622, 0xBC9960), 96)
+    trim.band(0, 0, 0, -5, 919, 933, (0xCCA165, 0x564528), 96)
+    trim.band(0, 0, -5, -25, 933, 933, (0xA58054, 0x302719), 96)
+    # The near half of the shell faces away from the camera. The distant
+    # half closes the vault when the view swings between two arches.
+    joints = []
+    for i in range(BAYS):
+        yaw = tau * i / BAYS
+        joints.append((f"bay-{i:02}", [-WALL * sin(yaw), WALL * cos(yaw), 0], yaw))
+        a = yaw + pi / 2 + pi / BAYS
+        b = a - tau / BAYS
+        radius = (WALL + 27) / cos(pi / BAYS)
+        shell.face(
+            [0x060707, 0x060707, 0x182118, 0x182118],
+            polar(0, 0, -640, radius, a),
+            polar(0, 0, -640, radius, b),
+            polar(0, 0, 1120, radius, b),
+            polar(0, 0, 1120, radius, a),
+        )
+        shell.face(
+            0x141910,
+            polar(0, 0, 1120, radius, a),
+            polar(0, 0, 1120, radius, b),
+            (0, 0, 1570),
+        )
+    floor.write(out / "dais.glb", seal, trim, shell, joints=joints)
+    return joints
+
+
+def bay(out):
+    stone, carving, pillars, bronze, glow = (
+        Mesh(n) for n in ("wall", "arch", "pillar", "gilt", "light")
+    )
+    gallery(stone, carving, -HALF, HALF, 0, -48)
+    # One column per panel. The neighboring panel supplies its other jamb.
+    shaft(pillars, -HALF + 24, -62, -120, 84, 906)
+    shaft(pillars, 0, -168, -410, 79, 475)
+    for a, b, r, s, color in [
+        (64, 84, 83, 98, (0x655137, 0xB49259)),
+        (84, 101, 98, 97, (0x4B3724, 0xF5DFA8)),
+        (101, 106, 97, 64, (0xB29555, 0xF9D280)),
+        (106, 128, 64, 43, (0xF5B456, 0xFFFAAD)),
+        (128, 178, 42, 19, (0xFFE998, 0xFFF9DA)),
+        (178, 212, 19, 0, (0xFFF9DA, 0xFFBB55)),
+    ]:
+        bronze.band(0, -168, a, b, r, s, color, 12)
+    glow.halo(0, -219, 147, 200, 215, 0xFFCD65, 126)
+    glow.halo(0, -222, 151, 82, 107, 0xFFFFBF, 184)
+    stone.write(out / "arcade.glb", carving, pillars, bronze, glow)
+
+
+def model(mesh, textures, materials):
+    return {
+        "mesh": f"{ARENA}/{mesh}.glb",
+        "textures": [
+            f"fields/martel-temple-0{field}/textures/part-0-texture-{slot}.ktx2"
+            for field, slot in textures
+        ],
+        "materials": [{"meshes": [i], **m} for i, m in enumerate(materials)],
+    }
+
+
+def arena(out):
+    out.mkdir(parents=True, exist_ok=True)
+    joints = rotunda(out)
+    bay(out)
+
+    def surface(i):
+        return {"color": {"texture": i}, "cull": "none"}
+
+    base = model(
+        "dais", [(307, 0), (309, 1)], [surface(0), surface(1), {"cull": "none"}, {}]
+    )
+    wall = model(
+        "arcade",
+        [(307, 0), (309, 0), (307, 1)],
+        [
+            surface(0),
+            surface(1),
+            surface(2),
+            {"cull": "none"},
+            {"blend": True, "depth_write": False, "cull": "none"},
+        ],
+    )
+    # Each joint can fade independently as the view turns.
+    doc = {
+        "light_position": [300, 800, -200],
+        "actor_color": [64, 64, 68, 255],
+        "fog": {"color": [21, 24, 17, 255], "start": 650, "end": 4650},
+        "fade_step": 255,
+        "layers": [{"name": "rotunda", "model": base}]
+        + [
+            {"name": f"arch-{i:02}", "joint": joint, "minimum_alpha": 0, "model": wall}
+            for i, (joint, _, _) in enumerate(joints)
+        ],
+    }
+    (out / "arena.jsonc").write_text(
+        json.dumps(doc, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+if __name__ == "__main__":
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument(
+        "--output", type=Path, default=DEFAULT_OUTPUT, help="mod directory to write"
+    )
+    arena(args.parse_args().output / ARENA)
