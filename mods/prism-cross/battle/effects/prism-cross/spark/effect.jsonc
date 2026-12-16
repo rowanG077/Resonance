@@ -1,0 +1,37 @@
+{
+  "templates": {
+    "glint": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 12,
+        "fade_from": 2,
+        "fade": [0, 0, 0, 25],
+        "state": {
+          "colors": [[255, 194, 77, 248], [0, 0, 0, 0]],
+          "geometry": { "Size": { "value": [13, 13, 0], "velocity": [-0.8, -0.8, 0] } },
+          "uv": [65, 1, 30, 30]
+        }
+      },
+      "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0" } }
+    }
+  },
+  "programs": [[
+    { "kind": "spawn", "particle": "glint", "birth": { "size": [34, 34, 0], "lifetime": 6 } },
+    { "kind": "spawn", "particle": "glint", "birth": { "velocity": [-4, 2, 0] } },
+    { "kind": "spawn", "particle": "glint", "birth": { "velocity": [4, -2, 0] } },
+    { "kind": "spawn", "particle": "glint", "birth": { "velocity": [2, 4, 0] } },
+    { "kind": "spawn", "particle": "glint", "birth": { "velocity": [-2, -4, 0] } },
+    { "kind": "spawn", "particle": "glint", "at": 3, "birth": { "velocity": [0, 3, 0] } },
+    { "kind": "spawn", "particle": "glint", "at": 3, "birth": { "velocity": [0, -3, 0] } },
+    { "kind": "spawn", "particle": "glint", "at": 3, "birth": { "velocity": [3, 0, 0] } },
+    { "kind": "spawn", "particle": "glint", "at": 3, "birth": { "velocity": [-3, 0, 0] } }
+  ]],
+  "artwork": {
+    "textures": {
+      "bank-0": [{
+        "images": [{ "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2", "size": [512, 512] }],
+        "sampler": { "wrap": ["clamp", "clamp"] }
+      }]
+    }
+  }
+}
