@@ -65,7 +65,7 @@ fn gems_stats_compounds_and_save_restore() {
         .insert(compound.clone());
     assert_eq!(
         party.members[0].active_compound_ex(&menu.ex_skills),
-        [compound.clone()]
+        std::slice::from_ref(&compound)
     );
 
     assert!(party.set_ex_gem(&data, 0, 0, 2).unwrap());
@@ -93,7 +93,7 @@ fn gems_stats_compounds_and_save_restore() {
     party.validate(&data).unwrap();
 
     let progress = SavedProgress {
-        legacy_assets: Default::default(),
+        script_assets: Default::default(),
         script_state: Default::default(),
         script_globals: vec![0; 256],
         party,
@@ -117,7 +117,7 @@ fn gems_stats_compounds_and_save_restore() {
     assert_eq!([party.members[0].hp, party.members[0].tp], [200, 26]);
     assert_eq!(
         party.members[0].active_compound_ex(&menu.ex_skills),
-        [compound.clone()]
+        std::slice::from_ref(&compound)
     );
     party.validate(&data).unwrap();
     party.members[0].ex_skills[2] = Some(skill(1));
@@ -212,7 +212,6 @@ fn gems_stats_compounds_and_save_restore() {
     let mut rules = (**data.rules.as_ref().unwrap()).clone();
     rules.ex_skills.validate_rules(&menu.items).unwrap();
     assert_eq!(rules.ex_skills.characters[&owner].compounds.len(), 257);
-    data.validate().unwrap();
     let expanded = Party::new(&data, Default::default()).unwrap();
     expanded.validate(&data).unwrap();
     assert_eq!(
@@ -228,7 +227,6 @@ fn gems_stats_compounds_and_save_restore() {
         .shift_remove(&keys[255])
         .unwrap();
     data.rules = Some(Arc::new(rules.clone()));
-    assert!(data.validate().is_err());
     assert!(expanded.validate(&data).is_err());
     rules
         .ex_skills

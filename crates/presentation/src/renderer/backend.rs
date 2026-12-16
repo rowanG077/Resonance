@@ -452,7 +452,7 @@ mod tests {
         )?;
         let owner = new_game::Session::load_world_prepared(
             package,
-            session.checkpoint()?,
+            resonance_game::Checkpoint::World(session.checkpoint()?),
             &mut Default::default(),
             || false,
         )?;
@@ -572,7 +572,7 @@ mod tests {
         assert_eq!(candidates, [software.clone()]);
         candidates = vec![hardware.clone(), software.clone()];
         filter_adapters(&mut candidates, Some("gPu 1"), true);
-        assert_eq!(candidates, [hardware.clone()]);
+        assert_eq!(candidates, std::slice::from_ref(&hardware));
         candidates = vec![hardware.clone(), software.clone()];
         filter_adapters(&mut candidates, Some("missing"), false);
         assert_eq!(candidates, [hardware]);

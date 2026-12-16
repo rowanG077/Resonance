@@ -314,10 +314,61 @@ impl Session {
         }
         Travel::new(state, assets.movement.clone())
     }
+    /// Reuse normal field-exit placement when a saved room no longer exists.
+    /// Before the first world visit, use the starting village's perimeter.
+    pub fn recover_field(
+        field: crate::field::FieldCheckpoint,
+        prepared: &super::Prepared,
+    ) -> Result<Self> {
+        let data = prepared
+            .resources
+            .session_data
+            .as_ref()
+            .context("missing world definitions")?;
+        let (world, target) = match &field.progress.party.travel.overworld {
+            Some(state) => (state.world, resonance_events::WorldTarget::Resume),
+            None => {
+                let library = prepared.resources.namespace().map_err(anyhow::Error::msg)?;
+                let key = library.native_key::<resonance_content::overworld::Landmark>(
+                    symphonia_constants::WorldLocationId::Iselia.into(),
+                )?;
+                let world = library
+                    .catalogue::<resonance_content::overworld::Landmark>()?
+                    .get(&key)?
+                    .world;
+                // Direction 2 places the party on the positive map-Z side of Iselia.
+                const ISELIA_EXIT_DIRECTION: i16 = 2;
+                (
+                    world,
+                    resonance_events::WorldTarget::Landmark {
+                        key,
+                        direction: ISELIA_EXIT_DIRECTION,
+                    },
+                )
+            }
+        };
+        let persistent = field.progress.into_state(data)?;
+        Self::return_to_target(
+            prepared.assets(world, &persistent)?,
+            &target,
+            persistent,
+            crate::clock::PlayTime::resume(field.played_ticks),
+        )
+    }
+
     /// The field owner keeps its live VM until this prepared return succeeds.
     pub fn return_from_field(
         assets: Arc<Assets>,
         request: &resonance_events::WorldTransition,
+        persistent: PersistentState,
+        play_time: crate::clock::PlayTime,
+    ) -> Result<Self> {
+        Self::return_to_target(assets, &request.target, persistent, play_time)
+    }
+
+    fn return_to_target(
+        assets: Arc<Assets>,
+        target: &resonance_events::WorldTarget,
         mut persistent: PersistentState,
         play_time: crate::clock::PlayTime,
     ) -> Result<Self> {
@@ -333,7 +384,7 @@ impl Session {
             &persistent.script_state,
             assets.resources.namespace().map_err(anyhow::Error::msg)?,
         ))?;
-        let mut state = match &request.target {
+        let mut state = match target {
             resonance_events::WorldTarget::Resume => party
                 .travel
                 .overworld
@@ -1295,9 +1346,6 @@ impl Session {
                     name: post.name.clone(),
                 });
                 self.refresh_locations()?;
-                return Ok(());
-            }
-            if contact.blocked {
                 return Ok(());
             }
         }

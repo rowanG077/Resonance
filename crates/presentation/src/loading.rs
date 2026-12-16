@@ -122,6 +122,24 @@ impl Resident {
             .filter_map(std::sync::Weak::upgrade)
             .find_map(|scope| scope.files.as_ref()?.read(path).ok())
     }
+    /// Slot previews and selected saves use the same definitions, including
+    /// command-line loads that start before common preparation completes.
+    pub(super) fn save_data(
+        &self,
+        root: &Path,
+    ) -> Result<Arc<resonance_content::session::SessionData>> {
+        if let Some(common) = self.common.get() {
+            return Ok(common.data.clone());
+        }
+        let library = self.library(root)?;
+        let mut snapshot = library.snapshot();
+        resonance_content::preparation::records(&mut snapshot, &|| false)?;
+        let files = Files::from_snapshot(snapshot, || false, self.diagnostics.clone())?;
+        Ok(Arc::new(resonance_content::session::SessionData::load(
+            &files,
+        )?))
+    }
+
     /// Restart opens a new library and drops the resident preparations.
     pub fn library(&self, root: &Path) -> Result<resonance_content::library::Library> {
         if let Some(library) = &self.library {
@@ -143,7 +161,6 @@ impl Resident {
 pub(super) struct Cache {
     pub common: Arc<std::sync::OnceLock<Arc<startup::Common>>>,
     pub audio: super::field_audio::Cache,
-    pub service_scripts: symphonia_script_tools::PreparationCache,
     /// The most recently captured field's bytes, while that field is still alive.
     pub previous: std::sync::Weak<Files>,
 }
@@ -300,48 +317,73 @@ impl Pending {
         resident: &Resident,
     ) -> Result<Self> {
         let library = resident.library(&root)?;
-        let cache = resident.cache.clone();
+        let resident = resident.clone();
         let diagnostics = resident.diagnostics.clone();
         Self::spawn("session start / saved checkpoint", move |stop| {
-            let checkpoint = checkpoint
-                .map(|bytes| resonance_persistence::decode::<super::saves::SceneCheckpoint>(&bytes))
-                .transpose()?;
-            let mut cache = cache.lock().unwrap();
-            let checkpoint = match checkpoint.map(|save| save.into_parts().1) {
-                Some(super::saves::SceneCheckpoint::World(saved)) => {
-                    let assets = saved.progress.assets()?.cloned().collect::<Vec<_>>();
-                    let models = super::overworld::Package::required_models(
+            use super::new_game::{Session, UnplayablePosition};
+            use super::saves::SceneCheckpoint;
+            let cancelled = || stop.load(Ordering::Relaxed);
+            let Some(bytes) = checkpoint else {
+                return Session::capture_start(
+                    &library,
+                    None,
+                    initial_preferences,
+                    &mut resident.cache.lock().unwrap(),
+                    diagnostics,
+                    cancelled,
+                );
+            };
+            let (_, mut saved) =
+                resonance_persistence::decode::<SceneCheckpoint>(&bytes)?.into_parts();
+            // Resolve saved keys before either scene gathers models or script dependencies.
+            saved.validate_location()?;
+            saved
+                .progress_mut()
+                .recover(resident.save_data(&root)?.as_ref())?;
+            let mut cache = resident.cache.lock().unwrap();
+            if let SceneCheckpoint::Field(field) = &saved {
+                let fields =
+                    library.catalogue::<resonance_content::field::document::Definition>()?;
+                if fields.resolve(&field.field).is_ok() {
+                    match Session::capture_start(
                         &library,
-                        &saved.progress.party,
-                        &assets,
-                    )?;
-                    let package = Arc::new(super::overworld::Package::capture_for(
-                        &library,
-                        &mut cache,
+                        Some(field.clone()),
                         None,
-                        &assets,
-                        &models,
-                        || stop.load(Ordering::Relaxed),
-                        diagnostics,
-                    )?);
-                    return super::new_game::Session::load_world_prepared(
-                        package,
-                        saved,
                         &mut cache,
-                        || stop.load(Ordering::Relaxed),
+                        diagnostics.clone(),
+                        cancelled,
+                    ) {
+                        Err(error)
+                            if !field.starts_new_game_plus()
+                                && error.is::<UnplayablePosition>() =>
+                        {
+                            warn!("Returning to the world map from {}: {error:#}", field.field);
+                        }
+                        result => return result,
+                    }
+                } else {
+                    warn!(
+                        "Saved field {} is unavailable, returning to the world map",
+                        field.field
                     );
                 }
-                Some(super::saves::SceneCheckpoint::Field(saved)) => Some(saved),
-                None => None,
-            };
-            super::new_game::Session::capture_start(
+            }
+            let assets = saved.progress().assets()?.cloned().collect::<Vec<_>>();
+            let models = super::overworld::Package::required_models(
                 &library,
-                checkpoint,
-                initial_preferences,
+                &saved.progress().party,
+                &assets,
+            )?;
+            let package = Arc::new(super::overworld::Package::capture_for(
+                &library,
                 &mut cache,
+                None,
+                &assets,
+                &models,
+                cancelled,
                 diagnostics,
-                || stop.load(Ordering::Relaxed),
-            )
+            )?);
+            Session::load_world_prepared(package, saved, &mut cache, cancelled)
         })
     }
 }
@@ -530,15 +572,25 @@ impl<T: Send + 'static> Drop for Task<T> {
     }
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct Transitions<'w> {
+    startup: startup::Status<'w>,
+    pending: Option<Res<'w, Pending>>,
+    field: Option<Res<'w, FieldPending>>,
+    title_return: Option<Res<'w, super::game_over::Returning>>,
+}
+
 pub(super) fn black_hold(
-    startup: startup::Status,
-    pending: Option<Res<Pending>>,
-    field: Option<Res<FieldPending>>,
+    Transitions {
+        startup,
+        pending,
+        field,
+        title_return,
+    }: Transitions,
     session: Option<Res<super::new_game::Session>>,
     resident: Res<Resident>,
     mut outputs: ResMut<Assets<super::materials::TitleOutput>>,
     battle: Option<Res<super::battle::Owner>>,
-    title_return: Option<Res<super::game_over::Returning>>,
     art: Option<Res<super::field_view::Art>>,
     mut overlays: Query<&mut Camera, With<super::FieldOverlayCamera>>,
 ) {
@@ -551,10 +603,7 @@ pub(super) fn black_hold(
     let retain = !transition
         && field_loading
         && art.is_some_and(|art| {
-            art.retaining_output
-                && session
-                    .as_ref()
-                    .is_some_and(|s| s.field_key() == Some(&art.map))
+            art.retaining_output && session.as_ref().is_some_and(|s| art.belongs_to(s))
         });
     for mut camera in &mut overlays {
         if matches!(camera.output_mode, bevy::camera::CameraOutputMode::Skip) != retain {
