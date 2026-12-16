@@ -272,6 +272,7 @@ impl Drawing<'_> {
             .unwrap();
         if formation < 4 {
             self.frame([328., 18., 292., 32.])?;
+            let mode = usize::from(page.control_mode());
             let mut x = 340.;
             for (index, key) in ["tech_manual", "tech_semi_auto", "tech_auto_mode"]
                 .into_iter()
@@ -279,7 +280,7 @@ impl Drawing<'_> {
             {
                 let label = data.label(key)?;
                 let width = self.text_width(label, 18.)?;
-                let selected = index == usize::from(page.control_mode());
+                let selected = index == mode;
                 if focus == Focus::Control && selected {
                     self.highlight([x, 22., width, 20.], 255);
                     anchor = [x, 30.];
