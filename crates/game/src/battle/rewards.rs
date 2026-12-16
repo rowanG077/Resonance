@@ -6,7 +6,7 @@ use resonance_content::{
     arte::Catalogue,
     grade::Benefit,
     menu_data::Title,
-    monster::Monster,
+    monster::{BonusDrops, Monster},
     session::{MAX_EXPERIENCE, MAX_GALD, SessionData},
 };
 use resonance_content::{
@@ -26,6 +26,7 @@ pub struct EnemyReward {
     pub gald: u32,
     pub drops: [Option<ItemKey>; 2],
     pub drop_chances: [u8; 2],
+    pub bonus_drops: BonusDrops,
 }
 
 impl EnemyReward {
@@ -44,6 +45,7 @@ impl EnemyReward {
             gald: stats.gald,
             drops: monster.drops.clone(),
             drop_chances: monster.drop_chances,
+            bonus_drops: monster.bonus_drops.clone(),
         })
     }
 }
@@ -113,6 +115,7 @@ pub struct MaximumVitalAward {
 
 pub struct RewardInput<'a> {
     pub enemies: &'a [EnemyReward],
+    pub formation_drops: &'a [BonusDrops],
     pub formation_count: usize,
     pub maximum_combo: u16,
     pub technical_smash_bonus: u8,
@@ -160,14 +163,8 @@ pub fn award(
             .checked_mul(10)
             .context("Grade Shop combo experience overflow")?;
     }
-    let (maximum_vitals, advancement, happiness) = rewards.apply(
-        &mut party,
-        session,
-        techniques,
-        titles,
-        &input.modifiers,
-        &mut random,
-    )?;
+    let (maximum_vitals, advancement, happiness) =
+        rewards.apply(&mut party, session, techniques, titles, &input, &mut random)?;
     Ok(Awarded {
         party,
         random,
@@ -211,6 +208,18 @@ fn happiness_chance(luck: u16) -> u32 {
     (u32::from(luck) / 20 + 5).min(100)
 }
 
+fn item_bonus(modifiers: &RewardModifiers, can_help: bool, random: &mut GameplayRandom) -> u8 {
+    let bonus = modifiers.item_drop_bonus;
+    if can_help
+        && let Some(luck) = modifiers.happiness_luck
+        && succeeds(happiness_chance(luck), 100, || random.next_u32())
+    {
+        bonus.saturating_add(10)
+    } else {
+        bonus
+    }
+}
+
 /// Increase and EXP Plus take precedence over the low-HP Tough bonus.
 pub(super) fn experience_bonus_percent(increase: bool, tough: bool, hp: i32, maximum: i32) -> u8 {
     if increase {
@@ -223,14 +232,65 @@ pub(super) fn experience_bonus_percent(increase: bool, tough: bool, hp: i32, max
 }
 
 impl Rewards {
+    fn add_drop(&mut self, item: &ItemKey, count: u8) -> Result<&mut ItemAward> {
+        let index = self
+            .items
+            .iter()
+            .position(|award| &award.item == item)
+            .unwrap_or_else(|| {
+                self.items.push(ItemAward {
+                    item: item.clone(),
+                    count: 0,
+                    overflow: false,
+                    discoveries: Vec::new(),
+                });
+                self.items.len() - 1
+            });
+        let award = &mut self.items[index];
+        award.count = award
+            .count
+            .checked_add(u16::from(count))
+            .context("victory item quantity overflow")?;
+        Ok(award)
+    }
+
+    fn bonus_drops(&mut self, input: &RewardInput<'_>, random: &mut GameplayRandom) -> Result<()> {
+        let halves = combined_multiplier_halves(input.formation_count)?;
+        let chance = |base, bonus| drop_chance(base, input.technical_smash_bonus, bonus, halves);
+        for drops in input
+            .enemies
+            .iter()
+            .map(|enemy| &enemy.bonus_drops)
+            .chain(input.formation_drops)
+        {
+            let can_help = drops.values().any(|drop| {
+                drop.modifiers
+                    && drop.chance > 0
+                    && chance(drop.chance, input.modifiers.item_drop_bonus) < 100
+            });
+            let bonus = item_bonus(&input.modifiers, can_help, random);
+            for (item, drop) in drops {
+                let percent = if drop.modifiers && drop.chance > 0 {
+                    chance(drop.chance, bonus)
+                } else {
+                    u32::from(drop.chance)
+                };
+                if succeeds(percent, 100, || random.next_u32()) {
+                    self.add_drop(item, drop.count)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn calculate(input: &RewardInput<'_>, random: &mut GameplayRandom) -> Result<Self> {
         let &RewardInput {
             enemies,
             formation_count,
-            maximum_combo: _,
             technical_smash_bonus,
             level_difference,
             ref modifiers,
+            ..
         } = input;
         let multiplier_halves = combined_multiplier_halves(formation_count)?;
         ensure!(
@@ -260,13 +320,7 @@ impl Rewards {
                         multiplier_halves,
                     ) < 100
             });
-            let mut item_bonus = modifiers.item_drop_bonus;
-            if bonus_can_help
-                && let Some(luck) = modifiers.happiness_luck
-                && succeeds(happiness_chance(luck), 100, || random.next_u32())
-            {
-                item_bonus = item_bonus.saturating_add(10);
-            }
+            let item_bonus = item_bonus(modifiers, bonus_can_help, random);
             for slot in 0..2 {
                 if let Some(item) = &enemy.drops[slot]
                     && succeeds(
@@ -280,20 +334,10 @@ impl Rewards {
                         || random.next_u32(),
                     )
                 {
-                    let index = reward.items.iter().position(|award| &award.item == item);
-                    let award = if let Some(index) = index {
-                        &mut reward.items[index]
-                    } else {
-                        reward.items.push(ItemAward {
-                            item: item.clone(),
-                            count: 0,
-                            overflow: false,
-                            discoveries: Vec::new(),
-                        });
-                        reward.items.last_mut().unwrap()
-                    };
-                    award.count += 1;
-                    award.discoveries.push((enemy.monster.clone(), slot));
+                    reward
+                        .add_drop(item, 1)?
+                        .discoveries
+                        .push((enemy.monster.clone(), slot));
                 }
             }
             reward.experience = reward
@@ -375,7 +419,13 @@ impl Rewards {
                 .get(character)
                 .copied()
                 .unwrap_or_default();
-            if member.level >= 250 || member.hp == 0 || member.ailments.petrified {
+            if member.level >= session.max_level() || member.hp == 0 || member.ailments.petrified {
+                continue;
+            }
+            let level = usize::from(member.level);
+            let span = session.experience[level + 1] - session.experience[level];
+            // Equal thresholds give no EXP interval for a growth roll.
+            if span == 0 {
                 continue;
             }
             for (index, enabled) in skills.into_iter().enumerate() {
@@ -389,14 +439,6 @@ impl Rewards {
                 if !enabled || gain == 0 || before >= cap {
                     continue;
                 }
-                let level = usize::from(member.level);
-                let span = session
-                    .experience
-                    .get(level + 1)
-                    .zip(session.experience.get(level))
-                    .and_then(|(&next, &current)| next.checked_sub(current))
-                    .filter(|&span| span != 0)
-                    .context("invalid maximum-vital growth EXP interval")?;
                 if !succeeds(experience, span, || random.next_u32()) {
                     continue;
                 }
@@ -421,13 +463,14 @@ impl Rewards {
         session: &SessionData,
         techniques: &Catalogue,
         titles: &BTreeMap<TitleKey, Title>,
-        modifiers: &RewardModifiers,
+        input: &RewardInput<'_>,
         random: &mut GameplayRandom,
     ) -> Result<(
         Vec<MaximumVitalAward>,
         Vec<Advancement>,
         Vec<HappinessAward>,
     )> {
+        let modifiers = &input.modifiers;
         let formation = party.formation.clone();
         for character in &formation {
             party.member_index(character).map_err(anyhow::Error::msg)?;
@@ -512,11 +555,8 @@ impl Rewards {
             let index = party.member_index(character).map_err(anyhow::Error::msg)?;
             let member = &party.members[index];
             let before = member.level;
-            if before >= 250
-                || session
-                    .experience
-                    .get(usize::from(before) + 1)
-                    .is_none_or(|&threshold| member.experience < threshold)
+            if before >= session.max_level()
+                || member.experience < session.experience[usize::from(before) + 1]
             {
                 continue;
             }
@@ -553,23 +593,25 @@ impl Rewards {
                 });
             }
         }
+        // Keep the original drop, growth and skill draws independent of additions.
+        self.bonus_drops(input, random)?;
         for award in &mut self.items {
             let previous = party.items.get(&award.item).copied().unwrap_or_default();
-            let count = i8::try_from(award.count).context("victory item quantity exceeds limit")?;
+            let definition = session
+                .items
+                .get(&award.item)
+                .with_context(|| format!("missing awarded item {}", award.item))?;
+            let room = party.item_limit(definition).saturating_sub(previous);
+            let received = award.count.min(u16::from(room));
             for (monster, slot) in &award.discoveries {
                 party.monsters.entry(monster.clone()).or_default().drops[*slot] = true;
             }
-            party
-                .change_item(session, &award.item, count)
-                .map_err(anyhow::Error::msg)
-                .context("missing awarded item")?;
-            let received = party
-                .items
-                .get(&award.item)
-                .copied()
-                .unwrap_or_default()
-                .saturating_sub(previous);
-            award.overflow = u16::from(received) < award.count;
+            if received > 0 {
+                party
+                    .change_item(session, &award.item, i32::from(received))
+                    .map_err(anyhow::Error::msg)?;
+            }
+            award.overflow = received < award.count;
         }
         Ok((maximum_vitals, advancement, happiness_awards))
     }
@@ -615,7 +657,6 @@ pub(super) mod tests {
         let session = SessionData {
             rules: None,
             namespace: None,
-            version: 1,
             experience: vec![0, 0, 10, 30],
             initial: resonance_content::session::NewGameDefaults {
                 start_field: key(0),
@@ -719,6 +760,7 @@ pub(super) mod tests {
     fn input(enemies: &[EnemyReward]) -> RewardInput<'_> {
         RewardInput {
             enemies,
+            formation_drops: &[],
             formation_count: 1,
             maximum_combo: 0,
             technical_smash_bonus: 0,
@@ -734,6 +776,7 @@ pub(super) mod tests {
             gald,
             drops: [None, None],
             drop_chances: [0; 2],
+            bonus_drops: Default::default(),
         }
     }
 
@@ -1146,6 +1189,37 @@ pub(super) mod tests {
                 key::<resonance_content::characters::Entry>(5)
             ]
         );
+    }
+
+    #[test]
+    fn maximum_vital_growth_skips_flat_intervals_and_final_levels() {
+        let (mut session, techniques, titles, mut party) = reward_fixture();
+        party.members[0].base_stats[0] = 500;
+        let enemies = [enemy(10, 0)];
+        for (curve, level, expected) in [
+            (vec![0, 0, 0, 100], 1, 2),
+            (vec![0, 0, 10, 20], 3, 3),
+            (vec![0; 252], 250, 250),
+        ] {
+            session.experience = curve;
+            party.members[0].level = level;
+            let mut request = input(&enemies);
+            request
+                .modifiers
+                .maximum_vital_growth
+                .insert(key(1), [true; 2]);
+            let awarded = award(
+                party.clone(),
+                &session,
+                &techniques,
+                &titles,
+                request,
+                GameplayRandom::new(1),
+            )
+            .unwrap();
+            assert!(awarded.maximum_vitals.is_empty());
+            assert_eq!(awarded.party.members[0].level, expected);
+        }
     }
 
     #[test]

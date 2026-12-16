@@ -408,7 +408,7 @@ impl Owner {
                     json!({"kind": "happiness_experience", "character": character, "amount": amount}),
                 ResultNotice::HappinessGald { character, amount } =>
                     json!({"kind": "happiness_gald", "character": character, "amount": amount}),
-                ResultNotice::Technique { character, technique } =>
+                ResultNotice::Technique { character, technique, .. } =>
                     json!({"kind": "technique", "character": character, "technique": technique}),
                 ResultNotice::CompoundEx { character } =>
                     json!({"kind": "compound_ex", "character": character}),

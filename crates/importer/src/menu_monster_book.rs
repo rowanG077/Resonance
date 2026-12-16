@@ -85,7 +85,7 @@ fn monster(exe: &[u8], id: u8, source: &[u8], key: &monster::Key) -> Result<mons
         let rows = source
             .get(start..start + variants * 36)
             .context("truncated enemy variants")?;
-        for row in rows.chunks_exact(36) {
+        for row in rows.as_chunks::<36>().0 {
             statistics.push(variant(row)?);
         }
     }
@@ -117,6 +117,7 @@ fn monster(exe: &[u8], id: u8, source: &[u8], key: &monster::Key) -> Result<mons
             statistics,
             drops: [item(0x48)?, item(0x4a)?],
             drop_chances: [metadata[0x4e], metadata[0x4f]],
+            bonus_drops: Default::default(),
             grade: dol::u16(metadata, 0x1ea)? as i16,
             steal: item(0x4c)?,
             steal_chance: metadata[0x50],

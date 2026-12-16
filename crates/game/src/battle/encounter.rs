@@ -56,6 +56,7 @@ pub struct Enemies {
     /// Keep every declared resource, including reserves with no initial actor.
     pub resources: Vec<EnemyResource>,
     pub spawns: Vec<Spawn>,
+    pub formation_drops: Vec<resonance_content::monster::BonusDrops>,
     pub settings: Settings,
 }
 
@@ -104,10 +105,14 @@ fn enemies_from_formations<'a>(
     ensure!(!formations.is_empty(), "empty encounter");
     let mut resources: Vec<EnemyResource> = Vec::new();
     let mut spawns = Vec::new();
+    let mut formation_drops = Vec::new();
     let mut settings = None;
     for formation in formations {
         let row = definition(formation)
             .with_context(|| format!("unknown battle formation {formation}"))?;
+        if !row.bonus_drops.is_empty() {
+            formation_drops.push(row.bonus_drops.clone());
+        }
         let combined = settings.get_or_insert_with(|| row.settings());
         combined.escape_restricted |= row.escape_restricted;
         let actors = row.bind(|key, hidden_name| {
@@ -157,6 +162,7 @@ fn enemies_from_formations<'a>(
     Ok(Enemies {
         resources,
         spawns,
+        formation_drops,
         settings: settings.unwrap(),
     })
 }
@@ -314,6 +320,91 @@ mod tests {
     }
 
     #[test]
+    fn two_layers_award_monster_and_formation_drops_alongside_book_slots() -> Result<()> {
+        use crate::battle::rewards::{self, EnemyReward, RewardInput};
+        use resonance_events::{GameplayRandom, party::Party};
+        use source::item;
+
+        let inputs = inputs();
+        let mut original = inputs.catalogue.records[&monster("enemy")].clone();
+        original.drops = [Some(item(1)), Some(item(2))];
+        original.drop_chances = [100; 2];
+        source::write(
+            inputs.root.path(),
+            &monster("enemy").entry_path(),
+            &original,
+        )?;
+        let mods = tempfile::tempdir()?;
+        let layers = ["first", "second"].map(|name| mods.path().join(name));
+        for (root, id, count) in [(&layers[0], 3, 99), (&layers[1], 4, 1)] {
+            std::fs::create_dir(root)?;
+            std::fs::write(
+                root.join("overlay.sym"),
+                format!(
+                    r#"
+                script assets;
+                use assets::Library;
+                use assets::Monster;
+                use assets::Formation;
+                use std;
+                pub fn patch(original: Library) -> Library {{
+                    let mut library = original;
+                    let mut enemy = library.monsters["monsters/enemy"];
+                    enemy.bonus_drops = std::map::insert(enemy.bonus_drops, "{key}",
+                        Monster::BonusDrop {{ chance: 50, count: {count}, modifiers: true }});
+                    library.monsters["monsters/enemy"] = enemy;
+                    let mut group = library.formations["battle/formations/encounter"];
+                    group.bonus_drops = std::map::insert(group.bonus_drops, "{key}",
+                        Formation::BonusDrop {{ chance: 100, count: 2, modifiers: false }});
+                    library.formations["battle/formations/encounter"] = group;
+                    return library;
+                }}"#,
+                    key = item(id)
+                ),
+            )?;
+        }
+        let files = source::files(&Library::open_paths(inputs.root.path(), &layers)?)?;
+        let session = resonance_content::session::SessionData::load(&files)?;
+        let menus = session.rules.as_ref().unwrap();
+        let selected = enemies(&files, menus.monsters()?, &[formation("encounter")])?;
+        let roster = selected
+            .spawns
+            .iter()
+            .map(|spawn| {
+                let enemy = &selected.resources[spawn.resource];
+                EnemyReward::from_monster(&enemy.monster_key, &enemy.monster, spawn.variant)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let random = GameplayRandom::new(1);
+        let award = rewards::award(
+            Party::new(&session, Default::default())?,
+            &session,
+            &resonance_content::arte::Catalogue::load(&files)?,
+            &menus.titles,
+            RewardInput {
+                enemies: &roster,
+                formation_drops: &selected.formation_drops,
+                formation_count: 1,
+                maximum_combo: 0,
+                technical_smash_bonus: 100,
+                level_difference: 0,
+                modifiers: Default::default(),
+            },
+            random,
+        )?;
+        assert_eq!(award.party.monsters[&monster("enemy")].drops, [true; 2]);
+        assert_eq!(award.party.items[&item(4)], 4);
+        assert_eq!(award.party.items[&item(3)], 20);
+        let overflow = &award.rewards.items[2];
+        assert_eq!(
+            (&overflow.item, overflow.count, overflow.overflow),
+            (&item(3), 200, true)
+        );
+        assert_eq!(award.random, random);
+        Ok(())
+    }
+
+    #[test]
     fn automatic_placement_does_not_use_stored_coordinates() {
         let mut inputs = inputs();
         inputs.edit(|row| {
@@ -420,9 +511,8 @@ mod tests {
                 json!("items/missing")
             };
             source::write(inputs.root.path(), &monster(name).entry_path(), &value).unwrap();
-            let error = Library::open(inputs.root.path(), &[])
-                .err()
-                .expect("missing item was admitted");
+            let error =
+                Library::open(inputs.root.path(), &[]).expect_err("missing item was admitted");
             let message = format!("{error:#}");
             assert!(message.contains(&monster(name).entry_path()), "{message}");
             assert!(message.contains(property), "{message}");

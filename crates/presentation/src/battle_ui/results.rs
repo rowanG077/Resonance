@@ -332,10 +332,14 @@ impl Artwork {
                 }
                 ResultNotice::Technique {
                     character,
+                    name,
                     technique,
                 } => (
                     character,
-                    format!("Learned {}", self.menu_data.technique_text(technique)?.name),
+                    format!(
+                        "{name} acquired \"{}\"",
+                        self.menu_data.technique_text(technique)?.name
+                    ),
                 ),
                 ResultNotice::Title { character, title } => (
                     character,
@@ -772,6 +776,7 @@ mod tests {
             notices: vec![
                 ResultNotice::Technique {
                     character: regal.clone(),
+                    name: "R%s".into(),
                     technique: namespace
                         .native_key::<resonance_content::arte::document::Entry>(201)?,
                 },
