@@ -350,13 +350,15 @@ impl MenuOverlay {
             read,
             library,
             Default::default(),
-            server,
-            materials,
-            (&surface, [font.width, font.height]),
-            &dialogue.cursor,
             diagnostics,
-            inputs,
-            resident,
+            menu::MenuAssets {
+                server,
+                materials,
+                font: (&surface, [font.width, font.height]),
+                cursor: &dialogue.cursor,
+                inputs,
+                resident,
+            },
         )?;
         Ok(Self {
             font,
@@ -586,13 +588,15 @@ impl Artwork {
             read,
             library,
             experience,
-            server,
-            materials,
-            (&surfaces[9], [font.width, font.height]),
-            &spec.cursor,
             files.diagnostics(),
-            inputs.clone(),
-            resident,
+            menu::MenuAssets {
+                server,
+                materials,
+                font: (&surfaces[9], [font.width, font.height]),
+                cursor: &spec.cursor,
+                inputs: inputs.clone(),
+                resident,
+            },
         )?;
         let skits = skit::Artwork::new(materials, &surfaces[9], image_assets);
         let (fade_image, fade_surface) = fade::surface(materials, image_assets);
@@ -2397,7 +2401,7 @@ mod tests {
                 session.events().resources().clone(),
                 request.key.clone(),
                 session.audio_assets().clone(),
-                session.events().assets()?,
+                session.events().skit_assets()?,
                 || false,
             )?;
             session.field_mut().events.world.skit_request = Some(request);
@@ -2482,7 +2486,19 @@ mod tests {
                 MeshMaterial2d(backdrop_material),
             ));
             let server = app.world().resource::<AssetServer>().clone();
-            let field_art = crate::field_view::prepared_test_art(session.field_assets(), &server);
+            let field_art = crate::field_view::prepared_live_test_art(&session, &server);
+            let effects =
+                app.world_mut()
+                    .resource_scope(|world, mut meshes: Mut<Assets<Mesh>>| {
+                        crate::field_effects::Artwork::load(
+                            session.field_assets(),
+                            &server,
+                            &mut meshes,
+                            &mut world.resource_mut::<Assets<crate::materials::TitleSurface>>(),
+                            &files,
+                            None,
+                        )
+                    })?;
             let mut images = app.world_mut().remove_resource::<Assets<Image>>().unwrap();
             let mut materials = app
                 .world_mut()
@@ -2508,6 +2524,7 @@ mod tests {
                 .iter()
                 .chain(art.overlays.images())
                 .chain(art.menu.images())
+                .chain([&effects.flashback_mask])
                 .filter(|image| {
                     ![&unused_image, &essential_image, &map_image]
                         .iter()
@@ -2521,6 +2538,7 @@ mod tests {
             app.insert_resource(images)
                 .insert_resource(materials)
                 .insert_resource(art)
+                .insert_resource(effects)
                 .insert_resource(field_art)
                 .insert_resource(session);
             crate::field_weapons::without_models_for_test(app.world_mut());
@@ -2581,16 +2599,11 @@ mod tests {
                 .filter(|(_, essential)| *essential)
                 .map(|(material, _)| material.clone())
                 .collect();
+            // Native preparation uses the scene's retained UI canvases.
             let draws: Vec<_> = world
-                .query::<(
-                    &MeshMaterial2d<Surface>,
-                    &bevy::camera::visibility::RenderLayers,
-                )>()
+                .query_filtered::<&MeshMaterial2d<Surface>, With<UiGeometry>>()
                 .iter(world)
-                .filter(|(_, layers)| {
-                    layers.intersects(&bevy::camera::visibility::RenderLayers::layer(30))
-                })
-                .map(|(material, _)| material.0.clone())
+                .map(|material| material.0.clone())
                 .collect();
             assert!(!draws.is_empty(), "startup must prepare actual UI draws");
             assert!(

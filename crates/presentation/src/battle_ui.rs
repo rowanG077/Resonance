@@ -393,13 +393,15 @@ impl Artwork {
             &read,
             library,
             session.experience.clone().into(),
-            server,
-            materials,
-            (&ui.results[1].material, [font.width, font.height]),
-            &dialogue.cursor,
             diagnostics,
-            inputs,
-            resident,
+            menu::MenuAssets {
+                server,
+                materials,
+                font: (&ui.results[1].material, [font.width, font.height]),
+                cursor: &dialogue.cursor,
+                inputs,
+                resident,
+            },
         )?;
         Ok(Self {
             resolution: Default::default(),

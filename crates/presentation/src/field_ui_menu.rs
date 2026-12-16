@@ -257,6 +257,15 @@ struct MenuMaterial {
     material: Handle<Surface>,
 }
 
+pub(super) struct MenuAssets<'a> {
+    pub server: &'a AssetServer,
+    pub materials: &'a mut Assets<Surface>,
+    pub font: (&'a Handle<Surface>, [u32; 2]),
+    pub cursor: &'a resonance_content::font::UiTexture,
+    pub inputs: crate::input_icons::Prepared,
+    pub resident: &'a super::resident::Resident,
+}
+
 pub(super) struct MenuArtwork {
     library: resonance_content::library::Library,
     resolution: super::super::Resolution,
@@ -599,13 +608,15 @@ impl MenuArtwork {
         read: impl Fn(&str) -> Result<Vec<u8>>,
         library: &resonance_content::library::Library,
         experience: std::sync::Arc<[u32]>,
-        server: &AssetServer,
-        materials: &mut Assets<Surface>,
-        font: (&Handle<Surface>, [u32; 2]),
-        cursor: &resonance_content::font::UiTexture,
         diagnostics: &resonance_content::diagnostics::Diagnostics,
-        inputs: crate::input_icons::Prepared,
-        resident: &super::resident::Resident,
+        MenuAssets {
+            server,
+            materials,
+            font,
+            cursor,
+            inputs,
+            resident,
+        }: MenuAssets<'_>,
     ) -> Result<Self> {
         if let Some(common) = &resident.0.lock().unwrap().menu {
             return Ok(common.fresh(experience));
@@ -2226,6 +2237,13 @@ impl Drawing<'_> {
         self.plane -= 1;
         result
     }
+    fn item_sprite(&self, category: symphonia_constants::ItemCategory) -> Result<Option<[u32; 4]>> {
+        category
+            .index()
+            .checked_sub(1)
+            .map(|index| self.spec.sprite(Sprite::Items, index))
+            .transpose()
+    }
     fn sprite(&mut self, rect: [u32; 4], [x, y]: [f32; 2]) {
         self.sprite_color(rect, [x, y], [1.; 4]);
     }
@@ -2236,9 +2254,15 @@ impl Drawing<'_> {
         rect: [f32; 4],
         color: [f32; 4],
     ) -> Result<()> {
-        let sprite = self.spec.sprite(group, index)?;
-        let texture = MaterialKey::Texture(self.spec.sprite_texture(group, index));
-        self.quad_role(DrawRole::Content, texture, rect, glyph_uv(sprite), color);
+        if let Some((sprite, texture)) = self.spec.sprite_with_texture(group, index)? {
+            self.quad_role(
+                DrawRole::Content,
+                MaterialKey::Texture(texture),
+                rect,
+                glyph_uv(sprite),
+                color,
+            );
+        }
         Ok(())
     }
     fn sprite_rect(&mut self, sprite: [u32; 4], rect: [f32; 4], color: [f32; 4]) {
@@ -2682,6 +2706,16 @@ impl Drawing<'_> {
                 24.,
                 if bank == menu.bank { WHITE } else { DISABLED },
             )?;
+        }
+        if menu.slots.is_empty() {
+            self.frame([120., 60., 500., 306.])?;
+            let message = if menu.busy {
+                "Please wait..."
+            } else {
+                "Cannot read slots. Confirm to retry."
+            };
+            self.text(message, [160., 201.], 20., WHITE)?;
+            return Ok([336. + menu.bank as f32 * 144., 30.]);
         }
         let filled = !menu.busy
             && menu.focus == SlotFocus::List
