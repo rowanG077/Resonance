@@ -19,8 +19,9 @@ struct Report {
 struct Preparation {
     map: resonance_content::field::document::Key,
     started: Instant,
-    // Prefetch has no live artwork yet. A final submission belongs to one model revision.
-    model_revision: Option<u64>,
+    // Prefetch has no live artwork. A final submission belongs to one revision,
+    // even when a new field package replaces a previous visit to the same map.
+    model_revision: Option<Arc<()>>,
     samples: u32,
 }
 #[derive(SystemParam)]
@@ -30,6 +31,12 @@ struct Gpu<'w, 's> {
     cameras: Query<'w, 's, &'static Msaa, With<super::FieldCamera>>,
 }
 impl Preparation {
+    fn matches(&self, art: &Art) -> bool {
+        self.model_revision
+            .as_ref()
+            .is_some_and(|revision| Arc::ptr_eq(revision, &art.model_revision))
+    }
+
     fn retire(&self, commands: &mut Commands) {
         commands.remove_resource::<Preparation>();
     }
@@ -50,12 +57,16 @@ pub(super) fn install(app: &mut App) {
             (retire, resolve_prefetch, begin, complete, guard)
                 .chain()
                 .after(super::field_view::FieldPreparation)
+                // A saved world owns the readiness flag while the previous
+                // field is still installed. That field must not reactivate it.
+                .run_if(not(resource_exists::<crate::overworld::warm::Candidate>))
                 .run_if(super::battle::field_running),
         )
         .add_systems(
             Last,
             capture_frame
                 .after(crate::native::Compile)
+                .run_if(not(resource_exists::<crate::overworld::warm::Candidate>))
                 .run_if(super::battle::field_running),
         );
     app.sub_app_mut(bevy::render::RenderApp)
@@ -82,8 +93,7 @@ fn prepare_capture(
     art: Option<ResMut<Art>>,
     effects: Option<Res<super::field_effects::Artwork>>,
     server: Res<AssetServer>,
-    preparation: Option<Res<Preparation>>,
-    shared: Res<Shared>,
+    (preparation, shared): (Option<Res<Preparation>>, Res<Shared>),
     gpu: Gpu,
     mut exit: crate::diagnostics::Fatal,
 ) {
@@ -93,9 +103,7 @@ fn prepare_capture(
     let Some(effects) = effects else { return };
     let samples = gpu.cameras.single().map_or(1, Msaa::samples);
     let mut report = shared.0.lock().unwrap();
-    if preparation.is_none_or(|p| {
-        p.map != art.map || p.samples != samples || p.model_revision != Some(art.model_revision)
-    }) {
+    if preparation.is_none_or(|p| p.samples != samples || !p.matches(&art)) {
         art.gpu = None;
         match super::field_view::image_ready(&server, &gpu.images, &effects.flashback_mask) {
             Ok(true) => {}
@@ -108,7 +116,7 @@ fn prepare_capture(
         let preparation = Preparation {
             map: art.map.clone(),
             started: Instant::now(),
-            model_revision: Some(art.model_revision),
+            model_revision: Some(art.model_revision.clone()),
             samples,
         };
         *report = Report {
@@ -132,8 +140,7 @@ fn retire(
     session: Option<Res<super::new_game::Session>>,
     pending: Option<Res<super::loading::Pending>>,
     resident: Res<Resident>,
-    preparation: Option<Res<Preparation>>,
-    shared: Res<Shared>,
+    (preparation, shared): (Option<Res<Preparation>>, Res<Shared>),
     field: Option<Res<super::loading::FieldPending>>,
     art: Option<Res<Art>>,
 ) {
@@ -146,10 +153,8 @@ fn retire(
         return; // The source can be an overworld scene while its field destination warms.
     }
     let stale = preparation.as_ref().is_some_and(|preparation| {
-        if let Some(revision) = preparation.model_revision {
-            return art
-                .as_ref()
-                .is_none_or(|art| art.map != preparation.map || art.model_revision != revision);
+        if preparation.model_revision.is_some() {
+            return art.as_ref().is_none_or(|art| !preparation.matches(art));
         }
         !session
             .as_ref()
@@ -321,8 +326,7 @@ fn begin(
     let art = art.filter(|art| {
         art.ready
             && session.as_ref().is_some_and(|session| {
-                session.is_field()
-                    && session.field_key() == Some(&art.map)
+                art.belongs_to(session)
                     && session.events().world.field_transition.is_none()
                     && session.events().world.world_transition.is_none()
             })
@@ -330,9 +334,7 @@ fn begin(
     let samples = gpu.cameras.single().map_or(1, Msaa::samples);
     if let Some(art) = &art
         && (resident.active.load(Ordering::Acquire)
-            || preparation
-                .as_ref()
-                .is_some_and(|p| p.map == art.map && p.model_revision.is_some()))
+            || preparation.as_ref().is_some_and(|p| p.matches(art)))
     {
         return;
     }
@@ -402,7 +404,7 @@ fn begin(
             },
         ),
     };
-    preparation.model_revision = art.as_ref().map(|art| art.model_revision);
+    preparation.model_revision = art.as_ref().map(|art| art.model_revision.clone());
     preparation.started = Instant::now();
     // Early uploads can finish independently. Final admission also needs the
     // newly instantiated scene's materials and actual draws, captured below.
@@ -597,8 +599,7 @@ fn capture_draws(world: &mut World, report: &mut gpu::Report) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn complete(
     mut commands: Commands,
-    preparation: Option<Res<Preparation>>,
-    shared: Res<Shared>,
+    (preparation, shared): (Option<Res<Preparation>>, Res<Shared>),
     resident: Res<Resident>,
     refraction: Res<super::field_refraction::Ready>,
     mut failures: super::field_view::Failures,
@@ -619,9 +620,9 @@ fn complete(
         preparation.retire(&mut commands);
         return;
     }
-    if preparation.model_revision.is_none() {
+    let Some(mut art) = art.filter(|art| preparation.matches(art)) else {
         return;
-    }
+    };
     if report.draws.completed.load(Ordering::Acquire) && refraction.get() {
         info!(
             "Field {} GPU preparation complete in {:.3}s: {} draws, {} pipelines",
@@ -631,10 +632,8 @@ fn complete(
             report.draws.pipelines.len()
         );
         resident.active.store(true, Ordering::Release);
-        if let Some(mut art) = art.filter(|art| art.map == preparation.map) {
-            art.gpu = Some(preparation.samples);
-            art.retaining_output = false;
-        }
+        art.gpu = Some(preparation.samples);
+        art.retaining_output = false;
         preparation.retire(&mut commands);
     } else if preparation.started.elapsed().as_secs() > 120 {
         let waiting: Vec<_> = report
@@ -945,8 +944,8 @@ mod tests {
             .init_resource::<Assets<crate::materials::TitleOutput>>()
             .init_resource::<Shared>();
         let resident = Resident::default();
-        let art = crate::field_view::prepared_test_art(
-            session.field_assets(),
+        let art = crate::field_view::prepared_live_test_art(
+            &session,
             app.world().resource::<AssetServer>(),
         );
         app.insert_resource(art)
@@ -986,7 +985,7 @@ mod tests {
             };
             world.insert_resource(Preparation {
                 map: art.map.clone(),
-                model_revision: Some(art.model_revision),
+                model_revision: Some(art.model_revision.clone()),
                 samples: 1,
                 started: Instant::now(),
             });
@@ -1043,7 +1042,7 @@ mod tests {
         world.insert_resource(Preparation {
             map: resonance_content::field::document::Key::new("fields/test/retirement").unwrap(),
             started: Instant::now(),
-            model_revision: Some(0),
+            model_revision: Some(Arc::new(())),
             samples: 1,
         });
         world.resource::<Shared>().0.lock().unwrap().map =

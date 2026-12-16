@@ -41,6 +41,10 @@ fn first_menu_open_reuses_startup_pipelines_and_canvases() -> Result<()> {
         );
     })?;
     let startup = pipelines.load(Ordering::Acquire);
+    // Loading can finish while playback is still waiting for the renderer.
+    scenario.wait("startup never released playback", |app| {
+        app.world().resource::<crate::timing::Ready>().0
+    })?;
     let resident = scenario.app.world().resource::<Resident>().clone();
     for layer in resident.0.lock().unwrap().menus.values() {
         assert_eq!(
@@ -602,19 +606,16 @@ fn failed_world_ui_image_reports_selected_error_without_hanging() -> Result<()> 
     options.paranoid = false;
     let mut scenario = Scenario::boot_with_options(options, Default::default(), |_| {})?;
     scenario.enter(332)?;
+    scenario.request_world()?;
+    // A failed destination leaves the field open for retry.
+    scenario.wait("failed world UI must not stay loading", |app| {
+        app.world()
+            .contains_resource::<crate::new_game::TransitionFailure>()
+    })?;
+    let report = crate::diagnostics::crash_context();
     assert!(
-        scenario.enter_world().is_err(),
-        "failed world UI must not stay loading"
-    );
-    let error = scenario
-        .app
-        .world()
-        .resource::<crate::diagnostics::FatalErrors>()
-        .finish(Ok(()))
-        .unwrap_err();
-    assert!(
-        format!("{error:#}").contains(image),
-        "original loader error lost: {error:#}"
+        report.contains(image),
+        "original loader error lost: {report}"
     );
     Ok(())
 }
@@ -982,10 +983,6 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
                 "a departed field kept its graphics owner"
             );
         }
-        assert!(Arc::ptr_eq(
-            &session.field_package().services,
-            &common.services
-        ));
         if map == Some(332) {
             let package = session.field_package();
             let checkpoint = crate::test_support::field_checkpoint(&package.files)?;
@@ -1142,7 +1139,6 @@ fn boot_and_field_reentry_reuse_uploaded_ui() -> Result<()> {
                 } else {
                     alternate_costume.clone()
                 };
-                drop(session);
                 scenario.update()?;
             }
             // Request battle while the selected costume is still being prepared.

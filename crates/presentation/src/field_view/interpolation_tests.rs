@@ -9,13 +9,15 @@ use resonance_events::{Actor, SavePoint, WingStyle, effect::CharacterLight};
 fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_scene() -> Result<()>
 {
     let root = PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").context("cooked assets")?);
-    let package = crate::new_game::FieldPackage::prepare(
+    use symphonia_constants::{FieldId, FieldModelId};
+    let mut package = crate::new_game::FieldPackage::prepare(
         &root,
-        &resonance_content::library::Library::open(&root, &[])?.native_key(535)?,
+        &resonance_content::library::Library::open(&root, &[])?
+            .native_key(FieldId::TowerOfSalvation0535.into())?,
         &mut Default::default(),
         || false,
     )?;
-    let mut manifest = package.assets.clone();
+    let manifest = &mut package.assets;
     let script: Vec<_> = [4u16, 0, 0, 0, 0x20ff]
         .into_iter()
         .flat_map(u16::to_be_bytes)
@@ -31,7 +33,16 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         ],
         triangles: vec![[0, 1, 2]],
     }];
-    let mut field = FieldSession::enter(&script, vec![], &manifest, Default::default())?;
+    let mut entry = resonance_game::field::FieldEntry {
+        data: Some(package.data.clone()),
+        menu_files: package.files.clone(),
+        ..Default::default()
+    };
+    entry.persistent.party = Some(resonance_events::party::Party::new(
+        &package.data,
+        Default::default(),
+    )?);
+    let mut field = FieldSession::enter(&script, manifest, entry)?;
     field.events.world = Default::default();
     // Predict the empty scene first; explicit endpoints isolate rendering from
     // gameplay scripts, physics and the wing particle emitter.
@@ -39,7 +50,17 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
     let mut next = storage.predict(&field, Default::default())?;
     let next_world = &mut next.state.as_mut().unwrap().events.world;
     *next_world = Default::default();
-    for (id, resource) in [(1, 131428), (2, 131430), (3, 131428)] {
+    let wing = |id: FieldModelId| {
+        manifest
+            .actors
+            .iter()
+            .find(|actor| actor.native_resource == Some(id.raw()))
+            .map(|actor| actor.resource)
+            .context("missing wing model")
+    };
+    let colette = wing(FieldModelId::ColetteWingsId131428)?;
+    let blue = wing(FieldModelId::BlueSparkleWings)?;
+    for (id, resource) in [(1, colette), (2, blue), (3, colette)] {
         let mut actor = Actor::new(resource, [0.; 3]);
         if id != 3 {
             actor.set_wings(WingStyle::Layered);
@@ -64,7 +85,7 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
     }
     // The caster stays at the same height while its supporting platform rises.
     // This catches accidentally querying the committed collision mesh twice.
-    let mut platform = Actor::new(131428, [0.; 3]);
+    let mut platform = Actor::new(colette, [0.; 3]);
     platform.casts_shadow = false;
     platform.model_collision = Some(std::sync::Arc::new(
         resonance_content::field::ModelCollision {
@@ -125,8 +146,8 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
         render: vec![],
         named: Default::default(),
     });
-    let mut art = prepared_test_art(&manifest, server);
-    for resource in [131428, 131430] {
+    let mut art = prepared_test_art(manifest, server);
+    for resource in [colette, blue] {
         let mut spec = manifest
             .actors
             .iter()
@@ -153,7 +174,7 @@ fn material_endpoints_follow_lights_wings_and_save_glow_without_advancing_the_sc
     let mut meshes = Assets::<Mesh>::default();
     let mut surfaces = Assets::<TitleSurface>::default();
     let effects = crate::field_effects::Artwork::load(
-        &manifest,
+        manifest,
         server,
         &mut meshes,
         &mut surfaces,

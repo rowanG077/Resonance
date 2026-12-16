@@ -50,14 +50,22 @@ struct State<'w> {
 }
 impl State<'_> {
     fn get(&self) -> Option<&Scene> {
+        self.scene_with_tick().map(|(scene, _)| scene)
+    }
+
+    // While loading, the destination can replace a live scene or precede the
+    // first session. Always key the pose by the resource that owns that scene.
+    fn scene_with_tick(&self) -> Option<(&Scene, bevy::ecs::change_detection::Tick)> {
         if let Some(candidate) = &self.candidate {
-            return Some(candidate.scene());
+            return Some((candidate.scene(), candidate.last_changed()));
         }
-        self.live
-            .as_ref()
-            .filter(|s| !s.media_capturing())
-            .and_then(|s| s.overworld())
-            .or_else(|| self.capture.as_ref().map(|s| &s.0))
+        if let Some(session) = &self.live
+            && !session.media_capturing()
+            && let Some(scene) = session.overworld()
+        {
+            return Some((scene, session.last_changed()));
+        }
+        self.capture.as_ref().map(|s| (&s.0, s.last_changed()))
     }
 }
 
@@ -91,6 +99,7 @@ pub(super) struct Scene {
     landmarks: Arc<BTreeMap<LocationKey, Position>>,
     selected_models: BTreeMap<Model, ModelKey>,
     marker_presentations: BTreeMap<ModelKey, MarkerPresentation>,
+    pending_step: Option<(u32, Vec<game::travel::Cue>)>,
     animation: Option<MountAnimation>,
     effects: effects::Effects,
 }
@@ -203,6 +212,7 @@ impl Scene {
             landmarks: Arc::new(landmarks),
             selected_models,
             marker_presentations,
+            pending_step: None,
             animation: None,
             effects: Default::default(),
         })
@@ -359,6 +369,9 @@ impl Scene {
         self.marker_presentations = marker_presentations;
         self.package = package;
         self.generation = Arc::new(());
+        if let Some((previous_tick, cues)) = self.pending_step.take() {
+            self.present_step(previous_tick, cues)?;
+        }
         Ok(())
     }
     fn leader(&self) -> &CharacterKey {
@@ -444,8 +457,14 @@ impl Scene {
         }
         let cues = self.session.step(input)?;
         if !self.refresh_models()? {
+            // Travel emits the mount animation token only once. Finish this
+            // tick with the newly selected models before simulation resumes.
+            self.pending_step = Some((previous_tick, cues));
             return Ok(());
         }
+        self.present_step(previous_tick, cues)
+    }
+    fn present_step(&mut self, previous_tick: u32, cues: Vec<game::travel::Cue>) -> Result<()> {
         let parts = |model: &Model| {
             self.package.definition.visuals.models[&self.selected_models[model]].as_slice()
         };
@@ -649,7 +668,7 @@ pub(super) fn controls(
         .and_then(|owner| owner.overworld())
         .is_some_and(|scene| is_airborne(scene.session.travel.state().mount))
     {
-        physical.flight_movement(map, &pads)
+        physical.flight_movement(map, pads)
     } else {
         physical.movement(map)
     };
@@ -811,7 +830,8 @@ fn retire(world: &mut World) {
     let retain = art.ready
         && art.spawned
         && art.cinematic.is_none()
-        && common.is_some_and(|common| Arc::ptr_eq(&common.world, &art.package))
+        && common
+            .is_some_and(|common| Arc::ptr_eq(&common.world.definition, &art.package.definition))
         && world.query::<&Instance>().iter(world).all(|i| i.prepared);
     let entities: Vec<_> = world
         .query_filtered::<Entity, With<Instance>>()
@@ -870,9 +890,10 @@ fn load(
     {
         // Both terrain appearances and skies belong to this immutable package;
         // fresh travel selects their visibility without rebuilding the graph.
-        if Arc::ptr_eq(&scene.package, &cached.package)
+        if Arc::ptr_eq(&scene.package.definition, &cached.package.definition)
             && scene.selected_models == cached.selected_models
         {
+            cached.package = scene.package.clone();
             cached.generation = scene.generation.clone();
             let dormant = std::mem::take(&mut cached.dormant);
             commands.queue(move |world: &mut World| dormant.resume(world));
@@ -1383,7 +1404,9 @@ fn pose(
     mut residency: ResMut<ResidencyStats>,
 ) {
     residency.skipped_publications = 0;
-    let Some(scene) = owner.get() else { return };
+    let Some((scene, source)) = owner.scene_with_tick() else {
+        return;
+    };
     let Some(art) = art.filter(|a| a.ready) else {
         return;
     };
@@ -1393,12 +1416,7 @@ fn pose(
         .filter(|next| interpolation::continuous(scene, next));
     let sleep_hidden = warming.is_none();
     let key = interpolation::Key {
-        source: owner
-            .live
-            .as_ref()
-            .map(|s| s.last_changed())
-            .or_else(|| owner.capture.as_ref().map(|s| s.last_changed()))
-            .unwrap(),
+        source,
         prediction: future.map(|_| prediction.counts()[0]),
         clock: clock.0.tick(),
     };
@@ -1936,38 +1954,44 @@ fn model_pose(
             });
         }
     }
-    transform.rotation = if instance.barrier.is_some() {
-        Quat::from_rotation_z(heading)
-    } else if instance.landmark.is_none()
-        && instance.enemy.is_none()
-        && matches!(instance.model, Model::Actor(_))
-    {
-        match mount {
-            Mount::Rheairds => flight_rotation(
+    transform.rotation =
+        if instance.barrier.is_some() || instance.landmark.is_some() || instance.enemy.is_some() {
+            Quat::from_rotation_z(heading)
+        } else {
+            travel_rotation(
+                &instance.model,
+                mount,
+                heading,
                 state.camera_yaw,
                 session.travel.pitch(),
                 session.travel.bank(),
-            ),
-            Mount::Ship => Quat::from_rotation_z(
-                std::f32::consts::PI
-                    - state.camera_yaw
-                    - (0.75 * session.travel.bank()).to_radians(),
-            ),
-            _ => Quat::from_rotation_z(heading),
-        }
-    } else {
-        Quat::from_rotation_z(heading)
-    };
+            )
+        };
     out.transform = transform;
     out.visible = visible;
     out.slot = slot;
 }
 
-fn flight_rotation(yaw: f32, pitch: f32, bank: f32) -> Quat {
-    // Pitch and roll belong to the craft's local axes, before world heading.
-    Quat::from_rotation_z(std::f32::consts::PI - yaw - (0.5 * bank).to_radians())
-        * Quat::from_rotation_y(-0.015 * bank)
-        * Quat::from_rotation_x((pitch / 3.).to_radians())
+fn travel_rotation(
+    model: &Model,
+    mount: Mount,
+    heading: f32,
+    yaw: f32,
+    pitch: f32,
+    bank: f32,
+) -> Quat {
+    // Rider meshes are separate roots authored in the craft's local axes.
+    match (mount, model) {
+        (Mount::Rheairds, Model::Actor(_) | Model::Character(_, true)) => {
+            Quat::from_rotation_z(std::f32::consts::PI - yaw - (0.5 * bank).to_radians())
+                * Quat::from_rotation_y(-0.015 * bank)
+                * Quat::from_rotation_x((pitch / 3.).to_radians())
+        }
+        (Mount::Ship, Model::Actor(_)) => {
+            Quat::from_rotation_z(std::f32::consts::PI - yaw - (0.75 * bank).to_radians())
+        }
+        _ => Quat::from_rotation_z(heading),
+    }
 }
 
 /// Native flight formation expands as the craft lifts clear of the terrain.
@@ -2419,6 +2443,14 @@ mod tests {
 
     #[test]
     fn flight_pitch_and_bank_follow_local_axes_at_every_heading() {
+        let rider = Model::Character(CharacterKey::new("characters/lloyd").unwrap(), true);
+        let flight_rotation = |yaw, pitch, bank| {
+            let pose =
+                |model: &Model| travel_rotation(model, Mount::Rheairds, 0.7, yaw, pitch, bank);
+            let craft = pose(&Model::Actor(RHEAIRD));
+            assert_eq!(pose(&rider), craft, "rider must turn with the craft");
+            craft
+        };
         for yaw in [0., std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
             let pitch = flight_rotation(yaw, 30., 0.);
             assert!(
