@@ -8,16 +8,6 @@ use symphonia_script::{
 };
 
 impl Vm {
-    pub fn with_managed_arguments(
-        program: Arc<Program>,
-        entry: u32,
-        arguments: &[serde_json::Value],
-    ) -> Result<Self, VmError> {
-        Self::start_managed(program, entry, arguments, |module, ty, value| {
-            module.graph.normalize(ty, value.clone()).map(Value::from)
-        })
-    }
-
     /// The caller has already normalized the argument against the compiled
     /// schema. Preserve shared map and list nodes across patch boundaries.
     pub fn with_normalized_argument(
@@ -26,25 +16,6 @@ impl Vm {
         argument: &Value,
     ) -> Result<Self, VmError> {
         let entry = program.entry();
-        Self::start_managed(
-            program,
-            entry,
-            std::slice::from_ref(argument),
-            |module, expected, value| {
-                if ty != expected || ty != module.result {
-                    return Err("patch input and output types must match".into());
-                }
-                Ok(value.clone())
-            },
-        )
-    }
-
-    fn start_managed<T>(
-        program: Arc<Program>,
-        entry: u32,
-        arguments: &[T],
-        prepare: impl Fn(&Module, symphonia_script::schema::TypeId, &T) -> Result<Value, String>,
-    ) -> Result<Self, VmError> {
         let error = |fault| VmError { pc: entry, fault };
         let module = program.authored().ok_or_else(|| error(Fault::CallShape))?;
         let managed = module
@@ -54,40 +25,24 @@ impl Vm {
         let function = module
             .functions
             .iter()
-            .find(|function| function.entry == entry)
+            .find(|f| f.entry == entry)
             .ok_or_else(|| error(Fault::Pc))?;
         let ValueLayout::Sequence(layout) = &function.parameter_layout else {
             return Err(error(Fault::CallShape));
         };
-        if layout.len() != arguments.len() {
+        if managed.result != ty
+            || !matches!(layout.as_slice(), [ValueLayout::Managed(id)] if *id == ty)
+        {
             return Err(error(Fault::CallShape));
         }
-        let values = layout
-            .iter()
-            .zip(arguments)
-            .map(|(layout, value)| {
-                let ValueLayout::Managed(ty) = layout else {
-                    return Err(error(Fault::CallShape));
-                };
-                prepare(managed, *ty, value)
-                    .map(Slot::managed)
-                    .map_err(|message| error(Fault::Managed(message)))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut vm = Self::start_slots(program, entry, values.into_iter())?;
+        let mut vm = Self::start_slots(
+            program,
+            entry,
+            std::iter::once(Slot::managed(argument.clone())),
+        )?;
         vm.arguments_ready = true;
         Ok(vm)
     }
-    pub fn into_managed_result(self) -> Result<serde_json::Value, Fault> {
-        let program = self.program.clone();
-        let value = self.into_managed_value()?;
-        let managed = program.managed_module().ok_or(Fault::CallShape)?;
-        managed
-            .graph
-            .normalize(managed.result, value.into())
-            .map_err(Fault::Managed)
-    }
-
     /// For hosts which normalize and validate changed documents individually.
     /// The raw result must be checked before being published or used as input.
     pub fn into_managed_value(mut self) -> Result<Value, Fault> {
