@@ -31,6 +31,7 @@
 - [Overworld travel and encounters](world.md)
 - [Story events, quests and dialogue](story.md)
 - [Skits and portraits](skits.md)
+- [Build a temple puzzle and boss room](martel-chamber.md)
 
 # Presentation
 
