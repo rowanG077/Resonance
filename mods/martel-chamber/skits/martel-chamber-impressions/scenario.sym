@@ -1,0 +1,161 @@
+script scenario;
+use std::characters;
+use std::scenario;
+use std::skits;
+
+events {
+    entry entry;
+    auxiliary auxiliary;
+}
+
+pub task entry() {
+    // Kratos keeps his eyes closed through the impressions.
+    native::create_portrait(characters::CharacterId::Lloyd, skits::PortraitId::LloydNeutral,
+        85, 200, 150, 186, 0, 255, 255, 255, 255, 12, skits::PortraitId::LloydNeutral);
+    native::create_portrait(characters::CharacterId::Colette, skits::PortraitId::ColetteSmiling,
+        241, 200, 150, 186, 0, 255, 255, 255, 255, 12, skits::PortraitId::ColetteSmiling);
+    native::create_portrait(characters::CharacterId::Genis, skits::PortraitId::GenisNeutral,
+        399, 200, 150, 186, 0, 255, 255, 255, 255, 12, skits::PortraitId::GenisNeutral);
+    native::create_portrait(characters::CharacterId::Kratos, skits::PortraitId::KratosEyesClosed,
+        555, 200, 150, 186, 0, 255, 255, 255, 255, 12, skits::PortraitId::KratosEyesClosed);
+    native::yield_command(scenario::WaitCondition::Ticks, 18);
+
+    native::set_skit_subtitle(characters::CharacterId::Colette, -1, u16(wish));
+    native::set_portrait_talking(characters::CharacterId::Colette, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 150);
+
+    native::despawn_actor(characters::CharacterId::Genis);
+    native::create_portrait(characters::CharacterId::Genis, skits::PortraitId::GenisSmiling,
+        399, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::GenisSmiling);
+    native::set_skit_subtitle(characters::CharacterId::Genis, -1, u16(impression));
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 96);
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 16);
+
+    native::despawn_actor(characters::CharacterId::Genis);
+    native::create_portrait(characters::CharacterId::Genis, skits::PortraitId::GenisHopeful,
+        399, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::GenisHopeful);
+    native::set_skit_subtitle(characters::CharacterId::Genis, -1, u16(fountain));
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::Exclusive);
+    native::scale_portrait(characters::CharacterId::Genis, 108, 6);
+    native::yield_command(scenario::WaitCondition::Ticks, 205);
+    native::scale_portrait(characters::CharacterId::Genis, 100, 8);
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 10);
+
+    native::despawn_actor(characters::CharacterId::Colette);
+    native::create_portrait(characters::CharacterId::Colette, skits::PortraitId::ColetteDetermined,
+        241, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::ColetteDetermined);
+    native::set_skit_subtitle(characters::CharacterId::Colette, -1, u16(notebook));
+    native::set_portrait_talking(characters::CharacterId::Colette, skits::PortraitTalkMode::Exclusive);
+    native::scale_portrait(characters::CharacterId::Colette, 108, 6);
+    native::yield_command(scenario::WaitCondition::Ticks, 150);
+    native::scale_portrait(characters::CharacterId::Colette, 100, 8);
+    native::set_portrait_talking(characters::CharacterId::Colette, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 10);
+
+    native::despawn_actor(characters::CharacterId::Genis);
+    native::create_portrait(characters::CharacterId::Genis, skits::PortraitId::GenisExasperated,
+        399, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::GenisExasperated);
+    native::set_skit_subtitle(characters::CharacterId::Genis, -1, u16(protest));
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 110);
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 13);
+
+    native::despawn_actor(characters::CharacterId::Colette);
+    native::create_portrait(characters::CharacterId::Colette, skits::PortraitId::ColetteLaughing,
+        241, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::ColetteLaughing);
+    native::set_skit_subtitle(characters::CharacterId::Colette, -1, u16(giggle));
+    native::set_portrait_talking(characters::CharacterId::Colette, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 62);
+
+    native::despawn_actor(characters::CharacterId::Genis);
+    native::create_portrait(characters::CharacterId::Genis, skits::PortraitId::GenisAngry,
+        399, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::GenisAngry);
+    native::set_skit_subtitle(characters::CharacterId::Genis, -1, u16(hands_off));
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::Exclusive);
+    native::scale_portrait(characters::CharacterId::Genis, 108, 6);
+    native::yield_command(scenario::WaitCondition::Ticks, 86);
+    native::scale_portrait(characters::CharacterId::Genis, 100, 8);
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 8);
+
+    native::despawn_actor(characters::CharacterId::Lloyd);
+    native::create_portrait(characters::CharacterId::Lloyd, skits::PortraitId::LloydSurprised,
+        85, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::LloydSurprised);
+    native::set_skit_subtitle(characters::CharacterId::Lloyd, -1, u16(denial));
+    native::set_portrait_talking(characters::CharacterId::Lloyd, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 68);
+    native::set_portrait_talking(characters::CharacterId::Lloyd, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 16);
+
+    native::despawn_actor(characters::CharacterId::Genis);
+    native::create_portrait(characters::CharacterId::Genis, skits::PortraitId::GenisHalfLidded,
+        399, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::GenisHalfLidded);
+    native::set_skit_subtitle(characters::CharacterId::Genis, -1, u16(still_raine));
+    native::set_portrait_talking(characters::CharacterId::Genis, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 113);
+
+    native::despawn_actor(characters::CharacterId::Lloyd);
+    native::create_portrait(characters::CharacterId::Lloyd, skits::PortraitId::LloydEmbarrassed,
+        85, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::LloydEmbarrassed);
+    native::set_skit_subtitle(characters::CharacterId::Lloyd, -1, u16(sheepish));
+    native::set_portrait_talking(characters::CharacterId::Lloyd, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 63);
+    native::set_portrait_talking(characters::CharacterId::Lloyd, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 26);
+
+    // Genis catches on a beat before Lloyd.
+    native::despawn_actor(characters::CharacterId::Kratos);
+    native::create_portrait(characters::CharacterId::Kratos, skits::PortraitId::KratosNeutral,
+        555, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::KratosNeutral);
+    native::set_skit_subtitle(characters::CharacterId::Kratos, -1, u16(class));
+    native::set_portrait_talking(characters::CharacterId::Kratos, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 119);
+
+    native::despawn_actor(characters::CharacterId::Genis);
+    native::create_portrait(characters::CharacterId::Genis, skits::PortraitId::GenisWorried,
+        399, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::GenisWorried);
+    native::despawn_actor(characters::CharacterId::Lloyd);
+    native::create_portrait(characters::CharacterId::Lloyd, skits::PortraitId::LloydLaughing,
+        85, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::LloydLaughing);
+    native::set_skit_subtitle(characters::CharacterId::Lloyd, -1, u16(praise));
+    native::set_portrait_talking(characters::CharacterId::Lloyd, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 138);
+    native::set_portrait_talking(characters::CharacterId::Lloyd, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 24);
+
+    native::set_skit_subtitle(characters::CharacterId::Kratos, -1, u16(question));
+    native::set_portrait_talking(characters::CharacterId::Kratos, skits::PortraitTalkMode::Exclusive);
+    native::yield_command(scenario::WaitCondition::Ticks, 93);
+    native::set_portrait_talking(characters::CharacterId::Kratos, skits::PortraitTalkMode::StopAll);
+    native::yield_command(scenario::WaitCondition::Ticks, 10);
+
+    native::despawn_actor(characters::CharacterId::Lloyd);
+    native::create_portrait(characters::CharacterId::Lloyd, skits::PortraitId::LloydStartled,
+        85, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::LloydStartled);
+    native::despawn_actor(characters::CharacterId::Genis);
+    native::create_portrait(characters::CharacterId::Genis, skits::PortraitId::GenisStartled,
+        399, 200, 150, 186, 0, 255, 255, 255, 255, 1, skits::PortraitId::GenisStartled);
+    native::yield_command(scenario::WaitCondition::Ticks, 53);
+    end;
+}
+
+auxiliary:
+messages32 {
+    wish = j"Oh, I wish Professor Raine\ncould see this!\0";
+    impression = j"I can just hear her now.\0";
+    fountain = j"MARVELOUS! And after all these years,\nthe fountain still works!\0";
+    notebook = j"Genis! Run back to Iselia\nand get my notebook!\0";
+    protest = j"How come I always have to go?!\0";
+    giggle = j"Hee hee!\0";
+    hands_off = j"Lloyd! Don't touch that!\0";
+    denial = j"I wasn't gonna!\0";
+    still_raine = j"...I'm still imitating her, Lloyd.\0";
+    sheepish = j"Oh. Heh heh...\0";
+    class = j"Shouldn't you two be in class?\0";
+    praise = j"Hey, Kratos! You sound\njust like her!\0";
+    question = j"...I asked you a question.\0";
+}

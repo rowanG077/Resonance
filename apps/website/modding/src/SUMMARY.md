@@ -33,7 +33,7 @@
 - [Skits and portraits](skits.md)
 - [Build a temple puzzle and boss room](martel-chamber.md)
 - [Give a boss a signature attack](shatter-chime.md)
-- [Write an original party skit](the-last-word.md)
+- [Write an original party skit](just-like-the-professor.md)
 
 # Presentation
 

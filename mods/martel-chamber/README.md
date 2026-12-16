@@ -3,7 +3,7 @@
 A detour in Martel Temple sends the party to a spring below the altar.
 Climb the two flights around the water, explore the east treasury and
 find the inscription to the left of the glass block. Listen for the optional skit
-**The Last Word** once control returns.
+**Just Like the Professor** once control returns before the oracle.
 
 Run from the game directory with an imported library. This uses your usual
 save directory and keeps automatically installed mods such as Ghost Wolf
@@ -32,7 +32,7 @@ map. Enabling it again restores any Glass Orb you were carrying.
 Follow the [room tutorial](https://resonance-project.net/modding/martel-chamber.html)
 or start with the [entry patch](fields/martel-temple-0307/scenario.sym.patch),
 [field documents](fields/martel-chamber/), [scenario](fields/martel-chamber/scenario.sym)
-and [skit](skits/martel-chamber-wrong-turn/). The [overlay](overlay.sym)
+and [skit](skits/martel-chamber-impressions/). The [overlay](overlay.sym)
 gives the guardian its own glass material and [Shatter Chime](battle/artes/enemies/martel-chamber/shatter-chime/action.jsonc).
 The Golem rig and clips come from the player's library. The
 [Glass Orb drawing](source/glass-orb.svg) is editable in a vector editor.
